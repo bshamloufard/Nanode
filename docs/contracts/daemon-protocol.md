@@ -488,9 +488,18 @@ whole size; `text` holds up to `max_bytes` of it when the file is valid
 UTF-8, cut at a character; `truncated` says whether it was cut.
 
 `git.diff` answers, for each git repository in the workspace (the ones the
-capsule records), the difference between its working tree, untracked files
-included, and the thread's base commit for it, cut to 1 MiB with
-`truncated`.
+capsule records, at most 64), the difference between its working tree,
+untracked files included, and its base, cut to 1 MiB with `truncated`.
+The base is the commit the work branched from: the merge base of `HEAD`
+with the remote's copy of the thread's base branch (or of the remote's
+default branch), else `HEAD`, else nothing (everything is new). The
+daemon does not fetch to find it. git is run with every way a
+repository's own configuration could start a program turned off (external
+diff, text conversion, filters, pager, hooks, file-system monitor,
+network), and the user's index is not touched.
+
+`fs.read` is answered within 10 seconds and `git.diff` within 60, or
+fails with `unavailable`.
 
 ## Inputs and turns
 
@@ -587,9 +596,12 @@ seconds.
 The daemon asks for the user's secrets with `secrets.list` after `welcome`
 and before it starts the harness, and puts them in the environment of the
 harness and of every terminal. If the control plane cannot answer, the
-harness starts without secrets and a `notice` says so. A name the machine
-sets itself (`PATH`, `HOME`, `USER`, `SHELL`, `TERM`, anything starting
-`NANODE_`, `PI_` or `LD_`) is never taken from a secret; the control plane
+harness starts without secrets and one `notice` (`warning`, code
+`unavailable`) says so; the harness waits for the answer no longer than a
+request's 60 seconds. A reserved name (client-protocol.md, Secrets: the
+names the machine sets itself, and names such as `HTTPS_PROXY` or
+`NODE_OPTIONS` that would change how the agent's programs run or where
+their traffic goes) is never taken from a secret; the control plane
 refuses to store one, and the daemon leaves out any it is sent all the
 same.
 
@@ -607,7 +619,14 @@ scrubbed.
 
 A secret's value is held in the daemon's memory and in the environment of
 the processes it starts. The daemon writes it to no file: not to
-`state.json`, a log, a capsule, or a terminal's scrollback on disk.
+`state.json`, a log, a capsule, or a terminal's scrollback on disk. To
+keep that true it also scrubs its own requests and log records and the
+results of `fs.read` and `git.diff`, and refuses a setup step
+(`record_setup_step`) that holds a value, telling the agent to write
+`$NAME` instead. Two things are outside its reach and stay inside the
+machine or the user's own capsule: the harness's own session log in the
+machine, which holds tool output as it was (the capsule's copy is
+scrubbed), and any file the agent itself writes a value into.
 
 `secrets.list` is the one request whose result the control plane does not
 store under its `key`: a repeat is answered afresh.

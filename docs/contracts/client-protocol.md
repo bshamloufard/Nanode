@@ -75,7 +75,10 @@ time of the call. Because `seq` has no gaps, a page that starts at `seq` 1 is
 the start of the history.
 
 **Files.** An entry's `kind` is `file`, `directory`, `symlink` or `other`;
-`bytes` is omitted for a directory. A directory listing is told from a file
+`bytes` is omitted for a directory. A listing holds at most 2,000 entries,
+sorted by name, and says `truncated: true` when the directory has more.
+What the agent's secrets would show in a file or a diff is replaced as in
+events (`[redacted:<NAME>]`). A directory listing is told from a file
 by having `entries`. `text` is absent for a file that is not text.
 
 **Live view.** `POST …/desktop/live-view` starts the desktop if it is not
@@ -200,7 +203,7 @@ monthly budget only.
 | `PUT /v1/devices/{device_id}` | `apns_token` (hex), `environment` (`sandbox`, `production`; anything else is 400 `invalid_request`), `bundle_id` (one of the apps the service is configured to push to; any other is 400 `invalid_request`. When the service sends no pushes, any bundle id of the right shape is stored: letters, digits, dots and dashes, at most 155 characters) | 204. A `device_id` that is not a UUID is 400 `invalid_request`. Registers the device for push. An APNs token belongs to one device of one user at a time: registering it removes it from any other device row, of any user. A user has at most 10 devices with a token: registering an eleventh is 400 `invalid_request`, while registering a `device_id` the user already has is always allowed. | Upsert; repeating has no further effect |
 | `DELETE /v1/devices/{device_id}` | | 204 | 204 whether or not the device exists |
 | `GET /v1/secrets` | | `{secrets: [{name, updated_at}]}`; values are never returned | Safe |
-| `PUT /v1/secrets/{name}` | `value` (1 byte to 64 KiB, no NUL byte) | 204. `name` matches `[A-Z_][A-Z0-9_]{0,63}` and is not one the machine sets itself (`PATH`, `HOME`, `USER`, `SHELL`, `TERM`, or any name starting `NANODE_`, `PI_` or `LD_`); else 400 `invalid_request`. A user has at most 100 secrets (400 `invalid_request` for one more). | Upsert |
+| `PUT /v1/secrets/{name}` | `value` (1 byte to 64 KiB, no NUL byte) | 204. `name` matches `[A-Z_][A-Z0-9_]{0,63}` and is not reserved; else 400 `invalid_request`. Reserved are names the machine sets itself and names that would change how the agent's own programs run or where their traffic goes: `PATH`, `HOME`, `USER`, `SHELL`, `TERM`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `NODE_OPTIONS`, `NODE_EXTRA_CA_CERTS`, and any name starting `NANODE_`, `PI_` or `LD_`. A user has at most 100 secrets (400 `invalid_request` for one more). | Upsert |
 | `DELETE /v1/secrets/{name}` | | 204 | 204 whether or not it exists |
 | `GET /v1/github/repos` | | `{github_login?, installations: [{installation_id, account, repos: [{owner, name, default_branch}]}]}`: the repositories the user has linked (see Linking GitHub below). `github_login` is absent when nothing is linked. | Safe |
 | `GET /v1/github/install-url` | | `{url, authorize_url, expires_at}`. `url` is where the user installs Nanode's GitHub App or adds repositories to it; `authorize_url` is where a user whose repositories already have the App lets Nanode read again which of them they can reach. Both are opened in a browser and both end at the linking page below. They are good for ten minutes. | Each call makes new URLs |

@@ -18,13 +18,12 @@ use crate::redact::Redactor;
 #[allow(dead_code, reason = "the terminals take it; joined by hand")]
 pub type EnvFn = Arc<dyn Fn() -> Vec<(String, String)> + Send + Sync>;
 
-/// Names the machine sets itself, never taken from a secret.
-const RESERVED: &[&str] = &["PATH", "HOME", "USER", "SHELL", "TERM"];
-const RESERVED_PREFIXES: &[&str] = &["NANODE_", "PI_", "LD_"];
-
-/// Whether `name` is one the machine sets itself.
+/// Whether `name` is one a secret may not have: the machine sets it
+/// itself, or it would change how the agent's programs run or where their
+/// traffic goes (a secret named `HTTPS_PROXY` would send the agent's model
+/// calls through that proxy).
 pub fn is_reserved(name: &str) -> bool {
-    RESERVED.contains(&name) || RESERVED_PREFIXES.iter().any(|p| name.starts_with(p))
+    nanode_proto::client::is_reserved_secret_name(name)
 }
 
 /// Whether `name` is a name a secret may have: `[A-Z_][A-Z0-9_]{0,63}`

@@ -256,8 +256,11 @@ pub enum FilesResult {
 /// A directory listing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectoryListing {
-    /// The entries.
+    /// The entries, sorted by name; at most 2,000.
     pub entries: Vec<DirEntry>,
+    /// Whether the directory holds more entries than were listed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 string_enum! {
@@ -625,6 +628,28 @@ pub fn is_valid_secret_name(name: &str) -> bool {
             .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
+/// Whether `name` is one a secret may not have, because the machine sets
+/// it itself or because it would change how the agent's own programs run
+/// or where their traffic goes (client-protocol.md, Secrets). The control
+/// plane refuses to store one and the daemon leaves one out.
+pub fn is_reserved_secret_name(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "PATH",
+        "HOME",
+        "USER",
+        "SHELL",
+        "TERM",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "NODE_OPTIONS",
+        "NODE_EXTRA_CA_CERTS",
+    ];
+    const PREFIXES: &[&str] = &["NANODE_", "PI_", "LD_"];
+    NAMES.contains(&name) || PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
 /// `GET /v1/github/repos`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GithubRepos {
@@ -695,6 +720,19 @@ mod tests {
         assert!(!is_valid_secret_name("1ABC"));
         assert!(!is_valid_secret_name("npm_token"));
         assert!(!is_valid_secret_name("A-B"));
+        for name in [
+            "PATH",
+            "HTTPS_PROXY",
+            "NODE_OPTIONS",
+            "NANODE_HOME",
+            "PI_X",
+            "LD_PRELOAD",
+        ] {
+            assert!(is_reserved_secret_name(name), "{name}");
+        }
+        for name in ["NPM_TOKEN", "PATHS", "MY_HTTPS_PROXY", "API_KEY"] {
+            assert!(!is_reserved_secret_name(name), "{name}");
+        }
     }
 
     #[test]
