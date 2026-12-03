@@ -37,6 +37,9 @@ stop() {
     for sid in $(grep -oE '"sid": *[0-9]+' "$meta" 2>/dev/null | grep -oE '[0-9]+$'); do
       pkill -KILL -s "$sid" 2>/dev/null
     done
+    for pgid in $(grep -oE '"pgid": *[0-9]+' "$meta" 2>/dev/null | grep -oE '[0-9]+$'); do
+      kill -KILL -- "-$pgid" 2>/dev/null
+    done
   done
   for p in $(pgrep -f "$RUN/sb/"); do kill -- "-$(ps -o pgid= "$p" | tr -d ' ')" 2>/dev/null; done
   return 0
