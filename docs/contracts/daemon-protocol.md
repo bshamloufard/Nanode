@@ -268,7 +268,7 @@ The control plane closes the socket with these codes:
 |---|---|---|
 | 4400 | A message broke this protocol (for example an event type the daemon may not write, or a wrong `turn_id`) | Logs it, reconnects with backoff |
 | 4401 | Token missing, invalid or expired | Reads the boot file again (above), reconnects |
-| 4403 | The thread is not `waking`, `active` or `pausing` | Reconnects with backoff |
+| 4403 | The thread is not `waking`, `active` or `pausing`, and the token's generation is still current (an old generation gets 4410 whatever the state) | Reconnects with backoff |
 | 4409 | A newer connection for the same sandbox replaced this one | Drops this connection. If it was a connection the daemon had already given up on, nothing more; if it was the one in use, reconnects with backoff. |
 | 4410 | The sandbox's generation is no longer current | Stops the harness and exits |
 | 4429 | Over the event rate (see [Quotas](#quotas)) | Reconnects with backoff and resends |

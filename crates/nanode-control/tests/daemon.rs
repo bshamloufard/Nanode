@@ -733,6 +733,26 @@ async fn an_event_after_the_generation_moved_on_is_refused() {
 }
 
 #[tokio::test]
+async fn an_old_daemon_of_a_failed_thread_is_told_its_generation_is_stale() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (d, welcome) = app.running_daemon(&token, thread).await;
+    drop(d);
+    sqlx::query("UPDATE threads SET generation = generation + 1, state = 'failed' WHERE id = $1")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    // 4410 tells the daemon to stop; 4403 would have it retry forever.
+    let refused = DaemonConn::connect(&app, Some(welcome.session_token.expose()))
+        .await
+        .err();
+    assert_eq!(refused, Some(close::STALE_GENERATION));
+}
+
+#[tokio::test]
 async fn an_input_keeps_its_first_outcome() {
     let db = need_db!();
     let app = TestApp::start(db).await;

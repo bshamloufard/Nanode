@@ -147,11 +147,13 @@ async fn admit(core: &Core, token: Option<Secret>) -> Result<(Claims, ThreadRow)
     if thread.user_id != claims.user_id {
         return Err(Close(close::UNAUTHORIZED, "token invalid"));
     }
-    if !thread.state().admits_daemon() {
-        return Err(Close(close::NOT_RUNNING, "thread not running"));
-    }
+    // The generation first: an old daemon must hear 4410 and stop, where
+    // 4403 would have it retry.
     if claims.generation != thread.generation {
         return Err(Close(close::STALE_GENERATION, "stale generation"));
+    }
+    if !thread.state().admits_daemon() {
+        return Err(Close(close::NOT_RUNNING, "thread not running"));
     }
     match claims.kind {
         TokenKind::Boot => {
