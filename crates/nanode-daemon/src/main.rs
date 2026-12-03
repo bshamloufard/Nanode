@@ -83,6 +83,8 @@ struct Args {
     #[arg(long, hide = true)]
     firewall: Option<String>,
     #[arg(long, hide = true)]
+    firewall_closed_ports: Option<String>,
+    #[arg(long, hide = true)]
     test_outbox_max_events: Option<usize>,
     #[arg(long, hide = true)]
     test_offline_abort_ms: Option<u64>,
@@ -126,9 +128,10 @@ enum Command {
         #[arg(long)]
         web: PathBuf,
     },
-    /// Adds the firewall rules that refuse the cloud metadata addresses
-    /// and reads them back, as the daemon does at start with
-    /// `NANODE_FIREWALL=metadata`. For the image's checks.
+    /// Adds the firewall rules that refuse the cloud metadata addresses,
+    /// and close `NANODE_FIREWALL_CLOSED_PORTS` to the agent user when it is
+    /// set, and reads them back, as the daemon does at start. For the
+    /// image's checks.
     #[command(hide = true)]
     Firewall,
 }
@@ -179,6 +182,11 @@ fn main() -> ExitCode {
             .firewall
             .clone()
             .or_else(|| std::env::var("NANODE_FIREWALL").ok())
+            .filter(|v| !v.is_empty()),
+        firewall_closed_ports: args
+            .firewall_closed_ports
+            .clone()
+            .or_else(|| std::env::var(firewall::CLOSED_PORTS_SETTING).ok())
             .filter(|v| !v.is_empty()),
         test: TestLimits {
             outbox_max_events: args
@@ -255,7 +263,12 @@ fn run(boot_file: PathBuf, settings: Settings) -> anyhow::Result<()> {
     runtime.block_on(async move {
         // Before anything of the agent's can run. When the rules are asked
         // for and not in place, the core does not start the harness.
-        let firewall_problem = firewall::at_start(settings.firewall.as_deref()).await;
+        let firewall = firewall::at_start(
+            settings.firewall.as_deref(),
+            settings.firewall_closed_ports.as_deref(),
+            firewall::Agent::of(&users),
+        )
+        .await;
         let (stop_tx, stop_rx) = watch::channel(false);
         let mut term = signal(SignalKind::terminate()).context("installing the SIGTERM handler")?;
         let mut int = signal(SignalKind::interrupt()).context("installing the SIGINT handler")?;
@@ -270,21 +283,18 @@ fn run(boot_file: PathBuf, settings: Settings) -> anyhow::Result<()> {
         });
 
         let (target_tx, target_rx) = watch::channel(forwarder::Target::default());
-        let forwarder = forwarder::start(target_rx)
+        // The harness reaches the forwarder as the agent's user, so it must
+        // not land on a port closed to that user.
+        let closed =
+            firewall::parse_closed_ports(settings.firewall_closed_ports.as_deref()).unwrap_or_default();
+        let forwarder = forwarder::start(target_rx, &closed)
             .await
             .context("starting the forwarder")?;
         tracing::info!(%forwarder, "forwarder listening");
 
         let boot_id = Uuid::new_v4();
-        let (core_tx, core_task, terminals) = core::start(
-            settings,
-            users,
-            firewall_problem,
-            boot_id,
-            stop_tx,
-            target_tx,
-            forwarder,
-        );
+        let (core_tx, core_task, terminals) =
+            core::start(settings, users, firewall, boot_id, stop_tx, target_tx, forwarder);
         let daemon = conn::Daemon::start(
             boot_file,
             home,
@@ -344,6 +354,9 @@ fn scrub_environment(boot_file: &Path, settings: &Settings) -> Option<String> {
     }
     if let Some(firewall) = &settings.firewall {
         command.arg("--firewall").arg(firewall);
+    }
+    if let Some(ports) = &settings.firewall_closed_ports {
+        command.arg("--firewall-closed-ports").arg(ports);
     }
     if let Some(n) = settings.test.outbox_max_events {
         command.arg("--test-outbox-max-events").arg(n.to_string());

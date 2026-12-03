@@ -14,7 +14,9 @@
 #   /var/lib/nanode                      NANODE_HOME (root)
 #   /workspace                           NANODE_WORKSPACE (the agent user's)
 # Users: `daytona` is the adapter's user and may sudo; `agent` runs the
-# harness and every tool, and may not.
+# harness and every tool, and may not. The agent cannot reach Daytona's own
+# daemon inside the machine either (its toolbox runs commands for anyone
+# who reaches it): the daemon closes those ports to the agent user.
 #
 # Behind a proxy that re-signs TLS, pass its CA bundle as a build secret
 # (`--secret id=extra_ca,src=/path/to/bundle.crt`); it is used during the
@@ -42,8 +44,10 @@ ARG NODE_VERSION=22.23.5
 ARG DEBIAN_FRONTEND=noninteractive
 
 # Tools an agent expects on a development machine, and nftables: with
-# NANODE_FIREWALL=metadata the daemon refuses the cloud metadata addresses
-# with `nft` before the agent runs (crates/nanode-daemon/src/firewall.rs).
+# NANODE_FIREWALL=metadata the daemon refuses the cloud metadata addresses,
+# and with NANODE_FIREWALL_CLOSED_PORTS it closes the provider's own ports
+# to the agent user, with `nft` before the agent runs
+# (crates/nanode-daemon/src/firewall.rs).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates curl wget gnupg nftables \

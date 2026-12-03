@@ -32,6 +32,9 @@ pub struct Settings {
     /// `NANODE_FIREWALL`: `metadata` makes the daemon refuse the cloud
     /// metadata addresses before the agent runs (`firewall.rs`).
     pub firewall: Option<String>,
+    /// `NANODE_FIREWALL_CLOSED_PORTS`: TCP ports the daemon closes to the
+    /// agent's user before the agent runs (`firewall.rs`).
+    pub firewall_closed_ports: Option<String>,
     /// Limits that tests shorten; the contract's values otherwise.
     pub test: TestLimits,
 }

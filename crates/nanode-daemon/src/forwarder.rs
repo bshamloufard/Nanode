@@ -64,15 +64,18 @@ struct Shared {
     turn_wait: Duration,
 }
 
-/// Starts the forwarder on `127.0.0.1` at a port the OS picks.
-pub async fn start(target: watch::Receiver<Target>) -> std::io::Result<SocketAddr> {
-    start_with(target, TOKEN_WAIT, TURN_WAIT).await
+/// Starts the forwarder on `127.0.0.1` at a port the OS picks, other than
+/// those in `avoid`: the ports the firewall closes to the agent, whose
+/// harness must reach the forwarder.
+pub async fn start(target: watch::Receiver<Target>, avoid: &[u16]) -> std::io::Result<SocketAddr> {
+    start_with(target, TOKEN_WAIT, TURN_WAIT, avoid).await
 }
 
 async fn start_with(
     target: watch::Receiver<Target>,
     token_wait: Duration,
     turn_wait: Duration,
+    avoid: &[u16],
 ) -> std::io::Result<SocketAddr> {
     let client = reqwest::Client::builder()
         // The control plane is dialled directly, like the WebSocket.
@@ -91,7 +94,7 @@ async fn start_with(
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(shared);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let listener = bind_loopback(avoid).await?;
     let addr = listener.local_addr()?;
     tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
@@ -100,6 +103,23 @@ async fn start_with(
     });
     tracing::info!(%addr, "forwarder listening");
     Ok(addr)
+}
+
+/// A loopback listener on a port the OS picks, not one of `avoid`. The
+/// refused listeners stay open until one is found, so the OS does not hand
+/// the same port back.
+async fn bind_loopback(avoid: &[u16]) -> std::io::Result<tokio::net::TcpListener> {
+    let mut refused = Vec::new();
+    loop {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        if !avoid.contains(&listener.local_addr()?.port()) {
+            return Ok(listener);
+        }
+        if refused.len() >= avoid.len() {
+            return Err(std::io::Error::other("no loopback port outside the closed ones"));
+        }
+        refused.push(listener);
+    }
 }
 
 async fn not_found() -> Response {
@@ -253,6 +273,26 @@ mod tests {
 
     use axum::routing::any;
 
+    /// The forwarder never listens on a port closed to the agent (H2): the
+    /// ports the OS offers first are all avoided, so it must take another.
+    #[tokio::test]
+    async fn the_forwarder_avoids_the_closed_ports() {
+        let mut held = Vec::new();
+        let mut avoid = Vec::new();
+        for _ in 0..5 {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            avoid.push(l.local_addr().expect("addr").port());
+            held.push(l);
+        }
+        // Freed, so the OS may offer them again.
+        drop(held);
+        for _ in 0..20 {
+            let l = bind_loopback(&avoid).await.expect("bind");
+            assert!(!avoid.contains(&l.local_addr().expect("addr").port()));
+        }
+        assert!(bind_loopback(&[]).await.is_ok());
+    }
+
     #[derive(Default)]
     struct Seen {
         requests: Vec<(String, HeaderMap)>,
@@ -304,7 +344,7 @@ mod tests {
             turn_id: Some(turn),
             turn_expected: false,
         });
-        let addr = start(rx).await.unwrap();
+        let addr = start(rx, &[]).await.unwrap();
         let c = client();
         let res = c
             .post(format!("http://{addr}/v1/messages?beta=true"))
@@ -358,7 +398,9 @@ mod tests {
             turn_id: None,
             turn_expected: false,
         });
-        let addr = start_with(rx, Duration::from_secs(5), TURN_WAIT).await.unwrap();
+        let addr = start_with(rx, Duration::from_secs(5), TURN_WAIT, &[])
+            .await
+            .unwrap();
         let c = client();
         let call = tokio::spawn({
             let c = c.clone();
@@ -379,7 +421,7 @@ mod tests {
 
         // No fresh token: the 401 is passed on after the wait.
         tx.send_modify(|t| t.proxy_token = Some(Secret::new("nanode-dummy-proxy-bad")));
-        let addr = start_with(tx.subscribe(), Duration::from_millis(200), TURN_WAIT)
+        let addr = start_with(tx.subscribe(), Duration::from_millis(200), TURN_WAIT, &[])
             .await
             .unwrap();
         let res = c
@@ -424,7 +466,9 @@ mod tests {
             turn_id: None,
             turn_expected: true,
         });
-        let addr = start_with(rx, TOKEN_WAIT, Duration::from_secs(10)).await.unwrap();
+        let addr = start_with(rx, TOKEN_WAIT, Duration::from_secs(10), &[])
+            .await
+            .unwrap();
         let c = client();
 
         // A prompt was handed over and `agent_start` not read yet: the call
@@ -492,7 +536,7 @@ mod tests {
             turn_expected: true,
         });
         let bound = Duration::from_millis(500);
-        let addr = start_with(rx, TOKEN_WAIT, bound).await.unwrap();
+        let addr = start_with(rx, TOKEN_WAIT, bound, &[]).await.unwrap();
         let (status, took) = timed_call(&client(), addr).await;
         assert_eq!(status, 200);
         assert!(took >= bound, "held for the bound: {took:?}");
