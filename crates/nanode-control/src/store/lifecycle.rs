@@ -443,10 +443,12 @@ impl Store {
     /// Re-drive a thread whose daemon is lost: from one of `from` into
     /// `waking` with a new generation that restores the latest capsule
     /// (data-model.md, Rules). The thread was already counted as awake, so
-    /// no slot is taken. `None` when it was not in `from`.
+    /// no slot is taken. `None` when it was not in `from` or no longer at
+    /// `generation`, the one the caller saw lost.
     pub async fn redrive_lost(
         &self,
         thread_id: Uuid,
+        generation: i64,
         from: &[&str],
         detail: String,
         deadline: Duration,
@@ -454,6 +456,14 @@ impl Store {
         size: &str,
     ) -> StoreResult<Option<WakeStep>> {
         let mut tx = self.pool.begin().await?;
+        let current: Option<i64> =
+            sqlx::query_scalar("SELECT generation FROM threads WHERE id = $1 FOR UPDATE")
+                .bind(thread_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if current != Some(generation) {
+            return Ok(None);
+        }
         let mut committed = Committed::none();
         let waking = Move::new(from, ThreadState::Waking, ThreadStateReason::Error)
             .deadline(deadline)
@@ -461,10 +471,6 @@ impl Store {
         if !cas_state(&mut tx, thread_id, &waking, &mut committed).await? {
             return Ok(None);
         }
-        let generation: i64 = sqlx::query_scalar("SELECT generation FROM threads WHERE id = $1")
-            .bind(thread_id)
-            .fetch_one(&mut *tx)
-            .await?;
         let Some(mut step) =
             new_generation(&mut tx, thread_id, generation, deadline, (provider, size), None).await?
         else {

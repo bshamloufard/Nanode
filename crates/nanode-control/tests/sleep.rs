@@ -912,3 +912,23 @@ async fn build_refuses_a_size_the_provider_does_not_have() {
         "{message}"
     );
 }
+
+#[tokio::test]
+async fn two_reports_of_the_same_lost_daemon_make_one_machine() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    let (thread, _d, _, _) = idle_thread(&app, &token).await;
+    let seen = row(&app, thread).await.generation;
+
+    // Two ticks (or two processes) saw the same daemon gone at `seen`.
+    app.core.daemon_lost(thread, seen).await.unwrap();
+    app.core.daemon_lost(thread, seen).await.unwrap();
+    eventually("the new machine is made", || async {
+        app.provider.total_creates() == 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(app.provider.total_creates(), 2);
+    assert_eq!(row(&app, thread).await.generation, seen + 1);
+}

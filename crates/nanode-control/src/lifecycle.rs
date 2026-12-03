@@ -494,10 +494,15 @@ impl Core {
     /// generation, and restore the latest capsule into a new machine (a
     /// fresh one when there is none). The old machine is destroyed before
     /// the new one is made. `failed` only after the allowed attempts.
-    pub async fn daemon_lost(&self, thread_id: Uuid) -> StoreResult<()> {
+    /// `generation` is the one the caller saw lost: nothing happens once
+    /// the thread has moved past it (another caller re-drove it already).
+    pub async fn daemon_lost(&self, thread_id: Uuid, generation: i64) -> StoreResult<()> {
         let Some(thread) = self.store.thread(thread_id).await? else {
             return Ok(());
         };
+        if thread.generation != generation {
+            return Ok(());
+        }
         let state = thread.state();
         if !matches!(
             state,
@@ -532,6 +537,7 @@ impl Core {
                 let step = store
                     .redrive_lost(
                         thread_id,
+                        generation,
                         &["active", "pausing"],
                         detail,
                         deadline,
@@ -1019,7 +1025,7 @@ impl Core {
                 continue;
             }
             tracing::warn!(thread_id = %thread.id, "daemon lost");
-            self.daemon_lost(thread.id).await?;
+            self.daemon_lost(thread.id, thread.generation).await?;
         }
         // 4. Idle `active` threads, and those woken for `capsule_stale`.
         for thread in self.store.threads_to_pause().await? {
@@ -1051,7 +1057,7 @@ impl Core {
             let grace = chrono::Duration::from_std(self.tunables.abort_grace).unwrap_or_default();
             if now - asked > grace {
                 tracing::warn!(thread_id = %thread.id, %turn_id, "turn still open after abort; daemon lost");
-                self.daemon_lost(thread.id).await?;
+                self.daemon_lost(thread.id, thread.generation).await?;
             }
             return Ok(());
         }
