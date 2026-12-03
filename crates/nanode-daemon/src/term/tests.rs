@@ -120,3 +120,107 @@ async fn a_new_terminal_gets_what_the_environment_function_gives_then() {
     terms.shutdown().await;
     assert!(terms.list().is_empty());
 }
+
+// ---- The shared shell, through `run` ----------------------------------------
+
+/// The agent user for a test's shells: `nobody` when the tests run as root
+/// (no shell here runs as root), nobody else otherwise; `Err` with a skip
+/// message when there is no `nobody`.
+fn test_user(test: &str) -> Result<Option<crate::users::AgentUser>, String> {
+    if !nix::unistd::Uid::effective().is_root() {
+        return Ok(None);
+    }
+    match nix::unistd::User::from_name("nobody") {
+        Ok(Some(u)) => Ok(Some(crate::users::AgentUser {
+            name: u.name,
+            uid: u.uid.as_raw(),
+            gid: u.gid.as_raw(),
+            home: None,
+        })),
+        _ => Err(format!("SKIPPED {test}: no user nobody")),
+    }
+}
+
+/// Terminals in a directory of their own, for the agent's commands.
+fn agent_terminals(test: &str) -> Option<(tempfile::TempDir, Terminals)> {
+    use std::os::unix::fs::PermissionsExt;
+    let user = match test_user(test) {
+        Ok(user) => user,
+        Err(skip) => {
+            eprintln!("{skip}");
+            return None;
+        }
+    };
+    let dir = tempfile::tempdir().expect("tmp");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).expect("mode");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(home.join("run")).expect("run");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace");
+    std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o777)).expect("mode");
+    let terms = Terminals::new(
+        Runner::new(user),
+        &home,
+        workspace.clone(),
+        Arc::new(Vec::new),
+        BUSY_WAIT,
+    );
+    terms.set_base(
+        workspace,
+        vec![
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            ("LC_ALL".to_owned(), "C".to_owned()),
+        ],
+    );
+    Some((dir, terms))
+}
+
+/// Runs `command` as `bash.run` would; fails the test when it takes more
+/// than a minute.
+async fn run(terms: &Terminals, command: &str, timeout_secs: Option<f64>) -> agent::RunResult {
+    let (deltas, _seen) = mpsc::unbounded_channel();
+    let (_cancel, cancel) = tokio::sync::watch::channel(false);
+    let params = agent::RunParams {
+        command: command.to_owned(),
+        timeout_secs,
+    };
+    tokio::time::timeout(Duration::from_secs(60), terms.run(params, deltas, cancel))
+        .await
+        .unwrap_or_else(|_| panic!("{command:?} did not end"))
+        .unwrap_or_else(|e| panic!("{command:?}: {e:?}"))
+}
+
+/// The live processes whose command line holds `needle`.
+fn running(needle: &str) -> Vec<i32> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|p| p.parse::<i32>().ok()) else {
+            continue;
+        };
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+        if cmdline.contains(needle) && procs::stat(pid).is_some_and(|p| p.state != 'Z') {
+            found.push(pid);
+        }
+    }
+    found
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timeout_stops_a_pipeline_whose_first_process_has_exited() {
+    let Some((_dir, terms)) = agent_terminals("a_timeout_stops_a_pipeline_whose_first_process_has_exited")
+    else {
+        return;
+    };
+    assert_eq!(run(&terms, "KEPT=yes", None).await.exit_code, 0);
+    // With job control on (as for the user's own commands), the pipeline
+    // is a group of its own whose leader, `echo`, is gone at once.
+    let r = run(&terms, "set -m; echo x | sleep 4170041", Some(1.0)).await;
+    assert!(r.timed_out, "{r:?}");
+    assert!(!r.state_lost, "the interrupt reached the pipeline: {r:?}");
+    assert!(running("sleep 4170041").is_empty());
+    let r = run(&terms, "echo $KEPT", None).await;
+    assert_eq!(r.output, "yes\n");
+    assert!(!r.state_lost);
+    terms.shutdown().await;
+}

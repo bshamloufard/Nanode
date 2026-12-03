@@ -239,10 +239,14 @@ pub fn end_left(text: &str, key: &str) -> bool {
 /// Sends `signal` to the foreground process group of `shell`'s terminal.
 /// Returns that group.
 pub fn signal_foreground(shell: i32, signal: Signal) -> Option<i32> {
-    let p = stat(shell)?;
-    // Only a group of the shell's own session: the terminal is its.
-    let group = stat(p.tpgid).filter(|g| g.sid == shell).map(|g| g.pgrp)?;
+    let group = stat(shell)?.tpgid;
     if group <= 1 {
+        return None;
+    }
+    // Only a group of the shell's own session: the terminal is its. The
+    // group's members are looked for, not its leader, which may have
+    // exited while the rest runs (the first process of a pipeline).
+    if !all().iter().any(|p| p.pgrp == group && p.sid == shell) {
         return None;
     }
     let _ = killpg(Pid::from_raw(group), signal);
