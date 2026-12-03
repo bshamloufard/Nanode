@@ -340,6 +340,9 @@ struct Inner {
     restore_dones: Vec<RestoreDone>,
     /// What `secrets.list` answers: the secrets, or a failure.
     secrets: Option<Vec<(String, String)>>,
+    /// While set, answers to `secrets.list` are kept here, made with the
+    /// secrets of the moment the request came, instead of sent.
+    held_secrets: Option<Vec<Res>>,
     /// Terminal output frames: `(connection, number, bytes)`.
     frames: Vec<(usize, u32, Vec<u8>)>,
 }
@@ -400,6 +403,7 @@ impl Cp {
                 store: Store::default(),
                 restore_dones: Vec::new(),
                 secrets: Some(Vec::new()),
+                held_secrets: None,
                 frames: Vec::new(),
             })),
             reading: Arc::new(tokio::sync::watch::channel(true).0),
@@ -644,6 +648,21 @@ impl Cp {
                 .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
                 .collect()
         });
+    }
+
+    /// Keeps the answers to `secrets.list` from now on, until
+    /// [`Cp::release_secrets`].
+    pub fn hold_secrets(&self) {
+        lock(&self.inner).held_secrets.get_or_insert_with(Vec::new);
+    }
+
+    /// Sends the answers kept since [`Cp::hold_secrets`], and answers at
+    /// once again.
+    pub fn release_secrets(&self) {
+        let held = lock(&self.inner).held_secrets.take().unwrap_or_default();
+        for res in held {
+            self.send(ControlToDaemon::Res(res));
+        }
     }
 
     /// Sends `secrets.changed`.
@@ -1103,8 +1122,14 @@ async fn serve(cp: Cp, socket: WebSocket, bearer: String) {
                     },
                     _ => Res::done(req.id),
                 };
+                let held = matches!(req.call, DaemonCall::SecretsList(_)) && inner.held_secrets.is_some();
                 inner.requests.push(req);
-                let _ = tx.send(Out::Msg(Box::new(ControlToDaemon::Res(answer))));
+                match inner.held_secrets.as_mut().filter(|_| held) {
+                    Some(kept) => kept.push(answer),
+                    None => {
+                        let _ = tx.send(Out::Msg(Box::new(ControlToDaemon::Res(answer))));
+                    }
+                }
             }
             DaemonToControl::RestoreDone(done) => inner.restore_dones.push(done),
             DaemonToControl::Hello(_) | DaemonToControl::Unknown { .. } => {

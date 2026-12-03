@@ -235,6 +235,36 @@ async fn a_failed_secrets_list_starts_the_harness_without_secrets_and_says_so_on
     assert_eq!(notices.len(), 1, "{notices:?}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_while_a_request_is_out_asks_again_once_it_is_answered() {
+    let pi = pi_or_skip!("a_change_while_a_request_is_out_asks_again_once_it_is_answered");
+    let s = start(pi, Some(&[("APP_TOKEN", APP_VALUE)])).await;
+    // A change; its request is left unanswered.
+    s.cp.hold_secrets();
+    s.cp.secrets_changed();
+    s.cp.wait_request("secrets.list", 1).await;
+    // Another change while that one is out: no request yet, one after its
+    // answer, since the answer may hold the old values.
+    s.cp.set_secrets(Some(&[("APP_TOKEN", NEW_APP_VALUE)]));
+    s.cp.secrets_changed();
+    s.cp.release_secrets();
+    s.cp.wait_request("secrets.list", 2).await;
+    assert_eq!(
+        s.cp.requests()
+            .iter()
+            .filter(|r| r.call.tag() == "secrets.list")
+            .count(),
+        3
+    );
+    // The new value is in effect: scrubbed from what the agent prints.
+    let (output, streamed) = run(&s.cp, 1, &format!("echo {NEW_APP_VALUE}")).await;
+    assert!(output.contains("[redacted:APP_TOKEN]"), "{output}");
+    assert!(!streamed.contains(NEW_APP_VALUE), "{streamed}");
+    // And later changes are still asked for.
+    s.cp.secrets_changed();
+    s.cp.wait_request("secrets.list", 3).await;
+}
+
 /// The notices that secrets could not be fetched. (A daemon whose agent
 /// runs as root says so in a notice of its own.)
 fn secrets_notices(cp: &Cp) -> Vec<Value> {
