@@ -57,6 +57,54 @@ pub fn dollars(micros: i64) -> String {
     format!("${:.4}", micros as f64 / 1_000_000.0)
 }
 
+/// What `nanode threads` shows in the state column: `waiting` for a
+/// thread queued for a machine (client-protocol.md, `waiting_for_slot`),
+/// else its state.
+pub fn state_label(thread: &nanode_proto::client::Thread) -> &str {
+    if thread.waiting_for_slot {
+        "waiting"
+    } else {
+        thread.state.as_str()
+    }
+}
+
+/// One `Usage` object on one line.
+fn usage_line(u: &Value) -> String {
+    let n = |k: &str| u[k].as_u64().unwrap_or(0);
+    let money = |k: &str| dollars(u[k].as_i64().unwrap_or(0));
+    format!(
+        "{} in, {} out, {} cache read, {} cache write tokens in {} model calls ({}); \
+         sandbox {} s ({}); stored {} bytes",
+        n("input_tokens"),
+        n("output_tokens"),
+        n("cache_read_tokens"),
+        n("cache_write_tokens"),
+        n("model_calls"),
+        money("model_cost_usd_micros"),
+        n("sandbox_secs"),
+        money("sandbox_cost_usd_micros"),
+        n("stored_bytes"),
+    )
+}
+
+/// What `nanode usage` prints for people: a thread's `Usage` on one line,
+/// or the account's total and then one line per thread.
+pub fn usage_report(v: &Value) -> String {
+    let Some(threads) = v["threads"].as_array() else {
+        return usage_line(v);
+    };
+    let mut lines = vec![format!("total: {}", usage_line(&v["total"]))];
+    for t in threads {
+        lines.push(format!(
+            "{} {}: {}",
+            t["thread_id"].as_str().unwrap_or(""),
+            t["title"].as_str().unwrap_or(""),
+            usage_line(&t["usage"])
+        ));
+    }
+    lines.join("\n")
+}
+
 impl Printer {
     /// A printer for people, or for programs with `json`.
     pub fn new(json: bool) -> Self {
@@ -287,5 +335,61 @@ impl Handler for Printer {
         if !self.json && *outcome == DeltaOutcome::Appended {
             self.write_stream(&delta.item_id, &delta.kind, &delta.text);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn usage(input: u64, sandbox_secs: u64) -> Value {
+        json!({"input_tokens": input, "output_tokens": 2, "cache_read_tokens": 3, "cache_write_tokens": 4,
+               "model_calls": 1, "model_cost_usd_micros": 1500, "sandbox_secs": sandbox_secs,
+               "sandbox_cost_usd_micros": 250, "stored_bytes": 4096})
+    }
+
+    fn thread(state: &str, waiting: bool) -> nanode_proto::client::Thread {
+        serde_json::from_value(json!({
+            "id": "0193a3c2-1f6e-7a4b-9c1d-2e3f4a5b6c7d", "title": "t", "model": "m", "state": state,
+            "rev": 1, "last_seq": 1, "last_read_seq": 1,
+            "last_activity_at": "2026-12-03T01:02:03.123Z", "created_at": "2026-12-03T01:02:03.123Z",
+            "archived": false, "waiting_for_slot": waiting, "usage": usage(0, 0)
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_waiting_thread_shows_as_waiting() {
+        assert_eq!(state_label(&thread("cold", true)), "waiting");
+        assert_eq!(state_label(&thread("warm", true)), "waiting");
+        assert_eq!(state_label(&thread("cold", false)), "cold");
+        assert_eq!(state_label(&thread("active", false)), "active");
+    }
+
+    #[test]
+    fn usage_prints_a_thread_on_one_line_and_the_account_by_thread() {
+        assert_eq!(
+            usage_report(&usage(10, 7)),
+            "10 in, 2 out, 3 cache read, 4 cache write tokens in 1 model calls ($0.0015); \
+             sandbox 7 s ($0.0003); stored 4096 bytes"
+        );
+        let report = json!({
+            "total": usage(30, 9),
+            "threads": [
+                {"thread_id": "a", "title": "First", "usage": usage(10, 7)},
+                {"thread_id": "b", "title": "Second", "usage": usage(20, 2)},
+            ]
+        });
+        let text = usage_report(&report);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].starts_with("total: 30 in,"), "{lines:?}");
+        assert!(lines[1].starts_with("a First: 10 in,"), "{lines:?}");
+        assert!(
+            lines[2].starts_with("b Second: 20 in,") && lines[2].contains("sandbox 2 s"),
+            "{lines:?}"
+        );
     }
 }

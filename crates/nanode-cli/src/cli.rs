@@ -125,10 +125,19 @@ pub enum Command {
         #[arg(long)]
         limit: Option<u32>,
     },
-    /// Usage of one thread, or of the account.
+    /// Usage of the account, by thread, or of one thread. `--from` and
+    /// `--to` bound the account's period: RFC 3339 times or dates (UTC
+    /// midnight), `from` inclusive, `to` exclusive.
     Usage {
-        /// The thread.
+        /// Only this thread (its whole life; no period).
+        #[arg(long, conflicts_with_all = ["from", "to"])]
         thread: Option<Uuid>,
+        /// The start of the period.
+        #[arg(long, value_parser = parse_time)]
+        from: Option<String>,
+        /// The end of the period.
+        #[arg(long, value_parser = parse_time)]
+        to: Option<String>,
     },
     /// Show or change settings: `settings`, `settings get`, `settings set
     /// <key> <value>` (`notify.turn_done false` for a notify flag).
@@ -343,22 +352,18 @@ async fn dispatch(args: Args) -> anyhow::Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Usage { thread } => {
+        Command::Usage { thread, from, to } => {
             let value = match thread {
                 Some(t) => ctx.api.get_value(&format!("/v1/threads/{t}/usage"), &[]).await?,
-                None => ctx.api.get_value("/v1/usage", &[]).await?,
+                None => {
+                    let query: Vec<(&str, String)> = [("from", from), ("to", to)]
+                        .into_iter()
+                        .filter_map(|(k, v)| v.map(|v| (k, v)))
+                        .collect();
+                    ctx.api.get_value("/v1/usage", &query).await?
+                }
             };
-            ctx.print(&value, |v| {
-                let u = if v["total"].is_object() { &v["total"] } else { v };
-                format!(
-                    "{} in, {} out tokens, {} model calls, model {}, sandbox {} s",
-                    u["input_tokens"],
-                    u["output_tokens"],
-                    u["model_calls"],
-                    output::dollars(u["model_cost_usd_micros"].as_i64().unwrap_or(0)),
-                    u["sandbox_secs"]
-                )
-            });
+            ctx.print(&value, output::usage_report);
             Ok(ExitCode::SUCCESS)
         }
         Command::Settings { action, key, value } => settings_command(&ctx, action, key, value).await,
@@ -433,11 +438,22 @@ async fn threads(ctx: &Ctx, all: bool) -> anyhow::Result<ExitCode> {
         line(&format!(
             "{unread} {} {:<8} {}{repo}",
             t.id,
-            t.state.as_str(),
+            output::state_label(t),
             t.title
         ));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// A time for `--from` and `--to`: RFC 3339, or a date meaning its
+/// midnight in UTC. Given to the server in RFC 3339.
+fn parse_time(raw: &str) -> Result<String, String> {
+    if let Ok(t) = chrono::DateTime::parse_from_rfc3339(raw) {
+        return Ok(t.with_timezone(&chrono::Utc).to_rfc3339());
+    }
+    chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        .map(|d| d.and_time(chrono::NaiveTime::MIN).and_utc().to_rfc3339())
+        .map_err(|_| format!("{raw:?} is neither an RFC 3339 time nor a date (YYYY-MM-DD)"))
 }
 
 /// A created thread and the `client_msg_id` of its first message, if any.
@@ -597,4 +613,36 @@ async fn settings_command(
 
 fn setting_at(settings: &Value, key: &str) -> Option<Value> {
     key.split('.').try_fold(settings, |v, part| v.get(part)).cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::*;
+
+    #[test]
+    fn usage_times_are_rfc_3339_or_dates() {
+        assert_eq!(
+            parse_time("2026-12-03T01:02:03.5+01:00").as_deref(),
+            Ok("2026-12-03T00:02:03.500+00:00")
+        );
+        assert_eq!(
+            parse_time("2026-12-01").as_deref(),
+            Ok("2026-12-01T00:00:00+00:00")
+        );
+        assert!(parse_time("yesterday").is_err());
+    }
+
+    #[test]
+    fn a_thread_s_usage_has_no_period() {
+        let thread = "0193a3c2-1f6e-7a4b-9c1d-2e3f4a5b6c7d";
+        assert!(Args::try_parse_from(["nanode", "usage", "--thread", thread]).is_ok());
+        assert!(
+            Args::try_parse_from(["nanode", "usage", "--from", "2026-12-01", "--to", "2026-12-02"]).is_ok()
+        );
+        assert!(
+            Args::try_parse_from(["nanode", "usage", "--thread", thread, "--from", "2026-12-01"]).is_err()
+        );
+    }
 }
