@@ -27,6 +27,7 @@ use sqlx::{Postgres, Row as _, Transaction};
 use uuid::Uuid;
 
 use super::events::{NewEvent, append_into};
+use super::usage::{capsule_bytes, lock_thread_owner, record_storage};
 use super::{Committed, Store, StoreError, StoreResult};
 
 /// The two keys of a thread's capsule lock. The two-key form of
@@ -357,6 +358,9 @@ impl CapsuleTx {
             .iter()
             .map(|(_, n)| to_i64(*n))
             .collect::<StoreResult<_>>()?;
+        // The storage meter writes a ledger row below: the user's row is
+        // taken before any of the thread's.
+        let metered = lock_thread_owner(&mut self.tx, thread_id).await?;
 
         // Bytes uploaded for this capsule: blobs no earlier commit recorded.
         let known: HashMap<String, Option<i64>> =
@@ -422,7 +426,12 @@ impl CapsuleTx {
         )?;
         let mut committed = Committed::none();
         append_into(&mut self.tx, thread_id, &event, &mut committed).await?;
-        // Seat (phase 4): the `storage` usage meter is written here.
+        if metered {
+            let bytes = capsule_bytes(&mut self.tx, thread_id).await?;
+            if let Some(thread) = record_storage(&mut self.tx, thread_id, bytes, None).await? {
+                committed.thread = Some(thread);
+            }
+        }
 
         let dropped = self.retain(record.keep).await?;
         Ok(CapsuleRecorded { committed, dropped })
@@ -495,8 +504,10 @@ impl CapsuleTx {
         Ok(marked)
     }
 
-    /// Delete the rows of marked blobs whose objects are gone.
+    /// Delete the rows of marked blobs whose objects are gone, and write the
+    /// storage meter's row for what the thread holds now.
     pub async fn delete_blob_rows(&mut self, digests: &[String]) -> StoreResult<u64> {
+        let metered = lock_thread_owner(&mut self.tx, self.thread_id).await?;
         let n = sqlx::query(
             "DELETE FROM capsule_blobs
              WHERE thread_id = $1 AND sha256 = ANY($2) AND deleting_since IS NOT NULL",
@@ -508,6 +519,10 @@ impl CapsuleTx {
         .rows_affected();
         if n > 0 {
             self.bump_sweeps().await?;
+            if metered {
+                let bytes = capsule_bytes(&mut self.tx, self.thread_id).await?;
+                record_storage(&mut self.tx, self.thread_id, bytes, None).await?;
+            }
         }
         Ok(n)
     }

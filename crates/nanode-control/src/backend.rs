@@ -2,6 +2,7 @@
 //! the database.
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::core::Core;
@@ -20,6 +21,97 @@ impl StoreBackend {
     pub fn new(core: Core) -> Self {
         Self { core }
     }
+
+    /// The budget check before a model call, as at `now` (data-model.md,
+    /// Usage): the thread's model and sandbox cost against
+    /// `thread_budget_usd_micros`, and the user's model, sandbox and storage
+    /// cost in the calendar month (UTC) of `now` against
+    /// `monthly_budget_usd_micros`; 0 is no budget. Settings are read on
+    /// every call, so a raised budget counts at once. Over budget, the
+    /// thread posts one `budget_exceeded` notice per budget period: per
+    /// thread budget amount, and per month and amount.
+    pub async fn check_budget_at(&self, grant: &ThreadGrant, now: DateTime<Utc>) -> Result<(), GateError> {
+        let store = &self.core.store;
+        let settings = store.settings(grant.user_id).await.map_err(unavailable)?;
+        let Some(settings) = settings else {
+            return Ok(());
+        };
+        let mut spent_budget = None;
+        let limit = settings.thread_budget_usd_micros;
+        if limit > 0 {
+            let spent = store
+                .thread(grant.thread_id)
+                .await
+                .map_err(unavailable)?
+                .map_or(0, |t| t.model_cost_usd_micros + t.sandbox_cost_usd_micros);
+            if spent >= limit {
+                spent_budget = Some(Spent::Thread { limit });
+            }
+        }
+        let limit = settings.monthly_budget_usd_micros;
+        if spent_budget.is_none() && limit > 0 {
+            let spent = store
+                .month_spend_at(grant.user_id, now)
+                .await
+                .map_err(unavailable)?;
+            if spent >= limit {
+                spent_budget = Some(Spent::Month { limit, now });
+            }
+        }
+        let Some(budget) = spent_budget else {
+            return Ok(());
+        };
+        let (period, message) = (budget.period(), budget.message());
+        let thread_id = grant.thread_id;
+        let posted = self
+            .core
+            .commit_events(thread_id, move |store| async move {
+                store.post_budget_notice(thread_id, &period, &message).await
+            })
+            .await;
+        if let Err(e) = posted {
+            tracing::warn!(%thread_id, error = %e, "posting the budget notice failed");
+        }
+        Err(GateError::BudgetExceeded)
+    }
+}
+
+/// A budget found spent.
+enum Spent {
+    /// The thread's own.
+    Thread { limit: i64 },
+    /// The user's for the month holding `now`.
+    Month { limit: i64, now: DateTime<Utc> },
+}
+
+impl Spent {
+    /// The period the notice is posted once for.
+    fn period(&self) -> String {
+        match self {
+            Self::Thread { limit } => format!("thread:{limit}"),
+            Self::Month { limit, now } => format!("month:{}:{limit}", now.format("%Y-%m")),
+        }
+    }
+
+    fn message(&self) -> String {
+        match self {
+            Self::Thread { limit } => format!(
+                "This thread's budget of {} is spent. Raise it in settings to carry on.",
+                dollars(*limit)
+            ),
+            Self::Month { limit, now } => format!(
+                "Your monthly budget of {} for {} is spent. Raise it in settings to carry on.",
+                dollars(*limit),
+                now.format("%B %Y")
+            ),
+        }
+    }
+}
+
+/// Micro-dollars as dollars and cents, rounded up to the cent (`$1.50`).
+fn dollars(micros: i64) -> String {
+    let cents = (micros.max(0) + 9_999) / 10_000;
+    format!("${}.{:02}", cents / 100, cents % 100)
 }
 
 fn unavailable(e: StoreError) -> GateError {
@@ -55,29 +147,7 @@ impl ProxyBackend for StoreBackend {
     }
 
     async fn check_budget(&self, grant: &ThreadGrant) -> Result<(), GateError> {
-        let store = &self.core.store;
-        let settings = store.settings(grant.user_id).await.map_err(unavailable)?;
-        let Some(settings) = settings else {
-            return Ok(());
-        };
-        if settings.thread_budget_usd_micros > 0 {
-            let spent = store
-                .thread(grant.thread_id)
-                .await
-                .map_err(unavailable)?
-                .map_or(0, |t| t.model_cost_usd_micros + t.sandbox_cost_usd_micros);
-            if spent >= settings.thread_budget_usd_micros {
-                return Err(GateError::BudgetExceeded);
-            }
-        }
-        if settings.monthly_budget_usd_micros > 0 {
-            let spent = store.month_spend(grant.user_id).await.map_err(unavailable)?;
-            if spent >= settings.monthly_budget_usd_micros {
-                return Err(GateError::BudgetExceeded);
-            }
-        }
-        // Seat (phase 4): budget notices and pausing on a spent budget.
-        Ok(())
+        self.check_budget_at(grant, Utc::now()).await
     }
 
     async fn record_model_call(&self, call: ModelCall) -> Result<(), GateError> {
@@ -109,5 +179,35 @@ impl ProxyBackend for StoreBackend {
             .use_push_approval(thread_id, update)
             .await
             .map_err(unavailable)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budgets_read_in_dollars() {
+        assert_eq!(dollars(5_000_000), "$5.00");
+        assert_eq!(dollars(30_000), "$0.03");
+        assert_eq!(dollars(1), "$0.01");
+        assert_eq!(dollars(123_450_000), "$123.45");
+    }
+
+    #[test]
+    fn each_budget_has_its_own_period() {
+        let now = DateTime::parse_from_rfc3339("2026-12-03T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(Spent::Thread { limit: 30_000 }.period(), "thread:30000");
+        assert_eq!(
+            Spent::Month { limit: 30_000, now }.period(),
+            "month:2026-12:30000"
+        );
+        assert!(
+            Spent::Month { limit: 30_000, now }
+                .message()
+                .contains("December 2026")
+        );
     }
 }

@@ -519,6 +519,12 @@ impl Capsules for CapsuleService {
             ))
             .into());
         }
+        // The storage meter's last row for the thread. A failure loses only
+        // the span since its previous row, so it does not hold up the
+        // deletion.
+        if let Err(e) = self.store.storage_cleared(thread.thread_id).await {
+            tracing::warn!(thread_id = %thread.thread_id, error = %e, "storage meter: recording the deletion failed");
+        }
         Ok(())
     }
 }

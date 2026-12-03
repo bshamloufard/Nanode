@@ -84,6 +84,8 @@ impl Committed {
 #[derive(Clone, Debug)]
 pub struct Store {
     pool: PgPool,
+    /// The rates the meters charge, and the periodic meter's clock.
+    meter: std::sync::Arc<crate::metering::Meter>,
 }
 
 /// The migrations in `supabase/migrations/`, embedded at build time.
@@ -109,9 +111,26 @@ pub fn pool_options(config: &Config) -> PgPoolOptions {
 }
 
 impl Store {
-    /// A store over an existing pool.
+    /// A store over an existing pool, metering at the built-in rates.
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            meter: std::sync::Arc::default(),
+        }
+    }
+
+    /// The same store, metering at `rates` (`NANODE_RATES_FILE`).
+    #[must_use]
+    pub fn with_rates(self, rates: crate::metering::RateTable) -> Self {
+        Self {
+            pool: self.pool,
+            meter: std::sync::Arc::new(crate::metering::Meter::new(rates)),
+        }
+    }
+
+    /// The meters' rates and clock.
+    pub fn meter(&self) -> &crate::metering::Meter {
+        &self.meter
     }
 
     /// The pool.

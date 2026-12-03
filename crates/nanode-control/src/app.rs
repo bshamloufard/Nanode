@@ -177,7 +177,9 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
             .await
             .context("connecting to Postgres")?,
     };
-    let store = Store::new(pool);
+    let rates =
+        crate::metering::RateTable::load(config.rates_path.as_deref()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let store = Store::new(pool).with_rates(rates);
     if deps.local_auth_schema {
         store
             .apply_local_auth()
