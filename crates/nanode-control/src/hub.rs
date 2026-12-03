@@ -518,6 +518,23 @@ impl Hub {
         ticket
     }
 
+    /// Whether the hub knows how far the thread's events were published.
+    /// It does not after it forgot the thread.
+    pub fn knows_published(&self, thread_id: Uuid) -> bool {
+        self.lock()
+            .threads
+            .get(&thread_id)
+            .is_some_and(|t| t.last_seq.is_some())
+    }
+
+    /// Record that every event up to `seq` was published. Only for a caller
+    /// holding the thread's commit lock.
+    pub fn seed_published(&self, thread_id: Uuid, seq: i64) {
+        let mut inner = self.lock();
+        let thread = inner.threads.entry(thread_id).or_default();
+        thread.last_seq = Some(thread.last_seq.map_or(seq, |s| s.max(seq)));
+    }
+
     /// Queue `baseline` for a subscription still opening. Kept in the hub so
     /// that nothing for the thread can overtake it.
     pub fn send_baseline(&self, sink: &ClientSink, thread: Thread) {

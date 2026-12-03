@@ -530,6 +530,68 @@ async fn subscribing_during_appends_misses_nothing() {
     assert_eq!(messages, total as usize);
 }
 
+/// A thread the hub has forgotten: `caught_up` waits until a commit already
+/// in the database has been published.
+#[tokio::test]
+async fn caught_up_waits_for_a_commit_not_yet_published() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    // Nobody watches the thread, so the hub forgets it.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (release, gate) = tokio::sync::oneshot::channel::<()>();
+    let core = app.core.clone();
+    let commit = tokio::spawn(async move {
+        core.commit_events(thread, move |store| async move {
+            let notice = EventData::Notice(Notice {
+                level: NoticeLevel::Info,
+                code: "extension_notify".into(),
+                message: "n".to_owned(),
+            });
+            let committed = store
+                .append_control(thread, &[NewEvent::control(None, &notice).unwrap()])
+                .await?;
+            // In the database, not yet published.
+            let _ = gate.await;
+            Ok(committed)
+        })
+        .await
+        .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut c = ClientConn::open(&app, &token).await;
+    c.send(&ClientOp::Subscribe(Subscribe {
+        thread_id: thread,
+        after_seq: Some(0),
+    }))
+    .await;
+    let early = tokio::time::timeout(Duration::from_millis(400), async {
+        loop {
+            if let ServerMsg::CaughtUp(cu) = c.recv_skip_patches().await {
+                return cu.seq;
+            }
+        }
+    })
+    .await;
+    assert!(
+        early.is_err(),
+        "caught_up at {early:?} before the commit was published"
+    );
+    release.send(()).unwrap();
+    let last = commit.await.unwrap().events[0].seq;
+    let mut seen = Vec::new();
+    let caught_up = loop {
+        match c.recv_skip_patches().await {
+            ServerMsg::Event(e) => seen.push(e.event.seq),
+            ServerMsg::CaughtUp(cu) => break cu.seq,
+            _ => {}
+        }
+    };
+    assert_eq!(caught_up, last);
+    assert_eq!(seen, (1..=last).collect::<Vec<_>>());
+}
+
 #[tokio::test]
 async fn more_than_2000_missing_events_get_resync() {
     let db = need_db!();

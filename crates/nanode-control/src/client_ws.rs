@@ -313,6 +313,18 @@ impl Conn {
         }
         let ticket = core.hub.subscribe_begin(thread_id, &self.sink);
         let result = async {
+            if !core.hub.knows_published(thread_id) {
+                // Read the last seq under the thread's commit lock, where
+                // every commit before it has been published.
+                let hub = core.hub.clone();
+                core.commit(thread_id, move |store| async move {
+                    if let Some(t) = store.thread(thread_id).await? {
+                        hub.seed_published(thread_id, t.last_seq);
+                    }
+                    Ok(((), crate::store::Committed::none()))
+                })
+                .await?;
+            }
             let thread = core
                 .store
                 .user_thread(self.user_id, thread_id)
