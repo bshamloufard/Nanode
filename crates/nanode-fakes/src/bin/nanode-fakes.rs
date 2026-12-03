@@ -1,4 +1,5 @@
-//! Serves the fake Anthropic API, Supabase Auth and GitHub for manual runs,
+//! Serves the fake Anthropic API, Supabase Auth, Supabase Storage's S3
+//! endpoint and GitHub for manual runs,
 //! and prints the environment that points a control plane at them:
 //!
 //! ```text
@@ -17,6 +18,7 @@ use anyhow::{Context, bail};
 use clap::Parser;
 use nanode_fakes::anthropic::{FakeAnthropic, FakeAnthropicConfig};
 use nanode_fakes::github::{FakeGitHub, FakeGitHubConfig};
+use nanode_fakes::s3::{FakeS3, FakeS3Config};
 use nanode_fakes::supabase_auth::{FakeSupabaseAuth, FakeSupabaseAuthConfig};
 
 /// Fakes of the vendors a Nanode control plane talks to.
@@ -38,6 +40,15 @@ struct Args {
     /// Port of GitHub's git endpoint.
     #[arg(long, default_value_t = 0)]
     github_git_port: u16,
+    /// Port of the S3 endpoint (served under `/storage/v1/s3`).
+    #[arg(long, default_value_t = 0)]
+    s3_port: u16,
+    /// The S3 bucket.
+    #[arg(long, default_value = "nanode-capsules")]
+    s3_bucket: String,
+    /// The largest object the S3 endpoint stores, in bytes.
+    #[arg(long, default_value_t = 52_428_800)]
+    s3_max_object_bytes: u64,
     /// The model API key to accept; generated when absent.
     #[arg(long, env = "NANODE_FAKES_ANTHROPIC_API_KEY")]
     anthropic_api_key: Option<String>,
@@ -82,6 +93,14 @@ async fn main() -> anyhow::Result<()> {
     })
     .await
     .context("starting the fake GitHub")?;
+    let s3 = FakeS3::start(FakeS3Config {
+        addr: at(args.s3_port),
+        bucket: args.s3_bucket.clone(),
+        max_object_bytes: args.s3_max_object_bytes,
+        ..FakeS3Config::default()
+    })
+    .await
+    .context("starting the fake S3")?;
 
     let mut user_ids = Vec::new();
     for u in &args.users {
@@ -140,6 +159,11 @@ async fn main() -> anyhow::Result<()> {
         ("GITHUB_APP_CLIENT_ID", app.client_id.clone()),
         ("GITHUB_APP_SLUG", app.slug.clone()),
         ("GITHUB_APP_PRIVATE_KEY", app.private_key_pem.replace('\n', "\\n")),
+        ("S3_ENDPOINT", trim(s3.endpoint())),
+        ("S3_REGION", s3.region().to_owned()),
+        ("S3_BUCKET", s3.bucket().to_owned()),
+        ("S3_ACCESS_KEY_ID", s3.access_key_id().to_owned()),
+        ("S3_SECRET_ACCESS_KEY", s3.secret_access_key().to_owned()),
         // Not read by the control plane: what a dev setup needs to link a
         // user to an installation (`email:id,…` and `owner:id,…`).
         ("NANODE_FAKES_USERS", user_ids.join(",")),
@@ -158,5 +182,6 @@ async fn main() -> anyhow::Result<()> {
     anthropic.shutdown().await;
     auth.shutdown().await;
     github.shutdown().await;
+    s3.shutdown().await;
     Ok(())
 }

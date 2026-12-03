@@ -6,8 +6,7 @@
 //! against a scripted implementation of the trait; the real one is tested
 //! against a store in memory.
 //!
-//! Seat (phase 3, storage implementer): the real service, returned by
-//! [`service`].
+//! The real service, returned by [`service`], is in `capsule/service.rs`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +18,8 @@ use uuid::Uuid;
 use crate::core::Core;
 use crate::objects::{ObjectError, ObjectStore};
 use crate::store::{Committed, Store, StoreError};
+
+mod service;
 
 /// The thread a capsule call is about. Both ids come from the database row
 /// behind the caller's token, never from a daemon's message.
@@ -206,47 +207,10 @@ pub async fn commit_and_publish(
 }
 
 /// The real service over this database and bucket.
-///
-/// Seat (phase 3, storage implementer): return the real implementation.
 pub fn service(store: Store, objects: Arc<dyn ObjectStore>, limits: CapsuleLimits) -> Arc<dyn Capsules> {
-    let _ = (store, objects, limits);
-    Arc::new(NotBuilt)
-}
-
-/// Placeholder until the real service is joined: every call fails as if
-/// storage were not configured.
-struct NotBuilt;
-
-#[async_trait]
-impl Capsules for NotBuilt {
-    async fn begin(
-        &self,
-        _thread: CapsuleThread,
-        _request: CapsuleBegin,
-    ) -> Result<CapsuleBeginResult, CapsuleError> {
-        Err(ObjectError::NotConfigured.into())
-    }
-    async fn commit(
-        &self,
-        _thread: CapsuleThread,
-        _request: CapsuleCommit,
-    ) -> Result<CommitOutcome, CapsuleError> {
-        Err(ObjectError::NotConfigured.into())
-    }
-    async fn verify_latest(&self, _thread: CapsuleThread) -> Result<VerifyOutcome, CapsuleError> {
-        Err(ObjectError::NotConfigured.into())
-    }
-    async fn restore_plan(
-        &self,
-        _thread: CapsuleThread,
-        _n: Option<i64>,
-    ) -> Result<RestorePlan, CapsuleError> {
-        Err(ObjectError::NotConfigured.into())
-    }
-    async fn sweep_blobs(&self) -> Result<u64, CapsuleError> {
-        Err(ObjectError::NotConfigured.into())
-    }
-    async fn delete_all(&self, _thread: CapsuleThread) -> Result<(), CapsuleError> {
-        Err(ObjectError::NotConfigured.into())
-    }
+    Arc::new(service::CapsuleService {
+        store,
+        objects,
+        limits,
+    })
 }
