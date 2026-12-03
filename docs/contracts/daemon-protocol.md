@@ -376,9 +376,12 @@ in 60 seconds (300 for `capsule.write`) has failed.
   daemon's mark, in `seq` order, once per connection. The mark is
   `hello.last_input_seq`; when `welcome` carries a restore, the control
   plane waits for `restore.done` and uses its `last_input_seq`. An input
-  the log already gave a fate (`turn.started`, `input.consumed` or
-  `input.cancelled`) is not sent again, even when it is above the mark, as
-  after a restore of a capsule older than a lost machine's work.
+  whose fate the log holds for good is not sent again, even when it is
+  above the mark, as after a restore of a capsule older than a lost
+  machine's work: one cancelled (`input.cancelled`), handled without a turn
+  (`input.consumed` with no `turn_id`), or taken into a turn the daemon
+  completed. An input taken into a turn the control plane closed because
+  its daemon was lost is sent again (events.md, guarantee 12).
 - The daemon drops an input it already holds in the harness's queue or has
   already consumed. Every other input it hands to the harness as
   [harness-pi.md](harness-pi.md) says, and records the input's fate with

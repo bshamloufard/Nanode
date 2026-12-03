@@ -590,7 +590,7 @@ impl Session {
             .inputs_after(self.thread_id, self.last_input_sent)
             .await?;
         let seqs: Vec<i64> = events.iter().map(|e| e.seq).collect();
-        let settled = self.core.store.inputs_with_outcome(self.thread_id, &seqs).await?;
+        let settled = self.core.store.inputs_settled(self.thread_id, &seqs).await?;
         for event in events {
             if settled.contains(&event.seq) {
                 self.last_input_sent = self.last_input_sent.max(event.seq);

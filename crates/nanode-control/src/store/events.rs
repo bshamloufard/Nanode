@@ -274,6 +274,33 @@ impl Store {
         .await?)
     }
 
+    /// Those of `seqs` whose fate stands, and which are not to be sent to a
+    /// daemon again: cancelled, handled without a turn, or taken into a
+    /// turn that the daemon itself completed. An input whose turn the
+    /// control plane closed (its daemon was lost) runs again (events.md,
+    /// guarantee 12).
+    pub async fn inputs_settled(&self, thread_id: Uuid, seqs: &[i64]) -> StoreResult<Vec<i64>> {
+        Ok(sqlx::query_scalar(
+            "SELECT s FROM unnest($2::bigint[]) AS s
+             WHERE EXISTS (
+               SELECT 1 FROM events e
+               WHERE e.thread_id = $1 AND e.seq > s
+                 AND ((e.type = 'input.cancelled' AND e.data->'input_seqs' @> jsonb_build_array(s))
+                   OR (e.type = 'input.consumed' AND e.data->>'input_seq' = s::text AND e.turn_id IS NULL)
+                   OR (e.turn_id IS NOT NULL
+                       AND ((e.type = 'input.consumed' AND e.data->>'input_seq' = s::text)
+                         OR (e.type = 'turn.started' AND e.data->'input_seqs' @> jsonb_build_array(s)))
+                       AND EXISTS (
+                         SELECT 1 FROM events c
+                         WHERE c.thread_id = $1 AND c.type = 'turn.completed'
+                           AND c.turn_id = e.turn_id AND c.boot_id IS NOT NULL))))",
+        )
+        .bind(thread_id)
+        .bind(seqs)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// The `seq` a daemon event became, if it was appended.
     pub async fn seq_of_boot_n(&self, thread_id: Uuid, boot_id: Uuid, n: i64) -> StoreResult<Option<i64>> {
         Ok(

@@ -1525,8 +1525,15 @@ async fn inputs_settled_after_the_capsule_are_not_sent_again_after_a_restore() {
     d.event(turn_started(1, turn, &[seq])).await.unwrap();
     d.event(common::turn_completed(2, turn)).await.unwrap();
 
+    // Another starts a turn that the lost machine never finishes.
+    let lost = app.message(&token, thread, "m-lost", "lost").await;
+    assert_eq!(next_input(&mut d).await, lost);
+    d.event(turn_started(3, Uuid::new_v4(), &[lost])).await.unwrap();
+
     // The machine is lost; the new one restores the capsule, whose mark is
-    // below that input.
+    // below both inputs. The finished one is not sent again; the one whose
+    // turn was closed for the lost daemon runs again (events.md, guarantee
+    // 12), before the recovery trigger.
     let generation = row(&app, thread).await.generation;
     app.core.daemon_lost(thread, generation).await.unwrap();
     let (mut d, w) = fresh_daemon(&app, 2).await;
@@ -1535,7 +1542,9 @@ async fn inputs_settled_after_the_capsule_are_not_sent_again_after_a_restore() {
     app.wait_state(thread, "active").await;
     let later = app.message(&token, thread, "m-new", "new").await;
     let sent = inputs(&d.drain(Duration::from_millis(500)).await);
-    assert_eq!(sent, [later]);
+    assert!(!sent.contains(&seq), "{sent:?}");
+    assert_eq!(sent.first(), Some(&lost), "{sent:?}");
+    assert_eq!(sent.last(), Some(&later), "{sent:?}");
 }
 
 /// Move the thread's idle clock (and its time in this state) an hour back.
