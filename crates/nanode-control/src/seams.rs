@@ -400,8 +400,9 @@ pub trait GitHubApi: Send + Sync {
     /// The jobs of a workflow run's attempt that failed, in GitHub's order.
     async fn failed_jobs(&self, repo: &RepoName, run_id: u64, attempt: u64) -> Result<Vec<Job>, GitHubError>;
 
-    /// The start of a job's log, at most `max_bytes` of it. GitHub answers
-    /// with a short-lived URL that is fetched without the token.
+    /// The end of a job's log: its last `max_bytes`, of what could be read
+    /// (the implementation bounds how much it reads). GitHub answers with
+    /// a short-lived URL that is fetched without the token.
     async fn job_log(&self, repo: &RepoName, job_id: u64, max_bytes: usize) -> Result<Vec<u8>, GitHubError>;
 }
 

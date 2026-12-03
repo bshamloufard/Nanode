@@ -28,8 +28,10 @@ use crate::store::{CiRun, CiStep, CiWork, WatchKey};
 
 /// How much of the end of the log the trigger quotes.
 pub const LOG_TAIL: usize = 8 * 1024;
-/// How much of the log is read at most.
-pub const LOG_READ: usize = 1024 * 1024;
+/// How much of the end of the log is fetched: more than [`LOG_TAIL`], so
+/// the quote can start at a line start. The log is read to its end, up to
+/// [`crate::github::MAX_LOG_READ`].
+pub const LOG_KEEP: usize = 2 * LOG_TAIL;
 /// The longest name from the payload or the API.
 pub const MAX_NAME: usize = 200;
 /// The most failed jobs named.
@@ -184,7 +186,7 @@ async fn fetch_failure(core: &Core, repo: &RepoName, run: &CiRun) -> (Option<Vec
     let Some(first) = jobs.first() else {
         return (Some(names), None);
     };
-    match core.github.job_log(repo, first.id, LOG_READ).await {
+    match core.github.job_log(repo, first.id, LOG_KEEP).await {
         Ok(log) => (Some(names), Some(log)),
         Err(e) => {
             tracing::info!(error = %e, run_id = run.run_id, "ci: the job's log could not be fetched");

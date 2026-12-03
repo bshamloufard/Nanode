@@ -1266,6 +1266,44 @@ async fn a_passing_run_between_failures_does_not_lift_the_limit() {
     gh.fake.shutdown().await;
 }
 
+/// Review finding C16: a log over 1 MiB is quoted from its end, where the
+/// failure is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_log_is_quoted_from_its_end() {
+    let db = need_db!();
+    let gh = Gh::start(db).await;
+    let octo = gh.octo("octo");
+    let (_, token) = gh.app.user();
+    gh.link(&token, &octo).await;
+    let thread = gh.thread_on_web(&token).await;
+    let head = gh
+        .fake
+        .commit("acme", "web", "nanode/fix", &[("a.txt", "a\n")], "A")
+        .unwrap();
+    gh.watch(thread, "nanode/fix", Some(&head)).await;
+    let mut log = Vec::new();
+    while log.len() < 3 * 1024 * 1024 {
+        log.extend_from_slice(b"compiling a crate of the dependency tree, one line of many\n");
+    }
+    log.extend_from_slice(b"error: the real failure\n");
+    gh.fake
+        .script_ci("acme", "web", "nanode/fix", CiScript::fails("test", &log))
+        .unwrap();
+    gh.fake
+        .run_ci_at("acme", "web", "nanode/fix", &head)
+        .await
+        .unwrap();
+    gh.settled().await;
+    let events = gh.ci_events(thread).await;
+    assert_eq!(events.len(), 1);
+    let text = events[0].1["text"].as_str().unwrap();
+    assert!(
+        text.contains(" error: the real failure\n----- end of log "),
+        "{text:.2000}"
+    );
+    gh.fake.shutdown().await;
+}
+
 /// Review finding C18: an archived thread gets neither trigger nor notice,
 /// and the sweep's filter on `received_at` has an index.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

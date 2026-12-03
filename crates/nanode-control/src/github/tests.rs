@@ -495,3 +495,46 @@ fn debug_shows_no_key() {
     let shown = format!("{:?}", GitHubClient { inner: None });
     assert_eq!(shown, "GitHubClient { configured: false, .. }");
 }
+
+/// Review finding S11: the log's address is followed over `https` only,
+/// or over `http` when the API itself is configured so (the fake).
+#[test]
+fn a_log_is_fetched_over_https_unless_the_api_is_plain_http() {
+    let real = url::Url::parse("https://api.github.com").unwrap();
+    let fake = url::Url::parse("http://127.0.0.1:4000").unwrap();
+    let at = |s: &str| url::Url::parse(s).unwrap();
+    assert!(log_location_allowed(&at("https://logs.example/x?sig=1"), &real));
+    assert!(!log_location_allowed(&at("http://logs.example/x"), &real));
+    assert!(!log_location_allowed(&at("ftp://logs.example/x"), &real));
+    assert!(!log_location_allowed(&at("file:///etc/passwd"), &real));
+    assert!(log_location_allowed(
+        &at("http://127.0.0.1:4000/_fake/job-logs/k"),
+        &fake
+    ));
+    assert!(log_location_allowed(&at("https://logs.example/x"), &fake));
+    assert!(!log_location_allowed(&at("data:text/plain,x"), &fake));
+}
+
+fn response(chunks: Vec<&'static [u8]>) -> reqwest::Response {
+    let stream = futures_util::stream::iter(chunks.into_iter().map(|c| Ok::<_, std::io::Error>(c.to_vec())));
+    reqwest::Response::from(
+        axum::http::Response::builder()
+            .body(reqwest::Body::wrap_stream(stream))
+            .unwrap(),
+    )
+}
+
+/// Review finding C16: the log is read to its end (up to the cap) and only
+/// its tail is kept.
+#[tokio::test]
+async fn the_tail_of_a_log_is_kept() {
+    let log = response(vec![b"aaaa", b"bbbb", b"cc", b"dddddd"]);
+    assert_eq!(read_tail(log, 100, 5).await.unwrap(), b"ddddd");
+    let log = response(vec![b"aaaa", b"bbbb", b"cc", b"dddddd"]);
+    assert_eq!(read_tail(log, 100, 7).await.unwrap(), b"cdddddd");
+    // Past the cap, the end of what was read.
+    let log = response(vec![b"aaaa", b"bbbb", b"cc", b"dddddd"]);
+    assert_eq!(read_tail(log, 9, 5).await.unwrap(), b"bbbbc");
+    let log = response(vec![b"ab"]);
+    assert_eq!(read_tail(log, 100, 5).await.unwrap(), b"ab");
+}
