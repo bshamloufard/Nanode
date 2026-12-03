@@ -1,5 +1,6 @@
 //! `nanode-control`: reads its settings from the environment, applies the
-//! migrations, and serves on `PORT` until SIGTERM or Ctrl-C.
+//! migrations, and serves on `NANODE_BIND_ADDR` (default `0.0.0.0`) and
+//! `PORT` until SIGTERM or Ctrl-C.
 //!
 //! `nanode-control --check-config` only checks the settings: it prints one
 //! line per feature and whether the service would start, contacts nothing,
@@ -46,9 +47,10 @@ async fn main() -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::FAILURE);
     }
     let config = Config::from_env().context("reading the configuration")?;
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", config.port))
+    let addr = config.listen_addr();
+    let listener = tokio::net::TcpListener::bind(addr)
         .await
-        .with_context(|| format!("binding port {}", config.port))?;
+        .with_context(|| format!("listening on {addr}"))?;
     let service = build(
         config,
         Deps {

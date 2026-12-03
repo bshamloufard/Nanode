@@ -96,6 +96,18 @@ fn an_empty_environment_names_every_variable_of_every_feature() {
 }
 
 #[test]
+fn a_bind_address_that_is_not_one_stops_the_start() {
+    let report = check(&env(&with(&[("NANODE_BIND_ADDR", "localhost")])));
+    assert!(!report.would_start());
+    assert_eq!(
+        line(&report, Feature::Service),
+        "service (required): invalid NANODE_BIND_ADDR: not an IP address (for example 0.0.0.0, 127.0.0.1 or ::)."
+    );
+    let report = check(&env(&with(&[("NANODE_BIND_ADDR", "127.0.0.1")])));
+    assert!(report.would_start(), "{}", report.render());
+}
+
+#[test]
 fn the_minimum_starts_with_the_optional_features_off() {
     let report = check(&env(MINIMUM));
     let text = report.render();
@@ -437,6 +449,7 @@ fn markers_that_read() -> Vec<(String, String)> {
         let value = match v.name {
             // Numbers and fixed choices cannot hold a marker.
             "PORT" => "8080".to_owned(),
+            "NANODE_BIND_ADDR" => "127.0.0.1".to_owned(),
             "DATABASE_MAX_CONNECTIONS" | "NANODE_MAX_ACTIVE_THREADS_LIMIT" | "NANODE_MAX_SANDBOXES" => {
                 "5".to_owned()
             }

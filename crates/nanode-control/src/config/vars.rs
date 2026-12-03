@@ -216,6 +216,7 @@ const DUMMY_KEY: &str = "nanode-dummy-stand-in-key-for-the-configuration-check";
 pub const VARS: &[Var] = &[
     // Service
     var("PORT", F::Service, Optional),
+    var("NANODE_BIND_ADDR", F::Service, Optional),
     var("PUBLIC_BASE_URL", F::Service, Required).stand_in(NOWHERE),
     var("NANODE_ENV", F::Service, Optional),
     var("RUST_LOG", F::Service, Optional).read_by(ReadBy::Logging),

@@ -154,6 +154,10 @@ pub struct ApnsConfig {
 pub struct Config {
     /// Listen port (`PORT`).
     pub port: u16,
+    /// The address to listen on (`NANODE_BIND_ADDR`, default `0.0.0.0`,
+    /// every IPv4 address, as a container needs). `127.0.0.1` keeps a
+    /// development stack off the network; `::` also takes IPv6.
+    pub bind_addr: std::net::IpAddr,
     /// The URL sandboxes and clients reach this service at, without a
     /// trailing slash (`PUBLIC_BASE_URL`). The daemon dials it; the git
     /// proxy URL given to sandboxes is built from it.
@@ -244,6 +248,11 @@ impl ConfigError {
 }
 
 impl Config {
+    /// Where the service listens: `NANODE_BIND_ADDR` and `PORT`.
+    pub fn listen_addr(&self) -> std::net::SocketAddr {
+        std::net::SocketAddr::new(self.bind_addr, self.port)
+    }
+
     /// Read the settings from the process environment.
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_lookup(|name| std::env::var(name).ok())
@@ -380,6 +389,13 @@ impl Config {
                 name: "PORT",
                 why: "not a port number".to_owned(),
             })?,
+            bind_addr: match opt("NANODE_BIND_ADDR") {
+                None => std::net::IpAddr::from([0, 0, 0, 0]),
+                Some(addr) => addr.parse().map_err(|_| ConfigError::Invalid {
+                    name: "NANODE_BIND_ADDR",
+                    why: "not an IP address (for example 0.0.0.0, 127.0.0.1 or ::)".to_owned(),
+                })?,
+            },
             public_base_url: url("PUBLIC_BASE_URL", req("PUBLIC_BASE_URL")?)?,
             env: opt("NANODE_ENV").unwrap_or_else(|| "dev".to_owned()),
             database_url: Secret::new(req("DATABASE_URL")?),
@@ -608,6 +624,64 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn the_bind_address_is_what_was_asked_for() {
+        let with = |addr: Option<&'static str>| {
+            move |name: &str| match name {
+                "NANODE_BIND_ADDR" => addr.map(str::to_owned),
+                "PORT" => Some("0".to_owned()),
+                "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                _ => None,
+            }
+        };
+        let reach = |port: u16, host: [u8; 4]| {
+            std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from((host, port)),
+                Duration::from_secs(2),
+            )
+            .is_ok()
+        };
+
+        // The default is every IPv4 address, as a container needs.
+        let every = Config::from_lookup(with(None)).unwrap();
+        assert_eq!(every.listen_addr().to_string(), "0.0.0.0:0");
+        let listener = std::net::TcpListener::bind(every.listen_addr()).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(reach(port, [127, 0, 0, 1]));
+        // Linux routes all of 127.0.0.0/8 to the loopback interface, so a
+        // second local address is at hand without any set-up.
+        let second_reachable = reach(port, [127, 0, 0, 2]);
+        drop(listener);
+
+        // 127.0.0.1: the listener is there and nowhere else.
+        let local = Config::from_lookup(with(Some("127.0.0.1"))).unwrap();
+        let listener = std::net::TcpListener::bind(local.listen_addr()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert_eq!(addr.ip().to_string(), "127.0.0.1");
+        assert!(reach(addr.port(), [127, 0, 0, 1]));
+        if second_reachable {
+            assert!(!reach(addr.port(), [127, 0, 0, 2]));
+        }
+
+        let v6 = Config::from_lookup(with(Some("::"))).unwrap();
+        assert_eq!(v6.bind_addr.to_string(), "::");
+
+        for bad in ["localhost", "0.0.0.0:8080", "256.0.0.1", "every"] {
+            assert!(
+                matches!(
+                    Config::from_lookup(with(Some(bad))),
+                    Err(ConfigError::Invalid {
+                        name: "NANODE_BIND_ADDR",
+                        ..
+                    })
+                ),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
