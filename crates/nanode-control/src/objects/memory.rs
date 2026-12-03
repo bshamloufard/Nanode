@@ -4,8 +4,10 @@
 //! directly, as an upload through a presigned URL would) and break things:
 //! corrupt an object, lose one, make puts or deletes fail, slow every call
 //! down.
-//! Presigned URLs are `memory://{method}/{key}?expires_in={secs}`: nothing
-//! fetches them, but a test can see which key each names.
+//! Presigned URLs are `memory://{method}/{key}?…&expires_in={secs}`, the
+//! query naming what a real URL would sign (`bytes`, `content_type`,
+//! `response_content_type`, `response_content_disposition`): nothing
+//! fetches them, but a test can see which key each names and what it binds.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, MutexGuard};
@@ -224,17 +226,33 @@ impl ObjectStore for MemoryStore {
         Ok(ListPage { objects, next })
     }
 
-    fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, ObjectError> {
+    fn presign_get(&self, key: &str, ttl: Duration, attachment: Option<&str>) -> Result<String, ObjectError> {
         self.signing()?;
-        Ok(format!("memory://GET/{key}?expires_in={}", ttl.as_secs()))
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        if let Some(content_type) = attachment {
+            query
+                .append_pair("response_content_type", content_type)
+                .append_pair("response_content_disposition", "attachment");
+        }
+        query.append_pair("expires_in", &ttl.as_secs().to_string());
+        Ok(format!("memory://GET/{key}?{}", query.finish()))
     }
 
-    fn presign_put(&self, key: &str, bytes: u64, ttl: Duration) -> Result<String, ObjectError> {
+    fn presign_put(
+        &self,
+        key: &str,
+        bytes: u64,
+        content_type: Option<&str>,
+        ttl: Duration,
+    ) -> Result<String, ObjectError> {
         self.signing()?;
-        Ok(format!(
-            "memory://PUT/{key}?bytes={bytes}&expires_in={}",
-            ttl.as_secs()
-        ))
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        query.append_pair("bytes", &bytes.to_string());
+        if let Some(content_type) = content_type {
+            query.append_pair("content_type", content_type);
+        }
+        query.append_pair("expires_in", &ttl.as_secs().to_string());
+        Ok(format!("memory://PUT/{key}?{}", query.finish()))
     }
 }
 

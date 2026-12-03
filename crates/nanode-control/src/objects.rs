@@ -88,11 +88,24 @@ pub trait ObjectStore: Send + Sync {
     async fn list(&self, prefix: &str, continuation: Option<String>) -> Result<ListPage, ObjectError>;
 
     /// A URL that lets its bearer GET this one key until `ttl` passes.
-    fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, ObjectError>;
+    /// With `attachment`, the answer's `Content-Type` is that media type and
+    /// its `Content-Disposition` is `attachment`, both signed into the URL
+    /// (`response-content-type`, `response-content-disposition`), so a
+    /// browser that opens it saves the bytes rather than renders them.
+    fn presign_get(&self, key: &str, ttl: Duration, attachment: Option<&str>) -> Result<String, ObjectError>;
 
     /// A URL that lets its bearer PUT this one key, with a body of exactly
-    /// `bytes` bytes (`Content-Length` is signed), until `ttl` passes.
-    fn presign_put(&self, key: &str, bytes: u64, ttl: Duration) -> Result<String, ObjectError>;
+    /// `bytes` bytes (`Content-Length` is signed), until `ttl` passes. With
+    /// `content_type`, the upload must be sent with exactly that
+    /// `Content-Type` (it is signed too), and storage keeps it as the
+    /// object's type.
+    fn presign_put(
+        &self,
+        key: &str,
+        bytes: u64,
+        content_type: Option<&str>,
+        ttl: Duration,
+    ) -> Result<String, ObjectError>;
 }
 
 /// The key of a capsule blob.
@@ -159,10 +172,21 @@ impl ObjectStore for Unconfigured {
     async fn list(&self, _prefix: &str, _continuation: Option<String>) -> Result<ListPage, ObjectError> {
         Err(ObjectError::NotConfigured)
     }
-    fn presign_get(&self, _key: &str, _ttl: Duration) -> Result<String, ObjectError> {
+    fn presign_get(
+        &self,
+        _key: &str,
+        _ttl: Duration,
+        _attachment: Option<&str>,
+    ) -> Result<String, ObjectError> {
         Err(ObjectError::NotConfigured)
     }
-    fn presign_put(&self, _key: &str, _bytes: u64, _ttl: Duration) -> Result<String, ObjectError> {
+    fn presign_put(
+        &self,
+        _key: &str,
+        _bytes: u64,
+        _content_type: Option<&str>,
+        _ttl: Duration,
+    ) -> Result<String, ObjectError> {
         Err(ObjectError::NotConfigured)
     }
 }
@@ -191,7 +215,7 @@ mod tests {
         let store = unconfigured();
         assert_eq!(store.head("k").await, Err(ObjectError::NotConfigured));
         assert_eq!(
-            store.presign_put("k", 1, Duration::from_secs(1)),
+            store.presign_put("k", 1, None, Duration::from_secs(1)),
             Err(ObjectError::NotConfigured)
         );
     }

@@ -71,6 +71,32 @@ impl Default for ArtifactLimits {
 /// Rows one sweep handles per step.
 const SWEEP_BATCH: i64 = 1000;
 
+/// The media types an artifact of `kind` may have. The upload is signed
+/// with the type and the download is answered with it, as an attachment,
+/// so none of them is a type a browser would run (HTML, SVG and the like).
+pub fn allowed_mimes(kind: &ArtifactKind) -> &'static [&'static str] {
+    match kind {
+        ArtifactKind::Video => &["video/mp4"],
+        ArtifactKind::Screenshot => &["image/png", "image/jpeg"],
+        ArtifactKind::File | ArtifactKind::Diff => &[
+            "text/plain",
+            "application/octet-stream",
+            "application/zip",
+            "application/pdf",
+            "image/png",
+            "image/jpeg",
+            "video/mp4",
+        ],
+        _ => &[],
+    }
+}
+
+/// The type a download is answered with: the row's, or plain bytes for a
+/// row without one.
+fn download_type(row: &ArtifactRow) -> &str {
+    row.mime.as_deref().unwrap_or("application/octet-stream")
+}
+
 /// Check `artifact.begin`'s params. A refusal is `(code, message)`.
 pub fn check_begin(
     limits: &ArtifactLimits,
@@ -103,6 +129,16 @@ pub fn check_begin(
     if !mime_ok {
         return Err((ErrorCode::InvalidRequest, "mime must be a media type.".to_owned()));
     }
+    if !allowed_mimes(&b.kind).contains(&b.mime.as_str()) {
+        return Err((
+            ErrorCode::InvalidRequest,
+            format!(
+                "An artifact of kind {} may be {}.",
+                b.kind,
+                allowed_mimes(&b.kind).join(", ")
+            ),
+        ));
+    }
     if b.bytes > limits.max_bytes {
         return Err((
             ErrorCode::QuotaExceeded,
@@ -118,14 +154,19 @@ pub fn check_begin(
     })
 }
 
-/// A fresh upload URL for a pending artifact, at the size begin recorded.
+/// A fresh upload URL for a pending artifact, at the size and media type
+/// begin recorded: the daemon sends exactly that `Content-Type`.
 pub fn sign_put(core: &Core, row: &ArtifactRow) -> Result<Secret, ObjectError> {
     let bytes = row
         .bytes
         .and_then(|b| u64::try_from(b).ok())
         .ok_or_else(|| ObjectError::Other("a pending artifact has no size".to_owned()))?;
+    let mime = row
+        .mime
+        .as_deref()
+        .ok_or_else(|| ObjectError::Other("a pending artifact has no media type".to_owned()))?;
     core.objects
-        .presign_put(&row.key(), bytes, core.tunables.artifacts.put_url_ttl)
+        .presign_put(&row.key(), bytes, Some(mime), core.tunables.artifacts.put_url_ttl)
         .map(Secret::new)
 }
 
@@ -171,10 +212,13 @@ async fn artifact_url(
     if let Some(left) = row.expires_at.and_then(|e| (e - now).to_std().ok()) {
         ttl = ttl.min(left);
     }
-    let url = core.objects.presign_get(&row.key(), ttl).map_err(|e| {
-        tracing::warn!(%thread_id, %artifact_id, error = %e, "signing an artifact download failed");
-        ApiError::new(ErrorCode::Unavailable, "Storage is unavailable; retry later.")
-    })?;
+    let url = core
+        .objects
+        .presign_get(&row.key(), ttl, Some(download_type(&row)))
+        .map_err(|e| {
+            tracing::warn!(%thread_id, %artifact_id, error = %e, "signing an artifact download failed");
+            ApiError::new(ErrorCode::Unavailable, "Storage is unavailable; retry later.")
+        })?;
     let expires_at = now + chrono::Duration::from_std(ttl).unwrap_or_default();
     Ok(Json(SignedUrl {
         url: Secret::new(url),
@@ -336,6 +380,44 @@ mod tests {
             code(begin(ArtifactKind::Video, "t", "video/mp4", limits.max_bytes)),
             Ok(())
         );
+
+        // Only the media types allowed for the kind.
+        let allowed = [
+            (ArtifactKind::Video, "video/mp4"),
+            (ArtifactKind::Screenshot, "image/png"),
+            (ArtifactKind::Screenshot, "image/jpeg"),
+            (ArtifactKind::File, "text/plain"),
+            (ArtifactKind::File, "application/octet-stream"),
+            (ArtifactKind::File, "application/zip"),
+            (ArtifactKind::File, "application/pdf"),
+            (ArtifactKind::File, "image/png"),
+            (ArtifactKind::File, "image/jpeg"),
+            (ArtifactKind::File, "video/mp4"),
+            (ArtifactKind::Diff, "text/plain"),
+            (ArtifactKind::Diff, "application/zip"),
+        ];
+        for (kind, mime) in allowed {
+            assert_eq!(code(begin(kind.clone(), "t", mime, 1)), Ok(()), "{kind} {mime}");
+        }
+        let refused = [
+            (ArtifactKind::Video, "video/webm"),
+            (ArtifactKind::Video, "image/png"),
+            (ArtifactKind::Screenshot, "image/svg+xml"),
+            (ArtifactKind::Screenshot, "video/mp4"),
+            (ArtifactKind::File, "text/html"),
+            (ArtifactKind::File, "image/svg+xml"),
+            (ArtifactKind::File, "application/xhtml+xml"),
+            (ArtifactKind::File, "text/plain; charset=utf-8"),
+            (ArtifactKind::Diff, "text/html"),
+            (ArtifactKind::Diff, "TEXT/PLAIN"),
+        ];
+        for (kind, mime) in refused {
+            assert_eq!(
+                code(begin(kind.clone(), "t", mime, 1)),
+                Err(ErrorCode::InvalidRequest),
+                "{kind} {mime}"
+            );
+        }
         assert_eq!(
             code(begin(ArtifactKind::Video, "t", "video/mp4", limits.max_bytes + 1)),
             Err(ErrorCode::QuotaExceeded)

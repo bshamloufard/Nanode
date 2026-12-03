@@ -50,6 +50,8 @@ pub struct ArtifactRow {
     pub user_id: Uuid,
     /// Its kind, as stored.
     pub kind: String,
+    /// Its media type, as begin named it.
+    pub mime: Option<String>,
     /// Its size: what begin named, and what commit found in storage.
     pub bytes: Option<i64>,
     /// Its bytes are (or are to be) in Nanode's storage.
@@ -60,6 +62,8 @@ pub struct ArtifactRow {
     pub expires_at: Option<DateTime<Utc>>,
     /// When the sweep deleted its bytes.
     pub bytes_deleted_at: Option<DateTime<Utc>>,
+    /// When begin recorded it.
+    pub created_at: DateTime<Utc>,
 }
 
 impl ArtifactRow {
@@ -77,7 +81,8 @@ impl ArtifactRow {
     }
 }
 
-const ROW_COLS: &str = "id, thread_id, user_id, kind, bytes, stored, pending, expires_at, bytes_deleted_at";
+const ROW_COLS: &str =
+    "id, thread_id, user_id, kind, mime, bytes, stored, pending, expires_at, bytes_deleted_at, created_at";
 
 fn artifact_row(r: &sqlx::postgres::PgRow) -> StoreResult<ArtifactRow> {
     Ok(ArtifactRow {
@@ -85,11 +90,13 @@ fn artifact_row(r: &sqlx::postgres::PgRow) -> StoreResult<ArtifactRow> {
         thread_id: r.try_get("thread_id")?,
         user_id: r.try_get("user_id")?,
         kind: r.try_get("kind")?,
+        mime: r.try_get("mime")?,
         bytes: r.try_get("bytes")?,
         stored: r.try_get("stored")?,
         pending: r.try_get("pending")?,
         expires_at: r.try_get("expires_at")?,
         bytes_deleted_at: r.try_get("bytes_deleted_at")?,
+        created_at: r.try_get("created_at")?,
     })
 }
 

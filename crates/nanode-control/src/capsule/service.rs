@@ -232,9 +232,9 @@ impl Capsules for CapsuleService {
             if !deleting.contains(sha.as_str()) && self.objects.head(&key).await?.is_some() {
                 continue;
             }
-            let put_url = self
-                .objects
-                .presign_put(&key, sizes[sha.as_str()], self.limits.put_url_ttl)?;
+            let put_url =
+                self.objects
+                    .presign_put(&key, sizes[sha.as_str()], None, self.limits.put_url_ttl)?;
             missing.push(MissingBlob {
                 sha256: sha,
                 put_url: Secret::new(put_url),
@@ -363,7 +363,9 @@ impl Capsules for CapsuleService {
             .iter()
             .map(|b| {
                 let key = blob_key(thread.user_id, thread.thread_id, b.sha256.as_str());
-                let put_url = self.objects.presign_put(&key, b.bytes, self.limits.put_url_ttl)?;
+                let put_url = self
+                    .objects
+                    .presign_put(&key, b.bytes, None, self.limits.put_url_ttl)?;
                 Ok(MissingBlob {
                     sha256: b.sha256.clone(),
                     put_url: Secret::new(put_url),
@@ -448,7 +450,7 @@ impl Capsules for CapsuleService {
                 continue;
             }
             let key = blob_key(thread.user_id, thread.thread_id, blob.digest().as_str());
-            let url = self.objects.presign_get(&key, self.limits.get_url_ttl)?;
+            let url = self.objects.presign_get(&key, self.limits.get_url_ttl, None)?;
             blobs.insert(blob.clone(), Secret::new(url));
         }
         let fallback_n = self.store.capsule_before(thread.thread_id, n).await?;

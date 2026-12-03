@@ -315,19 +315,38 @@ impl ObjectStore for S3Store {
         xml::list_page(&body)
     }
 
-    fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, ObjectError> {
-        self.presign("GET", key, &[], &[], ttl)
+    fn presign_get(&self, key: &str, ttl: Duration, attachment: Option<&str>) -> Result<String, ObjectError> {
+        // Query parameters are signed: the bearer cannot change them.
+        let query: Vec<(String, String)> = match attachment {
+            Some(content_type) => vec![
+                ("response-content-type".to_owned(), content_type.to_owned()),
+                ("response-content-disposition".to_owned(), "attachment".to_owned()),
+            ],
+            None => Vec::new(),
+        };
+        self.presign("GET", key, &query, &[], ttl)
     }
 
-    fn presign_put(&self, key: &str, bytes: u64, ttl: Duration) -> Result<String, ObjectError> {
+    fn presign_put(
+        &self,
+        key: &str,
+        bytes: u64,
+        content_type: Option<&str>,
+        ttl: Duration,
+    ) -> Result<String, ObjectError> {
         // Naming the payload hash in the URL makes the server use it rather
         // than guess one for a body it streams.
         let query = [(
             "X-Amz-Content-Sha256".to_owned(),
             sigv4::UNSIGNED_PAYLOAD.to_owned(),
         )];
-        // The length is signed, so a body of any other size is refused.
-        let headers = [("content-length".to_owned(), bytes.to_string())];
+        // The length is signed, so a body of any other size is refused;
+        // so is the type, when one is named: another (or none) is a
+        // signature that does not match.
+        let mut headers = vec![("content-length".to_owned(), bytes.to_string())];
+        if let Some(content_type) = content_type {
+            headers.push(("content-type".to_owned(), content_type.to_owned()));
+        }
         self.presign("PUT", key, &query, &headers, ttl)
     }
 }
@@ -508,7 +527,7 @@ mod tests {
     fn a_presigned_url_names_one_key_and_hides_the_secret() {
         let s = store("http://127.0.0.1:9000/storage/v1/s3/");
         let url = s
-            .presign_put("capsules/u/t/blobs/ab", 7, Duration::from_secs(900))
+            .presign_put("capsules/u/t/blobs/ab", 7, None, Duration::from_secs(900))
             .unwrap();
         assert!(url.starts_with("http://127.0.0.1:9000/storage/v1/s3/capsules/capsules/u/t/blobs/ab?"));
         assert!(url.contains("X-Amz-Expires=900"));
@@ -516,5 +535,17 @@ mod tests {
         assert!(url.contains("X-Amz-SignedHeaders=content-length%3Bhost"));
         assert!(!url.contains("nanode-dummy-secret"));
         assert!(!format!("{s:?}").contains("nanode-dummy-secret"));
+
+        // A media type is a signed header; response overrides are signed
+        // query parameters.
+        let typed = s
+            .presign_put("k", 7, Some("video/mp4"), Duration::from_secs(900))
+            .unwrap();
+        assert!(typed.contains("X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost"));
+        let get = s
+            .presign_get("k", Duration::from_secs(60), Some("image/png"))
+            .unwrap();
+        assert!(get.contains("response-content-type=image%2Fpng"), "{get}");
+        assert!(get.contains("response-content-disposition=attachment"), "{get}");
     }
 }

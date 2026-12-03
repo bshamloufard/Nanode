@@ -78,10 +78,19 @@ async fn req(d: &mut DaemonConn, key: &str, call: DaemonCall) -> Response {
 }
 
 fn begin(kind: ArtifactKind, bytes: u64) -> DaemonCall {
+    let mime = match kind {
+        ArtifactKind::Screenshot => "image/png",
+        ArtifactKind::File | ArtifactKind::Diff => "text/plain",
+        _ => "video/mp4",
+    };
+    begin_as(kind, mime, bytes)
+}
+
+fn begin_as(kind: ArtifactKind, mime: &str, bytes: u64) -> DaemonCall {
     DaemonCall::ArtifactBegin(ArtifactBegin {
         kind,
         title: "Demo".to_owned(),
-        mime: "video/mp4".to_owned(),
+        mime: mime.to_owned(),
         bytes,
         duration_ms: Some(1500),
     })
@@ -165,6 +174,10 @@ async fn a_video_is_begun_uploaded_and_committed() {
         .unwrap()
         .to_owned();
     assert!(put_url.contains("bytes=700"), "the size is signed in");
+    assert!(
+        put_url.contains("content_type=video%2Fmp4"),
+        "the media type is signed in: {put_url}"
+    );
     let stored: String =
         sqlx::query_scalar("SELECT result::text FROM daemon_requests WHERE thread_id = $1 AND key = $2")
             .bind(thread)
@@ -230,7 +243,14 @@ async fn a_video_is_begun_uploaded_and_committed() {
 
     let (status, body) = app.get(&token, &url_path(thread, id)).await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["url"], format!("memory://GET/{key}?expires_in=300"));
+    assert_eq!(
+        body["url"],
+        format!(
+            "memory://GET/{key}?response_content_type=video%2Fmp4\
+             &response_content_disposition=attachment&expires_in=300"
+        ),
+        "the download is signed with the artifact's type, as an attachment"
+    );
     let until: DateTime<Utc> = body["expires_at"].as_str().unwrap().parse().unwrap();
     assert!(until > Utc::now() && until <= Utc::now() + chrono::Duration::minutes(5));
 }
@@ -245,6 +265,18 @@ async fn begin_and_commit_refusals() {
 
     // Over the artifact cap, and kinds that are not stored.
     assert_eq!(code(&req(&mut d, "b-1", video(1001)).await), "quota_exceeded");
+    // A media type the kind does not allow.
+    for (key, kind, mime) in [
+        ("m-1", ArtifactKind::File, "text/html"),
+        ("m-2", ArtifactKind::Screenshot, "image/svg+xml"),
+        ("m-3", ArtifactKind::Video, "video/webm"),
+    ] {
+        assert_eq!(
+            code(&req(&mut d, key, begin_as(kind, mime, 1)).await),
+            "invalid_request",
+            "{mime}"
+        );
+    }
     assert_eq!(
         code(&req(&mut d, "b-2", begin(ArtifactKind::PullRequest, 1)).await),
         "invalid_request"
