@@ -587,6 +587,107 @@ async fn deleting_a_thread_leaves_no_artifact_object() {
     );
 }
 
+async fn storage_rows(app: &TestApp, user: Uuid) -> Vec<i64> {
+    sqlx::query_scalar("SELECT bytes FROM usage_ledger WHERE user_id = $1 AND kind = 'storage' ORDER BY ts")
+        .bind(user)
+        .fetch_all(&app.db.pool)
+        .await
+        .unwrap()
+}
+
+/// While a thread is deleted its artifacts stop counting before the
+/// meter's last row is written, and the sweep does not count the thread's
+/// bytes again: the meter's last row for it says it holds nothing.
+#[tokio::test]
+async fn the_storage_meter_during_a_deletion() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (user, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let (old, _) = stored_video(&app, &mut d, 100).await;
+    stored_video(&app, &mut d, 200).await;
+    assert_eq!(stored_bytes(&app, thread).await, 300);
+
+    // The deletion stops at the artifact objects, which cannot go yet.
+    app.objects.fail_deletes(true);
+    let (status, _) = app.delete(&token, &format!("/v1/threads/{thread}")).await;
+    assert_eq!(status, 202);
+    eventually("the deletion reached the artifact objects", || async {
+        !app.objects.deletes().is_empty()
+    })
+    .await;
+    let marked: Vec<Option<DateTime<Utc>>> =
+        sqlx::query_scalar("SELECT bytes_deleted_at FROM artifacts WHERE thread_id = $1")
+            .bind(thread)
+            .fetch_all(&app.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(marked.len(), 2);
+    assert!(marked.iter().all(Option::is_some), "{marked:?}");
+
+    // One of them expires meanwhile: the sweep writes nothing for the
+    // thread being deleted.
+    sqlx::query("UPDATE artifacts SET expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(old)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    let rows = storage_rows(&app, user).await;
+    app.core.sweep().await.unwrap();
+    assert_eq!(
+        storage_rows(&app, user).await,
+        rows,
+        "no meter row from the sweep"
+    );
+    assert!(
+        app.core.store.recount_storage(thread).await.unwrap().is_none(),
+        "a deleting thread is not counted again"
+    );
+
+    app.objects.fail_deletes(false);
+    app.core.carry_delete(thread).await.unwrap();
+    assert!(app.core.store.thread(thread).await.unwrap().is_none());
+    // The meter's zero row is the capsule service's (this test's stands in
+    // for it and writes none); nothing else wrote one during the deletion.
+    assert_eq!(storage_rows(&app, user).await, rows);
+}
+
+/// A thread whose stored bytes are to be counted again after an expiry is
+/// recorded in the database with the expiry, so a recount that failed (or
+/// never ran, the process having stopped) is done by a later sweep.
+#[tokio::test]
+async fn a_recount_owed_is_done_by_a_later_sweep() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let (old, _) = stored_video(&app, &mut d, 100).await;
+    stored_video(&app, &mut d, 200).await;
+    // As a sweep leaves it when it expired the bytes and stopped before
+    // its recount.
+    sqlx::query("UPDATE artifacts SET bytes_deleted_at = now() WHERE id = $1")
+        .bind(old)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO storage_recounts (thread_id) VALUES ($1)")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored_bytes(&app, thread).await, 300);
+
+    app.core.sweep().await.unwrap();
+    assert_eq!(stored_bytes(&app, thread).await, 200);
+    let owed: i64 = sqlx::query_scalar("SELECT count(*) FROM storage_recounts")
+        .fetch_one(&app.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(owed, 0);
+}
+
 // ---- Live view and control -----------------------------------------------------
 
 /// Answer the next `desktop.start` with a web port.

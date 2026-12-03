@@ -278,9 +278,14 @@ pub async fn sweep(core: &Core) -> ArtifactSweep {
         Ok(rows) => {
             report.expired = rows.len() as u64;
             delete_objects(core, &rows).await;
-            let mut threads: Vec<Uuid> = rows.iter().map(|r| r.thread_id).collect();
-            threads.sort_unstable();
-            threads.dedup();
+        }
+        Err(e) => tracing::warn!(error = %e, "sweep: expiring artifacts failed"),
+    }
+    // Every thread noted for a recount, by this sweep or by an earlier one
+    // whose recount failed or never ran: the note stays until a recount
+    // succeeds.
+    match core.store.recounts_owed(SWEEP_BATCH).await {
+        Ok(threads) => {
             for thread_id in threads {
                 match core.store.recount_storage(thread_id).await {
                     Ok(thread) => core.publish(
@@ -290,11 +295,13 @@ pub async fn sweep(core: &Core) -> ArtifactSweep {
                             thread,
                         },
                     ),
-                    Err(e) => tracing::warn!(%thread_id, error = %e, "sweep: counting stored bytes failed"),
+                    Err(e) => {
+                        tracing::warn!(%thread_id, error = %e, "sweep: counting stored bytes failed; the next sweep tries again")
+                    }
                 }
             }
         }
-        Err(e) => tracing::warn!(error = %e, "sweep: expiring artifacts failed"),
+        Err(e) => tracing::warn!(error = %e, "sweep: reading the recounts owed failed"),
     }
     report
 }
@@ -321,9 +328,14 @@ async fn delete_objects(core: &Core, rows: &[ArtifactRow]) {
 }
 
 /// Delete every artifact object of the thread (Deleting, step 2). The rows
-/// go with the thread's row; the storage meter's last row is written when
-/// the capsules are deleted after this.
+/// go with the thread's row; they are marked as holding no bytes first, and
+/// the storage meter's last row is written when the capsules are deleted
+/// after this.
 pub async fn delete_all(core: &Core, user_id: Uuid, thread_id: Uuid) -> Result<(), ObjectError> {
+    core.store
+        .artifacts_deleting(thread_id)
+        .await
+        .map_err(|e| ObjectError::Other(format!("marking the thread's artifacts: {e}")))?;
     let prefix = artifact_prefix(user_id, thread_id);
     let mut next = None;
     loop {
