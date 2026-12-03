@@ -22,7 +22,7 @@ use nanode_proto::daemon::{
     InputKind, PrOpenResult, Response, Status, Tokens, Welcome, close,
 };
 use nanode_proto::events::{DaemonEventVerdict, check_daemon_event};
-use nanode_proto::events::{PushDefaultBranchDetails, TriggerReceived, TriggerSource};
+use nanode_proto::events::{TriggerReceived, TriggerSource};
 use nanode_proto::{ErrorCode, Event, EventData, PROTOCOL_VERSION, Secret};
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
@@ -850,6 +850,27 @@ fn internal(id: u64) -> Response {
     Response::failure(id, ErrorInfo::new(ErrorCode::Internal, "Try again."))
 }
 
+/// `details` of a `push_default_branch` approval, as events.md has it. The
+/// shared type in `nanode_proto` lacks `old_sha`, so the check is here.
+#[derive(serde::Deserialize)]
+struct PushDetails {
+    repo: String,
+    #[serde(rename = "ref")]
+    git_ref: String,
+    old_sha: String,
+    new_sha: String,
+}
+
+/// Whether `details` are `{repo, ref, old_sha, new_sha}` for a branch, with
+/// both commits written as hex.
+fn push_details_valid(details: &serde_json::Map<String, Value>) -> bool {
+    let Ok(d) = serde_json::from_value::<PushDetails>(Value::Object(details.clone())) else {
+        return false;
+    };
+    let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+    d.repo.contains('/') && d.git_ref.starts_with("refs/heads/") && hex(&d.old_sha) && hex(&d.new_sha)
+}
+
 impl RequestCtx {
     async fn handle(&self, req: DaemonRequest) -> Response {
         let id = req.id;
@@ -1068,15 +1089,13 @@ impl RequestCtx {
         a: nanode_proto::daemon::ApprovalRequest,
     ) -> StoreResult<StoredResponse> {
         const METHOD: &str = "approval.request";
-        if a.kind == ApprovalKind::PushDefaultBranch
-            && PushDefaultBranchDetails::from_details(&a.details).is_err()
-        {
+        if a.kind == ApprovalKind::PushDefaultBranch && !push_details_valid(&a.details) {
             return self
                 .refuse(
                     key,
                     METHOD,
                     ErrorCode::InvalidRequest,
-                    "details must be {repo, ref, new_sha}.",
+                    "details must be {repo, ref, old_sha, new_sha}, ref under refs/heads/.",
                 )
                 .await;
         }

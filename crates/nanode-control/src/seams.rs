@@ -128,16 +128,25 @@ pub trait ProxyBackend: Send + Sync {
     /// (data-model.md); that the App is installed on it is not enough.
     async fn installation_linked(&self, user_id: Uuid, installation_id: u64) -> Result<bool, GateError>;
 
-    /// Whether the thread holds an approved `push_default_branch` approval
-    /// whose details are exactly this repository (`owner/name`), ref and
-    /// new commit.
-    async fn push_approved(
-        &self,
-        thread_id: Uuid,
-        repo: &str,
-        git_ref: &str,
-        new_sha: &str,
-    ) -> Result<bool, GateError>;
+    /// Use an approved, unused `push_default_branch` approval of the thread
+    /// whose details are exactly this update's repository (`owner/name`),
+    /// ref, old commit and new commit: mark it used, in the same statement
+    /// that finds it, and return true. An approval authorises one push
+    /// (daemon-protocol.md, Git).
+    async fn push_approved(&self, thread_id: Uuid, update: &RefUpdate<'_>) -> Result<bool, GateError>;
+}
+
+/// One ref update of a push, as the push states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefUpdate<'a> {
+    /// `owner/name`.
+    pub repo: &'a str,
+    /// The full ref, `refs/heads/<branch>`.
+    pub git_ref: &'a str,
+    /// The commit the branch is at now; forty zeros when it is created.
+    pub old_sha: &'a str,
+    /// The commit the push sets it to.
+    pub new_sha: &'a str,
 }
 
 /// Counts model calls in flight per thread, so that closing a turn can wait

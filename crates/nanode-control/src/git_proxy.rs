@@ -43,7 +43,7 @@ use nanode_proto::codes;
 use crate::config::Config;
 use crate::github::{valid_owner, valid_repo_name};
 use crate::model_proxy::stream::IdleTimeout;
-use crate::seams::{GateError, GitHubApi, GitHubError, ProxyBackend, RepoName, ThreadGrant};
+use crate::seams::{GateError, GitHubApi, GitHubError, ProxyBackend, RefUpdate, RepoName, ThreadGrant};
 use crate::tokens::{TokenKind, TokenSigner};
 
 mod head;
@@ -53,7 +53,7 @@ mod pktline;
 mod tests;
 
 use head::{HeadError, HeadReader};
-use pktline::{PktError, rejection};
+use pktline::{PktError, REF_NOT_ALLOWED, Refusal, rejection};
 
 /// The username git presents with the git token.
 pub const USERNAME: &str = "x-nanode";
@@ -481,6 +481,37 @@ async fn drain(mut body: BodyDataStream) {
     }
 }
 
+/// Refuse a whole push: nothing goes to GitHub, the rest of the body is
+/// read and discarded, and every update is rejected in `report-status`
+/// (403 for a client that did not ask for it).
+async fn refuse_push(body: BodyDataStream, head: &head::Head, refusal: Refusal<'_>) -> Response {
+    drain(body).await;
+    if !head.report_status {
+        return match refusal {
+            Refusal::ApprovalRequired(branch) => error(
+                StatusCode::FORBIDDEN,
+                codes::APPROVAL_REQUIRED,
+                format!("Pushing to {branch} needs approval (push_default_branch)."),
+            ),
+            Refusal::RefNotAllowed => error(
+                StatusCode::FORBIDDEN,
+                REF_NOT_ALLOWED,
+                "Only branches can be pushed.",
+            ),
+        };
+    }
+    let report = rejection(&head.commands, refusal, head.side_band);
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/x-git-receive-pack-result"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        report,
+    )
+        .into_response()
+}
+
 async fn receive_pack(
     State(s): State<Shared>,
     Path((owner, repo)): Path<(String, String)>,
@@ -526,22 +557,42 @@ async fn receive_pack(
     };
 
     if !head.commands.is_empty() {
+        // Only branches: a tag, note or pull-request ref is never pushed,
+        // so it cannot start a workflow that branch rules do not cover.
+        if let Some(c) = head
+            .commands
+            .iter()
+            .find(|c| !c.refname.starts_with("refs/heads/"))
+        {
+            tracing::info!(
+                thread_id = %grant.thread_id,
+                repo = %repo.full_name(),
+                git_ref = %c.refname,
+                "git proxy: push of a ref that is not a branch refused"
+            );
+            return refuse_push(body, &head, Refusal::RefNotAllowed).await;
+        }
         let branch = match s.github.default_branch(&repo).await {
             Ok(b) => b,
             Err(e) => return github_failed("default branch", &e),
         };
         let default_ref = format!("refs/heads/{branch}");
+        let full_name = repo.full_name();
         let mut refused = false;
         for c in head
             .commands
             .iter()
             .filter(|c| c.refname.eq_ignore_ascii_case(&default_ref))
         {
-            match s
-                .backend
-                .push_approved(grant.thread_id, &repo.full_name(), &c.refname, &c.new)
-                .await
-            {
+            let update = RefUpdate {
+                repo: &full_name,
+                git_ref: &c.refname,
+                old_sha: &c.old,
+                new_sha: &c.new,
+            };
+            // Using the approval marks it used before anything reaches
+            // GitHub: a push that then fails there needs a new one.
+            match s.backend.push_approved(grant.thread_id, &update).await {
                 Ok(true) => {}
                 Ok(false) => refused = true,
                 Err(_) => return unavailable(),
@@ -553,24 +604,7 @@ async fn receive_pack(
                 repo = %repo.full_name(),
                 "git proxy: push to the default branch without approval refused"
             );
-            drain(body).await;
-            if !head.report_status {
-                return error(
-                    StatusCode::FORBIDDEN,
-                    codes::APPROVAL_REQUIRED,
-                    format!("Pushing to {branch} needs approval (push_default_branch)."),
-                );
-            }
-            let report = rejection(&head.commands, &branch, head.side_band);
-            return (
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, "application/x-git-receive-pack-result"),
-                    (header::CACHE_CONTROL, "no-cache"),
-                ],
-                report,
-            )
-                .into_response();
+            return refuse_push(body, &head, Refusal::ApprovalRequired(&branch)).await;
         }
     }
 

@@ -456,6 +456,7 @@ Per-thread limits. Defaults are configuration of the control plane.
 | `proxy_unauthorized` | model proxy 401 | Missing, invalid or expired proxy token |
 | `budget_exceeded` | model proxy 402 | The thread or monthly budget is spent |
 | `approval_required` | git proxy `report-status` | A push to the default branch without a matching approval |
+| `ref_not_allowed` | git proxy `report-status`, or 403 | A push that updates a ref outside `refs/heads/` |
 
 The model proxy passes the provider's own errors (for example 429 and 529)
 through unchanged. Its own errors and the git proxy's have the client

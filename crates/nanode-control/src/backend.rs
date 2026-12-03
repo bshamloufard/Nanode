@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use crate::core::Core;
-use crate::seams::{GateError, ModelCall, ProxyBackend, RepoName, ThreadGrant};
+use crate::seams::{GateError, ModelCall, ProxyBackend, RefUpdate, RepoName, ThreadGrant};
 use crate::store::StoreError;
 use crate::tokens::Claims;
 
@@ -103,16 +103,10 @@ impl ProxyBackend for StoreBackend {
             .map_err(unavailable)
     }
 
-    async fn push_approved(
-        &self,
-        thread_id: Uuid,
-        repo: &str,
-        git_ref: &str,
-        new_sha: &str,
-    ) -> Result<bool, GateError> {
+    async fn push_approved(&self, thread_id: Uuid, update: &RefUpdate<'_>) -> Result<bool, GateError> {
         self.core
             .store
-            .push_approved(thread_id, repo, git_ref, new_sha)
+            .use_push_approval(thread_id, update)
             .await
             .map_err(unavailable)
     }

@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use super::events::append_into;
 use super::{Committed, NewEvent, Store, StoreResult};
+use crate::seams::RefUpdate;
 
 /// An `approvals` row.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
@@ -231,26 +232,31 @@ impl Store {
             .collect())
     }
 
-    /// Whether an approved `push_default_branch` approval with exactly these
-    /// details exists. The repository compares without regard to case.
-    pub async fn push_approved(
-        &self,
-        thread_id: Uuid,
-        repo: &str,
-        git_ref: &str,
-        new_sha: &str,
-    ) -> StoreResult<bool> {
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM approvals
+    /// Use an approved, unused `push_default_branch` approval whose details
+    /// are exactly this update: mark it used in the same statement that
+    /// finds it, so it authorises one push. The repository compares without
+    /// regard to case; ref and commits exactly. False when there is none.
+    pub async fn use_push_approval(&self, thread_id: Uuid, update: &RefUpdate<'_>) -> StoreResult<bool> {
+        let used: Option<Uuid> = sqlx::query_scalar(
+            "UPDATE approvals SET used_at = now()
+             WHERE used_at IS NULL AND id = (
+               SELECT id FROM approvals
                WHERE thread_id = $1 AND kind = 'push_default_branch' AND decision = 'approved'
+                 AND used_at IS NULL
                  AND lower(details->>'repo') = lower($2) AND details->>'ref' = $3
-                 AND details->>'new_sha' = $4)",
+                 AND details->>'old_sha' = $4 AND details->>'new_sha' = $5
+               ORDER BY created_at, id
+               LIMIT 1
+               FOR UPDATE SKIP LOCKED)
+             RETURNING id",
         )
         .bind(thread_id)
-        .bind(repo)
-        .bind(git_ref)
-        .bind(new_sha)
-        .fetch_one(&self.pool)
-        .await?)
+        .bind(update.repo)
+        .bind(update.git_ref)
+        .bind(update.old_sha)
+        .bind(update.new_sha)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(used.is_some())
     }
 }

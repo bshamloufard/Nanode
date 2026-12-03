@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use axum::Router;
 use uuid::Uuid;
 
-use crate::seams::{GateError, ModelCall, ProxyBackend, RepoName, ThreadGrant};
+use crate::seams::{GateError, ModelCall, ProxyBackend, RefUpdate, RepoName, ThreadGrant};
 use crate::tokens::Claims;
 
 /// One thread, held in memory.
@@ -21,8 +21,17 @@ pub(crate) struct MemBackend {
     pub calls: Mutex<Vec<ModelCall>>,
     /// Installations linked to the thread's user.
     pub linked: Mutex<Vec<u64>>,
-    /// Approved `push_default_branch` approvals: (repo, ref, new sha).
-    pub approvals: Mutex<Vec<(String, String, String)>>,
+    /// Approved, unused `push_default_branch` approvals.
+    pub approvals: Mutex<Vec<MemApproval>>,
+}
+
+/// The details of an approved `push_default_branch` approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MemApproval {
+    pub repo: String,
+    pub git_ref: String,
+    pub old_sha: String,
+    pub new_sha: String,
 }
 
 impl MemBackend {
@@ -82,20 +91,19 @@ impl ProxyBackend for MemBackend {
         Ok(user_id == self.grant.user_id && self.linked.lock().unwrap().contains(&installation_id))
     }
 
-    async fn push_approved(
-        &self,
-        thread_id: Uuid,
-        repo: &str,
-        git_ref: &str,
-        new_sha: &str,
-    ) -> Result<bool, GateError> {
-        Ok(thread_id == self.grant.thread_id
-            && self
-                .approvals
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(r, g, s)| r == repo && g == git_ref && s == new_sha))
+    async fn push_approved(&self, thread_id: Uuid, update: &RefUpdate<'_>) -> Result<bool, GateError> {
+        if thread_id != self.grant.thread_id {
+            return Ok(false);
+        }
+        let mut approvals = self.approvals.lock().unwrap();
+        let found = approvals.iter().position(|a| {
+            a.repo == update.repo
+                && a.git_ref == update.git_ref
+                && a.old_sha == update.old_sha
+                && a.new_sha == update.new_sha
+        });
+        // Used once, as in the store.
+        Ok(found.map(|i| approvals.remove(i)).is_some())
     }
 }
 
