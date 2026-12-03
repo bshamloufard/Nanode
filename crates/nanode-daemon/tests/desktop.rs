@@ -713,7 +713,7 @@ async fn a_paused_desktop_leaves_no_shared_memory() {
     let started = desktop_start(&cp, None).await;
     let pgid = group(&sb).expect("group");
     // A viewer, so the VNC server reads the screen.
-    let (viewer, _) = Viewer::connect(started.web_port).await;
+    let (viewer, _) = Viewer::connect(started.web_port, &started.web_path).await;
     let pids: Vec<i32> = members(pgid).into_iter().map(|(pid, _, _)| pid).collect();
     assert!(!pids.is_empty());
     cp.capsule_write_for(CapsuleWriteReason::Pause);
