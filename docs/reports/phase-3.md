@@ -21,7 +21,7 @@ command-line client stands in for the phone.
 | `delete_removes_everything`: deleting a thread removes its machine, its stored objects and its rows | Pass, fakes only | same file |
 | `an_approved_push_goes_through_once` (gap 2 of phase 1) | Pass, fakes only | same file |
 | `walking_skeleton_with_an_agent_user` (gap 1 of phase 1): the daemon as root, the agent as another user, end to end | Pass, fakes only | `crates/nanode-e2e/tests/phase1.rs` |
-| `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace` | Pass: 546 tests, 0 failed | CI |
+| `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace` | Pass: 546 tests, 0 failed | the orchestrator's run. **Corrected in phase 7:** this cell first named CI as the evidence. GitHub's check had in fact failed on this branch: one capsule test fails with the runner's newer git (2.56; 2.43 here), and the run stopped at it. The fault was real and is fixed on this branch (cd40cd7); GitHub's check now passes here with 546 tests. See the [phase 7 report](phase-7.md), "What GitHub's CI really said" |
 | The twelve end-to-end tests, repeated | 12 of 12 in six runs (three one at a time, three in parallel), and in 14 more runs, 7 of them with the processors kept busy. **One earlier run failed once** in `walking_skeleton_with_an_agent_user`; see Known gaps, 1 | run by the orchestrator on the joined branch |
 | Sandbox image builds with the capsule's base lists | Pass: 16 of 16 checks, 1.41 GB | `scripts/build-sandbox-image.sh` |
 | Capsules in a real bucket; pause and archive on a real provider | **Not run.** No account. | |

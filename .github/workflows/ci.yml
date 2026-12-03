@@ -40,6 +40,10 @@ jobs:
           --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       NANODE_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/postgres
+      # A missing screen program fails the screen tests instead of skipping
+      # them.
+      NANODE_REQUIRE_SCREEN: "1"
+      NANODE_CHROMIUM_BIN: /usr/bin/google-chrome
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v4
@@ -62,5 +66,38 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # The desktop's programs, as the sandbox image installs them
+      # (images/sandbox/Dockerfile). The runner has its own Chrome.
+      - name: Install what the screen tests need
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb xauth openbox x11vnc novnc xdotool x11-utils scrot imagemagick ffmpeg
+          test -f /usr/share/novnc/vnc.html
+          "$NANODE_CHROMIUM_BIN" --version
+          # The agent's user in the tests is `nobody`, which must be able to
+          # reach the checkout (the harness and the built programs).
+          sudo chmod o+rx "$HOME" "$HOME/work" "$(dirname "$GITHUB_WORKSPACE")" "$GITHUB_WORKSPACE"
+      # As root, as the daemon runs in a sandbox: the tests of the agent's
+      # confinement need to switch user and skip themselves otherwise. Every
+      # test binary runs even when one fails, and the output of passing
+      # tests is shown, because a test that skips itself says so there.
       - name: Test
-        run: cargo test --workspace --no-fail-fast
+        run: |
+          set -o pipefail
+          sudo -E env "PATH=$PATH" "HOME=$HOME" \
+            cargo test --workspace --no-fail-fast -- --show-output 2>&1 | tee "$RUNNER_TEMP/test.log"
+      # A test that lacks something it needs prints a SKIPPED line and
+      # passes. Here nothing may be lacking.
+      - name: No test skipped itself
+        run: |
+          grep -aE 'SKIPPED|^skipped: ' "$RUNNER_TEMP/test.log" > "$RUNNER_TEMP/skipped.log" || true
+          if [ -s "$RUNNER_TEMP/skipped.log" ]; then
+            sort "$RUNNER_TEMP/skipped.log" | uniq -c
+            echo "::error::Some tests skipped themselves; the lines above say why."
+            exit 1
+          fi
+          echo "No test skipped itself."
+      - name: Give the build directory back to the runner's user
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" target "$HOME/.cargo" "$HOME/.rustup" || true

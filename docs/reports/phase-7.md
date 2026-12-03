@@ -21,6 +21,7 @@ not been done by anyone.** The first such run is the owner's, guided by
 | The same newcomer follows "Run it with your own keys" as far as stand-in values go: the check names every missing and malformed setting without printing a value, and leads to a configuration it calls complete | **Partly**, with stand-in values only: the check led to "would start" without the source being read and named each of three deliberately broken values without printing it, but it let a missing sandbox snapshot through and the README left out several things a real first run would hit. Those faults were then fixed (below); the fixes were not tried by a second newcomer | same file |
 | `scripts/check-readme.sh` in a fresh clone: every command block of the README runs as written against the fake stack | Pass, fakes only, on the final commit; the clone was clean afterwards | run by the orchestrator |
 | `cargo fmt --check`, `cargo clippy -D warnings`, the extension's type check, the scripts' tests, `cargo test --workspace` | Pass: 1,058 tests (besides the end-to-end ones) and 97 script checks, 0 failed, none skipped | the orchestrator's run on e8a8e6b |
+| GitHub's own CI on the pull request: the same checks on GitHub's runner | "Build and test" passes: 1,081 tests (the 1,058 and the 23 end-to-end ones), 0 failed, none skipped. "Secret scan" fails, as on every pull request: the false alarm of item 5 of the owner's list | the check runs on a82e7d7. **It did not pass on phases 3 to 6 until this phase**; see "What GitHub's CI really said" below |
 | The 23 end-to-end tests, repeated | Pass, fakes only: 23 of 23 in each of 3 runs one at a time and 3 in parallel before the last fix round (a9b4dfa), and in 1 and 2 more after it (e8a8e6b) | every run's output kept |
 | The sandbox image builds, and its checks pass | Pass: 46 checks | `scripts/build-sandbox-image.sh` |
 | The control plane's image builds, and its checks pass | Pass: 11 checks | `scripts/build-control-image.sh` |
@@ -158,6 +159,57 @@ sends anything from the sandbox. The orchestrator read the installed
 package: it holds interface types and in-memory and no-op
 implementations, and no network code.
 
+## What GitHub's CI really said
+
+**The reports of phases 3, 4, 5 and 6 named CI as evidence that the
+tests passed. That was wrong, and the orchestrator wrote it without
+looking.** The numbers in those reports came from the orchestrator's own
+runs in its container. GitHub's "Build and test" check had failed on the
+head of each of those four branches, and nobody read it, because the
+other check ("Secret scan") is red on every pull request for a known
+reason and the red mark was taken to be only that. Phases 0 and 1 did
+pass on GitHub, as their reports say.
+
+What failed was one test, the same on all four branches:
+`capsule::tests::a_file_whose_name_is_not_utf8_is_listed`. It was not a
+fault of the test. The capsule's capture ran `git add --update -- .`,
+and git 2.56, which GitHub's runner has, refuses that in a repository
+with no tracked file yet ("pathspec '.' did not match any file(s) known
+to git"); git 2.43, in the container, accepts it. On a machine with the
+newer git, a repository whose files were all still untracked would have
+been left out of the capsule, and its work lost when the thread went
+cold. The capture now passes no pathspec, which means the same thing on
+both.
+
+CI also ran `cargo test` in its default way, which stops at the first
+test binary that fails, so nothing after the daemon's unit tests had run
+on GitHub since phase 3. It now runs every test
+(`--no-fail-fast`).
+
+Both changes are on this branch (cb44f73) and were carried back to the
+phase 3 branch (cd40cd7) and merged forward through phases 4, 5 and 6,
+so that each pull request's own check tells the truth. GitHub's "Build
+and test" now passes on the head of all five:
+
+| Branch | Commit | Tests on GitHub's runner |
+|---|---|---|
+| phase 3 | cd40cd7 | 546 passed, 0 failed, none skipped |
+| phase 4 | 9bc16da | 669 |
+| phase 5 | 93c60bb | 804 |
+| phase 6 | 80958e2 | 973 |
+| phase 7 | a82e7d7 | 1,081 |
+
+The counts for phases 5 and 6 are higher than in those reports because
+tests were added to those branches after the reports were written. The
+evidence cells of the four earlier reports are corrected and say so.
+
+What this does not change: these are still the same tests against
+fakes. The sandbox image's build and the repeated end-to-end runs are
+not part of GitHub's CI; they were run by the orchestrator only. And the
+machines Nanode's sandboxes will really run on have whatever git the
+sandbox image installs (2.43 today, from the image's base), so the fault
+would have shown there only after an image update.
+
 ## Decisions made in this phase
 
 - [0020](../decisions/0020-who-may-use-it-and-what-is-enforced.md): who
@@ -233,6 +285,11 @@ None hides a test that fails today.
     `a_missed_start_is_picked_up_by_the_next_tick` (control plane) and
     the firewall tests before their fix.
 13. Open from earlier phases: as listed in the phase 6 report.
+14. **GitHub's CI covers less than the orchestrator's runs.** It does
+    not build the sandbox image or the control plane's image, and it
+    runs the end-to-end tests once. One version of git is tested on
+    each side (2.56 on GitHub, 2.43 here and in the image); the fault
+    above was found only because they differ.
 
 ## What a real account must confirm
 
