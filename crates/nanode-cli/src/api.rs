@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nanode_proto::client::{
-    CreateThread, DecideApproval, EventsPage, EventsQuery, MessageAccepted, NewMessage, Thread, ThreadList,
+    CreateThread, DecideApproval, DesktopControl, EventsPage, EventsQuery, LiveView, MessageAccepted,
+    NewMessage, SignedUrl, Thread, ThreadList,
 };
-use nanode_proto::common::{ApprovalDecision, MessageMode};
+use nanode_proto::common::{ApprovalDecision, ControlHolder, MessageMode};
 use reqwest::{Method, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -258,5 +259,70 @@ impl Api {
             .call(Method::PATCH, "/v1/me/settings", &[], Some(patch))
             .await?
             .1)
+    }
+
+    /// `GET /v1/threads/{id}/artifacts/{artifact_id}/url`: a signed URL for
+    /// the artifact's bytes, made for this request.
+    pub async fn artifact_url(&self, thread: Uuid, artifact: Uuid) -> Result<SignedUrl, ApiError> {
+        self.typed::<_, Value>(
+            Method::GET,
+            &format!("/v1/threads/{thread}/artifacts/{artifact}/url"),
+            &[],
+            None,
+        )
+        .await
+    }
+
+    /// `POST /v1/threads/{id}/desktop/live-view`: starts the desktop if
+    /// needed and answers a signed URL. Each call signs a new one.
+    pub async fn live_view(&self, thread: Uuid) -> Result<LiveView, ApiError> {
+        self.typed::<_, Value>(
+            Method::POST,
+            &format!("/v1/threads/{thread}/desktop/live-view"),
+            &[],
+            None,
+        )
+        .await
+    }
+
+    /// `POST /v1/threads/{id}/desktop/control`.
+    pub async fn desktop_control(&self, thread: Uuid, holder: ControlHolder) -> Result<(), ApiError> {
+        self.call(
+            Method::POST,
+            &format!("/v1/threads/{thread}/desktop/control"),
+            &[],
+            Some(&DesktopControl { holder }),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// The bytes behind a signed URL, and their `Content-Type`. The URL is
+    /// its own credential: no token is sent with it.
+    pub async fn download(&self, url: &SignedUrl) -> Result<(Vec<u8>, Option<String>), ApiError> {
+        let response = self
+            .http
+            .get(url.url.expose())
+            .send()
+            .await
+            .map_err(|e| ApiError::Transport(e.without_url().to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(ApiError::Server {
+                status: status.as_u16(),
+                code: "download_failed".to_owned(),
+                message: "The storage refused the artifact's URL.".to_owned(),
+            });
+        }
+        let mime = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| ApiError::Transport(e.without_url().to_string()))?;
+        Ok((bytes.to_vec(), mime))
     }
 }
