@@ -1,0 +1,40 @@
+[package]
+name = "nanode-cli"
+description = "nanode, the command-line client of Nanode and the reference client of the client protocol."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+name = "nanode_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nanode"
+path = "src/main.rs"
+
+[dependencies]
+nanode-proto = { path = "../nanode-proto" }
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

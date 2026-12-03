@@ -1,0 +1,26 @@
+[package]
+name = "nanode-e2e"
+description = "Starts a whole Nanode system inside a test: database, fakes, control plane, real daemon and Pi."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+nanode-control = { path = "../nanode-control" }
+nanode-fakes = { path = "../nanode-fakes" }
+nanode-proto = { path = "../nanode-proto" }
+nanode-sandbox = { path = "../nanode-sandbox" }
+anyhow.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true

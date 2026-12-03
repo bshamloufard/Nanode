@@ -1,0 +1,21 @@
+//! `nanode`, the command-line client: the stand-in for the phone and the
+//! reference client of the client protocol (`docs/contracts/client-protocol.md`).
+//!
+//! The library half holds everything but `main`, so tests drive it in
+//! process:
+//!
+//! - [`log::ThreadLog`]: one thread as a client holds it, with the `seq`,
+//!   delta and `rev` rules; pure state.
+//! - [`client::Connection`]: the socket, reconnects, resubscriptions,
+//!   token refresh and close codes, reporting to a [`client::Handler`].
+//! - [`api::Api`]: the HTTP API; [`session::Sessions`]: Supabase sign-in.
+//! - [`output::Printer`]: output for people or `--json`.
+//! - [`cli`]: the commands.
+
+pub mod api;
+pub mod cli;
+pub mod client;
+pub mod config;
+pub mod log;
+pub mod output;
+pub mod session;

@@ -1,0 +1,631 @@
+//! Phase 1's exit test and its companions (docs/specs/p1-overview.md, "The
+//! exit test"; docs/specs/p1-cli-e2e.md). Fake-only: every vendor is a
+//! fake; Postgres, the control plane, `nanoded`, Pi and git are real, and
+//! the client is the real `nanode` binary.
+
+use std::time::Duration;
+
+use nanode_e2e::{
+    DEFAULT_BRANCH, REPO_NAME, REPO_OWNER, Records, SEED_FILE, SEED_TEXT, System, files_containing,
+    system_or_skip,
+};
+use nanode_fakes::anthropic::script;
+use serde_json::Value;
+use uuid::Uuid;
+
+/// The longest a whole scripted turn may take, start-up included. Each
+/// takes a few seconds; this only stops a broken run from hanging.
+const TURN_LIMIT: Duration = Duration::from_secs(120);
+/// The longest one step inside a turn may take to show.
+const STEP_LIMIT: Duration = Duration::from_secs(60);
+
+const REPO: &str = "acme/web";
+
+/// A bash command that waits (at most a minute) until the harness creates
+/// `$HOME/<name>`: a gate the test opens when it is ready.
+fn gate(name: &str) -> String {
+    format!(
+        "bash: for i in $(seq 600); do [ -e \"$HOME/{name}\" ] && break; sleep 0.1; done; echo gate {name} open"
+    )
+}
+
+/// Opens a gate made by [`gate`] in the system's one sandbox.
+fn open_gate(sys: &System, name: &str) {
+    let machines = sys.sandbox_dirs();
+    assert_eq!(machines.len(), 1, "one sandbox: {machines:?}");
+    std::fs::write(machines[0].join("home").join(name), b"").expect("opening the gate");
+}
+
+fn thread_of(record: &Value) -> Uuid {
+    record["event"]["thread_id"]
+        .as_str()
+        .and_then(|t| Uuid::parse_str(t).ok())
+        .expect("an event names its thread")
+}
+
+fn is_event(record: &Value, ty: &str) -> bool {
+    record["op"] == "event" && record["event"]["type"] == ty
+}
+
+fn item_of(event: &Value) -> &Value {
+    &event["data"]["item"]
+}
+
+/// The applied events have `seq` 1, 2, 3, … and arrived in that order.
+fn assert_gap_free(records: &Records, thread: &str) -> Vec<Value> {
+    let events = records.events(thread);
+    for (i, e) in events.iter().enumerate() {
+        assert_eq!(
+            e["seq"].as_i64(),
+            Some(i as i64 + 1),
+            "events in seq order with no gap; got {:?}",
+            events.iter().map(|e| e["seq"].clone()).collect::<Vec<_>>()
+        );
+    }
+    events
+}
+
+fn position(events: &[Value], what: &str, pick: impl Fn(&Value) -> bool) -> usize {
+    events
+        .iter()
+        .position(pick)
+        .unwrap_or_else(|| panic!("no {what} in {:#?}", types(events)))
+}
+
+fn types(events: &[Value]) -> Vec<String> {
+    events
+        .iter()
+        .map(|e| format!("{} {}", e["seq"], e["type"].as_str().unwrap_or("")))
+        .collect()
+}
+
+/// The text rebuilt from `delta` records of one item, applying the offset
+/// rule (events.md, guarantee 10).
+fn rebuild(deltas: &[Value], item: &str) -> String {
+    let mut text: Vec<char> = Vec::new();
+    for d in deltas.iter().filter(|d| d["item_id"] == item) {
+        let offset = d["offset"].as_u64().unwrap_or(0) as usize;
+        if offset > text.len() {
+            continue;
+        }
+        text.truncate(offset);
+        text.extend(d["text"].as_str().unwrap_or("").chars());
+    }
+    text.into_iter().collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn walking_skeleton() {
+    let sys = system_or_skip!("walking_skeleton");
+    let main_before = sys
+        .github
+        .branch_head(REPO_OWNER, REPO_NAME, DEFAULT_BRANCH)
+        .expect("main");
+
+    // Sign in on a device of its own, with the real binary.
+    let device = sys.new_device("walking-skeleton");
+    let login = sys.login(&device, &sys.user).await;
+    assert!(login.status.success(), "login: {}", login.stderr);
+    assert!(login.stdout().contains(&sys.user.email), "{}", login.stdout());
+
+    let branch = "nanode/greeting";
+    let prompt = format!(
+        "Change the greeting in README.md and open a pull request.\n\n{}",
+        script(&[
+            &format!(
+                "say: I'll change the greeting on a branch of its own.\n\
+                 bash: sed -i 's/Hello, world/Hello, Nanode/' README.md && git checkout -b {branch} \
+                 && git commit -am 'Change the greeting' && git push origin {branch}"
+            ),
+            r#"tool: open_pull_request {"title": "Change the greeting", "body": "Says hello to Nanode."}"#,
+            // Straight to the default branch, past the daemon's own hook:
+            // the git proxy must refuse it.
+            "bash: git push --no-verify origin HEAD:main",
+            "say: Opened the pull request; pushing to main needs your approval.",
+        ])
+    );
+    let out = sys
+        .run_nanode(&device, &["run", "--repo", REPO, "--json", &prompt], TURN_LIMIT)
+        .await;
+    assert_eq!(
+        out.code(),
+        0,
+        "nanode run: {}\nstdout:\n{}",
+        out.stderr,
+        out.stdout()
+    );
+    let records = out.records();
+    let first = records.ops("event").first().cloned().expect("an event");
+    let thread = thread_of(&first);
+    let tid = thread.to_string();
+
+    // The client's log: seq order, no gap, the path of one prompt.
+    let events = assert_gap_free(&records, &tid);
+    assert_eq!(events[0]["type"], "thread.created");
+    assert_eq!(events[0]["data"]["repo"]["base_branch"], DEFAULT_BRANCH);
+    assert_eq!(events[1]["type"], "message.user");
+    let waking = position(&events, "thread.state waking", |e| {
+        e["type"] == "thread.state" && e["data"]["state"] == "waking"
+    });
+    let active = position(&events, "thread.state active", |e| {
+        e["type"] == "thread.state" && e["data"]["state"] == "active"
+    });
+    let started = position(&events, "turn.started", |e| e["type"] == "turn.started");
+    assert!(
+        1 < waking && waking < active && active < started,
+        "{:#?}",
+        types(&events)
+    );
+    assert_eq!(events[started]["data"]["input_seqs"], serde_json::json!([2]));
+    let turn = events[started]["turn_id"].clone();
+    let completed = position(&events, "turn.completed", |e| e["type"] == "turn.completed");
+    assert_eq!(events[completed]["turn_id"], turn);
+    assert_eq!(completed, events.len() - 1, "turn.completed is last");
+
+    let items: Vec<&Value> = events[started..completed]
+        .iter()
+        .filter(|e| e["type"] == "item.completed")
+        .map(item_of)
+        .collect();
+    let texts: Vec<&str> = items
+        .iter()
+        .filter(|i| i["kind"] == "agent_message")
+        .filter_map(|i| i["text"].as_str())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "I'll change the greeting on a branch of its own.",
+            "Opened the pull request; pushing to main needs your approval."
+        ]
+    );
+    let tools: Vec<(&str, &str)> = items
+        .iter()
+        .filter(|i| i["kind"] == "tool_call")
+        .map(|i| {
+            (
+                i["tool"].as_str().unwrap_or(""),
+                i["status"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tools,
+        [("bash", "ok"), ("open_pull_request", "ok"), ("bash", "error")]
+    );
+    // Every item started before it completed, inside the turn.
+    for item in &items {
+        let id = &item["id"];
+        let s = position(&events, "item.started", |e| {
+            e["type"] == "item.started" && item_of(e)["id"] == *id
+        });
+        assert!(started < s && s < completed, "item {id} inside the turn");
+    }
+
+    // The pull request: an artifact in the log, and open at the fake GitHub.
+    let artifact = position(&events, "artifact.created", |e| e["type"] == "artifact.created");
+    assert!(started < artifact && artifact < completed);
+    assert_eq!(events[artifact]["data"]["kind"], "pull_request");
+    let pulls = sys.github.pull_requests(REPO_OWNER, REPO_NAME);
+    assert_eq!(pulls.len(), 1, "{pulls:?}");
+    assert_eq!(pulls[0].state, "open");
+    assert_eq!(pulls[0].head_ref, branch);
+    assert_eq!(pulls[0].base_ref, DEFAULT_BRANCH);
+    assert_eq!(events[artifact]["data"]["url"], pulls[0].html_url.as_str());
+
+    // The branch: one commit on main's head, changing the file as scripted.
+    let head = sys
+        .github
+        .branch_head(REPO_OWNER, REPO_NAME, branch)
+        .expect("the branch was pushed");
+    let commit = sys
+        .github
+        .commit_info(REPO_OWNER, REPO_NAME, &head)
+        .expect("its head commit");
+    assert_eq!(commit.parents, std::slice::from_ref(&main_before));
+    assert_eq!(commit.changed_paths, [SEED_FILE]);
+    assert_eq!(
+        sys.github
+            .file_at(REPO_OWNER, REPO_NAME, branch, SEED_FILE)
+            .as_deref(),
+        Some(SEED_TEXT.replace("Hello, world", "Hello, Nanode").as_str())
+    );
+    assert_eq!(pulls[0].head_sha, head);
+
+    // The push straight to main: refused by the git proxy, main unchanged.
+    let refused = items
+        .iter()
+        .find(|i| i["tool"] == "bash" && i["status"] == "error")
+        .expect("the push to main");
+    let output = refused["output"]["text"].as_str().unwrap_or("");
+    assert!(output.contains("approval_required"), "{output}");
+    assert_eq!(
+        sys.github.branch_head(REPO_OWNER, REPO_NAME, DEFAULT_BRANCH),
+        Some(main_before)
+    );
+
+    // Usage: non-zero and equal to what the fake model reported.
+    let calls = sys.anthropic.message_calls();
+    assert_eq!(calls.len(), 4, "four scripted steps, four model calls");
+    let sum = |f: fn(&nanode_fakes::anthropic::Usage) -> u64| -> u64 {
+        calls.iter().map(|c| c.usage.as_ref().map_or(0, f)).sum()
+    };
+    let usage = &events[completed]["data"]["usage"];
+    assert_eq!(events[completed]["data"]["status"], "completed");
+    assert_eq!(usage["model_calls"], 4);
+    assert_eq!(usage["input_tokens"], sum(|u| u.input_tokens));
+    assert_eq!(usage["output_tokens"], sum(|u| u.output_tokens));
+    assert_eq!(usage["cache_read_tokens"], sum(|u| u.cache_read_input_tokens));
+    assert_eq!(
+        usage["cache_write_tokens"],
+        sum(|u| u.cache_creation_input_tokens)
+    );
+    assert!(usage["input_tokens"].as_u64() > Some(0));
+    assert!(usage["output_tokens"].as_u64() > Some(0));
+    assert!(usage["model_cost_usd_micros"].as_i64() > Some(0));
+
+    // Deltas streamed the first message's text.
+    let first_text = items
+        .iter()
+        .find(|i| i["kind"] == "agent_message")
+        .expect("a message");
+    let deltas = records.deltas(&tid);
+    let id = first_text["id"].as_str().expect("item id");
+    assert!(
+        deltas.iter().any(|d| d["item_id"] == id && d["kind"] == "text"),
+        "no delta for the text item"
+    );
+    assert_eq!(rebuild(&deltas, id), first_text["text"].as_str().unwrap_or(""));
+
+    // The model key: the fake saw it on every call, and never a Nanode
+    // token or the user's access token.
+    let session = std::fs::read_to_string(device.dir.join("session.json")).expect("session");
+    let access: Value = serde_json::from_str(&session).expect("session JSON");
+    let access = access["access_token"].as_str().expect("access token").to_owned();
+    for c in &calls {
+        assert!(c.key_matched, "call {} did not carry the configured key", c.seq);
+        assert!(!c.contains("nd1."), "call {} carried a Nanode token", c.seq);
+        assert!(!c.contains(&access), "call {} carried the user's token", c.seq);
+        assert_eq!(c.header("authorization"), None, "call {}", c.seq);
+    }
+
+    // Nothing in the sandbox holds the model key or a GitHub token.
+    let mut secrets = vec![sys.anthropic.api_key().to_owned()];
+    secrets.extend(sys.github.issued_tokens());
+    assert!(secrets.len() > 1, "the control plane got installation tokens");
+    let needles: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let machines = sys.sandbox_dirs();
+    assert_eq!(machines.len(), 1);
+    let found = files_containing(&machines[0], &needles);
+    assert!(
+        found.is_empty(),
+        "secrets found in the sandbox (needle 0 is the model key, others GitHub tokens): {found:?}"
+    );
+
+    sys.stop().await;
+}
+
+/// The `seq` a `nanode send --json` printed.
+fn sent_seq(out: &nanode_e2e::Output) -> i64 {
+    assert_eq!(out.code(), 0, "nanode send: {}", out.stderr);
+    out.records()
+        .0
+        .first()
+        .and_then(|r| r["seq"].as_i64())
+        .expect("send prints its seq")
+}
+
+/// Waits until the gated bash call of a `run` has started; returns the
+/// thread.
+async fn wait_for_bash(run: &mut nanode_e2e::Running) -> Uuid {
+    let started = run
+        .wait_for(STEP_LIMIT, "the gated bash call", |r| {
+            is_event(r, "item.started") && item_of(&r["event"])["tool"] == "bash"
+        })
+        .await;
+    thread_of(&started)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn steer_and_queue() {
+    let sys = system_or_skip!("steer_and_queue");
+    let prompt = format!(
+        "Wait for the go-ahead.\n\n{}",
+        script(&[
+            &format!("say: Waiting.\n{}", gate("go")),
+            "say: Taking your note in.",
+        ])
+    );
+    let mut run = sys.spawn_nanode(&sys.device, &["run", "--repo", REPO, "--json", &prompt]);
+    let thread = wait_for_bash(&mut run).await;
+    let tid = thread.to_string();
+
+    // While the turn waits at the gate: one message steered, one queued.
+    let steer = sys
+        .run_nanode(
+            &sys.device,
+            &["send", &tid, "Also mention the tests.", "--steer", "--json"],
+            STEP_LIMIT,
+        )
+        .await;
+    let steer_seq = sent_seq(&steer);
+    let queued = sys
+        .run_nanode(
+            &sys.device,
+            &["send", &tid, "Then tidy up.", "--json"],
+            STEP_LIMIT,
+        )
+        .await;
+    let queue_seq = sent_seq(&queued);
+    open_gate(&sys, "go");
+    let out = run.finish(TURN_LIMIT).await;
+    assert_eq!(
+        out.code(),
+        0,
+        "nanode run: {}\nstdout:\n{}",
+        out.stderr,
+        out.stdout()
+    );
+
+    let events = assert_gap_free(&out.records(), &tid);
+    let modes: Vec<(i64, &str)> = events
+        .iter()
+        .filter(|e| e["type"] == "message.user")
+        .map(|e| {
+            (
+                e["seq"].as_i64().unwrap_or(0),
+                e["data"]["mode"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(modes, [(2, "queue"), (steer_seq, "steer"), (queue_seq, "queue")]);
+    let turns: Vec<&Value> = events.iter().filter(|e| e["type"] == "turn.started").collect();
+    assert_eq!(turns.len(), 1, "one turn: {:#?}", types(&events));
+    let first_turn = turns[0]["turn_id"].clone();
+    assert_eq!(turns[0]["data"]["input_seqs"], serde_json::json!([2]));
+    let consumed = |seq: i64| {
+        position(&events, &format!("input.consumed of {seq}"), |e| {
+            e["type"] == "input.consumed" && e["data"]["input_seq"] == seq
+        })
+    };
+    let (steered_at, queued_at) = (consumed(steer_seq), consumed(queue_seq));
+    let completed = position(&events, "turn.completed", |e| e["type"] == "turn.completed");
+    for at in [steered_at, queued_at] {
+        assert_eq!(events[at]["turn_id"], first_turn, "taken into the running turn");
+        assert!(at < completed, "{:#?}", types(&events));
+    }
+    assert!(
+        steered_at < queued_at,
+        "the steer is taken in before the queued message: {:#?}",
+        types(&events)
+    );
+    assert_eq!(events[completed]["data"]["status"], "completed");
+    let last = events.last().and_then(|e| e["seq"].as_i64()).expect("events");
+
+    // A message after the turn ended starts a new turn; a second client
+    // follows it from where the first left off (`watch --after`).
+    let mut watch = sys.spawn_nanode(
+        &sys.device,
+        &["watch", &tid, "--after", &last.to_string(), "--json"],
+    );
+    watch
+        .wait_for(STEP_LIMIT, "watch's caught_up", |r| r["op"] == "caught_up")
+        .await;
+    let third = sys
+        .run_nanode(
+            &sys.device,
+            &["send", &tid, "One more thing.", "--json"],
+            STEP_LIMIT,
+        )
+        .await;
+    let third_seq = sent_seq(&third);
+    let started = watch
+        .wait_for(TURN_LIMIT, "the second turn.started", |r| {
+            is_event(r, "turn.started")
+        })
+        .await;
+    assert_eq!(
+        started["event"]["data"]["input_seqs"],
+        serde_json::json!([third_seq])
+    );
+    let second_turn = started["event"]["turn_id"].clone();
+    assert_ne!(second_turn, first_turn, "a new turn");
+    watch
+        .wait_for(TURN_LIMIT, "the second turn.completed", |r| {
+            is_event(r, "turn.completed") && r["event"]["turn_id"] == second_turn
+        })
+        .await;
+    let later = watch.kill().await.records().events(&tid);
+    assert_eq!(
+        later.first().and_then(|e| e["seq"].as_i64()),
+        Some(last + 1),
+        "watch --after starts right after it"
+    );
+    for (i, e) in later.iter().enumerate() {
+        assert_eq!(e["seq"].as_i64(), Some(last + 1 + i as i64), "no gap");
+    }
+    sys.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn abort_stops_turn() {
+    let sys = system_or_skip!("abort_stops_turn");
+    let long = "This answer streams slowly, a few characters at a time, so that there is \
+                plenty of time to abort it long before it is finished.";
+    let prompt = format!(
+        "Answer slowly.\n\n{}",
+        script(&[&format!("slow: 250\nsay: {long}")])
+    );
+    let mut run = sys.spawn_nanode(&sys.device, &["run", "--json", &prompt]);
+    let delta = run
+        .wait_for(STEP_LIMIT, "the first delta", |r| r["op"] == "delta")
+        .await;
+    let tid = delta["thread_id"].as_str().expect("thread").to_owned();
+    let abort = sys.run_nanode(&sys.device, &["abort", &tid], STEP_LIMIT).await;
+    assert_eq!(abort.code(), 0, "nanode abort: {}", abort.stderr);
+    let out = run.finish(TURN_LIMIT).await;
+    assert_eq!(
+        out.code(),
+        3,
+        "run exits 3 for an aborted turn: {}\nstdout:\n{}",
+        out.stderr,
+        out.stdout()
+    );
+
+    let events = assert_gap_free(&out.records(), &tid);
+    let done = events.last().expect("events");
+    assert_eq!(done["type"], "turn.completed", "{:#?}", types(&events));
+    assert_eq!(done["data"]["status"], "aborted");
+    assert_eq!(done["data"]["aborted_by"], "user");
+    let finished = events
+        .iter()
+        .filter(|e| e["type"] == "item.completed")
+        .any(|e| item_of(e)["text"] == long);
+    assert!(!finished, "the slow answer was cut short");
+    sys.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconnect_misses_nothing() {
+    let sys = system_or_skip!("reconnect_misses_nothing");
+    let prompt = format!(
+        "Wait, then report.\n\n{}",
+        script(&[
+            &format!("say: Waiting for the go-ahead.\n{}", gate("go")),
+            "say: All of this happened while the client was offline.",
+        ])
+    );
+    let mut run = sys.spawn_nanode(&sys.device, &["run", "--json", &prompt]);
+    let thread = wait_for_bash(&mut run).await;
+    let tid = thread.to_string();
+    let seen_before = Records::parse(run.lines()).events(&tid).len() as i64;
+
+    // The client loses its network; the turn goes on and ends meanwhile.
+    sys.take_clients_offline();
+    open_gate(&sys, "go");
+    sys.wait_stored_event(thread, TURN_LIMIT, "turn.completed", |e| {
+        e.event_type == "turn.completed"
+    })
+    .await;
+    sys.restore_client_network();
+
+    let out = run.finish(TURN_LIMIT).await;
+    assert_eq!(
+        out.code(),
+        0,
+        "nanode run: {}\nstdout:\n{}",
+        out.stderr,
+        out.stdout()
+    );
+    let records = out.records();
+    assert!(
+        !records.client("reconnected").is_empty(),
+        "the client reconnected:\n{}",
+        out.stdout()
+    );
+    let resubscribed = records.client("resubscribed");
+    let after = resubscribed
+        .first()
+        .and_then(|r| r["after_seq"].as_i64())
+        .expect("the client resubscribed");
+    assert!(
+        after >= seen_before,
+        "resubscribed after the last applied seq ({after} < {seen_before})"
+    );
+
+    // Complete, gap-free and exactly what the database holds.
+    let events = assert_gap_free(&records, &tid);
+    let stored = sys.stored_events(thread).await;
+    assert_eq!(events.len(), stored.len(), "{:#?}", types(&events));
+    for (got, want) in events.iter().zip(&stored) {
+        assert_eq!(got["seq"].as_i64(), Some(want.seq));
+        assert_eq!(got["type"].as_str(), Some(want.event_type.as_str()));
+        assert_eq!(
+            got["turn_id"].as_str().map(str::to_owned),
+            want.turn_id.map(|t| t.to_string()),
+            "seq {}",
+            want.seq
+        );
+        assert_eq!(got["data"], want.data, "seq {}", want.seq);
+    }
+    assert!(
+        events.iter().any(|e| e["seq"].as_i64() > Some(after)),
+        "events arrived after the reconnect"
+    );
+    sys.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_clients_see_the_same() {
+    let sys = system_or_skip!("two_clients_see_the_same");
+    let tablet = sys.new_device("tablet");
+    let login = sys.login(&tablet, &sys.user).await;
+    assert!(login.status.success(), "{}", login.stderr);
+    assert_ne!(tablet.device_id(), sys.device.device_id(), "two devices");
+
+    let prompt = format!(
+        "Look around.\n\n{}",
+        script(&[
+            &format!("say: Looking.\n{}", gate("go")),
+            "bash: ls && git log --oneline",
+            "say: That is the repository.",
+        ])
+    );
+    let mut run = sys.spawn_nanode(&sys.device, &["run", "--repo", REPO, "--json", &prompt]);
+    let thread = wait_for_bash(&mut run).await;
+    let tid = thread.to_string();
+    // The second device joins mid-turn, from the start of the history.
+    let mut watch = sys.spawn_nanode(&tablet, &["watch", &tid, "--from-start", "--json"]);
+    watch
+        .wait_for(STEP_LIMIT, "the tablet's caught_up", |r| r["op"] == "caught_up")
+        .await;
+    open_gate(&sys, "go");
+    let out = run.finish(TURN_LIMIT).await;
+    assert_eq!(
+        out.code(),
+        0,
+        "nanode run: {}\nstdout:\n{}",
+        out.stderr,
+        out.stdout()
+    );
+    watch
+        .wait_for(TURN_LIMIT, "the tablet's turn.completed", |r| {
+            is_event(r, "turn.completed")
+        })
+        .await;
+    let watched = watch.kill().await;
+
+    let phone_log = assert_gap_free(&out.records(), &tid);
+    let tablet_log = assert_gap_free(&watched.records(), &tid);
+    assert_eq!(phone_log, tablet_log, "both devices hold the same log");
+    assert_eq!(
+        phone_log.last().map(|e| e["type"].clone()),
+        Some(Value::from("turn.completed"))
+    );
+
+    // Another user cannot see the thread: it answers as if it did not exist.
+    let stranger = sys.create_user();
+    let laptop = sys.new_device("stranger");
+    let login = sys.login(&laptop, &stranger).await;
+    assert!(login.status.success(), "{}", login.stderr);
+    let events = sys
+        .run_nanode(&laptop, &["events", &tid, "--json"], STEP_LIMIT)
+        .await;
+    assert_eq!(events.code(), 1, "{}", events.stdout());
+    assert!(events.lines.is_empty(), "{}", events.stdout());
+    assert!(
+        events.stderr.contains("thread_not_found") && events.stderr.contains("404"),
+        "{}",
+        events.stderr
+    );
+    let watch = sys
+        .run_nanode(&laptop, &["watch", &tid, "--json"], STEP_LIMIT)
+        .await;
+    assert_eq!(watch.code(), 1, "{}", watch.stdout());
+    assert!(watch.stderr.contains("thread_not_found"), "{}", watch.stderr);
+    assert!(
+        Records::parse(&watch.lines).events(&tid).is_empty(),
+        "the stranger saw no event"
+    );
+    sys.stop().await;
+}
