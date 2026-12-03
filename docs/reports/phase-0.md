@@ -91,6 +91,13 @@ tests most of them.
 33. The error body is `{statusCode, message, error}`.
 34. A VM's entrypoint does not start `nanoded` by itself.
 
+Three matter more than the rest, because a wrong guess is a security or
+correctness hole and not a failed test: whether the toolbox runs `command`
+through a POSIX shell (the adapter's argument quoting assumes so); whether
+Daytona's toolbox proxy passes the account's API key through to the VM; and
+whether a duplicate name is refused (item 1), on which idempotent create
+rests.
+
 Also unknown until then: real pause and resume latency, whether WebSockets
 pass the signed preview URL (the live view needs them), and whether an
 organisation setting caps a sandbox's lifetime.
