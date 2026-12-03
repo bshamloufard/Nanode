@@ -224,3 +224,53 @@ async fn a_timeout_stops_a_pipeline_whose_first_process_has_exited() {
     assert!(!r.state_lost);
     terms.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_of_a_terminal_that_ended_meanwhile_answers_terminal_not_found() {
+    let Some((_dir, terms)) =
+        agent_terminals("an_open_of_a_terminal_that_ended_meanwhile_answers_terminal_not_found")
+    else {
+        return;
+    };
+    let mut link = terms.connect();
+    let (term, _) = terms.create_user(80, 24).expect("u1");
+    // Its prompt is in the scrollback, so an open waits for room for it.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while term.scrollback().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a prompt");
+    link.budget.reserve(MAX_UNSENT).await;
+    link.request(ControlRequest {
+        id: 7,
+        call: ControlCall::TermOpen(TermOpen {
+            terminal_id: Some(term.id.clone()),
+            cols: 80,
+            rows: 24,
+        }),
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The terminal ends while the open waits; then there is room.
+    terms.end_terminal(&term).await;
+    link.sent(MAX_UNSENT);
+    let answer = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(LinkOut::Text(msg)) = link.recv().await
+                && let DaemonToControl::Res(res) = *msg
+            {
+                return res;
+            }
+        }
+    })
+    .await
+    .expect("an answer");
+    assert_eq!(answer.id, 7);
+    assert!(!answer.ok, "{answer:?}");
+    assert_eq!(
+        answer.error.map(|e| e.code.to_string()).as_deref(),
+        Some(codes::TERMINAL_NOT_FOUND)
+    );
+    terms.shutdown().await;
+}

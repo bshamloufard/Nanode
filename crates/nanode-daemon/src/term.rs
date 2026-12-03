@@ -579,10 +579,23 @@ impl Terminals {
         let reserved = lock(&term.data).scrollback.len();
         budget.reserve(reserved).await;
         let mut st = lock(&self.inner.state);
+        // A terminal that ended meanwhile is not attached, and the answer
+        // says so (daemon-protocol.md, `term.open`).
+        let ended = !st.terms.get(&term.id).is_some_and(|t| Arc::ptr_eq(t, &term));
         let Some(c) = st.conn.as_mut().filter(|c| c.id == conn) else {
             return;
         };
         if !Arc::ptr_eq(&budget, &c.budget) {
+            return;
+        }
+        if ended {
+            budget.release(reserved);
+            let e = ErrorInfo::new(
+                codes::TERMINAL_NOT_FOUND,
+                format!("terminal {} has ended", term.id),
+            );
+            let res = Response::failure(req, e);
+            let _ = c.out.send(LinkOut::Text(Box::new(DaemonToControl::Res(res))));
             return;
         }
         let number = c.next_number;
@@ -597,14 +610,6 @@ impl Terminals {
         let res = Response::success(req, &result)
             .unwrap_or_else(|e| Response::failure(req, ErrorInfo::new(codes::INTERNAL, e.to_string())));
         let _ = c.out.send(LinkOut::Text(Box::new(DaemonToControl::Res(res))));
-        // A terminal that ended meanwhile is not attached.
-        if !st.terms.get(&term.id).is_some_and(|t| Arc::ptr_eq(t, &term)) {
-            budget.release(reserved);
-            return;
-        }
-        let Some(c) = st.conn.as_mut() else {
-            return;
-        };
         c.attaches.insert(number, term.id.clone());
         let scrollback = term.scrollback();
         let sent = scrollback.len();
