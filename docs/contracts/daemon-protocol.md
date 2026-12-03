@@ -302,7 +302,7 @@ without acting again.
 | `capsule.commit` | `manifest` (without `n`) | `capsule_n`. See capsule.md for the checks. |
 | `artifact.begin` | `kind`, `title`, `mime`, `bytes`, `duration_ms?` | `artifact_id`, `put_url` |
 | `artifact.commit` | `artifact_id` | none. The control plane appends `artifact.created`. |
-| `artifact.link` | `kind`, `title`, `url` | `artifact_id`. For things stored elsewhere. |
+| `artifact.link` | `kind`, `title`, `url` | `artifact_id`. For things stored elsewhere. `url` must be `https`; `kind` may not be `pull_request`, which only `pr.open` makes (else `invalid_request`). |
 | `pr.open` | `repo` (`owner/name`), `head`, `base`, `title`, `body`, `draft?` | `url`, `number` |
 | `approval.request` | `kind`, `summary`, `details`, `item_id?` | `approval_id`. The decision arrives later as `approval.resolved`. No `expires_at`: the control plane sets that on `approval.requested` (never, in phase 1). |
 | `approval.cancel` | `approval_id` | none. The control plane resolves the approval `cancelled`, by `daemon`. Cancelling an approval already resolved does nothing. |

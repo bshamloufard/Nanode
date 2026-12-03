@@ -1064,14 +1064,26 @@ impl RequestCtx {
         a: nanode_proto::daemon::ArtifactLink,
     ) -> StoreResult<StoredResponse> {
         const METHOD: &str = "artifact.link";
-        let url_ok = url::Url::parse(&a.url).is_ok_and(|u| matches!(u.scheme(), "https" | "http"));
+        // Only pr.open makes pull_request artifacts: a linked one could
+        // point anywhere while the app shows it as the thread's PR.
+        if a.kind == ArtifactKind::PullRequest {
+            return self
+                .refuse(
+                    key,
+                    METHOD,
+                    ErrorCode::InvalidRequest,
+                    "pull_request artifacts come from pr.open.",
+                )
+                .await;
+        }
+        let url_ok = url::Url::parse(&a.url).is_ok_and(|u| u.scheme() == "https" && u.host().is_some());
         if !url_ok || a.title.is_empty() {
             return self
                 .refuse(
                     key,
                     METHOD,
                     ErrorCode::InvalidRequest,
-                    "An http(s) url and a title are required.",
+                    "An https url and a title are required.",
                 )
                 .await;
         }

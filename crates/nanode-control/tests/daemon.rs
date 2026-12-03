@@ -538,6 +538,51 @@ async fn pr_open_with_one_key_opens_one_pull_request() {
 }
 
 #[tokio::test]
+async fn artifact_link_takes_https_and_never_makes_a_pull_request() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let cases = [
+        (
+            "pull_request",
+            "https://github.com/acme/web/pull/12",
+            Some("invalid_request"),
+        ),
+        ("preview", "http://example.com/", Some("invalid_request")),
+        ("preview", "javascript:alert(1)", Some("invalid_request")),
+        ("preview", "https://example.com/app", None),
+    ];
+    for (i, (kind, url, refused)) in cases.into_iter().enumerate() {
+        let id = i as u64 + 1;
+        d.send_raw(
+            &json!({ "t": "req", "id": id, "key": format!("l-{id}"), "method": "artifact.link",
+                "params": { "kind": kind, "title": "Link", "url": url } })
+            .to_string(),
+        )
+        .await;
+        let res = d
+            .until(|m| match m {
+                ControlToDaemon::Res(r) if r.id == id => Some(r.clone()),
+                _ => None,
+            })
+            .await;
+        assert_eq!(
+            res.error.as_ref().map(|e| e.code.as_str().to_owned()).as_deref(),
+            refused,
+            "{kind} {url}"
+        );
+    }
+    let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM artifacts WHERE thread_id = $1")
+        .bind(thread)
+        .fetch_all(&app.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(kinds, ["preview"]);
+}
+
+#[tokio::test]
 async fn approvals_go_from_daemon_to_user_and_back() {
     let db = need_db!();
     let app = TestApp::start(db).await;
