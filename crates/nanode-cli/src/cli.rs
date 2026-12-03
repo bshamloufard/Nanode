@@ -260,8 +260,8 @@ pub enum GithubAction {
     /// code must come from a linking this same account started.
     Link {
         /// Finish a linking already started with the code its page showed,
-        /// without asking for new URLs.
-        #[arg(long)]
+        /// without asking for new URLs. (A code may start with `-`.)
+        #[arg(long, allow_hyphen_values = true)]
         code: Option<String>,
     },
     /// The linked GitHub account and repositories.
@@ -1159,6 +1159,14 @@ mod tests {
             Command::Github {
                 action: GithubAction::Link { code: Some(c) }
             } if c == "abc"
+        ));
+        // Base64url: a code may start with `-`.
+        let args = Args::try_parse_from(["nanode", "github", "link", "--code", "-sAbc_d"]).expect("parses");
+        assert!(matches!(
+            args.command,
+            Command::Github {
+                action: GithubAction::Link { code: Some(c) }
+            } if c == "-sAbc_d"
         ));
         let args = Args::try_parse_from(["nanode", "github", "link"]).expect("parses");
         assert!(matches!(
