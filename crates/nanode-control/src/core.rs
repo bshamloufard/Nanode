@@ -45,7 +45,9 @@ pub struct Tunables {
     pub client_queue: usize,
     /// How often coalesced deltas are forwarded (about 50 ms).
     pub delta_flush_interval: Duration,
-    /// Fresh proxy and git tokens are sent this long after the last ones.
+    /// Fresh proxy and git tokens are sent this long after the last ones:
+    /// when a third of their 15 minutes is left (daemon-protocol.md), so
+    /// 10 minutes.
     pub token_refresh_interval: Duration,
     /// How long `turn.completed` waits for model calls in flight (5 s).
     pub usage_wait: Duration,
@@ -172,7 +174,7 @@ impl Default for Tunables {
             daemon_ping_interval: Duration::from_secs(15),
             client_queue: 4096,
             delta_flush_interval: Duration::from_millis(50),
-            token_refresh_interval: Duration::from_secs(45 * 60),
+            token_refresh_interval: Duration::from_secs(10 * 60),
             usage_wait: Duration::from_secs(5),
             turn_idle_limit: Duration::from_secs(15 * 60),
             abort_grace: Duration::from_secs(60),
