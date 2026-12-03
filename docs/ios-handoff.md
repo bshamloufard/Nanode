@@ -905,10 +905,13 @@ user sees it twice (the CLI writes `ESC [H ESC [2J ESC [3J`).
 whatever runs in the machine, the agent included, and the server relays
 them unchanged (finding S8). The emulator must:
 
-- answer no query: no clipboard read by OSC 52, no window title or icon
-  report, no colour or status report. Every answer would be typed into
-  the agent's shell as if the user had typed it, where the agent reads
-  it;
+- answer no query whose answer says something about the device or the
+  user: no clipboard read by OSC 52, no window title or icon report, no
+  colour report. Every answer would be typed into the agent's shell as
+  if the user had typed it, where the agent reads it. Answers that only
+  describe the terminal's own state (the cursor's position, the
+  terminal's type and size) are fine, and full-screen programs wait for
+  them;
 - not write the device's clipboard (OSC 52 set) without the user
   agreeing each time;
 - show a hyperlink's target (OSC 8) before opening it, and open it only
@@ -1328,10 +1331,11 @@ them; each has its reason.
 7. **Say that a terminal is the agent's, and do not let its bytes act on
    the phone.** Show, wherever a terminal is opened, that every terminal
    runs as the agent's user and the agent can see what is typed there.
-   The terminal emulator answers no query (OSC 52 clipboard read, title
-   and icon reports, colour and status reports), writes the clipboard
-   only with the user's agreement, and shows a hyperlink's target before
-   opening it (section 6, Terminal). *Why:* review findings S4 and S8,
+   The terminal emulator answers no query about the device or the user
+   (OSC 52 clipboard read, title and icon reports, colour reports; the
+   cursor's position and the terminal's type and size are fine), writes
+   the clipboard only with the user's agreement, and shows a hyperlink's
+   target before opening it (section 6, Terminal). *Why:* review findings S4 and S8,
    `client-protocol.md`, Binary frames. The agent owns every terminal's
    shell, and the bytes are written by whatever runs in the machine: an
    emulator that answered a query would type the answer, a clipboard's
@@ -1698,9 +1702,3 @@ fixtures match `webhooks.md` and `events.md`). What differs now:
    `terminal.closed` fixtures use ids such as `t_2`; the daemon names user
    terminals `u1`, `u2`, … (`daemon-protocol.md`, Terminals). Ids are
    opaque; no client difference.
-6. **Which queries the emulator may answer.** `client-protocol.md`
-   (Binary frames) says the emulator "answers no query", listing
-   clipboard, title, icon, colour and status reports. Read literally that
-   includes a cursor position report, which some full-screen programs
-   wait for. Follow the contract; if a program the user needs hangs for
-   want of an answer, report it rather than answering.
