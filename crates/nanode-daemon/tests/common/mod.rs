@@ -43,6 +43,12 @@ pub const DEADLINE: Duration = Duration::from_secs(60);
 /// The model id the control plane configures.
 pub const MODEL: &str = "nanode-test-model";
 
+/// Lets a daemon that runs as root with no agent user run Pi as root, as
+/// the local development provider does. Tests that run Pi as the test
+/// process's own user pass it; it means nothing to a daemon that is not
+/// root.
+pub const ROOT_AGENT: (&str, &str) = ("NANODE_ALLOW_ROOT_AGENT", "1");
+
 /// The repository root.
 pub fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -982,11 +988,27 @@ impl Sandbox {
     }
 
     pub fn spawn(&mut self, extra_env: &[(&str, &str)]) -> Daemon {
+        self.spawn_with(None, extra_env)
+    }
+
+    /// [`Sandbox::spawn`], with descriptor 9 open on `leak` (not
+    /// close-on-exec) when the daemon starts.
+    pub fn spawn_with(&mut self, leak: Option<&Path>, extra_env: &[(&str, &str)]) -> Daemon {
         self.spawned += 1;
         let log_path = self.tmp.path().join(format!("daemon-{}.log", self.spawned));
         let log = std::fs::File::create(&log_path).expect("log file");
         let log_err = log.try_clone().expect("log file");
-        let child = Command::new(env!("CARGO_BIN_EXE_nanoded"))
+        let mut cmd = match leak {
+            None => Command::new(env!("CARGO_BIN_EXE_nanoded")),
+            Some(path) => {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", "exec 9<\"$1\"; shift; exec \"$@\"", "sh"])
+                    .arg(path)
+                    .arg(env!("CARGO_BIN_EXE_nanoded"));
+                cmd
+            }
+        };
+        let child = cmd
             .arg("--boot-file")
             .arg(&self.boot)
             .env_clear()

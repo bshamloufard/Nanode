@@ -48,9 +48,8 @@ impl Pi {
         generation: u64,
         out: mpsc::UnboundedSender<(u64, Output)>,
     ) -> anyhow::Result<Self> {
-        let mut cmd = runner.command(&launch.program);
+        let mut cmd = runner.command(&launch.program, &launch.cwd);
         cmd.args(&launch.args)
-            .current_dir(&launch.cwd)
             .envs(launch.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

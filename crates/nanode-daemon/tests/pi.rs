@@ -6,7 +6,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Cp, NextWelcome, Reply, Setup, environ, rebuild, unique, wait_pi};
+use common::{Cp, NextWelcome, ROOT_AGENT, Reply, Setup, environ, rebuild, unique, wait_pi};
 use nanode_proto::daemon::{DaemonCall, HarnessStatus};
 use nanode_proto::{ApprovalDecision, MessageMode};
 use nix::sys::signal::{Signal, kill};
@@ -42,7 +42,7 @@ async fn completed(cp: &Cp, turn: uuid::Uuid) -> nanode_proto::daemon::DaemonEve
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prompt_streams_a_text_item_and_completes_with_harness_usage() {
     let pi = pi_or_skip!("a_prompt_streams_a_text_item_and_completes_with_harness_usage");
-    let s = Setup::start(pi, false, &[]).await;
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     let hello = &s.cp.hellos()[0];
     assert_eq!(hello.harness.name, "pi");
     assert_eq!(hello.harness.version, "1.7.0");
@@ -95,7 +95,7 @@ async fn a_prompt_streams_a_text_item_and_completes_with_harness_usage() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bash_call_becomes_a_tool_item_with_suffix_deltas_and_an_exit_code() {
     let pi = pi_or_skip!("a_bash_call_becomes_a_tool_item_with_suffix_deltas_and_an_exit_code");
-    let s = Setup::start(pi, false, &[]).await;
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.input(
         1,
         MessageMode::Queue,
@@ -146,7 +146,7 @@ async fn a_bash_call_becomes_a_tool_item_with_suffix_deltas_and_an_exit_code() {
 #[tokio::test(flavor = "multi_thread")]
 async fn queue_and_steer_join_the_running_turn_and_an_input_after_idle_starts_a_new_one() {
     let pi = pi_or_skip!("queue_and_steer_join_the_running_turn_and_an_input_after_idle_starts_a_new_one");
-    let s = Setup::start(pi, false, &[]).await;
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.input(1, MessageMode::Queue, "BASH:sleep 2; echo slept");
     let turn =
         s.cp.wait_event("turn.started", |_| true)
@@ -191,7 +191,7 @@ async fn queue_and_steer_join_the_running_turn_and_an_input_after_idle_starts_a_
 #[tokio::test(flavor = "multi_thread")]
 async fn a_text_starting_with_a_slash_reaches_the_model_and_is_not_a_command() {
     let pi = pi_or_skip!("a_text_starting_with_a_slash_reaches_the_model_and_is_not_a_command");
-    let s = Setup::start(pi, false, &[]).await;
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     // `/model` is one of Pi's own commands.
     s.cp.input(1, MessageMode::Queue, "/model something");
     let started = s.cp.wait_event("turn.started", |_| true).await;
@@ -204,7 +204,7 @@ async fn a_text_starting_with_a_slash_reaches_the_model_and_is_not_a_command() {
 #[tokio::test(flavor = "multi_thread")]
 async fn abort_cancels_queued_inputs_ends_the_turn_aborted_and_cancels_late_inputs() {
     let pi = pi_or_skip!("abort_cancels_queued_inputs_ends_the_turn_aborted_and_cancels_late_inputs");
-    let s = Setup::start(pi, false, &[]).await;
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.input(1, MessageMode::Queue, "BASH:sleep 30");
     let turn =
         s.cp.wait_event("turn.started", |_| true)
@@ -248,7 +248,7 @@ async fn abort_cancels_queued_inputs_ends_the_turn_aborted_and_cancels_late_inpu
 #[tokio::test(flavor = "multi_thread")]
 async fn an_approval_is_asked_for_and_its_decision_reaches_the_tool() {
     let pi = pi_or_skip!("an_approval_is_asked_for_and_its_decision_reaches_the_tool");
-    let s = Setup::start(pi, false, &[]).await;
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.input(1, MessageMode::Queue, "APPROVE:Deploy the thing");
     let turn =
         s.cp.wait_event("turn.started", |_| true)
@@ -280,7 +280,7 @@ async fn an_approval_is_asked_for_and_its_decision_reaches_the_tool() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_open_approval_does_not_keep_an_aborted_run_alive() {
     let pi = pi_or_skip!("an_open_approval_does_not_keep_an_aborted_run_alive");
-    let s = Setup::start(pi, false, &[]).await;
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.input(1, MessageMode::Queue, "APPROVE:Spend money");
     let turn =
         s.cp.wait_event("turn.started", |_| true)
@@ -304,7 +304,7 @@ async fn an_open_approval_does_not_keep_an_aborted_run_alive() {
 #[tokio::test(flavor = "multi_thread")]
 async fn after_a_reconnect_unacknowledged_events_come_again_with_the_same_n() {
     let pi = pi_or_skip!("after_a_reconnect_unacknowledged_events_come_again_with_the_same_n");
-    let s = Setup::start(pi, false, &[]).await;
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.set_auto_ack(false);
     s.cp.input(1, MessageMode::Queue, "say hello");
     let turn =
@@ -343,7 +343,7 @@ async fn after_a_reconnect_unacknowledged_events_come_again_with_the_same_n() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_turn_is_dropped_and_repair_deltas_follow_welcome() {
     let pi = pi_or_skip!("a_closed_turn_is_dropped_and_repair_deltas_follow_welcome");
-    let s = Setup::start(pi, false, &[]).await;
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     // Repair: a slow text item is open across a reconnect.
     s.cp.input(1, MessageMode::Queue, "SLOW");
     let turn =
@@ -401,7 +401,7 @@ async fn a_closed_turn_is_dropped_and_repair_deltas_follow_welcome() {
 #[tokio::test(flavor = "multi_thread")]
 async fn killing_pi_fails_the_turn_restarts_it_and_three_crashes_stop_the_restarts() {
     let pi = pi_or_skip!("killing_pi_fails_the_turn_restarts_it_and_three_crashes_stop_the_restarts");
-    let s = Setup::start(pi, false, &[]).await;
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     let first = wait_pi(s.daemon.pid, &[]).await;
     s.cp.input(1, MessageMode::Queue, "BASH:sleep 30");
     let turn =
@@ -453,7 +453,7 @@ async fn killing_pi_fails_the_turn_restarts_it_and_three_crashes_stop_the_restar
 #[tokio::test(flavor = "multi_thread")]
 async fn the_repository_is_cloned_through_the_git_proxy_with_the_credential_helper() {
     let pi = pi_or_skip!("the_repository_is_cloned_through_the_git_proxy_with_the_credential_helper");
-    let s = Setup::start(pi, true, &[]).await;
+    let s = Setup::start(pi, true, &[ROOT_AGENT]).await;
     let readme = s.sb.workspace.join("r/README.md");
     assert_eq!(
         std::fs::read_to_string(&readme).expect("cloned"),
@@ -513,7 +513,7 @@ async fn the_repository_is_cloned_through_the_git_proxy_with_the_credential_help
 #[tokio::test(flavor = "multi_thread")]
 async fn open_pull_request_reaches_the_control_plane_and_returns_its_url() {
     let pi = pi_or_skip!("open_pull_request_reaches_the_control_plane_and_returns_its_url");
-    let s = Setup::start(pi, true, &[]).await;
+    let s = Setup::start(pi, true, &[ROOT_AGENT]).await;
     s.cp.input(1, MessageMode::Queue, "PR:Fix the thing");
     let turn =
         s.cp.wait_event("turn.started", |_| true)
@@ -545,7 +545,7 @@ async fn open_pull_request_reaches_the_control_plane_and_returns_its_url() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_push_to_the_default_branch_is_blocked_until_approved() {
     let pi = pi_or_skip!("a_push_to_the_default_branch_is_blocked_until_approved");
-    let s = Setup::start(pi, true, &[]).await;
+    let s = Setup::start(pi, true, &[ROOT_AGENT]).await;
     s.cp.input(1, MessageMode::Queue, "BASH:git push origin main");
     let turn =
         s.cp.wait_event("turn.started", |_| true)
@@ -579,7 +579,7 @@ async fn a_push_to_the_default_branch_is_blocked_until_approved() {
 #[tokio::test(flavor = "multi_thread")]
 async fn no_token_reaches_the_daemons_or_pis_environment_and_pi_holds_only_the_dummy_key() {
     let pi = pi_or_skip!("no_token_reaches_the_daemons_or_pis_environment_and_pi_holds_only_the_dummy_key");
-    let s = Setup::start(pi, true, &[]).await;
+    let s = Setup::start(pi, true, &[ROOT_AGENT]).await;
     let pi_pid = wait_pi(s.daemon.pid, &[]).await;
     for (who, pid) in [("daemon", s.daemon.pid), ("Pi", pi_pid)] {
         let env = environ(pid);
@@ -647,7 +647,7 @@ async fn no_token_reaches_the_daemons_or_pis_environment_and_pi_holds_only_the_d
 #[tokio::test(flavor = "multi_thread")]
 async fn the_input_mark_survives_sigkill_of_the_daemon() {
     let pi = pi_or_skip!("the_input_mark_survives_sigkill_of_the_daemon");
-    let mut s = Setup::start(pi, false, &[]).await;
+    let mut s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.input(1, MessageMode::Queue, "say hello");
     let turn =
         s.cp.wait_event("turn.started", |_| true)
@@ -665,7 +665,7 @@ async fn the_input_mark_survives_sigkill_of_the_daemon() {
         serde_json::from_str(&std::fs::read_to_string(s.sb.home.join("state.json")).expect("state.json"))
             .expect("json");
     assert_eq!(state["last_input_seq"], 2);
-    let _again = s.sb.spawn(&[]);
+    let _again = s.sb.spawn(&[ROOT_AGENT]);
     let hello =
         s.cp.wait("a hello from the new daemon", |cp| cp.hellos().get(1).cloned())
             .await;
@@ -748,7 +748,7 @@ async fn pi_and_its_tools_run_as_the_agent_user() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_model_call_fails_the_turn_with_the_code_of_its_status() {
     let pi = pi_or_skip!("a_failed_model_call_fails_the_turn_with_the_code_of_its_status");
-    let s = Setup::start(pi, false, &[]).await;
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     let body = json!({"type": "error", "error": {"type": "budget_exceeded", "message": "the thread's budget is spent"}});
     s.cp.push_replies((0..4).map(|_| Reply::Error(402, body.to_string())));
     s.cp.input(1, MessageMode::Queue, "say hello");
@@ -760,4 +760,56 @@ async fn a_failed_model_call_fails_the_turn_with_the_code_of_its_status() {
     let done = completed(&s.cp, turn).await;
     assert_eq!(done.data["status"], "failed");
     assert_eq!(done.data["error"]["code"], "budget_exceeded");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_daemon_with_no_agent_user_does_not_run_pi_as_root() {
+    let pi = pi_or_skip!("a_root_daemon_with_no_agent_user_does_not_run_pi_as_root");
+    if !nix::unistd::Uid::effective().is_root() {
+        eprintln!(
+            "SKIPPED a_root_daemon_with_no_agent_user_does_not_run_pi_as_root: the test process is not root"
+        );
+        return;
+    }
+    let mut sb = common::Sandbox::new(pi);
+    let cp = Cp::start(&sb.git_root).await;
+    sb.write_boot(&cp, "tok-boot-1");
+    let daemon = sb.spawn(&[]);
+    let notice = cp
+        .wait_event("notice", |e| e.data["code"] == "harness_unavailable")
+        .await;
+    let message = notice.data["message"].as_str().expect("message");
+    assert!(message.contains("NANODE_ALLOW_ROOT_AGENT"), "{message}");
+    cp.wait_status(|st| st.harness == HarnessStatus::Unavailable)
+        .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(common::pi_pids(daemon.pid).is_empty(), "Pi was started");
+    assert!(
+        !sb.home.join("pi-agent").exists(),
+        "nothing is set up for an agent that will not run"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_descriptor_the_daemon_inherited_reaches_pi() {
+    let pi = pi_or_skip!("no_descriptor_the_daemon_inherited_reaches_pi");
+    let mut sb = common::Sandbox::new(pi);
+    let cp = Cp::start(&sb.git_root).await;
+    let canary = sb.tmp.path().join("inherited-canary");
+    std::fs::write(&canary, "x").expect("canary");
+    sb.write_boot(&cp, "tok-boot-1");
+    let daemon = sb.spawn_with(Some(&canary), &[ROOT_AGENT]);
+    cp.wait_status(|st| st.harness == HarnessStatus::Running).await;
+    let pi_pid = wait_pi(daemon.pid, &[]).await;
+    for (who, pid) in [("daemon", daemon.pid), ("Pi", pi_pid)] {
+        let open: Vec<std::path::PathBuf> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .expect("fd dir")
+            .flatten()
+            .filter_map(|e| std::fs::read_link(e.path()).ok())
+            .collect();
+        assert!(
+            !open.contains(&canary),
+            "{who} holds the inherited descriptor: {open:?}"
+        );
+    }
 }

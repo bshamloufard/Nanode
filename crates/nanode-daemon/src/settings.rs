@@ -21,6 +21,9 @@ pub struct Settings {
     pub extension_dir: PathBuf,
     /// `NANODE_AGENT_USER`.
     pub agent_user: Option<String>,
+    /// `NANODE_ALLOW_ROOT_AGENT=1`: a root daemon with no agent user may run
+    /// the agent as root (the local development provider sets it).
+    pub allow_root_agent: bool,
     /// The daemon's own binary, for the git credential helper.
     pub exe: PathBuf,
 }

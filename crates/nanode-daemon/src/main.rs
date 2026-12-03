@@ -64,6 +64,8 @@ struct Args {
     extension_dir: Option<PathBuf>,
     #[arg(long, hide = true)]
     agent_user: Option<String>,
+    #[arg(long, hide = true)]
+    allow_root_agent: bool,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -90,6 +92,9 @@ fn main() -> ExitCode {
         eprintln!("nanoded: --boot-file is required");
         return ExitCode::from(2);
     };
+    // Before anything is opened: what the daemon's parent left open must
+    // not reach the agent's processes.
+    close_inherited_fds();
     // Read what is needed from the environment before scrubbing it.
     let settings = Settings {
         home: path_setting(args.home.clone(), "NANODE_HOME", DEFAULT_HOME),
@@ -105,6 +110,8 @@ fn main() -> ExitCode {
             .clone()
             .or_else(|| std::env::var("NANODE_AGENT_USER").ok())
             .filter(|u| !u.is_empty()),
+        allow_root_agent: args.allow_root_agent
+            || std::env::var("NANODE_ALLOW_ROOT_AGENT").is_ok_and(|v| v == "1"),
         exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("nanoded")),
     };
     init_tracing();
@@ -151,6 +158,7 @@ fn run(boot_file: PathBuf, settings: Settings) -> anyhow::Result<()> {
         users::is_root(),
         settings.agent_user.as_deref(),
         Path::new(users::AGENT_USER_FILE),
+        settings.allow_root_agent,
     );
     if let users::Resolution::Switch(user) = &users {
         tracing::info!(user = %user.name, uid = user.uid, "the agent's processes run as the agent user");
@@ -235,8 +243,30 @@ fn scrub_environment(boot_file: &Path, settings: &Settings) -> Option<String> {
     if let Some(user) = &settings.agent_user {
         command.arg("--agent-user").arg(user);
     }
+    if settings.allow_root_agent {
+        command.arg("--allow-root-agent");
+    }
     let error = command.env_clear().envs(kept).exec();
     Some(error.to_string())
+}
+
+/// Closes every file descriptor above stderr that this process inherited.
+/// Everything the daemon opens itself is close-on-exec (Rust's default), so
+/// after this a child gets only the three standard ones. Runs first thing in
+/// `main`, while nothing in this process owns a descriptor above 2.
+fn close_inherited_fds() {
+    let Ok(dir) = std::fs::read_dir("/proc/self/fd") else {
+        return;
+    };
+    let fds: Vec<i32> = dir
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .filter(|fd| *fd > 2)
+        .collect();
+    // The directory's own descriptor is in the list and already closed.
+    for fd in fds {
+        let _ = nix::unistd::close(fd);
+    }
 }
 
 fn is_scrubbed(name: &std::ffi::OsStr) -> bool {

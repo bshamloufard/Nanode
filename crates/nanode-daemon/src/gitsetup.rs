@@ -92,9 +92,8 @@ pub struct GitContext {
 
 impl GitContext {
     fn command(&self, cwd: &Path) -> tokio::process::Command {
-        let mut cmd = self.runner.command("git");
-        cmd.current_dir(cwd)
-            .envs(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        let mut cmd = self.runner.command("git", cwd);
+        cmd.envs(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(Stdio::null());
         cmd
     }
