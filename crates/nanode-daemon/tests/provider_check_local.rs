@@ -37,8 +37,40 @@ impl Drop for KillGroups {
             if let Some(pgid) = meta["pgid"].as_i64().and_then(|p| i32::try_from(p).ok()) {
                 let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
             }
+            // Each daemon runs in a session of its own, outside that group.
+            let sids: Vec<i32> = meta["sessions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s["sid"].as_i64().and_then(|p| i32::try_from(p).ok()))
+                .collect();
+            for pid in in_sessions(&sids) {
+                let _ = nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGKILL);
+            }
         }
     }
+}
+
+/// The live processes whose session is one of `sids`.
+fn in_sessions(sids: &[i32]) -> Vec<i32> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        // After the name, which may hold spaces: state, parent, group, session.
+        let session = stat
+            .rsplit_once(") ")
+            .and_then(|(_, rest)| rest.split(' ').nth(3))
+            .and_then(|s| s.parse::<i32>().ok());
+        if session.is_some_and(|s| sids.contains(&s)) {
+            out.push(pid);
+        }
+    }
+    out
 }
 
 fn on_path(program: &str) -> bool {

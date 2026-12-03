@@ -382,13 +382,21 @@ async fn walking_skeleton_with_an_agent_user() {
         }
     }
 
-    // Processes: of the machine's group and everything below it (Pi runs in
-    // a group of its own), only the group's leader and the daemon are
-    // root's; everything else, Pi included, is the agent's.
+    // Processes: of the machine's group, of the session its daemon runs in,
+    // and everything below them (Pi runs in a group of its own), only the
+    // group's leader, the session's placeholder and the daemon are root's;
+    // everything else, Pi included, is the agent's.
     let meta: Value =
         serde_json::from_slice(&std::fs::read(machine.join("meta.json")).expect("meta.json")).expect("meta");
     let pgid = i32::try_from(meta["pgid"].as_i64().expect("a process group")).expect("a pgid");
-    let members = machine_processes(pgid);
+    let sids: Vec<i32> = meta["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s["sid"].as_i64().and_then(|p| i32::try_from(p).ok()))
+        .collect();
+    assert_eq!(sids.len(), 1, "one daemon, in one session of its own: {meta}");
+    let members = machine_processes(pgid, &sids);
     let (agents, others): (Vec<&Member>, Vec<&Member>) = members
         .iter()
         .partition(|m| m.uids.iter().all(|u| *u == agent.uid));
@@ -399,6 +407,8 @@ async fn walking_skeleton_with_an_agent_user() {
                 "neither root nor the agent"
             } else if m.pid == pgid && m.comm == "sleep" {
                 "leader"
+            } else if sids.contains(&m.pid) && m.comm == "sleep" {
+                "placeholder"
             } else if m.comm == "nanoded" && m.cmdline.contains("--boot-file") {
                 "daemon"
             } else {
@@ -407,7 +417,7 @@ async fn walking_skeleton_with_an_agent_user() {
         })
         .collect();
     kinds.sort_unstable();
-    assert_eq!(kinds, ["daemon", "leader"], "{members:#?}");
+    assert_eq!(kinds, ["daemon", "leader", "placeholder"], "{members:#?}");
     assert!(
         // Pi names its process `pi`.
         agents.iter().any(|m| m.comm == "pi"),
@@ -456,11 +466,16 @@ struct Member {
     uids: Vec<u32>,
 }
 
-/// The live processes of the group `pgid` and every live process below
-/// them.
-fn machine_processes(pgid: i32) -> Vec<Member> {
+/// The live processes of the group `pgid`, those of the groups the
+/// sessions `sids` began with (a session's first group has its number),
+/// and every live process below them.
+fn machine_processes(pgid: i32, sids: &[i32]) -> Vec<Member> {
     let all = live_processes();
-    let mut pids: Vec<i32> = all.iter().filter(|p| p.pgrp == pgid).map(|p| p.pid).collect();
+    let mut pids: Vec<i32> = all
+        .iter()
+        .filter(|p| p.pgrp == pgid || sids.contains(&p.pgrp))
+        .map(|p| p.pid)
+        .collect();
     loop {
         let below: Vec<i32> = all
             .iter()

@@ -488,7 +488,7 @@ async fn the_daemon_is_never_asked_for_a_firewall() {
     fx.provider.start_daemon(&m, &boot()).await.expect("start_daemon");
     fx.counter_grows(&m, 0).await;
     assert_eq!(
-        members_env(fx.pgid(&m), "nanoded.lock", "NANODE_FIREWALL"),
+        members_env(&fx, &m, "nanoded.lock", "NANODE_FIREWALL"),
         vec![None]
     );
 }
