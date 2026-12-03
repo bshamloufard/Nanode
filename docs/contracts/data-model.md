@@ -54,6 +54,7 @@ append) and so locked the user's row.
 | `github_links` | user who linked a GitHub account | `user_id` primary key, `github_user_id`, `github_login`, `linked_at`. One GitHub account per user. |
 | `github_installations` | GitHub App installation a user reaches | `(installation_id, user_id)` primary key, `account_login`. Several users may reach one installation. |
 | `github_installation_repos` | repository a user may use | `(user_id, installation_id, repo_id)` primary key, `full_name` (looked up without regard to case). A thread may use a repository only when it has a row here for the thread's user, the installation GitHub reports for the repository is that row's, and GitHub says the linked account can still push to it (client-protocol.md, Linking GitHub). That the App is installed on the repository is not enough. Rows are written only by the linking flow, all of a user's at once. |
+| `account_deletions` | account being deleted | `user_id` primary key (no foreign key: the row must outlive the user's other rows and may outlive the sign-in user), `requested_at`. Present from `DELETE /v1/me` until the last step is done. |
 | `github_link_attempts` | linking started | `state_hash` primary key (SHA-256 of the `state` in the URL), `user_id`, `expires_at`, `used_at`; and once GitHub has answered: `code_hash` (SHA-256 of the link code the page shows), `github_user_id`, `github_login`, `found` (json: the installations and repositories read). Neither `state` nor the link code is stored. Rows are deleted by the sweep an hour after `expires_at`. |
 | `thread_watches` | branch a thread cares about | `(thread_id, repo_full_name, branch)` primary key (`repo_full_name` spelled as the linked repository is in `github_installation_repos`), `pr_number`, `head_sha`, `head_at` (when GitHub answered the push that set `head_sha`: a watch only moves forward in that order), `ci_failures` (CI failures since the user's last message), `updated_at`. At most 20 per thread (webhooks.md, Watches). |
 | `webhook_deliveries` | webhook received | `(source, delivery_id)` primary key, `event`, `received_at`, `work` (json: what is left to do after the answer, empty when nothing), `processed_at`. Makes webhooks idempotent. The scheduler takes up rows with `work` and no `processed_at` that are over a minute old. Rows are deleted by the sweep after 7 days. The body of a delivery is not stored. |
@@ -338,6 +339,31 @@ order, each step idempotent:
    which are kept so that deleting a thread does not erase spend.
 4. Delete the `threads` row, and send `thread.patch` with `deleted: true`.
 
+### Deleting an account
+
+`DELETE /v1/me` inserts the user's row in `account_deletions` (doing
+nothing if it is there) and answers. While the row exists the control
+plane refuses the user's other requests, closes their sockets, creates no
+thread for them and starts no trigger for their threads. The tick drives
+the rest, each step idempotent and safe to run concurrently:
+
+1. Move every thread of the user that is not `deleting` to `deleting`
+   (Deleting, above, then does its work).
+2. When the user has no thread left: in one transaction delete their
+   rows in `user_settings`, `devices`, `user_secrets`, `github_links`,
+   `github_installations`, `github_installation_repos` and
+   `github_link_attempts`, and set `user_id` to null on their
+   `usage_ledger` rows.
+3. When the service holds the sign-in provider's admin key, delete the
+   sign-in user through its admin API; a user who is already gone counts
+   as done.
+4. Delete the `account_deletions` row.
+
+The order matters: the sign-in user goes last, because deleting it first
+would remove the threads' rows (the trigger on `auth.users`) before their
+machines and objects were destroyed, leaving those to the hourly sweep. A
+step that fails is tried again by the next tick; nothing is skipped.
+
 ### The reaper
 
 `POST /internal/cron/tick`, called every minute by Supabase Cron with a
@@ -381,6 +407,8 @@ safe to run concurrently and does, in order:
 8. Threads waiting for a slot: start those that may start now, in the
    order given under "Thread lifecycle". This catches any start that was
    missed when a slot freed.
+9. Accounts in `account_deletions`: carry the deletion on (Deleting an
+   account).
 
 Steps 2, 3 and 3b count silence and absence from no earlier than the start
 of the control-plane process, so that after a restart every daemon has the full
