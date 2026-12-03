@@ -30,6 +30,11 @@ pub(crate) enum Auth {
     None,
     App(u64),
     Installation(String),
+    /// A user token: the user and the App it was issued for.
+    User {
+        user_id: u64,
+        app_id: u64,
+    },
 }
 
 /// An answer before it becomes a response.
@@ -102,6 +107,9 @@ async fn handle(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Some(key) = uri.path().strip_prefix(super::ci::LOG_PATH) {
+        return log_download(&s, &method, &uri, &headers, key);
+    }
     let (credential, answer) = dispatch(&s, &method, &uri, &headers, &body).await;
     s.world().record(RecordedRequest {
         seq: 0,
@@ -157,6 +165,45 @@ async fn handle(
     resp
 }
 
+/// A log download URL: no credential is needed (the URL is the secret).
+fn log_download(s: &Shared, method: &Method, uri: &Uri, headers: &HeaderMap, key: &str) -> Response {
+    let authorized = headers.contains_key("authorization");
+    let (status, body) = if method == Method::GET {
+        super::ci::serve_log(s, key, authorized)
+    } else {
+        (405, Vec::new())
+    };
+    s.world().record(RecordedRequest {
+        seq: 0,
+        surface: Surface::Logs,
+        method: method.to_string(),
+        path: uri.path().to_owned(),
+        headers: headers
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.as_str().to_owned(),
+                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                )
+            })
+            .collect(),
+        credential: if authorized {
+            Credential::Invalid("authorization sent to a log URL".to_owned())
+        } else {
+            Credential::None
+        },
+        basic_user: None,
+        status,
+        body: Value::Null,
+    });
+    (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        [("content-type", "text/plain; charset=utf-8")],
+        body,
+    )
+        .into_response()
+}
+
 /// Works out the credential. `Err` is the answer for a bad one.
 fn authenticate(s: &Shared, headers: &HeaderMap) -> (Credential, Result<Auth, Answer>) {
     let Some(raw) = header_str(headers, "authorization") else {
@@ -196,6 +243,12 @@ fn authenticate(s: &Shared, headers: &HeaderMap) -> (Credential, Result<Auth, An
                 },
                 Ok(Auth::Installation(value.to_owned())),
             ),
+        };
+    }
+    if value.starts_with("ghu_") {
+        return match super::users::authenticate_user(s, value) {
+            (c, Some((user_id, app_id))) => (c, Ok(Auth::User { user_id, app_id })),
+            (c, None) => (c, Err(Answer::bad_credentials())),
         };
     }
     if value.split('.').count() == 3 {
@@ -394,17 +447,120 @@ async fn dispatch(
                 },
             )
         }),
+        ("GET", ["user"]) => with_user(&auth, |user_id, _| {
+            let w = s.world();
+            Answer::json(200, super::users::user_json(s, &w, user_id))
+        }),
+        ("GET", ["user", "installations"]) => with_user(&auth, |user_id, app_id| {
+            let (status, v) = super::users::list_user_installations(s, user_id, app_id, &q);
+            Answer::json(status, v)
+        }),
+        ("GET", ["user", "installations", id, "repositories"]) => {
+            with_user(
+                &auth,
+                |user_id, app_id| match super::users::list_user_installation_repos(s, user_id, app_id, id, &q)
+                {
+                    Some(v) => Answer::json(200, v),
+                    None => Answer::not_found(),
+                },
+            )
+        }
+        ("GET", ["repos", owner, repo, "collaborators", login, "permission"]) => {
+            with_installation(&auth, |token| {
+                in_repo(s, token, owner, repo, "metadata", Level::Read, |w, r| {
+                    match super::users::collaborator_permission(s, w, r.id, login) {
+                        Some(v) => Answer::json(200, v),
+                        None => Answer::not_found(),
+                    }
+                })
+            })
+        }
+        (
+            "GET",
+            [
+                "repos",
+                owner,
+                repo,
+                "actions",
+                "runs",
+                run,
+                "attempts",
+                attempt,
+                "jobs",
+            ],
+        ) => with_installation(&auth, |token| {
+            in_repo(
+                s,
+                token,
+                owner,
+                repo,
+                "actions",
+                Level::Read,
+                |w, r| match super::ci::jobs(s, w, r.id, run, Some(attempt), &q) {
+                    Some(v) => Answer::json(200, v),
+                    None => Answer::not_found(),
+                },
+            )
+        }),
+        ("GET", ["repos", owner, repo, "actions", "runs", run, "jobs"]) => {
+            with_installation(&auth, |token| {
+                in_repo(
+                    s,
+                    token,
+                    owner,
+                    repo,
+                    "actions",
+                    Level::Read,
+                    |w, r| match super::ci::jobs(s, w, r.id, run, None, &q) {
+                        Some(v) => Answer::json(200, v),
+                        None => Answer::not_found(),
+                    },
+                )
+            })
+        }
+        ("GET", ["repos", owner, repo, "actions", "jobs", job, "logs"]) => {
+            with_installation(&auth, |token| {
+                let mut found = None;
+                let checked = in_repo(s, token, owner, repo, "actions", Level::Read, |w, r| {
+                    found = super::ci::job_with_log(w, r.id, job);
+                    Answer::json(200, Value::Null)
+                });
+                if checked.status != 200 {
+                    return checked;
+                }
+                match found {
+                    Some(job_id) => Answer {
+                        status: 302,
+                        body: AnswerBody::Text(String::new()),
+                        headers: vec![("location", super::ci::new_log_url(s, job_id))],
+                    },
+                    None => Answer::not_found(),
+                }
+            })
+        }
         _ => Answer::not_found(),
     };
     (credential, answer)
+}
+
+fn with_user(auth: &Auth, f: impl FnOnce(u64, u64) -> Answer) -> Answer {
+    match auth {
+        Auth::User { user_id, app_id } => f(*user_id, *app_id),
+        Auth::None => Answer::error(401, "Requires authentication"),
+        // Guess: an installation token or App JWT on a user route.
+        _ => Answer::not_accessible(),
+    }
 }
 
 fn with_app(auth: &Auth, f: impl FnOnce(u64) -> Answer) -> Answer {
     match auth {
         Auth::App(id) => f(*id),
         Auth::None => Answer::error(401, "Requires authentication"),
-        // Guess: GitHub's answer to an installation token on an App route.
-        Auth::Installation(_) => Answer::error(401, "A JSON web token could not be decoded"),
+        // Guess: GitHub's answer to an installation or user token on an App
+        // route.
+        Auth::Installation(_) | Auth::User { .. } => {
+            Answer::error(401, "A JSON web token could not be decoded")
+        }
     }
 }
 
@@ -471,7 +627,7 @@ fn get_app(s: &Shared, app_id: u64) -> Answer {
     Answer::json(200, app_json(s, &w, app_id))
 }
 
-fn installation_json(s: &Shared, w: &World, i: &super::Installation) -> Value {
+pub(crate) fn installation_json(s: &Shared, w: &World, i: &super::Installation) -> Value {
     let slug = w
         .apps
         .iter()
@@ -725,7 +881,7 @@ fn list_installation_repos(s: &Shared, token: &str, q: &BTreeMap<String, String>
     )
 }
 
-fn paginate(items: Vec<Value>, q: &BTreeMap<String, String>) -> Vec<Value> {
+pub(crate) fn paginate(items: Vec<Value>, q: &BTreeMap<String, String>) -> Vec<Value> {
     let per_page = q
         .get("per_page")
         .and_then(|v| v.parse::<usize>().ok())
@@ -765,7 +921,7 @@ fn branch_sha(s: &Shared, path: &std::path::Path, branch: &str) -> Option<String
     .filter(|x| !x.is_empty())
 }
 
-fn pull_json(s: &Shared, w: &World, r: &Repo, p: &Pull) -> Value {
+pub(crate) fn pull_json(s: &Shared, w: &World, r: &Repo, p: &Pull) -> Value {
     let full = format!("{}/{}", r.owner, r.name);
     let head_sha = branch_sha(s, &r.path, &p.head_ref).unwrap_or_else(|| p.head_sha.clone());
     let base_sha = branch_sha(s, &r.path, &p.base_ref).unwrap_or_default();
