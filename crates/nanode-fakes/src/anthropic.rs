@@ -132,6 +132,7 @@ mod script;
 use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -458,6 +459,24 @@ struct Shared {
     api_key: String,
     world: Mutex<World>,
     stopping: watch::Receiver<bool>,
+    /// Streamed answers still being generated.
+    open_streams: Arc<AtomicUsize>,
+}
+
+/// Counts one streamed answer as open while it lives.
+struct OpenStream(Arc<AtomicUsize>);
+
+impl OpenStream {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for OpenStream {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Shared {
@@ -499,6 +518,7 @@ impl FakeAnthropic {
                 once_fired: HashSet::new(),
             }),
             stopping,
+            open_streams: Arc::new(AtomicUsize::new(0)),
         });
         let router = Router::new()
             .route("/v1/messages", post(messages))
@@ -542,6 +562,13 @@ impl FakeAnthropic {
             .into_iter()
             .filter(|c| c.endpoint == Endpoint::Messages)
             .collect()
+    }
+
+    /// Streamed answers still being generated: a stream counts from its
+    /// first event until its last is sent or its reader goes away, as the
+    /// provider stops generating when the connection closes.
+    pub fn open_streams(&self) -> usize {
+        self.shared.open_streams.load(Ordering::SeqCst)
     }
 
     /// Forgets the recorded requests and fired `error-once` steps.
@@ -1040,7 +1067,11 @@ async fn messages(
     }
     store(&s, call);
     let (tx, mut rx) = mpsc::channel::<Bytes>(32);
-    tokio::spawn(stream_answer(tx, answer, plan, usage, s.stopping.clone()));
+    let open = OpenStream::new(&s.open_streams);
+    tokio::spawn(async move {
+        stream_answer(tx, answer, plan, usage, s.stopping.clone()).await;
+        drop(open);
+    });
     let body = Body::from_stream(futures_util::stream::poll_fn(move |cx| {
         rx.poll_recv(cx).map(|o| o.map(Ok::<_, Infallible>))
     }));

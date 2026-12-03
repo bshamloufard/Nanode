@@ -11,9 +11,12 @@
 //! transaction as that change (`store/sandboxes.rs`), and every
 //! [`METER_PERIOD`] while it runs ([`tick`]). `sandboxes.metered_at` is
 //! where the ledger stops; each row covers whole seconds from there and is
-//! unique by machine and start, so a repeated write changes nothing. A span
-//! that crosses the start of a calendar month (UTC) is split there, so a
-//! month's budget sees exactly its own time.
+//! unique by machine and start, so a repeated write changes nothing. A row
+//! is dated (`ts`) by the start of its span, and a span that crosses the
+//! start of a calendar month (UTC) is split there, so a month's budget and
+//! `/v1/usage` see its own time (to within the second [`whole_seconds`]
+//! rounds). Spans end at the database's clock; the process's clock only
+//! decides when the periodic write looks for machines.
 //!
 //! **Storage.** A row is written when the bytes a thread holds change: a
 //! capsule committed, blobs swept, the thread's objects deleted. Its cost
@@ -88,6 +91,17 @@ pub enum RatesError {
     /// The override file could not be read or parsed.
     #[error("rate table: {0}")]
     Invalid(String),
+    /// The configured machine has no rate, so it would run free of charge.
+    #[error(
+        "rate table: no rate for provider {provider:?} at size {size:?} (NANODE_SANDBOX_SIZE); \
+         add providers.{provider}.sizes.{size} to the file NANODE_RATES_FILE names"
+    )]
+    Unpriced {
+        /// The provider.
+        provider: String,
+        /// The size.
+        size: String,
+    },
 }
 
 /// What a machine of one size costs in each billed state, in micro-dollars
@@ -219,6 +233,18 @@ impl RateTable {
         self.sandboxes.get(provider)?.get(size).copied()
     }
 
+    /// Refuse a configured machine the table cannot price: any provider but
+    /// `local` (which is free) must have a rate at `size`. Run at start-up.
+    pub fn check_priced(&self, provider: &str, size: &str) -> Result<(), RatesError> {
+        if provider == "local" || self.sandbox(provider, size).is_some() {
+            return Ok(());
+        }
+        Err(RatesError::Unpriced {
+            provider: provider.to_owned(),
+            size: size.to_owned(),
+        })
+    }
+
     /// Micro-dollars per GiB-month of storage.
     pub fn storage_micros_per_gib_month(&self) -> i64 {
         self.storage_micros_per_gib_month
@@ -295,6 +321,19 @@ struct OverrideSize {
 
 impl OverrideSize {
     fn per_hour(&self, r: &ResourceMicros, what: &str) -> Result<i64, RatesError> {
+        // Each field on its own: a negative one could hide in a positive
+        // total.
+        for (field, v) in [
+            ("vcpus", self.vcpus),
+            ("memory_gib", self.memory_gib),
+            ("disk_gib", self.disk_gib),
+        ] {
+            if !v.is_finite() || v < 0.0 {
+                return Err(RatesError::Invalid(format!(
+                    "{what}.{field} must be a non-negative number"
+                )));
+            }
+        }
         let total = self.vcpus * r.vcpu as f64
             + self.memory_gib * r.memory_gib as f64
             + self.disk_gib * r.disk_gib as f64;
@@ -346,7 +385,7 @@ pub struct Span {
 }
 
 impl Span {
-    /// Where it ends: the row's `ts`.
+    /// Where it ends. (The row's `ts` is where it starts.)
     pub fn to(&self) -> DateTime<Utc> {
         self.from + chrono::Duration::seconds(self.secs)
     }
@@ -355,6 +394,14 @@ impl Span {
 /// Cut `[from, to)` in `state` into whole-second spans, split at each
 /// start of a calendar month. Returns the spans and where the next span
 /// starts: `to` less the fraction of a second not yet counted.
+///
+/// A span is dated by its start, so no span may start before a month's
+/// start and run past it. The span cut at a month's start is rounded up to
+/// whole seconds, so it ends at the boundary or less than a second after
+/// it, and the next starts there: no time is lost or counted twice, and up
+/// to a second of the new month is counted in the old. When rounding up
+/// would pass `to`, the span stops short of the boundary and the fraction
+/// waits for the next write.
 pub fn whole_seconds(
     state: BilledState,
     from: DateTime<Utc>,
@@ -367,8 +414,14 @@ pub fn whole_seconds(
     }
     let mut boundary = next_month_start(from);
     loop {
-        let end = to.min(boundary);
-        let secs = (end - cur).num_seconds().max(0);
+        let cut = boundary < to;
+        let end = if cut { boundary } else { to };
+        let mut secs = (end - cur).num_seconds().max(0);
+        let short = cut && cur + chrono::Duration::seconds(secs) < boundary;
+        let rounded_up = short && cur + chrono::Duration::seconds(secs + 1) <= to;
+        if rounded_up {
+            secs += 1;
+        }
         if secs > 0 {
             spans.push(Span {
                 state,
@@ -377,7 +430,7 @@ pub fn whole_seconds(
             });
             cur += chrono::Duration::seconds(secs);
         }
-        if end == to {
+        if !cut || (short && !rounded_up) {
             return (spans, cur);
         }
         boundary = next_month_start(boundary);
@@ -458,10 +511,26 @@ pub async fn tick(core: &Core, due: &DueThreads) -> StoreResult<()> {
 /// No query when no thread is busy, nor before the earliest machine is
 /// due by the meter's own clock. A failed write is logged and tried again
 /// at the next tick.
+///
+/// `now` is the process's clock and only decides whether a machine is
+/// due. The rows end at the database's clock, as every other span does,
+/// so a process clock ahead of the database bills no time that has not
+/// happened.
 pub async fn meter_running(
     store: &Store,
     due: &DueThreads,
     now: DateTime<Utc>,
+) -> StoreResult<Vec<ThreadRow>> {
+    meter_running_to(store, due, now, None).await
+}
+
+/// [`meter_running`], with the rows ending at `to` instead of the
+/// database's clock (`None`). For tests that set the time.
+pub async fn meter_running_to(
+    store: &Store,
+    due: &DueThreads,
+    now: DateTime<Utc>,
+    to: Option<DateTime<Utc>>,
 ) -> StoreResult<Vec<ThreadRow>> {
     let meter = store.meter();
     if due.busy == 0 || !meter.due(now) {
@@ -476,7 +545,7 @@ pub async fn meter_running(
             next = next.map(|n| n.min(due_at));
             continue;
         }
-        match store.sandbox_tick_at(sandbox_id, now).await {
+        match store.sandbox_tick_to(sandbox_id, to).await {
             Ok(Some(thread)) => moved.push(thread),
             Ok(None) => {}
             Err(e) => {
@@ -580,6 +649,38 @@ mod tests {
     }
 
     #[test]
+    fn sizes_with_a_negative_field_are_refused() {
+        let mut rates = RateTable::builtin();
+        let err = rates
+            .apply_override(
+                r#"{"providers": {"daytona": {"running": {"vcpu_hour": 1, "memory_gib_hour": 1},
+                    "sizes": {"medium": {"vcpus": -1, "memory_gib": 8, "disk_gib": 0}}}}}"#,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("daytona.sizes.medium.vcpus"), "{err}");
+    }
+
+    #[test]
+    fn only_the_local_provider_may_run_unpriced() {
+        let mut rates = RateTable::builtin();
+        assert!(rates.check_priced("daytona", "medium").is_ok());
+        assert!(rates.check_priced("local", "anything").is_ok());
+        let err = rates.check_priced("daytona", "huge").unwrap_err();
+        assert!(err.to_string().contains("\"daytona\""), "{err}");
+        assert!(err.to_string().contains("\"huge\""), "{err}");
+        // A file that names a provider replaces its sizes: medium is gone.
+        rates
+            .apply_override(
+                r#"{"providers": {"daytona": {"running": {"vcpu_hour": 1},
+                    "sizes": {"small": {"vcpus": 1, "memory_gib": 1, "disk_gib": 1}}}}}"#,
+            )
+            .unwrap();
+        assert!(rates.check_priced("daytona", "small").is_ok());
+        assert!(rates.check_priced("daytona", "medium").is_err());
+        assert!(rates.check_priced("other", "medium").is_err());
+    }
+
+    #[test]
     fn costs_round_to_the_nearest_micro_dollar() {
         assert_eq!(span_cost(300, 166_464), 13_872);
         assert_eq!(span_cost(1, 864), 0);
@@ -601,17 +702,46 @@ mod tests {
                 Span {
                     state: BilledState::Running,
                     from: t("2026-11-30T23:59:00.250Z"),
-                    secs: 59
+                    secs: 60
                 },
                 Span {
                     state: BilledState::Running,
-                    from: t("2026-11-30T23:59:59.250Z"),
-                    secs: 61
+                    from: t("2026-12-01T00:00:00.250Z"),
+                    secs: 60
                 },
             ]
         );
         assert_eq!(next, t("2026-12-01T00:01:00.250Z"));
-        assert!(spans[0].to() < t("2026-12-01T00:00:00Z"));
+        // No span starts before the boundary and runs past it.
+        assert!(spans[1].from >= t("2026-12-01T00:00:00Z"));
+        // Ending a fraction of a second past the boundary, before the
+        // rounded-up span would end: it stops short, and the fraction waits.
+        let (spans, next) = whole_seconds(
+            BilledState::Running,
+            t("2026-11-30T23:59:58.250Z"),
+            t("2026-12-01T00:00:00.100Z"),
+        );
+        assert_eq!(spans.iter().map(|s| s.secs).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(next, t("2026-11-30T23:59:59.250Z"));
+        let (spans, next) = whole_seconds(BilledState::Running, next, t("2026-12-01T00:00:03Z"));
+        assert_eq!(
+            spans.iter().map(|s| (s.from, s.secs)).collect::<Vec<_>>(),
+            vec![
+                (t("2026-11-30T23:59:59.250Z"), 1),
+                (t("2026-12-01T00:00:00.250Z"), 2)
+            ]
+        );
+        assert_eq!(next, t("2026-12-01T00:00:02.250Z"));
+        // Whole seconds at the boundary are cut exactly there.
+        let (spans, _) = whole_seconds(
+            BilledState::Running,
+            t("2026-11-30T23:58:00Z"),
+            t("2026-12-01T00:03:00Z"),
+        );
+        assert_eq!(
+            spans.iter().map(|s| (s.from, s.secs)).collect::<Vec<_>>(),
+            vec![(t("2026-11-30T23:58:00Z"), 120), (t("2026-12-01T00:00:00Z"), 180)]
+        );
         // Nothing for an empty or backwards span.
         let at = t("2026-12-03T00:00:00Z");
         assert_eq!(whole_seconds(BilledState::Paused, at, at), (vec![], at));

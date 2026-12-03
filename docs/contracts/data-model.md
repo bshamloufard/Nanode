@@ -345,6 +345,29 @@ Three meters write to `usage_ledger`, and each write also bumps the totals on
 | `sandbox` | A sandbox leaves a billed state, and every few minutes while it runs | seconds in each state, with the provider's per-state, per-resource rates for its size |
 | `storage` | A capsule or artifact is committed or deleted | bytes now stored for the thread |
 
+A `model` row holds the provider's own counts when the call ran to its
+final usage. A streamed call cut short before it (the client went, or the
+provider stalled past the idle timeout) closes the provider's connection
+and is charged an estimate, marked `estimated` on the row: output tokens
+are the larger of what the provider had reported and one per 3 bytes of
+content seen (text, thinking and tool input), at most the request's
+`max_tokens`; input tokens are the provider's from `message_start`, or one
+per 3 bytes of the request body if none came. A stream the provider ended
+with an `error` event is charged what it reported, not estimated. A
+non-streamed call whose client goes is read to its end, for the provider's
+usage, before its row is written. The provider's request id is kept in the
+row's `meta`, so an estimate can be checked against the provider's bill.
+
+A thread has at most `model_calls_per_thread` (4) model calls in flight,
+counted from the moment the proxy accepts the call until its row is
+written. One more is refused at once with 429, code `rate_limited`,
+`retry-after: 1` and error type `api_error`, which the harness retries.
+
+A `sandbox` row covers a span of whole seconds and is dated (`ts`) by the
+span's start. A span is cut where a calendar month (UTC) begins, so each
+row lies in one month. Spans end at the database's clock, never the
+control plane's.
+
 A turn's `usage` (events.md) is the sum of the `model` rows with its
 `turn_id`, taken after the control plane has waited up to 5 seconds for the
 thread's model calls still in flight.
@@ -355,7 +378,11 @@ against `thread_budget_usd_micros` and the user's month against
 answers 402 with code `budget_exceeded`, the turn fails with that code, and
 the thread posts a `notice` (`budget_exceeded`).
 
-The check reads what the ledger holds when the call starts, so two calls
-racing at the edge of a budget may both go through, and spend can end a
-little past the budget. A thread posts the notice once per budget period:
-once per thread budget amount, and once per month and monthly amount.
+The check reads what the ledger holds when the call starts, so calls
+racing at the edge of a budget may all go through: spend can end past the
+budget by at most the cost of the calls in flight, which the cap above
+bounds. A thread posts the notice once per budget period: once per thread
+budget amount, and once per month and monthly amount, each remembered on
+its own (`threads.budget_notice` and `threads.budget_notice_month`), so
+moving between the two posts nothing new. A call refused for a budget
+whose notice is already posted writes nothing and takes no lock.

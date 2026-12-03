@@ -41,6 +41,9 @@ pub(super) struct Checked {
     pub body: Bytes,
     /// Whether the thinking step changed the body.
     pub rewritten: bool,
+    /// The body's `max_tokens`, when it is a whole number. It bounds what a
+    /// call cut short is charged for its output.
+    pub max_tokens: Option<i64>,
 }
 
 /// What the proxy allows for this call.
@@ -92,17 +95,21 @@ pub(super) fn check(body: Bytes, rules: &Rules<'_>) -> Result<Checked, Refused> 
         }
     }
 
-    if !rules.rewrite_thinking {
-        return Ok(Checked {
+    let max_tokens = top
+        .get("max_tokens")
+        .and_then(|v| serde_json::from_str::<i64>(v.get()).ok());
+    let unchanged = |body| {
+        Ok(Checked {
             body,
             rewritten: false,
-        });
+            max_tokens,
+        })
+    };
+    if !rules.rewrite_thinking {
+        return unchanged(body);
     }
     let Some(thinking) = top.get("thinking") else {
-        return Ok(Checked {
-            body,
-            rewritten: false,
-        });
+        return unchanged(body);
     };
     let kind = serde_json::from_str::<ThinkingHead>(thinking.get())
         .ok()
@@ -112,16 +119,12 @@ pub(super) fn check(body: Bytes, rules: &Rules<'_>) -> Result<Checked, Refused> 
         Some("disabled") => Replacement::Drop,
         // Budgets are gone; adaptive thinking takes their place.
         Some("enabled") => Replacement::Adaptive,
-        _ => {
-            return Ok(Checked {
-                body,
-                rewritten: false,
-            });
-        }
+        _ => return unchanged(body),
     };
     Ok(Checked {
         body: top.write_with_thinking(replacement),
         rewritten: true,
+        max_tokens,
     })
 }
 
@@ -278,6 +281,25 @@ mod tests {
         ] {
             let out = run(body, true).unwrap();
             assert_eq!(out.body, body.as_bytes());
+        }
+    }
+
+    #[test]
+    fn max_tokens_is_read_when_whole() {
+        let out = run(r#"{"model":"claude-opus-5-5","max_tokens":32000}"#, false).unwrap();
+        assert_eq!(out.max_tokens, Some(32000));
+        let out = run(
+            r#"{"model":"claude-opus-5-5","max_tokens":10,"thinking":{"type":"disabled"}}"#,
+            true,
+        )
+        .unwrap();
+        assert_eq!(out.max_tokens, Some(10));
+        for body in [
+            r#"{"model":"claude-opus-5-5"}"#,
+            r#"{"model":"claude-opus-5-5","max_tokens":"9"}"#,
+            r#"{"model":"claude-opus-5-5","max_tokens":1.5}"#,
+        ] {
+            assert_eq!(run(body, false).unwrap().max_tokens, None, "{body}");
         }
     }
 

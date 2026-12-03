@@ -305,6 +305,17 @@ impl Store {
         self.sandbox_change(id, Change::Tick, Some(at)).await
     }
 
+    /// The periodic row of a running machine, up to `at`, or the
+    /// database's clock when `None`. Returns the thread when its totals
+    /// moved.
+    pub async fn sandbox_tick_to(
+        &self,
+        id: Uuid,
+        at: Option<DateTime<Utc>>,
+    ) -> StoreResult<Option<ThreadRow>> {
+        self.sandbox_change(id, Change::Tick, at).await
+    }
+
     /// Running, billed machines, with where their ledger rows end.
     pub async fn running_sandboxes(&self) -> StoreResult<Vec<(Uuid, DateTime<Utc>)>> {
         Ok(sqlx::query_as(
@@ -395,7 +406,8 @@ impl Store {
             .bind(thread_id)
             .bind(span.secs)
             .bind(charge)
-            .bind(span.to())
+            // Dated by its start: a span belongs to the month it was in.
+            .bind(span.from)
             .bind(id)
             .bind(span.from)
             .bind(meta)

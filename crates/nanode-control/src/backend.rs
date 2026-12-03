@@ -29,44 +29,65 @@ impl StoreBackend {
     /// `monthly_budget_usd_micros`; 0 is no budget. Settings are read on
     /// every call, so a raised budget counts at once. Over budget, the
     /// thread posts one `budget_exceeded` notice per budget period: per
-    /// thread budget amount, and per month and amount.
+    /// thread budget amount, and per month and amount, each remembered on
+    /// its own. A call refused for a budget whose notice is already posted
+    /// writes nothing and takes no lock.
     pub async fn check_budget_at(&self, grant: &ThreadGrant, now: DateTime<Utc>) -> Result<(), GateError> {
         let store = &self.core.store;
         let settings = store.settings(grant.user_id).await.map_err(unavailable)?;
         let Some(settings) = settings else {
             return Ok(());
         };
-        let mut spent_budget = None;
-        let limit = settings.thread_budget_usd_micros;
-        if limit > 0 {
-            let spent = store
-                .thread(grant.thread_id)
-                .await
-                .map_err(unavailable)?
-                .map_or(0, |t| t.model_cost_usd_micros + t.sandbox_cost_usd_micros);
-            if spent >= limit {
-                spent_budget = Some(Spent::Thread { limit });
-            }
+        let (thread_limit, month_limit) = (
+            settings.thread_budget_usd_micros,
+            settings.monthly_budget_usd_micros,
+        );
+        if thread_limit <= 0 && month_limit <= 0 {
+            return Ok(());
         }
-        let limit = settings.monthly_budget_usd_micros;
-        if spent_budget.is_none() && limit > 0 {
+        let Some(state) = store
+            .budget_state(grant.thread_id, grant.user_id)
+            .await
+            .map_err(unavailable)?
+        else {
+            return Ok(());
+        };
+        let mut spent_budget = None;
+        if thread_limit > 0 && state.spent >= thread_limit {
+            spent_budget = Some(Spent::Thread { limit: thread_limit });
+        }
+        if spent_budget.is_none() && month_limit > 0 {
             let spent = store
                 .month_spend_at(grant.user_id, now)
                 .await
                 .map_err(unavailable)?;
-            if spent >= limit {
-                spent_budget = Some(Spent::Month { limit, now });
+            if spent >= month_limit {
+                spent_budget = Some(Spent::Month {
+                    limit: month_limit,
+                    now,
+                });
             }
         }
         let Some(budget) = spent_budget else {
             return Ok(());
         };
-        let (period, message) = (budget.period(), budget.message());
+        let (month, period) = (matches!(budget, Spent::Month { .. }), budget.period());
+        let posted_before = if month {
+            &state.month_notice
+        } else {
+            &state.thread_notice
+        };
+        if posted_before.as_deref() == Some(period.as_str()) {
+            return Err(GateError::BudgetExceeded);
+        }
+        let message = budget.message();
         let thread_id = grant.thread_id;
         let posted = self
             .core
             .commit_events(thread_id, move |store| async move {
-                store.post_budget_notice(thread_id, &period, &message).await
+                store
+                    .post_budget_notice(thread_id, month, &period, &message)
+                    .await
             })
             .await;
         if let Err(e) = posted {
