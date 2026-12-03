@@ -11,10 +11,9 @@
 //! send slot back for the wait (its user stays in flight, which keeps that
 //! user's pushes in order).
 //!
-//! Answers: 200 is done; 410, or 400 `BadDeviceToken`, `Unregistered`,
-//! `DeviceTokenNotForTopic`, `TopicDisallowed` or `BadTopic`, removes the
-//! token from its device, unless the device registered again since the send
-//! read it; 403 `ExpiredProviderToken` renews the provider token and tries
+//! Answers: 200 is done; 410, or 400 `BadDeviceToken`, `Unregistered` or
+//! `DeviceTokenNotForTopic`, removes the token from its device, unless the
+//! device registered again since the send read it; 403 `ExpiredProviderToken` renews the provider token and tries
 //! once more; 429, 5xx and network failures are retried with a doubling
 //! backoff, then dropped; anything else is logged and dropped. A failed
 //! push never touches the thread.
@@ -561,13 +560,12 @@ fn outcome(status: u16, reason: &str, timestamp_ms: Option<i64>) -> Outcome {
     match (status, reason) {
         (200, _) => Outcome::Delivered,
         (410, _) => Outcome::DeadToken(timestamp_ms.and_then(DateTime::from_timestamp_millis)),
-        // Apple: do not retry `BadDeviceToken` or `DeviceTokenNotForTopic`.
-        // `TopicDisallowed` and `BadTopic` are about the row's bundle id;
-        // removing the token stops the row being tried on every push.
-        (
-            400,
-            "BadDeviceToken" | "Unregistered" | "DeviceTokenNotForTopic" | "TopicDisallowed" | "BadTopic",
-        ) => Outcome::DeadToken(None),
+        // Apple: do not retry `BadDeviceToken` or `DeviceTokenNotForTopic`;
+        // both are about this token. `TopicDisallowed` and `BadTopic` are
+        // about the topic, which is the operator's (`APNS_TOPICS`): they
+        // fall to `Refused`, which keeps the token, so a mistake in the
+        // service's settings does not unregister every device.
+        (400, "BadDeviceToken" | "Unregistered" | "DeviceTokenNotForTopic") => Outcome::DeadToken(None),
         (403, "ExpiredProviderToken") => Outcome::ExpiredProviderToken,
         (429 | 500..=599, _) => Outcome::Retry(format!("{status} {reason}")),
         _ => Outcome::Refused(status, reason.to_owned()),
@@ -658,15 +656,16 @@ mod tests {
             outcome(410, "ExpiredToken", None),
             Outcome::DeadToken(None)
         ));
-        for reason in [
-            "BadDeviceToken",
-            "Unregistered",
-            "DeviceTokenNotForTopic",
-            "TopicDisallowed",
-            "BadTopic",
-        ] {
+        for reason in ["BadDeviceToken", "Unregistered", "DeviceTokenNotForTopic"] {
             assert!(
                 matches!(outcome(400, reason, None), Outcome::DeadToken(None)),
+                "{reason}"
+            );
+        }
+        // A problem with the topic is the operator's: the token is kept.
+        for reason in ["TopicDisallowed", "BadTopic"] {
+            assert!(
+                matches!(outcome(400, reason, None), Outcome::Refused(400, _)),
                 "{reason}"
             );
         }

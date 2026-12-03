@@ -251,8 +251,10 @@ returning to an earlier amount does not post twice.
   `APNS_TEAM_ID` is set (start-up fails without it). `PUT /v1/devices`
   refuses any other `bundle_id` with 400 `invalid_request`. When push is
   not configured, the route behaves as now.
-- `DeviceTokenNotForTopic`, `TopicDisallowed` and `BadTopic` for a device
-  remove that device's token, like `BadDeviceToken`.
+- `DeviceTokenNotForTopic` for a device removes that device's token, like
+  `BadDeviceToken`. (Changed at the join: `TopicDisallowed` and `BadTopic`
+  are about the operator's settings and keep the token, so a mistake in
+  `APNS_TOPICS` or the key does not unregister every device.)
 - The `nanode-fakes` binary prints an `APNS_TOPICS` line with its topic.
 - client-protocol.md, Devices: say the bundle id must be one the service
   is configured for.

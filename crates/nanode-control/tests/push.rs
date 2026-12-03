@@ -629,30 +629,37 @@ async fn a_dead_token_is_removed_and_not_tried_again() {
         (400, "BadDeviceToken", "sandbox"),
         (400, "Unregistered", "production"),
         (400, "DeviceTokenNotForTopic", "production"),
-        (400, "TopicDisallowed", "production"),
-        (400, "BadTopic", "sandbox"),
     ];
     let mut dead_devices = Vec::new();
     for (n, (status, reason, environment)) in (1u8..).zip(dead) {
         dead_devices.push(w.device(&token, &tok(n), environment).await);
         w.apns.answer(&tok(n), Answer::error(status, reason));
     }
+    // A refusal about the topic is about the service's settings, not the
+    // device: its token is kept.
+    let topic_refused = w.device(&token, &tok(8), "production").await;
+    w.apns.answer(&tok(8), Answer::error(400, "TopicDisallowed"));
     let thread = w.app.thread(&token).await;
     let (mut d, _) = w.app.running_daemon(&token, thread).await;
 
     approval(&mut d, 1).await;
-    w.pushes(7).await;
+    w.pushes(6).await;
     // The second job starts only after the first is done (one at a time
-    // per user).
+    // per user). It goes to the two devices that still have a token.
     approval(&mut d, 2).await;
     let pushes = w.pushes(8).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(w.apns.pushes().len(), 8, "{pushes:#?}");
-    assert_eq!(pushes[7].device_token, tok(9));
+    let mut second: Vec<&str> = pushes[6..].iter().map(|p| p.device_token.as_str()).collect();
+    second.sort_unstable();
+    let mut expected = [tok(8), tok(9)];
+    expected.sort_unstable();
+    assert_eq!(second, expected, "{pushes:#?}");
     for device in dead_devices {
         assert_eq!(w.stored_token(device).await, None);
     }
     assert_eq!(w.stored_token(fine).await, Some(tok(9)));
+    assert_eq!(w.stored_token(topic_refused).await, Some(tok(8)));
 }
 
 /// A dead-token answer about a send removes only the row that send read: a

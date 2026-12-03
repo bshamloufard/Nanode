@@ -682,7 +682,7 @@ Phase 1 built the Anthropic, Supabase Auth and GitHub fakes in `crates/nanode-fa
 | `APNS_TEAM_ID` | | 10-char Team ID |
 | `APNS_KEY_ID` | | 10-char Key ID |
 | `APNS_PRIVATE_KEY` | S | `.p8` PEM contents (PKCS#8 P-256) |
-| `APNS_TOPIC` | | iOS bundle ID |
+| `APNS_TOPICS` | | iOS bundle IDs, comma-separated |
 | `GITHUB_API_URL` | | `https://api.github.com` |
 | `GITHUB_GIT_URL` | | `https://github.com`; base URL the VM clones from |
 | `GITHUB_API_VERSION` | | `2026-03-10` |

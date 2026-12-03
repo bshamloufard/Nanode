@@ -463,6 +463,7 @@ impl System {
             private_key: Secret::new(apns.private_key_pem()),
             base_url: apns.url().clone(),
             sandbox_base_url: apns.sandbox_url().clone(),
+            topics: apns.topics().to_vec(),
         });
         config.rates_path = Some(rates);
         let cron_secret = format!("nanode-dummy-cron-{}", Uuid::new_v4().simple());
