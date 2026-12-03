@@ -387,9 +387,17 @@ next tick; nothing is skipped.
 
 ### The reaper
 
-`POST /internal/cron/tick`, called every minute by Supabase Cron with a
-shared secret, and by an in-process timer while the service is up. It is
-safe to run concurrently and does, in order:
+The tick. An in-process timer runs it every `NANODE_TICK_INTERVAL_SECS`
+(default 10) while the service is up. `POST /internal/cron/tick` runs it
+too: Supabase Cron calls that every minute with the bearer
+`CRON_SHARED_SECRET` (32 bytes or more) once the deployer has run
+`scripts/install-cron.sh`, so that threads still move when the host has
+put the service to sleep. No migration creates the jobs, because the
+address and the secret differ per deployment; they are kept in Supabase
+Vault. Without the secret the cron routes are refused. A cron route
+starts the work and answers 202 at once, so the work is not cut short
+when the caller hangs up. The tick is safe to run concurrently and does,
+in order:
 
 1. `warm`, `cold` and `failed` threads with pending inputs that are not
    already waiting for a slot: wake.
@@ -435,7 +443,10 @@ Steps 2, 3 and 3b count silence and absence from no earlier than the start
 of the control-plane process, so that after a restart every daemon has the full
 interval to reconnect and no turn is aborted for the outage.
 
-`POST /internal/cron/sweep`, hourly, with the same secret:
+The sweep. The service's own timer runs it shortly after start and then
+hourly; `POST /internal/cron/sweep`, hourly from the same Cron and with
+the same secret, runs it too. One sweep runs at a time in a process; a
+second asked for meanwhile is not started. It does:
 
 - List the provider's machines carrying Nanode's label. Skip any younger
   than the `waking` deadline, which may be a create still in flight.
