@@ -494,6 +494,10 @@ pub struct CapsuleScript {
     pub delete_all_fails: bool,
     /// `restore_plan` fails as storage would.
     pub plan_fails: bool,
+    /// `begin` answers that storage lacks every blob named.
+    pub begin_missing: bool,
+    /// Upload URLs signed so far.
+    pub signed: u32,
     /// Calls per method.
     pub calls: BTreeMap<&'static str, u32>,
     /// Threads `delete_all` succeeded for.
@@ -562,6 +566,11 @@ impl Capsules for ScriptedCapsules {
     ) -> Result<CapsuleBeginResult, CapsuleError> {
         self.count("begin");
         drop(self.begin_gate.lock().await);
+        if self.with(|s| s.begin_missing) {
+            return Ok(CapsuleBeginResult {
+                missing: self.sign_uploads(_thread, &_request.blobs)?,
+            });
+        }
         Ok(CapsuleBeginResult { missing: Vec::new() })
     }
 
@@ -655,6 +664,30 @@ impl Capsules for ScriptedCapsules {
             },
             fallback_n,
         })
+    }
+
+    fn sign_uploads(
+        &self,
+        _thread: CapsuleThread,
+        blobs: &[nanode_proto::daemon::BlobSize],
+    ) -> Result<Vec<nanode_proto::daemon::MissingBlob>, CapsuleError> {
+        Ok(blobs
+            .iter()
+            .map(|b| {
+                let n = self.with(|s| {
+                    s.signed += 1;
+                    s.signed
+                });
+                nanode_proto::daemon::MissingBlob {
+                    sha256: b.sha256.clone(),
+                    put_url: nanode_proto::Secret::new(format!(
+                        "scripted://PUT/{}?bytes={}&n={n}",
+                        b.sha256.as_str(),
+                        b.bytes
+                    )),
+                }
+            })
+            .collect())
     }
 
     async fn sweep_blobs(&self) -> Result<u64, CapsuleError> {

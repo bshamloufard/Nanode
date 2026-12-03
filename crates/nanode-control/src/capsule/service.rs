@@ -16,7 +16,7 @@ use bytes::Bytes;
 use futures_util::StreamExt as _;
 use nanode_proto::Secret;
 use nanode_proto::capsule::{BlobRef, Manifest};
-use nanode_proto::daemon::{CapsuleBegin, CapsuleBeginResult, CapsuleCommit, MissingBlob, Restore};
+use nanode_proto::daemon::{BlobSize, CapsuleBegin, CapsuleBeginResult, CapsuleCommit, MissingBlob, Restore};
 use sha2::{Digest as _, Sha256};
 
 use super::{
@@ -335,6 +335,24 @@ impl Capsules for CapsuleService {
             capsule_n: n,
             committed: recorded.committed,
         })
+    }
+
+    fn sign_uploads(
+        &self,
+        thread: CapsuleThread,
+        blobs: &[BlobSize],
+    ) -> Result<Vec<MissingBlob>, CapsuleError> {
+        blobs
+            .iter()
+            .map(|b| {
+                let key = blob_key(thread.user_id, thread.thread_id, b.sha256.as_str());
+                let put_url = self.objects.presign_put(&key, b.bytes, self.limits.put_url_ttl)?;
+                Ok(MissingBlob {
+                    sha256: b.sha256.clone(),
+                    put_url: Secret::new(put_url),
+                })
+            })
+            .collect()
     }
 
     async fn verify_latest(&self, thread: CapsuleThread) -> Result<VerifyOutcome, CapsuleError> {

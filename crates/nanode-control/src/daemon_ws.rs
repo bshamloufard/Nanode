@@ -1105,7 +1105,12 @@ impl RequestCtx {
         let guard = key_lock(self.thread_id, &req.key);
         guard.acquire().await;
         match self.core.store.stored_request(self.thread_id, &req.key).await {
-            Ok(Some(stored)) => return stored_to_response(id, stored),
+            Ok(Some(stored)) => {
+                return match &req.call {
+                    DaemonCall::CapsuleBegin(b) => self.begin_again(id, b, stored),
+                    _ => stored_to_response(id, stored),
+                };
+            }
             Ok(None) => {}
             Err(e) => {
                 tracing::warn!(error = %e, "reading a stored request failed");
@@ -1406,8 +1411,61 @@ impl RequestCtx {
         const METHOD: &str = "capsule.begin";
         let _one_at_a_time = self.capsule_gate.lock().await;
         match self.core.capsules.begin(self.capsule_thread(), b).await {
-            Ok(result) => self.store_ok(key, METHOD, &result).await,
+            Ok(result) => {
+                // An upload URL is a credential: the stored answer keeps
+                // the digests, and a resend is signed afresh.
+                let digests: Vec<Value> = result
+                    .missing
+                    .iter()
+                    .map(|m| serde_json::json!({ "sha256": m.sha256 }))
+                    .collect();
+                self.store_ok(key, METHOD, &serde_json::json!({ "missing": digests }))
+                    .await?;
+                let result = serde_json::to_value(&result).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+                Ok(StoredResponse::Ok { result: Some(result) })
+            }
             Err(e) => self.capsule_failure(key, METHOD, e).await,
+        }
+    }
+
+    /// The answer to a repeated `capsule.begin`: fresh upload URLs for the
+    /// digests the stored answer names, at the sizes the request names.
+    fn begin_again(
+        &self,
+        id: u64,
+        b: &nanode_proto::daemon::CapsuleBegin,
+        stored: StoredResponse,
+    ) -> Response {
+        let StoredResponse::Ok { result: Some(result) } = &stored else {
+            return stored_to_response(id, stored);
+        };
+        let digests = result["missing"].as_array().cloned().unwrap_or_default();
+        let mut blobs = Vec::with_capacity(digests.len());
+        for d in &digests {
+            let Some(blob) = b
+                .blobs
+                .iter()
+                .find(|x| Some(x.sha256.as_str()) == d["sha256"].as_str())
+            else {
+                return Response::failure(
+                    id,
+                    ErrorInfo::new(ErrorCode::InvalidRequest, "A resend must repeat the request."),
+                );
+            };
+            blobs.push(blob.clone());
+        }
+        match self.core.capsules.sign_uploads(self.capsule_thread(), &blobs) {
+            Ok(missing) => match serde_json::to_value(nanode_proto::daemon::CapsuleBeginResult { missing }) {
+                Ok(result) => stored_to_response(id, StoredResponse::Ok { result: Some(result) }),
+                Err(_) => internal(id),
+            },
+            Err(e) => Response::failure(
+                id,
+                ErrorInfo::new(
+                    ErrorCode::from(e.code()),
+                    "Capsule storage is unavailable; try again later.",
+                ),
+            ),
         }
     }
 

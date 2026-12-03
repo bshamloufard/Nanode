@@ -1129,3 +1129,53 @@ async fn a_daemon_connection_runs_one_capsule_request_at_a_time() {
     assert_eq!(done, 2);
     assert_eq!(app.capsules.calls("begin"), 2);
 }
+
+#[tokio::test]
+async fn a_capsule_begin_stores_no_upload_url_and_a_resend_gets_fresh_ones() {
+    use nanode_proto::daemon::{BlobSize, CapsuleBegin, DaemonCall, DaemonRequest};
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    let (thread, mut d, _, _) = idle_thread(&app, &token).await;
+    app.capsules.with(|s| s.begin_missing = true);
+
+    let begin = |id: u64| {
+        DaemonToControl::Req(DaemonRequest {
+            id,
+            key: "cap-1-begin".to_owned(),
+            call: DaemonCall::CapsuleBegin(CapsuleBegin {
+                blobs: vec![BlobSize {
+                    sha256: nanode_proto::capsule::Sha256Hex::parse(&"b".repeat(64)).unwrap(),
+                    bytes: 7,
+                }],
+            }),
+        })
+    };
+    let mut urls = Vec::new();
+    for id in [1, 2] {
+        d.send(&begin(id)).await;
+        let res = d
+            .until(|m| match m {
+                ControlToDaemon::Res(r) if r.id == id => Some(r.clone()),
+                _ => None,
+            })
+            .await;
+        assert!(res.ok, "{:?}", res.error);
+        let result = res.result.unwrap();
+        urls.push(result["missing"][0]["put_url"].as_str().unwrap().to_owned());
+        assert_eq!(result["missing"][0]["sha256"], "b".repeat(64));
+    }
+    // Acted on once; the resend is signed afresh.
+    assert_eq!(app.capsules.calls("begin"), 1);
+    assert_ne!(urls[0], urls[1]);
+    assert!(urls[1].contains("bytes=7"), "{}", urls[1]);
+    let stored: String = sqlx::query_scalar(
+        "SELECT result::text FROM daemon_requests WHERE thread_id = $1 AND key = 'cap-1-begin'",
+    )
+    .bind(thread)
+    .fetch_one(&app.db.pool)
+    .await
+    .unwrap();
+    assert!(!stored.contains("scripted://"), "{stored}");
+    assert!(stored.contains(&"b".repeat(64)), "{stored}");
+}

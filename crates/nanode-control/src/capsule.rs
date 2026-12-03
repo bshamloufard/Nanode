@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use nanode_proto::daemon::{CapsuleBegin, CapsuleBeginResult, CapsuleCommit, CapsuleCommitResult, Restore};
+use nanode_proto::daemon::{
+    BlobSize, CapsuleBegin, CapsuleBeginResult, CapsuleCommit, CapsuleCommitResult, MissingBlob, Restore,
+};
 use uuid::Uuid;
 
 use crate::core::Core;
@@ -181,6 +183,15 @@ pub trait Capsules: Send + Sync {
         thread: CapsuleThread,
         request: CapsuleCommit,
     ) -> Result<CommitOutcome, CapsuleError>;
+
+    /// An upload URL for each of `blobs`, at the size named: what a
+    /// repeated `capsule.begin` is answered with, since its stored answer
+    /// keeps the digests only. Signing is local; nothing is recorded.
+    fn sign_uploads(
+        &self,
+        thread: CapsuleThread,
+        blobs: &[BlobSize],
+    ) -> Result<Vec<MissingBlob>, CapsuleError>;
 
     /// Read back every not-yet-verified blob of the thread's latest capsule
     /// and compare its SHA-256 with its name ("Verify before destroy").

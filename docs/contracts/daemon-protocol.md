@@ -309,7 +309,10 @@ request and reused on every resend of it, across reconnects. `id` only pairs
 a `res` with its `req` on one connection. The control plane stores the
 result of each request, or the error when it is not `internal`, per thread
 and `key` for 24 hours, and answers a repeated `key` with the stored result
-without acting again.
+without acting again. The one exception is `capsule.begin`: upload URLs are
+credentials, so its stored result keeps the digests only, and a repeated
+`key` is answered with fresh URLs for those digests, at the sizes the
+repeated request names.
 
 The control plane runs one `capsule.begin` or `capsule.commit` per
 connection at a time; a second waits for the first to be answered.
