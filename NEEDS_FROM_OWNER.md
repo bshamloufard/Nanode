@@ -8,6 +8,11 @@ Give secrets as environment variables (Railway's variables, or a local
 `nanode-control --check-config` tells you which are missing or malformed
 without printing any value.
 
+This list is written to the owner of this repository. Someone else
+deploying their own Nanode can read "you" as themselves; items 5 and 23
+(this repository's pull requests) and the offers to do things through
+the owner's connected accounts are not theirs.
+
 ## In what order
 
 1. **Decide item 5** (one false alarm of the secret scan). It is the only

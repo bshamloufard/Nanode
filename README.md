@@ -35,6 +35,12 @@ sandboxes are plain processes with no isolation and its dev user has a
 fixed password. Everything in it listens on 127.0.0.1 only, so other
 computers cannot reach it, but anyone who can use this one can.
 
+If port 8080 is taken: `scripts/setup.sh --port 18480`. If your Chromium
+is not on `PATH`: `NANODE_LOCAL_CHROMIUM_BIN=/path/to/chrome scripts/setup.sh`.
+`scripts/setup.sh --help` lists the rest. Run as root, every thread
+carries one warning that the agent runs as root too; in the sandbox
+image it is an unprivileged user.
+
 **The fake model follows a script written in the prompt** (the
 `[[nanode-fake-script … ]]` blocks below; the language is in
 [crates/nanode-fakes/src/anthropic.rs](crates/nanode-fakes/src/anthropic.rs)),
@@ -146,11 +152,11 @@ say: The page says the change is done; the video shows it.
 ]]'
 V=$(nanode threads | grep -w video-demo | grep -oE '[0-9a-f-]{36}' | head -1)
 nanode artifacts $V
-nanode artifact $V $(nanode artifacts $V | grep -w video | cut -d' ' -f1) -o change.mp4
+nanode artifact $V $(nanode artifacts $V | grep -w video | cut -d' ' -f1) -o /tmp/nanode-change.mp4
 nanode live-view $V
 ```
 
-`change.mp4` plays in any video player. The last command prints a URL that
+`/tmp/nanode-change.mp4` plays in any video player. The last command prints a URL that
 shows the thread's desktop live in a browser (it is a credential; it
 expires within the hour).
 
@@ -207,9 +213,11 @@ More: `nanode --help`; `nanode usage` (what each thread cost, at made-up
 local prices); `echo nanode-dummy-1 | nanode secrets set DEMO_KEY` (a secret
 every agent gets as `$DEMO_KEY`, shown as `[redacted:DEMO_KEY]` in events);
 `nanode account delete` (deletes your account: every thread, its machines
-and stored data, your secrets and your GitHub link).
+and stored data, your secrets and your GitHub link; on the fake stack it
+also ends the dev user, so stop and start the stack to get it back).
 The stack's start-up message lists the rest. `scripts/demo.sh` runs the
-whole flow above by itself and prints a transcript
+whole flow above by itself, on a second stack of its own that it starts
+and stops, and prints a transcript
 ([docs/reports/phase-7/demo.txt](docs/reports/phase-7/demo.txt)).
 
 ## Run it with your own keys
@@ -243,14 +251,36 @@ each item blocks; [.env.example](.env.example) lists every setting.
 
 | Account | Why | Cost (from `docs/research/` and the build plan, read 2026-12-03) | Variables |
 |---|---|---|---|
-| Supabase project | Sign-in, Postgres, Storage for capsules and videos | Storage: 100 GB included on Pro, then $0.0213 per GB-month | `SUPABASE_URL`, `SUPABASE_SECRET_KEY` (only for deleting a sign-in when an account is deleted), `DATABASE_URL` (the session pooler, port 5432), `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` |
-| Daytona | One VM per thread | $200 of free compute; 2 vCPU and 4 GiB is about $0.17 an hour running, paused costs disk only. Tier 1 caps the account at 10 vCPU; a custom domain for the control plane needs Tier 3 ($500 top-up) | `DAYTONA_API_KEY`, `DAYTONA_ORGANIZATION_ID`, `DAYTONA_SNAPSHOTS` |
+| Supabase project | Sign-in, Postgres, Storage for capsules and videos | The Free plan is enough to try it (1 GB of Storage; an unused project is paused after a week). Pro: 100 GB of Storage included, then $0.0213 per GB-month | `SUPABASE_URL`, `DATABASE_URL` (the session pooler, port 5432); for Storage `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` (the service starts without these five, but then nothing is saved: a thread's work lives only as long as its machine, and there are no videos); `SUPABASE_SECRET_KEY` (optional: lets account deletion remove the sign-in too) |
+| Daytona | One VM per thread | $200 of free compute; 2 vCPU and 4 GiB is about $0.17 an hour running, paused costs disk only. Tier 1 caps the account at 10 vCPU; a custom domain for the control plane needs Tier 3 ($500 top-up) | `DAYTONA_API_KEY`, `DAYTONA_ORGANIZATION_ID` (only if the key spans several organisations), `DAYTONA_SNAPSHOTS` (required: the snapshot you make from Nanode's sandbox image, see "The sandbox image" below; Daytona's stock snapshots do not contain Nanode's daemon) |
 | Anthropic | The model; the key stays in the control plane | Opus 5.5: $4 per million input tokens, $20 per million output | `ANTHROPIC_API_KEY` |
 | GitHub App (yours) | Clone, push, pull requests, CI webhooks | Free | `GITHUB_APP_ID`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET` |
 | Railway | Hosts the control plane | Hobby plan $5 a month | `PUBLIC_BASE_URL` (the service's address), `PORT` |
 | Apple Developer (optional) | Push notifications | A paid membership | `APNS_TEAM_ID`, `APNS_KEY_ID`, `APNS_PRIVATE_KEY`, `APNS_TOPICS` |
 | None | Who may use the service | Free | `NANODE_ALLOWED_USERS` (see above), `NANODE_MAX_SANDBOXES` |
 | None | Nanode's own keys | Free | `DAEMON_TOKEN_SIGNING_KEY`, `PROXY_TOKEN_SIGNING_KEY`, `CRON_SHARED_SECRET` (each `openssl rand -base64 48`), `SECRETS_ENCRYPTION_KEY` (`openssl rand -base64 32`; keep a copy) |
+
+Where each value is found, as the vendors' sites were on 2026-12-03 (not
+tried with a real account; these pages move):
+
+- **Anthropic**: the Console, API keys.
+- **Supabase**: the project's "Connect" button lists the connection
+  strings (take the session pooler's). Project Settings, API Keys has the
+  publishable and the secret key. Storage's settings have the S3
+  endpoint, the region and "New access key"; create one **private**
+  bucket in Storage and name it in `S3_BUCKET`. Authentication, Sign In /
+  Providers has "Allow new users to sign up", "Allow anonymous sign-ins"
+  and, under Email, "Confirm email".
+- **Daytona**: the dashboard's API Keys page; the organisation id is in
+  the organisation's settings. A snapshot is made from an image in a
+  registry Daytona can pull from: a public image needs no credentials, a
+  private registry is added under Registries.
+- **GitHub App**: after you create it, its settings page shows the App
+  ID and the Client ID and has "Generate a new client secret" and
+  "Generate a private key" (a `.pem` file). The slug is the last part of
+  the App's public address, `https://github.com/apps/<slug>`.
+- **Apple**: Certificates, Identifiers & Profiles, Keys (an APNs key);
+  the team id is in Membership details.
 
 Then:
 
@@ -265,7 +295,12 @@ With a `.env`, `scripts/setup.sh` refuses to run unless git ignores it,
 runs `nanode-control --check-config` (one line per feature: configured,
 missing with the variable names, or malformed, never a value), and names
 the item of `NEEDS_FROM_OWNER.md` that supplies each missing value. It
-applies nothing to a database and starts nothing until `--start`. It
+applies nothing to a database and starts nothing until `--start`.
+**`--start` on your own computer is a check, not a deployment:** it shows
+that the service boots with your settings and applies the migrations to
+your database, but a thread's machine has to reach `PUBLIC_BASE_URL`, and
+a Daytona sandbox cannot reach a laptop. Real threads need the control
+plane on a public address ("The control plane's image" below). It
 reads `.env` as `NAME=value` lines and never runs it as shell; the header
 of `scripts/setup.sh` says which quoting it accepts, and a line it cannot
 read is named by its number only.
@@ -302,8 +337,12 @@ itself sleeps, `scripts/install-cron.sh` creates the Supabase Cron jobs
 that call `POST /internal/cron/tick` (every minute) and
 `POST /internal/cron/sweep` (hourly) with `CRON_SHARED_SECRET`; each
 route starts its work and answers 202 at once. Run it, with psql 16 or
-newer, once the control plane has its public `https` address; its header
-says what it reads.
+newer, once the control plane has its public `https` address. It reads
+three variables from its environment and does not read `.env`:
+
+```text
+DATABASE_URL='postgres://…' PUBLIC_BASE_URL='https://…' CRON_SHARED_SECRET='…' scripts/install-cron.sh
+```
 
 **The control plane's image.** `scripts/build-control-image.sh` builds
 `images/control/Dockerfile` (the release binary on a small base with no
