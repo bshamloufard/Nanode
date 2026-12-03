@@ -50,6 +50,11 @@ pub const TOKEN_FD: i32 = 3;
 /// lacks its mark, it runs an empty line instead of the command, so that
 /// the hooks put it back, and prints `w;<id>`, and the daemon sends the
 /// command again.
+/// The daemon's commands run with job control off (`set +m`), as under
+/// `bash -c`: bash prints no `Done` notices into their output, and a
+/// background job they start ignores SIGINT and reads no input. The hooks
+/// turn it back on.
+///
 /// Each mark is `ESC ] 6973 ; <terminal value> ; … BEL`, which a terminal
 /// does not show. `BASH_ENV` (the desktop's `DISPLAY`) is read before each
 /// of the daemon's commands, since an interactive shell does not read it.
@@ -61,6 +66,7 @@ if [[ -z ${PS1-} || $PS1 == '\s-\v\$ ' ]]; then PS1='\w\$ '; fi
 __nanode_id=
 __nanode_n=
 __nanode_l=0
+__nanode_jc=
 __nanode_r="\[\e]6973;${__nanode_t};r\a\]"
 __nanode_s="\e]6973;${__nanode_t};s\a"
 __nanode_hooks() {
@@ -83,9 +89,13 @@ __nanode_check() {
     return 1
   fi
 }
+__nanode_job_control() {
+  if [[ -n $__nanode_jc ]]; then set -m; __nanode_jc=; fi
+}
 __nanode_take() {
   local id n hex cmd err
   IFS=' ' read -r -d $'\x1e' id n hex || return
+  __nanode_job_control
   printf -v cmd '%b' "$hex"
   if [[ -n $READLINE_LINE ]]; then history -s -- "$READLINE_LINE"; fi
   __nanode_hooks
@@ -101,6 +111,7 @@ __nanode_take() {
   if [[ -n ${BASH_ENV-} && -r $BASH_ENV ]]; then unset DISPLAY; . "$BASH_ENV"; fi
   if err=$(__nanode_check "$cmd"); then
     READLINE_LINE=$cmd
+    if [[ $- == *m* ]]; then __nanode_jc=1; set +m; fi
     printf '\e]6973;%s;a;%s\a' "$__nanode_t" "$id"
   else
     history -s -- "$cmd"
@@ -113,12 +124,14 @@ __nanode_take() {
 }
 __nanode_probe() {
   if [[ -n $__nanode_id ]] && (( ${BASH_LINENO[-1]} > __nanode_l )); then
+    __nanode_job_control
     printf '\e]6973;%s;u;%s;%s\a' "$__nanode_t" "$__nanode_id" "$__nanode_n"
     __nanode_id= __nanode_n=
   fi
 }
 __nanode_status() {
   local s=$?
+  __nanode_job_control
   printf '\e]6973;%s;p;%s;%s;%s\a' "$__nanode_t" "$__nanode_id" "$__nanode_n" "$s"
   __nanode_id= __nanode_n=
   return $s

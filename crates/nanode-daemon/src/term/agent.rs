@@ -2,6 +2,7 @@
 //! runs one of the agent's commands there (`docs/contracts/harness-pi.md`,
 //! The shared shell).
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -84,6 +85,7 @@ struct Capture {
     started: bool,
     status: Option<i32>,
     utf8: Utf8,
+    notices: Notices,
     tail: Tail,
     deltas: mpsc::UnboundedSender<String>,
 }
@@ -91,7 +93,16 @@ struct Capture {
 impl Capture {
     fn text(&mut self, bytes: &[u8]) {
         let s = self.utf8.push(bytes);
+        let s = self.notices.push(&s);
         self.emit(s);
+    }
+
+    /// Emits what is held back.
+    fn flush(&mut self) {
+        let rest = self.utf8.finish();
+        let mut rest = self.notices.push(&rest);
+        rest.push_str(&self.notices.finish());
+        self.emit(rest);
     }
 
     fn emit(&mut self, s: String) {
@@ -104,13 +115,108 @@ impl Capture {
 
     /// The shell is back at its prompt without the command's end mark.
     fn end_unknown(&mut self) {
-        let rest = self.utf8.finish();
-        self.emit(rest);
+        self.flush();
         if !self.tail.ends_with_newline() {
             self.emit("\n".to_owned());
         }
         self.emit(UNKNOWN_STATUS.to_owned());
         self.status = Some(0);
+    }
+}
+
+/// Takes bash's job notices out of a command's output: `[<job>] <pid>`,
+/// which an interactive shell prints when a job starts in the background,
+/// for a process given out since the command was sent. (With job control
+/// off during the agent's commands, bash prints no `Done` notices.) A line
+/// that could be one is held back until its end.
+#[derive(Default)]
+struct Notices {
+    /// The start of the current line, while it could be a notice.
+    line: Option<String>,
+    /// The last process id given out when the command was sent; `None`
+    /// when it cannot be read, and any process id is taken.
+    from: Option<i32>,
+}
+
+impl Notices {
+    fn new(from: Option<i32>) -> Self {
+        Self {
+            line: Some(String::new()),
+            from,
+        }
+    }
+
+    fn push(&mut self, s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for ch in s.chars() {
+            match &mut self.line {
+                Some(line) => {
+                    if ch == '\n' {
+                        if !Self::is_notice(self.from, line) {
+                            out.push_str(line);
+                            out.push('\n');
+                        }
+                        self.line = Some(String::new());
+                    } else {
+                        line.push(ch);
+                        if !could_be_notice(line) {
+                            out.push_str(line);
+                            self.line = None;
+                        }
+                    }
+                }
+                None => {
+                    out.push(ch);
+                    if ch == '\n' {
+                        self.line = Some(String::new());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Releases what is held back.
+    fn finish(&mut self) -> String {
+        self.line.replace(String::new()).unwrap_or_default()
+    }
+
+    fn is_notice(from: Option<i32>, line: &str) -> bool {
+        let Some((job, pid)) = line.strip_prefix('[').and_then(|l| l.split_once("] ")) else {
+            return false;
+        };
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if !digits(job) || !digits(pid) {
+            return false;
+        }
+        let Ok(pid) = pid.parse::<i32>() else {
+            return false;
+        };
+        match (from, super::procs::last_pid()) {
+            (Some(from), Some(to)) => super::procs::given_between(pid, from, to),
+            _ => true,
+        }
+    }
+}
+
+/// Whether `line` could be the start of `[<digits>] <digits>`.
+fn could_be_notice(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix('[') else {
+        return line.is_empty();
+    };
+    let (job, rest) = match rest.split_once(']') {
+        Some((job, rest)) => (job, Some(rest)),
+        None => (rest, None),
+    };
+    if !job.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    match rest {
+        None => true,
+        Some(rest) => match rest.strip_prefix(' ') {
+            None => rest.is_empty() && !job.is_empty(),
+            Some(pid) => !job.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()),
+        },
     }
 }
 
@@ -263,8 +369,7 @@ fn apply(st: &mut St, piece: Piece) {
                 && id == Some(c.id)
                 && c.status.is_none()
             {
-                let rest = c.utf8.finish();
-                c.emit(rest);
+                c.flush();
                 let mut status = status;
                 if !c.started {
                     // The shell ran nothing, and the status it gives is the
@@ -385,6 +490,10 @@ impl Terminals {
         self.wait_ready(&shell, &mut cancel).await?;
 
         let nonce = hex::encode(rand::random::<[u8; 8]>());
+        // What is in the shell's process group before the command, and the
+        // last process id given out: for the interrupt, and to know the
+        // shell's job notices.
+        let before = super::procs::group_members(term.pid, term.pid);
         let id = {
             let mut st = shell.lock();
             let id = st.next_id;
@@ -398,6 +507,7 @@ impl Terminals {
                 started: false,
                 status: None,
                 utf8: Utf8::default(),
+                notices: Notices::new(super::procs::last_pid()),
                 tail: Tail::new(OUTPUT_TAIL),
                 deltas,
             });
@@ -484,7 +594,7 @@ impl Terminals {
             }
             None => {
                 let timed_out = !*cancel.borrow();
-                match self.interrupt(&term, &shell).await {
+                match self.interrupt(&term, &shell, &before).await {
                     Some(status) => (status, timed_out),
                     None => {
                         state_lost = true;
@@ -497,8 +607,7 @@ impl Terminals {
             let mut st = shell.lock();
             match st.capture.take() {
                 Some(mut c) => {
-                    let rest = c.utf8.finish();
-                    c.emit(rest);
+                    c.flush();
                     let total = c.tail.total;
                     let (text, truncated) = c.tail.take();
                     (text, truncated, total)
@@ -549,7 +658,7 @@ impl Terminals {
     /// Stops the running command as Ctrl-C would, then kills what is left
     /// of it, then gives the shell up. The command's status when the shell
     /// came back to its prompt; `None` when the terminal was ended.
-    async fn interrupt(&self, term: &Arc<Term>, shell: &Shell) -> Option<i32> {
+    async fn interrupt(&self, term: &Arc<Term>, shell: &Shell, before: &BTreeSet<(i32, u64)>) -> Option<i32> {
         let (_keep, mut never) = watch::channel(false);
         let status = |st: &mut St| {
             if st.phase == Phase::Gone {
@@ -564,13 +673,11 @@ impl Terminals {
         {
             return got;
         }
-        // What is left of it: the foreground job, unless that is the shell.
-        if let Some(fg) = super::procs::stat(term.pid)
-            .map(|p| p.tpgid)
-            .filter(|g| *g > 1 && *g != term.pid)
-        {
-            super::procs::signal_foreground(term.pid, nix::sys::signal::Signal::SIGKILL);
-            tracing::info!(group = fg, "killed what was left of the agent's command");
+        // What is left of it: the foreground job, or, with job control off,
+        // what the command started in the shell's group, but not the shell.
+        let killed = super::procs::kill_foreground(term.pid, before);
+        if killed > 0 {
+            tracing::info!(killed, "killed what was left of the agent's command");
         }
         if let Some(got) = shell
             .wait(Some(Instant::now() + INTERRUPT_GRACE), &mut never, status)
@@ -669,6 +776,7 @@ mod tests {
             started: false,
             status: None,
             utf8: Utf8::default(),
+            notices: Notices::new(None),
             tail: Tail::new(OUTPUT_TAIL),
             deltas: tx,
         });
@@ -788,6 +896,31 @@ mod tests {
         assert_eq!(c.status, Some(0));
         assert_eq!(c.tail.clone_text(), format!("out\n{UNKNOWN_STATUS}"));
         assert_eq!(st.phase, Phase::Ready);
+    }
+
+    #[test]
+    fn job_notices_are_taken_out_and_lines_like_them_held_only_to_their_end() {
+        let mut n = Notices::new(None);
+        // Split anywhere.
+        let text = "a\n[1] 123\n[12] 4\n[x] 1\n[1]x\n[1] 2 3\nlast [1] 5\n[3] 9";
+        for cut in 0..text.len() {
+            let (a, b) = text.split_at(cut);
+            let mut n = Notices::new(None);
+            let mut got = n.push(a);
+            got.push_str(&n.push(b));
+            got.push_str(&n.finish());
+            assert_eq!(got, "a\n[x] 1\n[1]x\n[1] 2 3\nlast [1] 5\n[3] 9", "cut at {cut}");
+        }
+        // Ordinary text is not held.
+        assert_eq!(n.push("hello"), "hello");
+        assert_eq!(n.push(" there\n[1"), " there\n");
+        assert_eq!(n.push("0]"), "");
+        assert_eq!(n.push(" go"), "[10] go");
+        // A process id given out before the command was sent is output.
+        assert!(!Notices::is_notice(Some(100), "[1] 100"));
+        assert!(super::super::procs::given_between(101, 100, 105));
+        assert!(super::super::procs::given_between(3, 32760, 5));
+        assert!(!super::super::procs::given_between(50, 32760, 5));
     }
 
     #[test]

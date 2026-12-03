@@ -441,3 +441,53 @@ async fn a_command_that_replaces_the_prompt_settings_still_ends_and_the_next_has
     assert_eq!((r.exit_code, r.output.trim_start()), (0, "waited\n"), "{r:?}");
     terms.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn job_control_notices_are_not_in_a_commands_output() {
+    let Some((_dir, terms)) = agent_terminals("job_control_notices_are_not_in_a_commands_output") else {
+        return;
+    };
+    // `[1] <pid>` when a job starts, `[1]+ Done …` when it ends: bash
+    // prints them in an interactive shell, `bash -c` does not.
+    let r = run(&terms, "true &", None).await;
+    assert_eq!((r.exit_code, r.output.as_str()), (0, ""), "{r:?}");
+    let r = run(&terms, "echo next", None).await;
+    assert_eq!((r.exit_code, r.output.as_str()), (0, "next\n"), "{r:?}");
+    let r = run(&terms, "sleep 0.2 & sleep 0.6; echo after", None).await;
+    assert_eq!((r.exit_code, r.output.as_str()), (0, "after\n"), "{r:?}");
+    let r = run(&terms, "echo next", None).await;
+    assert_eq!((r.exit_code, r.output.as_str()), (0, "next\n"), "{r:?}");
+    // Output that only looks like one is kept.
+    let r = run(
+        &terms,
+        "echo '[1] 12'; echo '[1]+  Done                    true'",
+        None,
+    )
+    .await;
+    assert_eq!(r.output, "[1] 12\n[1]+  Done                    true\n", "{r:?}");
+    // A job left running is the shell's: a later command sees it, and an
+    // interrupt still stops the command in the foreground.
+    let r = run(&terms, "sleep 4170081 &", None).await;
+    assert_eq!((r.exit_code, r.output.as_str()), (0, ""), "{r:?}");
+    let r = run(&terms, "jobs -p | wc -l", None).await;
+    assert_eq!(r.output, "1\n", "{r:?}");
+    assert_eq!(running("4170081").len(), 1);
+    let r = run(&terms, "sleep 4170082", Some(1.0)).await;
+    assert!(r.timed_out && !r.state_lost, "{r:?}");
+    assert!(running("4170082").is_empty());
+    assert_eq!(running("4170081").len(), 1, "the job is kept");
+    // A command that ignores SIGINT is killed; the shell is kept, and so
+    // are the jobs, one of them started by the same command.
+    let r = run(
+        &terms,
+        "sleep 4170083 & bash -c \"trap '' INT; sleep 4170084\"",
+        Some(1.0),
+    )
+    .await;
+    assert!(r.timed_out && !r.state_lost, "{r:?}");
+    assert!(running("4170084").is_empty());
+    assert_eq!(running("4170083").len(), 1, "the command's own job is kept");
+    assert_eq!(running("4170081").len(), 1, "the job is kept");
+    assert_eq!(run(&terms, "jobs -p | wc -l", None).await.output, "2\n");
+    terms.shutdown().await;
+}

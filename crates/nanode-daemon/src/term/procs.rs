@@ -279,6 +279,74 @@ pub fn signal_foreground(shell: i32, signal: Signal) -> Option<i32> {
     Some(group)
 }
 
+/// The last process id given out in the daemon's pid namespace.
+pub fn last_pid() -> Option<i32> {
+    std::fs::read_to_string("/proc/sys/kernel/ns_last_pid")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Whether `pid` was given out after `from`, up to `to` (ids wrap).
+pub fn given_between(pid: i32, from: i32, to: i32) -> bool {
+    if from <= to {
+        pid > from && pid <= to
+    } else {
+        pid > from || pid <= to
+    }
+}
+
+/// The members of process group `group` in session `sid`, with their
+/// start times.
+pub fn group_members(group: i32, sid: i32) -> BTreeSet<(i32, u64)> {
+    all()
+        .into_iter()
+        .filter(|p| p.pgrp == group && p.sid == sid)
+        .map(|p| (p.pid, p.start))
+        .collect()
+}
+
+/// Whether `pid` ignores both SIGINT and SIGQUIT, as bash makes a
+/// background job do when job control is off.
+fn ignores_int_and_quit(pid: i32) -> bool {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return false;
+    };
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("SigIgn:"))
+        .and_then(|m| u64::from_str_radix(m.trim(), 16).ok())
+        .is_some_and(|m| m & 0b110 == 0b110)
+}
+
+/// Kills what is left of the command in `shell`'s foreground: its process
+/// group, when job control put it in one of its own; otherwise (job
+/// control off, the command in the shell's own group) the group's members
+/// that were not there before the command (`before`), but neither the
+/// shell nor a background job. Returns how many groups or processes.
+pub fn kill_foreground(shell: i32, before: &BTreeSet<(i32, u64)>) -> usize {
+    let Some(group) = stat(shell).map(|p| p.tpgid) else {
+        return 0;
+    };
+    if group > 1 && group != shell {
+        return usize::from(signal_foreground(shell, Signal::SIGKILL).is_some());
+    }
+    let mut n = 0;
+    for p in all() {
+        if p.pgrp == shell
+            && p.sid == shell
+            && p.pid != shell
+            && !before.contains(&(p.pid, p.start))
+            && !ignores_int_and_quit(p.pid)
+        {
+            let _ = kill(Pid::from_raw(p.pid), Signal::SIGKILL);
+            n += 1;
+        }
+    }
+    n
+}
+
 /// The number of `pselect6`, in which bash's line editor waits for keys.
 #[cfg(target_arch = "x86_64")]
 const PSELECT6: Option<&str> = Some("270");
