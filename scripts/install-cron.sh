@@ -9,12 +9,20 @@
 # (scripts/cron/install.sql). Safe to run again, for example after
 # changing the secret.
 #
-# Usage: scripts/install-cron.sh            install or update
-#        scripts/install-cron.sh --remove   remove the jobs and the stored values
-# Environment (as for the control plane, for example from .env):
+# Usage: scripts/install-cron.sh [--env-file FILE]            install or update
+#        scripts/install-cron.sh [--env-file FILE] --remove   remove the jobs
+#                                                             and the stored values
+# It takes three settings, the same as the control plane's, from its
+# environment; it reads no file unless given --env-file:
+#   DATABASE_URL=... PUBLIC_BASE_URL=https://... CRON_SHARED_SECRET=... scripts/install-cron.sh
+#   scripts/install-cron.sh --env-file .env
+# --env-file reads the file the way scripts/setup.sh reads .env (the
+# comment at its top), never running it as shell, and takes these three
+# from it, in place of the environment's:
 #   DATABASE_URL        the Supabase database, as a role that may use cron,
 #                       net and vault (the postgres role)
-#   PUBLIC_BASE_URL     the control plane's public address
+#   PUBLIC_BASE_URL     the control plane's public address, https (http
+#                       only for this computer)
 #   CRON_SHARED_SECRET  32 bytes or more (not needed with --remove)
 # Needs psql 16 or newer. The secret goes to psql on its standard input,
 # never on its command line, and from psql to the server as a bind
@@ -31,12 +39,93 @@ MIN_SECRET_BYTES=32
 fail() { echo "install-cron: $*" >&2; exit 1; }
 
 remove=0
-case "${1:-}" in
-  "") ;;
-  --remove) remove=1 ;;
-  -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
-  *) fail "unknown argument $1 (use --remove, or nothing)" ;;
-esac
+env_file=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --remove) remove=1 ;;
+    --env-file) [ $# -ge 2 ] || fail "--env-file needs a file"; env_file="$2"; shift ;;
+    --env-file=*) env_file="${1#--env-file=}" ;;
+    -h|--help) awk 'NR > 1 && /^set -euo/ { exit } NR > 1' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) fail "unknown argument $1 (use --remove, --env-file FILE, or nothing)" ;;
+  esac
+  shift
+done
+
+# A copy of scripts/setup.sh's dotenv_read, word for word
+# (scripts/test-scripts.sh checks that it is): reads a file of NAME=value
+# lines into DOTENV_NAMES and DOTENV_VALUES, and names each line it cannot
+# read by its number and the kind of thing wrong with it, never by its
+# content.
+dotenv_read() {
+  local line n=0 name value why
+  local re_line='^([A-Za-z_][A-Za-z0-9_]*)=(.*)$'
+  local re_double='^"([^"]*)"$'
+  local re_single="^'([^']*)'\$"
+  local re_quote="[\"']"
+  local re_quote_first="^[\"']"
+  local re_space_first='^[[:space:]]'
+  local re_space_last='[[:space:]]$'
+  local re_export='^export[[:space:]]'
+  local re_space_or_hash='[[:space:]#]'
+  DOTENV_NAMES=()
+  DOTENV_VALUES=()
+  DOTENV_BAD=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    line="${line%$'\r'}"
+    [[ "$line" =~ ^[[:space:]]*(#.*)?$ ]] && continue
+    why=""
+    if ! [[ "$line" =~ $re_line ]]; then
+      if [[ "$line" != *=* ]]; then
+        why="no = in it"
+      elif [[ "$line" =~ $re_export ]]; then
+        why="export before the name"
+      elif [[ "$line" =~ $re_space_first ]]; then
+        why="space before the name"
+      elif [[ "${line%%=*}" =~ $re_space_last ]]; then
+        why="space around the ="
+      else
+        why="the name is not letters, digits and _, not starting with a digit"
+      fi
+    else
+      name="${BASH_REMATCH[1]}"
+      value="${BASH_REMATCH[2]}"
+      if [[ "$value" =~ $re_double ]] || [[ "$value" =~ $re_single ]]; then
+        value="${BASH_REMATCH[1]}"
+      elif [[ "$value" =~ $re_space_first ]]; then
+        why="space around the ="
+      elif [[ "$value" =~ $re_quote_first ]]; then
+        why="unbalanced quotes"
+      elif [[ "$value" =~ $re_space_or_hash ]]; then
+        why="a space, tab or # in a value without quotes"
+      elif [[ "$value" =~ $re_quote ]]; then
+        why="a quote inside a value without quotes"
+      fi
+    fi
+    if [ -n "$why" ]; then
+      echo "line $n of $1: $why" >&2
+      DOTENV_BAD=$((DOTENV_BAD + 1))
+      continue
+    fi
+    DOTENV_NAMES+=("$name")
+    DOTENV_VALUES+=("$value")
+  done <"$1"
+  [ "$DOTENV_BAD" = 0 ]
+}
+
+if [ -n "$env_file" ]; then
+  [ -f "$env_file" ] || fail "no file $env_file"
+  if ! dotenv_read "$env_file"; then
+    which="those lines"
+    [ "$DOTENV_BAD" = 1 ] && which="that line"
+    fail "fix $which of $env_file (the comment at the top of scripts/setup.sh says what a line may be). Nothing was changed."
+  fi
+  for i in "${!DOTENV_NAMES[@]}"; do
+    case "${DOTENV_NAMES[$i]}" in
+      DATABASE_URL | PUBLIC_BASE_URL | CRON_SHARED_SECRET) export "${DOTENV_NAMES[$i]}=${DOTENV_VALUES[$i]}" ;;
+    esac
+  done
+fi
 
 command -v psql >/dev/null || fail "psql is needed (the PostgreSQL client)"
 psql_version="$(psql --version 2>/dev/null | head -1)"

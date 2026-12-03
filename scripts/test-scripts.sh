@@ -324,6 +324,57 @@ setup_build
 check "a later check reaches the control plane" has "$d/out" "stand-in: checked"
 check "  and does not say the build takes minutes" lacks "$d/out" "several minutes"
 
+# ---- install-cron.sh --env-file ---------------------------------------
+
+echo "== install-cron.sh --env-file"
+
+# A psql 16 stand-in: the extensions are there, and what each run of it
+# is given (arguments and standard input) goes to a log.
+d="$TMP/i1"
+mkdir -p "$d/scripts/cron" "$d/stubs"
+cp "$REPO/scripts/install-cron.sh" "$d/scripts/install-cron.sh"
+: >"$d/scripts/cron/install.sql"
+cat >"$d/stubs/psql" <<EOF
+#!/bin/sh
+case "\$*" in *--version*) echo "psql (PostgreSQL) 16.4"; exit 0 ;; esac
+echo "psql \$*" >>"$d/log"
+cat >>"$d/log"
+EOF
+chmod 755 "$d/stubs/psql"
+install_cron() {
+  status=0
+  rm -f "$d/log"
+  (cd "$d" && env -i PATH="$d/stubs:$PATH" "$@" timeout 30 bash scripts/install-cron.sh --env-file .env) \
+    >"$d/out" 2>&1 </dev/null || status=$?
+}
+cat >"$d/.env" <<EOF
+# As for the control plane.
+DATABASE_URL=postgres://nanode-dummy@127.0.0.1:1/postgres
+PUBLIC_BASE_URL=https://nanode.example.test/
+CRON_SHARED_SECRET='nanode-dummy-cron-secret-of-32-bytes-or-more'
+CMD=\$(touch\${IFS}$d/ran)
+EOF
+install_cron
+check "--env-file reads the three settings from it" test "$status" = 0
+check "  the database's" has "$d/log" "psql -X -q -v ON_ERROR_STOP=1 --no-align --tuples-only postgres://nanode-dummy@127.0.0.1:1/postgres"
+check "  the address's, without its trailing slash" has "$d/log" "\\set nanode_url 'https://nanode.example.test'"
+check "  the secret's, without its quotes" has "$d/log" "\\set nanode_secret 'nanode-dummy-cron-secret-of-32-bytes-or-more'"
+check "  nothing in it is run" test ! -e "$d/ran"
+check "  and the secret is not printed" lacks "$d/out" "nanode-dummy-cron"
+install_cron PUBLIC_BASE_URL=https://other.example.test
+check "  its values replace the environment's" has "$d/log" "\\set nanode_url 'https://nanode.example.test'"
+
+printf 'DATABASE_URL=postgres://nanode-dummy@127.0.0.1:1/postgres\nPUBLIC_BASE_URL = nanode-dummy-spaced\n' >"$d/.env"
+install_cron
+check "a malformed --env-file stops it" failed_quickly
+check "  naming the line and what is wrong" has "$d/out" "line 2 of .env: space around the ="
+check "  before psql runs" test ! -e "$d/log"
+check "  and no value is printed" lacks "$d/out" "nanode-dummy"
+# One reader: the copy in install-cron.sh is setup.sh's, word for word.
+reader() { awk '/^dotenv_read\(\) \{/,/^\}/' "$1"; }
+check "install-cron.sh reads a file as setup.sh does" \
+  test -n "$(reader "$REPO/scripts/setup.sh")" -a "$(reader "$REPO/scripts/setup.sh")" = "$(reader "$REPO/scripts/install-cron.sh")"
+
 # ---- check-readme.sh --------------------------------------------------
 
 echo "== check-readme.sh"
