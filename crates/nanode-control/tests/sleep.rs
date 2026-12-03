@@ -1179,3 +1179,19 @@ async fn a_capsule_begin_stores_no_upload_url_and_a_resend_gets_fresh_ones() {
     assert!(!stored.contains("scripted://"), "{stored}");
     assert!(stored.contains(&"b".repeat(64)), "{stored}");
 }
+
+#[tokio::test]
+async fn the_welcome_names_the_capsule_caps_the_control_plane_enforces() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| {
+        sleepy(t);
+        t.capsule.blob_max_bytes = 1000;
+        t.capsule.capsule_max_bytes = 5000;
+    })
+    .await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (_d, welcome) = app.running_daemon(&token, thread).await;
+    assert_eq!(welcome.config.limits.get("capsule_blob_cap"), Some(&json!(1000)));
+    assert_eq!(welcome.config.limits.get("capsule_total_cap"), Some(&json!(5000)));
+}

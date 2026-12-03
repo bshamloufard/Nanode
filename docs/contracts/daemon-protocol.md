@@ -255,10 +255,6 @@ seconds to 10 seconds, with jitter, forever.
   fields of the `abort` message.
 - `restore`, when present, is a capsule to restore: the daemon must restore
   it before it accepts input, and report the result with `restore.done`.
-  While a restore is pending (no `restore.done` taken for this generation),
-  every welcome on that generation carries it, whatever `start` says. A
-  daemon already restoring that capsule carries on and does not start
-  again; one that has finished it sends its stored `restore.done` again.
 - `config.repo` has the shape of the client protocol's `repo` and is
   omitted for a thread without one. `config.git_user` is required.
   `config.limits` is an object of byte counts, each optional with the

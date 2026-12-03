@@ -520,12 +520,22 @@ impl Session {
             config: DaemonConfig {
                 model: thread.model.clone(),
                 repo: thread.repo(),
-                limits: Map::new(),
+                limits: self.limits(),
                 git_user: core.tunables.git_user.clone(),
                 git_proxy_url: core.config.git_proxy_url(),
             },
             restore,
         })
+    }
+
+    /// `welcome.config.limits`: the caps the control plane enforces
+    /// (daemon-protocol.md, `welcome`).
+    fn limits(&self) -> Map<String, Value> {
+        let caps = &self.core.tunables.capsule;
+        let mut limits = Map::new();
+        limits.insert("capsule_blob_cap".to_owned(), caps.blob_max_bytes.into());
+        limits.insert("capsule_total_cap".to_owned(), caps.capsule_max_bytes.into());
+        limits
     }
 
     /// The capsule to restore, when the thread is `waking` with a restore
