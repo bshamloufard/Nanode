@@ -32,3 +32,29 @@ or an operator sees, the contract was changed first. The rules are in
 | Part 1, section 6: no test runs a query as the `authenticated` role | Fix: a test that the row-level policies show a user only their own rows. | control fixer |
 | Part 2, row 22: the daemon ignores HTTP proxy settings | Open, as before: Daytona sandboxes reach the control plane directly. | — |
 | Part 2, row 23: Chromium without its sandbox; live views forgotten on restart | Open, as listed in the phase 5 report; decision 0018 does not accept them, it leaves them undecided. | — |
+
+## The code review
+
+The orchestrator's decisions on the [review of this phase's code](review.md)
+(0 high, 2 medium, 10 low, 7 notes).
+
+| # | Decision | Who |
+|---|---|---|
+| A1 account deletion runs inside the tick, one at a time, with network calls and no bound | Fix: the tick starts each account's work in the background (one pass per user at a time), a failing account backs off, and the object loop stops when a page deletes nothing new. | account fixer |
+| A2 writes that race `DELETE /v1/me` can outlive it | Fix: the last step deletes the user's rows again under the user's lock, so nothing written during the deletion survives it. | account fixer |
+| A3 the user's sockets stay open when the client hangs up during the call | Fix: closing them is part of the step that cannot be cut off, and a socket's `auth` op is refused while the account is being deleted. | account fixer |
+| A4 the record of a finished deletion is dropped after 24 hours, tokens may live a week | Fix: kept for 7 days, the longest a Supabase access token can live. data-model.md changed. | orchestrator (contract), account fixer |
+| A5, R4 notes | No change. One point of A5 recorded as open: without the admin key, another device that was offline keeps its refresh token and can start the empty account without anyone signing in. | — |
+| R1 many addresses can fill the address table | **Open.** It needs about 100,000 IPv6 networks and harms only callers without a valid token (the linking page, expired tokens). Recorded in the phase report. | — |
+| R2 the address behind Railway is unverified | The owner's list, item 21: checked on the first real deployment, before the value is trusted. | orchestrator |
+| R3 the allowlist must also cover `DELETE /v1/me` and come before the per-user limit; 4403 has two meanings in the client | Fix, as part of H1. | control fixer |
+| K1 the cron secret is sent as statement text | Fix: sent as a bind parameter. | scripts fixer |
+| K2 `http://` accepted as the cron target | Fix: refused unless the host is this computer. | scripts fixer |
+| F1 the closed ports do not cover other routes to Daytona's services | **Cannot be settled here.** Both routes (the preview proxy, the runner's proxy on the gateway address) are added to the real-account check (owner's list, item 19; the phase report). | orchestrator |
+| F2 the firewall is checked once | Fix: the daemon reads its rules again on its timer and stops the agent when they are gone. | scripts fixer |
+| F3 the rule also closes those ports on the internet | Stated in sandbox-provider.md. | orchestrator |
+| S1 the dev stack's directory is a fixed name in a shared place | Fix: made private, and refused when it belongs to someone else. | scripts fixer |
+| S2 `check-readme.sh` deletes new untracked files | Fix: it removes only what its own run made, and reads names safely. | scripts fixer |
+| S3 `setup.sh` can print part of a secret from a malformed `.env` | Fix: `.env` is read as `NAME=value` lines, never run as shell. | scripts fixer |
+| S4 notes on the scripts | The wait for the fakes gets a liveness check; `stop` no longer kills by a pattern that matches other programs. The fixed dev password stays (it is printed, and the stack listens on this computer only). | scripts fixer |
+| Promises with no test | The account fixer adds the tests for A2, A3 and a daemon that reconnects during a deletion. The rest are listed in the phase report as untested. | account fixer |
