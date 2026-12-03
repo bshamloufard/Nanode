@@ -340,7 +340,7 @@ impl Terminals {
             });
             id
         };
-        term.write(super::shell::payload(id, &params.command));
+        let _ = term.write(super::shell::payload(id, &params.command));
         let acked = shell
             .wait(Some(Instant::now() + ACK_WAIT), &mut cancel, |st| {
                 match (st.phase, st.capture.as_ref()) {

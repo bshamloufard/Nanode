@@ -22,7 +22,7 @@ mod shell;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -54,6 +54,10 @@ pub const SCROLLBACK: usize = 256 * 1024;
 
 /// The most terminal output held unsent for the connection.
 pub const MAX_UNSENT: usize = 1024 * 1024;
+
+/// The most input queued for a terminal and not yet taken by it; more is
+/// dropped.
+pub const MAX_QUEUED_INPUT: usize = 4 * 1024 * 1024;
 
 /// The most read from a terminal at once (one frame per read).
 const READ_CHUNK: usize = 16 * 1024;
@@ -165,6 +169,10 @@ struct Term {
     pid: i32,
     start: u64,
     input: mpsc::UnboundedSender<WriteOp>,
+    /// Bytes of input queued and not yet written to the terminal.
+    queued: Arc<AtomicUsize>,
+    /// Input is being dropped (it was logged).
+    dropping: AtomicBool,
     data: Mutex<TermData>,
     /// The `agent` terminal's marks.
     agent: Option<Arc<agent::Shell>>,
@@ -199,8 +207,28 @@ impl Term {
         }
     }
 
-    fn write(&self, bytes: Vec<u8>) {
-        let _ = self.input.send(WriteOp::Bytes(bytes));
+    /// Queues input; whether it was taken. Past [`MAX_QUEUED_INPUT`] not
+    /// yet written to the terminal (input pasted into a program that does
+    /// not read), it is dropped, and that is logged once per burst.
+    fn write(&self, bytes: Vec<u8>) -> bool {
+        let n = bytes.len();
+        let taken = self
+            .queued
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |q| {
+                (q + n <= MAX_QUEUED_INPUT).then_some(q + n)
+            })
+            .is_ok();
+        if !taken {
+            if !self.dropping.swap(true, Ordering::SeqCst) {
+                tracing::warn!(terminal = %self.id, "the terminal takes no input; what is typed into it is dropped");
+            }
+            return false;
+        }
+        self.dropping.store(false, Ordering::SeqCst);
+        if self.input.send(WriteOp::Bytes(bytes)).is_err() {
+            self.queued.fetch_sub(n, Ordering::SeqCst);
+        }
+        true
     }
 
     fn scrollback(&self) -> Vec<u8> {
@@ -441,6 +469,7 @@ impl Terminals {
         let rc = agent.as_ref().map(|_| self.inner.rc.as_path());
         let spawned = shell::spawn(&self.inner.runner, &st.cwd, &env, rc, cols, rows)?;
         let (input, input_rx) = mpsc::unbounded_channel();
+        let queued = Arc::new(AtomicUsize::new(0));
         st.next_seq += 1;
         let term = Arc::new(Term {
             id: id.clone(),
@@ -449,6 +478,8 @@ impl Terminals {
             pid: spawned.pid,
             start: spawned.start,
             input,
+            queued: queued.clone(),
+            dropping: AtomicBool::new(false),
             data: Mutex::new(TermData {
                 cols,
                 rows,
@@ -459,7 +490,7 @@ impl Terminals {
         });
         st.terms.insert(id, term.clone());
         self.save_record(st);
-        tokio::spawn(write_loop(spawned.writer, input_rx));
+        tokio::spawn(write_loop(spawned.writer, input_rx, queued));
         tokio::spawn(self.clone().pump(term.clone(), spawned.reader, spawned.child));
         tracing::info!(terminal = %term.id, pid = term.pid, "terminal opened");
         Ok(term)
@@ -725,7 +756,7 @@ impl Terminals {
             return;
         }
         st.last_activity = Some(Utc::now());
-        term.write(frame.data);
+        let _ = term.write(frame.data);
     }
 
     /// What a terminal printed: to its marks, its scrollback and its
@@ -894,11 +925,17 @@ fn code(status: std::process::ExitStatus) -> i32 {
 }
 
 /// Writes a terminal's input in order, and resizes it.
-async fn write_loop(mut writer: pty_process::OwnedWritePty, mut ops: mpsc::UnboundedReceiver<WriteOp>) {
+async fn write_loop(
+    mut writer: pty_process::OwnedWritePty,
+    mut ops: mpsc::UnboundedReceiver<WriteOp>,
+    queued: Arc<AtomicUsize>,
+) {
     while let Some(op) = ops.recv().await {
         match op {
             WriteOp::Bytes(bytes) => {
-                if writer.write_all(&bytes).await.is_err() {
+                let written = writer.write_all(&bytes).await;
+                queued.fetch_sub(bytes.len(), Ordering::SeqCst);
+                if written.is_err() {
                     break;
                 }
             }

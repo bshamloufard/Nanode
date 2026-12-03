@@ -274,3 +274,31 @@ async fn an_open_of_a_terminal_that_ended_meanwhile_answers_terminal_not_found()
     );
     terms.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn input_for_a_program_that_does_not_read_is_bounded() {
+    let Some((_dir, terms)) = agent_terminals("input_for_a_program_that_does_not_read_is_bounded") else {
+        return;
+    };
+    let (term, _) = terms.create_user(80, 24).expect("u1");
+    assert!(term.write(b"exec sleep 4170061\r".to_vec()));
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while running("sleep 4170061").is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("sleep runs");
+    // 16 MiB pasted into a program that reads nothing: what the terminal
+    // does not take waits in the daemon, up to its bound.
+    let chunk = vec![b'x'; 64 * 1024];
+    let mut taken = 0;
+    for _ in 0..256 {
+        if term.write(chunk.clone()) {
+            taken += chunk.len();
+        }
+    }
+    assert!(taken <= MAX_QUEUED_INPUT, "{taken} bytes queued");
+    assert!(taken >= MAX_QUEUED_INPUT / 2, "{taken} bytes queued");
+    terms.shutdown().await;
+}
