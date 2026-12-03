@@ -360,6 +360,16 @@ pub async fn capture(
         }
         let with_copy = [("GIT_INDEX_FILE", copy_str.as_str())];
         let index_tree = git.text_env(&dir, &["write-tree"], &with_copy).await;
+        // Files marked assume-unchanged are looked at too. Its exit status
+        // only says some files need updating, which `add` does next.
+        let _ = git
+            .run(
+                &dir,
+                &["update-index", "-q", "--really-refresh"],
+                &with_copy,
+                None,
+            )
+            .await;
         git.text_env(&dir, &["add", "--update", "--", "."], &with_copy)
             .await?;
         let worktree_tree = git.text_env(&dir, &["write-tree"], &with_copy).await?;

@@ -917,3 +917,63 @@ async fn repositories_inside_repositories_are_captured_or_listed() {
     );
     assert!(!there.ws().join("top/node_modules").exists());
 }
+
+#[tokio::test]
+async fn an_edit_git_is_told_to_overlook_is_still_captured() {
+    let cloud = Cloud::start().await;
+    let world = World::new();
+    world.sh("ws", "mkdir solo");
+    world.sh(
+        "ws/solo",
+        "git init -q; printf 'a\\n' > a.txt; printf 'b\\n' > b.txt; git add -A; git commit -qm one; \
+         git update-index --assume-unchanged a.txt; printf 'edited\\n' > a.txt; \
+         printf 'b2\\n' > b.txt; git add b.txt; git update-index --assume-unchanged b.txt; \
+         printf 'b3\\n' > b.txt",
+    );
+    assert_eq!(
+        world.sh("ws/solo", "git diff --name-only"),
+        "",
+        "git overlooks both"
+    );
+
+    let (written, _) = world.write(Last::default(), &cloud).await;
+    assert!(written.is_ok(), "{written:?}");
+    let there = World::new();
+    there.restore_from(&cloud).await.expect("restore");
+    let read = |f: &str| std::fs::read_to_string(there.ws().join("solo").join(f)).expect("read");
+    assert_eq!(read("a.txt"), "edited\n");
+    assert_eq!(read("b.txt"), "b3\n");
+    assert_eq!(there.sh("ws/solo", "git show :b.txt"), "b2\n");
+}
+
+#[tokio::test]
+async fn an_edit_in_the_same_instant_as_the_index_is_captured() {
+    let cloud = Cloud::start().await;
+    let world = World::new();
+    world.sh("ws", "mkdir racy");
+    // The staging, the index and the next edit all carry one time, as
+    // when they fall in one clock tick. With ctime not trusted, only the
+    // index's own time tells git to look at the content.
+    world.sh(
+        "ws/racy",
+        "git init -q; git config core.trustctime false; printf 'b1\\n' > b.txt; git add b.txt; \
+         git commit -qm one; printf 'b2\\n' > b.txt; touch -d '2026-01-01 00:00:00' b.txt; \
+         git add b.txt; touch -d '2026-01-01 00:00:00' .git/index; printf 'b3\\n' > b.txt; \
+         touch -d '2026-01-01 00:00:00' b.txt",
+    );
+    assert_eq!(
+        world.sh("ws/racy", "git diff --name-only"),
+        "b.txt\n",
+        "git sees it"
+    );
+
+    let (written, _) = world.write(Last::default(), &cloud).await;
+    assert!(written.is_ok(), "{written:?}");
+    let there = World::new();
+    there.restore_from(&cloud).await.expect("restore");
+    assert_eq!(
+        std::fs::read_to_string(there.ws().join("racy/b.txt")).expect("read"),
+        "b3\n"
+    );
+    assert_eq!(there.sh("ws/racy", "git show :b.txt"), "b2\n");
+}

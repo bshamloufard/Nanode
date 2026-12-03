@@ -48,8 +48,10 @@ pub enum Op {
         mode: u32,
         in_place: bool,
     },
-    /// Copies a regular file; answers `{"copied": false}` when there is
-    /// none.
+    /// Copies a regular file and its modification time; answers
+    /// `{"copied": false}` when there is none. (A copy of git's index
+    /// needs the time: git compares it with its files' to tell an edit
+    /// made in the same instant as the index.)
     Copy { from: PathBuf, to: PathBuf },
     /// Removes a file; nothing when it is absent.
     Remove { path: PathBuf },
@@ -362,6 +364,7 @@ pub fn perform(op: &Op, input: &mut impl Read, out: &mut impl Write) -> io::Resu
                 .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
                 .open(to)?;
             io::copy(&mut source, &mut target)?;
+            target.set_modified(source.metadata()?.modified()?)?;
             answer(out, &json!({"copied": true}))
         }
         Op::Remove { path } => {
