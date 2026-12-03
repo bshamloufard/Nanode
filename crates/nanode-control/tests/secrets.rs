@@ -463,6 +463,14 @@ async fn secrets_changed_reaches_the_users_daemons_only() {
     assert_eq!(changed(&a2.drain(quiet).await), 1);
     assert_eq!(changed(&bd.drain(quiet).await), 0);
 
+    // The same value again changes nothing and sends nothing.
+    assert_eq!(put(&app, &alice_token, "X", "v").await.0, 204);
+    assert_eq!(changed(&a1.drain(quiet).await), 0);
+    assert_eq!(changed(&a2.drain(quiet).await), 0);
+    assert_eq!(put(&app, &alice_token, "X", "w").await.0, 204);
+    assert_eq!(changed(&a1.drain(quiet).await), 1);
+    assert_eq!(changed(&a2.drain(quiet).await), 1);
+
     assert_eq!(app.delete(&alice_token, "/v1/secrets/X").await.0, 204);
     assert_eq!(changed(&a1.drain(quiet).await), 1);
     assert_eq!(changed(&a2.drain(quiet).await), 1);

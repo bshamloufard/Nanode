@@ -317,8 +317,13 @@ async fn put_secret(
         tracing::error!(error = %e, "sealing a secret failed");
         ApiError::internal()
     })?;
-    drop(body);
-    match core
+    // The value held is compared with the new one so that writing the same
+    // value again tells no daemon (a value that no key opens differs).
+    let same = |held: &SealedSecret| {
+        ring.open(user, &name, held)
+            .is_ok_and(|v| v.expose() == body.value.expose())
+    };
+    let outcome = core
         .store
         .put_secret(
             user,
@@ -326,10 +331,13 @@ async fn put_secret(
             &sealed,
             MAX_SECRETS_PER_USER,
             MAX_SECRET_BYTES_PER_USER,
+            same,
         )
-        .await?
-    {
-        PutSecretOutcome::Stored => {}
+        .await?;
+    drop(body);
+    match outcome {
+        PutSecretOutcome::Stored { changed: true } => {}
+        PutSecretOutcome::Stored { changed: false } => return Ok(StatusCode::NO_CONTENT),
         PutSecretOutcome::TooMany => {
             return Err(ApiError::invalid(format!(
                 "A user has at most {MAX_SECRETS_PER_USER} secrets."
