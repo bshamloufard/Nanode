@@ -182,7 +182,11 @@ slot frees, the thread that has waited longest wakes.
   died mid-transition leaves nothing stuck.
 - **Waking prefers the cheapest path and falls back.** From `warm`: `resume`
   the paused VM; on `NotFound`, or if the daemon does not reconnect in time,
-  destroy the VM and restore from the capsule as if cold. From `cold`:
+  destroy the VM and restore from the capsule as if cold. A VM that was
+  never paused (the provider cannot pause, so `pausing` went on to
+  `archiving`, which closed the daemon first, and the capsule did not
+  verify) is not resumed: its daemon reconnects by itself once the thread
+  is `waking`. From `cold`:
   create a VM, `start_daemon`, and restore. When a thread with
   `capsule_stale` set has to be restored, the work since its last capsule
   is lost, and the control plane posts a `notice` (`restored_older_capsule`).

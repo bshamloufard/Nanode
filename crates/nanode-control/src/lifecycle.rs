@@ -330,6 +330,13 @@ impl Core {
         let Some(row) = row else {
             return Ok(Attempt::Failed("resume: the paused machine is gone".to_owned()));
         };
+        if row.paused_at.is_none() {
+            // Never paused (the provider cannot pause): the machine runs,
+            // and its daemon reconnects by itself now that the thread is
+            // `waking` again.
+            tracing::info!(%thread_id, generation = step.generation, "machine still running; waiting for its daemon");
+            return Ok(Attempt::Started);
+        }
         let sandbox = SandboxRef {
             provider: row.provider.clone(),
             id: row.provider_ref.clone(),
@@ -778,7 +785,12 @@ impl Core {
                 match outcome {
                     Ok(_) => self.store.sandbox_paused(row.id).await?,
                     Err(ProviderError::Unsupported) => {
-                        // Nothing to keep warm: on to archiving.
+                        // Nothing to keep warm: on to archiving. The daemon
+                        // is closed first, as for a pause: if the capsule
+                        // does not verify, the thread is `warm` on this
+                        // running machine, and its daemon reconnects when
+                        // the thread wakes.
+                        self.close_daemon_of(thread_id, generation, GOING_AWAY);
                         let m = Move::new(&["pausing"], ThreadState::Archiving, reason.clone())
                             .deadline(self.tunables.archiving_deadline);
                         if self.move_thread(thread_id, Some(generation), m).await? {

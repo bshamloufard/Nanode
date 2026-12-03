@@ -888,6 +888,57 @@ async fn a_failed_provider_pause_leaves_the_thread_running() {
     assert_eq!(next_input(&mut d).await, seq);
 }
 
+/// With a provider that cannot pause, a thread whose capsule then fails
+/// verification is `warm` on a machine that still runs: its daemon is
+/// closed first, and a wake lets it reconnect rather than resume a machine
+/// that was never paused.
+#[tokio::test]
+async fn a_machine_that_was_never_paused_is_not_resumed() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, w, mark) = idle_thread(&app, &token).await;
+    app.provider.with(|s| s.pause_unsupported = true);
+    app.capsules.with(|s| {
+        s.verify = Some(VerifyOutcome::Bad {
+            capsule_n: 1,
+            sha256: "0".repeat(64),
+            why: "missing",
+        });
+    });
+    app.core.tick().await.unwrap();
+    assert_eq!(d.write_capsule(thread, true, mark).await, Some(1));
+    assert_eq!(
+        d.closed().await,
+        GOING_AWAY,
+        "the daemon is closed before archiving"
+    );
+    eventually("archiving gives up", || async {
+        app.states(thread)
+            .await
+            .windows(2)
+            .any(|w| w == ["archiving", "warm"])
+    })
+    .await;
+    assert!(app.provider.with(|s| s.destroyed.is_empty()));
+
+    // A message: the running machine's daemon reconnects by itself.
+    let seq = app.message(&token, thread, "m-back", "back").await;
+    app.wait_state(thread, "waking").await;
+    let mut d = DaemonConn::connect(&app, Some(w.session_token.expose()))
+        .await
+        .expect("daemon accepted");
+    let mut h = hello(Uuid::new_v4(), mark, 1, None);
+    h.start = StartKind::Resumed;
+    assert!(d.hello(h).await.restore.is_none());
+    d.send(&DaemonToControl::Status(status(None, mark))).await;
+    assert_eq!(next_input(&mut d).await, seq);
+    app.wait_state(thread, "active").await;
+    assert_eq!(app.provider.with(|s| s.resume_calls), 0);
+    assert_eq!(app.provider.total_creates(), 1);
+}
+
 #[tokio::test]
 async fn a_daemon_lost_mid_turn_is_restored_into_a_new_generation() {
     let db = need_db!();
