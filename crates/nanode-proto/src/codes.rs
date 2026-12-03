@@ -84,6 +84,8 @@ pub const SETUP_STEP_FAILED: &str = "setup_step_failed";
 pub const FILES_NOT_RESTORED: &str = "files_not_restored";
 /// Notice. The thread was restored from a capsule older than its latest work.
 pub const RESTORED_OLDER_CAPSULE: &str = "restored_older_capsule";
+/// Notice. The agent's processes run as root (local development only).
+pub const AGENT_RUNS_AS_ROOT: &str = "agent_runs_as_root";
 
 // Daemon protocol only (daemon-protocol.md, Codes).
 
@@ -147,6 +149,7 @@ pub const ALL: &[&str] = &[
     SETUP_STEP_FAILED,
     FILES_NOT_RESTORED,
     RESTORED_OLDER_CAPSULE,
+    AGENT_RUNS_AS_ROOT,
     UNKNOWN_METHOD,
     QUOTA_EXCEEDED,
     MANIFEST_INVALID,
@@ -241,6 +244,8 @@ string_enum! {
         FilesNotRestored => "files_not_restored",
         /// See [`RESTORED_OLDER_CAPSULE`].
         RestoredOlderCapsule => "restored_older_capsule",
+        /// See [`AGENT_RUNS_AS_ROOT`].
+        AgentRunsAsRoot => "agent_runs_as_root",
         /// See [`UNKNOWN_METHOD`].
         UnknownMethod => "unknown_method",
         /// See [`QUOTA_EXCEEDED`].

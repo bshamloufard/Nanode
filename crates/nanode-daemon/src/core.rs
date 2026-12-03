@@ -19,8 +19,8 @@ use nanode_proto::daemon::{
     HarnessStatus, InputKind, PrOpen, PrOpenResult, Response, Welcome,
 };
 use nanode_proto::events::{
-    ContextCompacted, EventData, InputCancelled, InputConsumed, Notice, NoticeLevel, TurnCompleted,
-    TurnStarted, TurnTrigger,
+    ContextCompacted, EventData, InputCancelled, InputConsumed, Notice, NoticeLevel,
+    PushDefaultBranchDetails, TurnCompleted, TurnStarted, TurnTrigger,
 };
 use nanode_proto::{
     AbortReason, ApprovalDecision, ApprovalKind, CancelReason, ErrorInfo, HarnessUsage, MessageMode, Secret,
@@ -221,7 +221,7 @@ pub fn start(
             let message = format!("{message}; the harness is not started");
             core.notice(level, codes::HARNESS_UNAVAILABLE, &message);
         } else {
-            core.notice(level, codes::SETUP_STEP_FAILED, &message);
+            core.notice(level, codes::AGENT_RUNS_AS_ROOT, &message);
         }
     }
     if let Err(e) = socket::serve(&core.settings.home, &core.runner, core.local_tx.clone()) {
@@ -312,32 +312,23 @@ struct Approval {
 
 /// An approved `push_default_branch`: lets one push of `ref` from `old_sha`
 /// to `new_sha` through (events.md, approval details).
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PushApproval {
-    repo: String,
-    git_ref: String,
-    old_sha: String,
-    new_sha: String,
+type PushApproval = PushDefaultBranchDetails;
+
+/// The details of an approved push, with the commits in lower case; `None`
+/// unless all four are strings.
+fn push_approval(details: &serde_json::Map<String, Value>) -> Option<PushApproval> {
+    let mut approval = PushDefaultBranchDetails::from_details(details).ok()?;
+    approval.old_sha.make_ascii_lowercase();
+    approval.new_sha.make_ascii_lowercase();
+    Some(approval)
 }
 
-impl PushApproval {
-    /// From an approval's `details`; `None` unless all four are strings.
-    fn from_details(details: &serde_json::Map<String, Value>) -> Option<Self> {
-        let field = |name: &str| details.get(name)?.as_str().map(str::to_owned);
-        Some(Self {
-            repo: field("repo")?,
-            git_ref: field("ref")?,
-            old_sha: field("old_sha")?.to_ascii_lowercase(),
-            new_sha: field("new_sha")?.to_ascii_lowercase(),
-        })
-    }
-
-    fn allows(&self, repo: &str, git_ref: &str, old_sha: &str, new_sha: &str) -> bool {
-        self.repo.eq_ignore_ascii_case(repo)
-            && self.git_ref == git_ref
-            && self.old_sha == old_sha
-            && self.new_sha == new_sha
-    }
+/// Whether `approval` lets this one update through.
+fn push_allowed(approval: &PushApproval, repo: &str, git_ref: &str, old_sha: &str, new_sha: &str) -> bool {
+    approval.repo.eq_ignore_ascii_case(repo)
+        && approval.git_ref == git_ref
+        && approval.old_sha == old_sha
+        && approval.new_sha == new_sha
 }
 
 /// `old_sha` of a branch that does not exist.
@@ -1566,7 +1557,7 @@ impl Core {
         let approval = self.approvals.remove(i);
         if approval.kind == ApprovalKind::PushDefaultBranch
             && resolution.decision == ApprovalDecision::Approved
-            && let Some(details) = PushApproval::from_details(&approval.details)
+            && let Some(details) = push_approval(&approval.details)
         {
             self.approved_pushes.push(details);
         }
@@ -2112,7 +2103,7 @@ async fn check_pushes(
         let found = match (&old_sha, &new_sha) {
             (Some(old), Some(new)) => approved
                 .iter()
-                .position(|a| a.allows(&full_name, &git_ref, old, new)),
+                .position(|a| push_allowed(a, &full_name, &git_ref, old, new)),
             _ => None,
         };
         let Some(i) = found else {
