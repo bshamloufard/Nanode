@@ -1,0 +1,129 @@
+Phase 6 demo, by hand, on the fake stack (scripts/dev-up.sh): fake GitHub,
+fake model, local sandbox provider. Nothing here touched a real service.
+The secret's value is a dummy. Terminal output is shown with its escape
+sequences removed (the shell's own marks among them); lines are cut at 220
+columns. Recorded on 2026-12-03 on commit f94cbd7.
+
+
+### The dev user's GitHub account was linked at start through the linking page and a link code
+
+$ nanode github repos
+GitHub account: acme
+  acme/web (main)
+
+### A secret (a dummy value), set before the thread starts
+
+$ echo nanode-dummy-demo-key-0001 | nanode secrets set DEMO_KEY
+Saved DEMO_KEY.
+
+$ nanode secrets
+DEMO_KEY                 set 2026-12-03T18:22:24.256+00:00
+
+### A thread: the agent pushes a branch, opens a pull request and prints the secret
+
+$ nanode run --repo acme/web "<a prompt whose script pushes nanode/demo, opens a pull request and runs: echo \"the key is $DEMO_KEY\">"
+thread 306b4c14-a487-4950-86ec-b65beceb8bd1
+[1] thread created: Add a feature on a branch and open a pull request. on acme/web@main (claude-opus-5-5)
+[2] you: Add a feature on a branch and open a pull request.
+
+  1:
+  bash: git checkout -q -b nanode/demo && echo feature > feature.txt && git add feature.txt && git commit -qm "Add the feature" && git push -q origin nanode/demo
+  2:
+  tool: open_pull_request {"title": "Add the feature", "body": "Adds it."}
+  3:
+  bash: echo "the key is $DEMO_KEY"
+  4:
+  say: Opened the pull request.
+  5:
+  say: CI failed; fixing it.
+  bash: echo fixed >> feature.txt && git commit -qam "Fix the test" && git push -q origin nanode/demo
+  6:
+  say: Pushed the fix.
+  ]]
+[3] thread waking (user_message)
+[4] warning agent_runs_as_root: the daemon runs as root and no agent user is configured (NANODE_AGENT_USER or /etc/nanode/agent-user); NANODE_ALLOW_ROOT_AGENT=1, so the agent's processes run as root
+[5] thread active (daemon_connected)
+[6] turn started
+  $ git checkout -q -b nanode/demo && echo feature > feature.txt && git add feature.txt && git commit -qm "Add the feature" && git push -q origin nanode/demo
+[8] terminal.opened
+    (no output)
+    [ok (exit 0)]
+  $ Pull request: Add the feature
+[11] pull request: Add the feature http://127.0.0.1:41493/acme/web/pull/1
+    Opened pull request #1: http://127.0.0.1:41493/acme/web/pull/1
+    [ok]
+  $ echo "the key is $DEMO_KEY"
+    the key is [redacted:DEMO_KEY]
+    [ok (exit 0)]
+agent: Opened the pull request.
+[17] turn completed; 9282 in, 78 out tokens, 4 model calls, $0.0628
+
+thread: 306b4c14-a487-4950-86ec-b65beceb8bd1
+
+### The agent's terminal: the user sees the agent's commands and types into the same shell (not scrubbed: it is the user's own screen)
+
+$ nanode term 306b4c14-a487-4950-86ec-b65beceb8bd1 --terminal agent --exec echo "typed by the user in $(pwd | sed s,.*/,,): ${DEMO_KEY:0:12}..."
+[Attached to terminal agent.]
+root@vm:/tmp/nanode-dev/sb/nanode-306b4c14-a487-4950-86ec-b65beceb8bd1-1/workspace/web# root@vm:/tmp/nanode-dev/sb/nanode-306b4c14-a487-4950-86ec-b65beceb8bd1-1/workspace/web# git checkout -q -b nanode/demo && echo featu
+root@vm:/tmp/nanode-dev/sb/nanode-306b4c14-a487-4950-86ec-b65beceb8bd1-1/workspace/web# root@vm:/tmp/nanode-dev/sb/nanode-306b4c14-a487-4950-86ec-b65beceb8bd1-1/workspace/web# echo "the key is $DEMO_KEY"
+the key is nanode-dummy-demo-key-0001
+root@vm:/tmp/nanode-dev/sb/nanode-306b4c14-a487-4950-86ec-b65beceb8bd1-1/workspace/web# root@vm:/tmp/nanode-dev/sb/nanode-306b4c14-a487-4950-86ec-b65beceb8bd1-1/workspace/web# echo "typed by the user in $(pwd | sed s,.*/
+typed by the user in web: nanode-dummy...
+root@vm:/tmp/nanode-dev/sb/nanode-306b4c14-a487-4950-86ec-b65beceb8bd1-1/workspace/web#
+### A terminal of the user's own
+
+$ nanode term 306b4c14-a487-4950-86ec-b65beceb8bd1 --exec echo own-$((6*7)); git log --oneline | head -3
+[Attached to terminal u1.]
+root@vm:/tmp/nanode-dev/sb/nanode-306b4c14-a487-4950-86ec-b65beceb8bd1-1/workspace/web# echo own-$((6*7)); git log --oneline | head -3
+own-42
+12cc22d Add the feature
+623cd5a Initial commit
+root@vm:/tmp/nanode-dev/sb/nanode-306b4c14-a487-4950-86ec-b65beceb8bd1-1/workspace/web#
+### Files and the diff
+
+$ nanode files 306b4c14-a487-4950-86ec-b65beceb8bd1
+directory             web/
+
+$ nanode diff 306b4c14-a487-4950-86ec-b65beceb8bd1
+== web (against 623cd5a457e07a54830bffa6b1f6408b98c9624c)
+diff --git a/feature.txt b/feature.txt
+new file mode 100644
+index 0000000..a7453f0
+--- /dev/null
++++ b/feature.txt
+@@ -0,0 +1 @@
++feature
+
+### A failing CI run on the pushed commit: GitHub's signed webhook
+
+$ $RUN/ci-fail nanode/demo
+{} 200
+    [ok (exit 0)]
+  $ Pull request: Add the feature
+[11] pull request: Add the feature http://127.0.0.1:41493/acme/web/pull/1
+    Opened pull request #1: http://127.0.0.1:41493/acme/web/pull/1
+    [ok]
+  $ echo "the key is $DEMO_KEY"
+    the key is [redacted:DEMO_KEY]
+    [ok (exit 0)]
+agent: Opened the pull request.
+[17] turn completed; 9282 in, 78 out tokens, 4 model calls, $0.0628
+[18] capsule 1 written (7484 bytes)
+[19] terminal.opened
+[20] trigger (github_ci): CI failed: CI on nanode/demo
+[21] turn started
+agent: CI failed; fixing it.
+  $ echo fixed >> feature.txt && git commit -qam "Fix the test" && git push -q origin nanode/demo
+    (no output)
+    [ok (exit 0)]
+agent: Pushed the fix.
+[28] turn completed; 4924 in, 38 out tokens, 2 model calls, $0.0333
+[29] capsule 2 written (8126 bytes)
+(29 events; the thread is at seq 29)
+
+### A fork's pull request with the same branch and commit wakes nothing (see the end-to-end test); a second identical delivery does nothing
+
+$ nanode threads
+* 306b4c14-a487-4950-86ec-b65beceb8bd1 active   Add a feature on a branch and open a pull request. acme/web
+
+(stopped)

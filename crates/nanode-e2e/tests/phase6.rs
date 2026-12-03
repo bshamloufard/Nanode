@@ -873,8 +873,8 @@ async fn a_secret_reaches_the_agent_only() {
 
     // 4. The agent has it, and prints it; its message repeats what it
     // printed. A client follows the thread meanwhile. The message streams in
-    // one delta: a value split across deltas passes the scrub
-    // (daemon-protocol.md, Secrets: "best effort").
+    // one delta; a value split across deltas is the daemon's own test
+    // (`a_value_split_across_deltas_is_never_sent_and_other_text_is_not_held`).
     let watch = sys.spawn_nanode(&sys.device, &["watch", &thread.to_string(), "--json"]);
     let events = send_turn(
         &sys,
