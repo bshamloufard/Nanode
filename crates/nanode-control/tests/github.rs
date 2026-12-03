@@ -30,6 +30,10 @@ const PERMS: &[(&str, &str)] = &[
 /// The access check's cache in these tests.
 const ACCESS_TTL: Duration = Duration::from_millis(300);
 
+/// A watch as `Store::thread_watches` gives it: repository, branch, pull
+/// request, commit, CI failures in a row.
+type Watch = (String, String, Option<i64>, Option<String>, i32);
+
 /// Everything this test binary logged, at every level. Global: a
 /// subscriber scoped to one test's thread misses events when tests run in
 /// parallel (the callsite interest cache is shared), and more text only
@@ -1189,21 +1193,22 @@ async fn a_watch_moves_only_in_the_order_github_answered_the_pushes() {
         .record_pushed_branches(thread, "acme/web", &push(Some(older)), first)
         .await
         .unwrap();
-    let sha = |w: &[(String, String, Option<i64>, Option<String>, i32)]| w[0].3.clone();
-    assert_eq!(sha(&gh.watches(thread).await), Some(newer.to_owned()));
+    // The watch's commit.
+    let sha = |w: Vec<Watch>| w.into_iter().next().and_then(|w| w.3);
+    assert_eq!(sha(gh.watches(thread).await), Some(newer.to_owned()));
     // An older deletion does not remove a newer push's watch.
     store
         .record_pushed_branches(thread, "acme/web", &push(None), first)
         .await
         .unwrap();
-    assert_eq!(sha(&gh.watches(thread).await), Some(newer.to_owned()));
+    assert_eq!(sha(gh.watches(thread).await), Some(newer.to_owned()));
     // A later push moves it on.
     let third = second + chrono::Duration::milliseconds(5);
     store
         .record_pushed_branches(thread, "acme/web", &push(Some(older)), third)
         .await
         .unwrap();
-    assert_eq!(sha(&gh.watches(thread).await), Some(older.to_owned()));
+    assert_eq!(sha(gh.watches(thread).await), Some(older.to_owned()));
     gh.fake.shutdown().await;
 }
 

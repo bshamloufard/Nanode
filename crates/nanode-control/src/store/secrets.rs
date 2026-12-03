@@ -87,7 +87,9 @@ impl Store {
         after: Option<&(Uuid, String)>,
         limit: i64,
     ) -> StoreResult<Vec<(Uuid, SecretRow)>> {
-        let rows: Vec<(Uuid, String, Vec<u8>, Vec<u8>, i32)> = sqlx::query_as(
+        /// User, name, ciphertext, nonce, key version.
+        type Row = (Uuid, String, Vec<u8>, Vec<u8>, i32);
+        let rows: Vec<Row> = sqlx::query_as(
             "SELECT user_id, name, ciphertext, nonce, key_version FROM user_secrets
              WHERE $1::uuid IS NULL OR (user_id, name) > ($1, $2)
              ORDER BY user_id, name LIMIT $3",
