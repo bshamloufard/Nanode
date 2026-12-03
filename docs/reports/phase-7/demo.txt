@@ -1,0 +1,244 @@
+Nanode demo on the fake stack: the nanode command-line client stands in for
+the phone. Every vendor is a fake (model, GitHub, Supabase, storage, push);
+the fake model follows the script in each prompt. Sandboxes are local
+processes. Nothing here touched a real service. The secret is a dummy.
+Commit bdef998, 2026-12-03.
+Run as root, so the agent's processes run as root too (the warning event
+below); in the sandbox image they run as the unprivileged user agent.
+
+### Start everything (scripts/setup.sh)
+
+(building and starting; the stack's own log is not shown)
+(up after 2 s)
+
+### Signed in; the GitHub account was linked at start through the linking page
+
+$ nanode whoami
+dev@example.test (e6ab339d-1e51-4dc8-9e87-26b58206e029) on device 205fa07f-5bdb-4e4c-97da-00ff22f91fd6
+
+$ nanode github repos
+GitHub account: acme
+  acme/web (main)
+
+
+### A secret for the agents (a dummy value)
+
+$ echo nanode-dummy-demo-key-0001 | nanode secrets set DEMO_KEY
+Saved DEMO_KEY.
+
+$ nanode secrets
+DEMO_KEY                 set 2026-12-03T19:05:42.636+00:00
+
+
+### A thread: the agent commits on a branch, pushes it and opens a pull request
+
+$ nanode run --repo acme/web --title pr-demo "$PR_PROMPT"
+thread 426e4c6b-a1dc-4475-8146-e9bb9ef19130
+[1] thread created: pr-demo on acme/web@main (claude-opus-5-5)
+[2] you: Add a feature on a branch and open a pull request.
+  
+  [[nanode-fake-script
+  1:
+  bash: git checkout -q -b nanode/demo && echo feature > feature.txt && git add feature.txt && git commit -qm "Add the feature" && git push -q origin nanode/demo
+  2:
+  tool: open_pull_request {"title": "Add the feature", "body": "Adds feature.txt."}
+  3:
+  bash: echo "the key is $DEMO_KEY"
+  4:
+  say: Opened the pull request.
+  5:
+  say: CI failed; fixing it.
+  bash: echo fixed >> feature.txt && git commit -qam "Fix the test" && git push -q origin nanode/demo
+  6:
+  say: Pushed the fix.
+  ]]
+[3] thread waking (user_message)
+[4] warning agent_runs_as_root: the daemon runs as root and no agent user is configured (NANODE_AGENT_USER or /etc/nanode/agent-user); NANODE_ALLOW_ROOT_AGENT=1, so the agent's processes run as root
+[5] thread active (daemon_connected)
+[6] turn started
+  $ git checkout -q -b nanode/demo && echo feature > feature.txt && git add feature.txt && git commit -qm "Add the feature" && git push -q origin nanode/demo
+[8] terminal.opened
+    (no output)
+    [ok (exit 0)]
+  $ Pull request: Add the feature
+[11] pull request: Add the feature http://127.0.0.1:42753/acme/web/pull/1
+    Opened pull request #1: http://127.0.0.1:42753/acme/web/pull/1
+    [ok]
+  $ echo "the key is $DEMO_KEY"
+    the key is [redacted:DEMO_KEY]
+    [ok (exit 0)]
+agent: Opened the pull request.
+[17] turn completed; 9352 in, 80 out tokens, 4 model calls, $0.0633
+
+$ nanode artifacts $T
+01a23d4c-5a7d-7745-bbfe-4d5c82a2e0ab pull_request Add the feature http://127.0.0.1:42753/acme/web/pull/1
+
+$ nanode diff $T
+== web (against 098582203f3a94dc8d4a31fa3070649bf1a6d052)
+diff --git a/feature.txt b/feature.txt
+new file mode 100644
+index 0000000..a7453f0
+--- /dev/null
++++ b/feature.txt
+@@ -0,0 +1 @@
++feature
+
+
+### The shared terminal: the agent's shell (not scrubbed: it is your own screen), then one of your own
+
+$ nanode term $T --terminal agent --exec 'echo "typed by you: ${DEMO_KEY:0:12}..."'
+[Attached to terminal agent.]
+root@vm:/tmp/nd.JdQo4O/sb/nanode-426e4c6b-a1dc-4475-8146-e9bb9ef19130-1/workspace/web# root@vm:/tmp/nd.JdQo4O/sb/nanode-426e4c6b-a1dc-4475-8146-e9bb9ef19130-1/workspace/web# git checkout -q -b nanode/
+root@vm:/tmp/nd.JdQo4O/sb/nanode-426e4c6b-a1dc-4475-8146-e9bb9ef19130-1/workspace/web# root@vm:/tmp/nd.JdQo4O/sb/nanode-426e4c6b-a1dc-4475-8146-e9bb9ef19130-1/workspace/web# echo "the key is $DEMO_KEY
+the key is nanode-dummy-demo-key-0001
+root@vm:/tmp/nd.JdQo4O/sb/nanode-426e4c6b-a1dc-4475-8146-e9bb9ef19130-1/workspace/web# root@vm:/tmp/nd.JdQo4O/sb/nanode-426e4c6b-a1dc-4475-8146-e9bb9ef19130-1/workspace/web# echo "typed by you: ${DEMO
+typed by you: nanode-dummy...
+root@vm:/tmp/nd.JdQo4O/sb/nanode-426e4c6b-a1dc-4475-8146-e9bb9ef19130-1/workspace/web# 
+
+$ nanode term $T --exec 'git log --oneline | cat'
+[Attached to terminal u1.]
+git log --oneline | cat
+root@vm:/tmp/nd.JdQo4O/sb/nanode-426e4c6b-a1dc-4475-8146-e9bb9ef19130-1/workspace/web# git log --oneline | cat
+a7148fe Add the feature
+0985822 Initial commit
+root@vm:/tmp/nd.JdQo4O/sb/nanode-426e4c6b-a1dc-4475-8146-e9bb9ef19130-1/workspace/web# 
+
+
+### Sleep: a thread idle for a minute is paused (warm)
+
+$ nanode settings set idle_to_warm_secs 60
+Saved.
+
+(waiting until the thread is warm)
+(68 s later)
+
+$ nanode threads
+* 426e4c6b-a1dc-4475-8146-e9bb9ef19130 warm     pr-demo acme/web
+
+
+### A failing CI run on the pushed commit (GitHub's signed webhook) wakes the thread, which pushes a fix
+
+$ nanode-dev-ci-fail nanode/demo
+{} 200
+
+(waiting until the agent has pushed the fix)
+(2 s later)
+
+$ nanode events $T | tail -14
+[20] thread pausing (idle)
+[21] thread warm (idle)
+[22] trigger (github_ci): CI failed: CI on nanode/demo
+[23] thread waking (trigger)
+[24] thread active (daemon_connected)
+[25] turn started
+agent: CI failed; fixing it.
+  $ echo fixed >> feature.txt && git commit -qam "Fix the test" && git push -q origin nanode/demo
+    (no output)
+    [ok (exit 0)]
+agent: Pushed the fix.
+[32] turn completed; 4961 in, 38 out tokens, 2 model calls, $0.0335
+[33] capsule 2 written (8180 bytes)
+(33 events; the thread is at seq 33)
+
+$ nanode term $T --exec 'git log --oneline origin/nanode/demo | cat'
+[Attached to terminal u2.]
+root@vm:/tmp/nd.JdQo4O/sb/nanode-426e4c6b-a1dc-4475-8146-e9bb9ef19130-1/workspace/web# git log --oneline origin/nanode/demo | cat
+2fe6ff3 Fix the test
+a7148fe Add the feature
+0985822 Initial commit
+root@vm:/tmp/nd.JdQo4O/sb/nanode-426e4c6b-a1dc-4475-8146-e9bb9ef19130-1/workspace/web# 
+
+
+### A video: the agent records its screen while it changes a page
+
+$ nanode run --repo acme/web --title video-demo "$VIDEO_PROMPT"
+thread 7de6ad3e-2cb8-45ae-8724-c81e881cfffc
+[1] thread created: video-demo on acme/web@main (claude-opus-5-5)
+[2] you: Make the status page say the change is done, and send me a video of it.
+  
+  [[nanode-fake-script
+  1:
+  bash: echo "<body style=background:#c01010><h1>Before the change</h1>" > status.html
+  | nohup python3 -m http.server 8518 --bind 127.0.0.1 > /dev/null 2>&1 &
+  | echo $! > .server.pid && sleep 1
+  2:
+  tool: record_screen {"action": "start"}
+  3:
+  tool: browser_open {"url": "http://127.0.0.1:8518/status.html"}
+  4:
+  bash: sleep 1 && sed -i "s/#c01010/#10a010/; s/Before/After/" status.html
+  5:
+  tool: browser_open {"url": "http://127.0.0.1:8518/status.html"}
+  6:
+  bash: sleep 1
+  7:
+  tool: record_screen {"action": "stop", "title": "The status page after the change"}
+  8:
+  bash: kill $(cat .server.pid) && rm .server.pid
+  9:
+  say: The page says the change is done; the video shows it.
+  ]]
+[3] thread waking (user_message)
+[4] warning agent_runs_as_root: the daemon runs as root and no agent user is configured (NANODE_AGENT_USER or /etc/nanode/agent-user); NANODE_ALLOW_ROOT_AGENT=1, so the agent's processes run as root
+[5] thread active (daemon_connected)
+[6] turn started
+  $ echo "<body style=background:#c01010><h1>Before the change</h1>" > status.html
+[8] terminal.opened
+    (no output)
+    [ok (exit 0)]
+  $ Start recording the screen
+[11] desktop.state
+    Recording the screen (10 frames per second, at most 300 s and 256 MiB). Call record_screen with action stop to publish it.
+    [ok]
+  $ Open http://127.0.0.1:8518/status.html
+    Opened "http://127.0.0.1:8518/status.html" (title ""). Take a browser_snapshot to see its elements.
+    [ok]
+  $ sleep 1 && sed -i "s/#c01010/#10a010/; s/Before/After/" status.html
+    (no output)
+    [ok (exit 0)]
+  $ Open http://127.0.0.1:8518/status.html
+    Opened "http://127.0.0.1:8518/status.html" (title ""). Take a browser_snapshot to see its elements.
+    [ok]
+  $ sleep 1
+    (no output)
+    [ok (exit 0)]
+  $ Publish recording: The status page after the change
+[22] video: The status page after the change
+    Published the recording (3.9 s, 24588 bytes) as artifact 01a23d4d-9a8b-7718-ab5f-6edbe5c55ce5.
+    [ok]
+  $ kill $(cat .server.pid) && rm .server.pid
+    (no output)
+    [ok (exit 0)]
+agent: The page says the change is done; the video shows it.
+[28] turn completed; 22386 in, 164 out tokens, 9 model calls, $0.1510
+
+$ nanode artifacts $V
+01a23d4d-9a8b-7718-ab5f-6edbe5c55ce5 video        The status page after the change 24588 bytes
+
+$ nanode artifact $V $(nanode artifacts $V | grep -w video | cut -d' ' -f1) -o /tmp/nanode-demo.c6qUim/change.mp4
+Saved 24588 bytes to /tmp/nanode-demo.c6qUim/change.mp4.
+
+$ ffprobe -v error -show_entries stream=codec_name,width,height,duration -of compact /tmp/nanode-demo.c6qUim/change.mp4
+stream|codec_name=h264|width=1280|height=800|duration=4.200000
+
+$ nanode live-view $V
+http://127.0.0.1:40983/<credential>/vnc.html?autoconnect=true&reconnect=false&path=<credential>
+
+
+### What it cost (fake prices: the model's from its price table, a local machine at $0.36 an hour), and a monthly budget of $50
+
+$ nanode usage
+total: 36699 in, 282 out, 18339 cache read, 18339 cache write tokens in 15 model calls ($0.2478); sandbox 72 s ($0.0072); stored 40294 bytes
+7de6ad3e-2cb8-45ae-8724-c81e881cfffc video-demo: 22386 in, 164 out, 11188 cache read, 11188 cache write tokens in 9 model calls ($0.1510); sandbox 0 s ($0.0000); stored 24588 bytes
+426e4c6b-a1dc-4475-8146-e9bb9ef19130 pr-demo: 14313 in, 118 out, 7151 cache read, 7151 cache write tokens in 6 model calls ($0.0968); sandbox 72 s ($0.0072); stored 15706 bytes
+
+$ nanode settings set monthly_budget_usd_micros 50000000
+Saved.
+
+$ nanode settings get monthly_budget_usd_micros
+50000000
+
+
+### Stop everything (Ctrl-C, here SIGINT to the stack's process group)
+
+Nanode stopped.

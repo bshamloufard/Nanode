@@ -1,10 +1,379 @@
 # Nanode
 
-A mobile-first cloud coding agent. Each thread is an agent working in its own
-cloud VM with a desktop, which the user can watch, steer, and get video proof
-from.
+Nanode is a cloud coding agent driven from a phone: each thread is an agent
+in its own cloud machine with a desktop, which you watch, steer, and get
+videos and pull requests from. This repository is the backend (control
+plane, in-machine daemon, harness extension) and `nanode`, a command-line
+client that speaks the protocol the phone app will. **The iOS app is not
+built** ([docs/ios-handoff.md](docs/ios-handoff.md) is its brief), and
+**everything here has so far run only against fakes** of the vendors.
 
-This repository holds the backend: the control plane, the in-VM daemon, the
-harness extensions, and a command-line client. The build plan is in
-[`docs/plan/build-plan.md`](docs/plan/build-plan.md). Work is in progress,
-phase by phase; see `docs/reports/`.
+## Try it in one command
+
+No account and no key needed. On Linux, from a clone of this repository
+(`git clone https://github.com/bshamloufard/Nanode && cd Nanode`):
+
+<!-- check-readme
+background: yes
+ready: scripts/setup.sh env
+timeout: 3600
+-->
+```sh
+scripts/setup.sh
+```
+
+It checks what it needs (Rust at the version `rust-toolchain.toml` pins,
+Node 22.19 or newer, Postgres, git, curl, openssl, python3; for the agent's
+screen also Xvfb, openbox, x11vnc, xdotool, xprop, ffmpeg, noVNC and a
+Chromium), says how to install anything missing, installs the harness's
+packages, builds (10 to 30 minutes the first time), and starts the whole
+system: a throwaway Postgres, fakes of every vendor, the control plane, and
+sandboxes as local processes. It signs a dev user in and links them to a
+fake GitHub account that owns `acme/web`. Leave it running; Ctrl-C stops it
+and removes what it made. **It is for one machine you control:** its
+sandboxes are plain processes with no isolation, and the control plane
+listens on every network interface, so do not run it where others can reach
+this computer's ports.
+
+**The fake model follows a script written in the prompt** (the
+`[[nanode-fake-script … ]]` blocks below; the language is in
+[crates/nanode-fakes/src/anthropic.rs](crates/nanode-fakes/src/anthropic.rs)),
+**and a real model needs a key** ([Run it with your own
+keys](#run-it-with-your-own-keys)). Everything around the model is the real
+code.
+
+In a second terminal, from the same directory, point your shell at the
+stack (this puts `nanode` on `PATH`):
+
+<!-- check-readme
+expect: acme/web
+-->
+```sh
+eval "$(scripts/setup.sh env)"
+nanode whoami
+nanode github repos
+```
+
+Five things to try, in this order (each block is one copy and paste):
+
+**1. A pull request.** The agent commits on a branch, pushes it through
+Nanode's git proxy, and opens a pull request on the fake GitHub.
+
+<!-- check-readme
+expect: agent: Opened the pull request.
+expect: pull_request Add the feature
+expect: +feature
+timeout: 300
+-->
+```sh
+nanode run --repo acme/web --title pr-demo 'Add a feature on a branch and open a pull request.
+
+[[nanode-fake-script
+1:
+bash: git checkout -q -b nanode/demo && echo feature > feature.txt && git add feature.txt && git commit -qm "Add the feature" && git push -q origin nanode/demo
+2:
+tool: open_pull_request {"title": "Add the feature", "body": "Adds feature.txt."}
+3:
+say: Opened the pull request.
+]]'
+T=$(nanode threads | grep -w pr-demo | grep -oE '[0-9a-f-]{36}' | head -1)
+nanode artifacts $T
+nanode diff $T
+```
+
+**2. Sleep and wake.** A thread with nothing to do goes to sleep: its
+machine is paused (*warm*), and later destroyed once its state is saved
+(*cold*). A message wakes it. Make the idle time a minute (the least
+allowed; the default is ten minutes), wait, then send a message:
+
+<!-- check-readme
+expect: warm
+expect: thread waking (user_message)
+expect: agent: Awake again, on the same branch.
+timeout: 300
+-->
+```sh
+nanode settings set idle_to_warm_secs 60
+until nanode threads | grep -w pr-demo | grep -q warm; do sleep 5; done
+nanode threads
+nanode send $T 'Are you still there?
+
+[[nanode-fake-script
+1:
+bash: git log --oneline -1 | cat
+2:
+say: Awake again, on the same branch.
+]]'
+until nanode events $T | grep -q '^agent: Awake again'; do sleep 1; done
+nanode events $T | tail -12
+```
+
+**3. A video of the change.** The agent serves a page, records its screen,
+changes the page and shows it in its browser; the recording comes back as
+an MP4. (This needs the screen's programs; `scripts/setup.sh` says if any
+is missing.)
+
+<!-- check-readme
+expect: The status page after the change
+expect: Saved
+expect: vnc.html
+timeout: 300
+-->
+```sh
+nanode run --repo acme/web --title video-demo 'Make the status page say the change is done, and send me a video of it.
+
+[[nanode-fake-script
+1:
+bash: echo "<body style=background:#c01010><h1>Before the change</h1>" > status.html
+| nohup python3 -m http.server 8517 --bind 127.0.0.1 > /dev/null 2>&1 &
+| echo $! > .server.pid && sleep 1
+2:
+tool: record_screen {"action": "start"}
+3:
+tool: browser_open {"url": "http://127.0.0.1:8517/status.html"}
+4:
+bash: sleep 1 && sed -i "s/#c01010/#10a010/; s/Before/After/" status.html
+5:
+tool: browser_open {"url": "http://127.0.0.1:8517/status.html"}
+6:
+bash: sleep 1
+7:
+tool: record_screen {"action": "stop", "title": "The status page after the change"}
+8:
+bash: kill $(cat .server.pid) && rm .server.pid
+9:
+say: The page says the change is done; the video shows it.
+]]'
+V=$(nanode threads | grep -w video-demo | grep -oE '[0-9a-f-]{36}' | head -1)
+nanode artifacts $V
+nanode artifact $V $(nanode artifacts $V | grep -w video | cut -d' ' -f1) -o change.mp4
+nanode live-view $V
+```
+
+`change.mp4` plays in any video player. The last command prints a URL that
+shows the thread's desktop live in a browser (it is a credential; it
+expires within the hour).
+
+**4. The shared terminal.** Open a terminal of your own in the thread's
+machine, or attach to the agent's own shell and see the commands it ran.
+Without `--exec`, `nanode term $T` is interactive; Ctrl-] leaves it running.
+
+<!-- check-readme
+expect: Add the feature
+expect: Attached to terminal agent.
+expect: git checkout -q -b nanode/demo
+-->
+```sh
+nanode term $T --exec 'git log --oneline | cat'
+nanode term $T --terminal agent --exec 'git status --short'
+```
+
+**5. A failing CI run wakes the thread, which pushes a fix.** A new thread
+pushes a branch and goes to sleep. `nanode-dev-ci-fail` sends the signed
+webhook GitHub sends when a CI run fails on that branch; the thread wakes
+with the failure as its input, and the script's later steps push a fix.
+
+<!-- check-readme
+expect: agent: Pushed nanode/ci-demo.
+expect: trigger (github_ci): CI failed
+expect: agent: Pushed the fix.
+expect: Fix the test
+timeout: 400
+-->
+```sh
+nanode settings set idle_to_warm_secs 60
+nanode run --repo acme/web --title ci-demo 'Push a branch for CI.
+
+[[nanode-fake-script
+1:
+bash: git checkout -q -b nanode/ci-demo && echo draft > ci.txt && git add ci.txt && git commit -qm "Add ci.txt" && git push -q origin nanode/ci-demo
+2:
+say: Pushed nanode/ci-demo.
+3:
+say: CI failed; fixing it.
+bash: echo fixed >> ci.txt && git commit -qam "Fix the test" && git push -q origin nanode/ci-demo
+4:
+say: Pushed the fix.
+]]'
+C=$(nanode threads | grep -w ci-demo | grep -oE '[0-9a-f-]{36}' | head -1)
+until nanode threads | grep -w ci-demo | grep -q warm; do sleep 5; done
+nanode-dev-ci-fail nanode/ci-demo
+until nanode events $C | grep -q '^agent: Pushed the fix'; do sleep 1; done
+nanode events $C | tail -14
+nanode term $C --exec 'git log --oneline origin/nanode/ci-demo | cat'
+```
+
+More: `nanode --help`; `nanode usage` (what each thread cost, at made-up
+local prices); `echo nanode-dummy-1 | nanode secrets set DEMO_KEY` (a secret
+every agent gets as `$DEMO_KEY`, shown as `[redacted:DEMO_KEY]` in events);
+`nanode account delete` (deletes your account: every thread, its machines
+and stored data, your secrets and your GitHub link).
+The stack's start-up message lists the rest. `scripts/demo.sh` runs the
+whole flow above by itself and prints a transcript
+([docs/reports/phase-7/demo.txt](docs/reports/phase-7/demo.txt)).
+
+## Run it with your own keys
+
+None of this has been run against the real services yet; the first run
+with real keys will find things the fakes got wrong.
+[NEEDS_FROM_OWNER.md](NEEDS_FROM_OWNER.md) is the full list and says what
+each item blocks; [.env.example](.env.example) lists every setting.
+
+> **Before you put real keys in, read this.**
+>
+> - **Whoever can sign in to your Supabase project can use Nanode on your
+>   model key and your sandbox account.** In the Supabase project, turn off
+>   open sign-ups and anonymous sign-ins. Set `NANODE_ALLOWED_USERS` to the
+>   emails or user ids allowed in, comma-separated (`*` lets in anyone who
+>   can sign in). Cap the machines of the whole service with
+>   `NANODE_MAX_SANDBOXES` (0, the default, means no cap), and give each
+>   user budgets (`nanode settings set monthly_budget_usd_micros 50000000`
+>   is $50 a month; `thread_budget_usd_micros` is per thread; 0 means none).
+> - **The agent asks before nothing but a push to a repository's default
+>   branch**: that push is the one thing the control plane holds until you
+>   approve. A branch the agent pushes runs that repository's own CI, with
+>   whatever secrets and token permissions the repository gives its
+>   workflows. The agent also holds every secret you stored in Nanode, and
+>   has open internet access. So protect the default branch, give workflows
+>   a read-only `GITHUB_TOKEN` by default, and do not store production
+>   credentials as Nanode secrets.
+
+| Account | Why | Cost (from `docs/research/` and the build plan, read 2026-12-03) | Variables |
+|---|---|---|---|
+| Supabase project | Sign-in, Postgres, Storage for capsules and videos | Storage: 100 GB included on Pro, then $0.0213 per GB-month | `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, `DATABASE_URL` (the session pooler, port 5432), `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` |
+| Daytona | One VM per thread | $200 of free compute; 2 vCPU and 4 GiB is about $0.17 an hour running, paused costs disk only. Tier 1 caps the account at 10 vCPU; a custom domain for the control plane needs Tier 3 ($500 top-up) | `DAYTONA_API_KEY`, `DAYTONA_ORGANIZATION_ID`, `DAYTONA_SNAPSHOTS` |
+| Anthropic | The model; the key stays in the control plane | Opus 5.5: $4 per million input tokens, $20 per million output | `ANTHROPIC_API_KEY` |
+| GitHub App (yours) | Clone, push, pull requests, CI webhooks | Free | `GITHUB_APP_ID`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET` |
+| Railway | Hosts the control plane | Hobby plan $5 a month | `PUBLIC_BASE_URL` (the service's address), `PORT` |
+| Apple Developer (optional) | Push notifications | A paid membership | `APNS_TEAM_ID`, `APNS_KEY_ID`, `APNS_PRIVATE_KEY`, `APNS_TOPICS` |
+| None | Who may use the service | Free | `NANODE_ALLOWED_USERS` (see above), `NANODE_MAX_SANDBOXES` |
+| None | Nanode's own keys | Free | `DAEMON_TOKEN_SIGNING_KEY`, `PROXY_TOKEN_SIGNING_KEY`, `CRON_SHARED_SECRET` (each `openssl rand -base64 48`), `SECRETS_ENCRYPTION_KEY` (`openssl rand -base64 32`; keep a copy) |
+
+Then:
+
+```text
+cp .env.example .env      # .env is ignored by git; fill it in
+chmod 600 .env
+scripts/setup.sh          # checks .env with nanode-control --check-config
+scripts/setup.sh --start  # starts the control plane here, against the real services
+```
+
+With a `.env`, `scripts/setup.sh` refuses to run unless git ignores it,
+runs `nanode-control --check-config` (one line per feature: configured,
+missing with the variable names, or malformed, never a value), and names
+the item of `NEEDS_FROM_OWNER.md` that supplies each missing value. It
+applies nothing to a database and starts nothing until `--start`.
+`scripts/setup.sh --fake` runs the fake stack even when a `.env` exists.
+Keys that are PEM files (`GITHUB_APP_PRIVATE_KEY`, `APNS_PRIVATE_KEY`) go
+on one line with `\n` for each newline.
+
+**The GitHub App.** Register one (Settings, Developer settings, GitHub
+Apps) with: webhook active at `<PUBLIC_BASE_URL>/v1/webhooks/github` with
+a secret (`GITHUB_WEBHOOK_SECRET`); repository permissions Contents read
+and write, Pull requests read and write, Actions read, Metadata read;
+events Pull request and Workflow run; "Request user authorization (OAuth)
+during installation" on, with `<PUBLIC_BASE_URL>/v1/github/callback` as
+its only callback URL and a client secret (`GITHUB_APP_CLIENT_SECRET`);
+"Expire user authorization tokens" on. Then generate a private key. The
+source of these settings is
+[docs/contracts/webhooks.md](docs/contracts/webhooks.md).
+
+**The migrations.** The control plane applies `supabase/migrations/` to
+`DATABASE_URL` itself when it starts (recorded in `_sqlx_migrations`);
+there is no separate command. On a plain Postgres (not Supabase) the
+`auth` schema they expect must exist first: `supabase/local/auth.sql`
+creates a stand-in, for development only.
+
+**The scheduled jobs.** The control plane runs its reaper every ten
+seconds while it is up. So that sleeping threads still move to cold when
+the service itself sleeps, `scripts/install-cron.sh` creates the Supabase
+Cron jobs that call `POST /internal/cron/tick` (every minute) and
+`POST /internal/cron/sweep` (hourly) with `CRON_SHARED_SECRET`. Run it once
+the control plane has its public address; its header says what it reads.
+
+**The control plane's image.** `scripts/build-control-image.sh` builds
+`images/control/Dockerfile` (the release binary, a non-root user, a health
+check on `/healthz`) and checks it. Railway builds from that Dockerfile:
+point a Railway service at this repository with that Dockerfile path, set
+the variables of your `.env` on the service, and set `PUBLIC_BASE_URL` to
+the address Railway gives it. On Daytona's Tier 1 or 2 keep that
+`*.railway.app` address: sandboxes there may only reach listed hosts.
+
+**The sandbox image.** `scripts/build-sandbox-image.sh` builds
+`images/sandbox/Dockerfile` (Ubuntu 24.04, the toolchains, the pinned
+harness, `nanoded`, the desktop programs, Chromium, ffmpeg; the users
+`daytona` and `agent`) with Docker and checks its layout. Daytona makes a
+VM only from a registry image or a snapshot of a sandbox, not from a
+Dockerfile: push the image to a registry, create a snapshot of class
+`linux-vm` from it (`POST /api/snapshots`, see
+[docs/research/daytona.md](docs/research/daytona.md) section 4), and name
+it in `DAYTONA_SNAPSHOTS`, for example `{"default": {"medium": "nanode-vm-1"}}`.
+
+## The repository
+
+| Path | What |
+|---|---|
+| `crates/nanode-control` | The control plane: REST API, client and daemon sockets, lifecycle and reaper, model proxy, git proxy, capsules, artifacts, push, terminals, secrets, GitHub |
+| `crates/nanode-daemon` | `nanoded`, in each machine: runs the harness, the desktop and screen tools, terminals, capsule save and restore |
+| `crates/nanode-sandbox` | The sandbox provider interface and its adapters: Daytona and local processes |
+| `crates/nanode-cli` | `nanode`, the reference client (stands in for the phone) |
+| `crates/nanode-proto` | The wire contracts as Rust types, with JSON fixtures |
+| `crates/nanode-fakes` | Fakes of every vendor, speaking their wire protocols |
+| `crates/nanode-e2e` | End-to-end tests: the whole system in one test |
+| `crates/nanode-provider-check` | The check any sandbox provider must pass |
+| `extensions/nanode` | The harness extension (TypeScript): the agent's Nanode tools |
+| `harness/` | The pinned agent harness (Pi) |
+| `images/` | The sandbox image (and the control plane's) |
+| `supabase/` | The migrations, and a stand-in `auth` schema for plain Postgres |
+| `scripts/` | `setup.sh`, `dev-up.sh` (the fake stack), `dev-db.sh` (throwaway Postgres), `demo.sh`, image builds, `check-readme.sh` (runs this README's "Try it" blocks) |
+
+Where things are written down:
+[docs/architecture.md](docs/architecture.md) (how it fits together; start
+here), [docs/contracts/](docs/contracts/) (the protocols, events and data
+model: the law), [docs/decisions/](docs/decisions/) (why, with dates),
+[docs/specs/](docs/specs/) (each task's spec),
+[docs/reports/](docs/reports/) (each phase's report, reviews and demo),
+[docs/research/](docs/research/) (vendor facts, each marked confirmed or
+not), [docs/plan/build-plan.md](docs/plan/build-plan.md) (the plan),
+[docs/engineering.md](docs/engineering.md) (the engineering rules).
+
+## Security, briefly
+
+Enforced by the code, whatever the model does:
+
+- The model key never enters a sandbox: the daemon's local forwarder swaps
+  a dummy key for a short-lived proxy token; the control plane adds the key.
+- Sandboxes take no inbound connections; the daemon dials out. In the
+  sandbox image the agent is an unprivileged user, and the daemon blocks
+  the cloud metadata addresses.
+- No GitHub token enters a sandbox: git goes through the control plane's
+  proxy, which adds a token scoped to the thread's one repository and holds
+  a push to the default branch until you approve it.
+- Your secrets are encrypted at rest (AES-256-GCM) and redacted from
+  events (not from terminals); users are kept apart by row-level security,
+  and storage is reached only through short-lived signed URLs.
+- Every model call has a ledger row; what the agent does is an event in
+  the thread's log.
+
+Depends on the model behaving: everything else. The agent runs with every
+secret of its user and open internet access, and text in a repository or a
+web page can steer it; asking before it deploys or spends money is its own
+choice. Not yet checked: whether, on Daytona, the agent can become root
+through Daytona's own in-machine tools. The fake stack's local sandboxes
+have no isolation at all. Details and known gaps:
+[docs/architecture.md](docs/architecture.md) (sections 6 and 12) and
+[docs/reports/phase-7/security-pass.md](docs/reports/phase-7/security-pass.md).
+
+## What is not built, and what is not verified
+
+- **The iOS app** does not exist; [docs/ios-handoff.md](docs/ios-handoff.md)
+  is its brief. The `nanode` client stands in for it.
+- **No real service has been used.** The model, Daytona, Supabase (Auth,
+  Postgres hosting, Storage), GitHub and Apple push have only been talked
+  to as fakes written from their documentation; the phase reports list the
+  guesses each fake encodes (34 for Daytona alone).
+- **No real model has driven the agent.** Every agent run so far followed
+  a script in its prompt.
+- Not done: Sign in with Apple, a second desktop or terminal user the agent
+  cannot see (decisions waiting in `NEEDS_FROM_OWNER.md`), Android, billing.
+  The sandbox and control-plane images have not been deployed anywhere.

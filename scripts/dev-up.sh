@@ -6,23 +6,66 @@
 # get a price, so `nanode usage` shows sandbox cost. The dev user's GitHub
 # account is linked through the real linking flow against the fake GitHub,
 # whose webhooks reach the control plane. Every key and secret is made at
-# start. Ctrl-C stops it all.
+# start. Ctrl-C (or SIGTERM) stops it all and removes what it made: the run
+# directory and the database.
 # Needs Postgres (see dev-db.sh), psql, curl, openssl and
-# `npm ci --ignore-scripts` in harness/.
+# `npm ci --ignore-scripts` in harness/. scripts/setup.sh checks all that
+# first and then runs this.
 # Usage: [NANODE_MAX_SANDBOXES=n] scripts/dev-up.sh [port]
+# Environment, for running a second stack beside the usual one:
+#   NANODE_DEV_RUN  the run directory (default $TMPDIR/nanode-dev; at most 25
+#                   characters: the daemons' sockets live under it)
+#   NANODE_DEV_DB   the database's name in the dev Postgres (default nanode_dev)
 set -euo pipefail
+
+# A shell without job control starts `dev-up.sh &` with SIGINT ignored, and
+# bash cannot trap a signal that was ignored when it started. Start again
+# with SIGINT at its default, so Ctrl-C and `kill -INT` stop the stack.
+sigint_ignored() {
+  local mask
+  mask="$(sed -n 's/^SigIgn:[[:space:]]*//p' "/proc/$$/status" 2>/dev/null)"
+  [ -n "$mask" ] && (( (16#$mask >> 1) & 1 ))
+}
+if sigint_ignored && [ -z "${NANODE_DEV_REEXEC:-}" ]; then
+  NANODE_DEV_REEXEC=1 exec env --default-signal=INT "$0" "$@"
+fi
+
 cd "$(dirname "$0")/.."
 
 PORT="${1:-8080}"
 EMAIL="dev@example.test"
 PASSWORD="pw-dev"
-RUN="${TMPDIR:-/tmp}/nanode-dev"
-DB_NAME="nanode_dev"
+RUN="${NANODE_DEV_RUN:-${TMPDIR:-/tmp}/nanode-dev}"
+DB_NAME="${NANODE_DEV_DB:-nanode_dev}"
+case "$RUN" in /?*/?*) ;; *) echo "NANODE_DEV_RUN must be an absolute path two levels deep or more" >&2; exit 2 ;; esac
+# A daemon's socket is $RUN/sb/nanode-<thread>-<n>/var/lib/nanode/run/daemon.sock,
+# and a socket's path may not be longer than 107 bytes.
+if [ "${#RUN}" -gt 25 ]; then
+  echo "the run directory $RUN is too long for the daemons' sockets (at most 25 characters):" >&2
+  echo "set NANODE_DEV_RUN (or TMPDIR) to a shorter path, such as /tmp/nanode-dev" >&2
+  exit 2
+fi
+[[ "$DB_NAME" =~ ^[a-z_][a-z0-9_]*$ ]] || { echo "NANODE_DEV_DB must be a plain lower-case name" >&2; exit 2; }
+
+# One stack per run directory: a second start would delete the first one's.
+if [ -f "$RUN/dev-up.pid" ]; then
+  other="$(cat "$RUN/dev-up.pid")"
+  if kill -0 "$other" 2>/dev/null && grep -q 'dev-up' "/proc/$other/cmdline" 2>/dev/null; then
+    echo "Nanode is already up (process $other, run directory $RUN):" >&2
+    echo "use it (scripts/setup.sh env), or stop it with Ctrl-C in its terminal or kill $other." >&2
+    exit 1
+  fi
+fi
+if curl -s -o /dev/null "http://127.0.0.1:$PORT/"; then
+  echo "something already listens on port $PORT; give another port" >&2
+  exit 1
+fi
 
 [ -x harness/node_modules/.bin/pi ] || { echo "run: (cd harness && npm ci --ignore-scripts)" >&2; exit 1; }
 cargo build -q -p nanode-fakes --bin nanode-fakes -p nanode-control --bin nanode-control \
   -p nanode-daemon --bin nanoded -p nanode-cli --bin nanode
-rm -rf "$RUN" && mkdir -p "$RUN/sb"
+rm -rf "$RUN" && mkdir -p "$RUN/sb" "$RUN/bin"
+echo $$ >"$RUN/dev-up.pid"
 
 # A fresh database each time: the fakes make new users and keys each start.
 ADMIN_URL="$(scripts/dev-db.sh start)"
@@ -33,9 +76,11 @@ psql -q "$DATABASE_URL" -f supabase/local/auth.sql
 
 # On exit: the services, then the sandboxes: each is a process group, and
 # each of its daemons a session of its own that holds the agent, the
-# desktop and the browser (meta.json lists them).
+# desktop and the browser (meta.json lists them). Then the run directory
+# and the database: nothing in them outlives the stack.
 pids=()
 stop() {
+  trap '' INT TERM
   kill "${pids[@]}" 2>/dev/null; wait 2>/dev/null
   for meta in "$RUN"/sb/*/meta.json; do
     for sid in $(grep -oE '"sid": *[0-9]+' "$meta" 2>/dev/null | grep -oE '[0-9]+$'); do
@@ -46,16 +91,24 @@ stop() {
     done
   done
   for p in $(pgrep -f "$RUN/sb/"); do kill -- "-$(ps -o pgid= "$p" | tr -d ' ')" 2>/dev/null; done
+  psql -q "$ADMIN_URL" -c "drop database if exists $DB_NAME with (force)" 2>/dev/null
+  rm -rf "$RUN"
+  echo "Nanode stopped." >&2
   return 0
 }
 trap stop EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
+# The fakes listen on 127.0.0.1 only, so the fake sign-in (and its fixed
+# password) is reachable from this computer alone. The control plane has no
+# setting for its address and listens on every interface (main.rs): the
+# stack is for one computer that others cannot reach.
 # The fake App sends browsers back to the control plane's linking page and
 # posts its webhooks to it, signed with a secret the fakes make. Their
 # output holds every key, so only this user may read it.
 (umask 077 && : >"$RUN/fakes.env")
-target/debug/nanode-fakes --user "$EMAIL:$PASSWORD" --repo acme/web \
+target/debug/nanode-fakes --host 127.0.0.1 --user "$EMAIL:$PASSWORD" --repo acme/web \
   --github-callback-url "http://127.0.0.1:$PORT/v1/github/callback" \
   --github-webhook-url "http://127.0.0.1:$PORT/v1/webhooks/github" >"$RUN/fakes.env" &
 pids+=($!)
@@ -65,6 +118,7 @@ until grep -q '^NANODE_FAKES_INSTALLATIONS=' "$RUN/fakes.env" 2>/dev/null; do sl
 # webhook secret included.
 while IFS='=' read -r name value; do export "$name=$value"; done <"$RUN/fakes.env"
 CRON_SHARED_SECRET="$(head -c 24 /dev/urandom | base64)"
+(umask 077 && printf '%s\n' "$CRON_SHARED_SECRET" >"$RUN/cron-secret")
 # $0.36 an hour for a local machine, running or paused, as the e2e tests use.
 cat >"$RUN/rates.json" <<'EOF'
 { "providers": { "local": {
@@ -113,12 +167,13 @@ printf '%s\n' "$link_code" >&"${LINK[1]}"
 wait "$link_pid" || { echo "linking the dev user's GitHub account failed" >&2; exit 1; }
 nanode github repos | grep -q 'acme/web' || { echo "acme/web is not linked" >&2; exit 1; }
 
-# `$RUN/ci-fail <branch>`: GitHub's signed webhook for a failed CI run on a
-# branch of acme/web a thread pushed, at the commit it pushed, started by
+# `nanode-dev-ci-fail <branch>` (in $RUN/bin): GitHub's signed webhook for
+# a failed CI run on a branch of acme/web a thread pushed, at the commit it
+# pushed, started by
 # that push (`event` push, the head repository acme/web itself: a run from
 # a fork or started by hand is ignored). The fake never ran that CI, so the
 # trigger says the log could not be fetched.
-cat >"$RUN/ci-fail" <<EOF
+cat >"$RUN/bin/nanode-dev-ci-fail" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 branch="\${1:?usage: \$0 <branch>}"
@@ -137,28 +192,44 @@ curl -s -w ' %{http_code}\n' -H 'Content-Type: application/json' -H 'X-GitHub-Ev
   -H "X-GitHub-Delivery: dev-\$run" -H "X-Hub-Signature-256: sha256=\$signature" \\
   --data-binary "\$body" "$NANODE_URL/v1/webhooks/github"
 EOF
-chmod 700 "$RUN/ci-fail"
+chmod 700 "$RUN/bin/nanode-dev-ci-fail"
+ln -s bin/nanode-dev-ci-fail "$RUN/ci-fail" # its earlier name, which docs/ios-handoff.md uses
+
+# What a second shell needs to use this stack (`scripts/setup.sh env`
+# prints it): the client's settings, signed in as the dev user, and the
+# client and the helpers above on PATH. The fake sign-in service's
+# publishable key is in it, so only this user may read it.
+(umask 077 && cat >"$RUN/env" <<EOF
+export NANODE_URL=$NANODE_URL
+export NANODE_CONFIG_DIR=$RUN/client
+export SUPABASE_URL=$SUPABASE_URL
+export SUPABASE_PUBLISHABLE_KEY=$SUPABASE_PUBLISHABLE_KEY
+export PATH="$PWD/target/debug:$RUN/bin:\$PATH"
+EOF
+)
 
 cat <<EOF
 
-Nanode is up (fake vendors; sandboxes are local processes under $RUN/sb).
-In another shell:
+Nanode is up on $NANODE_URL (fake vendors; sandboxes are local processes
+under $RUN/sb, with no isolation). The control plane listens on every network
+interface: do not run this where others can reach this computer's ports.
+In another shell, from this directory:
 
-  export NANODE_URL=http://127.0.0.1:$PORT
-  export SUPABASE_URL=$SUPABASE_URL
-  export SUPABASE_PUBLISHABLE_KEY=$SUPABASE_PUBLISHABLE_KEY
-  export NANODE_CONFIG_DIR=$RUN/client
-  target/debug/nanode login --email $EMAIL --password $PASSWORD
-  target/debug/nanode run --repo acme/web 'Hello'
+  eval "\$(scripts/setup.sh env)"
+  nanode run --repo acme/web 'Hello'
 
-The fake model only acts on scripted prompts (crates/nanode-fakes/src/anthropic.rs).
+That sets NANODE_URL, NANODE_CONFIG_DIR (signed in as $EMAIL,
+password $PASSWORD), SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY, and puts
+the client and nanode-dev-ci-fail on PATH. The fake model only acts on
+scripted prompts: README.md has some to try, and
+crates/nanode-fakes/src/anthropic.rs the script language.
 
 Capsules go to the fake S3 at $S3_ENDPOINT. A thread sleeps after
 idle_to_warm_secs (at least 60: nanode settings set idle_to_warm_secs 60)
-and goes cold after warm_to_cold_secs (at least 3600). To run the reaper by
-hand:
+and goes cold after warm_to_cold_secs (at least 3600). The reaper runs every
+10 seconds by itself; to run it by hand:
 
-  curl -X POST -H "Authorization: Bearer $CRON_SHARED_SECRET" http://127.0.0.1:$PORT/internal/cron/tick
+  curl -X POST -H "Authorization: Bearer \$(cat $RUN/cron-secret)" $NANODE_URL/internal/cron/tick
 
 At most max_active_threads threads run at once (nanode settings set
 max_active_threads 2); the rest wait, and \`nanode threads\` shows them as
@@ -179,36 +250,24 @@ you type into it, and \`nanode artifacts <thread>\` lists what the agent
 published; \`nanode artifact <thread> <id>\` downloads one.
 
 A terminal: \`nanode term <thread> --terminal agent\` attaches to the shell
-the agent's commands run in (you see them as they run, and what you type
-there the agent's next command sees); \`nanode term <thread>\` opens a
-terminal of your own. Ctrl-] leaves it running; \`nanode term <thread>
---terminal u1\` attaches again, and \`nanode term <thread> --terminal u1
+the agent's commands run in; \`nanode term <thread>\` opens a terminal of
+your own. Ctrl-] leaves it running; \`nanode term <thread> --terminal u1
 --exec 'ls'\` types one line, prints until the output is quiet and leaves.
 \`nanode files <thread> [path]\` and \`nanode diff <thread>\` read the
 workspace of an active thread.
 
-A secret: \`echo sk-ant-fake-123 | nanode secrets set DEMO_KEY\`, then a
-thread's agent has \$DEMO_KEY when its machine next starts (a terminal opened
-from now on has it at once). The fake model runs what a script in the
-prompt says:
-
-  target/debug/nanode run --repo acme/web "\$(printf 'Show it.\n[[nanode-fake-script\n1:\nbash: echo \$DEMO_KEY\n]]\n')"
-
-The thread's events show [redacted:DEMO_KEY]; the agent terminal shows the
-value itself (terminals are not scrubbed). \`nanode secrets\` lists the
-names.
+A secret: \`echo nanode-dummy-1 | nanode secrets set DEMO_KEY\`; a thread's
+agent has \$DEMO_KEY when its machine next starts. Its events show
+[redacted:DEMO_KEY]; terminals show the value (they are not scrubbed).
 
 GitHub: $EMAIL is linked to the fake GitHub user acme (\`nanode github
 repos\`). \`nanode github link\` links again: open its URL with the cookie
 user_session=$GITHUB_SESSION (the fake's acme), and paste the link code
 the last page shows. A CI failure: have a thread push a branch (for example
-nanode/demo), then
+nanode/demo), then \`nanode-dev-ci-fail nanode/demo\` sends the signed
+webhook of a failed run at the commit it pushed; the thread wakes (restored
+if it was cold) with the failure as its input.
 
-  $RUN/ci-fail nanode/demo
-
-sends the signed webhook of a failed run at the commit it pushed; the thread
-wakes (restored if it was cold) with the failure as its input. The fake model
-answers only scripts, so the agent says it has none.
 Ctrl-C stops everything.
 EOF
 wait
