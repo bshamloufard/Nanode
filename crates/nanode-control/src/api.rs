@@ -1,7 +1,8 @@
 //! The HTTP API (client-protocol.md, HTTP API) and the reaper's cron
-//! endpoints (data-model.md, The reaper). Routes of later phases answer 404
-//! `not_found` until they are written: artifacts, files, diff, desktop,
-//! account usage, devices, secrets, GitHub.
+//! endpoints (data-model.md, The reaper). The usage routes are in
+//! `metering` and the device routes in `push`. Routes of later phases
+//! answer 404 `not_found` until they are written: artifacts, files, diff,
+//! desktop, secrets, GitHub.
 
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{FromRequest, FromRequestParts, Request, State};

@@ -132,6 +132,14 @@ desktop stops or the thread leaves `active`.
 `sandbox_cost_usd_micros` meter compute; `stored_bytes` is what the thread
 holds in storage now.
 
+`GET /v1/usage` sums the ledger between `from` (inclusive) and `to`
+(exclusive); `from` after `to` is 400 `invalid_request`. `threads` lists
+the user's threads that still exist. What deleted threads spent is in
+`total` and nowhere else, so `total` can be more than the sum of
+`threads`. `stored_bytes` is always the amount stored now, whatever the
+period. The cost of storage has no field of its own: it counts toward the
+monthly budget only.
+
 ### Account
 
 | Method and path | Body or query | Returns | Repeat |

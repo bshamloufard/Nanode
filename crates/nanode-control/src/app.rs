@@ -225,9 +225,10 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
             crate::capsule::service(store.clone(), objects, tunables.capsule.clone())
         }
     };
-    let push = deps
-        .push
-        .unwrap_or_else(|| crate::push::from_config(&config, &http));
+    let push = match deps.push {
+        Some(p) => p,
+        None => crate::push::from_config(&config, &http).map_err(|e| anyhow::anyhow!("push: {e}"))?,
+    };
     let core = Core::new(CoreParts {
         config: config.clone(),
         tunables,
