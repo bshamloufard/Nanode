@@ -3,5 +3,7 @@
 //!
 //! A test that passes only against a fake says so in its name or doc.
 
+pub mod anthropic;
 pub mod daytona;
+mod keys;
 pub mod serve;
