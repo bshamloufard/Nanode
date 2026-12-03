@@ -29,7 +29,7 @@ rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "query", "multipart", "stream", "system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
 tempfile = "3"
