@@ -140,7 +140,7 @@ holds in storage now.
 | `PATCH /v1/me/settings` | any of the settings below; `notify` may hold only some of its flags | `settings` | Sets values; repeating has no further effect |
 | `GET /v1/usage` | query `from?`, `to?` (RFC 3339 timestamps) | `{total: Usage, threads: [{thread_id, title, usage}]}` | Safe |
 | `GET /v1/models` | | `{models: [{id, name}]}`: the models a thread may use | Safe |
-| `PUT /v1/devices/{device_id}` | `apns_token`, `environment` (`sandbox`, `production`), `bundle_id` | 204. Registers the device for push. An APNs token belongs to one device of one user at a time: registering it removes it from any other device row, of any user. | Upsert; repeating has no further effect |
+| `PUT /v1/devices/{device_id}` | `apns_token` (hex), `environment` (`sandbox`, `production`; anything else is 400 `invalid_request`), `bundle_id` | 204. A `device_id` that is not a UUID is 400 `invalid_request`. Registers the device for push. An APNs token belongs to one device of one user at a time: registering it removes it from any other device row, of any user. | Upsert; repeating has no further effect |
 | `DELETE /v1/devices/{device_id}` | | 204 | 204 whether or not the device exists |
 | `GET /v1/secrets` | | `{secrets: [{name, updated_at}]}`; values are never returned | Safe |
 | `PUT /v1/secrets/{name}` | `value` (at most 64 KiB) | 204. `name` matches `[A-Z_][A-Z0-9_]{0,63}`. | Upsert |
@@ -335,6 +335,13 @@ its own socket is open, its last `presence` is `foreground`, and its
 top-level keys beside `aps`, so the app can open the thread and resume from
 its own last `seq`. A token APNs
 reports as unregistered is removed from its device.
+
+A turn the user aborted sends no push; every other end of a turn does. Each
+event that qualifies is its own push. The alert text is fixed per `kind`
+and never holds a thread's title, a message, a file name or a repository
+name: what a thread is about stays off the lock screen and out of Apple's
+hands. Pushes of one thread and `kind` replace each other on the device
+(`apns-collapse-id`) and group by thread (`aps.thread-id`).
 
 ## Codes
 
