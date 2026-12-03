@@ -156,6 +156,13 @@ terminals and writes the capsule. The harness and the agent's tools run as
 the unprivileged agent user. The boot file and the session-token file are
 root-only.
 
+So an image has two users besides root, and they are not the same one
+(decision 0015). The **adapter's user** is the one the vendor's control
+channel runs commands as; it may use `sudo` without a password, and only
+the adapter ever acts as it. The **agent user** cannot use `sudo`; the
+image names it in the root-owned file `/etc/nanode/agent-user`, which is
+where the daemon learns it. An `exec` with `user` set runs as that user.
+
 The boot token is never put in the create environment, in labels or on a
 command line, where vendors log and display them. `start_daemon` and
 `resume` write `BootFile` as JSON to `BOOT_FILE_PATH`, on a tmpfs the image

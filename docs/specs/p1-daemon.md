@@ -22,10 +22,16 @@ its private message types with `nanode-proto`.
    `/opt/nanode/extensions/nanode`). The local provider passes these.
    **Users.** In a real sandbox the daemon runs as root and everything it
    starts for the agent (Pi, git, later terminals) runs as the
-   unprivileged agent user: `NANODE_AGENT_USER`, or failing that
-   `SUDO_USER` when it is not root. With neither set, or when the daemon
-   is not root (the local provider, tests), children run as the daemon's
-   own user. When it does switch users: the workspace, Pi's home and
+   unprivileged agent user: `NANODE_AGENT_USER`, or failing that the one
+   name in the root-owned file `/etc/nanode/agent-user`, which the sandbox
+   image provides (a file not owned by root, or writable by group or
+   others, is refused). Never `SUDO_USER`: on Daytona that user is a
+   sudoer (decision 0015). A named user that does not exist or is root is
+   a start-up error, reported as a `notice` with the harness not started.
+   With no agent user named, the daemon warns, sends a `notice`, and runs
+   children as itself. When the daemon is not root (the local provider,
+   tests), children run as the daemon's own user. When it does switch
+   users: the workspace, Pi's home and
    session directory and the private git configuration belong to the
    agent user; `state.json`, the session-token file and the control-URL
    file stay root-only; the child gets that user's uid, gid and

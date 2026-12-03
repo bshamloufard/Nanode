@@ -20,3 +20,4 @@ decision always overrides. Newest last.
 | [0012](0012-hosting-notes.md) | Hosting facts that shape the control plane | Provisional |
 | [0013](0013-contract-review-outcomes.md) | Outcomes of the contract reviews | Provisional |
 | [0014](0014-contract-holes.md) | Eight holes found while revising the contracts | Provisional |
+| [0015](0015-two-users-in-the-sandbox.md) | Two users in the sandbox: the adapter's (may sudo) and the agent's (may not) | Provisional; owner to choose whether the agent gets root |
