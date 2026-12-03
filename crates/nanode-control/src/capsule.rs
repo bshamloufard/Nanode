@@ -125,13 +125,7 @@ pub struct CommitOutcome {
     pub committed: Committed,
 }
 
-/// `notice` code: a capsule attempt failed and the next is put off
-/// (client-protocol.md, Error codes). Not in `nanode_proto::codes` yet.
-pub const CAPSULE_FAILING: &str = "capsule_failing";
-
-/// `notice` code: the latest capsule left something out, so the machine is
-/// kept (client-protocol.md, Error codes). Not in `nanode_proto::codes` yet.
-pub const CAPSULE_INCOMPLETE: &str = "capsule_incomplete";
+pub use nanode_proto::codes::{CAPSULE_FAILING, CAPSULE_INCOMPLETE};
 
 /// What verifying a thread's latest capsule found.
 #[derive(Debug, Clone, PartialEq, Eq)]

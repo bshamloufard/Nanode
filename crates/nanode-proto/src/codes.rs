@@ -86,6 +86,10 @@ pub const FILES_NOT_RESTORED: &str = "files_not_restored";
 pub const RESTORED_OLDER_CAPSULE: &str = "restored_older_capsule";
 /// Notice. The agent's processes run as root (local development only).
 pub const AGENT_RUNS_AS_ROOT: &str = "agent_runs_as_root";
+/// Notice. A capsule attempt failed; the next is put off.
+pub const CAPSULE_FAILING: &str = "capsule_failing";
+/// Notice. The latest capsule left something out, so the machine is kept.
+pub const CAPSULE_INCOMPLETE: &str = "capsule_incomplete";
 
 // Daemon protocol only (daemon-protocol.md, Codes).
 
@@ -150,6 +154,8 @@ pub const ALL: &[&str] = &[
     FILES_NOT_RESTORED,
     RESTORED_OLDER_CAPSULE,
     AGENT_RUNS_AS_ROOT,
+    CAPSULE_FAILING,
+    CAPSULE_INCOMPLETE,
     UNKNOWN_METHOD,
     QUOTA_EXCEEDED,
     MANIFEST_INVALID,
@@ -246,6 +252,10 @@ string_enum! {
         RestoredOlderCapsule => "restored_older_capsule",
         /// See [`AGENT_RUNS_AS_ROOT`].
         AgentRunsAsRoot => "agent_runs_as_root",
+        /// See [`CAPSULE_FAILING`].
+        CapsuleFailing => "capsule_failing",
+        /// See [`CAPSULE_INCOMPLETE`].
+        CapsuleIncomplete => "capsule_incomplete",
         /// See [`UNKNOWN_METHOD`].
         UnknownMethod => "unknown_method",
         /// See [`QUOTA_EXCEEDED`].
