@@ -17,17 +17,27 @@ use async_trait::async_trait;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use nanode_control::capsule::{
+    CapsuleError, CapsuleThread, Capsules, CommitOutcome, RestorePlan, VerifyOutcome,
+};
 use nanode_control::config::Config;
 use nanode_control::seams::{
     GitHubApi, GitHubError, InstallationToken, NewPullRequest, PullRequest, RepoName,
 };
 use nanode_control::store::Store;
+use nanode_control::store::{Committed, StoreError};
 use nanode_control::{Core, Deps, ProviderHandle, Tunables};
+use nanode_proto::Secret;
+use nanode_proto::capsule::Manifest;
 use nanode_proto::client::{ClientOp, ServerMsg};
 use nanode_proto::common::{ControlHolder, DesktopInfo};
+use nanode_proto::daemon::{
+    CapsuleBegin, CapsuleBeginResult, CapsuleCommit, ControlCall, DaemonCall, DaemonRequest, Response,
+    Restore,
+};
 use nanode_proto::daemon::{
     ControlToDaemon, DaemonEvent, DaemonToControl, HarnessInfo, HarnessStatus, Hello, StartKind, Status,
     Welcome,
@@ -103,6 +113,38 @@ impl TestDb {
             admin_url,
             name,
         })
+    }
+
+    /// The test database's URL, for a second pool.
+    pub fn url(&self) -> String {
+        let mut url = Url::parse(&self.admin_url).expect("database URL");
+        url.set_path(&format!("/{}", self.name));
+        url.to_string()
+    }
+
+    /// A pool on the test database that counts every connection handed
+    /// out (new or reused) in `count`.
+    pub async fn counting_pool(&self, count: Arc<AtomicU64>) -> PgPool {
+        let (a, b) = (count.clone(), count);
+        PgPoolOptions::new()
+            .max_connections(5)
+            .after_connect(move |_conn, _meta| {
+                let a = a.clone();
+                Box::pin(async move {
+                    a.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            })
+            .before_acquire(move |_conn, _meta| {
+                let b = b.clone();
+                Box::pin(async move {
+                    b.fetch_add(1, Ordering::SeqCst);
+                    Ok(true)
+                })
+            })
+            .connect(&self.url())
+            .await
+            .expect("connect to test database")
     }
 }
 
@@ -211,7 +253,29 @@ pub struct StubState {
     pub capacity: bool,
     /// `create` fails with `Fatal` while set.
     pub fatal: bool,
+    /// Machines paused, in order.
+    pub paused: Vec<String>,
+    /// Machines resumed, in order.
+    pub resumed: Vec<String>,
+    /// `pause` answers `Unsupported` while set.
+    pub pause_unsupported: bool,
+    /// `pause` fails with `Fatal` while set.
+    pub pause_fails: bool,
+    /// `resume` answers `NotFound` while set.
+    pub resume_not_found: bool,
+    /// What `list` reports as a machine's creation time; none when absent.
+    pub created_at: HashMap<String, DateTime<Utc>>,
     next_id: u32,
+}
+
+impl StubState {
+    /// Put a machine there that no create made, as a leak would.
+    pub fn plant(&mut self, id: &str, labels: BTreeMap<String, String>, created_at: Option<DateTime<Utc>>) {
+        self.live.insert(id.to_owned(), labels);
+        if let Some(at) = created_at {
+            self.created_at.insert(id.to_owned(), at);
+        }
+    }
 }
 
 /// A provider that only records what is asked of it.
@@ -330,12 +394,34 @@ impl SandboxProvider for StubProvider {
         })
     }
 
-    async fn pause(&self, _sandbox: &SandboxRef) -> Result<PauseKind, ProviderError> {
-        Err(ProviderError::Unsupported)
+    async fn pause(&self, sandbox: &SandboxRef) -> Result<PauseKind, ProviderError> {
+        let mut s = self.state.lock().unwrap();
+        if s.pause_unsupported {
+            return Err(ProviderError::Unsupported);
+        }
+        if s.pause_fails {
+            return Err(ProviderError::fatal("scripted pause failure"));
+        }
+        if !s.live.contains_key(&sandbox.id) {
+            return Err(ProviderError::NotFound);
+        }
+        s.paused.push(sandbox.id.clone());
+        Ok(PauseKind::Memory)
     }
 
-    async fn resume(&self, _sandbox: &SandboxRef, _boot: &BootFile) -> Result<ResumeOutcome, ProviderError> {
-        Err(ProviderError::Unsupported)
+    /// The machine boots afresh and the daemon is started again with the
+    /// boot file given.
+    async fn resume(&self, sandbox: &SandboxRef, boot: &BootFile) -> Result<ResumeOutcome, ProviderError> {
+        {
+            let mut s = self.state.lock().unwrap();
+            if s.resume_not_found || !s.live.contains_key(&sandbox.id) {
+                return Err(ProviderError::NotFound);
+            }
+            s.resumed.push(sandbox.id.clone());
+            s.boots.push(boot.clone());
+        }
+        self.booted.notify_waiters();
+        Ok(ResumeOutcome::Restarted)
     }
 
     async fn destroy(&self, sandbox: &SandboxRef) -> Result<(), ProviderError> {
@@ -358,7 +444,7 @@ impl SandboxProvider for StubProvider {
                 },
                 state: SandboxState::Running,
                 labels: l.clone(),
-                created_at: None,
+                created_at: s.created_at.get(id).copied(),
             })
             .collect())
     }
@@ -377,6 +463,197 @@ impl SandboxProvider for StubProvider {
     }
 
     async fn revoke_port(&self, _sandbox: &SandboxRef, _exposed: &ExposedPort) -> Result<(), ProviderError> {
+        Ok(())
+    }
+}
+
+// ---- Capsules ---------------------------------------------------------------
+
+/// The fixture manifest for `thread`, as a daemon would commit it (`n`
+/// absent) or as stored (`n` given).
+pub fn manifest(thread: Uuid, n: Option<i64>, last_input_seq: i64) -> Manifest {
+    let mut m: Manifest = serde_json::from_str(include_str!(
+        "../../../nanode-proto/fixtures/capsule/manifest.json"
+    ))
+    .expect("fixture manifest");
+    m.thread_id = thread;
+    m.n = n;
+    m.last_input_seq = last_input_seq;
+    m.consumed_input_seqs = Vec::new();
+    m
+}
+
+/// What the scripted capsule service will do, and what it was asked.
+#[derive(Default)]
+pub struct CapsuleScript {
+    /// `verify_latest` answers this instead of what the rows say.
+    pub verify: Option<VerifyOutcome>,
+    /// `verify_latest` fails as storage would.
+    pub verify_fails: bool,
+    /// `delete_all` fails as storage would.
+    pub delete_all_fails: bool,
+    /// Calls per method.
+    pub calls: BTreeMap<&'static str, u32>,
+    /// Threads `delete_all` succeeded for.
+    pub deleted: Vec<Uuid>,
+    /// The `n` of each restore plan handed out.
+    pub plans: Vec<i64>,
+}
+
+/// A capsule service over the `capsules` table and no storage: a commit
+/// stores the manifest and moves the thread's `capsule_n`; every blob is
+/// there and matches unless the script says otherwise.
+pub struct ScriptedCapsules {
+    pool: PgPool,
+    pub script: Mutex<CapsuleScript>,
+}
+
+fn db_err(e: sqlx::Error) -> CapsuleError {
+    CapsuleError::Store(StoreError::from(e))
+}
+
+impl ScriptedCapsules {
+    pub fn new(pool: PgPool) -> Arc<Self> {
+        Arc::new(Self {
+            pool,
+            script: Mutex::new(CapsuleScript::default()),
+        })
+    }
+
+    pub fn with<T>(&self, f: impl FnOnce(&mut CapsuleScript) -> T) -> T {
+        f(&mut self.script.lock().unwrap())
+    }
+
+    fn count(&self, method: &'static str) {
+        self.with(|s| *s.calls.entry(method).or_default() += 1);
+    }
+
+    pub fn calls(&self, method: &str) -> u32 {
+        self.with(|s| s.calls.get(method).copied().unwrap_or(0))
+    }
+
+    async fn latest(&self, thread: Uuid, at_or_below: Option<i64>) -> Result<Option<i64>, CapsuleError> {
+        sqlx::query_scalar(
+            "SELECT max(n) FROM capsules WHERE thread_id = $1 AND ($2::bigint IS NULL OR n <= $2)",
+        )
+        .bind(thread)
+        .bind(at_or_below)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)
+    }
+}
+
+#[async_trait]
+impl Capsules for ScriptedCapsules {
+    async fn begin(
+        &self,
+        _thread: CapsuleThread,
+        _request: CapsuleBegin,
+    ) -> Result<CapsuleBeginResult, CapsuleError> {
+        self.count("begin");
+        Ok(CapsuleBeginResult { missing: Vec::new() })
+    }
+
+    async fn commit(
+        &self,
+        thread: CapsuleThread,
+        request: CapsuleCommit,
+    ) -> Result<CommitOutcome, CapsuleError> {
+        self.count("commit");
+        let m = request.manifest;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        sqlx::query("SELECT 1 FROM threads WHERE id = $1 FOR UPDATE")
+            .bind(thread.thread_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let n: i64 = sqlx::query_scalar("SELECT COALESCE(max(n), 0) + 1 FROM capsules WHERE thread_id = $1")
+            .bind(thread.thread_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let mut stored = m.clone();
+        stored.n = Some(n);
+        sqlx::query(
+            "INSERT INTO capsules (thread_id, n, manifest, at_seq, bytes) VALUES ($1, $2, $3, $4, 0)",
+        )
+        .bind(thread.thread_id)
+        .bind(n)
+        .bind(sqlx::types::Json(&stored))
+        .bind(m.at_seq)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        sqlx::query("UPDATE threads SET capsule_n = $2, capsule_stale = false WHERE id = $1")
+            .bind(thread.thread_id)
+            .bind(n)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(CommitOutcome {
+            capsule_n: n,
+            committed: Committed::none(),
+        })
+    }
+
+    async fn verify_latest(&self, thread: CapsuleThread) -> Result<VerifyOutcome, CapsuleError> {
+        self.count("verify_latest");
+        let (fails, scripted) = self.with(|s| (s.verify_fails, s.verify.clone()));
+        if fails {
+            return Err(CapsuleError::Storage(
+                nanode_control::objects::ObjectError::NotConfigured,
+            ));
+        }
+        if let Some(v) = scripted {
+            return Ok(v);
+        }
+        Ok(match self.latest(thread.thread_id, None).await? {
+            Some(capsule_n) => VerifyOutcome::Verified { capsule_n },
+            None => VerifyOutcome::NoCapsule,
+        })
+    }
+
+    async fn restore_plan(&self, thread: CapsuleThread, n: Option<i64>) -> Result<RestorePlan, CapsuleError> {
+        self.count("restore_plan");
+        let Some(found) = self.latest(thread.thread_id, n).await? else {
+            return Err(CapsuleError::NoCapsule);
+        };
+        if n.is_some_and(|n| n != found) {
+            return Err(CapsuleError::NoCapsule);
+        }
+        let fallback_n = self.latest(thread.thread_id, Some(found - 1)).await?;
+        let stored: sqlx::types::Json<Manifest> =
+            sqlx::query_scalar("SELECT manifest FROM capsules WHERE thread_id = $1 AND n = $2")
+                .bind(thread.thread_id)
+                .bind(found)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(db_err)?;
+        self.with(|s| s.plans.push(found));
+        Ok(RestorePlan {
+            restore: Restore {
+                manifest: stored.0,
+                blobs: BTreeMap::new(),
+            },
+            fallback_n,
+        })
+    }
+
+    async fn sweep_blobs(&self) -> Result<u64, CapsuleError> {
+        self.count("sweep_blobs");
+        Ok(0)
+    }
+
+    async fn delete_all(&self, thread: CapsuleThread) -> Result<(), CapsuleError> {
+        self.count("delete_all");
+        if self.with(|s| s.delete_all_fails) {
+            return Err(CapsuleError::Storage(
+                nanode_control::objects::ObjectError::NotConfigured,
+            ));
+        }
+        self.with(|s| s.deleted.push(thread.thread_id));
         Ok(())
     }
 }
@@ -460,8 +737,12 @@ pub struct TestApp {
     pub core: Core,
     pub provider: Arc<StubProvider>,
     pub github: Arc<MemGitHub>,
+    pub capsules: Arc<ScriptedCapsules>,
     pub http: reqwest::Client,
 }
+
+/// The cron endpoints' bearer in tests.
+pub const CRON_SECRET: &str = "nanode-dummy-cron";
 
 /// Timings short enough for tests. The tick never runs on its own; tests
 /// call `core.tick()`.
@@ -481,6 +762,17 @@ impl TestApp {
     }
 
     pub async fn start_with(db: TestDb, tune: impl FnOnce(&mut Tunables)) -> Self {
+        Self::start_full(db, tune, |_| {}, None).await
+    }
+
+    /// With the configuration changed by `configure`, and `pool` in place of
+    /// the test database's own.
+    pub async fn start_full(
+        db: TestDb,
+        tune: impl FnOnce(&mut Tunables),
+        configure: impl FnOnce(&mut Config),
+        pool: Option<PgPool>,
+    ) -> Self {
         let jwks = Jwks::start().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -489,8 +781,11 @@ impl TestApp {
         config.auth.issuer = jwks.issuer.clone();
         config.auth.jwks_url = jwks.url.clone();
         config.tick_interval = Duration::from_secs(3600);
+        config.cron_shared_secret = Some(Secret::new(CRON_SECRET.to_owned()));
+        configure(&mut config);
         let provider = StubProvider::new();
         let github = Arc::new(MemGitHub::default());
+        let capsules = ScriptedCapsules::new(db.pool.clone());
         let mut tunables = fast_tunables();
         tune(&mut tunables);
         let http = reqwest::Client::builder()
@@ -501,7 +796,7 @@ impl TestApp {
         let service = nanode_control::build(
             config,
             Deps {
-                pool: Some(db.pool.clone()),
+                pool: Some(pool.unwrap_or_else(|| db.pool.clone())),
                 provider: Some(ProviderHandle {
                     name: "stub".to_owned(),
                     provider: provider.clone(),
@@ -509,6 +804,7 @@ impl TestApp {
                 github: Some(github.clone()),
                 http: Some(http.clone()),
                 tunables: Some(tunables),
+                capsules: Some(capsules.clone()),
                 ..Deps::default()
             },
         )
@@ -525,6 +821,7 @@ impl TestApp {
             core,
             provider,
             github,
+            capsules,
             http,
         }
     }
@@ -563,6 +860,65 @@ impl TestApp {
             .expect("request");
         let status = r.status().as_u16();
         (status, r.json().await.unwrap_or(Value::Null))
+    }
+
+    pub async fn patch(&self, token: &str, path: &str, body: Value) -> (u16, Value) {
+        let r = self
+            .http
+            .patch(self.url(path))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .expect("request");
+        let status = r.status().as_u16();
+        (status, r.json().await.unwrap_or(Value::Null))
+    }
+
+    pub async fn delete(&self, token: &str, path: &str) -> (u16, Value) {
+        let r = self
+            .http
+            .delete(self.url(path))
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("request");
+        let status = r.status().as_u16();
+        (status, r.json().await.unwrap_or(Value::Null))
+    }
+
+    /// `POST /internal/cron/{what}` with `bearer` (none when `None`).
+    pub async fn cron(&self, what: &str, bearer: Option<&str>) -> (u16, Value) {
+        let mut req = self.http.post(self.url(&format!("/internal/cron/{what}")));
+        if let Some(b) = bearer {
+            req = req.bearer_auth(b);
+        }
+        let r = req.send().await.expect("request");
+        let status = r.status().as_u16();
+        (status, r.json().await.unwrap_or(Value::Null))
+    }
+
+    /// Set the token's user's two sleep intervals.
+    pub async fn intervals(&self, token: &str, idle_to_warm_secs: u64, warm_to_cold_secs: u64) {
+        let (status, body) = self
+            .patch(
+                token,
+                "/v1/me/settings",
+                json!({ "idle_to_warm_secs": idle_to_warm_secs, "warm_to_cold_secs": warm_to_cold_secs }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+    }
+
+    /// The states the thread's `thread.state` events moved it to, in order.
+    pub async fn states(&self, thread: Uuid) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT data->>'state' FROM events WHERE thread_id = $1 AND type = 'thread.state' ORDER BY seq",
+        )
+        .bind(thread)
+        .fetch_all(&self.db.pool)
+        .await
+        .unwrap()
     }
 
     pub async fn get(&self, token: &str, path: &str) -> (u16, Value) {
@@ -844,6 +1200,21 @@ impl DaemonConn {
         }
     }
 
+    /// Every message that arrives within `dur` (stopping at a close).
+    pub async fn drain(&mut self, dur: Duration) -> Vec<ControlToDaemon> {
+        let mut out = Vec::new();
+        let end = tokio::time::Instant::now() + dur;
+        loop {
+            match tokio::time::timeout_at(end, self.ws.next()).await {
+                Ok(Some(Ok(Message::Text(t)))) => {
+                    out.push(serde_json::from_str(&t).expect("control message"));
+                }
+                Ok(Some(Ok(Message::Close(_))) | Some(Err(_)) | None) | Err(_) => return out,
+                Ok(Some(Ok(_))) => {}
+            }
+        }
+    }
+
     pub async fn hello(&mut self, h: Hello) -> Welcome {
         self.send(&DaemonToControl::Hello(h)).await;
         match self.recv().await {
@@ -860,6 +1231,64 @@ impl DaemonConn {
                 return t;
             }
         }
+    }
+
+    /// Wait for `capsule.write` and answer it. With `commit`, commit the
+    /// fixture manifest (input mark `mark`) first, as a daemon writing a
+    /// capsule does; without, answer that the capsule failed. Returns the
+    /// `n` committed.
+    pub async fn write_capsule(&mut self, thread: Uuid, commit: bool, mark: i64) -> Option<i64> {
+        let id = self
+            .until(|m| match m {
+                ControlToDaemon::Req(r) if matches!(r.call, ControlCall::CapsuleWrite(_)) => Some(r.id),
+                _ => None,
+            })
+            .await;
+        if !commit {
+            self.send(&DaemonToControl::Res(Response {
+                id,
+                ok: false,
+                result: None,
+                error: Some(nanode_proto::common::ErrorInfo::new(
+                    nanode_proto::codes::UNAVAILABLE,
+                    "scripted capsule failure",
+                )),
+            }))
+            .await;
+            return None;
+        }
+        let n = self.commit_capsule(thread, mark).await;
+        self.send(&DaemonToControl::Res(Response {
+            id,
+            ok: true,
+            result: Some(json!({ "capsule_n": n, "skipped": false })),
+            error: None,
+        }))
+        .await;
+        Some(n)
+    }
+
+    /// `capsule.commit` of the fixture manifest; returns the `n` assigned.
+    pub async fn commit_capsule(&mut self, thread: Uuid, mark: i64) -> i64 {
+        let req_id = 9000 + u64::from(Uuid::new_v4().as_u128() as u16);
+        self.send(&DaemonToControl::Req(DaemonRequest {
+            id: req_id,
+            key: format!("cap-{req_id}-commit"),
+            call: DaemonCall::CapsuleCommit(CapsuleCommit {
+                manifest: manifest(thread, None, mark),
+            }),
+        }))
+        .await;
+        let res = self
+            .until(|m| match m {
+                ControlToDaemon::Res(r) if r.id == req_id => Some(r.clone()),
+                _ => None,
+            })
+            .await;
+        assert!(res.ok, "capsule.commit refused: {:?}", res.error);
+        res.result.as_ref().unwrap()["capsule_n"]
+            .as_i64()
+            .expect("capsule_n")
     }
 
     /// Send an event and return its ack's seq.
