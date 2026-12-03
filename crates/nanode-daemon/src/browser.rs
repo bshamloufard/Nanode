@@ -751,10 +751,8 @@ impl State {
             .as_mut()
             .is_some_and(|r| !matches!(r.child.try_wait(), Ok(None)))
         {
-            if let Some(gone) = self.running.take() {
-                gone.watcher.abort();
-                remove_temp_link(&gone.home);
-            }
+            // Dropped: what is left of its group ends.
+            self.running = None;
             self.forget_references();
         }
         self.running.as_mut()
@@ -854,7 +852,8 @@ impl Running {
             .clone()
     }
 
-    /// Asks the browser to close, then ends its process group.
+    /// Asks the browser to close, then ends its process group. A stop
+    /// dropped part-way ends it all the same ([`Drop`]).
     async fn stop(mut self) {
         self.watcher.abort();
         let _ = self
@@ -867,15 +866,31 @@ impl Running {
         {
             tracing::warn!(pgid = ?self.pgid, "the browser did not close; killing it");
         }
-        if let Some(pgid) = self.pgid {
+        self.end();
+        let _ = self.child.kill().await;
+    }
+
+    /// Kills the process group, forgets its record and removes the
+    /// browser's temporary link, without waiting; once.
+    fn end(&mut self) {
+        self.watcher.abort();
+        if let Some(pgid) = self.pgid.take() {
             let _ = nix::sys::signal::killpg(
                 nix::unistd::Pid::from_raw(pgid),
                 nix::sys::signal::Signal::SIGKILL,
             );
             crate::tools::forget_group(&self.pid_file, pgid);
+            remove_temp_link(&self.home);
         }
-        let _ = self.child.kill().await;
-        remove_temp_link(&self.home);
+    }
+}
+
+impl Drop for Running {
+    /// However the browser is let go (a stop whose caller gave up, a
+    /// browser found dead), nothing of it is left. The leader is reaped by
+    /// the runtime (`kill_on_drop`).
+    fn drop(&mut self) {
+        self.end();
     }
 }
 
