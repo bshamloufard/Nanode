@@ -9,10 +9,10 @@
 //! Each line is `NAME=value`. The GitHub App's and the push service's
 //! private keys are printed with their newlines written as `\n`, which the
 //! control plane's configuration turns back into newlines. Every key is
-//! generated at start unless passed. The last four lines give the bundle id
+//! generated at start unless passed. The last five lines give the bundle id
 //! the push fake accepts, the created users' ids, the GitHub users made for
-//! each account (`login:id:session`) and the installations' ids, which
-//! `scripts/dev-up.sh` uses to link them.
+//! each account (`login:id:session`), the repositories' ids and the
+//! installations' ids, which `scripts/dev-up.sh` uses to link them.
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -147,13 +147,15 @@ async fn main() -> anyhow::Result<()> {
         github.set_webhook(app.id, url, &webhook_secret);
     }
     let mut owners: Vec<&str> = Vec::new();
+    let mut repo_ids = Vec::new();
     for r in &args.repos {
         let Some((owner, name)) = r.split_once('/') else {
             bail!("--repo takes owner/name, got {r:?}");
         };
-        github
+        let repo = github
             .create_repo(owner, name, "main", &[("README.md", &format!("# {name}\n"))])
             .with_context(|| format!("creating {r}"))?;
+        repo_ids.push(format!("{r}:{}", repo.id));
         if !owners.contains(&owner) {
             owners.push(owner);
         }
@@ -225,6 +227,8 @@ async fn main() -> anyhow::Result<()> {
         // `login:id:session` of each GitHub user; send
         // `Cookie: user_session=<session>` to the fake's install page.
         ("NANODE_FAKES_GITHUB_USERS", github_users.join(",")),
+        // `owner/name:id` of each repository.
+        ("NANODE_FAKES_REPOS", repo_ids.join(",")),
         ("NANODE_FAKES_INSTALLATIONS", installations.join(",")),
     ];
     for (name, value) in lines {
