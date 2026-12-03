@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 
 use crate::browser::{Browser, BrowserConfig};
 use crate::desktop::{Button, Desktop, DesktopError, Input, Screen};
-use crate::record::{ControlFn, Recorder, RecorderConfig};
+use crate::record::{ControlFn, Recorder, RecorderConfig, RunFn};
 use crate::screen::{self, MAX_SHOT};
 use crate::settings::Settings;
 use crate::socket::LocalReply;
@@ -75,8 +75,14 @@ struct Inner {
 
 impl Tools {
     /// The tools for the agent run by `runner`, on `desktop`, asking the
-    /// control plane through `control`.
-    pub fn new(desktop: Desktop, runner: Runner, settings: &Settings, control: ControlFn) -> Self {
+    /// control plane through `control`; `open_run` says which run is open.
+    pub fn new(
+        desktop: Desktop,
+        runner: Runner,
+        settings: &Settings,
+        control: ControlFn,
+        open_run: RunFn,
+    ) -> Self {
         let home = agent_home(&runner, settings);
         let cwd = settings.workspace.clone();
         Self::with(
@@ -96,6 +102,7 @@ impl Tools {
                 http: crate::capsule::transfer::client(),
             },
             control,
+            open_run,
         )
     }
 
@@ -105,6 +112,7 @@ impl Tools {
         browser: BrowserConfig,
         recorder: RecorderConfig,
         control: ControlFn,
+        open_run: RunFn,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -112,7 +120,7 @@ impl Tools {
                 runner: recorder.runner.clone(),
                 cwd: recorder.cwd.clone(),
                 browser: Browser::new(browser),
-                recorder: Recorder::new(recorder, control),
+                recorder: Recorder::new(recorder, control, open_run),
             }),
         }
     }
@@ -273,6 +281,8 @@ impl Tools {
                 Ok(json!({"text": format!("Scrolled {dx} right and {dy} down at ({x}, {y}).")}))
             }
             "record.start" => {
+                // Before the desktop is started for it.
+                inner.recorder.run()?;
                 let screen = self.screen().await?;
                 inner.recorder.start(&screen, text("title")).await
             }

@@ -268,7 +268,15 @@ struct Rig {
     record_dir: PathBuf,
     /// The agent's home.
     home: PathBuf,
+    /// The open run, as the core would say; one is open to begin with.
+    run: Arc<Mutex<Option<Uuid>>>,
     _dirs: Vec<tempfile::TempDir>,
+}
+
+/// The open run as [`crate::record::RunFn`] reads it.
+fn run_fn(run: &Arc<Mutex<Option<Uuid>>>) -> crate::record::RunFn {
+    let run = run.clone();
+    Arc::new(move || *run.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
 }
 
 /// Tools on `display`, as `user` when given (else as this process's user),
@@ -283,6 +291,7 @@ async fn rig(bin: PathBuf, display: &Display, user: Option<AgentUser>, max_durat
     let record_dir = root.path().join("run/record");
     let desktop = Desktop::attached(runner.clone(), Path::new("/"), display.screen.clone());
     let stand_in = StandIn::start().await;
+    let run = Arc::new(Mutex::new(Some(Uuid::new_v4())));
     let tools = Tools::with(
         desktop.clone(),
         BrowserConfig {
@@ -300,6 +309,7 @@ async fn rig(bin: PathBuf, display: &Display, user: Option<AgentUser>, max_durat
             http: crate::capsule::transfer::client(),
         },
         stand_in.control(),
+        run_fn(&run),
     );
     Rig {
         tools,
@@ -307,6 +317,7 @@ async fn rig(bin: PathBuf, display: &Display, user: Option<AgentUser>, max_durat
         stand_in,
         record_dir,
         home: home.path().to_owned(),
+        run,
         _dirs: vec![home, root],
     }
 }
@@ -452,6 +463,7 @@ fn tools_without_desktop() -> (Tools, Desktop, tempfile::TempDir) {
             http: crate::capsule::transfer::client(),
         },
         Arc::new(|_| oneshot::channel().1),
+        Arc::new(|| Some(Uuid::nil())),
     );
     (tools, desktop, root)
 }
@@ -810,6 +822,38 @@ async fn the_cap_publishes_and_a_discard_leaves_nothing() {
     assert_eq!(std::fs::read_dir(&rig.record_dir).unwrap().count(), 0);
     let a = rig.stand_in.lock();
     assert_eq!((a.puts, a.commits.len(), a.begun.len()), (1, 1, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recording_needs_an_open_run_and_one_capped_after_it_is_discarded() {
+    let bin = need_programs!();
+    let display = display(1280, 800).await;
+    let rig = rig(bin, &display, None, Duration::from_secs(2)).await;
+
+    // Outside a run (a background process of the agent's) nothing starts.
+    let open = rig.run.lock().unwrap().take();
+    let e = rig.err("record.start", json!({})).await;
+    assert_eq!(e.code.as_str(), "invalid_request");
+    assert!(e.message.contains("no run is open"), "{}", e.message);
+    assert_eq!(rig.tools.processes().await, (None, None));
+    assert_eq!(std::fs::read_dir(&rig.record_dir).map_or(0, Iterator::count), 0);
+
+    // A recording of the run that reaches its cap after the run ended (before
+    // the run's end discarded it) is discarded, not published.
+    *rig.run.lock().unwrap() = open;
+    rig.ok("record.start", json!({})).await;
+    let pid = i32::try_from(rig.tools.processes().await.1.expect("recording")).unwrap();
+    *rig.run.lock().unwrap() = Some(Uuid::new_v4());
+    eventually("the recorder to reach its cap", Duration::from_secs(20), || {
+        !alive(pid)
+    })
+    .await;
+    let e = rig.err("record.stop", json!({})).await;
+    assert!(e.message.contains("after its run ended"), "{}", e.message);
+    let a = rig.stand_in.lock();
+    assert_eq!((a.begun.len(), a.puts, a.commits.len()), (0, 0, 0));
+    drop(a);
+    assert_eq!(std::fs::read_dir(&rig.record_dir).unwrap().count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

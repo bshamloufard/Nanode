@@ -11,11 +11,13 @@
 //! takes it back and checks, without decoding, that it is an MP4 with its
 //! index ([`check_mp4`]); `ffmpeg` must also have ended cleanly.
 //!
-//! A recording is capped in length and size: `ffmpeg` stops itself at the
-//! cap, and the recording is published at once; the next `stop` reports it.
-//! It is stopped and discarded when the run ends without a `stop` (an
-//! aborted turn included), when the harness stops, and when the daemon
-//! exits; `ffmpeg` dies with the daemon besides.
+//! A recording belongs to the run open when it started, and none starts
+//! outside a run. It is capped in length and size: `ffmpeg` stops itself at
+//! the cap, and the recording is published at once if its run is still
+//! open (discarded if not); the next `stop` reports it. It is stopped and
+//! discarded when the run ends without a `stop` (however it ends), when the
+//! harness stops, and when the daemon exits; `ffmpeg` dies with the daemon
+//! besides.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -63,6 +65,11 @@ pub mod code {
 /// sends it with a key of its own and resends it across reconnects.
 pub type ControlFn = Arc<dyn Fn(DaemonCall) -> oneshot::Receiver<Result<Value, ErrorInfo>> + Send + Sync>;
 
+/// The run (turn) open now, if any, as the core last published it. The
+/// local socket answers any agent process at any time; a recording belongs
+/// to a run.
+pub type RunFn = Arc<dyn Fn() -> Option<Uuid> + Send + Sync>;
+
 /// Where and as whom recordings are made.
 #[derive(Clone)]
 pub struct RecorderConfig {
@@ -109,18 +116,30 @@ struct Active {
 pub struct Recorder {
     config: RecorderConfig,
     control: ControlFn,
+    open_run: RunFn,
     state: tokio::sync::Mutex<Option<Active>>,
     next: AtomicU64,
 }
 
 impl Recorder {
-    pub fn new(config: RecorderConfig, control: ControlFn) -> Self {
+    pub fn new(config: RecorderConfig, control: ControlFn, open_run: RunFn) -> Self {
         Self {
             config,
             control,
+            open_run,
             state: tokio::sync::Mutex::new(None),
             next: AtomicU64::new(1),
         }
+    }
+
+    /// The open run, or the refusal of a `start` outside one.
+    pub fn run(&self) -> Result<Uuid, ErrorInfo> {
+        (self.open_run)().ok_or_else(|| {
+            ErrorInfo::new(
+                code::INVALID_REQUEST,
+                "no run is open: the screen is recorded only during a run",
+            )
+        })
     }
 
     /// The recorder's process id while it runs.
@@ -133,6 +152,9 @@ impl Recorder {
     /// `record_screen {action: start, title?}`.
     pub async fn start(&self, screen: &Screen, title: Option<&str>) -> Result<Value, ErrorInfo> {
         let mut state = self.state.lock().await;
+        // Under the lock the run's end takes to discard: a start that passes
+        // here is discarded by that end.
+        let run = self.run()?;
         let mut said = String::new();
         if let Some(active) = state.as_mut() {
             match active.done.try_recv() {
@@ -153,7 +175,7 @@ impl Recorder {
         let path = self
             .prepare(n)
             .map_err(|e| ErrorInfo::new(code::RECORDER_UNAVAILABLE, e))?;
-        let active = match self.spawn(screen, &path, title).await {
+        let active = match self.spawn(screen, &path, title, run).await {
             Ok(active) => active,
             Err(e) => {
                 let _ = std::fs::remove_file(&path);
@@ -240,7 +262,7 @@ impl Recorder {
         Ok(path)
     }
 
-    async fn spawn(&self, screen: &Screen, path: &Path, title: String) -> Result<Active, String> {
+    async fn spawn(&self, screen: &Screen, path: &Path, title: String, run: Uuid) -> Result<Active, String> {
         let config = &self.config;
         let (w, h, _) = fit(screen.width, screen.height, MAX_FRAME);
         // yuv420p wants even sizes.
@@ -298,6 +320,8 @@ impl Recorder {
             out_time_us,
             errors,
             title,
+            run,
+            open_run: self.open_run.clone(),
             config: config.clone(),
             control: self.control.clone(),
         };
@@ -323,6 +347,9 @@ struct Job {
     out_time_us: Arc<AtomicU64>,
     errors: Arc<Mutex<String>>,
     title: String,
+    /// The run it belongs to.
+    run: Uuid,
+    open_run: RunFn,
     config: RecorderConfig,
     control: ControlFn,
 }
@@ -337,6 +364,13 @@ impl Job {
                     let why = format!("the recorder stopped ({}): {}", describe_status(&status), lock(&self.errors).trim());
                     self.remove();
                     return Outcome { result: Err(why), at_cap: false };
+                }
+                // Its run ended before the run's end could discard it.
+                if (self.open_run)() != Some(self.run) {
+                    self.remove();
+                    tracing::info!("a recording that reached its cap after its run ended was discarded");
+                    let why = "it reached its cap after its run ended and was discarded".to_owned();
+                    return Outcome { result: Err(why), at_cap: true };
                 }
                 (self.title.clone(), true)
             }

@@ -226,6 +226,7 @@ pub fn start(
             runner.clone(),
             &settings,
             tool_requests(internal_tx.clone()),
+            open_run(target.subscribe()),
         ),
         desktop,
         settings,
@@ -1681,17 +1682,20 @@ impl Core {
 
     fn on_settled(&mut self, aborted: bool) {
         self.cancel_approvals();
-        // A recording the run did not stop is discarded with it.
-        let tools = self.tools.clone();
-        tokio::spawn(async move { tools.run_ended().await });
         let outs = self.items.close_all();
         self.emit_outs(outs);
         let by = self.run_abort.take();
         let fate = self.started_fate();
-        let Some(turn) = self.turn.take() else {
+        let turn = self.turn.take();
+        self.publish_turn();
+        // A recording the run did not stop is discarded with it, however the
+        // run ended. After the turn is published as closed, so that no
+        // recording starts in it once this discard has looked.
+        let tools = self.tools.clone();
+        tokio::spawn(async move { tools.run_ended().await });
+        let Some(turn) = turn else {
             return;
         };
-        self.publish_turn();
         let (status, error, aborted_by) = if aborted {
             (TurnStatus::Aborted, None, by)
         } else if let Some(message) = &turn.last_error {
@@ -2630,6 +2634,13 @@ fn tool_requests(internal: mpsc::UnboundedSender<Internal>) -> crate::record::Co
         });
         answer
     })
+}
+
+/// The run the screen tools see as open: the turn the core last published
+/// ([`Core::publish_turn`]), which is current at the end of every message
+/// the core handles and at once when a run ends ([`Core::on_settled`]).
+fn open_run(target: watch::Receiver<Target>) -> crate::record::RunFn {
+    std::sync::Arc::new(move || target.borrow().turn_id)
 }
 
 /// The text Pi is given: a leading `/` gets a space before it, so Pi does
