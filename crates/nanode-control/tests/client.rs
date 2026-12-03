@@ -1,0 +1,585 @@
+//! The HTTP API and the client socket against real Postgres.
+
+mod common;
+
+use std::time::Duration;
+
+use common::{ClientConn, Read, TestApp, item, turn_started};
+use nanode_control::store::NewEvent;
+use nanode_proto::EventData;
+use nanode_proto::client::{ClientOp, SendMessage, ServerMsg, Subscribe, close};
+use nanode_proto::daemon::{DaemonDelta, DaemonToControl};
+use nanode_proto::events::{Notice, NoticeLevel};
+use serde_json::json;
+use uuid::Uuid;
+
+#[tokio::test]
+async fn http_api_basics() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (user, token) = app.user();
+    let r = app.http.get(app.url("/healthz")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.json::<serde_json::Value>().await.unwrap()["ok"], true);
+    // No token, a bad token.
+    assert_eq!(
+        app.http
+            .get(app.url("/v1/threads"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let (status, body) = app.get("not-a-token", "/v1/threads").await;
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (401, Some("unauthorized"))
+    );
+    // Unknown routes and later-phase routes.
+    let (status, body) = app.get(&token, "/v1/nothing").await;
+    assert_eq!((status, body["error"]["code"].as_str()), (404, Some("not_found")));
+    let id = Uuid::new_v4();
+    let r = app
+        .http
+        .delete(app.url(&format!("/v1/threads/{id}")))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+        "not_found"
+    );
+
+    // Create, repeat, title from the message.
+    let (status, created) = app
+        .post(
+            &token,
+            "/v1/threads",
+            json!({ "id": id, "message": { "client_msg_id": "c-1", "text": "Fix the login test\nplease" } }),
+        )
+        .await;
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["title"], "Fix the login test");
+    let (status, again) = app
+        .post(&token, "/v1/threads", json!({ "id": id, "title": "other" }))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(again["title"], "Fix the login test");
+    let (_, other) = app.user();
+    let (status, body) = app.post(&other, "/v1/threads", json!({ "id": id })).await;
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (409, Some("thread_id_taken"))
+    );
+    let (status, body) = app
+        .post(
+            &token,
+            "/v1/threads",
+            json!({ "id": Uuid::new_v4(), "model": "nope" }),
+        )
+        .await;
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (400, Some("unknown_model"))
+    );
+    let (status, body) = app.post(&token, "/v1/threads", json!({ "id": "x" })).await;
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (400, Some("invalid_request"))
+    );
+    // A repository gets its default branch.
+    let with_repo = app.thread_with_repo(&token).await;
+    let (_, t) = app.get(&token, &format!("/v1/threads/{with_repo}")).await;
+    assert_eq!(t["repo"]["base_branch"], "main");
+
+    // List, patch, read.
+    let (_, list) = app.get(&token, "/v1/threads").await;
+    assert_eq!(list["threads"].as_array().unwrap().len(), 2);
+    let r = app
+        .http
+        .patch(app.url(&format!("/v1/threads/{id}")))
+        .bearer_auth(&token)
+        .json(&json!({ "title": "Renamed", "archived": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let patched: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(
+        (patched["title"].as_str(), patched["archived"].as_bool()),
+        (Some("Renamed"), Some(true))
+    );
+    let (_, list) = app.get(&token, "/v1/threads").await;
+    assert_eq!(list["threads"].as_array().unwrap().len(), 1);
+    let (_, list) = app.get(&token, "/v1/threads?include_archived=true").await;
+    assert_eq!(list["threads"].as_array().unwrap().len(), 2);
+    let r = app
+        .http
+        .put(app.url(&format!("/v1/threads/{id}/read")))
+        .bearer_auth(&token)
+        .json(&json!({ "seq": 1000 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
+    let (_, t) = app.get(&token, &format!("/v1/threads/{id}")).await;
+    assert_eq!(t["last_read_seq"], t["last_seq"]);
+
+    // Events, both directions.
+    let (_, page) = app.get(&token, &format!("/v1/threads/{id}/events")).await;
+    let seqs: Vec<i64> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(seqs[0], 1);
+    assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1));
+    let (_, page) = app
+        .get(&token, &format!("/v1/threads/{id}/events?before_seq=3&limit=1"))
+        .await;
+    assert_eq!(page["events"][0]["seq"], 2);
+    let (status, _) = app
+        .get(
+            &token,
+            &format!("/v1/threads/{id}/events?before_seq=3&after_seq=1"),
+        )
+        .await;
+    assert_eq!(status, 400);
+    let (status, usage) = app.get(&token, &format!("/v1/threads/{id}/usage")).await;
+    assert_eq!((status, usage["model_calls"].as_i64()), (200, Some(0)));
+
+    // Account.
+    let (status, me) = app.get(&token, "/v1/me").await;
+    assert_eq!(status, 200);
+    assert_eq!(me["user_id"], user.to_string());
+    assert_eq!(me["settings"]["max_active_threads"], 5);
+    let r = app
+        .http
+        .patch(app.url("/v1/me/settings"))
+        .bearer_auth(&token)
+        .json(&json!({ "max_turn_secs": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+        "setting_out_of_range"
+    );
+    let r = app
+        .http
+        .patch(app.url("/v1/me/settings"))
+        .bearer_auth(&token)
+        .json(&json!({ "max_turn_secs": 600, "notify": { "artifact": false } }))
+        .send()
+        .await
+        .unwrap();
+    let s: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(
+        (s["max_turn_secs"].as_i64(), s["notify"]["artifact"].as_bool()),
+        (Some(600), Some(false))
+    );
+    assert_eq!(s["notify"]["turn_done"], true);
+    let (status, models) = app.get(&token, "/v1/models").await;
+    assert_eq!(status, 200);
+    assert!(!models["models"].as_array().unwrap().is_empty());
+
+    // Too large a message.
+    let big = "x".repeat(128 * 1024 + 1);
+    let (status, body) = app
+        .post(
+            &token,
+            &format!("/v1/threads/{id}/messages"),
+            json!({ "client_msg_id": "big", "text": big }),
+        )
+        .await;
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (413, Some("payload_too_large"))
+    );
+}
+
+#[tokio::test]
+async fn messages_are_idempotent_by_client_msg_id() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let first = app.message(&token, thread, "same", "one").await;
+    let again = app.message(&token, thread, "same", "one, resent").await;
+    assert_eq!(first, again);
+    // The socket answers the same seq too.
+    let mut c = ClientConn::open(&app, &token).await;
+    c.send(&ClientOp::SendMessage(SendMessage {
+        thread_id: thread,
+        client_msg_id: "same".to_owned(),
+        text: "one".to_owned(),
+        mode: None,
+    }))
+    .await;
+    let ack = c
+        .until(|m| match m {
+            ServerMsg::Ack(a) => Some(a.seq),
+            _ => None,
+        })
+        .await;
+    assert_eq!(ack, first);
+    let messages = app
+        .event_types(thread)
+        .await
+        .into_iter()
+        .filter(|(_, t)| t == "message.user")
+        .count();
+    assert_eq!(messages, 1);
+}
+
+#[tokio::test]
+async fn another_users_thread_does_not_exist() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, owner) = app.user();
+    let (_, other) = app.user();
+    let thread = app.thread(&owner).await;
+    for path in [
+        format!("/v1/threads/{thread}"),
+        format!("/v1/threads/{thread}/events"),
+        format!("/v1/threads/{thread}/usage"),
+    ] {
+        let (status, body) = app.get(&other, &path).await;
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (404, Some("thread_not_found")),
+            "{path}"
+        );
+    }
+    let (status, body) = app
+        .post(
+            &other,
+            &format!("/v1/threads/{thread}/messages"),
+            json!({ "client_msg_id": "a", "text": "x" }),
+        )
+        .await;
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (404, Some("thread_not_found"))
+    );
+    let (status, _) = app
+        .post(&other, &format!("/v1/threads/{thread}/abort"), json!({}))
+        .await;
+    assert_eq!(status, 404);
+    let mut c = ClientConn::open(&app, &other).await;
+    c.send(&ClientOp::Subscribe(Subscribe {
+        thread_id: thread,
+        after_seq: Some(0),
+    }))
+    .await;
+    match c.recv_skip_patches().await {
+        ServerMsg::Error(e) => assert_eq!(e.code.as_str(), "thread_not_found"),
+        other => panic!("expected error, got {other:?}"),
+    }
+}
+
+/// Guarantees 1, 2, 7 and 8: concurrent appends get consecutive seqs, and
+/// a subscriber that joins while they happen sees every one exactly once,
+/// in order, with no gap between replay and live.
+#[tokio::test]
+async fn subscribing_during_appends_misses_nothing() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let total = 60;
+    let writers: Vec<_> = (0..total)
+        .map(|i| {
+            let (http, url, token) = (
+                app.http.clone(),
+                app.url(&format!("/v1/threads/{thread}/messages")),
+                token.clone(),
+            );
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(i * 3)).await;
+                let r = http
+                    .post(url)
+                    .bearer_auth(token)
+                    .json(&json!({ "client_msg_id": format!("c-{i}"), "text": "x" }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), 202);
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let mut c = ClientConn::open(&app, &token).await;
+    c.send(&ClientOp::Subscribe(Subscribe {
+        thread_id: thread,
+        after_seq: Some(0),
+    }))
+    .await;
+    for w in writers {
+        w.await.unwrap();
+    }
+    let last = app.core.store.thread(thread).await.unwrap().unwrap().last_seq;
+    let mut seen = Vec::new();
+    let mut caught_up = None;
+    let mut baseline_first = None;
+    while seen.last().copied().unwrap_or(0) < last {
+        match c.recv_skip_patches().await {
+            ServerMsg::Baseline(_) => {
+                baseline_first.get_or_insert(seen.is_empty());
+            }
+            ServerMsg::Event(e) => seen.push(e.event.seq),
+            ServerMsg::CaughtUp(cu) => caught_up = Some(cu.seq),
+            _ => {}
+        }
+    }
+    assert_eq!(baseline_first, Some(true));
+    let expected: Vec<i64> = (1..=last).collect();
+    assert_eq!(seen, expected, "every event once, in order");
+    let cu = caught_up.expect("caught_up sent");
+    assert!(cu >= 1 && cu <= last);
+    // Exactly `total` messages (plus thread.created and state changes).
+    let messages = app
+        .event_types(thread)
+        .await
+        .into_iter()
+        .filter(|(_, t)| t == "message.user")
+        .count();
+    assert_eq!(messages, total as usize);
+}
+
+#[tokio::test]
+async fn more_than_2000_missing_events_get_resync() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let notice = EventData::Notice(Notice {
+        level: NoticeLevel::Info,
+        code: "extension_notify".into(),
+        message: "n".to_owned(),
+    });
+    let events: Vec<NewEvent> = (0..2001)
+        .map(|_| NewEvent::control(None, &notice).unwrap())
+        .collect();
+    app.core.store.append_control(thread, &events).await.unwrap();
+    let last = app.core.store.thread(thread).await.unwrap().unwrap().last_seq;
+    assert_eq!(last, 2002);
+    let mut c = ClientConn::open(&app, &token).await;
+    c.send(&ClientOp::Subscribe(Subscribe {
+        thread_id: thread,
+        after_seq: Some(1),
+    }))
+    .await;
+    match c.recv_skip_patches().await {
+        ServerMsg::Resync(r) => assert_eq!((r.thread_id, r.last_seq), (thread, last)),
+        other => panic!("expected resync, got {other:?}"),
+    }
+    // Exactly 2000 missing is replayed.
+    c.send(&ClientOp::Subscribe(Subscribe {
+        thread_id: thread,
+        after_seq: Some(2),
+    }))
+    .await;
+    assert!(matches!(c.recv_skip_patches().await, ServerMsg::Baseline(_)));
+    let mut n = 0;
+    loop {
+        match c.recv_skip_patches().await {
+            ServerMsg::Event(_) => n += 1,
+            ServerMsg::CaughtUp(cu) => {
+                assert_eq!(cu.seq, last);
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(n, 2000);
+    // Without after_seq nothing is replayed.
+    c.send(&ClientOp::Subscribe(Subscribe {
+        thread_id: thread,
+        after_seq: None,
+    }))
+    .await;
+    assert!(matches!(c.recv_skip_patches().await, ServerMsg::Baseline(_)));
+    match c.recv_skip_patches().await {
+        ServerMsg::CaughtUp(cu) => assert_eq!(cu.seq, last),
+        other => panic!("expected caught_up, got {other:?}"),
+    }
+}
+
+/// Guarantees 9 and 10: deltas only for started items, after caught_up,
+/// flushed before item.completed and dropped after; the snapshot holds the
+/// text so far.
+#[tokio::test]
+async fn deltas_are_gated_and_caught_up_carries_the_text() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let input = app
+        .core
+        .store
+        .thread(thread)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_input_seq;
+    let turn = Uuid::new_v4();
+    d.event(turn_started(1, turn, &[input])).await.unwrap();
+    let delta = |item: &str, offset: u64, text: &str| {
+        DaemonToControl::Delta(DaemonDelta {
+            item_id: item.to_owned(),
+            kind: "text".into(),
+            offset,
+            text: text.to_owned(),
+        })
+    };
+    // A delta for an item not started is dropped.
+    d.send(&delta("it_1", 0, "early")).await;
+    d.event(item(2, "item.started", turn, "it_1", "")).await.unwrap();
+    d.send(&delta("it_1", 0, "Hello")).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let mut c = ClientConn::open(&app, &token).await;
+    c.send(&ClientOp::Subscribe(Subscribe {
+        thread_id: thread,
+        after_seq: None,
+    }))
+    .await;
+    assert!(matches!(c.recv_skip_patches().await, ServerMsg::Baseline(_)));
+    match c.recv_skip_patches().await {
+        ServerMsg::CaughtUp(cu) => {
+            assert_eq!(cu.open_items.len(), 1);
+            let open = &cu.open_items[0];
+            assert_eq!(
+                (open.item_id.as_str(), open.text.as_str(), open.text_offset),
+                ("it_1", "Hello", 0)
+            );
+            assert_eq!(open.kind.as_str(), "text");
+        }
+        other => panic!("expected caught_up, got {other:?}"),
+    }
+    d.send(&delta("it_1", 5, " world")).await;
+    match c.recv_skip_patches().await {
+        ServerMsg::Delta(x) => assert_eq!(
+            (x.item_id.as_str(), x.offset, x.text.as_str()),
+            ("it_1", 5, " world")
+        ),
+        other => panic!("expected delta, got {other:?}"),
+    }
+    // A pending delta goes out before item.completed; later ones never.
+    d.send(&delta("it_1", 11, "!")).await;
+    d.event(item(3, "item.completed", turn, "it_1", "Hello world!"))
+        .await
+        .unwrap();
+    d.send(&delta("it_1", 12, "late")).await;
+    let mut order = Vec::new();
+    loop {
+        match c.recv_skip_patches().await {
+            ServerMsg::Delta(x) => order.push(format!("delta:{}", x.text)),
+            ServerMsg::Event(e) => {
+                order.push(e.event.event_type.clone());
+                if e.event.event_type == "item.completed" {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(order, vec!["delta:!".to_owned(), "item.completed".to_owned()]);
+    // Nothing more arrives for the item.
+    let more = tokio::time::timeout(Duration::from_millis(300), c.read()).await;
+    if let Ok(Read::Msg(ServerMsg::Delta(x))) = more {
+        panic!("delta after item.completed: {x:?}");
+    }
+}
+
+#[tokio::test]
+async fn client_socket_close_codes_and_ops() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (user, token) = app.user();
+    let (_, other) = app.user();
+    // No token: 4401. No device: 4400.
+    let mut c = ClientConn::connect(&app, None, Some(Uuid::new_v4())).await;
+    assert_eq!(c.closed().await, close::UNAUTHORIZED);
+    let mut c = ClientConn::connect(&app, Some(&token), None).await;
+    assert_eq!(c.closed().await, close::BAD_REQUEST);
+    // An expired token: 4401.
+    let expired = app.jwks.token_for(Uuid::new_v4(), -120);
+    let mut c = ClientConn::connect(&app, Some(&expired), Some(Uuid::new_v4())).await;
+    assert_eq!(c.closed().await, close::UNAUTHORIZED);
+    // The same device twice: the first is replaced.
+    let device = Uuid::new_v4();
+    let mut first = ClientConn::connect(&app, Some(&token), Some(device)).await;
+    assert!(matches!(first.recv().await, ServerMsg::Ready(_)));
+    let mut second = ClientConn::connect(&app, Some(&token), Some(device)).await;
+    assert!(matches!(second.recv().await, ServerMsg::Ready(_)));
+    assert_eq!(first.closed().await, close::REPLACED);
+    // ping, term.*, unknown ops, bad ops.
+    second
+        .send_json(json!({ "op": "ping", "t": { "k": [1, 2] } }))
+        .await;
+    match second.recv_skip_patches().await {
+        ServerMsg::Pong(p) => assert_eq!(p.t, Some(json!({ "k": [1, 2] }))),
+        other => panic!("expected pong, got {other:?}"),
+    }
+    second.send_json(json!({ "op": "some.future.op" })).await;
+    second
+        .send_json(
+            json!({ "op": "term.open", "thread_id": Uuid::new_v4(), "cols": 80, "rows": 24, "req_id": "r1" }),
+        )
+        .await;
+    match second.recv_skip_patches().await {
+        ServerMsg::Error(e) => assert_eq!(e.reference.as_deref(), Some("r1")),
+        other => panic!("expected error, got {other:?}"),
+    }
+    second
+        .send_json(json!({ "op": "subscribe", "thread_id": 7 }))
+        .await;
+    match second.recv_skip_patches().await {
+        ServerMsg::Error(e) => assert_eq!(e.code.as_str(), "invalid_request"),
+        other => panic!("expected error, got {other:?}"),
+    }
+    // auth with a fresh token of the same user is fine.
+    let fresh = app.jwks.token_for(user, 7200);
+    second.send_json(json!({ "op": "auth", "token": fresh })).await;
+    assert!(matches!(second.recv_skip_patches().await, ServerMsg::AuthOk(_)));
+    // auth as someone else closes with 4401.
+    second.send_json(json!({ "op": "auth", "token": other })).await;
+    assert_eq!(second.closed().await, close::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn thread_patches_reach_every_socket_of_the_user() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let mut c = ClientConn::open(&app, &token).await;
+    let thread = app.thread(&token).await;
+    let patched = c
+        .until(|m| match m {
+            ServerMsg::ThreadPatch(p) => serde_json::to_value(p).ok(),
+            _ => None,
+        })
+        .await;
+    assert_eq!(patched["thread"]["id"], thread.to_string());
+}
+
+#[tokio::test]
+async fn shutdown_closes_client_sockets_with_1012() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let mut c = ClientConn::open(&app, &token).await;
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    nanode_control::app::shutdown(&app.core).await;
+    assert_eq!(c.closed().await, close::SERVER_RESTART);
+    assert_eq!(d.closed().await, 1012);
+}

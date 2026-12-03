@@ -1,0 +1,414 @@
+//! The HTTP API of phase 1 (client-protocol.md, HTTP API). Routes of later
+//! phases answer 404 `not_found` until they are written: deleting threads,
+//! artifacts, files, diff, desktop, account usage, devices, secrets,
+//! GitHub, and the cron endpoints (`/internal/cron/tick`, `…/sweep`).
+
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
+use axum::extract::{FromRequest, FromRequestParts, Request, State};
+use axum::http::StatusCode;
+use axum::http::request::Parts;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use nanode_proto::ErrorCode;
+use nanode_proto::client::{
+    CreateThread, DecideApproval, EventsPage, EventsQuery, Health, Limits, ListThreadsQuery, MarkRead, Me,
+    MessageAccepted, ModelInfo, ModelList, NewMessage, PatchThread, Settings, SettingsPatch, Thread,
+    ThreadList,
+};
+use nanode_proto::common::{ThreadState, ThreadStateReason};
+use nanode_proto::text::cut_to_chars;
+use serde::de::DeserializeOwned;
+use uuid::Uuid;
+
+use crate::core::Core;
+use crate::error::{ApiError, ApiResult};
+use crate::ops;
+use crate::seams::{GitHubError, RepoName};
+use crate::store::{CreateOutcome, NewThread, ThreadRow};
+
+/// Characters of the first message used as a thread's title.
+const TITLE_FROM_MESSAGE_CHARS: usize = 80;
+
+/// The user a request is made for, from its bearer token.
+#[derive(Debug, Clone, Copy)]
+pub struct User(pub Uuid);
+
+impl FromRequestParts<Core> for User {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, core: &Core) -> Result<Self, ApiError> {
+        let token = crate::auth::bearer(&parts.headers).ok_or_else(ApiError::unauthorized)?;
+        let user = core.verifier.verify(token).await.map_err(|e| {
+            tracing::debug!(error = %e, "access token refused");
+            ApiError::unauthorized()
+        })?;
+        core.ensure_user(user.user_id).await?;
+        Ok(Self(user.user_id))
+    }
+}
+
+/// A JSON body; a malformed one is 400 `invalid_request`.
+pub struct Body<T>(pub T);
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Body<T> {
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, ApiError> {
+        Json::<T>::from_request(req, state)
+            .await
+            .map(|Json(v)| Self(v))
+            .map_err(|e: JsonRejection| {
+                if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    ApiError::new(ErrorCode::PayloadTooLarge, "The body is too large.")
+                } else {
+                    ApiError::invalid(e.body_text())
+                }
+            })
+    }
+}
+
+/// A query string; a malformed one is 400 `invalid_request`.
+pub struct Q<T>(pub T);
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequestParts<S> for Q<T> {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
+        axum::extract::Query::<T>::from_request_parts(parts, state)
+            .await
+            .map(|axum::extract::Query(v)| Self(v))
+            .map_err(|e: QueryRejection| ApiError::invalid(e.body_text()))
+    }
+}
+
+/// Path parameters; an id that is not a UUID names nothing, so 404.
+pub struct P<T>(pub T);
+
+impl<T: DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for P<T> {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
+        axum::extract::Path::<T>::from_request_parts(parts, state)
+            .await
+            .map(|axum::extract::Path(v)| Self(v))
+            .map_err(|_: PathRejection| ApiError::thread_not_found())
+    }
+}
+
+/// The routes of the HTTP API, without the sockets and the proxies.
+pub fn router() -> Router<Core> {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/v1/threads", post(create_thread).get(list_threads))
+        .route("/v1/threads/{id}", get(get_thread).patch(patch_thread))
+        .route("/v1/threads/{id}/read", put(mark_read))
+        .route("/v1/threads/{id}/events", get(events))
+        .route("/v1/threads/{id}/messages", post(send_message))
+        .route("/v1/threads/{id}/abort", post(abort))
+        .route("/v1/threads/{id}/approvals/{approval_id}", post(decide))
+        .route("/v1/threads/{id}/usage", get(usage))
+        .route("/v1/me", get(me))
+        .route("/v1/me/settings", axum::routing::patch(patch_settings))
+        .route("/v1/models", get(models))
+}
+
+/// 404 `not_found` for any route not served, and for a method a route does
+/// not serve (later phases add `DELETE /v1/threads/{id}`).
+pub async fn not_found() -> ApiError {
+    ApiError::route_not_found()
+}
+
+async fn healthz() -> Json<Health> {
+    Json(Health {
+        ok: true,
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+    })
+}
+
+fn title_for(create: &CreateThread) -> String {
+    if let Some(title) = create.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        return title.to_owned();
+    }
+    if let Some(message) = &create.message {
+        let first = message
+            .text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        if !first.is_empty() {
+            return cut_to_chars(first, TITLE_FROM_MESSAGE_CHARS).to_owned();
+        }
+    }
+    "New thread".to_owned()
+}
+
+async fn user_default_model(core: &Core, user: Uuid) -> ApiResult<String> {
+    let settings = core.store.settings(user).await?;
+    Ok(settings
+        .and_then(|s| s.default_model)
+        .filter(|m| core.config.anthropic.allowed_models.contains(m))
+        .unwrap_or_else(|| core.config.anthropic.default_model.clone()))
+}
+
+fn github_failure(e: &GitHubError) -> ApiError {
+    match e {
+        GitHubError::NotAccessible | GitHubError::NotConfigured => ApiError::new(
+            ErrorCode::RepoNotAccessible,
+            "The repository is not in any of your GitHub App installations.",
+        ),
+        GitHubError::Rejected { .. } | GitHubError::Upstream { .. } => {
+            ApiError::new(ErrorCode::GithubError, "GitHub did not answer as expected.")
+        }
+    }
+}
+
+async fn create_thread(
+    State(core): State<Core>,
+    User(user): User,
+    Body(create): Body<CreateThread>,
+) -> ApiResult<Response> {
+    // A repeat of the same id answers with what exists, before any check.
+    if let Some(existing) = core.store.user_thread(user, create.id).await? {
+        return Ok((StatusCode::OK, Json(existing.to_api())).into_response());
+    }
+    if let Some(m) = &create.message {
+        ops::check_message(&m.client_msg_id, &m.text)?;
+    }
+    let model = match &create.model {
+        Some(m) if core.config.anthropic.allowed_models.contains(m) => m.clone(),
+        Some(_) => return Err(ApiError::new(ErrorCode::UnknownModel, "No such model.")),
+        None => user_default_model(&core, user).await?,
+    };
+    let repo = match create.repo.clone() {
+        None => None,
+        Some(mut repo) => {
+            let name = RepoName {
+                owner: repo.owner.clone(),
+                name: repo.name.clone(),
+            };
+            match core.github.accessible(&name).await {
+                Ok(true) => {}
+                Ok(false) => return Err(github_failure(&GitHubError::NotAccessible)),
+                Err(e) => return Err(github_failure(&e)),
+            }
+            if repo.base_branch.is_none() {
+                repo.base_branch = Some(
+                    core.github
+                        .default_branch(&name)
+                        .await
+                        .map_err(|e| github_failure(&e))?,
+                );
+            }
+            Some(repo)
+        }
+    };
+    let new = NewThread {
+        id: create.id,
+        user_id: user,
+        title: title_for(&create),
+        repo,
+        model,
+        message: create
+            .message
+            .as_ref()
+            .map(|m: &NewMessage| (m.client_msg_id.clone(), m.text.clone(), m.mode_or_default())),
+    };
+    let has_message = new.message.is_some();
+    let thread_id = new.id;
+    let outcome = core
+        .commit(thread_id, move |store| async move {
+            let outcome = store.create_thread(&new).await?;
+            let committed = match &outcome {
+                CreateOutcome::Created(c) => c.clone(),
+                _ => Default::default(),
+            };
+            Ok((outcome, committed))
+        })
+        .await?;
+    match outcome {
+        CreateOutcome::Created(committed) => {
+            let thread = committed.thread.ok_or_else(ApiError::internal)?;
+            if has_message {
+                core.wake_soon(thread.id, ThreadStateReason::UserMessage);
+            }
+            Ok((StatusCode::CREATED, Json(thread.to_api())).into_response())
+        }
+        CreateOutcome::Existing(thread) => Ok((StatusCode::OK, Json(thread.to_api())).into_response()),
+        CreateOutcome::Taken => Err(ApiError::new(
+            ErrorCode::ThreadIdTaken,
+            "Another thread already has this id.",
+        )),
+    }
+}
+
+async fn list_threads(
+    State(core): State<Core>,
+    User(user): User,
+    Q(q): Q<ListThreadsQuery>,
+) -> ApiResult<Json<ThreadList>> {
+    let rows = core
+        .store
+        .list_threads(user, q.include_archived.unwrap_or(false))
+        .await?;
+    Ok(Json(ThreadList {
+        threads: rows.iter().map(ThreadRow::to_api).collect(),
+    }))
+}
+
+/// The user's thread, hiding one being deleted.
+async fn visible_thread(core: &Core, user: Uuid, id: Uuid) -> ApiResult<ThreadRow> {
+    core.store
+        .user_thread(user, id)
+        .await?
+        .filter(|t| t.state() != ThreadState::Deleting)
+        .ok_or_else(ApiError::thread_not_found)
+}
+
+async fn get_thread(State(core): State<Core>, User(user): User, P(id): P<Uuid>) -> ApiResult<Json<Thread>> {
+    Ok(Json(visible_thread(&core, user, id).await?.to_api()))
+}
+
+async fn patch_thread(
+    State(core): State<Core>,
+    User(user): User,
+    P(id): P<Uuid>,
+    Body(patch): Body<PatchThread>,
+) -> ApiResult<Json<Thread>> {
+    ops::writable_thread(&core, user, id).await?;
+    let title = patch.title.as_deref().map(str::trim);
+    if title.is_some_and(str::is_empty) {
+        return Err(ApiError::invalid("title must not be empty."));
+    }
+    // Seat (phase 3): archiving also lets the reaper archive the sandbox.
+    let thread = core
+        .store
+        .patch_thread(user, id, title, patch.archived)
+        .await?
+        .ok_or_else(ApiError::thread_not_found)?;
+    core.hub.thread_patch(&thread.to_api(), user);
+    Ok(Json(thread.to_api()))
+}
+
+async fn mark_read(
+    State(core): State<Core>,
+    User(user): User,
+    P(id): P<Uuid>,
+    Body(read): Body<MarkRead>,
+) -> ApiResult<StatusCode> {
+    visible_thread(&core, user, id).await?;
+    let thread = core
+        .store
+        .mark_read(user, id, read.seq)
+        .await?
+        .ok_or_else(ApiError::thread_not_found)?;
+    core.hub.thread_patch(&thread.to_api(), user);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn events(
+    State(core): State<Core>,
+    User(user): User,
+    P(id): P<Uuid>,
+    Q(q): Q<EventsQuery>,
+) -> ApiResult<Json<EventsPage>> {
+    let page = q
+        .resolve()
+        .map_err(|_| ApiError::invalid("Give after_seq or before_seq, not both."))?;
+    let thread = visible_thread(&core, user, id).await?;
+    let events = core.store.events_page(id, page).await?;
+    Ok(Json(EventsPage {
+        events,
+        last_seq: thread.last_seq,
+    }))
+}
+
+async fn send_message(
+    State(core): State<Core>,
+    User(user): User,
+    P(id): P<Uuid>,
+    Body(m): Body<NewMessage>,
+) -> ApiResult<(StatusCode, Json<MessageAccepted>)> {
+    let mode = m.mode_or_default();
+    let seq = ops::send_message(&core, user, id, &m.client_msg_id, &m.text, mode).await?;
+    Ok((StatusCode::ACCEPTED, Json(MessageAccepted { seq })))
+}
+
+async fn abort(State(core): State<Core>, User(user): User, P(id): P<Uuid>) -> ApiResult<StatusCode> {
+    ops::abort(&core, user, id).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn decide(
+    State(core): State<Core>,
+    User(user): User,
+    P((id, approval_id)): P<(Uuid, String)>,
+    Body(d): Body<DecideApproval>,
+) -> ApiResult<StatusCode> {
+    let approval_id = Uuid::parse_str(&approval_id)
+        .map_err(|_| ApiError::new(ErrorCode::ApprovalNotFound, "No such approval."))?;
+    ops::decide(&core, user, id, approval_id, d.decision).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn usage(
+    State(core): State<Core>,
+    User(user): User,
+    P(id): P<Uuid>,
+) -> ApiResult<Json<nanode_proto::common::Usage>> {
+    Ok(Json(visible_thread(&core, user, id).await?.usage()))
+}
+
+fn limits(core: &Core) -> Limits {
+    Limits {
+        max_active_threads: core.config.max_active_threads_limit,
+    }
+}
+
+async fn settings_of(core: &Core, user: Uuid) -> ApiResult<Settings> {
+    let row = core.store.settings(user).await?.ok_or_else(ApiError::internal)?;
+    Ok(row.to_api(&core.config.anthropic.default_model))
+}
+
+async fn me(State(core): State<Core>, User(user): User) -> ApiResult<Json<Me>> {
+    Ok(Json(Me {
+        user_id: user,
+        settings: settings_of(&core, user).await?,
+        limits: limits(&core),
+    }))
+}
+
+async fn patch_settings(
+    State(core): State<Core>,
+    User(user): User,
+    Body(patch): Body<SettingsPatch>,
+) -> ApiResult<Json<Settings>> {
+    patch
+        .check_ranges(&limits(&core))
+        .map_err(|code| ApiError::new(code, "A setting is out of its range."))?;
+    if let Some(model) = &patch.default_model
+        && !core.config.anthropic.allowed_models.contains(model)
+    {
+        return Err(ApiError::new(ErrorCode::UnknownModel, "No such model."));
+    }
+    let mut settings = settings_of(&core, user).await?;
+    patch.apply(&mut settings);
+    let row = core.store.put_settings(user, &settings).await?;
+    Ok(Json(row.to_api(&core.config.anthropic.default_model)))
+}
+
+async fn models(State(core): State<Core>, _user: User) -> Json<ModelList> {
+    Json(ModelList {
+        models: core
+            .config
+            .anthropic
+            .allowed_models
+            .iter()
+            .map(|id| ModelInfo {
+                id: id.clone(),
+                name: id.clone(),
+            })
+            .collect(),
+    })
+}
