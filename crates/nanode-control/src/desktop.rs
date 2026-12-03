@@ -158,15 +158,27 @@ impl LiveViews {
         views.held.remove(&thread_id).unwrap_or_default()
     }
 
-    fn take_one(&self, thread_id: Uuid, handle: &str) -> Option<Held> {
+    /// The view with `handle`, forgotten, and whether it was the thread's
+    /// last.
+    fn take_one(&self, thread_id: Uuid, handle: &str) -> Option<(Held, bool)> {
         let mut views = self.lock();
         let list = views.held.get_mut(&thread_id)?;
         let i = list.iter().position(|h| h.exposed.handle == handle)?;
         let held = list.swap_remove(i);
-        if list.is_empty() {
+        let last = list.is_empty();
+        if last {
             views.held.remove(&thread_id);
         }
-        Some(held)
+        Some((held, last))
+    }
+
+    /// Whether the thread has a live view that has not expired.
+    fn has_open(&self, thread_id: Uuid) -> bool {
+        let now = Utc::now();
+        self.lock()
+            .held
+            .get(&thread_id)
+            .is_some_and(|list| list.iter().any(|h| h.exposed.expires_at > now))
     }
 
     /// How many are held for the thread (for tests).
@@ -191,7 +203,66 @@ impl Core {
     /// Revoke every live view of the thread, in the background.
     pub fn revoke_live_views(&self, thread_id: Uuid, why: &'static str) {
         let held = self.live_views.take(thread_id);
+        if let Some(generation) = held.iter().map(|h| h.generation).max() {
+            self.live_views_ended(thread_id, generation);
+        }
         self.revoke_in_background(thread_id, held, why);
+    }
+
+    /// Forget and revoke one view; control goes back to the agent if it was
+    /// the thread's last.
+    async fn revoke_one(&self, thread_id: Uuid, handle: &str, why: &'static str) {
+        if let Some((held, last)) = self.live_views.take_one(thread_id, handle) {
+            if last {
+                self.live_views_ended(thread_id, held.generation);
+            }
+            self.revoke_held(thread_id, held, why).await;
+        }
+    }
+
+    /// Forget a view when it expires; control goes back to the agent if it
+    /// was the thread's last. Its URL stops working on its own.
+    fn forget_at_expiry(&self, thread_id: Uuid, handle: String, expires_at: DateTime<Utc>) {
+        let core = self.clone();
+        tokio::spawn(async move {
+            let left = (expires_at - Utc::now()).to_std().unwrap_or_default();
+            tokio::time::sleep(left).await;
+            if let Some((held, true)) = core.live_views.take_one(thread_id, &handle) {
+                core.live_views_ended(thread_id, held.generation);
+            }
+        });
+    }
+
+    /// The thread's last live view ended (it expired or was revoked): nobody
+    /// watches the desktop, so its keyboard and mouse go back to the agent.
+    /// Asked once, in the background, of the daemon connected for
+    /// `generation`; with none connected nothing is owed. The daemon
+    /// reports the change in `desktop.state`, and ignores the request when
+    /// the agent holds control already (as after a desktop stopped).
+    fn live_views_ended(&self, thread_id: Uuid, generation: i64) {
+        if self
+            .hub
+            .daemon(thread_id)
+            .is_none_or(|l| l.generation != generation)
+        {
+            return;
+        }
+        let core = self.clone();
+        tokio::spawn(async move {
+            let call = ControlCall::DesktopControl(DesktopControlParams {
+                holder: ControlHolder::Agent,
+            });
+            let answer = core
+                .ask_daemon(thread_id, generation, call, core.tunables.desktop_timeout)
+                .await;
+            match answer {
+                Some(a) if a.ok => tracing::info!(%thread_id, "control handed back to the agent"),
+                Some(a) => {
+                    tracing::info!(%thread_id, error = ?a.error.map(|e| e.code), "the daemon refused to hand control back")
+                }
+                None => tracing::info!(%thread_id, "the daemon did not answer handing control back"),
+            }
+        });
     }
 
     /// Revoke `held`, in the background.
@@ -446,9 +517,7 @@ async fn make_live_view(core: Core, user: Uuid, id: Uuid) -> ApiResult<Json<Live
     tokio::spawn(async move {
         let made = expose_and_remember(&task, exposing).await;
         if let Err(Ok((_, handle))) = tx.send(made) {
-            if let Some(held) = task.live_views.take_one(id, &handle) {
-                task.revoke_held(id, held, "not delivered").await;
-            }
+            task.revoke_one(id, &handle, "not delivered").await;
         }
     });
     let (view, _) = rx.await.map_err(|_| ApiError::internal())??;
@@ -543,12 +612,11 @@ async fn expose_and_remember(core: &Core, e: Exposing) -> ApiResult<(LiveView, S
     let (url, client_kind) = match built {
         Ok(built) => built,
         Err(e) => {
-            if let Some(held) = core.live_views.take_one(id, &handle) {
-                core.revoke_held(id, held, "not active").await;
-            }
+            core.revoke_one(id, &handle, "not active").await;
             return Err(e);
         }
     };
+    core.forget_at_expiry(id, handle.clone(), expires_at);
     let view = LiveView {
         url: Secret::new(url.to_string()),
         kind: client_kind,
@@ -571,6 +639,14 @@ async fn control(
     let thread = writable_thread(&core, user, id).await?;
     if thread.state() != ThreadState::Active {
         return Err(not_active());
+    }
+    // The user takes the keyboard and mouse only of a desktop they can
+    // see: one with a live view open (none is open while no desktop runs:
+    // a stopped desktop's views are revoked).
+    if body.holder == ControlHolder::User && !core.live_views.has_open(id) {
+        return Err(unavailable_desktop(
+            "Open a live view of the desktop before taking control of it.",
+        ));
     }
     core.store.touch_used(user, id).await?;
     let call = ControlCall::DesktopControl(DesktopControlParams { holder: body.holder });

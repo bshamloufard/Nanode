@@ -1231,6 +1231,91 @@ async fn a_daemon_that_disconnects_leaves_no_desktop_running_in_caught_up() {
     );
 }
 
+/// The next `desktop.control` the daemon is asked, answered `done`.
+async fn answer_control(d: &mut DaemonConn) -> ControlHolder {
+    let (id, holder) = d
+        .until(|m| match m {
+            ControlToDaemon::Req(r) => match &r.call {
+                ControlCall::DesktopControl(p) => Some((r.id, p.holder.clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .await;
+    d.send(&DaemonToControl::Res(Response::done(id))).await;
+    holder
+}
+
+/// Take control as the user while the daemon answers.
+async fn take_control(app: &TestApp, token: &str, thread: Uuid, d: &mut DaemonConn) {
+    let path = format!("/v1/threads/{thread}/desktop/control");
+    let asked = {
+        let (http, url, token) = (app.http.clone(), app.url(&path), token.to_owned());
+        tokio::spawn(async move {
+            let r = http
+                .post(url)
+                .bearer_auth(token)
+                .json(&json!({ "holder": "user" }))
+                .send()
+                .await
+                .expect("request");
+            r.status().as_u16()
+        })
+    };
+    assert_eq!(answer_control(d).await, ControlHolder::User);
+    assert_eq!(asked.await.unwrap(), 204);
+}
+
+#[tokio::test]
+async fn control_goes_back_to_the_agent_when_the_last_live_view_ends() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| {
+        tune(t);
+        t.live_view_ttl = Duration::from_secs(2);
+    })
+    .await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+
+    // Two views; the user takes control. The first expiring leaves one
+    // open: nothing is asked. The last expiring hands control back, once.
+    let (status, _) = live_view(&app, &token, thread, &mut d).await;
+    assert_eq!(status, 200);
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let (status, _) = live_view(&app, &token, thread, &mut d).await;
+    assert_eq!(status, 200);
+    take_control(&app, &token, thread, &mut d).await;
+    let early = d.drain(Duration::from_millis(1300)).await;
+    assert!(
+        !early.iter().any(|m| matches!(m, ControlToDaemon::Req(_))),
+        "asked while a view was open: {early:?}"
+    );
+    assert_eq!(app.core.live_views.count(thread), 1);
+    assert_eq!(answer_control(&mut d).await, ControlHolder::Agent);
+    assert_eq!(app.core.live_views.count(thread), 0);
+    let more = d.drain(Duration::from_millis(500)).await;
+    assert!(
+        !more.iter().any(|m| matches!(m, ControlToDaemon::Req(_))),
+        "asked again: {more:?}"
+    );
+    assert!(revoked(&app).is_empty(), "an expired URL is not revoked");
+
+    // A view that is revoked (its thread's desktop stopped) does the same.
+    let (status, _) = live_view(&app, &token, thread, &mut d).await;
+    assert_eq!(status, 200);
+    take_control(&app, &token, thread, &mut d).await;
+    d.send(&desktop_status(true, ControlHolder::User, 0)).await;
+    d.send(&desktop_status(false, ControlHolder::Agent, 0)).await;
+    assert_eq!(answer_control(&mut d).await, ControlHolder::Agent);
+    eventually("revoked", || async { revoked(&app) == ["h-3"] }).await;
+    let more = d.drain(Duration::from_millis(2500)).await;
+    assert!(
+        !more.iter().any(|m| matches!(m, ControlToDaemon::Req(_))),
+        "asked again at its expiry: {more:?}"
+    );
+}
+
 #[tokio::test]
 async fn control_reaches_the_daemon_and_the_state_reaches_clients() {
     let db = need_db!();
@@ -1247,7 +1332,22 @@ async fn control_reaches_the_daemon_and_the_state_reaches_clients() {
     c.until(|m| matches!(m, ServerMsg::CaughtUp(_)).then_some(()))
         .await;
 
+    // With no live view open, the user cannot take control; the daemon is
+    // not asked.
     let path = format!("/v1/threads/{thread}/desktop/control");
+    let (status, body) = app.post(&token, &path, json!({ "holder": "user" })).await;
+    assert_eq!(
+        (status, body["error"]["code"].clone()),
+        (409, json!("desktop_unavailable"))
+    );
+    let more = d.drain(Duration::from_millis(200)).await;
+    assert!(
+        !more.iter().any(|m| matches!(m, ControlToDaemon::Req(_))),
+        "the daemon was asked: {more:?}"
+    );
+
+    let (status, body) = live_view(&app, &token, thread, &mut d).await;
+    assert_eq!(status, 200, "{body}");
     let asked = {
         let (http, url, token) = (app.http.clone(), app.url(&path), token.clone());
         tokio::spawn(async move {
