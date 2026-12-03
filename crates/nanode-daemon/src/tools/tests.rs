@@ -672,6 +672,16 @@ async fn the_browser_acts_by_reference_and_refuses_what_it_should() {
         )
         .await;
     assert!(value.ends_with("\"\""), "{value}");
+    // Shift with a digit or punctuation types what a US keyboard types.
+    rig.ok("browser.press", json!({ "key": "Shift+1" })).await;
+    rig.ok("browser.press", json!({ "key": "Shift+/" })).await;
+    let value = rig
+        .text(
+            "browser.eval",
+            json!({ "expression": "document.getElementById('name').value" }),
+        )
+        .await;
+    assert!(value.ends_with("\"!?\""), "{value}");
 
     // A dialog is closed by the daemon and reported as the page's words.
     let third = rig.text("browser.snapshot", json!({})).await;
