@@ -352,6 +352,65 @@ async fn start_daemon_twice_runs_one_daemon() {
     assert_eq!(mode & 0o777, 0o600);
 }
 
+/// The value of `name` in the environment of the group's members whose
+/// command line mentions `needle`, one entry per member.
+fn members_env(pgid: i32, needle: &str, name: &str) -> Vec<Option<String>> {
+    proc_group_members(pgid)
+        .iter()
+        .filter(|(pid, _)| {
+            std::fs::read(format!("/proc/{pid}/cmdline"))
+                .map(|c| String::from_utf8_lossy(&c).contains(needle))
+                .unwrap_or(false)
+        })
+        .map(|(pid, _)| {
+            let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+            let prefix = format!("{name}=");
+            environ
+                .split(|b| *b == 0)
+                .map(String::from_utf8_lossy)
+                .find_map(|kv| kv.strip_prefix(&prefix).map(str::to_owned))
+        })
+        .collect()
+}
+
+fn mode_of(path: &Path) -> u32 {
+    std::fs::metadata(path).expect("metadata").permissions().mode() & 0o777
+}
+
+#[tokio::test]
+async fn without_an_agent_user_every_machine_directory_is_private() {
+    let fx = Fixture::new();
+    let m = fx.create().await;
+    fx.provider.start_daemon(&m, &boot()).await.expect("start_daemon");
+    fx.counter_grows(&m, 0).await;
+    let dir = fx.machine_dir(&m);
+    for sub in ["", "run/nanode", "var/lib/nanode", "workspace", "home"] {
+        assert_eq!(mode_of(&dir.join(sub)), 0o700, "{sub}");
+    }
+    assert_eq!(
+        members_env(fx.pgid(&m), "nanoded.lock", "NANODE_AGENT_USER"),
+        vec![None]
+    );
+}
+
+#[tokio::test]
+async fn an_agent_user_is_named_to_the_daemon_and_can_pass_its_directories() {
+    let fx = Fixture::with(|c| c.agent_user = Some("nobody".to_owned()));
+    let m = fx.create().await;
+    fx.provider.start_daemon(&m, &boot()).await.expect("start_daemon");
+    fx.counter_grows(&m, 0).await;
+    let dir = fx.machine_dir(&m);
+    assert_eq!(mode_of(&dir), 0o711);
+    assert_eq!(mode_of(&dir.join("var/lib/nanode")), 0o711);
+    for sub in ["run/nanode", "workspace", "home"] {
+        assert_eq!(mode_of(&dir.join(sub)), 0o700, "{sub}");
+    }
+    assert_eq!(
+        members_env(fx.pgid(&m), "nanoded.lock", "NANODE_AGENT_USER"),
+        vec![Some("nobody".to_owned())]
+    );
+}
+
 #[tokio::test]
 async fn lose_paused_loses_the_machine() {
     let fx = Fixture::with(|c| c.lose_paused = true);
