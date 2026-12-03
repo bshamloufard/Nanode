@@ -193,6 +193,9 @@ pub fn start(
     // Fates an earlier daemon saved and the control plane did not take go
     // out first, without a turn (that daemon's turn is closed by now).
     core.resend_fates(&[]);
+    // A Pi the previous daemon left running (it was killed with SIGKILL)
+    // would run beside the one this daemon starts.
+    harness::end_leftover(&core.settings.home);
     if let Some((level, message)) = user_problem {
         tracing::warn!(%message, "agent user");
         if fatal {
@@ -911,6 +914,9 @@ impl Core {
             self.pi_tx.clone(),
         ) {
             Ok(pi) => {
+                if let Some(pgid) = pi.pgid() {
+                    harness::record(&self.settings.home, pgid);
+                }
                 self.pi = Some(pi);
                 self.pi_ready = false;
                 self.cmd_queue.push_front(Cmd::GetState);

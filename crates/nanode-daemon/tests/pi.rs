@@ -820,6 +820,97 @@ async fn every_input_keeps_one_fate_when_the_daemon_dies_before_the_control_plan
     .await;
 }
 
+/// `/proc/<pid>/stat` from field 3 (the state) on; `None` for a process
+/// that is gone or a zombie.
+fn live_stat(pid: i32) -> Option<Vec<String>> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let fields: Vec<String> = stat[stat.rfind(')')? + 1..]
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    (fields.first().map(String::as_str) != Some("Z")).then_some(fields)
+}
+
+/// The live processes below `root`.
+fn live_descendants(root: i32) -> Vec<i32> {
+    let all: Vec<(i32, i32)> = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+        .filter_map(|pid| Some((pid, live_stat(pid)?.get(1)?.parse().ok()?)))
+        .collect();
+    let mut out = Vec::new();
+    let mut todo = vec![root];
+    while let Some(parent) = todo.pop() {
+        for &(pid, ppid) in &all {
+            if ppid == parent && !out.contains(&pid) {
+                out.push(pid);
+                todo.push(pid);
+            }
+        }
+    }
+    out
+}
+
+/// The pinned Pi exits when its stdin closes and takes its tools along, so
+/// a daemon's SIGKILL leaves nothing of a Pi that is well (checked by
+/// running it). A harness that hangs notices neither that nor the SIGHUP
+/// an orphaned stopped group gets; this stand-in does neither, and keeps
+/// children as tools: one in its group, one in a session of its own (as
+/// Pi starts its tools).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_harness_a_killed_daemon_left_running_is_ended_by_the_next() {
+    let fakes = tempfile::tempdir().expect("tmp");
+    let hung = fakes.path().join("hung-harness");
+    std::fs::write(
+        &hung,
+        "#!/bin/sh\ntrap '' HUP TERM\nsleep 1000 &\nif command -v setsid >/dev/null; then setsid sleep 1001 & fi\nwait\n",
+    )
+    .expect("write");
+    std::fs::set_permissions(&hung, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("chmod");
+    let mut sb = common::Sandbox::new(hung);
+    let cp = Cp::start(&sb.git_root).await;
+    sb.write_boot(&cp, "tok-boot-1");
+    let mut daemon = sb.spawn(&[ROOT_AGENT]);
+    let old = wait_pi(daemon.pid, &[]).await;
+    let has_setsid = std::process::Command::new("sh")
+        .args(["-c", "command -v setsid >/dev/null"])
+        .status()
+        .is_ok_and(|s| s.success());
+    let children = if has_setsid { 2 } else { 1 };
+    let tools = cp
+        .wait("the harness's children", |_| {
+            let below = live_descendants(old);
+            (below.len() >= children).then_some(below)
+        })
+        .await;
+
+    // Only the daemon dies.
+    kill(Pid::from_raw(daemon.pid), Signal::SIGKILL).expect("kill");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(live_stat(old).is_some(), "the harness went with the daemon");
+    assert!(tools.iter().all(|pid| live_stat(*pid).is_some()));
+
+    daemon = sb.spawn(&[ROOT_AGENT]);
+    let new = wait_pi(daemon.pid, &[old]).await;
+    cp.wait("the old harness and its child gone", |_| {
+        std::iter::once(&old)
+            .chain(&tools)
+            .all(|pid| live_stat(*pid).is_none())
+            .then_some(())
+    })
+    .await;
+    assert_eq!(common::pi_pids(daemon.pid), vec![new]);
+    // The new stand-in's child in a session of its own is out of reach of
+    // `Daemon::kill`.
+    let left = live_descendants(new);
+    daemon.kill().await;
+    for pid in left {
+        let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn pi_and_its_tools_run_as_the_agent_user() {
     let pi = pi_or_skip!("pi_and_its_tools_run_as_the_agent_user");
