@@ -9,6 +9,10 @@
 //! presigned URL for one key, which is itself a secret: never log one and
 //! never put one in an event.
 
+pub mod memory;
+pub mod s3;
+pub mod sigv4;
+
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -114,16 +118,13 @@ pub fn unconfigured() -> Arc<dyn ObjectStore> {
 
 /// The store the settings describe: the S3 client when `Config::s3` is set,
 /// otherwise [`unconfigured`].
-///
-/// Seat (phase 3, storage implementer): build the S3 client here.
 pub fn from_config(
     config: &crate::config::Config,
     http: &reqwest::Client,
 ) -> Result<Arc<dyn ObjectStore>, ObjectError> {
-    let _ = http;
     match &config.s3 {
         None => Ok(unconfigured()),
-        Some(_) => Err(ObjectError::Other("the S3 client is not built yet".to_owned())),
+        Some(s3) => Ok(Arc::new(s3::S3Store::new(s3, http.clone())?)),
     }
 }
 
