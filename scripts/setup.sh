@@ -46,15 +46,28 @@ done
 
 # ---- `env`: the settings of the fake stack that is up --------------------
 
+# Whether the run directory is this user's own, and not a symbolic link:
+# in a shared /tmp another user could have made it, and what `env` prints
+# from it is run with eval.
+own_run_dir() {
+  [ ! -L "$RUN" ] && [ -d "$RUN" ] && [ -O "$RUN" ]
+}
+
 # The process of the fake stack that is up in $RUN, if any.
 stack_pid() {
   local pid
+  own_run_dir || return 0
   pid="$(cat "$RUN/dev-up.pid" 2>/dev/null || true)"
   [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && grep -q 'dev-up' "/proc/$pid/cmdline" 2>/dev/null && echo "$pid"
 }
 
 if [ "$mode" = env ]; then
-  if [ -n "$(stack_pid)" ] && [ -f "$RUN/env" ]; then
+  if { [ -e "$RUN" ] || [ -L "$RUN" ]; } && ! own_run_dir; then
+    echo "refusing: the run directory $RUN is not a directory of this user's (another user," >&2
+    echo "or a symbolic link, is in its place); nothing in it is printed" >&2
+    exit 1
+  fi
+  if [ -n "$(stack_pid)" ] && [ -f "$RUN/env" ] && [ ! -L "$RUN/env" ] && [ -O "$RUN/env" ]; then
     cat "$RUN/env"
     exit 0
   fi

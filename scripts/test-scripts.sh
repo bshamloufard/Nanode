@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# Checks what the development scripts promise about the files and
+# processes around them: scripts/dev-up.sh (its run directory, the wait for
+# the fakes, what it stops and when) and scripts/setup.sh (`env`). Each runs in a
+# copy of the repository under a temporary directory, with stand-ins for
+# cargo, psql, curl, the dev database and the fakes, so nothing here
+# builds, starts a database or touches this checkout. Takes a few seconds.
+#
+# Usage: scripts/test-scripts.sh   exits non-zero when a check fails
+# The checks that need a directory owned by another user run only as root
+# and say "skipped" otherwise.
+set -uo pipefail
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# Short: dev-up.sh refuses a run directory longer than 25 characters.
+TMP="$(mktemp -d /tmp/nts.XXXXXX)"
+TMP="$(cd "$TMP" && pwd -P)"
+passes=0
+fails=0
+leftover=()
+cleanup() {
+  local p
+  for p in "${leftover[@]}"; do kill "$p" 2>/dev/null; done
+  # A directory the root-only checks gave to another user.
+  chmod -R u+rwX "$TMP" 2>/dev/null
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+ok() { echo "ok   $1"; passes=$((passes + 1)); }
+bad() { echo "FAIL $1"; fails=$((fails + 1)); }
+# check <what> <command...>: passes when the command succeeds.
+check() {
+  local what="$1"
+  shift
+  if "$@"; then ok "$what"; else bad "$what"; fi
+}
+has() { grep -qF -- "$2" "$1"; }
+lacks() { ! grep -qF -- "$2" "$1"; }
+is_root() { [ "$(id -u)" = 0 ]; }
+# Running: a process that has ended but that nothing has reaped yet (its
+# parent is gone and init is slow to) is not.
+alive() {
+  local state
+  state="$(ps -o stat= -p "$1" 2>/dev/null)" || return 1
+  [ -n "$state" ] && [ "${state#Z}" = "$state" ]
+}
+dead() { ! alive "$1"; }
+
+# ---- dev-up.sh -------------------------------------------------------
+
+# devtree <dir>: dev-up.sh with stand-ins. The fakes' stand-in records the
+# run directory's mode, then does what STUB_FAKES says and exits 1, as
+# fakes that fail at start do; with STUB_DB_FAIL the dev database fails to
+# start.
+devtree() {
+  local d="$1"
+  mkdir -p "$d/scripts" "$d/harness/node_modules/.bin" "$d/supabase/local" "$d/target/debug" "$d/stubs" "$d/log"
+  cp "$REPO/scripts/dev-up.sh" "$d/scripts/dev-up.sh"
+  : >"$d/supabase/local/auth.sql"
+  printf '#!/bin/sh\nexit 0\n' >"$d/harness/node_modules/.bin/pi"
+  printf '#!/bin/sh\nexit 0\n' >"$d/stubs/cargo"
+  printf '#!/bin/sh\nexit 7\n' >"$d/stubs/curl"
+  printf '#!/bin/sh\necho "$*" >>"$STUB_LOG/psql"\n' >"$d/stubs/psql"
+  cat >"$d/scripts/dev-db.sh" <<'EOF'
+#!/bin/sh
+[ -n "${STUB_DB_FAIL:-}" ] && { echo "stand-in: the database did not start" >&2; exit 1; }
+echo postgres://stub@127.0.0.1:1/postgres
+EOF
+  cat >"$d/target/debug/nanode-fakes" <<'EOF'
+#!/usr/bin/env bash
+stat -c %a "$NANODE_DEV_RUN" >"$STUB_LOG/mode"
+if [ "${STUB_FAKES:-}" = stray ]; then
+  # A sandbox's process (its HOME is the machine's), and the user's own
+  # tail on a sandbox file.
+  mkdir -p "$NANODE_DEV_RUN/sb/m/home"
+  : >"$NANODE_DEV_RUN/sb/m/file"
+  HOME="$NANODE_DEV_RUN/sb/m/home" setsid sleep 300 </dev/null >/dev/null 2>&1 &
+  echo $! >"$STUB_LOG/stray.pid"
+  setsid tail -f "$NANODE_DEV_RUN/sb/m/file" </dev/null >/dev/null 2>&1 &
+  echo $! >"$STUB_LOG/tail.pid"
+  sleep 0.3
+fi
+exit 1
+EOF
+  chmod 755 "$d/scripts/dev-up.sh" "$d/scripts/dev-db.sh" "$d/harness/node_modules/.bin/pi" \
+    "$d/stubs/"* "$d/target/debug/nanode-fakes"
+}
+
+# devup <dir> <run directory> [VAR=value...]: runs the copy; its output in
+# <dir>/out, its exit status in $status. 124 means it hung.
+devup() {
+  local d="$1" run="$2"
+  shift 2
+  status=0
+  (cd "$d" && env "$@" STUB_LOG="$d/log" NANODE_DEV_RUN="$run" NANODE_DEV_DB=nanode_stub \
+    PATH="$d/stubs:$PATH" timeout 30 bash scripts/dev-up.sh 18089) >"$d/out" 2>&1 </dev/null || status=$?
+}
+failed_quickly() { [ "$status" != 0 ] && [ "$status" != 124 ]; }
+
+echo "== dev-up.sh"
+
+# A run directory that belongs to someone else is refused before anything.
+if is_root; then
+  d="$TMP/d1"
+  devtree "$d"
+  mkdir "$TMP/r1"
+  : >"$TMP/r1/theirs"
+  chown -R 65534:65534 "$TMP/r1"
+  devup "$d" "$TMP/r1"
+  check "another user's run directory is refused" failed_quickly
+  check "  and said why" has "$d/out" "NANODE_DEV_RUN"
+  check "  and left as it was" test -e "$TMP/r1/theirs" -a "$(stat -c %u "$TMP/r1")" = 65534
+  check "  before the database" test ! -e "$d/log/psql"
+else
+  echo "skipped: another user's run directory (needs root)"
+fi
+
+# A run directory that is a symbolic link is refused, and what it points
+# to is left alone.
+d="$TMP/d2"
+devtree "$d"
+mkdir "$TMP/elsewhere"
+: >"$TMP/elsewhere/keep"
+ln -s "$TMP/elsewhere" "$TMP/r2"
+devup "$d" "$TMP/r2"
+check "a symbolic link as the run directory is refused" failed_quickly
+check "  and what it points to is kept" test -e "$TMP/elsewhere/keep" -a -L "$TMP/r2"
+check "  before the database" test ! -e "$d/log/psql"
+
+# An existing run directory of this user's (as check-readme.sh and demo.sh
+# make with mktemp) is made afresh, private; fakes that die stop the wait;
+# the stop removes the run directory and drops the database.
+d="$TMP/d3"
+devtree "$d"
+mkdir -m 755 "$TMP/r3"
+: >"$TMP/r3/old"
+devup "$d" "$TMP/r3"
+check "fakes that die at start end the wait (no hang)" failed_quickly
+check "  and it says so" has "$d/out" "the fakes"
+check "the run directory is made afresh with mode 700" test "$(cat "$d/log/mode" 2>/dev/null)" = 700
+check "the stop removes the run directory" test ! -e "$TMP/r3"
+check "the stop drops the database" has "$d/log/psql" "drop database if exists nanode_stub"
+
+# A dev database that fails to start: the run directory is still removed.
+d="$TMP/d4"
+devtree "$d"
+devup "$d" "$TMP/r4" STUB_DB_FAIL=1
+check "a database that fails to start stops it" failed_quickly
+check "  and the run directory is removed" test ! -e "$TMP/r4"
+
+# The stop ends the sandboxes' processes, not the user's tail on a sandbox
+# file.
+d="$TMP/d5"
+devtree "$d"
+devup "$d" "$TMP/r5" STUB_FAKES=stray
+stray="$(cat "$d/log/stray.pid" 2>/dev/null)"
+tailp="$(cat "$d/log/tail.pid" 2>/dev/null)"
+[ -n "$stray" ] && leftover+=("$stray")
+[ -n "$tailp" ] && leftover+=("$tailp")
+check "the stand-in started its processes" test -n "$stray" -a -n "$tailp"
+sleep 0.3
+check "the stop ends a sandbox's process" dead "$stray"
+check "the stop leaves the user's tail on a sandbox file" alive "$tailp"
+
+# ---- setup.sh env -----------------------------------------------------
+
+echo "== setup.sh env"
+
+# An imposter of the stack's process: its command line holds "dev-up".
+bash -c 'exec -a dev-up-imposter sleep 300' </dev/null >/dev/null 2>&1 &
+imposter=$!
+leftover+=("$imposter")
+
+# runtree <run directory>: a stack's files, as dev-up.sh leaves them.
+runtree() {
+  mkdir -p "$1"
+  echo "$imposter" >"$1/dev-up.pid"
+  echo "export NANODE_URL=http://127.0.0.1:18089 # from $2" >"$1/env"
+}
+d="$TMP/s1"
+mkdir -p "$d/scripts"
+cp "$REPO/scripts/setup.sh" "$d/scripts/setup.sh"
+setup_env() {
+  status=0
+  (cd "$d" && NANODE_DEV_RUN="$1" timeout 30 bash scripts/setup.sh env) >"$d/out" 2>&1 </dev/null || status=$?
+}
+
+runtree "$TMP/e1" "mine"
+chmod 700 "$TMP/e1"
+setup_env "$TMP/e1"
+check "env prints the settings of this user's stack" has "$d/out" "from mine"
+
+if is_root; then
+  runtree "$TMP/e2" "theirs"
+  chown -R 65534:65534 "$TMP/e2"
+  setup_env "$TMP/e2"
+  check "env refuses another user's run directory" failed_quickly
+  check "  and prints nothing from it" lacks "$d/out" "from theirs"
+else
+  echo "skipped: env with another user's run directory (needs root)"
+fi
+
+runtree "$TMP/e3" "linked"
+ln -s "$TMP/e3" "$TMP/e4"
+setup_env "$TMP/e4"
+check "env refuses a run directory that is a symbolic link" failed_quickly
+check "  and prints nothing from it" lacks "$d/out" "from linked"
+
+echo
+echo "$passes passed, $fails failed"
+[ "$fails" = 0 ]
