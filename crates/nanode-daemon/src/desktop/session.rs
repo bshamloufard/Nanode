@@ -569,6 +569,11 @@ async fn start_vnc(
             // Read no ~/.x11vncrc: the agent writes the home directory.
             "-norc",
             "-xkb",
+            // No System V shared memory: x11vnc removes its segments only
+            // when it exits cleanly, and a pause kills it outright, so each
+            // pause would leave about 7 MB and 42 of the host's 4096
+            // segments behind for good, until no desktop could start.
+            "-noshm",
             "-quiet",
             "-passwdfile",
         ])
