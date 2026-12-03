@@ -288,7 +288,8 @@ fn forwarded_address(headers: &HeaderMap, hops: u32) -> Option<IpAddr> {
         entries.extend(value.split(',').map(str::trim));
     }
     let hops = usize::try_from(hops).unwrap_or(usize::MAX);
-    let pick = entries.len().checked_sub(hops).unwrap_or(0);
+    // Fewer entries than hops: the leftmost, which a trusted proxy wrote.
+    let pick = entries.len().saturating_sub(hops);
     let entry = entries.get(pick)?;
     entry
         .parse::<IpAddr>()
