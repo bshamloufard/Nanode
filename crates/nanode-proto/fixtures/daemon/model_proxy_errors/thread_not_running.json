@@ -1,0 +1,1 @@
+{ "type": "error", "error": { "type": "permission_error", "message": "The thread is not waking, active or pausing.", "code": "thread_not_running" } }
