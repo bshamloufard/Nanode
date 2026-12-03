@@ -666,11 +666,37 @@ pub(crate) fn serve_log(s: &Shared, key: &str, authorized: bool) -> (u16, Vec<u8
         .iter()
         .flat_map(|r| r.jobs.iter())
         .find(|j| j.id == job_id)
-        .and_then(|j| j.log.clone());
+        .and_then(|j| Some((j.log.as_deref()?, j.at)));
     match log {
-        Some(l) => (200, l),
+        Some((l, at)) => (200, timestamped(l, at)),
         None => (404, b"The specified blob does not exist.\n".to_vec()),
     }
+}
+
+/// A scripted log as GitHub serves a job's log: every line starts with the
+/// time it was written, in UTC with seven decimals, and a space
+/// (`2026-12-03T17:04:05.1234567Z make test`). Guess: the fake gives every
+/// line the job's time, a millisecond apart.
+fn timestamped(log: &[u8], at: DateTime<Utc>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(log.len() + log.len() / 2);
+    let lines = log.strip_suffix(b"\n").unwrap_or(log);
+    if log.is_empty() {
+        return out;
+    }
+    for (i, line) in lines.split(|&b| b == b'\n').enumerate() {
+        let t = at + chrono::Duration::milliseconds(i64::try_from(i).unwrap_or(0));
+        out.extend_from_slice(
+            format!(
+                "{}.{:07}Z ",
+                t.format("%Y-%m-%dT%H:%M:%S"),
+                t.timestamp_subsec_nanos() / 100
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    out
 }
 
 /// `pull_request` `closed` deliveries for a pull request just closed.

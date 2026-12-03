@@ -466,7 +466,18 @@ async fn a_push_runs_the_scripted_ci_and_its_webhook_is_signed() {
     assert_eq!(with_token.status().as_u16(), 400, "the token must not follow");
     let r = hub.http.get(&location).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 200);
-    assert_eq!(r.text().await.unwrap(), "line 1\nboom\n");
+    // As GitHub serves it: a timestamp before each line.
+    let text = r.text().await.unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    for (line, rest) in lines.iter().zip(["line 1", "boom"]) {
+        let (stamp, after) = line.split_once(' ').unwrap();
+        assert_eq!(after, rest);
+        assert_eq!(stamp.len(), 28, "{stamp}");
+        assert!(stamp.ends_with('Z') && stamp.as_bytes()[19] == b'.', "{stamp}");
+        assert!(chrono::DateTime::parse_from_rfc3339(stamp).is_ok(), "{stamp}");
+    }
+    assert!(text.ends_with('\n'));
 
     // The same delivery again, and one badly signed.
     let again = hub.fake.redeliver(&deliveries[0].guid).await.unwrap();
