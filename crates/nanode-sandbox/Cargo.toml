@@ -21,6 +21,9 @@ tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+reqwest.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
+nanode-fakes = { path = "../nanode-fakes" }
 tempfile.workspace = true
