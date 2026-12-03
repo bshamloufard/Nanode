@@ -1510,6 +1510,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "futures-util",
  "hex",
  "nanode-control",
  "nanode-fakes",
@@ -1521,10 +1522,12 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+ "tokio-tungstenite 0.30.0",
  "tracing",
  "tracing-subscriber",
  "url",
  "uuid",
+ "zstd",
 ]
 
 [[package]]
