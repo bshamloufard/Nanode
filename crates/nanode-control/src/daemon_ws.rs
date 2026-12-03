@@ -719,12 +719,18 @@ impl Session {
                 tracing::warn!(%thread_id, %turn, "model calls still in flight at turn end");
             }
         }
-        let boot_id = self.boot_id;
+        let (boot_id, generation) = (self.boot_id, self.generation);
         let outcome = core
             .commit(thread_id, move |store| async move {
                 let Some(thread) = store.thread(thread_id).await? else {
                     return Ok((Verdict::Gone, Committed::none()));
                 };
+                // Under the lock: a connection whose generation was replaced
+                // (or whose thread stopped) speaks for nothing any more,
+                // even before it has handled its close.
+                if thread.generation != generation || !thread.state().admits_daemon() {
+                    return Ok((Verdict::Stale, Committed::none()));
+                }
                 let open = thread.open_turn_id;
                 let in_log = match turn_id {
                     Some(t) if open != Some(t) => store.turn_in_log(thread_id, t).await?,
@@ -765,6 +771,7 @@ impl Session {
             }
             Verdict::Reject => Err(Close(close::PROTOCOL_VIOLATION, "event not allowed")),
             Verdict::Gone => Err(Close(close::NOT_RUNNING, "no such thread")),
+            Verdict::Stale => Err(Close(close::STALE_GENERATION, "stale generation")),
         }
     }
 
@@ -799,6 +806,8 @@ enum Verdict {
     Ack(Option<i64>),
     Reject,
     Gone,
+    /// The connection's generation is no longer the thread's.
+    Stale,
 }
 
 /// Daemon requests in progress, by thread and key, so a resend that

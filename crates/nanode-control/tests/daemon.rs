@@ -703,6 +703,36 @@ async fn turn_completed_and_the_cancel_of_its_approvals_commit_together() {
 }
 
 #[tokio::test]
+async fn an_event_after_the_generation_moved_on_is_refused() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let input = app
+        .core
+        .store
+        .thread(thread)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_input_seq;
+    // The thread is replaced (failed, re-driven) before this connection has
+    // handled its close.
+    sqlx::query("UPDATE threads SET generation = generation + 1, state = 'failed' WHERE id = $1")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    d.send(&turn_started(1, Uuid::new_v4(), &[input])).await;
+    assert_eq!(d.closed().await, close::STALE_GENERATION);
+    let t = app.core.store.thread(thread).await.unwrap().unwrap();
+    assert_eq!(t.open_turn_id, None);
+    let types = app.event_types(thread).await;
+    assert!(types.iter().all(|(_, ty)| ty != "turn.started"), "{types:?}");
+}
+
+#[tokio::test]
 async fn pr_open_with_one_key_opens_one_pull_request() {
     let db = need_db!();
     let app = TestApp::start(db).await;
