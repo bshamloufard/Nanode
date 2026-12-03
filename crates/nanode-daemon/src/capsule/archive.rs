@@ -219,7 +219,7 @@ fn walk(
             format!("{rel}/{name}")
         };
         let full = root.join(&path);
-        if skip.iter().any(|s| *s == path) || skip_abs.iter().any(|s| *s == full) || name == ".git" {
+        if skip.contains(&path) || skip_abs.contains(&full) || name == ".git" {
             continue;
         }
         let Ok(meta) = std::fs::symlink_metadata(&full) else {

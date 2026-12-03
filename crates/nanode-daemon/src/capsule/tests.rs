@@ -358,12 +358,13 @@ fn build_main_world(world: &World) {
     );
 }
 
+/// The index, HEAD, refs, stashes, and every working-tree file with its
+/// mode.
+type RepoBytes = (Vec<u8>, String, String, String, BTreeMap<String, (u32, Vec<u8>)>);
+
 /// Every byte git keeps of a repository's state that the writer must not
 /// change.
-fn untouched(
-    world: &World,
-    repo: &str,
-) -> (Vec<u8>, String, String, String, BTreeMap<String, (u32, Vec<u8>)>) {
+fn untouched(world: &World, repo: &str) -> RepoBytes {
     let dir = format!("ws/{repo}");
     let mut files = BTreeMap::new();
     walk(&world.root.join(&dir), Path::new(""), &mut files);

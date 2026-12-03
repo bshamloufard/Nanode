@@ -71,6 +71,8 @@ pub enum Msg {
 /// Work finished outside the core.
 enum Internal {
     SetupProblem(String),
+    /// A step of the environment recipe failed; the thread goes on.
+    RecipeStepFailed(String),
     SetupDone {
         cwd: PathBuf,
         /// What became of `welcome.restore`, when set-up restored one.
@@ -2038,6 +2040,9 @@ impl Core {
             Internal::SetupProblem(message) => {
                 self.notice(NoticeLevel::Error, codes::SETUP_STEP_FAILED, &message);
             }
+            Internal::RecipeStepFailed(message) => {
+                self.notice(NoticeLevel::Warning, codes::SETUP_STEP_FAILED, &message);
+            }
             Internal::PrReady { call, reply } => {
                 let key = self.new_key("pr");
                 self.add_request(key, DaemonCall::PrOpen(call), Purpose::PrOpen(reply));
@@ -2267,7 +2272,7 @@ impl Core {
                     capsule::recipe::run_step(&runner, &base_env, &cwd, &step, capsule::recipe::STEP_TIMEOUT)
                         .await
                 {
-                    let _ = internal.send(Internal::SetupProblem(format!(
+                    let _ = internal.send(Internal::RecipeStepFailed(format!(
                         "The setup step `{}` failed: {e}",
                         nanode_proto::text::cut_to_chars(&step.what, 300)
                     )));

@@ -6,7 +6,7 @@
 //! the background.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -204,7 +204,7 @@ pub fn steps(setup_script: Option<Vec<u8>>, installed: &Installed) -> (Vec<Step>
 pub async fn run_step(
     runner: &Runner,
     env: &[(String, String)],
-    cwd: &PathBuf,
+    cwd: &Path,
     step: &Step,
     timeout: Duration,
 ) -> Result<(), String> {
