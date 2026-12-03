@@ -468,6 +468,14 @@ impl System {
     /// flow (phase 6) will: without the link the user may not use
     /// `acme/web`. Written straight into the database.
     pub async fn link_installation(&self, user: &TestUser) -> anyhow::Result<()> {
+        // The link refers to the user's row, which on plain Postgres exists
+        // only once the control plane has seen the user.
+        sqlx::query("INSERT INTO auth.users (id, email) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+            .bind(user.id)
+            .bind(&user.email)
+            .execute(&self.db.pool)
+            .await
+            .context("inserting the auth.users row")?;
         sqlx::query(
             "INSERT INTO public.github_installations (installation_id, user_id, account_login) \
              VALUES ($1, $2, $3)",
