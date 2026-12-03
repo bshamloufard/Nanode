@@ -795,6 +795,38 @@ async fn deltas_are_gated_and_caught_up_carries_the_text() {
 }
 
 #[tokio::test]
+async fn a_client_that_falls_behind_is_closed_with_4408() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| t.client_queue = 8).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let mut c = ClientConn::open(&app, &token).await;
+    c.send(&ClientOp::Subscribe(Subscribe {
+        thread_id: thread,
+        after_seq: None,
+    }))
+    .await;
+    assert!(matches!(c.recv_skip_patches().await, ServerMsg::Baseline(_)));
+    assert!(matches!(c.recv_skip_patches().await, ServerMsg::CaughtUp(_)));
+    // Far more events in one publish than the socket may have queued.
+    let notice = EventData::Notice(Notice {
+        level: NoticeLevel::Info,
+        code: "extension_notify".into(),
+        message: "n".to_owned(),
+    });
+    let events: Vec<NewEvent> = (0..200)
+        .map(|_| NewEvent::control(None, &notice).unwrap())
+        .collect();
+    app.core
+        .commit_events(thread, move |store| async move {
+            store.append_control(thread, &events).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(c.closed().await, close::TOO_SLOW);
+}
+
+#[tokio::test]
 async fn client_socket_close_codes_and_ops() {
     let db = need_db!();
     let app = TestApp::start(db).await;

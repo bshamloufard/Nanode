@@ -753,6 +753,44 @@ async fn an_old_daemon_of_a_failed_thread_is_told_its_generation_is_stale() {
 }
 
 #[tokio::test]
+async fn the_daemon_gets_fresh_proxy_and_git_tokens_on_a_timer() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| {
+        t.token_refresh_interval = std::time::Duration::from_millis(200);
+    })
+    .await;
+    let (user, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let generation = app.core.store.thread(thread).await.unwrap().unwrap().generation;
+    let mut seen = Vec::new();
+    while seen.len() < 2 {
+        let tokens = d
+            .until(|m| match m {
+                ControlToDaemon::Token(t) => Some(t.clone()),
+                _ => None,
+            })
+            .await;
+        for (secret, kind) in [
+            (&tokens.proxy_token, TokenKind::Proxy),
+            (&tokens.git_token, TokenKind::Git),
+        ] {
+            let claims = app
+                .core
+                .signer
+                .verify(secret.expose(), kind, Utc::now())
+                .expect("a valid token");
+            assert_eq!(
+                (claims.thread_id, claims.user_id, claims.generation),
+                (thread, user, generation)
+            );
+        }
+        seen.push(tokens.proxy_token.expose().to_owned());
+    }
+    assert_ne!(seen[0], seen[1], "each refresh mints new tokens");
+}
+
+#[tokio::test]
 async fn an_input_keeps_its_first_outcome() {
     let db = need_db!();
     let app = TestApp::start(db).await;
