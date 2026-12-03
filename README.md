@@ -252,7 +252,7 @@ each item blocks; [.env.example](.env.example) lists every setting.
 
 | Account | Why | Cost (from `docs/research/` and the build plan, read 2026-12-03) | Variables |
 |---|---|---|---|
-| Supabase project | Sign-in, Postgres, Storage for capsules and videos | The Free plan is enough to try it (1 GB of Storage; an unused project is paused after a week). Pro: 100 GB of Storage included, then $0.0213 per GB-month | `SUPABASE_URL`, `DATABASE_URL` (the session pooler, port 5432); for Storage `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` (the service starts without these five, but then nothing is saved: a thread's work lives only as long as its machine, and there are no videos); `SUPABASE_SECRET_KEY` (optional: lets account deletion remove the sign-in too) |
+| Supabase project | Sign-in, Postgres, Storage for capsules and videos | The Free plan should be enough to try it (check its current Storage limit, and that an unused project is not paused). Pro: 100 GB of Storage included, then $0.0213 per GB-month | `SUPABASE_URL`, `DATABASE_URL` (the session pooler, port 5432); for Storage `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` (the service starts without these five, but then nothing is saved: a thread's work lives only as long as its machine, and there are no videos); `SUPABASE_SECRET_KEY` (optional: lets account deletion remove the sign-in too) |
 | Daytona | One VM per thread | $200 of free compute; 2 vCPU and 4 GiB is about $0.17 an hour running, paused costs disk only. Tier 1 caps the account at 10 vCPU; a custom domain for the control plane needs Tier 3 ($500 top-up) | `DAYTONA_API_KEY`, `DAYTONA_ORGANIZATION_ID` (only if the key spans several organisations), `DAYTONA_SNAPSHOTS` (required: the snapshot you make from Nanode's sandbox image, see "The sandbox image" below; Daytona's stock snapshots do not contain Nanode's daemon) |
 | Anthropic | The model; the key stays in the control plane | Opus 5.5: $4 per million input tokens, $20 per million output | `ANTHROPIC_API_KEY` |
 | GitHub App (yours) | Clone, push, pull requests, CI webhooks | Free | `GITHUB_APP_ID`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET` |
@@ -261,8 +261,9 @@ each item blocks; [.env.example](.env.example) lists every setting.
 | None | Who may use the service | Free | `NANODE_ALLOWED_USERS` (see above), `NANODE_MAX_SANDBOXES` |
 | None | Nanode's own keys | Free | `DAEMON_TOKEN_SIGNING_KEY`, `PROXY_TOKEN_SIGNING_KEY`, `CRON_SHARED_SECRET` (each `openssl rand -base64 48`), `SECRETS_ENCRYPTION_KEY` (`openssl rand -base64 32`; keep a copy) |
 
-Where each value is found, as the vendors' sites were on 2026-12-03 (not
-tried with a real account; these pages move):
+Where each value is found (written from knowledge of the vendors'
+dashboards, not checked against them for this build and not tried with
+a real account; these pages move):
 
 - **Anthropic**: the Console, API keys.
 - **Supabase**: the project's "Connect" button lists the connection

@@ -72,7 +72,7 @@ by its number there.
 | 4 the check never mentioned `SUPABASE_SECRET_KEY` | Fix: an "account deletion" line. | newcomer fixer |
 | 5 no port or browser option in "Try it" | README. | orchestrator |
 | 6 the video of demo 3 was written into the clone | README: written to `/tmp`. | orchestrator |
-| 7 vendor steps left to searching | README: where each value is found, marked as read from the vendors' sites and not tried; which settings are optional; that the Free plan of Supabase is enough to try. | orchestrator |
+| 7 vendor steps left to searching | README: where each value is found, marked as written from knowledge of the vendors' dashboards and not tried; which settings are optional. | orchestrator |
 | 8 `openssl` lengths differ; "item none" for the allowlist; a trailing slash | Fix: one command everywhere; items 16 and 17 named; a trailing slash is dropped and `.env.example` says so. | newcomer fixer |
 | 9 `demo.sh --help` started the demo; a killed run left its stack | Fix: `--help`, unknown arguments refused, SIGTERM and SIGHUP stop the stack. The leftover could not be reproduced with a signal a script can catch. | newcomer fixer |
 | 10 `account delete` ends the fake stack's user | README says so. | orchestrator |
