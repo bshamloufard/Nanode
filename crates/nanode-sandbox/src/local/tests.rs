@@ -101,7 +101,9 @@ impl Drop for Fixture {
             let Ok(bytes) = std::fs::read(entry.path().join("meta.json")) else {
                 continue;
             };
-            if let Ok(Meta { pgid: Some(pgid), .. }) = serde_json::from_slice::<Meta>(&bytes) {
+            if let Ok(Meta { pgid: Some(pgid), .. }) = serde_json::from_slice::<Meta>(&bytes)
+                && signallable(pgid)
+            {
                 let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
             }
         }
@@ -459,12 +461,116 @@ async fn a_group_that_dies_by_itself_is_a_stopped_machine() {
         fx.provider.get(&m).await.expect("get").state,
         SandboxState::Stopped
     );
-    // Create with the same key returns the machine as it is.
+    // Create with the same key does not hand back a machine that is not
+    // running as if it were (see the next test).
     let spec = SandboxSpec {
         key: m.id.clone(),
         ..fx.spec()
     };
-    assert_eq!(fx.provider.create(&spec).await.expect("create"), m);
+    assert!(matches!(
+        fx.provider.create(&spec).await,
+        Err(ProviderError::Fatal { .. })
+    ));
+}
+
+/// `create` returns when the machine is running; a repeated key used to
+/// hand back a paused or stopped machine as if it were.
+#[tokio::test]
+async fn create_with_the_key_of_a_machine_not_running_is_fatal() {
+    let fx = Fixture::new();
+    let spec = fx.spec();
+    let m = fx.provider.create(&spec).await.expect("create");
+    assert_eq!(fx.provider.create(&spec).await.expect("again, running"), m);
+    fx.provider.pause(&m).await.expect("pause");
+    match fx.provider.create(&spec).await {
+        Err(ProviderError::Fatal { message }) => {
+            assert!(
+                message.contains("Paused") && message.contains(&spec.key),
+                "{message}"
+            );
+        }
+        other => panic!("expected Fatal, got {other:?}"),
+    }
+    fx.provider.force_stop(&m).await.expect("force stop");
+    match fx.provider.create(&spec).await {
+        Err(ProviderError::Fatal { message }) => assert!(message.contains("Stopped"), "{message}"),
+        other => panic!("expected Fatal, got {other:?}"),
+    }
+    // Nothing was started by the refused creates.
+    assert_eq!(
+        fx.provider.get(&m).await.expect("get").state,
+        SandboxState::Stopped
+    );
+}
+
+fn rewrite_meta(fx: &Fixture, m: &SandboxRef, edit: impl FnOnce(&mut Meta)) {
+    let path = fx.machine_dir(m).join("meta.json");
+    let mut meta: Meta = serde_json::from_slice(&std::fs::read(&path).expect("meta")).expect("json");
+    edit(&mut meta);
+    std::fs::write(&path, serde_json::to_vec(&meta).expect("encode")).expect("write meta");
+}
+
+/// A remembered group id whose leader is not the process the provider
+/// started (the id was reused) is never trusted or signalled.
+#[tokio::test]
+async fn a_reused_process_group_id_is_never_signalled() {
+    let fx = Fixture::new();
+    let m = fx.create().await;
+    let pgid = fx.pgid(&m);
+    let start = leader_start_time(pgid).await.expect("start time");
+    // Same id, another start time: as if the group died and its id now
+    // belongs to someone else's processes.
+    rewrite_meta(&fx, &m, |meta| {
+        assert_eq!(meta.pgid_start, Some(start), "create records the start time");
+        meta.pgid_start = Some(start + 1);
+    });
+    assert_eq!(
+        fx.provider.get(&m).await.expect("get").state,
+        SandboxState::Stopped
+    );
+    fx.provider.destroy(&m).await.expect("destroy");
+    assert!(group_alive(pgid).await, "the stranger's group was killed");
+    killpg(Pid::from_raw(pgid), Signal::SIGKILL).expect("clean up");
+}
+
+/// Group ids 0, 1, negative and the provider's own are never signalled,
+/// whatever `meta.json` says.
+#[tokio::test]
+async fn init_and_the_providers_own_group_are_never_signalled() {
+    let fx = Fixture::new();
+    let own = nix::unistd::getpgrp().as_raw();
+    let own_start = leader_start_time(own).await;
+    for (pgid, start) in [
+        (1, leader_start_time(1).await),
+        (0, None),
+        (-1, None),
+        (own, own_start),
+    ] {
+        let m = fx.create().await;
+        let real = fx.pgid(&m);
+        rewrite_meta(&fx, &m, |meta| {
+            meta.pgid = Some(pgid);
+            meta.pgid_start = start;
+        });
+        assert_eq!(
+            fx.provider.get(&m).await.expect("get").state,
+            SandboxState::Stopped,
+            "pgid {pgid}"
+        );
+        // Each of these would signal the group if it trusted it.
+        assert_eq!(fx.provider.pause(&m).await, Ok(PauseKind::Disk));
+        fx.provider.force_stop(&m).await.expect("force stop");
+        fx.provider.destroy(&m).await.expect("destroy");
+        assert!(signal_group(pgid, Signal::SIGCONT).is_err(), "pgid {pgid}");
+        killpg(Pid::from_raw(real), Signal::SIGKILL).expect("clean up");
+    }
+}
+
+#[test]
+fn start_times_parse() {
+    let stat = "7 (a) b) S 1 7 7 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 123456 2000000 100";
+    assert_eq!(parse_start_time(stat), Some(123_456));
+    assert_eq!(parse_start_time("7 (x) S 1"), None);
 }
 
 #[tokio::test]
