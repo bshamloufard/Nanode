@@ -1104,6 +1104,58 @@ fn git(dir: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
+#[tokio::test]
+async fn a_watch_holds_the_repository_name_as_github_spells_it() {
+    let db = need_db!();
+    let gh = Gh::start(db).await;
+    let octo = gh.octo("octo");
+    let (_, token) = gh.app.user();
+    gh.link(&token, &octo).await;
+    let thread = gh.thread_on_web(&token).await;
+    let store = &gh.app.core.store;
+    let push = |sha: Option<&str>| {
+        [PushedBranch {
+            branch: "nanode/a".to_owned(),
+            head_sha: sha.map(str::to_owned),
+        }]
+    };
+    let (one, two) = (
+        "1111111111111111111111111111111111111111",
+        "2222222222222222222222222222222222222222",
+    );
+    // Pushes and a pull request naming the repository in other cases make
+    // one watch, under GitHub's spelling.
+    store
+        .record_pushed_branches(thread, "ACME/Web", &push(Some(one)))
+        .await
+        .unwrap();
+    store
+        .record_pushed_branches(thread, "acme/WEB", &push(Some(two)))
+        .await
+        .unwrap();
+    store
+        .record_pull_request(thread, "Acme/web", "nanode/a", 7)
+        .await
+        .unwrap();
+    assert_eq!(
+        gh.watches(thread).await,
+        [(
+            "acme/web".to_owned(),
+            "nanode/a".to_owned(),
+            Some(7),
+            Some(two.to_owned()),
+            0
+        )]
+    );
+    // A deletion in yet another spelling removes it.
+    store
+        .record_pushed_branches(thread, "ACME/WEB", &push(None))
+        .await
+        .unwrap();
+    assert!(gh.watches(thread).await.is_empty());
+    gh.fake.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pushes_and_pull_requests_make_watches_that_follow_and_drop() {
     let db = need_db!();

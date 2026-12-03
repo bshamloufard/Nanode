@@ -39,6 +39,14 @@ pub enum CiStep {
     Nothing,
 }
 
+/// The repository `$2` as GitHub spells it in the linked set of thread
+/// `$1`'s user, else as given: a watch is stored under that spelling, so
+/// one repository named in two cases makes one watch.
+const LINKED_NAME: &str = "coalesce(
+    (SELECT r.full_name FROM github_installation_repos r JOIN threads t ON t.user_id = r.user_id
+     WHERE t.id = $1 AND lower(r.full_name) = lower($2) ORDER BY r.installation_id LIMIT 1),
+    $2)";
+
 /// Keep at most [`MAX_WATCHES`] watches on the thread, dropping the least
 /// recently updated.
 async fn trim(conn: &mut PgConnection, thread_id: Uuid) -> StoreResult<()> {
@@ -135,22 +143,24 @@ impl Store {
         for p in pushed {
             match &p.head_sha {
                 Some(sha) => {
-                    sqlx::query(
+                    let sql = format!(
                         "INSERT INTO thread_watches (thread_id, repo_full_name, branch, head_sha)
-                         SELECT $1, $2, $3, $4 WHERE EXISTS (SELECT 1 FROM threads WHERE id = $1)
+                         SELECT $1, {LINKED_NAME}, $3, $4 WHERE EXISTS (SELECT 1 FROM threads WHERE id = $1)
                          ON CONFLICT (thread_id, repo_full_name, branch)
-                         DO UPDATE SET head_sha = excluded.head_sha, updated_at = now()",
-                    )
-                    .bind(thread_id)
-                    .bind(repo_full_name)
-                    .bind(&p.branch)
-                    .bind(sha)
-                    .execute(&mut *tx)
-                    .await?;
+                         DO UPDATE SET head_sha = excluded.head_sha, updated_at = now()"
+                    );
+                    sqlx::query(sqlx::AssertSqlSafe(sql))
+                        .bind(thread_id)
+                        .bind(repo_full_name)
+                        .bind(&p.branch)
+                        .bind(sha)
+                        .execute(&mut *tx)
+                        .await?;
                 }
                 None => {
                     sqlx::query(
-                        "DELETE FROM thread_watches WHERE thread_id = $1 AND repo_full_name = $2 AND branch = $3",
+                        "DELETE FROM thread_watches
+                         WHERE thread_id = $1 AND lower(repo_full_name) = lower($2) AND branch = $3",
                     )
                     .bind(thread_id)
                     .bind(repo_full_name)
@@ -175,18 +185,19 @@ impl Store {
         number: i64,
     ) -> StoreResult<()> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
+        let sql = format!(
             "INSERT INTO thread_watches (thread_id, repo_full_name, branch, pr_number)
-             SELECT $1, $2, $3, $4 WHERE EXISTS (SELECT 1 FROM threads WHERE id = $1)
+             SELECT $1, {LINKED_NAME}, $3, $4 WHERE EXISTS (SELECT 1 FROM threads WHERE id = $1)
              ON CONFLICT (thread_id, repo_full_name, branch)
-             DO UPDATE SET pr_number = excluded.pr_number, updated_at = now()",
-        )
-        .bind(thread_id)
-        .bind(repo_full_name)
-        .bind(branch)
-        .bind(number)
-        .execute(&mut *tx)
-        .await?;
+             DO UPDATE SET pr_number = excluded.pr_number, updated_at = now()"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(thread_id)
+            .bind(repo_full_name)
+            .bind(branch)
+            .bind(number)
+            .execute(&mut *tx)
+            .await?;
         trim(&mut tx, thread_id).await?;
         tx.commit().await?;
         Ok(())
