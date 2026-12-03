@@ -59,7 +59,9 @@ macro_rules! need_programs {
         match programs() {
             Ok(bin) => bin,
             Err(why) => {
-                let why = format!("{why}; the screen tools' test needs Xvfb, Chromium, ffmpeg, ffprobe and xdotool");
+                let why = format!(
+                    "{why}; the screen tools' test needs Xvfb, Chromium, ffmpeg, ffprobe and xdotool"
+                );
                 assert!(!screen_required(), "NANODE_REQUIRE_SCREEN=1 and {why}");
                 eprintln!("SKIPPED: {why}");
                 return;
@@ -461,7 +463,10 @@ async fn input_is_refused_to_the_agent_before_any_desktop_starts() {
     for (method, params) in [
         ("screen.click", json!({ "x": 1, "y": 1 })),
         ("screen.move", json!({ "x": 1, "y": 1 })),
-        ("screen.drag", json!({ "from_x": 1, "from_y": 1, "to_x": 2, "to_y": 2 })),
+        (
+            "screen.drag",
+            json!({ "from_x": 1, "from_y": 1, "to_x": 2, "to_y": 2 }),
+        ),
         ("screen.type", json!({ "text": "x" })),
         ("screen.key", json!({ "keys": "Return" })),
         ("screen.scroll", json!({ "x": 1, "y": 1, "dy": 1 })),
@@ -805,6 +810,37 @@ async fn the_cap_publishes_and_a_discard_leaves_nothing() {
     assert_eq!(std::fs::read_dir(&rig.record_dir).unwrap().count(), 0);
     let a = rig.stand_in.lock();
     assert_eq!((a.puts, a.commits.len(), a.begun.len()), (1, 1, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recording_file_that_is_not_an_mp4_is_not_published() {
+    let bin = need_programs!();
+    let display = display(1280, 800).await;
+    let rig = rig(bin, &display, None, crate::record::MAX_DURATION).await;
+    rig.ok("record.start", json!({})).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // What any agent process can do: the file is the agent's. Its start
+    // (the `ftyp` box) is gone; `ffmpeg` writes on past the hole.
+    let file = std::fs::read_dir(&rig.record_dir)
+        .unwrap()
+        .next()
+        .expect("the recording's file")
+        .unwrap()
+        .path();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let e = rig.err("record.stop", json!({})).await;
+    assert_eq!(e.code.as_str(), "publish_failed");
+    assert!(e.message.contains("not an MP4"), "{}", e.message);
+    let a = rig.stand_in.lock();
+    assert_eq!((a.begun.len(), a.puts, a.commits.len()), (0, 0, 0));
+    drop(a);
+    assert_eq!(std::fs::read_dir(&rig.record_dir).unwrap().count(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
