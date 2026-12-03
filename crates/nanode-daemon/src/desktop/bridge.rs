@@ -12,6 +12,12 @@
 //! signed URL, which is the credential, so the page never needs the
 //! password and it never leaves the machine.
 //!
+//! A web page open in the sandbox's own browser can reach loopback too, so
+//! `/websockify` refuses a browser whose page came from anywhere but the
+//! bridge itself ([`viewer_allowed`]). A client that sends no `Origin` is
+//! not a page and is let in: it runs on the machine, and anything that runs
+//! there as the agent can drive the display directly anyway.
+//!
 //! Once listening it prints `PORT=<port>` on standard output.
 
 use std::io::{BufRead, Read, Write};
@@ -27,7 +33,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
-use http::{HeaderValue, StatusCode, Uri, header};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// The longest password line read from standard input.
@@ -106,7 +112,10 @@ fn router(bridge: Arc<Bridge>) -> Router {
         .with_state(bridge)
 }
 
-async fn websockify(State(bridge): State<Arc<Bridge>>, ws: WebSocketUpgrade) -> Response {
+async fn websockify(State(bridge): State<Arc<Bridge>>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+    if !viewer_allowed(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     ws.protocols(["binary"])
         .max_message_size(MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
@@ -114,6 +123,53 @@ async fn websockify(State(bridge): State<Arc<Bridge>>, ws: WebSocketUpgrade) -> 
                 eprintln!("nanoded desktop-bridge: a viewer's connection ended: {e}");
             }
         })
+}
+
+/// Whether a WebSocket request may become a viewer. Browsers always send
+/// `Origin` on a WebSocket and a page cannot change it; noVNC served by
+/// this bridge sends its own address, which is the `Host` it asked for, or
+/// the `X-Forwarded-Host` a proxy in front (the provider's preview) passes
+/// on. A page from any other origin (another loopback port, a site on the
+/// internet, a sandboxed frame's `null`) is refused. With no `Origin` the
+/// client is not a page.
+pub fn viewer_allowed(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Some((scheme, authority)) = origin.to_str().ok().and_then(|o| o.split_once("://")) else {
+        return false;
+    };
+    if authority.is_empty() || authority.contains(['/', '@']) {
+        return false;
+    }
+    let origin = normal_authority(scheme, authority);
+    let named = |name| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map(|v| normal_authority(scheme, v.trim()))
+    };
+    [
+        named(header::HOST),
+        named(HeaderName::from_static("x-forwarded-host")),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|host| host == origin)
+}
+
+/// `host[:port]` in lower case, without the scheme's default port.
+fn normal_authority(scheme: &str, authority: &str) -> String {
+    let authority = authority.to_ascii_lowercase();
+    let default = match scheme.to_ascii_lowercase().as_str() {
+        "https" | "wss" => ":443",
+        "http" | "ws" => ":80",
+        _ => return authority,
+    };
+    authority
+        .strip_suffix(default)
+        .map_or_else(|| authority.clone(), str::to_owned)
 }
 
 /// One viewer: the WebSocket's binary messages become a byte stream, which
@@ -285,6 +341,78 @@ mod tests {
         ] {
             assert_eq!(web_path(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn only_the_bridges_own_page_may_open_a_viewer() {
+        let with = |pairs: &[(&'static str, &str)]| {
+            let mut headers = HeaderMap::new();
+            for (name, value) in pairs {
+                headers.insert(*name, HeaderValue::from_str(value).expect("value"));
+            }
+            viewer_allowed(&headers)
+        };
+        // Not a page.
+        assert!(with(&[("host", "127.0.0.1:6080")]));
+        // noVNC from the bridge, directly or through the provider's proxy.
+        assert!(with(&[
+            ("host", "127.0.0.1:6080"),
+            ("origin", "http://127.0.0.1:6080")
+        ]));
+        assert!(with(&[
+            ("host", "6080-tok-1.preview.fake"),
+            ("origin", "https://6080-tok-1.preview.fake")
+        ]));
+        assert!(with(&[
+            ("host", "6080-tok-1.preview.fake:443"),
+            ("origin", "https://6080-Tok-1.preview.fake")
+        ]));
+        assert!(with(&[
+            ("host", "localhost:6080"),
+            ("x-forwarded-host", "6080-tok-1.preview.fake"),
+            ("origin", "https://6080-tok-1.preview.fake"),
+        ]));
+        // A page from anywhere else.
+        for origin in [
+            "http://127.0.0.1:3000",
+            "http://localhost:6080",
+            "https://example.com",
+            "null",
+            "file://",
+            "http://127.0.0.1:6080/x",
+        ] {
+            assert!(
+                !with(&[("host", "127.0.0.1:6080"), ("origin", origin)]),
+                "{origin}"
+            );
+        }
+    }
+
+    /// A page of another origin is refused before the upgrade.
+    #[tokio::test]
+    async fn a_foreign_page_gets_no_websocket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = router(Arc::new(Bridge {
+            vnc: SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+            web: PathBuf::from("/nonexistent"),
+            password: b"pw".to_vec(),
+        }));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let status = |origin: String| async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let request = format!(
+                "GET /websockify HTTP/1.1\r\nHost: {addr}\r\nOrigin: {origin}\r\n\
+                 Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: binary\r\n\r\n"
+            );
+            s.write_all(request.as_bytes()).await.expect("write");
+            let mut buf = [0u8; 12];
+            s.read_exact(&mut buf).await.expect("read");
+            String::from_utf8_lossy(&buf[9..12]).into_owned()
+        };
+        assert_eq!(status("http://127.0.0.1:1".into()).await, "403");
+        assert_eq!(status(format!("http://{addr}")).await, "101");
     }
 
     #[test]

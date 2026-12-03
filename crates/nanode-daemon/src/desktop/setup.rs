@@ -33,6 +33,8 @@ pub struct Setup {
     pub x11vnc: PathBuf,
     /// Sends the agent's input.
     pub xdotool: PathBuf,
+    /// Tells when the window manager is up.
+    pub xprop: PathBuf,
     /// noVNC's pages (holds `vnc.html`).
     pub novnc: PathBuf,
     /// The daemon's own binary, run as `nanoded desktop-bridge`.
@@ -58,6 +60,7 @@ impl Setup {
         let openbox = program("openbox");
         let x11vnc = program("x11vnc");
         let xdotool = program("xdotool");
+        let xprop = program("xprop");
         let novnc = NOVNC_DIRS
             .iter()
             .map(PathBuf::from)
@@ -79,6 +82,7 @@ impl Setup {
             openbox,
             x11vnc,
             xdotool,
+            xprop,
             novnc: novnc.unwrap_or_default(),
             bridge: exe.to_owned(),
             home,

@@ -27,7 +27,7 @@ use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
 /// Programs the tests need beyond the daemon's.
-const PROGRAMS: [&str; 6] = ["Xvfb", "openbox", "x11vnc", "xdotool", "xdpyinfo", "xev"];
+const PROGRAMS: [&str; 7] = ["Xvfb", "openbox", "x11vnc", "xdotool", "xprop", "xdpyinfo", "xev"];
 
 /// Why the tests cannot run here, if they cannot.
 fn missing() -> Option<String> {
@@ -173,6 +173,17 @@ fn on_display(display: &str) -> Vec<i32> {
         }
     }
     out
+}
+
+/// Which of `ours`, taken with [`on_display`] while the desktop ran, still
+/// run. Tests run side by side, so a display number freed here may be taken
+/// by another test's desktop at once: only our own processes count.
+fn left_on_display(display: &str, ours: &[i32]) -> Vec<i32> {
+    assert!(!ours.is_empty(), "nothing ran on {display}");
+    on_display(display)
+        .into_iter()
+        .filter(|pid| ours.contains(pid))
+        .collect()
 }
 
 /// Every TCP socket in LISTEN state held by `pids`, as `(address, port)`.
@@ -353,6 +364,18 @@ async fn the_desktop_starts_once_on_loopback_as_the_agent_and_stops_clean() {
         .expect("xdpyinfo");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).contains("1024x768 pixels"));
+    // The window manager is up by the time start answers: before it is,
+    // xdotool cannot move the pointer.
+    let moved = as_agent("xdotool", &started.display)
+        .args(["mousemove", "10", "20", "getmouselocation"])
+        .output()
+        .await
+        .expect("xdotool");
+    assert!(
+        String::from_utf8_lossy(&moved.stdout).contains("x:10 y:20"),
+        "{}",
+        String::from_utf8_lossy(&moved.stdout)
+    );
 
     // Only loopback is listened on, and the VNC server itself wants a
     // password.
@@ -416,9 +439,10 @@ async fn the_desktop_starts_once_on_loopback_as_the_agent_and_stops_clean() {
     drop(viewer);
 
     // Stop leaves nothing.
+    let ours = on_display(&started.display);
     desktop_call(&cp, ControlCall::DesktopStop(Default::default())).await;
     assert!(members(pgid).is_empty(), "{:?}", members(pgid));
-    assert!(on_display(&started.display).is_empty());
+    assert_eq!(left_on_display(&started.display, &ours), Vec::<i32>::new());
     assert_eq!(group(&sb), None);
     assert_eq!(std::fs::read_to_string(&env_file).expect("env file"), "");
     let stopped = states(&cp);
@@ -511,6 +535,7 @@ async fn a_pause_or_a_shutdown_leaves_no_desktop() {
     let started = desktop_start(&cp, None).await;
     let pgid = group(&sb).expect("group");
     set_holder(&cp, ControlHolder::User).await;
+    let ours = on_display(&started.display);
     cp.capsule_write_for(CapsuleWriteReason::Pause);
     let stop = cp
         .wait_event("desktop.state", |e| e.data["running"] == false)
@@ -519,11 +544,12 @@ async fn a_pause_or_a_shutdown_leaves_no_desktop() {
     // Control goes back to the agent with the desktop.
     assert_eq!(stop.data["control"], "agent");
     assert!(members(pgid).is_empty(), "{:?}", members(pgid));
-    assert!(on_display(&started.display).is_empty());
+    assert_eq!(left_on_display(&started.display, &ours), Vec::<i32>::new());
 
     let started = desktop_start(&cp, None).await;
     let pgid = group(&sb).expect("group");
     assert!(!members(pgid).is_empty());
+    let ours = on_display(&started.display);
     let id = cp.request(ControlCall::Shutdown(Shutdown {
         reason: "test".into(),
     }));
@@ -534,7 +560,7 @@ async fn a_pause_or_a_shutdown_leaves_no_desktop() {
         .expect("wait");
     assert!(status.success(), "{status}");
     assert!(members(pgid).is_empty(), "{:?}", members(pgid));
-    assert!(on_display(&started.display).is_empty());
+    assert_eq!(left_on_display(&started.display, &ours), Vec::<i32>::new());
     daemon.kill().await;
 }
 
@@ -564,20 +590,15 @@ async fn the_desktop_outlives_its_display_server_but_not_its_daemon() {
     assert_eq!(states(&cp).len(), 1, "a restart is not a change of state");
     drop(viewer);
 
+    let ours = on_display(&started.display);
     daemon.kill().await;
     if agent_uid().is_some() {
         // The agent user's switch gives every part a parent-death signal.
-        until("the desktop to end with its daemon", || {
-            members(pgid).is_empty()
-        })
-        .await;
+        until("the desktop to end with its daemon", || members(pgid).is_empty()).await;
     } else {
         // Without the switch, the next daemon ends what the last one left.
         let _next = sb.spawn(&[common::ROOT_AGENT]);
-        until("the next daemon to end the desktop", || {
-            members(pgid).is_empty()
-        })
-        .await;
+        until("the next daemon to end the desktop", || members(pgid).is_empty()).await;
     }
-    assert!(on_display(&started.display).is_empty());
+    assert_eq!(left_on_display(&started.display, &ours), Vec::<i32>::new());
 }

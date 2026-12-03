@@ -225,7 +225,7 @@ impl Stack {
         let (xvfb, display) = start_display(ctx, display).await?;
         let pgid = pid_of(&xvfb);
         let rest = async {
-            let wm = start_window_manager(ctx, display, pgid)?;
+            let wm = start_window_manager(ctx, display, pgid).await?;
             let (vnc, vnc_port) = start_vnc(ctx, display, pgid, vnc_port, view_only).await?;
             let (bridge, web_port) = start_bridge(ctx, pgid, vnc_port, web_port).await?;
             Ok::<_, String>((wm, vnc, vnc_port, bridge, web_port))
@@ -350,7 +350,7 @@ async fn restart(ctx: &Ctx, current: &mut Option<Stack>, part: Part, view_only: 
             *current =
                 Some(Stack::start(ctx, Some(display), Some(vnc_port), Some(web_port), view_only).await?);
         }
-        Part::WindowManager => stack.wm = start_window_manager(ctx, stack.display, stack.pgid)?,
+        Part::WindowManager => stack.wm = start_window_manager(ctx, stack.display, stack.pgid).await?,
         Part::Vnc => {
             stack.vnc = start_vnc(ctx, stack.display, stack.pgid, Some(stack.vnc_port), view_only)
                 .await?
@@ -501,11 +501,43 @@ async fn start_display(ctx: &Ctx, display: Option<u32>) -> Result<(Child, u32), 
     Ok((child, number))
 }
 
-/// Openbox. Nothing to wait for: windows open whether or not it is up yet.
-fn start_window_manager(ctx: &Ctx, display: u32, pgid: i32) -> Result<Child, String> {
+/// Openbox, waited for until it manages the screen: until then xdotool's
+/// pointer moves on Xvfb do nothing (seen with xdotool 3.20160805), so the
+/// agent's first click would be lost. A window manager sets
+/// `_NET_SUPPORTING_WM_CHECK` on the root window once it is up.
+async fn start_window_manager(ctx: &Ctx, display: u32, pgid: i32) -> Result<Child, String> {
     let mut cmd = command(ctx, &ctx.setup.openbox, Some(display), pgid);
     cmd.arg("--sm-disable");
-    spawn(&mut cmd, Part::WindowManager)
+    let mut child = spawn(&mut cmd, Part::WindowManager)?;
+    let up = async {
+        loop {
+            let mut probe = command(ctx, &ctx.setup.xprop, Some(display), pgid);
+            probe
+                .args(["-root", "_NET_SUPPORTING_WM_CHECK"])
+                .stderr(Stdio::null());
+            if let Ok(out) = probe.output().await
+                && String::from_utf8_lossy(&out.stdout).contains("window id")
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::select! {
+        r = tokio::time::timeout(READY_TIMEOUT, up) => match r {
+            Ok(()) => Ok(child),
+            Err(_) => Err(format!(
+                "{} was not ready within {} seconds",
+                Part::WindowManager.name(),
+                READY_TIMEOUT.as_secs()
+            )),
+        },
+        status = child.wait() => Err(format!(
+            "{} exited while starting ({})",
+            Part::WindowManager.name(),
+            status.map_or_else(|e| e.to_string(), |s| s.to_string())
+        )),
+    }
 }
 
 /// x11vnc on loopback. It prints `PORT=<port>` once it listens.
