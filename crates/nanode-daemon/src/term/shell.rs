@@ -26,8 +26,11 @@ pub const TOKEN_FD: i32 = 3;
 /// - a key binding (`C-x C-n`) through which the daemon hands the shell a
 ///   command: `<id> <nonce> <command as \xHH escapes>` and `0x1e` follow
 ///   the keys; the bound function puts the command on the line, as if
-///   typed, and prints `a;<id>` (with bash's complaint when the command
-///   does not parse); the `\r` that follows runs it;
+///   typed, and prints `a;<id>`; the `\r` that follows runs it. A command
+///   that does not parse, or is not whole (an open quote, a missing `fi`,
+///   a here-document without its end word, a last backslash), is not put
+///   on the line, where bash would wait for the rest of it: the function
+///   shows it and bash's complaint, and prints `a;<id>;<complaint>`;
 /// - `PS0`, printed when a command starts: `s`;
 /// - a first `PROMPT_COMMAND` hook: `p;<id>;<nonce>;<status>`, the id and
 ///   nonce empty for a command the daemon did not send. The nonce is a
@@ -46,22 +49,36 @@ __nanode_id=
 __nanode_n=
 __nanode_r="\[\e]6973;${__nanode_t};r\a\]"
 __nanode_s="\e]6973;${__nanode_t};s\a"
+__nanode_check() {
+  local err
+  if ! err=$(BASH_ENV= exec -a bash "$BASH" --norc --noprofile -O extglob -n 2>&1 <<<"$1"); then
+    printf '%s' "$err"
+    return 1
+  fi
+  if (BASH_ENV= exec -a bash "$BASH" --norc --noprofile -O extglob -n 2>/dev/null <<<"$1"$'\n;'); then
+    printf '%s' "${err:-bash: unexpected end of file: the command ends with a backslash}"
+    return 1
+  fi
+}
 __nanode_take() {
   local id n hex cmd err
   IFS=' ' read -r -d $'\x1e' id n hex || return
   printf -v cmd '%b' "$hex"
   if [[ -n $READLINE_LINE ]]; then history -s -- "$READLINE_LINE"; fi
-  READLINE_LINE=$cmd
-  READLINE_POINT=${#READLINE_LINE}
   __nanode_id=$id
   __nanode_n=$n
   if [[ -n ${BASH_ENV-} && -r $BASH_ENV ]]; then unset DISPLAY; . "$BASH_ENV"; fi
-  if err=$(BASH_ENV= "$BASH" --norc --noprofile -O extglob -n -c "$cmd" 2>&1); then
+  if err=$(__nanode_check "$cmd"); then
+    READLINE_LINE=$cmd
     printf '\e]6973;%s;a;%s\a' "$__nanode_t" "$id"
   else
+    history -s -- "$cmd"
+    READLINE_LINE=
+    printf '%s\n' "$cmd" "$err"
     err=${err//[$'\001'-$'\037'$'\177']/ }
     printf '\e]6973;%s;a;%s;%s\a' "$__nanode_t" "$id" "$err"
   fi
+  READLINE_POINT=${#READLINE_LINE}
 }
 __nanode_status() {
   local s=$?

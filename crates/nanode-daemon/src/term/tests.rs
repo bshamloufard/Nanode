@@ -337,3 +337,41 @@ async fn the_terminals_value_is_in_no_environment_and_a_forged_end_is_output() {
     assert_eq!((r.exit_code, r.output.as_str()), (3, "after\n"));
     terms.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_incomplete_command_fails_at_once_with_bash_s_complaint() {
+    let Some((_dir, terms)) = agent_terminals("an_incomplete_command_fails_at_once_with_bash_s_complaint")
+    else {
+        return;
+    };
+    for (command, complaint) in [
+        ("echo 'open", "unexpected EOF"),
+        ("if true; then echo x", "unexpected end of file"),
+        ("for i in 1; do echo $i", "unexpected end of file"),
+        ("cat <<END\nx", "here-document"),
+        ("echo a \\", "backslash"),
+    ] {
+        assert_eq!(run(&terms, "false", None).await.exit_code, 1);
+        // Without a timeout: a command that waits for the rest of itself
+        // would never end.
+        let r = run(&terms, command, None).await;
+        assert_eq!(r.exit_code, 2, "{command:?}: {r:?}");
+        assert!(!r.timed_out, "{command:?}: {r:?}");
+        assert!(
+            r.output.starts_with("bash: ") && r.output.contains(complaint),
+            "{command:?}: {r:?}"
+        );
+        // The shell is at its prompt, not waiting for more of the command.
+        assert_eq!(
+            run(&terms, "echo next", None).await.output,
+            "next\n",
+            "after {command:?}"
+        );
+    }
+    // A command that does not parse at all, too.
+    let r = run(&terms, "if then", None).await;
+    assert_eq!(r.exit_code, 2, "{r:?}");
+    assert!(r.output.contains("syntax error"), "{r:?}");
+    assert_eq!(run(&terms, "echo next", None).await.output, "next\n");
+    terms.shutdown().await;
+}

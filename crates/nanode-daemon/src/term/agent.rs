@@ -242,10 +242,14 @@ fn apply(st: &mut St, piece: Piece) {
             {
                 let rest = c.utf8.finish();
                 c.emit(rest);
+                let mut status = status;
                 if !c.started
                     && let Some(syntax) = c.syntax.take()
                 {
+                    // The shell did not run it: the status is a syntax
+                    // error's, not the last command's.
                     c.emit(format!("{syntax}\n"));
+                    status = 2;
                 }
                 c.status = Some(status);
             }
