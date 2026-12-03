@@ -28,7 +28,8 @@
 # is ignored. The control plane gets exactly these values, and the same
 # lines pasted into Railway's raw editor give the same ones (it removes
 # one pair of quotes too). A line that is none of these stops the script,
-# which names it by its number, never its content.
+# which names it by its number and the kind of thing wrong with it (such as
+# "space around the =" or "unbalanced quotes"), never by its content.
 #
 # Environment:
 #   NANODE_DEV_PORT     the fake stack's port (default 8080; --port wins)
@@ -164,40 +165,65 @@ check_fake_stack() {
 # ---- With a .env: check it, and start the control plane only on --start --
 
 # dotenv_read <file>: reads <file> as the comment at the top says, into
-# DOTENV_NAMES and DOTENV_VALUES. Fails, naming each line that is not
-# NAME=value by its number only, when there is one.
+# DOTENV_NAMES and DOTENV_VALUES. Fails when a line is not NAME=value,
+# naming each such line by its number and the kind of thing wrong with it,
+# never by its content; DOTENV_BAD is how many there are.
+# (scripts/install-cron.sh has a copy of this function, word for word.)
 dotenv_read() {
-  local line n=0 name value bad=()
+  local line n=0 name value why
   local re_line='^([A-Za-z_][A-Za-z0-9_]*)=(.*)$'
   local re_double='^"([^"]*)"$'
   local re_single="^'([^']*)'\$"
-  local re_unsafe="[[:space:]\"'#]"
+  local re_quote="[\"']"
+  local re_quote_first="^[\"']"
+  local re_space_first='^[[:space:]]'
+  local re_space_last='[[:space:]]$'
+  local re_export='^export[[:space:]]'
+  local re_space_or_hash='[[:space:]#]'
   DOTENV_NAMES=()
   DOTENV_VALUES=()
+  DOTENV_BAD=0
   while IFS= read -r line || [ -n "$line" ]; do
     n=$((n + 1))
     line="${line%$'\r'}"
     [[ "$line" =~ ^[[:space:]]*(#.*)?$ ]] && continue
+    why=""
     if ! [[ "$line" =~ $re_line ]]; then
-      bad+=("$n")
-      continue
+      if [[ "$line" != *=* ]]; then
+        why="no = in it"
+      elif [[ "$line" =~ $re_export ]]; then
+        why="export before the name"
+      elif [[ "$line" =~ $re_space_first ]]; then
+        why="space before the name"
+      elif [[ "${line%%=*}" =~ $re_space_last ]]; then
+        why="space around the ="
+      else
+        why="the name is not letters, digits and _, not starting with a digit"
+      fi
+    else
+      name="${BASH_REMATCH[1]}"
+      value="${BASH_REMATCH[2]}"
+      if [[ "$value" =~ $re_double ]] || [[ "$value" =~ $re_single ]]; then
+        value="${BASH_REMATCH[1]}"
+      elif [[ "$value" =~ $re_space_first ]]; then
+        why="space around the ="
+      elif [[ "$value" =~ $re_quote_first ]]; then
+        why="unbalanced quotes"
+      elif [[ "$value" =~ $re_space_or_hash ]]; then
+        why="a space, tab or # in a value without quotes"
+      elif [[ "$value" =~ $re_quote ]]; then
+        why="a quote inside a value without quotes"
+      fi
     fi
-    name="${BASH_REMATCH[1]}"
-    value="${BASH_REMATCH[2]}"
-    if [[ "$value" =~ $re_double ]] || [[ "$value" =~ $re_single ]]; then
-      value="${BASH_REMATCH[1]}"
-    elif [[ "$value" =~ $re_unsafe ]]; then
-      bad+=("$n")
+    if [ -n "$why" ]; then
+      echo "line $n of $1: $why" >&2
+      DOTENV_BAD=$((DOTENV_BAD + 1))
       continue
     fi
     DOTENV_NAMES+=("$name")
     DOTENV_VALUES+=("$value")
   done <"$1"
-  [ ${#bad[@]} = 0 ] && return 0
-  for n in "${bad[@]}"; do
-    echo "line $n of .env is not NAME=value as scripts/setup.sh reads it (see the comment at its top)" >&2
-  done
-  return 1
+  [ "$DOTENV_BAD" = 0 ]
 }
 
 # Exports what dotenv_read read.
@@ -216,12 +242,13 @@ owner_item() {
     DAYTONA_SNAPSHOTS) echo "3 (a VM snapshot in the Daytona account)" ;;
     DAYTONA_*) echo "1 (a Daytona account and API key)" ;;
     ANTHROPIC_*) echo "4 (an Anthropic API key)" ;;
+    SUPABASE_SECRET_KEY) echo "17 (Supabase's secret key, for deleting sign-ins)" ;;
     DATABASE_*|SUPABASE_*|S3_*) echo "7 (a Supabase project)" ;;
     PORT|PUBLIC_BASE_URL) echo "8 (a Railway project for the control plane)" ;;
     APNS_*) echo "9 (an Apple push key)" ;;
     GITHUB_*) echo "12 (a GitHub App registered for Nanode)" ;;
     SECRETS_ENCRYPTION_KEY*) echo "13 (a key for encrypting your users' secrets)" ;;
-    NANODE_ALLOWED_USERS) echo "none: the sign-ins you allow (README.md, \"Before you put real keys in\")" ;;
+    NANODE_ALLOWED_USERS) echo "16 (who may use your Nanode)" ;;
     DAEMON_TOKEN_SIGNING_KEY|PROXY_TOKEN_SIGNING_KEY|CRON_SHARED_SECRET)
       echo "none: make it yourself with openssl rand -base64 48" ;;
     *) echo "" ;;
@@ -248,7 +275,11 @@ check_env_file() {
 
   local bin="${NANODE_CONTROL_BIN:-}"
   if [ -z "$bin" ]; then
-    echo "Building the control plane (the first build takes several minutes)..." >&2
+    if [ -x target/debug/nanode-control ]; then
+      echo "Building the control plane if its source has changed..." >&2
+    else
+      echo "Building the control plane (the first build takes several minutes)..." >&2
+    fi
     cargo build -q -p nanode-control --bin nanode-control
     bin=target/debug/nanode-control
   fi
@@ -263,7 +294,10 @@ check_env_file() {
   # to the check in a subshell, so nothing from it stays in this shell.
   echo "Checking .env with nanode-control --check-config:"
   if ! dotenv_read .env; then
-    echo "Fix those lines of .env, then run scripts/setup.sh again." >&2
+    local which="those lines"
+    [ "$DOTENV_BAD" = 1 ] && which="that line"
+    echo "Fix $which of .env (the comment at the top of scripts/setup.sh says what a line may be)," >&2
+    echo "then run scripts/setup.sh again." >&2
     exit 1
   fi
   local out status=0

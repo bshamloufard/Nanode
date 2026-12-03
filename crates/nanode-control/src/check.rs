@@ -151,12 +151,12 @@ pub fn check(get: &dyn Fn(&str) -> Option<String>) -> Report {
         return report(get, None, problems);
     };
 
-    // Daytona's own settings, read the way `app::configured_provider` reads
-    // them, unless the provider variable itself needed a stand-in.
+    // Daytona's own settings, read the way `app::build` reads them, unless
+    // the provider variable itself needed a stand-in.
     let mut daytona = None;
     if config.sandbox == SandboxProviderConfig::Daytona && !problems.contains_key(&Feature::Sandbox) {
         let (provider, found) = read_with_stand_ins(get, |lookup| {
-            nanode_sandbox::daytona::DaytonaConfig::from_lookup(lookup)
+            crate::config::daytona_config(lookup)
                 .and_then(nanode_sandbox::daytona::DaytonaProvider::new)
                 .map_err(provider_problem)
         });
@@ -228,7 +228,7 @@ fn provider_problem(e: nanode_sandbox::ProviderError) -> ConfigError {
         };
     };
     let rest = message[v.name.len()..].trim_start_matches([' ', ':']);
-    if rest == "is not set" {
+    if rest == "is not set" || rest.starts_with("is not set:") {
         return ConfigError::Missing(v.name);
     }
     // The JSON settings describe their shape in braces before the colon.
@@ -449,7 +449,20 @@ fn detail(feature: Feature, config: &Config, get: &dyn Fn(&str) -> Option<String
         }
         Feature::Cron => {
             config.cron_shared_secret.as_ref()?;
-            String::new()
+            // Supabase Cron calls the service from Supabase's side with the
+            // bearer, and scripts/install-cron.sh refuses to send it in clear
+            // anywhere but to this computer.
+            if config.public_base_url.scheme() == "https" {
+                String::new()
+            } else {
+                "PUBLIC_BASE_URL is not https; the Supabase Cron jobs need an https address, \
+                 and scripts/install-cron.sh takes http only for this computer"
+                    .to_owned()
+            }
+        }
+        Feature::AccountDeletion => {
+            config.sign_in_admin.as_ref()?;
+            "deleting an account also deletes the sign-in".to_owned()
         }
     };
     Some(text)

@@ -32,11 +32,13 @@ pub enum Feature {
     Secrets,
     /// The cron endpoints.
     Cron,
+    /// Deleting an account's sign-in user with the account.
+    AccountDeletion,
 }
 
 impl Feature {
     /// Every feature, in the order they are reported.
-    pub const ALL: [Feature; 10] = [
+    pub const ALL: [Feature; 11] = [
         Feature::Service,
         Feature::Database,
         Feature::SignIn,
@@ -47,6 +49,7 @@ impl Feature {
         Feature::Push,
         Feature::Secrets,
         Feature::Cron,
+        Feature::AccountDeletion,
     ];
 
     /// The name printed at the start of its line.
@@ -62,6 +65,7 @@ impl Feature {
             Feature::Push => "push",
             Feature::Secrets => "secrets",
             Feature::Cron => "cron",
+            Feature::AccountDeletion => "account deletion",
         }
     }
 
@@ -107,6 +111,9 @@ impl Feature {
             Feature::Cron => {
                 "The bearer (32 bytes or more) Supabase Cron calls /internal/cron/tick and /internal/cron/sweep with. Off without it: the cron routes are refused, so the reaper and the hourly sweep run only on the service's own timers, and not while the service sleeps."
             }
+            Feature::AccountDeletion => {
+                "Supabase's admin API, used only to delete an account's sign-in user when the account is deleted. Off without it: deleting an account deletes its data, but the sign-in user stays and can sign in again to an empty account."
+            }
         }
     }
 
@@ -114,15 +121,18 @@ impl Feature {
     pub fn source(self) -> &'static str {
         match self {
             Feature::Service => {
-                "PUBLIC_BASE_URL is the service's public address (NEEDS_FROM_OWNER.md item 8); make each signing key with openssl rand -base64 48; NANODE_ALLOWED_USERS lists the emails or user ids that may use the service (* for anyone who can sign in)."
+                "PUBLIC_BASE_URL is the service's public address (NEEDS_FROM_OWNER.md item 8); make each signing key with openssl rand -base64 48; NANODE_ALLOWED_USERS lists the emails or user ids that may use the service (* for anyone who can sign in; NEEDS_FROM_OWNER.md item 16)."
             }
             Feature::Database | Feature::SignIn | Feature::Storage => "See NEEDS_FROM_OWNER.md item 7.",
             Feature::Model => "See NEEDS_FROM_OWNER.md item 4.",
-            Feature::Sandbox => "See NEEDS_FROM_OWNER.md items 1 and 3.",
+            Feature::Sandbox => {
+                "See NEEDS_FROM_OWNER.md items 1 and 3; DAYTONA_SNAPSHOTS names your snapshot of Nanode's sandbox image (README.md, \"The sandbox image\")."
+            }
             Feature::GitHub => "See NEEDS_FROM_OWNER.md item 12.",
             Feature::Push => "See NEEDS_FROM_OWNER.md item 9.",
             Feature::Secrets => "See NEEDS_FROM_OWNER.md item 13.",
-            Feature::Cron => "Make one with openssl rand -base64 32, then run scripts/install-cron.sh once.",
+            Feature::Cron => "Make one with openssl rand -base64 48, then run scripts/install-cron.sh once.",
+            Feature::AccountDeletion => "See NEEDS_FROM_OWNER.md item 17.",
         }
     }
 }
@@ -146,8 +156,8 @@ pub enum Need {
 pub enum ReadBy {
     /// [`super::Config::from_lookup`].
     Config,
-    /// `nanode_sandbox::daytona::DaytonaConfig::from_lookup`, when the
-    /// provider is Daytona.
+    /// [`super::daytona_config`] (`DaytonaConfig::from_lookup` and the
+    /// snapshot requirement), when the provider is Daytona.
     Daytona,
     /// The log filter, set up in `main`.
     Logging,
@@ -243,7 +253,8 @@ pub const VARS: &[Var] = &[
     var("SUPABASE_JWKS_URL", F::SignIn, Optional),
     var("SUPABASE_JWT_AUDIENCE", F::SignIn, Optional),
     var("SUPABASE_JWT_SECRET", F::SignIn, Optional).secret(),
-    var("SUPABASE_SECRET_KEY", F::SignIn, Optional).secret(),
+    // Account deletion
+    var("SUPABASE_SECRET_KEY", F::AccountDeletion, Required).secret(),
     // Model
     var("ANTHROPIC_BASE_URL", F::Model, Optional),
     var("ANTHROPIC_API_KEY", F::Model, Required)
@@ -267,7 +278,11 @@ pub const VARS: &[Var] = &[
         .stand_in(DUMMY_KEY),
     var("DAYTONA_ORGANIZATION_ID", F::Sandbox, Optional).read_by(ReadBy::Daytona),
     var("DAYTONA_TARGET", F::Sandbox, Optional).read_by(ReadBy::Daytona),
-    var("DAYTONA_SNAPSHOTS", F::Sandbox, Optional).read_by(ReadBy::Daytona),
+    // Required: the adapter's default, Daytona's stock snapshots, has no
+    // Nanode daemon (super::daytona_config).
+    var("DAYTONA_SNAPSHOTS", F::Sandbox, Required)
+        .read_by(ReadBy::Daytona)
+        .stand_in(r#"{"default": {"medium": "nanode-dummy-snapshot"}}"#),
     var("DAYTONA_SIZES", F::Sandbox, Optional).read_by(ReadBy::Daytona),
     var("DAYTONA_POOL", F::Sandbox, Optional).read_by(ReadBy::Daytona),
     var("DAYTONA_AGENT_USER", F::Sandbox, Optional).read_by(ReadBy::Daytona),
@@ -391,15 +406,13 @@ mod tests {
             .collect();
         assert_eq!(read, listed, "Config::from_lookup and VARS differ");
 
-        let daytona = asked(&full(&[]), |get| {
-            nanode_sandbox::daytona::DaytonaConfig::from_lookup(get)
-        });
+        let daytona = asked(&full(&[]), |get| crate::config::daytona_config(get));
         let listed: BTreeSet<String> = VARS
             .iter()
             .filter(|v| v.read_by == ReadBy::Daytona)
             .map(|v| v.name.to_owned())
             .collect();
-        assert_eq!(daytona, listed, "DaytonaConfig::from_lookup and VARS differ");
+        assert_eq!(daytona, listed, "daytona_config and VARS differ");
     }
 
     #[test]
@@ -431,6 +444,7 @@ mod tests {
             Feature::Push => config.apns.is_some(),
             Feature::Secrets => config.secrets_keys.is_some(),
             Feature::Cron => config.cron_shared_secret.is_some(),
+            Feature::AccountDeletion => config.sign_in_admin.is_some(),
             other => unreachable!("{other:?} is required"),
         };
         let base: BTreeMap<&'static str, String> = VARS
@@ -505,6 +519,44 @@ mod tests {
                 assert!(value.is_empty(), "{name} has a value in .env.example");
             }
         }
+    }
+
+    /// What the service cannot start without is set, not commented out,
+    /// in `.env.example`.
+    #[test]
+    fn env_example_leaves_no_required_variable_commented_out() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.env.example");
+        let text = std::fs::read_to_string(path).expect(".env.example");
+        for v in VARS.iter().filter(|v| v.feature.required() && v.need == Required) {
+            assert!(
+                text.lines().any(|l| l.starts_with(&format!("{}=", v.name))),
+                "{} is required and commented out in .env.example",
+                v.name
+            );
+        }
+    }
+
+    /// Newcomer (8): the cron secret is made the same way wherever it is
+    /// described, as long as a signing key.
+    #[test]
+    fn the_cron_secret_is_made_one_way() {
+        let make = "openssl rand -base64 48";
+        assert!(
+            Feature::Cron.source().contains(make),
+            "{}",
+            Feature::Cron.source()
+        );
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.env.example");
+        let text = std::fs::read_to_string(path).expect(".env.example");
+        let section = text
+            .split("\n\n")
+            .find(|block| block.contains("\nCRON_SHARED_SECRET="))
+            .expect("a cron section");
+        assert!(section.contains(make), "{section}");
+        assert!(!section.contains("-base64 32"), "{section}");
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/install-cron.sh");
+        let script = std::fs::read_to_string(script).expect("install-cron.sh");
+        assert!(script.contains(make) && !script.contains("-base64 32"));
     }
 
     #[test]

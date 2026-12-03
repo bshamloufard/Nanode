@@ -28,6 +28,7 @@ const MINIMUM: &[(&str, &str)] = &[
     ("SUPABASE_URL", "https://project.supabase.example.test"),
     ("ANTHROPIC_API_KEY", "sk-ant-fake-check-tests"),
     ("DAYTONA_API_KEY", "nanode-dummy-daytona-key"),
+    ("DAYTONA_SNAPSHOTS", r#"{"default": {"medium": "nanode-vm-1"}}"#),
     ("NANODE_ALLOWED_USERS", "owner@example.test"),
 ];
 
@@ -143,7 +144,9 @@ fn the_minimum_starts_with_the_optional_features_off() {
     assert!(report.would_start(), "{text}");
     assert_eq!(
         text.lines().last(),
-        Some("nanode-control would start, with these off: storage, github, push, secrets, cron.")
+        Some(
+            "nanode-control would start, with these off: storage, github, push, secrets, cron, account deletion."
+        )
     );
     assert_eq!(line(&report, Feature::Database), "database (required): ok");
     assert_eq!(
@@ -174,6 +177,7 @@ fn every_optional_feature_on() {
         ),
         ("GITHUB_APP_ID", "12345"),
         ("GITHUB_APP_SLUG", "nanode-test"),
+        ("SUPABASE_SECRET_KEY", "nanode-dummy-supabase-secret"),
     ]);
     vars.push(("SECRETS_ENCRYPTION_KEY", sealing.as_str()));
     // A GitHub App key, made here: the check parses it.
@@ -402,6 +406,10 @@ fn adapter_errors_name_their_variable() {
         ConfigError::Missing("DAYTONA_API_KEY")
     );
     assert_eq!(
+        provider_problem(fatal("DAYTONA_SNAPSHOTS is not set: it names a snapshot")),
+        ConfigError::Missing("DAYTONA_SNAPSHOTS")
+    );
+    assert_eq!(
         provider_problem(fatal("DAYTONA_API_URL is not a URL: relative URL without a base")),
         ConfigError::Invalid {
             name: "DAYTONA_API_URL",
@@ -578,4 +586,102 @@ fn no_value_is_printed_when_every_variable_is_wrong() {
     }
     let text = check(&lookup(&vars)).render();
     assert_no_marker(&vars, &text);
+}
+
+/// The line of the feature named `name`, from the printed report.
+fn named_line(report: &Report, name: &str) -> Option<String> {
+    let prefix = format!("{name} (");
+    report
+        .render()
+        .lines()
+        .find(|l| l.starts_with(&prefix))
+        .map(str::to_owned)
+}
+
+/// Newcomer (1): with Daytona, the service needs a snapshot of Nanode's
+/// sandbox image. Daytona's stock snapshots have no Nanode daemon in them,
+/// so there is no default to fall back on.
+#[test]
+fn daytona_needs_a_snapshot_of_nanodes_image() {
+    let report = check(&env(&with(&[("DAYTONA_SNAPSHOTS", "")])));
+    assert!(!report.would_start(), "{}", report.render());
+    assert_eq!(
+        status(&report, Feature::Sandbox),
+        &Status::Problems {
+            missing: vec!["DAYTONA_SNAPSHOTS"],
+            invalid: vec![],
+        }
+    );
+    assert!(
+        line(&report, Feature::Sandbox).contains("\"The sandbox image\""),
+        "{}",
+        report.render()
+    );
+    // The local provider needs none.
+    let report = check(&env(&with(&[
+        ("DAYTONA_SNAPSHOTS", ""),
+        ("DAYTONA_API_KEY", ""),
+        ("NANODE_SANDBOX_PROVIDER", "local"),
+        ("NANODE_ALLOW_INSECURE_LOCAL_PROVIDER", "1"),
+        ("NANODE_LOCAL_SANDBOX_ROOT", "/tmp/nowhere"),
+        ("NANODE_LOCAL_DAEMON_BIN", "/tmp/nowhere/nanoded"),
+        ("NANODE_SANDBOX_SIZE", "local"),
+    ])));
+    assert!(report.would_start(), "{}", report.render());
+}
+
+/// Newcomer (4): whether deleting an account also deletes its sign-in.
+#[test]
+fn account_deletion_says_what_a_deletion_leaves() {
+    let off = check(&env(MINIMUM));
+    let line = named_line(&off, "account deletion").expect("an account deletion line");
+    assert!(
+        line.starts_with("account deletion (optional): missing SUPABASE_SECRET_KEY. "),
+        "{line}"
+    );
+    assert!(line.contains("the sign-in user stays"), "{line}");
+    let last = off.render().lines().last().unwrap_or_default().to_owned();
+    assert!(last.contains("account deletion"), "{last}");
+    let on = check(&env(&with(&[(
+        "SUPABASE_SECRET_KEY",
+        "nanode-dummy-supabase-secret",
+    )])));
+    assert_eq!(
+        named_line(&on, "account deletion").as_deref(),
+        Some("account deletion (optional): ok (deleting an account also deletes the sign-in)")
+    );
+    assert!(!on.render().contains("nanode-dummy-supabase-secret"));
+}
+
+/// Newcomer (3): Supabase Cron reaches the service from outside, so an
+/// http address does for this computer only, and the check says so.
+#[test]
+fn cron_with_an_http_address_says_the_jobs_need_https() {
+    let secret = (
+        "CRON_SHARED_SECRET",
+        "nanode-dummy-cron-secret-of-32-bytes-or-more",
+    );
+    let report = check(&env(&with(&[
+        secret,
+        ("PUBLIC_BASE_URL", "http://127.0.0.1:8080"),
+    ])));
+    assert!(report.would_start(), "{}", report.render());
+    let cron = line(&report, Feature::Cron);
+    assert!(cron.starts_with("cron (optional): ok ("), "{cron}");
+    assert!(cron.contains("https"), "{cron}");
+    let report = check(&env(&with(&[secret])));
+    assert_eq!(line(&report, Feature::Cron), "cron (optional): ok");
+}
+
+/// Newcomer (11): a value that is not a URL is said in words, not in the
+/// URL parser's.
+#[test]
+fn a_url_without_a_scheme_is_said_plainly() {
+    let report = check(&env(&with(&[("PUBLIC_BASE_URL", "nanode.example.test")])));
+    assert_eq!(
+        line(&report, Feature::Service),
+        "service (required): invalid PUBLIC_BASE_URL: not a URL: it needs to start with https:// or http://."
+    );
+    let report = check(&env(&with(&[("SUPABASE_JWKS_URL", "jwks.example.test")])));
+    assert!(!report.render().contains("relative URL"), "{}", report.render());
 }

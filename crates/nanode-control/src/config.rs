@@ -33,7 +33,7 @@ pub enum ConfigError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SandboxProviderConfig {
     /// Daytona, configured from the `DAYTONA_*` variables by
-    /// `nanode_sandbox::daytona::from_env`.
+    /// [`daytona_config`].
     Daytona,
     /// Sandboxes as plain processes on this computer. No isolation: allowed
     /// only with `NANODE_ALLOW_INSECURE_LOCAL_PROVIDER=1`.
@@ -295,7 +295,7 @@ impl Config {
         let url = |name: &'static str, value: String| {
             Url::parse(value.trim_end_matches('/')).map_err(|e| ConfigError::Invalid {
                 name,
-                why: e.to_string(),
+                why: url_problem(e, "https:// or http://"),
             })
         };
         let number = |name: &'static str, default: u64| match opt(name) {
@@ -551,6 +551,35 @@ impl Config {
     }
 }
 
+/// The Daytona adapter's settings as the control plane takes them: read by
+/// `DaytonaConfig::from_lookup`, with `DAYTONA_SNAPSHOTS` required. The
+/// adapter's own default is Daytona's stock snapshots, which have no Nanode
+/// daemon in them, so every thread would fail on one; the provider check
+/// (`nanode-provider-check`) keeps that default for its own runs.
+pub fn daytona_config(
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<nanode_sandbox::daytona::DaytonaConfig, nanode_sandbox::ProviderError> {
+    let config = nanode_sandbox::daytona::DaytonaConfig::from_lookup(&get)?;
+    if get("DAYTONA_SNAPSHOTS").is_none_or(|v| v.trim().is_empty()) {
+        return Err(nanode_sandbox::ProviderError::fatal(
+            "DAYTONA_SNAPSHOTS is not set: it names the snapshot of Nanode's sandbox image \
+             (README.md, \"The sandbox image\"); Daytona's own snapshots have no Nanode daemon",
+        ));
+    }
+    Ok(config)
+}
+
+/// What is wrong with a value the URL parser refused, in words a person
+/// reads. The parser calls a value with no scheme a "relative URL without a
+/// base"; `start` says what a URL here starts with. Its other messages
+/// ("invalid port number", "empty host") are plain already.
+fn url_problem(e: url::ParseError, start: &str) -> String {
+    match e {
+        url::ParseError::RelativeUrlWithoutBase => format!("not a URL: it needs to start with {start}"),
+        other => other.to_string(),
+    }
+}
+
 /// A URL as text without its trailing slash.
 fn trimmed(url: &Url) -> &str {
     url.as_str().trim_end_matches('/')
@@ -583,7 +612,8 @@ fn app_link_url(value: &str) -> Result<Url, ConfigError> {
         name: "NANODE_APP_LINK_URL",
         why: why.to_owned(),
     };
-    let url = Url::parse(value.trim()).map_err(|e| invalid(&e.to_string()))?;
+    let url = Url::parse(value.trim())
+        .map_err(|e| invalid(&url_problem(e, "a scheme, such as https:// or nanode://")))?;
     // The scheme is lower-cased by the parser.
     if matches!(url.scheme(), "javascript" | "data" | "vbscript" | "file" | "blob") {
         return Err(invalid(
@@ -699,6 +729,74 @@ mod tests {
         assert_eq!(
             Config::from_lookup(with(Some("*"))).unwrap().auth.allowed_users,
             crate::auth::AllowedUsers::Anyone
+        );
+    }
+
+    /// Newcomer (1): the control plane takes no stock Daytona snapshot.
+    #[test]
+    fn daytona_needs_a_snapshot_named() {
+        let with = |snapshots: Option<&'static str>| {
+            move |name: &str| match name {
+                "DAYTONA_API_KEY" => Some("nanode-dummy-daytona".to_owned()),
+                "DAYTONA_SNAPSHOTS" => snapshots.map(str::to_owned),
+                _ => None,
+            }
+        };
+        for unset in [None, Some(""), Some("  ")] {
+            let err = daytona_config(with(unset)).unwrap_err().to_string();
+            assert!(err.contains("DAYTONA_SNAPSHOTS is not set"), "{err}");
+        }
+        let config = daytona_config(with(Some(r#"{"default": {"medium": "nanode-vm-1"}}"#))).expect("config");
+        assert_eq!(config.snapshot_for("default", "medium"), Some("nanode-vm-1"));
+        assert_eq!(config.snapshot_for("default", "small"), None);
+    }
+
+    /// Newcomer (8): a trailing slash on PUBLIC_BASE_URL is dropped where
+    /// it is read, so every address built from it is the same either way.
+    #[test]
+    fn a_trailing_slash_on_the_public_address_is_dropped() {
+        let with = |public: &'static str| {
+            move |name: &str| match name {
+                "PUBLIC_BASE_URL" => Some(public.to_owned()),
+                "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
+                "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                _ => None,
+            }
+        };
+        for (a, b) in [
+            ("https://nanode.example.test", "https://nanode.example.test/"),
+            ("https://example.test/nanode", "https://example.test/nanode/"),
+        ] {
+            let a = Config::from_lookup(with(a)).expect("config");
+            let b = Config::from_lookup(with(b)).expect("config");
+            assert_eq!(a.public_base_url, b.public_base_url);
+            assert_eq!(a.git_proxy_url(), b.git_proxy_url());
+            assert!(!a.git_proxy_url().contains("//v1"), "{}", a.git_proxy_url());
+        }
+    }
+
+    /// Newcomer (11): the URL parser's words are not passed through.
+    #[test]
+    fn a_value_that_is_not_a_url_is_said_plainly() {
+        let with = |link: &'static str| {
+            move |name: &str| match name {
+                "NANODE_APP_LINK_URL" => Some(link.to_owned()),
+                "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
+                "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                _ => None,
+            }
+        };
+        let err = Config::from_lookup(with("app.example.test/link")).unwrap_err();
+        assert_eq!(
+            err,
+            ConfigError::Invalid {
+                name: "NANODE_APP_LINK_URL",
+                why: "not a URL: it needs to start with a scheme, such as https:// or nanode://".to_owned(),
+            }
         );
     }
 

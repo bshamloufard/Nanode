@@ -5,14 +5,23 @@
 # terminal, sleep, a failing CI run that wakes the thread and gets a fix,
 # a video of a change, and what it all cost. It starts its own stack
 # (scripts/setup.sh), apart from any other on this computer, and stops it
-# at the end. Terminal escape sequences are removed from what it shows, and
-# credentials in URLs are replaced by <credential>.
+# at the end, or when it is stopped itself (Ctrl-C, SIGTERM or SIGHUP),
+# removing its files either way. Terminal escape sequences are removed
+# from what it shows, and credentials in URLs are replaced by <credential>.
 #
 # Usage: scripts/demo.sh > transcript.txt
+#        scripts/demo.sh --help
 # Environment: NANODE_DEV_PORT (default: the first free port from 8200),
 #   NANODE_DEMO_VIDEO_OUT (a path to copy the agent's video to).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+if [ $# -gt 0 ]; then
+  case "$1" in
+    -h | --help) awk 'NR > 1 && /^set -euo/ { exit } NR > 1' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown argument: $1 (scripts/demo.sh takes none; see scripts/demo.sh --help)" >&2; exit 2 ;;
+  esac
+fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/nanode-demo.XXXXXX")"
 # The stack's run directory is short: the daemons' sockets live under it.
@@ -54,7 +63,7 @@ thread_id() { nanode threads | grep -w "$1" | grep -oE '[0-9a-f-]{36}' | head -1
 # ---- The stack ----------------------------------------------------------
 
 stop() {
-  trap '' INT TERM
+  trap '' INT TERM HUP
   if [ -n "${group:-}" ] && kill -0 -- "-$group" 2>/dev/null; then
     kill -INT -- "-$group" 2>/dev/null || true
     for _ in $(seq 1 60); do kill -0 -- "-$group" 2>/dev/null || break; sleep 1; done
@@ -63,7 +72,9 @@ stop() {
   rm -rf "$WORK" "$NANODE_DEV_RUN"
 }
 trap stop EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 cat <<EOF
 Nanode demo on the fake stack: the nanode command-line client stands in for
