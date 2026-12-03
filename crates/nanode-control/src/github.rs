@@ -5,6 +5,10 @@
 //! - Installation tokens: one per repository, scoped to that repository with
 //!   `contents: write` and `pull_requests: write`, cached until five minutes
 //!   before they expire, dropped and fetched again on a 401.
+//! - The token request never asks for the `workflows` permission, even when
+//!   the App holds it. Without it GitHub refuses any push that adds or
+//!   changes a file under `.github/workflows`, so an agent cannot make CI
+//!   run code of its choosing with the repository's secrets.
 //! - Default branches: cached for five minutes.
 //! - Pull requests: opening one that already exists for the same head and
 //!   base returns the existing one.
@@ -282,6 +286,7 @@ impl Inner {
             .installation_id(repo)
             .await?
             .ok_or(GitHubError::NotAccessible)?;
+        // Exactly these two; never `workflows` (module docs).
         let body = json!({
             "repositories": [repo.name],
             "permissions": { "contents": "write", "pull_requests": "write" },

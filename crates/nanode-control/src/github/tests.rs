@@ -361,6 +361,12 @@ async fn jwt_verifies_and_tokens_are_scoped_and_cached() {
             f.mint_bodies[0],
             json!({"repositories": ["web"], "permissions": {"contents": "write", "pull_requests": "write"}})
         );
+        // Without `workflows`, GitHub refuses pushes that change CI.
+        assert!(
+            f.mint_bodies
+                .iter()
+                .all(|b| b["permissions"].get("workflows").is_none())
+        );
         assert!(f.log.iter().all(|(_, _, versioned)| *versioned), "{:?}", f.log);
         drop(f);
         // The public key is the one the JWT verified with.
