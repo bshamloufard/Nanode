@@ -1,6 +1,8 @@
 //! What the desktop needs on the machine, looked for once when the daemon
 //! starts. With anything missing the daemon has no desktop: `hello` does
 //! not list the capability and `desktop.*` answers `desktop_unavailable`.
+//! That includes `ffmpeg`: the desktop's screenshots and recordings need
+//! it.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -49,9 +51,19 @@ pub struct Setup {
 impl Setup {
     /// Looks for everything. The error names what is missing.
     pub fn find(exe: &Path, home: PathBuf, run_dir: PathBuf) -> Result<Self, String> {
+        Self::find_with(exe, home, run_dir, find_program)
+    }
+
+    /// [`Setup::find`], with programs looked up by `lookup`.
+    fn find_with(
+        exe: &Path,
+        home: PathBuf,
+        run_dir: PathBuf,
+        lookup: impl Fn(&str) -> Option<PathBuf>,
+    ) -> Result<Self, String> {
         let mut missing = Vec::new();
         let mut program = |name: &str| {
-            find_program(name).unwrap_or_else(|| {
+            lookup(name).unwrap_or_else(|| {
                 missing.push(name.to_owned());
                 PathBuf::new()
             })
@@ -61,6 +73,8 @@ impl Setup {
         let x11vnc = program("x11vnc");
         let xdotool = program("xdotool");
         let xprop = program("xprop");
+        // Only looked for: the screen tools run it by name.
+        program("ffmpeg");
         let novnc = NOVNC_DIRS
             .iter()
             .map(PathBuf::from)
@@ -105,7 +119,7 @@ impl Setup {
 }
 
 /// The first executable `name` in [`SYSTEM_PATH`].
-fn find_program(name: &str) -> Option<PathBuf> {
+pub fn find_program(name: &str) -> Option<PathBuf> {
     SYSTEM_PATH
         .iter()
         .map(|dir| Path::new(dir).join(name))
@@ -130,6 +144,19 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("no-such-nanoded"), "{err}");
+    }
+
+    /// Screenshots and recordings need `ffmpeg`: a machine without it has
+    /// no desktop.
+    #[test]
+    fn ffmpeg_is_needed() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let exe = std::env::current_exe().expect("exe");
+        let err = Setup::find_with(&exe, dir.path().to_owned(), dir.path().to_owned(), |name| {
+            (name != "ffmpeg").then(|| PathBuf::from("/bin/true"))
+        })
+        .unwrap_err();
+        assert!(err.contains("ffmpeg"), "{err}");
     }
 
     #[test]

@@ -11,22 +11,41 @@
 //! its remote-control commands `viewonly` and `noviewonly` (x11vnc
 //! `-remote`, sent over the display's `X11VNC_REMOTE` property), which
 //! apply to viewers already connected without dropping them.
+//!
+//! The web port is a loopback socket the daemon binds once per session and
+//! hands to every bridge process it starts, as its standard input. So the
+//! port the daemon reports is the one it bound (nothing a process prints
+//! decides it), and it stays the same when the bridge, or the whole set,
+//! is started again: a live view keeps working across a restart. The
+//! bridge's path ([`bridge`](super::bridge)) is made once per session too.
+//!
+//! A restart tries the display number and the VNC port it had, and takes
+//! free ones when another program took them meanwhile (on the local
+//! provider every machine shares the host's ports and displays).
+//!
+//! A stop, or [`Session::kill_now`], is seen at every step, also while a
+//! part or the whole set is being started again: what was started for it
+//! is ended at once.
 
 use std::collections::VecDeque;
+use std::net::Ipv4Addr;
+use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nanode_proto::{ControlHolder, Secret};
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use rand::TryRng;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, watch};
 
 use super::Screen;
+use super::bridge::{PASSWORD_VAR, READY_LINE, WEB_PATH_VAR};
 use super::setup::{CHILD_PATH, Setup};
 use crate::users::Runner;
 
@@ -47,8 +66,12 @@ const FIRST_VNC_PORT: &str = "5900";
 const PASSWORD_CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
 const PASSWORD_LEN: usize = 8;
 
-/// The variable that carries the password to x11vnc.
-const PASSWORD_VAR: &str = "NANODE_VNC_PASSWORD";
+/// Random bytes in the web path's segment, from the operating system's
+/// random source: 160 bits, written as 40 lowercase hexadecimal digits.
+const WEB_PATH_BYTES: usize = 20;
+
+/// Why a start ended early: a stop was asked for.
+pub const STOPPED: &str = "the desktop was stopped while it was starting";
 
 /// Called once if the desktop gives up (a part keeps exiting), with the
 /// reason. Not called for a stop that was asked for.
@@ -79,7 +102,13 @@ struct Ctx {
     runner: Runner,
     setup: Arc<Setup>,
     password: Secret,
+    /// `/`, a random segment, `/`: the only path the bridge serves under.
+    web_path: Secret,
     size: (u32, u32),
+    /// The bridge's listening socket, bound by the daemon for the whole
+    /// session; each bridge process gets a copy as its standard input.
+    web: std::net::TcpListener,
+    web_port: u16,
 }
 
 /// A running desktop. Cheap to clone; all clones are one session.
@@ -90,53 +119,65 @@ pub struct Session {
 
 struct Shared {
     ctx: Arc<Ctx>,
-    screen: Screen,
-    web_port: u16,
+    /// The screen now; its display changes when the display server had to
+    /// take another one on a restart.
+    screen: Mutex<Screen>,
     /// The group now; it changes when the display server is restarted.
     pgid: AtomicI32,
     /// The VNC server's pid now.
     vnc_pid: AtomicI32,
-    stop: watch::Sender<bool>,
+    stop: Arc<watch::Sender<bool>>,
     done: watch::Receiver<bool>,
     holder: watch::Sender<ControlHolder>,
 }
 
 impl Session {
-    /// Starts every part and returns once all are ready.
+    /// Starts every part and returns once all are ready. Setting `stop`
+    /// ends the start at once (with [`STOPPED`]) and, later, the session.
     pub async fn start(
         runner: Runner,
         setup: Arc<Setup>,
         size: (u32, u32),
         holder: ControlHolder,
         on_end: OnEnd,
+        stop: Arc<watch::Sender<bool>>,
     ) -> Result<Self, String> {
+        let web = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|e| format!("binding the web port: {e}"))?;
+        let web_port = web
+            .local_addr()
+            .map_err(|e| format!("reading the web port: {e}"))?
+            .port();
         let ctx = Arc::new(Ctx {
             runner,
             setup,
             password: Secret::new(new_password()),
+            web_path: Secret::new(new_web_path()?),
             size,
+            web,
+            web_port,
         });
-        let stack = Stack::start(&ctx, None, None, None, view_only(&holder)).await?;
-        record(&ctx, stack.pgid);
-        tracing::info!(
-            display = stack.display,
-            web_port = stack.web_port,
-            "desktop started"
-        );
-        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut stop_rx = stop.subscribe();
+        let stack = match Stack::start(&ctx, None, None, view_only(&holder), &mut stop_rx).await {
+            Ok(stack) => stack,
+            Err(e) => {
+                let _ = std::fs::remove_file(ctx.setup.pid_file());
+                return Err(e);
+            }
+        };
+        tracing::info!(display = stack.display, web_port, "desktop started");
         let (done_tx, done_rx) = watch::channel(false);
         let (holder_tx, holder_rx) = watch::channel(holder);
         let shared = Arc::new(Shared {
-            ctx,
-            screen: Screen {
+            screen: Mutex::new(Screen {
                 display: format!(":{}", stack.display),
                 width: size.0,
                 height: size.1,
-            },
-            web_port: stack.web_port,
+            }),
+            ctx,
             pgid: AtomicI32::new(stack.pgid),
             vnc_pid: AtomicI32::new(pid_of(&stack.vnc)),
-            stop: stop_tx,
+            stop,
             done: done_rx,
             holder: holder_tx,
         });
@@ -151,12 +192,22 @@ impl Session {
         Ok(Self { shared })
     }
 
-    pub fn screen(&self) -> &Screen {
-        &self.shared.screen
+    /// The screen now.
+    pub fn screen(&self) -> Screen {
+        self.shared
+            .screen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn web_port(&self) -> u16 {
-        self.shared.web_port
+        self.shared.ctx.web_port
+    }
+
+    /// `/`, this session's random segment, `/`.
+    pub fn web_path(&self) -> &Secret {
+        &self.shared.ctx.web_path
     }
 
     /// Lets viewers send input (`user`) or only watch (`agent`), without
@@ -165,9 +216,10 @@ impl Session {
     pub async fn set_holder(&self, holder: ControlHolder) {
         let want = view_only(&holder);
         self.shared.holder.send_replace(holder);
+        let display = self.screen().display;
         let mut last = String::new();
         for _ in 0..3 {
-            match set_view_only(&self.shared.ctx, &self.shared.screen.display, want).await {
+            match set_view_only(&self.shared.ctx, &display, want).await {
                 Ok(()) => return,
                 Err(e) => last = e,
             }
@@ -189,7 +241,8 @@ impl Session {
 
     /// Sends `SIGKILL` to the group at once, without waiting; the watching
     /// task then finishes the stop. For a pause, where the machine may be
-    /// frozen moments later.
+    /// frozen moments later. A set being started again sees the stop and
+    /// kills its own new group.
     pub fn kill_now(&self) {
         self.shared.stop.send_replace(true);
         let pgid = self.shared.pgid.load(Ordering::SeqCst);
@@ -204,7 +257,6 @@ struct Stack {
     display: u32,
     pgid: i32,
     vnc_port: u16,
-    web_port: u16,
     xvfb: Child,
     wm: Child,
     vnc: Child,
@@ -212,38 +264,73 @@ struct Stack {
 }
 
 impl Stack {
-    /// Starts every part. `None` lets each choose its display or port;
-    /// a restart passes the ones in use, so the screen and the web port
-    /// stay the same.
+    /// Starts every part. `display` and `vnc_port` are the ones a restart
+    /// had: they are tried first, and free ones are taken when that fails.
+    /// `None` lets each choose.
     async fn start(
         ctx: &Ctx,
         display: Option<u32>,
         vnc_port: Option<u16>,
-        web_port: Option<u16>,
         view_only: bool,
+        stop: &mut watch::Receiver<bool>,
     ) -> Result<Self, String> {
-        let (xvfb, display) = start_display(ctx, display).await?;
+        let Some(number) = display else {
+            return Self::start_on(ctx, None, vnc_port, view_only, stop).await;
+        };
+        match Self::start_on(ctx, Some(number), vnc_port, view_only, stop).await {
+            Err(e) if !*stop.borrow() => {
+                tracing::warn!(error = %e, display = number, "the desktop could not start on its display again; taking a free one");
+                Self::start_on(ctx, None, vnc_port, view_only, stop).await
+            }
+            other => other,
+        }
+    }
+
+    /// [`Stack::start`] on one display (`None`: a free one).
+    async fn start_on(
+        ctx: &Ctx,
+        display: Option<u32>,
+        vnc_port: Option<u16>,
+        view_only: bool,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Result<Self, String> {
+        if *stop.borrow() {
+            return Err(STOPPED.to_owned());
+        }
+        let mut xvfb = spawn_display(ctx, display)?;
         let pgid = pid_of(&xvfb);
+        // Recorded before it is ready: a daemon killed from here on leaves
+        // a group the next daemon can end.
+        record(ctx, pgid);
         let rest = async {
+            let display = display_ready(&mut xvfb).await?;
             let wm = start_window_manager(ctx, display, pgid).await?;
             let (vnc, vnc_port) = start_vnc(ctx, display, pgid, vnc_port, view_only).await?;
-            let (bridge, web_port) = start_bridge(ctx, pgid, vnc_port, web_port).await?;
-            Ok::<_, String>((wm, vnc, vnc_port, bridge, web_port))
-        }
-        .await;
+            let bridge = start_bridge(ctx, pgid, vnc_port).await?;
+            Ok::<_, String>((display, wm, vnc, vnc_port, bridge))
+        };
+        // A part being started when the stop comes is dropped, which kills
+        // it; the rest of the group goes below.
+        let rest = tokio::select! {
+            _ = stop.wait_for(|s| *s) => Err(STOPPED.to_owned()),
+            rest = rest => rest,
+        };
         match rest {
-            Ok((wm, vnc, vnc_port, bridge, web_port)) => Ok(Self {
+            Ok((display, wm, vnc, vnc_port, bridge)) => Ok(Self {
                 display,
                 pgid,
                 vnc_port,
-                web_port,
                 xvfb,
                 wm,
                 vnc,
                 bridge,
             }),
             Err(e) => {
-                end_group(pgid, &mut [xvfb]).await;
+                if *stop.borrow() {
+                    kill_group(pgid, &mut [xvfb]).await;
+                } else {
+                    end_group(pgid, &mut [xvfb]).await;
+                }
                 Err(e)
             }
         }
@@ -303,20 +390,39 @@ async fn supervise(
             .is_some_and(|s| matches!(s.xvfb.try_wait(), Ok(Some(_)) | Err(_)));
         let part = if display_gone { Part::Display } else { part };
         let wanted = view_only(&holder.borrow());
-        if let Err(e) = restart(&ctx, &mut current, part, wanted).await {
+        if let Err(e) = restart(&ctx, &mut current, part, wanted, &mut stop).await {
+            if *stop.borrow() {
+                break None;
+            }
             break Some(format!("{} could not be started again: {e}", part.name()));
         }
         let Some(stack) = current.as_mut() else {
             continue;
         };
+        let display = format!(":{}", stack.display);
         if part == Part::Display {
             shared.pgid.store(stack.pgid, Ordering::SeqCst);
-            record(&ctx, stack.pgid);
+            let moved = {
+                let mut screen = shared
+                    .screen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let moved = screen.display != display;
+                screen.display.clone_from(&display);
+                moved
+            };
+            if moved {
+                tracing::warn!(
+                    display = stack.display,
+                    "the desktop had to move to another display"
+                );
+                super::write_env_file(&ctx.setup.env_file(), Some(&display));
+            }
         }
         shared.vnc_pid.store(pid_of(&stack.vnc), Ordering::SeqCst);
         // Control may have changed hands while the VNC server was starting.
         let now = view_only(&holder.borrow());
-        if now != wanted && set_view_only(&ctx, &shared.screen.display, now).await.is_err() {
+        if now != wanted && set_view_only(&ctx, &display, now).await.is_err() {
             let _ = stack.vnc.start_kill();
         }
     };
@@ -336,33 +442,60 @@ async fn supervise(
 
 /// Starts one part again. The display server's clients went with it, so
 /// for it the whole set is ended and started again, on the same display
-/// and ports.
-async fn restart(ctx: &Ctx, current: &mut Option<Stack>, part: Part, view_only: bool) -> Result<(), String> {
+/// and VNC port while they are free. A VNC server that had to take another
+/// port gets a new bridge pointed at it; the web port never changes.
+/// Returns at once, with an error, when `stop` is set.
+async fn restart(
+    ctx: &Ctx,
+    current: &mut Option<Stack>,
+    part: Part,
+    view_only: bool,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<(), String> {
+    if part == Part::Display {
+        let Some(old) = current.take() else {
+            return Err("the desktop is gone".to_owned());
+        };
+        let (display, vnc_port) = (old.display, old.vnc_port);
+        old.end().await;
+        *current = Some(Stack::start(ctx, Some(display), Some(vnc_port), view_only, stop).await?);
+        return Ok(());
+    }
     let Some(stack) = current.as_mut() else {
         return Err("the desktop is gone".to_owned());
     };
-    match part {
-        Part::Display => {
-            let (display, vnc_port, web_port) = (stack.display, stack.vnc_port, stack.web_port);
-            if let Some(old) = current.take() {
-                old.end().await;
+    // A part dropped half-started is killed; the stack's group, which it
+    // is in, is ended by the caller.
+    let started = async {
+        match part {
+            Part::WindowManager => {
+                stack.wm = start_window_manager(ctx, stack.display, stack.pgid).await?;
             }
-            *current =
-                Some(Stack::start(ctx, Some(display), Some(vnc_port), Some(web_port), view_only).await?);
+            Part::Vnc => {
+                let (vnc, port) =
+                    start_vnc(ctx, stack.display, stack.pgid, Some(stack.vnc_port), view_only).await?;
+                stack.vnc = vnc;
+                if port != stack.vnc_port {
+                    tracing::warn!(
+                        port,
+                        "the VNC server took another port; starting the bridge again"
+                    );
+                    stack.vnc_port = port;
+                    let _ = stack.bridge.start_kill();
+                    let _ = stack.bridge.wait().await;
+                    stack.bridge = start_bridge(ctx, stack.pgid, port).await?;
+                }
+            }
+            Part::Bridge | Part::Display => {
+                stack.bridge = start_bridge(ctx, stack.pgid, stack.vnc_port).await?;
+            }
         }
-        Part::WindowManager => stack.wm = start_window_manager(ctx, stack.display, stack.pgid).await?,
-        Part::Vnc => {
-            stack.vnc = start_vnc(ctx, stack.display, stack.pgid, Some(stack.vnc_port), view_only)
-                .await?
-                .0;
-        }
-        Part::Bridge => {
-            stack.bridge = start_bridge(ctx, stack.pgid, stack.vnc_port, Some(stack.web_port))
-                .await?
-                .0;
-        }
+        Ok(())
+    };
+    tokio::select! {
+        _ = stop.wait_for(|s| *s) => Err(STOPPED.to_owned()),
+        result = started => result,
     }
-    Ok(())
 }
 
 /// Counts restarts: the delay before the next, or `None` when there have
@@ -399,6 +532,16 @@ fn new_password() -> String {
     (0..PASSWORD_LEN)
         .map(|_| char::from(PASSWORD_CHARS[rand::random_range(0..PASSWORD_CHARS.len())]))
         .collect()
+}
+
+/// `/`, [`WEB_PATH_BYTES`] from the operating system's random source in
+/// hexadecimal, `/`.
+fn new_web_path() -> Result<String, String> {
+    let mut bytes = [0u8; WEB_PATH_BYTES];
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|e| format!("no random bytes for the web path: {e}"))?;
+    Ok(format!("/{}/", hex::encode(bytes)))
 }
 
 fn pid_of(child: &Child) -> i32 {
@@ -481,9 +624,10 @@ async fn ready(child: &mut Child, part: Part, prefix: &'static str) -> Result<St
 }
 
 /// Xvfb, leading a new group. It writes its display number to standard
-/// output once it accepts clients (`-displayfd`); without a display
-/// number it takes the first free one.
-async fn start_display(ctx: &Ctx, display: Option<u32>) -> Result<(Child, u32), String> {
+/// output once it accepts clients (`-displayfd`, read by
+/// [`display_ready`]); without a display number it takes the first free
+/// one.
+fn spawn_display(ctx: &Ctx, display: Option<u32>) -> Result<Child, String> {
     let mut cmd = command(ctx, &ctx.setup.xvfb, None, 0);
     if let Some(display) = display {
         cmd.arg(format!(":{display}"));
@@ -493,12 +637,14 @@ async fn start_display(ctx: &Ctx, display: Option<u32>) -> Result<(Child, u32), 
         // No TCP; no reset when the last client leaves; no access control
         // beyond the local socket, which only this machine's users reach.
         .args(["-nolisten", "tcp", "-noreset", "-dpi", "96"]);
-    let mut child = spawn(&mut cmd, Part::Display)?;
-    let line = ready(&mut child, Part::Display, "").await?;
-    let number = line
-        .parse::<u32>()
-        .map_err(|_| format!("the display server gave no display number ({line:?})"))?;
-    Ok((child, number))
+    spawn(&mut cmd, Part::Display)
+}
+
+/// Waits until the display server accepts clients; its display number.
+async fn display_ready(xvfb: &mut Child) -> Result<u32, String> {
+    let line = ready(xvfb, Part::Display, "").await?;
+    line.parse::<u32>()
+        .map_err(|_| format!("the display server gave no display number ({line:?})"))
 }
 
 /// Openbox, waited for until it manages the screen: until then xdotool's
@@ -540,14 +686,36 @@ async fn start_window_manager(ctx: &Ctx, display: u32, pgid: i32) -> Result<Chil
     }
 }
 
-/// x11vnc on loopback. It prints `PORT=<port>` once it listens.
+/// x11vnc on loopback, on `port` when it is free, else on a free one from
+/// 5900 up. x11vnc exits at once when it cannot listen on the port asked
+/// for (seen with 0.9.16).
+async fn start_vnc(
+    ctx: &Ctx,
+    display: u32,
+    pgid: i32,
+    port: Option<u16>,
+    view_only: bool,
+) -> Result<(Child, u16), String> {
+    if let Some(port) = port {
+        match start_vnc_on(ctx, display, pgid, Some(port), view_only).await {
+            Ok(started) => return Ok(started),
+            Err(e) => {
+                tracing::warn!(error = %e, port, "the VNC server could not have its port again; taking a free one");
+            }
+        }
+    }
+    start_vnc_on(ctx, display, pgid, None, view_only).await
+}
+
+/// x11vnc on loopback. It prints `PORT=<port>` once it listens. The port
+/// goes only to the bridge, never to the control plane.
 ///
 /// The password reaches it in its environment, which only its own user
 /// and root can read, never in an argument (any user can read those) or a
 /// file. x11vnc runs the `-passwdfile cmd:` command again for every new
 /// viewer and exits if it prints nothing, so the command reads that
 /// variable rather than standard input.
-async fn start_vnc(
+async fn start_vnc_on(
     ctx: &Ctx,
     display: u32,
     pgid: i32,
@@ -589,44 +757,27 @@ async fn start_vnc(
     Ok((child, port))
 }
 
-/// `nanoded desktop-bridge` on loopback; prints `PORT=<port>`.
-async fn start_bridge(
-    ctx: &Ctx,
-    pgid: i32,
-    vnc_port: u16,
-    port: Option<u16>,
-) -> Result<(Child, u16), String> {
+/// `nanoded desktop-bridge` on the session's web socket, given as its
+/// standard input; the password and the path reach it in its environment,
+/// as the password reaches x11vnc. It prints [`READY_LINE`] once it
+/// serves.
+async fn start_bridge(ctx: &Ctx, pgid: i32, vnc_port: u16) -> Result<Child, String> {
+    let socket = ctx
+        .web
+        .try_clone()
+        .map_err(|e| format!("passing the web port on: {e}"))?;
     let mut cmd = command(ctx, &ctx.setup.bridge, None, pgid);
     cmd.arg("desktop-bridge")
-        .arg("--port")
-        .arg(port.unwrap_or(0).to_string())
         .arg("--vnc-port")
         .arg(vnc_port.to_string())
         .arg("--web")
         .arg(&ctx.setup.novnc)
-        .stdin(Stdio::piped());
+        .env(PASSWORD_VAR, ctx.password.expose())
+        .env(WEB_PATH_VAR, ctx.web_path.expose())
+        .stdin(Stdio::from(OwnedFd::from(socket)));
     let mut child = spawn(&mut cmd, Part::Bridge)?;
-    give_password(&mut child, ctx).await?;
-    let line = ready(&mut child, Part::Bridge, "PORT=").await?;
-    let port = line
-        .parse::<u16>()
-        .map_err(|_| format!("the web bridge gave no port ({line:?})"))?;
-    Ok((child, port))
-}
-
-/// Writes the password and a newline to the child's standard input and
-/// closes it.
-async fn give_password(child: &mut Child, ctx: &Ctx) -> Result<(), String> {
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "no standard input to pass the password on".to_owned())?;
-    let line = format!("{}\n", ctx.password.expose());
-    stdin
-        .write_all(line.as_bytes())
-        .await
-        .map_err(|e| format!("passing the password: {e}"))?;
-    Ok(())
+    ready(&mut child, Part::Bridge, READY_LINE).await?;
+    Ok(child)
 }
 
 /// Switches viewers' input off (`view_only`) or on, with x11vnc's remote
@@ -683,16 +834,21 @@ async fn end_group(pgid: i32, children: &mut [Child]) {
         }
     };
     if tokio::time::timeout(STOP_GRACE, all_exited).await.is_err() {
-        if pgid > 1 {
-            let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
-        }
-        for child in children.iter_mut() {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-        }
+        kill_group(pgid, children).await;
     } else if pgid > 1 {
         // Anything a part started and left in the group.
         let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+    }
+}
+
+/// Ends a group at once with `SIGKILL`, then reaps the children given.
+async fn kill_group(pgid: i32, children: &mut [Child]) {
+    if pgid > 1 {
+        let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+    }
+    for child in children.iter_mut() {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
     }
 }
 
@@ -714,5 +870,21 @@ mod tests {
         assert_eq!(a.len(), PASSWORD_LEN);
         assert!(a.bytes().all(|b| PASSWORD_CHARS.contains(&b)));
         assert_ne!(a, new_password());
+    }
+
+    #[test]
+    fn web_paths_are_one_long_random_segment() {
+        let a = new_web_path().expect("random");
+        assert_eq!(a.len(), 2 + 2 * WEB_PATH_BYTES);
+        let segment = a
+            .strip_prefix('/')
+            .and_then(|a| a.strip_suffix('/'))
+            .expect("slashes");
+        assert!(
+            segment
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        assert_ne!(a, new_web_path().expect("random"));
     }
 }

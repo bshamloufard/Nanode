@@ -27,7 +27,9 @@ use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
 /// Programs the tests need beyond the daemon's.
-const PROGRAMS: [&str; 7] = ["Xvfb", "openbox", "x11vnc", "xdotool", "xprop", "xdpyinfo", "xev"];
+const PROGRAMS: [&str; 8] = [
+    "Xvfb", "openbox", "x11vnc", "xdotool", "xprop", "ffmpeg", "xdpyinfo", "xev",
+];
 
 /// Why the tests cannot run here, if they cannot.
 fn missing() -> Option<String> {
@@ -58,12 +60,35 @@ macro_rules! skip_without_programs {
     };
 }
 
-/// The agent user when the tests run as root.
+/// The agent user when the tests run as root and that user can run the
+/// daemon's binary. The daemon runs its own binary as the agent user (the
+/// web bridge); where that user cannot reach the build directory, the
+/// tests run without switching users rather than fail, and say so.
 fn agent_uid() -> Option<u32> {
-    if !nix::unistd::Uid::effective().is_root() {
-        return None;
-    }
-    User::from_name("nobody").ok().flatten().map(|u| u.uid.as_raw())
+    static UID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *UID.get_or_init(|| {
+        if !nix::unistd::Uid::effective().is_root() {
+            return None;
+        }
+        let uid = User::from_name("nobody").ok().flatten()?.uid.as_raw();
+        let bin = env!("CARGO_BIN_EXE_nanoded");
+        let runs = std::process::Command::new("/usr/bin/setpriv")
+            .arg(format!("--reuid={uid}"))
+            .arg(format!("--regid={uid}"))
+            .args(["--clear-groups", "--", bin, "--help"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !runs {
+            eprintln!(
+                "NOTE: the agent user `nobody` cannot run {bin} (a directory above it is closed to \
+                 other users); the desktop tests run without switching users"
+            );
+            return None;
+        }
+        Some(uid)
+    })
 }
 
 /// A control plane and a daemon with no harness: only the desktop is used.
@@ -290,10 +315,11 @@ struct Viewer {
 impl Viewer {
     /// Connects and completes the RFB opening; returns the screen size from
     /// `ServerInit`.
-    async fn connect(web_port: u16) -> (Self, (u16, u16)) {
-        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{web_port}/websockify"))
-            .await
-            .expect("websocket");
+    async fn connect(web_port: u16, web_path: &str) -> (Self, (u16, u16)) {
+        let (ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{web_port}{web_path}websockify"))
+                .await
+                .expect("websocket");
         let mut viewer = Self { ws, buf: Vec::new() };
         assert_eq!(viewer.read(12).await, b"RFB 003.008\n");
         viewer.send(b"RFB 003.008\n").await;
@@ -360,9 +386,10 @@ async fn until(what: &str, mut f: impl FnMut() -> bool) {
 }
 
 /// A viewer, once the desktop takes one again after a restart.
-async fn reconnect(web_port: u16) -> Viewer {
+async fn reconnect(web_port: u16, web_path: &str) -> Viewer {
     for _ in 0..100 {
-        let attempt = tokio::spawn(async move { Viewer::connect(web_port).await });
+        let web_path = web_path.to_owned();
+        let attempt = tokio::spawn(async move { Viewer::connect(web_port, &web_path).await });
         if let Ok(Ok((viewer, _))) = tokio::time::timeout(Duration::from_secs(5), attempt).await {
             return viewer;
         }
@@ -375,10 +402,19 @@ async fn reconnect(web_port: u16) -> Viewer {
 async fn the_desktop_starts_once_on_loopback_as_the_agent_and_stops_clean() {
     skip_without_programs!("the_desktop_starts_once_on_loopback_as_the_agent_and_stops_clean");
     let (cp, sb, mut daemon) = start().await;
-    assert!(
-        cp.hellos()[0].capabilities.contains(&Capability::Desktop),
-        "hello lists the desktop"
+    assert_eq!(
+        cp.hellos()[0].capabilities,
+        [Capability::Desktop, Capability::Record],
+        "hello lists the desktop and the recorder"
     );
+    // The user cannot take control of a desktop that does not run.
+    let refused = cp
+        .wait_response(cp.request(ControlCall::DesktopControl(DesktopControlParams {
+            holder: ControlHolder::User,
+        })))
+        .await;
+    assert!(!refused.ok);
+    assert_eq!(refused.error.expect("error").code.as_str(), "desktop_unavailable");
     // Nothing runs before something asks.
     assert_eq!(group(&sb), None, "a desktop runs before anything asked for one");
     let env_file = sb.home.join("run/desktop.env");
@@ -442,16 +478,41 @@ async fn the_desktop_starts_once_on_loopback_as_the_agent_and_stops_clean() {
     assert_eq!(types, [2], "the VNC server must offer VNC authentication only");
     drop(raw);
 
-    // The page and an RFB session through the bridge.
-    let client = reqwest::Client::builder().no_proxy().build().expect("client");
-    let page = client
-        .get(format!("http://127.0.0.1:{}/vnc.html", started.web_port))
-        .send()
-        .await
-        .expect("vnc.html");
+    // The page and an RFB session through the bridge, under the path made
+    // for this start only.
+    let path = started.web_path.clone();
+    let segment = path
+        .strip_prefix('/')
+        .and_then(|p| p.strip_suffix('/'))
+        .expect("web_path is /segment/");
+    assert!(segment.len() >= 32 && !segment.contains('/'), "a short path");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client");
+    let get = |p: String| {
+        client
+            .get(format!("http://127.0.0.1:{}{p}", started.web_port))
+            .send()
+    };
+    let page = get(format!("{path}vnc.html")).await.expect("vnc.html");
     assert_eq!(page.status(), 200);
     assert!(page.text().await.expect("body").contains("noVNC"));
-    let (mut viewer, size) = Viewer::connect(started.web_port).await;
+    let script = get(format!("{path}app/ui.js")).await.expect("ui.js");
+    assert_eq!(script.status(), 200);
+    let mut other = segment.to_owned();
+    let last = other.pop();
+    other.push(if last == Some('0') { '1' } else { '0' });
+    for wrong in [
+        "/".to_owned(),
+        "/vnc.html".to_owned(),
+        "/websockify".to_owned(),
+        format!("/{other}/vnc.html"),
+    ] {
+        assert_eq!(get(wrong.clone()).await.expect("get").status(), 404, "{wrong}");
+    }
+    let (mut viewer, size) = Viewer::connect(started.web_port, &path).await;
     assert_eq!(size, (1024, 768));
     assert!(viewer.alive().await);
 
@@ -475,7 +536,7 @@ async fn the_desktop_starts_once_on_loopback_as_the_agent_and_stops_clean() {
         members(pgid).iter().any(|m| m.2 == "x11vnc" && m.0 != vnc_pid)
     })
     .await;
-    let mut back = reconnect(started.web_port).await;
+    let mut back = reconnect(started.web_port, &started.web_path).await;
     assert!(back.alive().await);
     drop(back);
     drop(viewer);
@@ -535,7 +596,7 @@ async fn a_viewer_types_only_while_the_user_holds_control() {
     })
     .await;
 
-    let (mut viewer, _) = Viewer::connect(started.web_port).await;
+    let (mut viewer, _) = Viewer::connect(started.web_port, &started.web_path).await;
     viewer.key(0x61).await; // a
     // Held by the agent: the key is dropped. Give it time to arrive.
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -588,7 +649,30 @@ async fn a_pause_or_a_shutdown_leaves_no_desktop() {
     assert!(members(pgid).is_empty(), "{:?}", members(pgid));
     assert_eq!(left_on_display(&started.display, &ours), Vec::<i32>::new());
 
+    // Until the machine runs again, nothing starts a desktop: not the
+    // control plane, not a tool.
+    let refused = cp
+        .wait_response(cp.request(ControlCall::DesktopStart(DesktopStart {
+            width: None,
+            height: None,
+        })))
+        .await;
+    assert!(!refused.ok);
+    assert_eq!(refused.error.expect("error").code.as_str(), "internal");
+    let tool = common::local_call(&sb.socket(), "screen.screenshot", serde_json::json!({})).await;
+    assert_eq!(tool["ok"], false, "{tool}");
+    assert_eq!(group(&sb), None, "a desktop started while the machine pauses");
+    // Resumed, the daemon says hello again, and the desktop starts, under
+    // a new path.
+    let connections = cp.connections();
+    cp.close(1001);
+    cp.wait("a hello after the resume", |cp| {
+        (cp.hellos().len() > connections).then_some(())
+    })
+    .await;
+    let first_path = started.web_path.clone();
     let started = desktop_start(&cp, None).await;
+    assert_ne!(started.web_path, first_path, "a new start keeps the old path");
     let pgid = group(&sb).expect("group");
     assert!(!members(pgid).is_empty());
     let ours = on_display(&started.display);
@@ -694,7 +778,15 @@ async fn the_desktop_outlives_its_display_server_but_not_its_daemon() {
     until("a new group", || group(&sb).is_some_and(|g| g != pgid)).await;
     let pgid = group(&sb).expect("group");
     until("the whole set to be back", || members(pgid).len() >= 4).await;
-    let mut viewer = reconnect(started.web_port).await;
+    // The same web port and path: a live view keeps working. The display is
+    // the same unless another program took it meanwhile.
+    let again = desktop_start(&cp, None).await;
+    assert_eq!(
+        (again.web_port, &again.web_path),
+        (started.web_port, &started.web_path)
+    );
+    let started = again;
+    let mut viewer = reconnect(started.web_port, &started.web_path).await;
     assert!(viewer.alive().await);
     let out = as_agent("xdpyinfo", &started.display)
         .output()

@@ -1,43 +1,68 @@
 //! `nanoded desktop-bridge`: the desktop's web port. Run by the daemon as
-//! the agent user, it listens on loopback only and serves
+//! the agent user, it serves, under one path made at random for each start
+//! of the desktop (`web_path`: `/`, one segment, `/`),
 //!
-//! - noVNC's pages from the noVNC directory (`/vnc.html` and what it loads),
-//! - RFB over WebSocket at `/websockify`, relayed to the VNC server on
-//!   loopback.
+//! - noVNC's pages from the noVNC directory (`{web_path}vnc.html` and what
+//!   it loads, by relative URLs),
+//! - RFB over WebSocket at `{web_path}websockify`, relayed to the VNC
+//!   server on loopback,
+//!
+//! and answers every other path, `/` included, with the same 404.
+//!
+//! # The URL is the credential
+//!
+//! The path is the bridge's own credential, as the provider's signed URL is
+//! the provider's: a page that does not have the URL cannot reach the
+//! desktop, whatever its origin and whatever name it used to reach the
+//! port (DNS rebinding included). So the bridge does not look at `Origin`
+//! or `Host`: a rule on them depends on which headers a provider's proxy
+//! forwards, and could lock every viewer out. The path is compared without
+//! an early exit, never logged, and stays the same while the desktop runs
+//! (a restart of the bridge keeps it); a new start of the desktop makes a
+//! new one. It reaches the bridge in its environment ([`WEB_PATH_VAR`]),
+//! which only the agent user and root can read; the agent owns the desktop
+//! anyway.
 //!
 //! The VNC server asks for a password that is new each time the desktop
-//! starts; the bridge reads it from its standard input and answers the VNC
-//! server's challenge itself ([`super::rfb`]). Viewers are offered no
-//! authentication: they reach the bridge only through the provider's
-//! signed URL, which is the credential, so the page never needs the
-//! password and it never leaves the machine.
+//! starts; the bridge reads it from its environment ([`PASSWORD_VAR`]) and
+//! answers the VNC server's challenge itself ([`super::rfb`]). Viewers are
+//! offered no authentication, so the page never needs the password.
 //!
-//! A web page open in the sandbox's own browser can reach loopback too, so
-//! `/websockify` refuses a browser whose page came from anywhere but the
-//! bridge itself ([`viewer_allowed`]). A client that sends no `Origin` is
-//! not a page and is let in: it runs on the machine, and anything that runs
-//! there as the agent can drive the display directly anyway.
-//!
-//! Once listening it prints `PORT=<port>` on standard output.
+//! The listening socket is the daemon's: it binds it on loopback once per
+//! desktop and gives it to the bridge as standard input, so the port it
+//! reports is the one it bound, and it outlives a restart of the bridge.
+//! Once it serves, the bridge prints [`READY_LINE`] on standard output.
 
-use std::io::{BufRead, Read, Write};
+use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::os::fd::AsFd;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{FromRequestParts, Request, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
+use http::{HeaderValue, Method, StatusCode, header};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// The longest password line read from standard input.
+/// The variable that carries the VNC password, to x11vnc and the bridge.
+pub const PASSWORD_VAR: &str = "NANODE_VNC_PASSWORD";
+
+/// The variable that carries `web_path` to the bridge.
+pub const WEB_PATH_VAR: &str = "NANODE_WEB_PATH";
+
+/// What the bridge prints once it serves.
+pub const READY_LINE: &str = "READY";
+
+/// The longest password taken.
 const MAX_PASSWORD: usize = 64;
+
+/// The shortest path segment taken: 22 URL-safe characters hold 128 bits.
+const MIN_SEGMENT: usize = 22;
 
 /// The largest file served. noVNC's biggest is well under this.
 const MAX_FILE: u64 = 4 * 1024 * 1024;
@@ -46,32 +71,69 @@ const MAX_FILE: u64 = 4 * 1024 * 1024;
 /// are small; a clipboard paste is the largest.
 const MAX_MESSAGE: usize = 1024 * 1024;
 
-/// Where `/` sends a browser: the viewer, connecting at once and scaled
-/// to the window.
-const INDEX_REDIRECT: &str = "vnc.html?autoconnect=true&resize=scale";
+/// The body of every 404, whatever was asked.
+const NOT_FOUND_BODY: &str = "not found\n";
 
 struct Bridge {
     vnc: SocketAddr,
     web: PathBuf,
     password: Vec<u8>,
+    /// The random segment of `web_path`, without its slashes.
+    segment: Vec<u8>,
+}
+
+impl Bridge {
+    /// What a request path names below `web_path`, or `None` when it is
+    /// not below it. The segment is compared in full whatever it holds.
+    fn below<'a>(&self, path: &'a str) -> Option<&'a str> {
+        let rest = path.strip_prefix('/')?;
+        let (segment, rest, slash) = match rest.split_once('/') {
+            Some((segment, rest)) => (segment, rest, true),
+            None => (rest, "", false),
+        };
+        let same = same_secret(segment.as_bytes(), &self.segment);
+        (same && slash).then_some(rest)
+    }
+}
+
+/// Whether `given` equals `secret`, in a time that depends only on the
+/// secret's length.
+fn same_secret(given: &[u8], secret: &[u8]) -> bool {
+    let mut diff = u8::from(given.len() != secret.len());
+    for (i, s) in secret.iter().enumerate() {
+        diff |= given.get(i).copied().unwrap_or(0) ^ s;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// The segment of a `web_path` (`/`, one segment of at least
+/// [`MIN_SEGMENT`] URL-safe characters, `/`), or `None`.
+fn segment_of(web_path: &str) -> Option<Vec<u8>> {
+    let segment = web_path.strip_prefix('/')?.strip_suffix('/')?;
+    let url_safe = segment
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    (segment.len() >= MIN_SEGMENT && url_safe).then(|| segment.as_bytes().to_vec())
 }
 
 /// Runs the bridge until it is killed.
-pub fn command(port: u16, vnc_port: u16, web: PathBuf) -> ExitCode {
-    let mut line = String::new();
-    if let Err(e) = std::io::stdin()
-        .lock()
-        .take(MAX_PASSWORD as u64)
-        .read_line(&mut line)
-    {
-        eprintln!("nanoded desktop-bridge: reading the password: {e}");
+pub fn command(vnc_port: u16, web: PathBuf) -> ExitCode {
+    let password = std::env::var(PASSWORD_VAR).unwrap_or_default();
+    if password.is_empty() || password.len() > MAX_PASSWORD {
+        eprintln!("nanoded desktop-bridge: no password in {PASSWORD_VAR}");
         return ExitCode::FAILURE;
     }
-    let password = line.trim_end_matches(['\r', '\n']).as_bytes().to_vec();
-    if password.is_empty() {
-        eprintln!("nanoded desktop-bridge: no password on standard input");
+    let Some(segment) = std::env::var(WEB_PATH_VAR).ok().and_then(|p| segment_of(&p)) else {
+        eprintln!("nanoded desktop-bridge: no valid path in {WEB_PATH_VAR}");
         return ExitCode::FAILURE;
-    }
+    };
+    let listener = match listener_from_stdin() {
+        Ok(listener) => listener,
+        Err(e) => {
+            eprintln!("nanoded desktop-bridge: standard input is not the web port's socket: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(runtime) => runtime,
         Err(e) => {
@@ -82,9 +144,10 @@ pub fn command(port: u16, vnc_port: u16, web: PathBuf) -> ExitCode {
     let bridge = Bridge {
         vnc: SocketAddr::from((Ipv4Addr::LOCALHOST, vnc_port)),
         web,
-        password,
+        password: password.into_bytes(),
+        segment,
     };
-    match runtime.block_on(serve(port, bridge)) {
+    match runtime.block_on(serve(listener, bridge)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("nanoded desktop-bridge: {e}");
@@ -93,29 +156,55 @@ pub fn command(port: u16, vnc_port: u16, web: PathBuf) -> ExitCode {
     }
 }
 
-async fn serve(port: u16, bridge: Bridge) -> std::io::Result<()> {
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
-    let port = listener.local_addr()?.port();
+/// The listening loopback socket the daemon gave as standard input.
+fn listener_from_stdin() -> std::io::Result<std::net::TcpListener> {
+    let fd = std::io::stdin().as_fd().try_clone_to_owned()?;
+    let listener = std::net::TcpListener::from(fd);
+    let addr = listener.local_addr()?;
+    if !addr.ip().is_loopback() {
+        return Err(std::io::Error::other(format!(
+            "it is bound to {addr}, not loopback"
+        )));
+    }
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+async fn serve(listener: std::net::TcpListener, bridge: Bridge) -> std::io::Result<()> {
+    let listener = tokio::net::TcpListener::from_std(listener)?;
     let app = router(Arc::new(bridge));
     {
         let mut out = std::io::stdout().lock();
-        writeln!(out, "PORT={port}")?;
+        writeln!(out, "{READY_LINE}")?;
         out.flush()?;
     }
     axum::serve(listener, app).await
 }
 
 fn router(bridge: Arc<Bridge>) -> Router {
-    Router::new()
-        .route("/websockify", get(websockify))
-        .fallback(get(page))
-        .with_state(bridge)
+    Router::new().fallback(handle).with_state(bridge)
 }
 
-async fn websockify(State(bridge): State<Arc<Bridge>>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
-    if !viewer_allowed(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
+/// Every request: a page or the viewer's WebSocket below `web_path`, `GET`
+/// and `HEAD` only; anything else is not found.
+async fn handle(State(bridge): State<Arc<Bridge>>, request: Request) -> Response {
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        return not_found();
     }
+    let Some(rest) = bridge.below(request.uri().path()) else {
+        return not_found();
+    };
+    if rest == "websockify" {
+        let (mut parts, _) = request.into_parts();
+        return match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+            Ok(ws) => websockify(bridge, ws),
+            Err(rejection) => rejection.into_response(),
+        };
+    }
+    page(&bridge, rest).await
+}
+
+fn websockify(bridge: Arc<Bridge>, ws: WebSocketUpgrade) -> Response {
     ws.protocols(["binary"])
         .max_message_size(MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
@@ -123,53 +212,6 @@ async fn websockify(State(bridge): State<Arc<Bridge>>, headers: HeaderMap, ws: W
                 eprintln!("nanoded desktop-bridge: a viewer's connection ended: {e}");
             }
         })
-}
-
-/// Whether a WebSocket request may become a viewer. Browsers always send
-/// `Origin` on a WebSocket and a page cannot change it; noVNC served by
-/// this bridge sends its own address, which is the `Host` it asked for, or
-/// the `X-Forwarded-Host` a proxy in front (the provider's preview) passes
-/// on. A page from any other origin (another loopback port, a site on the
-/// internet, a sandboxed frame's `null`) is refused. With no `Origin` the
-/// client is not a page.
-pub fn viewer_allowed(headers: &HeaderMap) -> bool {
-    let Some(origin) = headers.get(header::ORIGIN) else {
-        return true;
-    };
-    let Some((scheme, authority)) = origin.to_str().ok().and_then(|o| o.split_once("://")) else {
-        return false;
-    };
-    if authority.is_empty() || authority.contains(['/', '@']) {
-        return false;
-    }
-    let origin = normal_authority(scheme, authority);
-    let named = |name| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .map(|v| normal_authority(scheme, v.trim()))
-    };
-    [
-        named(header::HOST),
-        named(HeaderName::from_static("x-forwarded-host")),
-    ]
-    .into_iter()
-    .flatten()
-    .any(|host| host == origin)
-}
-
-/// `host[:port]` in lower case, without the scheme's default port.
-fn normal_authority(scheme: &str, authority: &str) -> String {
-    let authority = authority.to_ascii_lowercase();
-    let default = match scheme.to_ascii_lowercase().as_str() {
-        "https" | "wss" => ":443",
-        "http" | "ws" => ":80",
-        _ => return authority,
-    };
-    authority
-        .strip_suffix(default)
-        .map_or_else(|| authority.clone(), str::to_owned)
 }
 
 /// One viewer: the WebSocket's binary messages become a byte stream, which
@@ -232,12 +274,9 @@ async fn pump(socket: WebSocket, stream: tokio::io::DuplexStream) {
     }
 }
 
-/// A file of noVNC's, `GET` and `HEAD` only.
-async fn page(State(bridge): State<Arc<Bridge>>, uri: Uri) -> Response {
-    if uri.path() == "/" {
-        return redirect(INDEX_REDIRECT);
-    }
-    let Some(relative) = web_path(uri.path()) else {
+/// A file of noVNC's, named by the path below `web_path`.
+async fn page(bridge: &Bridge, relative: &str) -> Response {
+    let Some(relative) = file_path(relative) else {
         return not_found();
     };
     let path = bridge.web.join(&relative);
@@ -261,33 +300,29 @@ async fn page(State(bridge): State<Arc<Bridge>>, uri: Uri) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    // The signed URL is the credential: it must not leak in a Referer.
+    // The URL is the credential: it must not leak in a Referer.
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     response
 }
 
-fn redirect(to: &'static str) -> Response {
-    let mut response = StatusCode::FOUND.into_response();
-    response
-        .headers_mut()
-        .insert(header::LOCATION, HeaderValue::from_static(to));
-    response
-}
-
 fn not_found() -> Response {
-    StatusCode::NOT_FOUND.into_response()
+    let mut response = (StatusCode::NOT_FOUND, NOT_FOUND_BODY).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
 }
 
-/// The path below the noVNC directory that a request path names, or `None`
-/// for anything that could leave it: only plain names, none hidden, no
-/// escapes. noVNC's own paths are all of that form.
-pub fn web_path(path: &str) -> Option<PathBuf> {
-    let rest = path.strip_prefix('/')?;
-    if rest.is_empty() || rest.contains(['%', '\\', '\0']) {
+/// The path below the noVNC directory that a path below `web_path` names,
+/// or `None` for anything that could leave it: only plain names, none
+/// hidden, no escapes. noVNC's own paths are all of that form.
+pub fn file_path(relative: &str) -> Option<PathBuf> {
+    if relative.is_empty() || relative.contains(['%', '\\', '\0']) {
         return None;
     }
     let mut out = PathBuf::new();
-    for part in rest.split('/') {
+    for part in relative.split('/') {
         if part.is_empty() || part.starts_with('.') {
             return None;
         }
@@ -323,96 +358,84 @@ fn content_type(path: &Path) -> &'static str {
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_plain_paths_below_the_directory_are_served() {
-        assert_eq!(web_path("/vnc.html"), Some(PathBuf::from("vnc.html")));
-        assert_eq!(web_path("/app/ui.js"), Some(PathBuf::from("app/ui.js")));
-        for bad in [
-            "/",
-            "/../etc/passwd",
-            "/app/../../etc/passwd",
-            "/app//ui.js",
-            "/./vnc.html",
-            "/.hidden",
-            "/app/%2e%2e/x",
-            "/a\\b",
-            "relative",
-            "/app/",
-        ] {
-            assert_eq!(web_path(bad), None, "{bad}");
-        }
+    /// A plainly fake segment of the right shape.
+    const SEGMENT: &str = "fake-path-segment-0000000000000001";
+
+    fn bridge(web: PathBuf) -> Arc<Bridge> {
+        Arc::new(Bridge {
+            vnc: SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+            web,
+            password: b"pw".to_vec(),
+            segment: SEGMENT.as_bytes().to_vec(),
+        })
     }
 
-    #[test]
-    fn only_the_bridges_own_page_may_open_a_viewer() {
-        let with = |pairs: &[(&'static str, &str)]| {
-            let mut headers = HeaderMap::new();
-            for (name, value) in pairs {
-                headers.insert(*name, HeaderValue::from_str(value).expect("value"));
-            }
-            viewer_allowed(&headers)
-        };
-        // Not a page.
-        assert!(with(&[("host", "127.0.0.1:6080")]));
-        // noVNC from the bridge, directly or through the provider's proxy.
-        assert!(with(&[
-            ("host", "127.0.0.1:6080"),
-            ("origin", "http://127.0.0.1:6080")
-        ]));
-        assert!(with(&[
-            ("host", "6080-tok-1.preview.fake"),
-            ("origin", "https://6080-tok-1.preview.fake")
-        ]));
-        assert!(with(&[
-            ("host", "6080-tok-1.preview.fake:443"),
-            ("origin", "https://6080-Tok-1.preview.fake")
-        ]));
-        assert!(with(&[
-            ("host", "localhost:6080"),
-            ("x-forwarded-host", "6080-tok-1.preview.fake"),
-            ("origin", "https://6080-tok-1.preview.fake"),
-        ]));
-        // A page from anywhere else.
-        for origin in [
-            "http://127.0.0.1:3000",
-            "http://localhost:6080",
-            "https://example.com",
-            "null",
-            "file://",
-            "http://127.0.0.1:6080/x",
-        ] {
-            assert!(
-                !with(&[("host", "127.0.0.1:6080"), ("origin", origin)]),
-                "{origin}"
-            );
-        }
-    }
-
-    /// A page of another origin is refused before the upgrade.
-    #[tokio::test]
-    async fn a_foreign_page_gets_no_websocket() {
+    async fn serve_test(web: PathBuf) -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let app = router(Arc::new(Bridge {
-            vnc: SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
-            web: PathBuf::from("/nonexistent"),
-            password: b"pw".to_vec(),
-        }));
+        let app = router(bridge(web));
         tokio::spawn(async move { axum::serve(listener, app).await });
-        let status = |origin: String| async move {
-            let mut s = tokio::net::TcpStream::connect(addr).await.expect("connect");
-            let request = format!(
-                "GET /websockify HTTP/1.1\r\nHost: {addr}\r\nOrigin: {origin}\r\n\
-                 Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
-                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: binary\r\n\r\n"
-            );
-            s.write_all(request.as_bytes()).await.expect("write");
-            let mut buf = [0u8; 12];
-            s.read_exact(&mut buf).await.expect("read");
-            String::from_utf8_lossy(&buf[9..12]).into_owned()
-        };
-        assert_eq!(status("http://127.0.0.1:1".into()).await, "403");
-        assert_eq!(status(format!("http://{addr}")).await, "101");
+        addr
+    }
+
+    #[test]
+    fn only_plain_paths_below_the_directory_are_served() {
+        assert_eq!(file_path("vnc.html"), Some(PathBuf::from("vnc.html")));
+        assert_eq!(file_path("app/ui.js"), Some(PathBuf::from("app/ui.js")));
+        for bad in [
+            "",
+            "../etc/passwd",
+            "app/../../etc/passwd",
+            "app//ui.js",
+            "./vnc.html",
+            ".hidden",
+            "app/%2e%2e/x",
+            "a\\b",
+            "/vnc.html",
+            "app/",
+        ] {
+            assert_eq!(file_path(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_a_long_url_safe_segment_is_a_web_path() {
+        assert_eq!(
+            segment_of(&format!("/{SEGMENT}/")),
+            Some(SEGMENT.as_bytes().to_vec())
+        );
+        for bad in [
+            "",
+            "/",
+            "//",
+            "/short/",
+            &format!("{SEGMENT}/"),
+            &format!("/{SEGMENT}"),
+            &format!("/{SEGMENT}/x/"),
+            "/fake-path-segment-00000000000000%2/",
+        ] {
+            assert_eq!(segment_of(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_segment_must_match_in_full() {
+        let b = bridge(PathBuf::from("/nonexistent"));
+        assert_eq!(b.below(&format!("/{SEGMENT}/vnc.html")), Some("vnc.html"));
+        assert_eq!(b.below(&format!("/{SEGMENT}/")), Some(""));
+        assert_eq!(b.below(&format!("/{SEGMENT}")), None);
+        assert_eq!(b.below("/vnc.html"), None);
+        assert_eq!(b.below("/"), None);
+        let mut wrong = SEGMENT.to_owned();
+        wrong.pop();
+        assert_eq!(b.below(&format!("/{wrong}2/vnc.html")), None);
+        assert_eq!(b.below(&format!("/{wrong}/vnc.html")), None);
+        assert_eq!(b.below(&format!("/{SEGMENT}1/vnc.html")), None);
+        assert!(same_secret(b"abc", b"abc"));
+        assert!(!same_secret(b"abd", b"abc"));
+        assert!(!same_secret(b"ab", b"abc"));
+        assert!(!same_secret(b"abcd", b"abc"));
+        assert!(!same_secret(b"", b"abc"));
     }
 
     #[test]
@@ -422,24 +445,17 @@ mod tests {
         assert_eq!(content_type(Path::new("x.bin")), "application/octet-stream");
     }
 
-    /// Pages are served, `/` sends a browser to the viewer, and a path out
-    /// of the directory is not found.
+    /// Pages are served under the path only; everything else, `/` and the
+    /// old paths included, gets the same 404.
     #[tokio::test]
-    async fn pages_are_served_from_the_directory_only() {
+    async fn pages_are_served_under_the_path_only() {
         let dir = tempfile::tempdir().expect("tmp");
         let web = dir.path().join("web");
         std::fs::create_dir_all(web.join("app")).expect("dir");
         std::fs::write(web.join("vnc.html"), "<html>viewer</html>").expect("write");
         std::fs::write(web.join("app/ui.js"), "export {};").expect("write");
         std::fs::write(dir.path().join("secret.txt"), "not served").expect("write");
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let app = router(Arc::new(Bridge {
-            vnc: SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
-            web,
-            password: b"pw".to_vec(),
-        }));
-        tokio::spawn(async move { axum::serve(listener, app).await });
+        let addr = serve_test(web).await;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
@@ -447,22 +463,75 @@ mod tests {
             .expect("client");
         let get = |path: &str| client.get(format!("http://{addr}{path}")).send();
 
-        let page = get("/vnc.html").await.expect("get");
+        let page = get(&format!("/{SEGMENT}/vnc.html")).await.expect("get");
         assert_eq!(page.status(), 200);
         assert_eq!(page.headers()["referrer-policy"], "no-referrer");
         assert_eq!(page.text().await.expect("body"), "<html>viewer</html>");
-        let script = get("/app/ui.js").await.expect("get");
+        let script = get(&format!("/{SEGMENT}/app/ui.js")).await.expect("get");
+        assert_eq!(script.status(), 200);
         assert!(
             script.headers()["content-type"]
                 .to_str()
                 .expect("ascii")
                 .starts_with("text/javascript")
         );
-        let index = get("/").await.expect("get");
-        assert_eq!(index.status(), 302);
-        assert_eq!(index.headers()["location"], INDEX_REDIRECT);
-        for path in ["/../secret.txt", "/app/../../secret.txt", "/missing.html", "/app"] {
-            assert_eq!(get(path).await.expect("get").status(), 404, "{path}");
+        let mut wrong = SEGMENT.to_owned();
+        wrong.pop();
+        wrong.push('2');
+        for path in [
+            "/".to_owned(),
+            "/vnc.html".to_owned(),
+            "/app/ui.js".to_owned(),
+            "/websockify".to_owned(),
+            format!("/{wrong}/vnc.html"),
+            format!("/{SEGMENT}"),
+            format!("/{SEGMENT}/"),
+            format!("/{SEGMENT}/../secret.txt"),
+            format!("/{SEGMENT}/app/../../secret.txt"),
+            format!("/{SEGMENT}/missing.html"),
+            format!("/{SEGMENT}/app"),
+        ] {
+            let res = get(&path).await.expect("get");
+            assert_eq!(res.status(), 404, "{path}");
+            assert_eq!(res.text().await.expect("body"), NOT_FOUND_BODY, "{path}");
         }
+        let post = client
+            .post(format!("http://{addr}/{SEGMENT}/vnc.html"))
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(post.status(), 404);
+    }
+
+    /// The viewer's WebSocket opens under the path whatever the page's
+    /// origin (the URL is the credential), and nowhere else.
+    #[tokio::test]
+    async fn the_websocket_opens_under_the_path_only() {
+        let addr = serve_test(PathBuf::from("/nonexistent")).await;
+        let status = |path: String, origin: &'static str| async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let request = format!(
+                "GET {path} HTTP/1.1\r\nHost: evil.example:{port}\r\nOrigin: {origin}\r\n\
+                 Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: binary\r\n\r\n",
+                port = addr.port()
+            );
+            s.write_all(request.as_bytes()).await.expect("write");
+            let mut buf = [0u8; 12];
+            s.read_exact(&mut buf).await.expect("read");
+            String::from_utf8_lossy(&buf[9..12]).into_owned()
+        };
+        let evil = "http://evil.example";
+        assert_eq!(status("/websockify".into(), evil).await, "404");
+        assert_eq!(status(format!("/x{SEGMENT}/websockify"), evil).await, "404");
+        assert_eq!(status(format!("/{SEGMENT}/websockify"), evil).await, "101");
+        assert_eq!(
+            status(
+                format!("/{SEGMENT}/websockify"),
+                "https://6080-tok-1.preview.fake"
+            )
+            .await,
+            "101"
+        );
     }
 }
