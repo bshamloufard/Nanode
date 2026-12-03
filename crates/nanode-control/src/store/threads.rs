@@ -295,8 +295,11 @@ impl Store {
             .await?)
     }
 
-    /// Mirror the daemon's input mark. Not part of the client's `Thread`, so
-    /// `rev` does not move.
+    /// Mirror the daemon's input mark. It only moves forward, and never past
+    /// the newest input: a daemon cannot hold its thread awake by reporting
+    /// a lower mark (only a restore, which the control plane records itself,
+    /// sets it lower). Not part of the client's `Thread`, so `rev` does not
+    /// move.
     pub async fn set_delivered_input_seq(
         &self,
         thread_id: Uuid,
@@ -304,8 +307,8 @@ impl Store {
         mark: i64,
     ) -> StoreResult<()> {
         sqlx::query(
-            "UPDATE threads SET delivered_input_seq = $3 WHERE id = $1 AND generation = $2
-               AND delivered_input_seq <> $3",
+            "UPDATE threads SET delivered_input_seq = LEAST($3, last_input_seq)
+             WHERE id = $1 AND generation = $2 AND delivered_input_seq < LEAST($3, last_input_seq)",
         )
         .bind(thread_id)
         .bind(generation)

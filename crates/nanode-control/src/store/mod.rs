@@ -37,8 +37,8 @@ pub use capsules::{CapsuleRecord, CapsuleRecorded, CapsuleThreadRow, CapsuleTx};
 pub use devices::PushDevice;
 pub use events::{DaemonAppend, NewEvent, Origin};
 pub use lifecycle::{
-    ANY_STATE, CapacityWait, DueThreads, Move, RestoreFailed, ResumeRetry, WaitWhy, Waiter, WakeBegin,
-    WakeStep, WakeWay,
+    ANY_STATE, CapacityTimes, CapacityWait, DueThreads, Move, PauseRule, RestoreFailed, ResumeRetry, WaitWhy,
+    Waiter, WakeBegin, WakeStep, WakeWay,
 };
 pub use requests::{LinkedArtifact, StoredResponse};
 pub use sandboxes::{SandboxRow, SessionCheck};
@@ -164,7 +164,7 @@ pub(crate) const THREAD_COLS: &str = "id, user_id, title, repo, model, state, st
      abort_requested_at, recovery_turn_id, daemon_boot_id, acked_event_n, wake_attempts, archived_at, \
      created_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, model_calls, \
      model_cost_usd_micros, sandbox_secs, sandbox_cost_usd_micros, stored_bytes, capsule_stale, capsule_n, \
-     woken_for, restore_n, restore_fallback_n";
+     woken_for, restore_n, restore_fallback_n, capsule_incomplete_n";
 
 /// A `threads` row.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
@@ -255,6 +255,8 @@ pub struct ThreadRow {
     pub restore_n: Option<i64>,
     /// The capsule to try if `restore_n` fails.
     pub restore_fallback_n: Option<i64>,
+    /// The latest capsule, when verification found it incomplete.
+    pub capsule_incomplete_n: Option<i64>,
 }
 
 fn unsigned(v: i64) -> u64 {
@@ -275,6 +277,13 @@ impl ThreadRow {
     /// Whether inputs wait above the daemon's mark.
     pub fn has_pending_inputs(&self) -> bool {
         self.last_input_seq > self.delivered_input_seq
+    }
+
+    /// Whether the thread's machine holds work no capsule has: the latest
+    /// capsule is stale, or was found incomplete. Such a machine is never
+    /// destroyed after a failure (decision 0016, rules 4 and 5).
+    pub fn holds_unsaved_work(&self) -> bool {
+        self.capsule_stale || (self.capsule_n.is_some() && self.capsule_incomplete_n == self.capsule_n)
     }
 
     /// The usage totals.

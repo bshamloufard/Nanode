@@ -58,14 +58,17 @@ async fn request_timeout(
 }
 
 /// Start the reaper timer again on any request (it stops when the service
-/// is idle).
+/// is idle). After the handler, not before: a tick that ran while the
+/// handler was queueing a thread could find nothing due and stop the timer
+/// again, with the thread queued and nothing to start it.
 async fn poke_timer(
     State(core): State<Core>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    let response = next.run(req).await;
     core.poke();
-    next.run(req).await
+    response
 }
 
 /// What [`build`] takes besides the configuration. Every field has a

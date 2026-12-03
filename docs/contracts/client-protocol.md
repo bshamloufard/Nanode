@@ -124,7 +124,13 @@ desktop stops or the thread leaves `active`.
 - `waiting_for_slot` is true when the thread should be awake but has no
   machine yet: the user is at `max_active_threads`, the service is at its
   own limit, or the provider has no room. It wakes by itself when it can.
-  Its place in the queue is not promised.
+  Its place in the queue is not promised. A message that has waited an
+  hour for a provider with no room fails the thread (`state: failed`); the
+  user's next message tries again.
+- A thread whose sandbox leaves a message untaken for 10 minutes has that
+  message (and any others it owes a turn) cancelled (`input.cancelled`,
+  reason `no_events`), gets a `notice` (`unavailable`), and is `failed`;
+  the user's next message starts it again.
 - `title` is always present (see `POST /v1/threads` for the server's choice
   when the client gives none).
 - `repo` is omitted for a thread without a repository. Its `base_branch` is
@@ -412,7 +418,7 @@ the op failed for that reason), `turn` for `turn.completed.error.code`, and
 | `restored_older_capsule` | notice | The thread was restored from a capsule older than its latest work |
 | `capsule_incomplete` | notice | The thread's latest capsule could not carry everything (the paths are named in `message`); its machine is kept until a complete capsule is saved |
 | `capsule_failing` | notice | The thread's work could not be saved; its machine is kept and saving is tried again, less and less often |
-| `provider_busy` | notice | The sandbox provider has no machine free; the thread waits (`waiting_for_slot`) and is started as soon as one is |
+| `provider_busy` | notice | No machine is free for the thread now: the sandbox provider has none, or the service runs as many as it allows (`message` says which). The thread waits (`waiting_for_slot`) and is started as soon as one is |
 | `agent_runs_as_root` | notice | The agent's processes run as root; only the local development provider allows this |
 
 Close codes are listed under [Closing](#closing).

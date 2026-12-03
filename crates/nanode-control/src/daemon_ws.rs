@@ -924,8 +924,27 @@ impl Session {
                     DaemonEventVerdict::Drop => true,
                     DaemonEventVerdict::Append => false,
                 };
+                let mut serves_input = false;
                 if !closed {
                     match data {
+                        // A turn opens for an input still owed one. One that
+                        // names none is refused, except one naming nothing at
+                        // all while an input is owed: Pi may start a run for
+                        // an input it held in its queue. Such a turn serves an
+                        // input only once it takes one in (`input.consumed`).
+                        EventData::TurnStarted(started) => {
+                            if !store.owed_inputs(thread_id, &started.input_seqs).await?.is_empty() {
+                                serves_input = true;
+                            } else if !started.input_seqs.is_empty()
+                                || store
+                                    .owed_inputs_above(thread_id, thread.delivered_input_seq)
+                                    .await?
+                                    .is_empty()
+                            {
+                                tracing::warn!(%thread_id, seqs = ?started.input_seqs, "turn.started for no input owed a turn");
+                                return Ok((Verdict::Reject, Committed::none()));
+                            }
+                        }
                         EventData::TurnCompleted(mut done) => {
                             if let Some(turn) = turn_id {
                                 done.usage = Some(store.turn_usage(thread_id, turn).await?.to_turn_usage());
@@ -939,6 +958,10 @@ impl Session {
                                 .inputs_with_outcome(thread_id, &[c.input_seq])
                                 .await?
                                 .is_empty();
+                            serves_input = !closed
+                                && turn_id.is_some()
+                                && turn_id == open
+                                && !store.owed_inputs(thread_id, &[c.input_seq]).await?.is_empty();
                         }
                         EventData::InputCancelled(mut c) => {
                             let done = store.inputs_with_outcome(thread_id, &c.input_seqs).await?;
@@ -952,7 +975,7 @@ impl Session {
                     }
                 }
                 let appended = store
-                    .append_daemon(thread_id, NewEvent::daemon(boot_id, event), closed)
+                    .append_daemon(thread_id, NewEvent::daemon(boot_id, event), closed, serves_input)
                     .await?;
                 match appended {
                     DaemonAppend::Appended(committed) => {
