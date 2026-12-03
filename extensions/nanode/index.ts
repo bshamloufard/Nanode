@@ -6,7 +6,14 @@ import { readFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 
-import { type ExtensionAPI, isToolCallEventType } from "@earendil-works/pi-coding-agent";
+import {
+  type BashOperations,
+  createBashToolDefinition,
+  DEFAULT_MAX_BYTES,
+  DEFAULT_MAX_LINES,
+  type ExtensionAPI,
+  isToolCallEventType,
+} from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 // The title the daemon recognises as one of Nanode's approvals.
@@ -57,6 +64,109 @@ function call(method: string, params: Record<string, unknown>): Promise<Record<s
         reject(new Error(`${reply.error.code}: ${reply.error.message}`));
       }
     });
+  });
+}
+
+// Pi's `bash` with its command run by the daemon in the `agent` terminal
+// (docs/contracts/harness-pi.md, The shared shell): `bash.run` answers with
+// `{"delta"}` lines as output arrives, then the result. Closing the
+// connection aborts the command. Pi itself cuts long output, reports the
+// exit status and words a timeout or an abort, as for its own shell.
+const terminalBash: BashOperations = {
+  exec: (command, _cwd, { onData, signal, timeout }) =>
+    new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new Error("aborted"));
+        return;
+      }
+      let socket: ReturnType<typeof createConnection>;
+      try {
+        socket = createConnection(socketPath());
+      } catch (e) {
+        reject(e instanceof Error ? e : new Error(String(e)));
+        return;
+      }
+      let settled = false;
+      const settle = (done: () => void) => {
+        if (!settled) {
+          settled = true;
+          signal?.removeEventListener("abort", onAbort);
+          done();
+        }
+      };
+      const onAbort = () => {
+        socket.destroy();
+        settle(() => reject(new Error("aborted")));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      let buffer = "";
+      socket.setEncoding("utf8");
+      socket.on("connect", () => {
+        const params = timeout === undefined ? { command } : { command, timeout_secs: timeout };
+        // Not `end`: the daemon reads a closed side as an abort.
+        socket.write(JSON.stringify({ method: "bash.run", params }) + "\n");
+      });
+      socket.on("data", (chunk: string) => {
+        buffer += chunk;
+        for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
+          const line = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 1);
+          let message: { delta?: unknown } & Partial<Reply>;
+          try {
+            message = JSON.parse(line) as { delta?: unknown } & Partial<Reply>;
+          } catch {
+            continue;
+          }
+          if (typeof message.delta === "string") {
+            onData(Buffer.from(message.delta, "utf8"));
+            continue;
+          }
+          const reply = message as Reply;
+          settle(() => {
+            if (!reply.ok) {
+              reject(new Error(`${reply.error.code}: ${reply.error.message}`));
+              return;
+            }
+            const result = reply.result;
+            if (result.state_lost === true) {
+              onData(
+                Buffer.from(
+                  "\n[The shell was started again: earlier cd, export and other shell state are gone.]\n",
+                  "utf8",
+                ),
+              );
+            }
+            if (result.timed_out === true) {
+              reject(new Error(`timeout:${String(timeout)}`));
+            } else {
+              resolve({ exitCode: typeof result.exit_code === "number" ? result.exit_code : null });
+            }
+          });
+          socket.end();
+        }
+      });
+      socket.on("error", (e: Error) =>
+        settle(() => reject(new Error(`the Nanode daemon cannot be reached: ${e.message}`))),
+      );
+      socket.on("close", () => settle(() => reject(new Error("the Nanode daemon gave no answer"))));
+    }),
+};
+
+function registerBash(pi: ExtensionAPI) {
+  const bash = createBashToolDefinition(process.cwd(), {
+    operations: terminalBash,
+    exposeSessionEnvironment: false,
+  });
+  pi.registerTool({
+    ...bash,
+    description:
+      "Execute a bash command in your shell. The shell is kept between commands: a cd or an export lasts " +
+      "into the next command, and the first command starts in the repository. The user may be watching " +
+      "this shell and typing into it. Returns the output (stdout and stderr together, as a terminal shows " +
+      `them) and the exit status. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ` +
+      `${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp ` +
+      "file. Optionally provide a timeout in seconds. Commands do not get input: avoid ones that wait for " +
+      "it (editors, pagers, prompts).",
   });
 }
 
@@ -359,6 +469,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   registerScreenTools(pi);
+  registerBash(pi);
 
   // A recording that reached its cap is said in the next answer of the run,
   // whatever the tool: the daemon adds it to its own tools' answers, and is

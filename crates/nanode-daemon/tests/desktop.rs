@@ -422,8 +422,8 @@ async fn the_desktop_starts_once_on_loopback_as_the_agent_and_stops_clean() {
     let (cp, sb, mut daemon) = start().await;
     assert_eq!(
         cp.hellos()[0].capabilities,
-        [Capability::Desktop, Capability::Record],
-        "hello lists the desktop and the recorder"
+        [Capability::Terminals, Capability::Desktop, Capability::Record],
+        "hello lists the terminals, the desktop and the recorder"
     );
     // The user cannot take control of a desktop that does not run.
     let refused = cp

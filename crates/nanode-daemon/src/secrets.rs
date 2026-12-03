@@ -15,8 +15,7 @@ use serde_json::Value;
 use crate::redact::Redactor;
 
 /// The environment a new process adds: `(name, value)` pairs.
-#[allow(dead_code, reason = "the terminals take it; joined by hand")]
-pub type EnvFn = Arc<dyn Fn() -> Vec<(String, String)> + Send + Sync>;
+pub use crate::term::EnvFn;
 
 /// Whether `name` is one a secret may not have: the machine sets it
 /// itself, or it would change how the agent's programs run or where their
@@ -78,7 +77,6 @@ impl Secrets {
 
     /// The function a terminal calls for the secrets to add to a new
     /// shell's environment: the current ones, reserved names left out.
-    #[allow(dead_code, reason = "the terminals take it; joined by hand")]
     pub fn environment(&self) -> EnvFn {
         let secrets = self.clone();
         Arc::new(move || secrets.pairs())

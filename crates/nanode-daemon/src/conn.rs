@@ -17,11 +17,12 @@ use tokio_tungstenite::tungstenite::{Bytes, Message};
 use url::Url;
 use uuid::Uuid;
 
-use nanode_proto::daemon::{DaemonToControl, StartKind, close};
+use nanode_proto::daemon::{ControlToDaemon, DaemonToControl, StartKind, close};
 
 use crate::core::Msg;
 use crate::files;
 use crate::messages::{self, Incoming};
+use crate::term::{self, LinkOut, Terminals};
 
 /// Timing of the connection. The contract fixes the defaults.
 #[derive(Debug, Clone)]
@@ -77,6 +78,9 @@ pub struct Daemon {
     shutdown: watch::Receiver<bool>,
     /// The daemon's core, which owns everything but the socket.
     core: mpsc::UnboundedSender<Msg>,
+    /// The terminals (phase 6): `term.*` requests and binary frames go to
+    /// them directly, and their output comes back on its own channel.
+    terms: Terminals,
 }
 
 /// How one connection ended.
@@ -105,6 +109,7 @@ impl Daemon {
         timing: Timing,
         shutdown: watch::Receiver<bool>,
         core: mpsc::UnboundedSender<Msg>,
+        terms: Terminals,
     ) -> Self {
         let boot = files::take_boot_file(&boot_file).await;
         let session_token = files::read_session_token(&home).await;
@@ -127,6 +132,7 @@ impl Daemon {
             welcomed: false,
             shutdown,
             core,
+            terms,
         }
     }
 
@@ -316,13 +322,21 @@ impl Daemon {
             close_quietly(&mut ws).await;
             return Ended::Shutdown;
         }
-        let ended = self.serve(&mut ws, link_rx).await;
+        // The terminals' attaches last as long as this connection.
+        let mut terminals = self.terms.connect();
+        let ended = self.serve(&mut ws, link_rx, &mut terminals).await;
+        drop(terminals);
         let _ = self.core.send(Msg::Disconnected);
         ended
     }
 
     /// Carries messages both ways until the connection ends.
-    async fn serve(&mut self, ws: &mut Ws, mut link: mpsc::UnboundedReceiver<DaemonToControl>) -> Ended {
+    async fn serve(
+        &mut self,
+        ws: &mut Ws,
+        mut link: mpsc::UnboundedReceiver<DaemonToControl>,
+        terminals: &mut term::Link,
+    ) -> Ended {
         let mut ping = tokio::time::interval_at(Instant::now() + self.timing.ping, self.timing.ping);
         ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut unanswered_pings = 0u32;
@@ -330,17 +344,21 @@ impl Daemon {
             tokio::select! {
                 msg = ws.next() => match msg {
                     Some(Ok(Message::Text(text))) => match messages::read(&text) {
-                        Incoming::Message(m) => {
-                            if self.core.send(Msg::Control(m)).is_err() {
-                                close_quietly(ws).await;
-                                return Ended::Shutdown;
+                        Incoming::Message(m) => match *m {
+                            ControlToDaemon::Req(req) if term::handles(&req.call) => terminals.request(req),
+                            m => {
+                                if self.core.send(Msg::Control(Box::new(m))).is_err() {
+                                    close_quietly(ws).await;
+                                    return Ended::Shutdown;
+                                }
                             }
-                        }
+                        },
                         Incoming::Welcome(_) | Incoming::BadWelcome(_) => {
                             tracing::warn!("a second welcome on one connection ignored");
                         }
                         Incoming::Unreadable(t) => tracing::debug!(t = ?t, "unreadable message ignored"),
                     },
+                    Some(Ok(Message::Binary(bytes))) => terminals.input(&bytes),
                     Some(Ok(Message::Pong(_))) => unanswered_pings = 0,
                     Some(Ok(Message::Close(frame))) => return Ended::Closed(frame.map(|f| u16::from(f.code))),
                     Some(Ok(_)) => {}
@@ -356,6 +374,20 @@ impl Daemon {
                     None => {
                         close_quietly(ws).await;
                         return Ended::Shutdown;
+                    }
+                },
+                Some(out) = terminals.recv() => match out {
+                    LinkOut::Text(msg) => {
+                        if let Err(e) = send_json(ws, &msg).await {
+                            return Ended::Failed(format!("sending: {e}"));
+                        }
+                    }
+                    LinkOut::Frame(frame, counted) => {
+                        let sent = ws.send(Message::Binary(Bytes::from(frame))).await;
+                        terminals.sent(counted);
+                        if let Err(e) = sent {
+                            return Ended::Failed(format!("sending a terminal frame: {e}"));
+                        }
                     }
                 },
                 _ = ping.tick() => {
