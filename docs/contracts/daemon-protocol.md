@@ -33,6 +33,9 @@ generation, and expire.
 
 Rules:
 
+- The daemon presents the boot or session token on the WebSocket upgrade as
+  `Authorization: Bearer <token>`, and the proxy token the same way on model
+  calls. No token ever travels in a URL.
 - The control plane accepts a daemon connection, a model-proxy call or a
   git-proxy call only while the thread is `waking`, `active` or `pausing`.
   Otherwise the WebSocket is closed with 4403 and the proxies answer 403
