@@ -84,9 +84,18 @@ fi
 [ -n "${PUBLIC_BASE_URL:-}" ] || fail "PUBLIC_BASE_URL is not set"
 [ -n "${CRON_SHARED_SECRET:-}" ] || fail "CRON_SHARED_SECRET is not set (make one with: openssl rand -base64 32)"
 url="${PUBLIC_BASE_URL%/}"
+# The bearer goes to this address: in clear only to this computer.
 case "$url" in
-  https://*|http://*) ;;
-  *) fail "PUBLIC_BASE_URL must start with https:// (or http:// for a test)" ;;
+  https://*) ;;
+  http://*)
+    authority="${url#http://}"
+    authority="${authority%%/*}"
+    shopt -s nocasematch
+    [[ "$authority" =~ ^(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?$ ]] \
+      || fail "PUBLIC_BASE_URL must start with https:// (http:// only for 127.0.0.1, [::1] or localhost)"
+    shopt -u nocasematch
+    ;;
+  *) fail "PUBLIC_BASE_URL must start with https:// (http:// only for 127.0.0.1, [::1] or localhost)" ;;
 esac
 # Leading and trailing spaces are not part of the value, as the control
 # plane reads it.

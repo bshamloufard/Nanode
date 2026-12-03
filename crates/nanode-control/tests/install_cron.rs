@@ -238,6 +238,60 @@ fn install_cron_schedules_the_routes_with_the_secret_in_vault() {
     assert_eq!(db.query("select count(*) from vault.secrets"), "0");
 }
 
+/// `http://` is refused unless the host is this computer: the bearer would
+/// otherwise cross the network in clear.
+#[test]
+fn install_cron_takes_http_only_for_this_computer() {
+    let Some(db) = Db::new() else {
+        eprintln!("skipped: NANODE_TEST_DATABASE_URL is not set or psql is missing");
+        return;
+    };
+    db.query(STAND_INS);
+    let with_url = |url: &str| {
+        run(
+            &[],
+            &[
+                ("DATABASE_URL", db.url.as_str()),
+                ("PUBLIC_BASE_URL", url),
+                ("CRON_SHARED_SECRET", SECRET_B),
+            ],
+        )
+    };
+    for url in [
+        "http://example.com",
+        "http://localhost.example.com",
+        "http://127.0.0.1.example.com:9",
+        "http://127.0.0.1@example.com",
+        "http://localhost:9@example.com/",
+        "http://127.0.0.1:9?@example.com",
+        "http://127.0.0.1:9#@example.com",
+        "http://127.0.0.1:9\\@example.com",
+        "http://[::1].example.com",
+        "http://[::1]x:9",
+        "http://127.0.0.2",
+        "ftp://127.0.0.1",
+    ] {
+        let out = with_url(url);
+        assert!(!out.status.success(), "{url} accepted: {}", text(&out));
+        assert!(text(&out).contains("PUBLIC_BASE_URL"), "{url}: {}", text(&out));
+        assert_eq!(db.query("select count(*) from vault.secrets"), "0", "{url}");
+    }
+    for (url, stored) in [
+        ("http://localhost:9/", "http://localhost:9"),
+        ("http://LOCALHOST", "http://LOCALHOST"),
+        ("http://[::1]:9", "http://[::1]:9"),
+        ("http://127.0.0.1", "http://127.0.0.1"),
+        ("https://nanode.example.com", "https://nanode.example.com"),
+    ] {
+        let out = with_url(url);
+        assert!(out.status.success(), "{url}: {}", text(&out));
+        assert_eq!(
+            db.query("select decrypted_secret from vault.decrypted_secrets where name = 'nanode_cron_url'"),
+            stored
+        );
+    }
+}
+
 /// A psql without `\bind` (before 16) could send the values only inside
 /// the statement text: the script says so and stops before it connects.
 #[test]
