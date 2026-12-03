@@ -8,14 +8,17 @@ use std::sync::Once;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use nanode_control::config::{Config, GitHubAppConfig, LocalSandboxConfig, S3Config, SandboxProviderConfig};
+use nanode_control::config::{
+    ApnsConfig, Config, GitHubAppConfig, LocalSandboxConfig, S3Config, SandboxProviderConfig,
+};
 use nanode_control::{Core, Deps, Tunables};
 use nanode_fakes::anthropic::{FakeAnthropic, FakeAnthropicConfig};
+use nanode_fakes::apns::{FakeApns, FakeApnsConfig};
 use nanode_fakes::github::{AppInfo, FakeGitHub, FakeGitHubConfig};
 use nanode_fakes::s3::{FakeS3, FakeS3Config};
-use nanode_fakes::supabase_auth::{FakeSupabaseAuth, FakeSupabaseAuthConfig};
+use nanode_fakes::supabase_auth::{FakeSupabaseAuth, FakeSupabaseAuthConfig, TokenSpec};
 use nanode_proto::Secret;
-use nanode_sandbox::local::{LocalConfig, LocalProvider};
+use nanode_sandbox::local::{LocalConfig, LocalProvider, RunChange};
 use nanode_sandbox::{LABEL_THREAD, ProviderCheckHooks as _, SandboxInfo, SandboxProvider as _};
 use sha2::{Digest as _, Sha256};
 use tokio::task::JoinHandle;
@@ -36,6 +39,27 @@ pub const DEFAULT_BRANCH: &str = "main";
 pub const SEED_FILE: &str = "README.md";
 /// That file's contents.
 pub const SEED_TEXT: &str = "Hello, world\n";
+
+/// What a local machine costs per second in the rate table the harness
+/// gives the control plane (`NANODE_RATES_FILE`), running or paused alike,
+/// so a thread's sandbox cost is its sandbox seconds times this. The
+/// provider is free by default; a price makes sandbox cost visible.
+pub const LOCAL_MACHINE_MICROS_PER_SEC: i64 = 100;
+
+/// That rate table: $0.36 an hour is 100 micro-dollars a second.
+const RATES_FILE: &str = r#"{
+  "providers": {
+    "local": {
+      "running": { "vcpu_hour": 0.36 },
+      "paused": { "disk_gib_hour": 0.36 },
+      "sizes": { "local": { "vcpus": 1, "memory_gib": 1, "disk_gib": 1 } }
+    }
+  }
+}
+"#;
+
+/// The bundle id devices register with: the topic the fake APNs accepts.
+pub const BUNDLE_ID: &str = nanode_fakes::apns::DEFAULT_TOPIC;
 
 /// The longest Unix socket path, in bytes, without its final NUL.
 const MAX_SOCKET_PATH: usize = 107;
@@ -139,6 +163,8 @@ pub struct System {
     pub github: FakeGitHub,
     /// The fake S3 bucket capsules are kept in.
     pub s3: FakeS3,
+    /// The fake of Apple's push service, which the control plane pushes to.
+    pub apns: FakeApns,
     /// Nanode's App in the fake GitHub.
     pub app: AppInfo,
     /// The control plane's shared state.
@@ -375,6 +401,11 @@ impl System {
         let s3 = FakeS3::start(FakeS3Config::default())
             .await
             .context("starting the fake S3")?;
+        let apns = FakeApns::start(FakeApnsConfig::default())
+            .await
+            .context("starting the fake APNs")?;
+        let rates = dir.path().join("rates.json");
+        std::fs::write(&rates, RATES_FILE).context("writing the rate table")?;
         github
             .create_repo(REPO_OWNER, REPO_NAME, DEFAULT_BRANCH, &[(SEED_FILE, SEED_TEXT)])
             .context("seeding the repository")?;
@@ -426,6 +457,14 @@ impl System {
             access_key_id: s3.access_key_id().to_owned(),
             secret_access_key: Secret::new(s3.secret_access_key().to_owned()),
         });
+        config.apns = Some(ApnsConfig {
+            team_id: apns.team_id().to_owned(),
+            key_id: apns.key_id().to_owned(),
+            private_key: Secret::new(apns.private_key_pem()),
+            base_url: apns.url().clone(),
+            sandbox_base_url: apns.sandbox_url().clone(),
+        });
+        config.rates_path = Some(rates);
         let cron_secret = format!("nanode-dummy-cron-{}", Uuid::new_v4().simple());
         config.cron_shared_secret = Some(Secret::new(cron_secret.clone()));
         if let Some(tick) = options.tick_interval {
@@ -474,6 +513,7 @@ impl System {
             auth,
             github,
             s3,
+            apns,
             app,
             core,
             user: user.clone(),
@@ -856,6 +896,80 @@ impl System {
             .into_iter()
             .filter(|k| k.starts_with(&prefix))
             .collect()
+    }
+
+    /// The local provider's run log: when each machine started and stopped
+    /// running, as the provider recorded it (`nanode_sandbox::local`, "The
+    /// run log").
+    pub fn run_log(&self) -> Vec<RunChange> {
+        nanode_sandbox::local::read_run_log(&self.sandbox_root).expect("reading the provider's run log")
+    }
+
+    /// A fresh access token for `user`, as Supabase Auth would issue one.
+    pub fn access_token(&self, user: &TestUser) -> String {
+        let known = self
+            .auth
+            .user(&user.email)
+            .expect("the user is known to the fake");
+        self.auth.mint(&TokenSpec::for_user(&known))
+    }
+
+    /// Calls the control plane's HTTP API as [`System::user`], through the
+    /// relay as a client does. Returns the status and the body (`Null` when
+    /// empty or not JSON).
+    pub async fn api(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("an HTTP client");
+        let mut request = http
+            .request(method.clone(), format!("{}{path}", self.url()))
+            .bearer_auth(self.access_token(&self.user));
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("{method} {path}: {e}"));
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap_or_default();
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    /// Opens a socket for [`System::user`] as device `device_id`, through
+    /// the relay.
+    pub async fn socket(&self, device_id: Uuid) -> crate::Socket {
+        crate::Socket::open(&self.url(), &self.access_token(&self.user), device_id)
+            .await
+            .expect("opening a client socket")
+    }
+
+    /// Registers device `device_id` of [`System::user`] for push with an
+    /// APNs token, as the app does (`PUT /v1/devices/{device_id}`);
+    /// `environment` is `production` or `sandbox`.
+    pub async fn register_device(&self, device_id: Uuid, apns_token: &str, environment: &str) {
+        let body = serde_json::json!({
+            "apns_token": apns_token,
+            "environment": environment,
+            "bundle_id": BUNDLE_ID,
+        });
+        let (status, answer) = self
+            .api(
+                reqwest::Method::PUT,
+                &format!("/v1/devices/{device_id}"),
+                Some(body),
+            )
+            .await;
+        assert_eq!(status, 204, "registering device {device_id}: {answer}");
     }
 
     /// Stops everything: the control plane, every sandbox process, the
