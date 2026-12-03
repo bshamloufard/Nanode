@@ -8,15 +8,16 @@
 //! (inputs, aborts, requests, liveness) and `docs/contracts/events.md`.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use nanode_proto::capsule::EnvPart;
 use nanode_proto::codes;
 use nanode_proto::daemon::{
-    Abort, ApprovalCancel, ApprovalRequest, ApprovalRequestResult, ApprovalResolution, ControlCall,
-    ControlRequest, ControlToDaemon, DaemonCall, DaemonConfig, DaemonEvent, DaemonRequest, DaemonToControl,
-    HarnessStatus, InputKind, PrOpen, PrOpenResult, Response, Welcome,
+    Abort, ApprovalCancel, ApprovalRequest, ApprovalRequestResult, ApprovalResolution, CapsuleWriteResult,
+    ControlCall, ControlRequest, ControlToDaemon, DaemonCall, DaemonConfig, DaemonEvent, DaemonRequest,
+    DaemonToControl, HarnessStatus, InputKind, PrOpen, PrOpenResult, Response, Restore, RestoreDone, Welcome,
 };
 use nanode_proto::events::{
     ContextCompacted, EventData, InputCancelled, InputConsumed, Notice, NoticeLevel,
@@ -32,6 +33,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::agentfs;
+use crate::capsule::{self, schedule::Schedule};
 use crate::forwarder::Target;
 use crate::gitsetup::{self, GitContext};
 use crate::harness::{self, Launch, Output, Pi};
@@ -71,6 +73,13 @@ enum Internal {
     SetupProblem(String),
     SetupDone {
         cwd: PathBuf,
+        /// What became of `welcome.restore`, when set-up restored one.
+        restored: Option<Box<RestoreOutcome>>,
+    },
+    /// A capsule write ended.
+    CapsuleWritten {
+        result: Result<capsule::Written, String>,
+        last: capsule::Last,
     },
     PrReady {
         call: PrOpen,
@@ -79,6 +88,19 @@ enum Internal {
     /// `bash.check` let pushes through on these approvals.
     PushApprovalsUsed(Vec<PushApproval>),
 }
+
+/// A restore's result, with what of its manifest the core takes over.
+struct RestoreOutcome {
+    n: i64,
+    last_input_seq: i64,
+    consumed_input_seqs: Vec<i64>,
+    env: EnvPart,
+    result: Result<capsule::restore::Restored, String>,
+}
+
+/// A `capsule.write` waiting for its answer: the connection it came on
+/// and its id there.
+type WriteWaiter = (u64, u64);
 
 /// Timing the contract fixes; tests of the core may shorten it.
 #[derive(Clone, Debug)]
@@ -89,6 +111,8 @@ pub struct Timing {
     pub crash_window: Duration,
     pub crash_limit: usize,
     pub restart_delay: Duration,
+    /// A capsule is written this often while a turn is open.
+    pub capsule_interval: Duration,
 }
 
 impl Default for Timing {
@@ -100,6 +124,7 @@ impl Default for Timing {
             crash_window: Duration::from_secs(300),
             crash_limit: 3,
             restart_delay: Duration::from_millis(500),
+            capsule_interval: Duration::from_secs(600),
         }
     }
 }
@@ -132,6 +157,7 @@ pub fn start(
     let (pi_tx, pi_rx) = mpsc::channel(PI_OUTPUT_QUEUE);
     let (local_tx, local_rx) = mpsc::unbounded_channel();
     let (internal_tx, internal_rx) = mpsc::unbounded_channel();
+    let (capsule_tx, capsule_rx) = mpsc::unbounded_channel();
     let (runner, user_problem) = match users {
         Resolution::Same => (Runner::new(None), None),
         Resolution::SameWithWarning(w) => (Runner::new(None), Some((NoticeLevel::Warning, w))),
@@ -153,6 +179,22 @@ pub fn start(
     let mut core = Core {
         harness_version: harness::version(&settings.pi_bin),
         mark: InputMark::load(&settings.home),
+        capsules: Schedule::default(),
+        capsule_last: Some(capsule::Last::load(&settings.home.join("capsule"))),
+        capsule_calls: capsule_tx,
+        last_capsule_at: Instant::now(),
+        changes: 0,
+        captured: 0,
+        write_from: 0,
+        acked_seq: 0,
+        conn_gen: 0,
+        pending_restore: None,
+        restoring: false,
+        restore_done: None,
+        restore_failed: false,
+        setup_done: false,
+        shutdown_requested: false,
+        http: capsule::transfer::client(),
         settings,
         runner,
         boot_id,
@@ -227,7 +269,7 @@ pub fn start(
     if let Err(e) = socket::serve(&core.settings.home, &core.runner, core.local_tx.clone()) {
         tracing::error!(error = format!("{e:#}"), "cannot serve the local socket");
     }
-    let handle = tokio::spawn(core.run(rx, pi_rx, local_rx, internal_rx));
+    let handle = tokio::spawn(core.run(rx, pi_rx, local_rx, internal_rx, capsule_rx));
     (tx, handle)
 }
 
@@ -339,7 +381,12 @@ enum Purpose {
     PrOpen(oneshot::Sender<LocalReply>),
     Approval,
     Cancel,
+    /// `capsule.begin` or `capsule.commit` for the capsule writer.
+    Capsule(oneshot::Sender<Result<Value, ErrorInfo>>),
 }
+
+/// A request the capsule writer makes of the control plane.
+type CapsuleCall = (DaemonCall, oneshot::Sender<Result<Value, ErrorInfo>>);
 
 struct PendingRequest {
     key: String,
@@ -378,7 +425,7 @@ struct Core {
     outbox: Outbox,
     mark: InputMark,
     last_activity: chrono::DateTime<Utc>,
-    last_status: Option<(Option<Uuid>, i64, HarnessStatus)>,
+    last_status: Option<(Option<Uuid>, i64, HarnessStatus, bool)>,
     last_status_at: Instant,
 
     harness: HarnessStatus,
@@ -418,6 +465,36 @@ struct Core {
     next_req_id: u64,
     next_key: u64,
     stopping: bool,
+
+    /// Capsule writes asked for and running.
+    capsules: Schedule<WriteWaiter>,
+    /// What is remembered of the last capsule; a running write holds it.
+    capsule_last: Option<capsule::Last>,
+    capsule_calls: mpsc::UnboundedSender<CapsuleCall>,
+    /// When the last write started (the ten minutes of an open turn count
+    /// from it).
+    last_capsule_at: Instant,
+    /// Counts what may have changed the workspace (turns, recorded steps);
+    /// `captured` is the count the last good capsule saw, `write_from` the
+    /// count when the running write started.
+    changes: u64,
+    captured: u64,
+    write_from: u64,
+    /// The highest `seq` the control plane acknowledged (`at_seq`).
+    acked_seq: i64,
+    /// Counts connections, so an answer never goes to a later one.
+    conn_gen: u64,
+    /// `welcome.restore`, for set-up.
+    pending_restore: Option<Restore>,
+    restoring: bool,
+    /// The `restore.done` sent, sent again while the control plane asks.
+    restore_done: Option<RestoreDone>,
+    restore_failed: bool,
+    /// Set-up (and any restore) is over.
+    setup_done: bool,
+    /// `shutdown` arrived: the daemon exits once a running write ends.
+    shutdown_requested: bool,
+    http: reqwest::Client,
 }
 
 impl Core {
@@ -427,6 +504,7 @@ impl Core {
         mut pi_rx: mpsc::Receiver<(u64, Output)>,
         mut local_rx: mpsc::UnboundedReceiver<socket::Incoming>,
         mut internal_rx: mpsc::UnboundedReceiver<Internal>,
+        mut capsule_rx: mpsc::UnboundedReceiver<CapsuleCall>,
     ) {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -454,6 +532,10 @@ impl Core {
                 }
                 Some(incoming) = local_rx.recv() => self.on_local(incoming),
                 Some(internal) = internal_rx.recv() => self.on_internal(internal),
+                Some((call, reply)) = capsule_rx.recv() => {
+                    let key = self.new_key("capsule");
+                    self.add_request(key, call, Purpose::Capsule(reply));
+                }
                 _ = tick.tick() => self.on_tick(),
             }
             self.check_outbox();
@@ -494,6 +576,10 @@ impl Core {
                 for r in &mut self.requests {
                     r.id = None;
                 }
+                // A `capsule.write` is answered on its own connection only;
+                // the control plane asks again on the next.
+                self.conn_gen += 1;
+                self.capsules.drain_waiters();
             }
             Msg::Stop(_) => unreachable!("handled in run"),
         }
@@ -548,6 +634,22 @@ impl Core {
         if let Some(abort) = &welcome.abort {
             self.on_abort(abort);
         }
+        let asks_restore = welcome.restore.is_some();
+        if let Some(restore) = welcome.restore {
+            let n = restore.manifest.n.unwrap_or(0);
+            if self.restore_done.is_none() && self.mark.restored_n() == Some(n) {
+                // A daemon that started again in a home already restored.
+                self.restore_done = Some(RestoreDone {
+                    ok: true,
+                    capsule_n: n,
+                    last_input_seq: self.mark.mark(),
+                    error: None,
+                    warnings: Vec::new(),
+                });
+            } else if self.restore_done.is_none() && !self.setup_started {
+                self.pending_restore = Some(restore);
+            }
+        }
         if !self.setup_started && !self.harness_blocked {
             self.setup_started = true;
             if self.harness_installed() {
@@ -568,11 +670,17 @@ impl Core {
                 self.send(DaemonToControl::Delta(delta));
             }
         }
+        if asks_restore && let Some(done) = self.restore_done.clone() {
+            self.send(DaemonToControl::RestoreDone(done));
+        }
     }
 
     fn on_control(&mut self, msg: ControlToDaemon) {
         match msg {
             ControlToDaemon::EventAck(ack) => {
+                if let Some(seq) = ack.seq {
+                    self.acked_seq = self.acked_seq.max(seq);
+                }
                 let tags = self.outbox.ack(ack.n);
                 self.acknowledge(&tags);
             }
@@ -604,8 +712,25 @@ impl Core {
         let res = match &req.call {
             ControlCall::Shutdown(s) => {
                 tracing::info!(reason = %s.reason, "shutdown requested by the control plane");
-                let _ = self.stop.send(true);
+                // A write in progress is finished first; the harness is
+                // stopped on the way out, and starts no new work meanwhile.
+                self.shutdown_requested = true;
+                if !self.capsules.is_running() {
+                    let _ = self.stop.send(true);
+                }
                 Response::done(req.id)
+            }
+            ControlCall::CapsuleWrite(w) => {
+                tracing::info!(reason = ?w.reason, "capsule.write");
+                if self.restore_failed || self.shutdown_requested {
+                    Response::failure(
+                        req.id,
+                        ErrorInfo::new(codes::INTERNAL, "no capsule can be written now"),
+                    )
+                } else {
+                    self.ask_write(Some(req.id));
+                    return;
+                }
             }
             other => Response::failure(
                 req.id,
@@ -632,7 +757,12 @@ impl Core {
         if self.link.is_none() {
             return;
         }
-        let now_state = (self.visible_turn(), self.mark.mark(), self.harness.clone());
+        let now_state = (
+            self.visible_turn(),
+            self.mark.mark(),
+            self.harness.clone(),
+            self.dirty(),
+        );
         let due = self.last_status_at.elapsed() >= self.timing.status;
         if !force && !due && self.last_status.as_ref() == Some(&now_state) {
             return;
@@ -643,8 +773,8 @@ impl Core {
         }
         self.last_status = Some(now_state.clone());
         self.last_status_at = Instant::now();
-        let (turn, mark, harness) = now_state;
-        self.send(messages::status(turn, mark, self.last_activity, harness));
+        let (turn, mark, harness, dirty) = now_state;
+        self.send(messages::status(turn, mark, self.last_activity, harness, dirty));
     }
 
     /// The open turn as the control plane knows it.
@@ -883,9 +1013,20 @@ impl Core {
         let forwarder = self.forwarder;
         let internal = self.internal_tx.clone();
         let base_env = self.base_env();
+        let restore = match (self.pending_restore.take(), self.capsule_ctx()) {
+            (Some(restore), Some(ctx)) => Some((restore, ctx, self.http.clone())),
+            _ => None,
+        };
+        self.restoring = restore.is_some();
         tokio::spawn(async move {
-            let cwd = setup(&settings, &runner, &config, forwarder, base_env, &internal).await;
-            let _ = internal.send(Internal::SetupDone { cwd });
+            let (cwd, restored) = setup(
+                &settings, &runner, &config, forwarder, base_env, &internal, restore,
+            )
+            .await;
+            let _ = internal.send(Internal::SetupDone {
+                cwd,
+                restored: restored.map(Box::new),
+            });
         });
     }
 
@@ -1015,8 +1156,10 @@ impl Core {
         let cmd = match self.cmd_queue.pop_front() {
             Some(cmd) => cmd,
             None => {
-                // An agent that cannot report may not start new work.
-                if !self.pi_ready || self.offline_aborted || self.outbox.is_full() {
+                // An agent that cannot report may not start new work, nor
+                // one that is shutting down.
+                if !self.pi_ready || self.offline_aborted || self.outbox.is_full() || self.shutdown_requested
+                {
                     return;
                 }
                 let Some((_, input)) = self.waiting.pop_first() else {
@@ -1270,6 +1413,7 @@ impl Core {
             }
         }
         let id = Uuid::now_v7();
+        self.changes += 1;
         self.turn = Some(Turn {
             id,
             started: Instant::now(),
@@ -1396,6 +1540,9 @@ impl Core {
         if !recorded.is_empty() {
             self.settle_started(fate, recorded);
         }
+        // The end of every turn writes a capsule.
+        self.changes += 1;
+        self.ask_write(None);
     }
 
     fn on_pi_exit(&mut self, how: &str) {
@@ -1444,6 +1591,9 @@ impl Core {
         if !recorded.is_empty() {
             self.settle_started(fate, recorded);
         }
+        // A turn the crash ended is a turn's end too.
+        self.changes += 1;
+        self.ask_write(None);
 
         let now = Instant::now();
         self.crashes.push_back(now);
@@ -1707,6 +1857,9 @@ impl Core {
                 }
             }
             Purpose::Cancel => {}
+            Purpose::Capsule(reply) => {
+                let _ = reply.send(outcome);
+            }
         }
     }
 
@@ -1729,6 +1882,9 @@ impl Core {
             },
             "pr.open" => self.prepare_pr(request.params, reply),
             "bash.check" => self.check_bash(request.params, reply),
+            "record_setup_step" => {
+                let _ = reply.send(self.record_setup_step(&request.params));
+            }
             other => {
                 let _ = reply.send(Err(ErrorInfo::new(
                     codes::UNKNOWN_METHOD,
@@ -1868,11 +2024,17 @@ impl Core {
 
     fn on_internal(&mut self, internal: Internal) {
         match internal {
-            Internal::SetupDone { cwd } => {
-                tracing::info!(cwd = %cwd.display(), "set-up done; starting the harness");
+            Internal::SetupDone { cwd, restored } => {
+                tracing::info!(cwd = %cwd.display(), "set-up done");
                 self.cwd = Some(cwd);
-                self.start_pi();
+                self.setup_done = true;
+                match restored {
+                    Some(outcome) => self.on_restored(*outcome),
+                    None => self.start_pi(),
+                }
+                self.maybe_write();
             }
+            Internal::CapsuleWritten { result, last } => self.on_capsule_written(result, last),
             Internal::SetupProblem(message) => {
                 self.notice(NoticeLevel::Error, codes::SETUP_STEP_FAILED, &message);
             }
@@ -1887,6 +2049,251 @@ impl Core {
                     }
                 }
             }
+        }
+    }
+
+    // ---- Capsules ------------------------------------------------------
+
+    /// Whether the workspace may have changed since the last capsule.
+    fn dirty(&self) -> bool {
+        self.turn.is_some() || self.changes != self.captured
+    }
+
+    /// What the capsule writer and restorer work with, once the thread is
+    /// known.
+    fn capsule_ctx(&self) -> Option<capsule::Ctx> {
+        let thread_id = self.thread_id?;
+        let config = self.config.as_ref()?;
+        let (file_cap, total_cap) = capsule::caps(&config.limits);
+        let mut env = self.base_env();
+        env.extend(gitsetup::git_env(&self.settings.git_config()));
+        Some(capsule::Ctx {
+            home: self.settings.home.clone(),
+            workspace: self.settings.workspace.clone(),
+            sessions_dir: self.settings.pi_sessions_dir(),
+            notes: self.settings.notes(),
+            git: capsule::git::Git {
+                runner: self.runner.clone(),
+                env,
+                exe: self.settings.exe.clone(),
+            },
+            thread_id,
+            harness_version: self.harness_version.clone(),
+            redactor: self.redactor.clone(),
+            file_cap,
+            total_cap,
+            thread_repo: config.repo.as_ref().map(|r| {
+                (
+                    gitsetup::repo_dir(Path::new(""), r)
+                        .to_string_lossy()
+                        .into_owned(),
+                    r.base_branch.clone(),
+                )
+            }),
+            base_dir: PathBuf::from(capsule::recipe::BASE_DIR),
+        })
+    }
+
+    /// Asks for a capsule write; `request` is a `capsule.write` to answer
+    /// when it ends.
+    fn ask_write(&mut self, request: Option<u64>) {
+        self.capsules.ask(request.map(|id| (self.conn_gen, id)));
+        self.maybe_write();
+    }
+
+    /// Starts the next write when one is asked for, none runs, and the
+    /// workspace is ready (set-up and any restore are over).
+    fn maybe_write(&mut self) {
+        if !self.setup_done || self.restoring || self.restore_failed || self.shutdown_requested {
+            return;
+        }
+        let Some(ctx) = self.capsule_ctx() else {
+            return;
+        };
+        if !self.capsules.next() {
+            return;
+        }
+        let last = self.capsule_last.take().unwrap_or_default();
+        let marks = capsule::Marks {
+            at_seq: self.acked_seq,
+            last_input_seq: self.mark.mark(),
+            consumed_input_seqs: self.mark.consumed_above(),
+            steps: self.mark.setup_steps().to_vec(),
+        };
+        self.write_from = self.changes;
+        self.last_capsule_at = Instant::now();
+        let caller = capsule::Caller {
+            tx: self.capsule_calls.clone(),
+        };
+        let client = self.http.clone();
+        let internal = self.internal_tx.clone();
+        tracing::info!("writing a capsule");
+        tokio::spawn(async move {
+            let (result, last) = capsule::write(&ctx, &marks, last, &caller, &client).await;
+            let _ = internal.send(Internal::CapsuleWritten { result, last });
+        });
+    }
+
+    fn on_capsule_written(&mut self, result: Result<capsule::Written, String>, last: capsule::Last) {
+        self.capsule_last = Some(last);
+        let waiters = self.capsules.finished();
+        let answer = match &result {
+            Ok(capsule::Written::Committed { n, uploaded }) => {
+                tracing::info!(n, uploaded, "capsule written");
+                self.captured = self.write_from;
+                Ok(CapsuleWriteResult {
+                    capsule_n: *n,
+                    skipped: false,
+                })
+            }
+            Ok(capsule::Written::Skipped { n }) => {
+                tracing::info!(n, "nothing changed since the last capsule");
+                self.captured = self.write_from;
+                Ok(CapsuleWriteResult {
+                    capsule_n: n.unwrap_or(0),
+                    skipped: true,
+                })
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "the capsule write failed; the previous capsule stays in force");
+                Err(ErrorInfo::new(
+                    codes::INTERNAL,
+                    format!(
+                        "the capsule was not written: {}",
+                        nanode_proto::text::cut_to_chars(e, 1000)
+                    ),
+                ))
+            }
+        };
+        for (conn, id) in waiters {
+            if conn != self.conn_gen {
+                continue;
+            }
+            let res = match &answer {
+                Ok(result) => Response::success(id, result).unwrap_or_else(|e| {
+                    Response::failure(id, ErrorInfo::new(codes::INTERNAL, e.to_string()))
+                }),
+                Err(e) => Response::failure(id, e.clone()),
+            };
+            self.send(DaemonToControl::Res(res));
+        }
+        if self.shutdown_requested {
+            let _ = self.stop.send(true);
+            return;
+        }
+        self.maybe_write();
+    }
+
+    /// Set-up restored a capsule (or failed to): the marks, `restore.done`,
+    /// the notice, the recipe, the harness (capsule.md, Restoring steps 4
+    /// to 6).
+    fn on_restored(&mut self, outcome: RestoreOutcome) {
+        self.restoring = false;
+        let done = match outcome.result {
+            Ok(restored) => {
+                if let Err(e) = self.mark.restore(
+                    outcome.n,
+                    outcome.last_input_seq,
+                    &outcome.consumed_input_seqs,
+                    &outcome.env.installed.steps,
+                ) {
+                    tracing::error!(error = %e, "cannot write state.json");
+                }
+                self.capsule_last = Some(capsule::Last {
+                    n: Some(outcome.n),
+                    ..capsule::Last::default()
+                });
+                tracing::info!(n = outcome.n, "capsule restored");
+                let done = RestoreDone {
+                    ok: true,
+                    capsule_n: outcome.n,
+                    last_input_seq: self.mark.mark(),
+                    error: None,
+                    warnings: restored.warnings,
+                };
+                if !restored.secret_files.is_empty() {
+                    let message = format!(
+                        "These files were left out of the capsule because they may hold secrets, and were not \
+                         restored: {}",
+                        restored.secret_files.join(", ")
+                    );
+                    self.notice(NoticeLevel::Warning, codes::FILES_NOT_RESTORED, &message);
+                }
+                self.run_recipe(&outcome.env, restored.setup_script);
+                self.start_pi();
+                done
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "the restore failed");
+                self.restore_failed = true;
+                self.harness_blocked = true;
+                self.harness = HarnessStatus::Unavailable;
+                RestoreDone {
+                    ok: false,
+                    capsule_n: outcome.n,
+                    last_input_seq: self.mark.mark(),
+                    error: Some(ErrorInfo::new(
+                        codes::INTERNAL,
+                        nanode_proto::text::cut_to_chars(&e, 1000),
+                    )),
+                    warnings: Vec::new(),
+                }
+            }
+        };
+        self.restore_done = Some(done.clone());
+        if self.link_ready {
+            self.send(DaemonToControl::RestoreDone(done));
+        }
+    }
+
+    /// The environment recipe, in the background, as the agent user; each
+    /// failing step is a `setup_step_failed` notice.
+    fn run_recipe(&mut self, env: &EnvPart, setup_script: Option<Vec<u8>>) {
+        let (steps, problems) = capsule::recipe::steps(setup_script, &env.installed);
+        for problem in problems {
+            self.notice(NoticeLevel::Warning, codes::SETUP_STEP_FAILED, &problem);
+        }
+        if steps.is_empty() {
+            return;
+        }
+        let runner = self.runner.clone();
+        let base_env = self.base_env();
+        let cwd = self.settings.workspace.clone();
+        let internal = self.internal_tx.clone();
+        tokio::spawn(async move {
+            for step in steps {
+                tracing::info!(step = %step.what, "running a recipe step");
+                if let Err(e) =
+                    capsule::recipe::run_step(&runner, &base_env, &cwd, &step, capsule::recipe::STEP_TIMEOUT)
+                        .await
+                {
+                    let _ = internal.send(Internal::SetupProblem(format!(
+                        "The setup step `{}` failed: {e}",
+                        nanode_proto::text::cut_to_chars(&step.what, 300)
+                    )));
+                }
+            }
+        });
+    }
+
+    /// `record_setup_step`: a command for the environment recipe.
+    fn record_setup_step(&mut self, params: &Value) -> LocalReply {
+        let command = params["command"].as_str().unwrap_or("").trim();
+        if command.is_empty() || command.len() > 4096 {
+            return Err(ErrorInfo::new(
+                codes::INVALID_REQUEST,
+                "command must be a non-empty string of at most 4096 bytes",
+            ));
+        }
+        match self.mark.record_step(command) {
+            Ok(added) => {
+                self.changes += 1;
+                Ok(json!({ "recorded": true, "new": added }))
+            }
+            Err(e) => Err(ErrorInfo::new(
+                codes::INTERNAL,
+                format!("cannot save the step: {e}"),
+            )),
         }
     }
 
@@ -1927,6 +2334,14 @@ impl Core {
         let now = Instant::now();
         if self.restart_at.is_some_and(|at| now >= at) {
             self.start_pi();
+        }
+        // Every ten minutes of an open turn, counted from the last write.
+        if self.turn.is_some()
+            && now.duration_since(self.last_capsule_at) >= self.timing.capsule_interval
+            && !self.capsules.is_running()
+            && !self.capsules.is_pending()
+        {
+            self.ask_write(None);
         }
         let offline = self
             .disconnected_since
@@ -2128,7 +2543,8 @@ async fn check_pushes(
 }
 
 /// Lays out the directories, writes the agent's git configuration, clones
-/// the repository and writes Pi's files. Returns Pi's working directory.
+/// the repository (or restores the capsule `restore` names) and writes Pi's
+/// files. Returns Pi's working directory, and the restore's outcome.
 /// Problems are reported on `problems` and do not stop the harness.
 ///
 /// Root never acts on a path the agent can change (see `agentfs`):
@@ -2142,7 +2558,8 @@ async fn setup(
     forwarder: std::net::SocketAddr,
     base_env: Vec<(String, String)>,
     problems: &mpsc::UnboundedSender<Internal>,
-) -> PathBuf {
+    restore: Option<(Restore, capsule::Ctx, reqwest::Client)>,
+) -> (PathBuf, Option<RestoreOutcome>) {
     let report = |message: String| {
         tracing::error!(%message, "set-up");
         let _ = problems.send(Internal::SetupProblem(message));
@@ -2196,8 +2613,35 @@ async fn setup(
         report(format!("writing Pi's configuration: {e:#}"));
     }
 
+    if let Some((restore, ctx, client)) = restore {
+        // The repositories come from the capsule, not from a clone. Pi
+        // starts in the thread's repository when the capsule had it.
+        let repo_dir = config
+            .repo
+            .as_ref()
+            .map(|r| gitsetup::repo_dir(&settings.workspace, r));
+        let workspace = settings.workspace.clone();
+        let pi_cwd = move || {
+            repo_dir
+                .clone()
+                .filter(|d| d.join(".git").exists())
+                .unwrap_or_else(|| workspace.clone())
+        };
+        let manifest = &restore.manifest;
+        tracing::info!(n = ?manifest.n, "restoring a capsule");
+        let result = capsule::restore::restore(&ctx, manifest, &restore.blobs, &pi_cwd, &client).await;
+        let outcome = RestoreOutcome {
+            n: manifest.n.unwrap_or(0),
+            last_input_seq: manifest.last_input_seq,
+            consumed_input_seqs: manifest.consumed_input_seqs.clone(),
+            env: manifest.env.clone(),
+            result,
+        };
+        return (pi_cwd(), Some(outcome));
+    }
+
     let Some(repo) = &config.repo else {
-        return settings.workspace.clone();
+        return (settings.workspace.clone(), None);
     };
     let mut env = base_env;
     env.extend(gitsetup::git_env(&settings.git_config()));
@@ -2205,7 +2649,7 @@ async fn setup(
         runner: runner.clone(),
         env,
     };
-    match git.clone_repo(repo, &settings.workspace).await {
+    let cwd = match git.clone_repo(repo, &settings.workspace).await {
         Ok(dir) => {
             tracing::info!(repo = %repo.full_name(), dir = %dir.display(), "repository ready");
             dir
@@ -2218,7 +2662,8 @@ async fn setup(
             ));
             settings.workspace.clone()
         }
-    }
+    };
+    (cwd, None)
 }
 
 #[cfg(test)]

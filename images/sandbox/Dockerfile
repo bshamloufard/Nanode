@@ -9,6 +9,7 @@
 #   /opt/nanode/bin/nanoded              the daemon; started as root by the adapter
 #   /opt/nanode/pi/node_modules/.bin/pi  the pinned harness
 #   /opt/nanode/extensions/nanode        Nanode's harness extension
+#   /opt/nanode/base                     the image's package lists (capsule recipe)
 #   /etc/nanode/agent-user               the name of the unprivileged agent user
 #   /var/lib/nanode                      NANODE_HOME (root)
 #   /workspace                           NANODE_WORKSPACE (the agent user's)
@@ -94,6 +95,21 @@ COPY --from=daemon /nanoded /opt/nanode/bin/nanoded
 # Nothing of Nanode's may be writable by the agent.
 RUN chown -R root:root /opt/nanode /etc/nanode && chmod -R go-w /opt/nanode /etc/nanode \
  && /opt/nanode/bin/nanoded --version
+
+# The base lists the capsule's environment recipe compares with
+# (docs/contracts/capsule.md): what the image itself installs, in the forms
+# the daemon reads (apt package names, global npm `name@version`, pip
+# `name==version`), and the image's name. The last step, so they describe
+# the finished image.
+ARG NANODE_BASE_IMAGE=nanode-sandbox
+RUN set -eu; \
+    install -d -m 0755 -o root -g root /opt/nanode/base; \
+    dpkg-query -W -f='${binary:Package}\n' | sort > /opt/nanode/base/apt.txt; \
+    npm ls -g --depth=0 --json | jq -r '.dependencies // {} | to_entries[] | "\(.key)@\(.value.version)"' | sort > /opt/nanode/base/npm-global.txt; \
+    python3 -m pip list --format=freeze --disable-pip-version-check | sort > /opt/nanode/base/pip.txt; \
+    printf '%s\n' "$NANODE_BASE_IMAGE" > /opt/nanode/base/image; \
+    chmod 0644 /opt/nanode/base/*; \
+    test -s /opt/nanode/base/apt.txt && test -s /opt/nanode/base/npm-global.txt && test -s /opt/nanode/base/pip.txt
 
 ENV NANODE_HOME=/var/lib/nanode \
     NANODE_WORKSPACE=/workspace

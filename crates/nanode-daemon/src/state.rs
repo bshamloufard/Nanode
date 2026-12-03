@@ -31,6 +31,14 @@ pub struct Persisted {
     /// Fates whose events are not acknowledged yet.
     #[serde(default)]
     pub outcomes: Vec<Outcome>,
+    /// Commands the agent recorded with `record_setup_step`, for the
+    /// capsule's environment recipe.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup_steps: Vec<String>,
+    /// The capsule this home was restored from, so that a daemon that
+    /// starts again does not restore it twice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_n: Option<i64>,
 }
 
 /// An input's fate, as the event that carries it says.
@@ -64,6 +72,8 @@ pub struct InputMark {
     /// plane sends them again after a restart.
     open: BTreeSet<i64>,
     outcomes: Vec<Kept>,
+    setup_steps: Vec<String>,
+    restored_n: Option<i64>,
 }
 
 impl InputMark {
@@ -92,7 +102,47 @@ impl InputMark {
                 .into_iter()
                 .map(|outcome| Kept { tag: None, outcome })
                 .collect(),
+            setup_steps: persisted.setup_steps,
+            restored_n: persisted.restored_n,
         }
+    }
+
+    /// Settled inputs above the mark.
+    pub fn consumed_above(&self) -> Vec<i64> {
+        self.settled_above.iter().copied().collect()
+    }
+
+    /// The recorded setup steps, in order.
+    pub fn setup_steps(&self) -> &[String] {
+        &self.setup_steps
+    }
+
+    /// Appends a setup step (once: a command already recorded is not
+    /// added again). Returns whether it was added.
+    pub fn record_step(&mut self, command: &str) -> std::io::Result<bool> {
+        if self.setup_steps.iter().any(|s| s == command) {
+            return Ok(false);
+        }
+        self.setup_steps.push(command.to_owned());
+        self.save().map(|()| true)
+    }
+
+    /// The capsule this home was restored from.
+    pub fn restored_n(&self) -> Option<i64> {
+        self.restored_n
+    }
+
+    /// Takes the marks and steps of a restored capsule (capsule.md,
+    /// Restoring step 4): inputs at or below `mark` and those in
+    /// `consumed` are settled.
+    pub fn restore(&mut self, n: i64, mark: i64, consumed: &[i64], steps: &[String]) -> std::io::Result<()> {
+        self.mark = mark;
+        self.settled_above = consumed.iter().copied().filter(|s| *s > mark).collect();
+        self.open.clear();
+        self.outcomes.clear();
+        self.setup_steps = steps.to_vec();
+        self.restored_n = Some(n);
+        self.save()
     }
 
     /// The mark.
@@ -178,6 +228,8 @@ impl InputMark {
             last_input_seq: self.mark,
             consumed_input_seqs: self.settled_above.iter().copied().collect(),
             outcomes: self.outcomes.iter().map(|k| k.outcome.clone()).collect(),
+            setup_steps: self.setup_steps.clone(),
+            restored_n: self.restored_n,
         };
         let bytes = serde_json::to_vec(&persisted).map_err(std::io::Error::other)?;
         crate::files::write_atomic(&self.path, &bytes, 0o600)
@@ -245,6 +297,21 @@ mod tests {
         m.acknowledge(&[11, 12]).expect("save");
         assert!(m.outcomes().is_empty());
         assert!(InputMark::load(home.path()).outcomes().is_empty());
+    }
+
+    #[test]
+    fn steps_and_a_restore_are_saved() {
+        let home = tempfile::tempdir().expect("tmp");
+        let mut m = InputMark::load(home.path());
+        assert!(m.record_step("npm i -g pnpm").expect("save"));
+        assert!(!m.record_step("npm i -g pnpm").expect("save"));
+        m.restore(7, 20, &[22, 3], &["make".to_owned()]).expect("save");
+        let again = InputMark::load(home.path());
+        assert_eq!(again.mark(), 20);
+        assert_eq!(again.consumed_above(), [22]);
+        assert!(again.knows(22) && !again.knows(21));
+        assert_eq!(again.setup_steps(), ["make"]);
+        assert_eq!(again.restored_n(), Some(7));
     }
 
     #[test]
