@@ -216,15 +216,27 @@ pub struct ExecOutput {
     pub truncated: bool,
 }
 
-/// A port made reachable from the internet.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A port made reachable from the internet. `Debug` redacts `url` and
+/// `handle`, which are credentials.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExposedPort {
     /// Where it answers. A credential: never logged.
     pub url: Url,
     /// When it stops answering.
     pub expires_at: DateTime<Utc>,
-    /// What `revoke_port` needs; opaque to the caller.
+    /// What `revoke_port` needs; opaque to the caller. May hold the URL's
+    /// token: never logged.
     pub handle: String,
+}
+
+impl std::fmt::Debug for ExposedPort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExposedPort")
+            .field("url", &"[redacted]")
+            .field("expires_at", &self.expires_at)
+            .field("handle", &"[redacted]")
+            .finish()
+    }
 }
 
 /// What a provider can do.
@@ -372,4 +384,22 @@ pub fn standard_labels(thread_id: Uuid, generation: i64, key: &str, env: &str) -
 /// The idempotency key of a thread's sandbox at one generation.
 pub fn sandbox_key(thread_id: Uuid, generation: i64) -> String {
     format!("nanode-{thread_id}-{generation}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exposed_port_debug_redacts_its_credentials() {
+        let exposed = ExposedPort {
+            url: Url::parse("https://6080-sb.proxy.example/?token=nanode-dummy-url-token").expect("url"),
+            expires_at: DateTime::<Utc>::UNIX_EPOCH,
+            handle: "6080:nanode-dummy-handle-token".into(),
+        };
+        let printed = format!("{exposed:?}");
+        assert!(!printed.contains("nanode-dummy"), "{printed}");
+        assert!(!printed.contains("proxy.example"), "{printed}");
+        assert!(printed.contains("expires_at"), "{printed}");
+    }
 }
