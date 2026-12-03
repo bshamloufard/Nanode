@@ -228,6 +228,30 @@ pub fn processes_of(dir: &Path, group: Option<i32>) -> Vec<Proc> {
     found
 }
 
+/// The directories outside its profile that each running browser of
+/// `procs` holds: Chromium keeps its single-instance socket in a directory
+/// of its own under the temporary directory (`SingletonSocket` in the
+/// profile links there), and only a clean exit removes it.
+pub fn browser_temp_dirs(procs: &[Proc]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for proc in procs {
+        let Some(profile) = proc
+            .cmdline
+            .split(' ')
+            .find_map(|a| a.strip_prefix("--user-data-dir="))
+        else {
+            continue;
+        };
+        if let Ok(socket) = std::fs::read_link(Path::new(profile).join("SingletonSocket"))
+            && let Some(dir) = socket.parent()
+            && !found.iter().any(|d: &PathBuf| d == dir)
+        {
+            found.push(dir.to_path_buf());
+        }
+    }
+    found
+}
+
 /// The processes of `dir` (see [`processes_of`]) that are part of a screen.
 pub fn screen_processes(dir: &Path, group: Option<i32>) -> Vec<Proc> {
     processes_of(dir, group)

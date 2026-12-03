@@ -220,6 +220,21 @@ fn list(procs: &[Proc]) -> String {
     procs.iter().map(|p| format!("\n  {p}")).collect()
 }
 
+/// The directories the machine's running browser holds outside the
+/// machine (see [`screen::browser_temp_dirs`]); there is one.
+fn browser_dirs(dir: &std::path::Path, group: Option<i32>) -> Vec<std::path::PathBuf> {
+    let running = screen::screen_processes(dir, group);
+    let dirs = screen::browser_temp_dirs(&running);
+    assert!(!dirs.is_empty(), "the browser's directories:{}", list(&running));
+    dirs
+}
+
+/// Checks the browser left none of `dirs` behind.
+fn assert_gone(dirs: &[std::path::PathBuf]) {
+    let left: Vec<&std::path::PathBuf> = dirs.iter().filter(|d| d.exists()).collect();
+    assert!(left.is_empty(), "the browser left {left:?}");
+}
+
 /// Stops the system and checks that it left nothing: no process that
 /// belonged to any of its machines (or anything else under its directory),
 /// and no directory.
@@ -480,6 +495,7 @@ async fn the_agent_sends_a_video() {
         list(&left)
     );
 
+    let outside = browser_dirs(&dir, group);
     sys.set_sleep_intervals(1, AWAKE.1).await;
     sys.wait_state(thread, "warm", STATE_LIMIT).await;
     let left = screen::screen_processes(&dir, group);
@@ -488,6 +504,7 @@ async fn the_agent_sends_a_video() {
         "nothing of the screen after the pause:{}",
         list(&left)
     );
+    assert_gone(&outside);
     eprintln!("{NAME}: {:.1} s", began.elapsed().as_secs_f64());
     stop_and_check_clean(sys).await;
 }
@@ -815,6 +832,8 @@ async fn the_user_takes_control() {
     );
 
     // The thread pauses: the desktop stops and the URL stops answering.
+    let (dir, group) = machine_of(&sys, thread).await;
+    let outside = browser_dirs(&dir, group);
     sys.set_sleep_intervals(1, AWAKE.1).await;
     sys.wait_state(thread, "warm", STATE_LIMIT).await;
     desktop_state_after(&sys, thread, agent_seq, "desktop.state stopped", |d| {
@@ -832,13 +851,13 @@ async fn the_user_takes_control() {
         "the live view's WebSocket no longer opens"
     );
     assert!(vnc.closed_within(EVENT_LIMIT).await, "the open viewer was cut");
-    let (dir, group) = machine_of(&sys, thread).await;
     let left = screen::screen_processes(&dir, group);
     assert!(
         left.is_empty(),
         "nothing of the screen after the pause:{}",
         list(&left)
     );
+    assert_gone(&outside);
     eprintln!("{NAME}: {:.1} s", began.elapsed().as_secs_f64());
     stop_and_check_clean(sys).await;
 }
@@ -933,6 +952,7 @@ async fn nothing_runs_without_a_screen_task() {
     );
 
     // Both pause; neither has anything of a screen left.
+    let outside = browser_dirs(&used_dir, used_group);
     sys.set_sleep_intervals(1, AWAKE.1).await;
     sys.wait_state(plain, "warm", STATE_LIMIT).await;
     sys.wait_state(used, "warm", STATE_LIMIT).await;
@@ -944,6 +964,7 @@ async fn nothing_runs_without_a_screen_task() {
             list(&left)
         );
     }
+    assert_gone(&outside);
     let stopped = sys.stored_events(used).await;
     assert!(
         stopped
