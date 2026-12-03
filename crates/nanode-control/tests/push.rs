@@ -520,7 +520,9 @@ async fn a_flag_that_is_off_sends_nothing_for_its_reason() {
     let turn = open_turn(&w.app, thread, &mut d, 1).await;
     d.event(turn_completed(2, turn)).await.unwrap();
     // The next turn asks for approval: that flag is still on. One job runs
-    // at a time, so once it is pushed the turn's job is done.
+    // at a time, so once it is pushed the turn's job is done. A turn needs
+    // an input of its own, so the user writes again first.
+    w.app.message(&token, thread, "m-2", "more").await;
     let turn = open_turn(&w.app, thread, &mut d, 3).await;
     approval(&mut d, 1).await;
     let pushes = w.pushes(1).await;
