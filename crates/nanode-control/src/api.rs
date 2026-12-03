@@ -33,8 +33,10 @@ use crate::store::{CreateOutcome, NewThread, ThreadRow};
 /// Characters of the first message used as a thread's title.
 const TITLE_FROM_MESSAGE_CHARS: usize = 80;
 
-/// The user a request is made for, from its bearer token. A user whose
-/// account is being deleted is refused with 409 `account_deleting`.
+/// The user a request is made for, from its bearer token. A user the
+/// operator does not let in is refused with 403 `not_allowed` before
+/// anything is stored for them; a user whose account is being deleted with
+/// 409 `account_deleting`.
 #[derive(Debug, Clone, Copy)]
 pub struct User(pub Uuid);
 
@@ -64,7 +66,11 @@ pub(crate) async fn verified_user(parts: &Parts, core: &Core) -> Result<crate::a
     let token = crate::auth::bearer(&parts.headers).ok_or_else(ApiError::unauthorized)?;
     core.verifier.verify(token).await.map_err(|e| {
         tracing::debug!(error = %e, "access token refused");
-        ApiError::unauthorized()
+        if e == crate::auth::AuthError::NotAllowed {
+            ApiError::not_allowed()
+        } else {
+            ApiError::unauthorized()
+        }
     })
 }
 

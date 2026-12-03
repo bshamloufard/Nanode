@@ -28,6 +28,7 @@ const MINIMUM: &[(&str, &str)] = &[
     ("SUPABASE_URL", "https://project.supabase.example.test"),
     ("ANTHROPIC_API_KEY", "sk-ant-fake-check-tests"),
     ("DAYTONA_API_KEY", "nanode-dummy-daytona-key"),
+    ("NANODE_ALLOWED_USERS", "owner@example.test"),
 ];
 
 fn with(extra: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
@@ -84,7 +85,7 @@ fn an_empty_environment_names_every_variable_of_every_feature() {
     assert_eq!(
         line(&report, Feature::Service),
         format!(
-            "service (required): missing PUBLIC_BASE_URL, DAEMON_TOKEN_SIGNING_KEY, PROXY_TOKEN_SIGNING_KEY. {} {}",
+            "service (required): missing PUBLIC_BASE_URL, NANODE_ALLOWED_USERS, DAEMON_TOKEN_SIGNING_KEY, PROXY_TOKEN_SIGNING_KEY. {} {}",
             Feature::Service.about(),
             Feature::Service.source()
         )
@@ -93,6 +94,34 @@ fn an_empty_environment_names_every_variable_of_every_feature() {
         text.lines().last(),
         Some("nanode-control would not start: fix service, database, sign-in, model, sandbox.")
     );
+}
+
+/// H1: the service does not start without the list of who may use it, and
+/// a wrong entry is named by its place, never by its value.
+#[test]
+fn the_allowed_users_are_required_and_checked() {
+    let report = check(&env(&with(&[("NANODE_ALLOWED_USERS", "")])));
+    assert!(!report.would_start());
+    assert!(
+        line(&report, Feature::Service).starts_with("service (required): missing NANODE_ALLOWED_USERS."),
+        "{}",
+        report.render()
+    );
+    let report = check(&env(&with(&[(
+        "NANODE_ALLOWED_USERS",
+        "owner@example.test, someone",
+    )])));
+    assert!(!report.would_start());
+    let text = report.render();
+    assert_eq!(
+        line(&report, Feature::Service),
+        "service (required): invalid NANODE_ALLOWED_USERS: entry 2 is neither an email nor a user id."
+    );
+    assert!(!text.contains("someone") && !text.contains("owner@"), "{text}");
+    for ok in ["*", "Owner@Example.test,0193a6c2-0000-7000-8000-000000000001"] {
+        let report = check(&env(&with(&[("NANODE_ALLOWED_USERS", ok)])));
+        assert!(report.would_start(), "{}", report.render());
+    }
 }
 
 #[test]
@@ -476,6 +505,7 @@ fn markers_that_read() -> Vec<(String, String)> {
             "DAYTONA_SIZES" => r#"{"medium": {"vcpus": 2, "memory_mib": 4096, "disk_gib": 8}}"#.to_owned(),
             "DAYTONA_POOL" => r#"{"vcpus": 10, "memory_mib": 10240, "disk_gib": 30}"#.to_owned(),
             "DAYTONA_TOOLBOX_HOST_SUFFIX" => format!("{m}.example.test"),
+            "NANODE_ALLOWED_USERS" => format!("{m}@example.test"),
             "PRICING_TABLE_PATH" | "NANODE_RATES_FILE" | "NANODE_APP_LINK_URL" => continue,
             name if name.ends_with("_URL") || name == "S3_ENDPOINT" => format!("https://{m}.example.test"),
             _ => m,

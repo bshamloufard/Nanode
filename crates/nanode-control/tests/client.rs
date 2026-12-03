@@ -1012,3 +1012,76 @@ async fn shutdown_closes_client_sockets_with_1012() {
     assert_eq!(c.closed().await, close::SERVER_RESTART);
     assert_eq!(d.closed().await, 1012);
 }
+
+/// H1: a valid token is not enough. Only the users the operator lists (by
+/// id, or by email without regard to case) get in; anyone else gets 403
+/// `not_allowed` on every route and 4403 on the socket, and nothing is
+/// stored for them. An anonymous sign-in is refused even when listed, and
+/// also by `*`.
+#[tokio::test]
+async fn only_the_listed_users_may_use_the_service() {
+    use nanode_control::auth::AllowedUsers;
+    let db = need_db!();
+    let listed_id = Uuid::new_v4();
+    let allowed = AllowedUsers::parse(&format!("Owner@Example.test, {listed_id}")).unwrap();
+    let app = TestApp::start_full(db, |_| {}, |c| c.auth.allowed_users = allowed, None).await;
+    let by_id = app
+        .jwks
+        .token_with(listed_id, json!({"email": "", "is_anonymous": false}));
+    let by_email_user = Uuid::new_v4();
+    let by_email = app.jwks.token_with(
+        by_email_user,
+        json!({"email": "owner@EXAMPLE.test", "is_anonymous": false}),
+    );
+    let stranger = Uuid::new_v4();
+    let unlisted = app.jwks.token_with(
+        stranger,
+        json!({"email": "someone@example.test", "is_anonymous": false}),
+    );
+    let anonymous = app
+        .jwks
+        .token_with(listed_id, json!({"email": "", "is_anonymous": true}));
+
+    for token in [&by_id, &by_email] {
+        let (status, body) = app.get(token, "/v1/me").await;
+        assert_eq!(status, 200, "{body}");
+    }
+    for token in [&unlisted, &anonymous] {
+        for (status, body) in [
+            app.get(token, "/v1/me").await,
+            app.get(token, "/v1/threads").await,
+            app.post(token, "/v1/threads", json!({})).await,
+            app.delete(token, "/v1/me").await,
+        ] {
+            assert_eq!(
+                (status, body["error"]["code"].as_str()),
+                (403, Some("not_allowed")),
+                "{body}"
+            );
+        }
+        let mut socket = ClientConn::connect(&app, Some(token), Some(Uuid::new_v4())).await;
+        assert_eq!(socket.closed().await, close::NOT_ALLOWED);
+    }
+    // Nothing was stored for the stranger.
+    let rows: i64 = sqlx::query_scalar("select count(*) from user_settings where user_id = $1")
+        .bind(stranger)
+        .fetch_one(&app.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+
+    // `*` lets in anyone who can sign in, but never an anonymous sign-in.
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let anyone = app.jwks.token_with(
+        Uuid::new_v4(),
+        json!({"email": "anyone@example.test", "is_anonymous": false}),
+    );
+    assert_eq!(app.get(&anyone, "/v1/me").await.0, 200);
+    let anonymous = app.jwks.token_with(Uuid::new_v4(), json!({"is_anonymous": true}));
+    let (status, body) = app.get(&anonymous, "/v1/me").await;
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (403, Some("not_allowed"))
+    );
+}

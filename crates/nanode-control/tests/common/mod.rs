@@ -241,6 +241,22 @@ impl Jwks {
     pub fn token(&self, user: Uuid) -> String {
         self.token_for(user, 3600)
     }
+
+    /// An access token for `user`, valid for an hour, with `extra` claims
+    /// added (`email`, `is_anonymous`).
+    pub fn token_with(&self, user: Uuid, extra: Value) -> String {
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = Some(self.kid.clone());
+        let now = Utc::now().timestamp();
+        let mut claims = json!({
+            "sub": user.to_string(), "exp": now + 3600, "iat": now,
+            "iss": self.issuer, "aud": "authenticated", "role": "authenticated",
+        });
+        if let (Some(c), Some(extra)) = (claims.as_object_mut(), extra.as_object()) {
+            c.extend(extra.clone());
+        }
+        jsonwebtoken::encode(&header, &claims, &self.key).expect("sign")
+    }
 }
 
 // ---- Sandbox provider -------------------------------------------------------

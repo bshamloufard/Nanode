@@ -491,6 +491,10 @@ impl System {
         config.database_url = Secret::new(db.url.to_string());
         config.auth.issuer = auth.issuer().to_owned();
         config.auth.jwks_url = auth.jwks_url().parse().context("JWKS URL")?;
+        // Users are made during a test (`System::create_user`), after the
+        // service starts, so the list is `*`: anyone the fake sign-in
+        // knows. The list itself is tested in nanode-control's client tests.
+        config.auth.allowed_users = nanode_control::auth::AllowedUsers::Anyone;
         config.anthropic.base_url = anthropic.base_url().clone();
         config.anthropic.api_key = Secret::new(anthropic.api_key());
         config.github_api_url = github.api_url().clone();

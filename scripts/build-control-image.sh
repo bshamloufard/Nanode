@@ -81,7 +81,7 @@ set +e
 out="$(docker run --rm --network none "$TAG" --check-config)"
 code=$?
 set -e
-[ "$code" = 1 ] && for v in PUBLIC_BASE_URL DAEMON_TOKEN_SIGNING_KEY DATABASE_URL SUPABASE_URL ANTHROPIC_API_KEY DAYTONA_API_KEY S3_ENDPOINT GITHUB_APP_ID APNS_TEAM_ID SECRETS_ENCRYPTION_KEY CRON_SHARED_SECRET; do
+[ "$code" = 1 ] && for v in PUBLIC_BASE_URL NANODE_ALLOWED_USERS DAEMON_TOKEN_SIGNING_KEY DATABASE_URL SUPABASE_URL ANTHROPIC_API_KEY DAYTONA_API_KEY S3_ENDPOINT GITHUB_APP_ID APNS_TEAM_ID SECRETS_ENCRYPTION_KEY CRON_SHARED_SECRET; do
   printf '%s' "$out" | grep -q "$v" || { echo "      --check-config did not name $v"; code=99; }
 done
 printf '%s' "$out" | grep -q '^nanode-control would not start' || code=98
@@ -99,7 +99,7 @@ psql -X -q "$DB_URL" -f supabase/local/auth.sql >/dev/null
 port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
 container="$(docker run -d --network host \
   -e PORT="$port" -e NANODE_BIND_ADDR=127.0.0.1 -e PUBLIC_BASE_URL="http://127.0.0.1:$port" -e DATABASE_URL="$DB_URL" \
-  -e SUPABASE_URL=http://127.0.0.1:1 -e ANTHROPIC_BASE_URL=http://127.0.0.1:1 \
+  -e SUPABASE_URL=http://127.0.0.1:1 -e ANTHROPIC_BASE_URL=http://127.0.0.1:1 -e NANODE_ALLOWED_USERS='*' \
   -e ANTHROPIC_API_KEY=sk-ant-fake-image-check \
   -e DAYTONA_API_URL=http://127.0.0.1:1/api -e DAYTONA_API_KEY=nanode-dummy-image-check \
   -e DAEMON_TOKEN_SIGNING_KEY="$(openssl rand -base64 48)" \

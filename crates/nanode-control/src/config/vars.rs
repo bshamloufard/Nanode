@@ -80,7 +80,7 @@ impl Feature {
     pub fn about(self) -> &'static str {
         match self {
             Feature::Service => {
-                "The address sandboxes and clients reach the service at, and the keys it signs its own tokens with."
+                "The address sandboxes and clients reach the service at, the keys it signs its own tokens with, and who may use it."
             }
             Feature::Database => {
                 "Postgres, which holds every thread, event and setting; nothing works without it."
@@ -114,7 +114,7 @@ impl Feature {
     pub fn source(self) -> &'static str {
         match self {
             Feature::Service => {
-                "PUBLIC_BASE_URL is the service's public address (NEEDS_FROM_OWNER.md item 8); make each signing key with openssl rand -base64 48."
+                "PUBLIC_BASE_URL is the service's public address (NEEDS_FROM_OWNER.md item 8); make each signing key with openssl rand -base64 48; NANODE_ALLOWED_USERS lists the emails or user ids that may use the service (* for anyone who can sign in)."
             }
             Feature::Database | Feature::SignIn | Feature::Storage => "See NEEDS_FROM_OWNER.md item 7.",
             Feature::Model => "See NEEDS_FROM_OWNER.md item 4.",
@@ -226,6 +226,8 @@ pub const VARS: &[Var] = &[
     var("PROXY_TOKEN_SIGNING_KEY", F::Service, Required)
         .secret()
         .stand_in(DUMMY_KEY),
+    // `*` turns the check off, so a stand-in hides no other problem.
+    var("NANODE_ALLOWED_USERS", F::Service, Required).stand_in("*"),
     var("NANODE_MAX_ACTIVE_THREADS_LIMIT", F::Service, Optional),
     var("NANODE_TICK_INTERVAL_SECS", F::Service, Optional),
     var("NANODE_TRUSTED_PROXY_HOPS", F::Service, Optional),
