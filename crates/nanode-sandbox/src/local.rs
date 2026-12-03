@@ -41,6 +41,17 @@
 //! dead and is never signalled, so a reused id cannot make the provider
 //! signal someone else's processes.
 //!
+//! **The run log.** `<root>/.running.log` records, one line per change, when
+//! a machine may start running (`up`: written by `create` and `resume`
+//! before any of its processes start or continue) and when it has stopped
+//! (`down`: written by `pause`, `destroy` and `force_stop` once every
+//! process is stopped or dead). Lines are appended in the order the changes
+//! happen, so reading them in order never shows fewer machines running than
+//! there were; [`most_running`] gives the high-water mark. It exists so a
+//! test can check a limit on running machines from the provider's side
+//! ([`read_run_log`]). A machine whose processes die by themselves stays
+//! `up` in the log until it is destroyed or force-stopped.
+//!
 //! Known limits: a process that leaves the machine's process group (for
 //! example with `setsid`) escapes `pause` and `destroy`; and if something
 //! outside the provider kills the placeholder leader, the rest of the group
@@ -92,6 +103,70 @@ const SETTLE_DEADLINE: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 pub use crate::EXEC_TIMEOUT_EXIT_CODE;
+
+/// The run log's file name under the provider's root (see the module
+/// documentation). Hidden, so it is never taken for a machine.
+pub const RUN_LOG: &str = ".running.log";
+
+/// One line of the run log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunChange {
+    /// When it was written.
+    pub at: DateTime<Utc>,
+    /// The machine's key.
+    pub key: String,
+    /// `true` (`up`): the machine may run from here on; `false` (`down`):
+    /// none of its processes runs any more.
+    pub running: bool,
+}
+
+/// The run log of the provider over `root`, in the order it was written;
+/// empty when no machine was ever made there.
+pub fn read_run_log(root: &Path) -> io::Result<Vec<RunChange>> {
+    let text = match std::fs::read_to_string(root.join(RUN_LOG)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    text.lines()
+        .map(|line| {
+            let bad = || io::Error::new(io::ErrorKind::InvalidData, format!("bad run log line {line:?}"));
+            let mut parts = line.splitn(3, ' ');
+            let (Some(at), Some(change), Some(key)) = (parts.next(), parts.next(), parts.next()) else {
+                return Err(bad());
+            };
+            let at = DateTime::parse_from_rfc3339(at)
+                .map_err(|_| bad())?
+                .with_timezone(&Utc);
+            let running = match change {
+                "up" => true,
+                "down" => false,
+                _ => return Err(bad()),
+            };
+            Ok(RunChange {
+                at,
+                key: key.to_owned(),
+                running,
+            })
+        })
+        .collect()
+}
+
+/// The most machines `log` shows running at once. A repeated `up` or
+/// `down` of one machine changes nothing.
+pub fn most_running(log: &[RunChange]) -> usize {
+    let mut running = std::collections::BTreeSet::new();
+    let mut most = 0;
+    for change in log {
+        if change.running {
+            running.insert(change.key.as_str());
+        } else {
+            running.remove(change.key.as_str());
+        }
+        most = most.max(running.len());
+    }
+    most
+}
 
 /// Configuration of the local provider.
 #[derive(Debug, Clone)]
@@ -178,6 +253,29 @@ impl LocalProvider {
         }
         validate_name(&sandbox.id)?;
         Ok(Machine::new(self.config.root.join(&sandbox.id)))
+    }
+
+    /// Appends a line to the run log: one `write` to a file opened for
+    /// appending, so concurrent lines never interleave.
+    async fn record_run(&self, key: &str, running: bool) -> Result<(), ProviderError> {
+        let line = format!(
+            "{} {} {key}\n",
+            Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            if running { "up" } else { "down" }
+        );
+        let path = self.config.root.join(RUN_LOG);
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write as _;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(&path)?
+                .write_all(line.as_bytes())
+        })
+        .await
+        .map_err(|e| ProviderError::fatal(format!("writing the run log: {e}")))?
+        .map_err(|e| io_fatal("writing the run log", e))
     }
 
     fn sandbox_ref(id: &str) -> SandboxRef {
@@ -395,6 +493,7 @@ impl SandboxProvider for LocalProvider {
         match tokio::fs::rename(&staging, &target).await {
             Ok(()) => {
                 let machine = Machine::new(target);
+                self.record_run(&spec.key, true).await?;
                 let (pgid, pgid_start) = self.start_group(&machine).await?;
                 machine
                     .write_meta(&Meta {
@@ -423,6 +522,7 @@ impl SandboxProvider for LocalProvider {
                 if meta.state == StoredState::Running && meta.pgid.is_none() {
                     // The winner died between the rename and starting the
                     // group: finish its work.
+                    self.record_run(&spec.key, true).await?;
                     let (pgid, start) = self.start_group(&machine).await?;
                     meta.pgid = Some(pgid);
                     meta.pgid_start = start;
@@ -490,12 +590,14 @@ impl SandboxProvider for LocalProvider {
                 kill_group(pgid).await?;
             }
             remove_machine_dir(&machine).await?;
+            self.record_run(&sandbox.id, false).await?;
             drop(lock);
             return Ok(PauseKind::Memory);
         }
 
         if meta.state == StoredState::Stopped || meta.pgid.is_none() {
             // Already stopped: only the disk survives, and nothing runs.
+            self.record_run(&sandbox.id, false).await?;
             return Ok(PauseKind::Disk);
         }
         let Some(pgid) = live_group(&meta).await else {
@@ -503,6 +605,7 @@ impl SandboxProvider for LocalProvider {
             meta.pgid = None;
             meta.pgid_start = None;
             machine.write_meta(&meta).await?;
+            self.record_run(&sandbox.id, false).await?;
             return Ok(PauseKind::Disk);
         };
         if meta.state != StoredState::Paused {
@@ -516,6 +619,7 @@ impl SandboxProvider for LocalProvider {
             tracing::warn!(machine = %machine.name(), pgid, "processes did not all stop in time");
             return Err(ProviderError::transient());
         }
+        self.record_run(&sandbox.id, false).await?;
         tracing::info!(machine = %machine.name(), pgid, "machine paused");
         Ok(PauseKind::Memory)
     }
@@ -532,6 +636,7 @@ impl SandboxProvider for LocalProvider {
             StoredState::Stopped => None,
             _ => live_group(&meta).await,
         };
+        self.record_run(&sandbox.id, true).await?;
         let outcome = match live {
             Some(pgid) => {
                 if meta.state == StoredState::Paused {
@@ -577,6 +682,7 @@ impl SandboxProvider for LocalProvider {
             Err(e) => return Err(e),
         }
         remove_machine_dir(&machine).await?;
+        self.record_run(&sandbox.id, false).await?;
         tracing::info!(machine = %machine.name(), "machine destroyed");
         Ok(())
     }
@@ -690,6 +796,7 @@ impl ProviderCheckHooks for LocalProvider {
         meta.pgid = None;
         meta.pgid_start = None;
         machine.write_meta(&meta).await?;
+        self.record_run(&sandbox.id, false).await?;
         tracing::info!(machine = %machine.name(), "machine force-stopped");
         Ok(())
     }

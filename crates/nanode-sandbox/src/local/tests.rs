@@ -678,3 +678,93 @@ fn stat_lines_parse_with_odd_command_names() {
     assert_eq!(parse_stat("7 (sleep) S 1 7 7 0 -1"), Some(('S', 7)));
     assert_eq!(parse_stat("garbage"), None);
 }
+
+/// The keys and changes of the run log, in order.
+fn run_log(fx: &Fixture) -> Vec<(String, bool)> {
+    read_run_log(fx.root())
+        .expect("the run log")
+        .into_iter()
+        .map(|c| (c.key, c.running))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_run_log_records_when_machines_start_and_stop() {
+    let fx = Fixture::new();
+    assert_eq!(read_run_log(fx.root()).expect("no log yet"), []);
+    let a = fx.create().await;
+    let b = fx.create().await;
+    fx.provider.start_daemon(&a, &boot()).await.expect("start_daemon");
+    fx.provider.pause(&a).await.expect("pause");
+    fx.provider.resume(&a, &boot()).await.expect("resume");
+    fx.provider.force_stop(&b).await.expect("force_stop");
+    fx.provider.destroy(&a).await.expect("destroy");
+    fx.provider.destroy(&b).await.expect("destroy");
+    let (a, b) = (a.id, b.id);
+    assert_eq!(
+        run_log(&fx),
+        [
+            (a.clone(), true),
+            (b.clone(), true),
+            (a.clone(), false),
+            (a.clone(), true),
+            (b.clone(), false),
+            (a, false),
+            (b, false),
+        ]
+    );
+    let log = read_run_log(fx.root()).expect("the run log");
+    assert!(log.windows(2).all(|w| w[0].at <= w[1].at), "{log:?}");
+    assert_eq!(most_running(&log), 2);
+    // Not a machine: listing skips it.
+    assert_eq!(fx.provider.list(&BTreeMap::new()).await.expect("list"), []);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_creates_and_pauses_keep_the_run_log_whole() {
+    let fx = Fixture::new();
+    let mut creates = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let (provider, spec) = (fx.provider.clone(), fx.spec());
+        creates.spawn(async move { provider.create(&spec).await });
+    }
+    let made: Vec<SandboxRef> = creates
+        .join_all()
+        .await
+        .into_iter()
+        .map(|r| r.expect("create"))
+        .collect();
+    let mut pauses = tokio::task::JoinSet::new();
+    for m in made {
+        let provider = fx.provider.clone();
+        pauses.spawn(async move { provider.pause(&m).await });
+    }
+    for paused in pauses.join_all().await {
+        paused.expect("pause");
+    }
+    let log = read_run_log(fx.root()).expect("every line parses");
+    assert_eq!(log.len(), 16, "{log:?}");
+    assert_eq!(most_running(&log), 8);
+    assert!(log[8..].iter().all(|c| !c.running), "{log:?}");
+}
+
+#[test]
+fn most_running_counts_each_machine_once() {
+    let change = |key: &str, running: bool| RunChange {
+        at: Utc::now(),
+        key: key.to_owned(),
+        running,
+    };
+    let log = [
+        change("a", true),
+        change("a", true),
+        change("b", true),
+        change("a", false),
+        change("c", true),
+        change("c", false),
+        change("b", false),
+        change("b", false),
+    ];
+    assert_eq!(most_running(&log), 2);
+    assert_eq!(most_running(&[]), 0);
+}
