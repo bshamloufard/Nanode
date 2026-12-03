@@ -204,6 +204,14 @@ impl Api {
         .await
     }
 
+    /// `DELETE /v1/threads/{id}`: the thread goes to `deleting` and is
+    /// removed in the background. Repeating it is safe.
+    pub async fn delete_thread(&self, thread: Uuid) -> Result<(), ApiError> {
+        self.call::<Value>(Method::DELETE, &format!("/v1/threads/{thread}"), &[], None)
+            .await
+            .map(|_| ())
+    }
+
     /// `POST /v1/threads/{id}/abort`.
     pub async fn abort(&self, thread: Uuid) -> Result<(), ApiError> {
         self.call::<Value>(Method::POST, &format!("/v1/threads/{thread}/abort"), &[], None)

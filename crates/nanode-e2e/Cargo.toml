@@ -16,7 +16,11 @@ nanode-fakes = { path = "../nanode-fakes" }
 nanode-proto = { path = "../nanode-proto" }
 nanode-sandbox = { path = "../nanode-sandbox" }
 anyhow.workspace = true
+chrono.workspace = true
+hex.workspace = true
+reqwest.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

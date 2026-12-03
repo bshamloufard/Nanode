@@ -115,9 +115,11 @@ pub fn http_client() -> anyhow::Result<reqwest::Client> {
 }
 
 /// The local provider's settings. The local provider runs daemons as the
-/// developer's own user, with no agent user to drop to, so it sets the
-/// daemon's explicit development switch for running the agent as the
-/// daemon's user (`NANODE_ALLOW_ROOT_AGENT=1`). No other provider sets it.
+/// developer's own user. With an agent user configured (the control plane
+/// runs as root) the daemon drops to it; without one there is no user to
+/// drop to, so it sets the daemon's explicit development switch for running
+/// the agent as the daemon's user (`NANODE_ALLOW_ROOT_AGENT=1`). No other
+/// provider sets it.
 fn local_config(local: &crate::config::LocalSandboxConfig) -> nanode_sandbox::local::LocalConfig {
     let mut cfg = nanode_sandbox::local::LocalConfig::new(&local.root, &local.daemon_bin);
     cfg.pass_env = vec!["RUST_LOG".to_owned()];
@@ -129,8 +131,11 @@ fn local_config(local: &crate::config::LocalSandboxConfig) -> nanode_sandbox::lo
         cfg.daemon_env
             .push(("NANODE_EXTENSION_DIR".to_owned(), dir.display().to_string()));
     }
-    cfg.daemon_env
-        .push(("NANODE_ALLOW_ROOT_AGENT".to_owned(), "1".to_owned()));
+    cfg.agent_user.clone_from(&local.agent_user);
+    if local.agent_user.is_none() {
+        cfg.daemon_env
+            .push(("NANODE_ALLOW_ROOT_AGENT".to_owned(), "1".to_owned()));
+    }
     cfg
 }
 
@@ -312,11 +317,31 @@ mod tests {
             daemon_bin: "/usr/local/bin/nanoded".into(),
             pi_bin: None,
             extension_dir: None,
+            agent_user: None,
         };
         let cfg = local_config(&local);
         assert!(
             cfg.daemon_env
                 .contains(&("NANODE_ALLOW_ROOT_AGENT".to_owned(), "1".to_owned()))
+        );
+        assert_eq!(cfg.agent_user, None);
+    }
+
+    #[test]
+    fn with_an_agent_user_the_local_provider_does_not_let_the_agent_run_as_root() {
+        let local = crate::config::LocalSandboxConfig {
+            root: "/tmp/sandboxes".into(),
+            daemon_bin: "/usr/local/bin/nanoded".into(),
+            pi_bin: None,
+            extension_dir: None,
+            agent_user: Some("agent".to_owned()),
+        };
+        let cfg = local_config(&local);
+        assert_eq!(cfg.agent_user.as_deref(), Some("agent"));
+        assert!(
+            !cfg.daemon_env
+                .iter()
+                .any(|(name, _)| name == "NANODE_ALLOW_ROOT_AGENT")
         );
     }
 

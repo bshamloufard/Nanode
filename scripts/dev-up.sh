@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # A whole Nanode on this computer, for trying the `nanode` client by hand:
-# the vendor fakes, the dev Postgres, and a control plane whose sandboxes
-# are local processes (no isolation). Every vendor is a fake. Ctrl-C stops
+# the vendor fakes (the S3 bucket for capsules among them), the dev
+# Postgres, and a control plane whose sandboxes are local processes (no
+# isolation). Every vendor is a fake. Ctrl-C stops
 # it all. Needs Postgres (see dev-db.sh), psql, curl and `npm ci
 # --ignore-scripts` in harness/. Usage: scripts/dev-up.sh [port]
 set -euo pipefail
@@ -37,7 +38,9 @@ trap 'exit 130' INT TERM
 target/debug/nanode-fakes --user "$EMAIL:$PASSWORD" --repo acme/web >"$RUN/fakes.env" &
 pids+=($!)
 until grep -q '^NANODE_FAKES_INSTALLATIONS=' "$RUN/fakes.env" 2>/dev/null; do sleep 0.2; done
+# Every NAME=value line, the S3_* settings of the fake bucket included.
 while IFS='=' read -r name value; do export "$name=$value"; done <"$RUN/fakes.env"
+CRON_SHARED_SECRET="$(head -c 24 /dev/urandom | base64)"
 
 PORT="$PORT" PUBLIC_BASE_URL="http://127.0.0.1:$PORT" DATABASE_URL="$DATABASE_URL" \
   NANODE_SANDBOX_PROVIDER=local NANODE_ALLOW_INSECURE_LOCAL_PROVIDER=1 NANODE_SANDBOX_SIZE=local \
@@ -45,6 +48,7 @@ PORT="$PORT" PUBLIC_BASE_URL="http://127.0.0.1:$PORT" DATABASE_URL="$DATABASE_UR
   NANODE_LOCAL_PI_BIN="$PWD/harness/node_modules/.bin/pi" NANODE_LOCAL_EXTENSION_DIR="$PWD/extensions/nanode" \
   DAEMON_TOKEN_SIGNING_KEY="$(head -c 32 /dev/urandom | base64)" \
   PROXY_TOKEN_SIGNING_KEY="$(head -c 32 /dev/urandom | base64)" \
+  CRON_SHARED_SECRET="$CRON_SHARED_SECRET" \
   NO_PROXY="127.0.0.1,localhost" RUST_BACKTRACE=0 \
   target/debug/nanode-control &
 pids+=($!)
@@ -74,6 +78,13 @@ In another shell:
   target/debug/nanode run --repo acme/web 'Hello'
 
 The fake model only acts on scripted prompts (crates/nanode-fakes/src/anthropic.rs).
+
+Capsules go to the fake S3 at $S3_ENDPOINT. A thread sleeps after
+idle_to_warm_secs (at least 60: nanode settings set idle_to_warm_secs 60)
+and goes cold after warm_to_cold_secs (at least 3600). To run the reaper by
+hand:
+
+  curl -X POST -H "Authorization: Bearer $CRON_SHARED_SECRET" http://127.0.0.1:$PORT/internal/cron/tick
 Ctrl-C stops everything.
 EOF
 wait
