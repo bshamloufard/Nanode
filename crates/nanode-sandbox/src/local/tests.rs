@@ -384,7 +384,16 @@ async fn without_an_agent_user_every_machine_directory_is_private() {
     fx.provider.start_daemon(&m, &boot()).await.expect("start_daemon");
     fx.counter_grows(&m, 0).await;
     let dir = fx.machine_dir(&m);
-    for sub in ["", "run/nanode", "var/lib/nanode", "workspace", "home"] {
+    for sub in [
+        "",
+        "run",
+        "run/nanode",
+        "var",
+        "var/lib",
+        "var/lib/nanode",
+        "workspace",
+        "home",
+    ] {
         assert_eq!(mode_of(&dir.join(sub)), 0o700, "{sub}");
     }
     assert_eq!(
@@ -400,9 +409,11 @@ async fn an_agent_user_is_named_to_the_daemon_and_can_pass_its_directories() {
     fx.provider.start_daemon(&m, &boot()).await.expect("start_daemon");
     fx.counter_grows(&m, 0).await;
     let dir = fx.machine_dir(&m);
-    assert_eq!(mode_of(&dir), 0o711);
-    assert_eq!(mode_of(&dir.join("var/lib/nanode")), 0o711);
-    for sub in ["run/nanode", "workspace", "home"] {
+    // Every directory on the way to NANODE_HOME.
+    for sub in ["", "var", "var/lib", "var/lib/nanode"] {
+        assert_eq!(mode_of(&dir.join(sub)), 0o711, "{sub}");
+    }
+    for sub in ["run", "run/nanode", "workspace", "home"] {
         assert_eq!(mode_of(&dir.join(sub)), 0o700, "{sub}");
     }
     assert_eq!(

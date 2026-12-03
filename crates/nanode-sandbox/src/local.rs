@@ -17,8 +17,9 @@
 //!
 //! With [`LocalConfig::agent_user`] set (the provider runs as root), the
 //! daemon is told to run the agent as that user (`NANODE_AGENT_USER`), and
-//! the machine directory and `NANODE_HOME` are made passable (0711) so the
-//! agent can reach what the daemon hands it there. Both stay root's, so the
+//! the machine directory and `NANODE_HOME`, with the directories between
+//! them, are made passable (0711) so the agent can reach what the daemon
+//! hands it there. They stay root's, so the
 //! agent can neither list them nor swap their entries. Without one, every
 //! machine directory is 0700.
 //!
@@ -840,13 +841,15 @@ impl Machine {
     }
 
     /// Makes the machine's directories, all 0700, except that with
-    /// `passable` the machine directory and `NANODE_HOME` are 0711 for an
-    /// agent user.
+    /// `passable` the machine directory and `NANODE_HOME`, with the
+    /// directories between them, are 0711 for an agent user.
     async fn make_dirs(&self, passable: bool) -> Result<(), ProviderError> {
         let open = if passable { 0o711 } else { 0o700 };
         for (dir, mode) in [
             (self.dir.clone(), open),
             (self.dir.join("run/nanode"), 0o700),
+            (self.dir.join("var"), open),
+            (self.dir.join("var/lib"), open),
             (self.nanode_home(), open),
             (self.workspace(), 0o700),
             (self.user_home(), 0o700),
