@@ -303,7 +303,7 @@ async fn mark_read(
     P(id): P<Uuid>,
     Body(read): Body<MarkRead>,
 ) -> ApiResult<StatusCode> {
-    visible_thread(&core, user, id).await?;
+    ops::writable_thread(&core, user, id).await?;
     let thread = core
         .store
         .mark_read(user, id, read.seq)

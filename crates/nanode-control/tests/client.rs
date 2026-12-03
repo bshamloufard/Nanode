@@ -241,6 +241,32 @@ async fn a_repository_needs_an_installation_linked_to_the_user() {
 }
 
 #[tokio::test]
+async fn marking_a_deleting_thread_read_answers_thread_deleting() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    sqlx::query("UPDATE threads SET state = 'deleting' WHERE id = $1")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    let r = app
+        .http
+        .put(app.url(&format!("/v1/threads/{thread}/read")))
+        .bearer_auth(&token)
+        .json(&json!({ "seq": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+        "thread_deleting"
+    );
+}
+
+#[tokio::test]
 async fn messages_are_idempotent_by_client_msg_id() {
     let db = need_db!();
     let app = TestApp::start(db).await;
