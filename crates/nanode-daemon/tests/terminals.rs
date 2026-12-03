@@ -920,7 +920,7 @@ async fn the_local_provider_freezes_resumes_and_ends_a_terminals_child() {
 }
 
 /// Opens terminals until one's shell prints `want` for `$APP_TOKEN` and
-/// returns what `$GIT_CONFIG_GLOBAL` was in it. The daemon reads a changed
+/// returns what `$LANG` was in it. The daemon reads a changed
 /// list a moment after it asks, so the first shell may be too early; five
 /// are tried.
 async fn app_token_in_a_new_terminal(cp: &Cp, want: &str) -> String {
@@ -930,12 +930,12 @@ async fn app_token_in_a_new_terminal(cp: &Cp, want: &str) -> String {
         type_line(
             cp,
             t.number,
-            &format!("echo \"token=${{APP_TOKEN:-none}} git=$GIT_CONFIG_GLOBAL end-$(({round}+1))\"; exit"),
+            &format!("echo \"token=${{APP_TOKEN:-none}} git=$LANG end-$(({round}+1))\"; exit"),
         );
         let out = cp.wait_output(t.number, &format!("end-{}", round + 1)).await;
         if out.contains(&format!("token={want} ")) {
-            let git = out.rsplit("git=").next().unwrap_or_default();
-            return git.split(" end-").next().unwrap_or_default().to_owned();
+            let lang = out.rsplit("git=").next().unwrap_or_default();
+            return lang.split(" end-").next().unwrap_or_default().to_owned();
         }
         last = out;
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -956,14 +956,11 @@ async fn a_new_terminal_has_the_secrets_of_the_moment_and_never_instead_of_a_mac
     };
     let cp = &m.cp;
     // A secret, and one named for something the daemon sets itself.
-    cp.set_secrets(Some(&[
-        ("APP_TOKEN", VALUE),
-        ("GIT_CONFIG_GLOBAL", "/nonexistent/from-a-secret"),
-    ]));
+    cp.set_secrets(Some(&[("APP_TOKEN", VALUE), ("LANG", "from-a-secret")]));
     cp.secrets_changed();
     cp.wait_request("secrets.list", 1).await;
     let git = app_token_in_a_new_terminal(cp, VALUE).await;
-    assert!(!git.is_empty(), "the machine sets GIT_CONFIG_GLOBAL");
+    assert!(!git.is_empty(), "the machine sets LANG");
     assert!(!git.contains("from-a-secret"), "{git}");
 
     // Deleted: no shell opened afterwards has it.

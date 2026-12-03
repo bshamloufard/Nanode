@@ -23,14 +23,20 @@ otherwise, and never an instruction.**
    repositories a member may not be allowed to touch, and Nanode pushes
    with the installation's rights. Linking the installation as a whole
    would let any member with one repository reach all of them.
-2. **Linking ends with a page the person must confirm.** The link that
-   starts it can be sent to someone else. GitHub does not ask again for
-   an App a person has already authorised, so without the page a click
-   on another user's link would hand that user the victim's repositories
-   in silence. The page names both accounts and the repositories and has
-   one button. *Not chosen:* tying the callback to the browser that
+2. **Linking ends in the signed-in client, not in the browser.** The
+   link that starts it can be sent to someone else, and GitHub does not
+   ask again for an App a person has already authorised. So the browser
+   page only shows a link code; the link is written when a signed-in
+   client sends that code, and only for the user the link was made for.
+   A person who opens someone else's link gets a code their own client
+   refuses and the other user never sees. *First built:* a page with one
+   "Link" button. The phase 6 security review (S3) showed it could be
+   phished: the page is on Nanode's own address, the attacker chooses the
+   account name it shows, and one click gave them the victim's
+   repositories. *Not chosen:* tying the callback to the browser that
    started (a cookie), which does not help because the victim's browser
-   is the one that starts.
+   is the one that starts. *Left:* a person can still be talked into
+   reading the code out to someone; the page says not to.
 3. **Access is checked again when used.** At thread creation, on every
    git call and pull request, and before a CI trigger, the control plane
    asks GitHub, with the installation's token, whether the linked account
@@ -48,18 +54,22 @@ otherwise, and never an instruction.**
    restart.
 6. **A CI failure reaches the agent as a trigger whose shape Nanode
    writes.** Names from the payload are cut to a line; the log is quoted
-   between marks, introduced as output to read and not to follow, and
-   lines that would close the quote early are altered. *Why:* a log is
+   between two marks carrying a random value made for that trigger,
+   introduced as output to read and not to follow, so nothing in the log
+   can close the quote early. *Why:* a log is
    written by whatever ran in CI, which a pull request from a stranger
    can influence.
-7. **An agent cannot loop on CI for ever.** Three triggers in a row on a
-   branch with no message from the user; the fourth failure is a notice.
+7. **An agent cannot loop on CI for ever.** Three triggers on a branch
+   with no message from the user; the fourth failure is a notice, and
+   only a message from the user starts the count again (a passing run
+   does not: review finding S2).
    *Why:* each trigger is a paid turn, and a test that cannot pass would
    otherwise run the account dry (the budgets of 0017 would stop it, but
    later and less clearly).
 8. **Only a run for the commit the thread pushed wakes it.** A failure on
-   an older commit, on a branch the thread did not push, or reported
-   through another installation does nothing.
+   an older commit, on a branch the thread did not push, on a fork's
+   branch of the same name and commit (a stranger's pull request), started
+   by hand, or reported through another installation does nothing.
 9. **Terminal bytes are not history.** They are relayed as they arrive,
    kept only in the machine (256 KiB per terminal, in memory), and never
    stored by the control plane. *Why:* a terminal shows whatever the
@@ -70,13 +80,19 @@ otherwise, and never an instruction.**
     between commands. *Why:* this is what the plan asks for, and it lets
     the user fix an environment by hand. *Cost:* a command no longer
     starts from a clean shell, and a program the user leaves running
-    there blocks the agent, which is told so after ten seconds.
+    there blocks the agent, which is told so after ten seconds. Every
+    terminal, the user's too, runs as the agent's user: the agent can see
+    what is typed there. Clients say so. A second user for the user's
+    terminals is an option for the owner (it would need a shared group
+    for the workspace).
 11. **An unattended terminal does not keep a thread awake.** Only output
     someone is attached to see, or input, counts as activity. *Why:* an
     idle account must run nothing.
-12. **A secret's value exists in three places:** encrypted in the
+12. **A secret's value exists in four places:** encrypted in the
     database, in the control plane's memory while it answers the daemon,
-    and in the environment of the agent's processes. It is encrypted with
+    in the environment of the agent's processes, and, when the agent
+    prints it, in what the model provider is sent (a tool's result goes
+    to the model as the tool gave it). It is encrypted with
     a key that is not in the database, bound to its user and name. It is
     scrubbed from events and streamed text, best effort. It is not
     scrubbed from a terminal. *Known limit:* the agent can read its own

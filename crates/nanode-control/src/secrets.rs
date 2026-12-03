@@ -263,7 +263,7 @@ fn check_name(name: &str) -> ApiResult<()> {
     }
     if is_reserved_name(name) {
         return Err(ApiError::invalid(
-            "This name is reserved: the machine sets it itself, or it would change how the agent's programs run (PATH, HOME, USER, SHELL, TERM, the proxy names, NODE_OPTIONS, NODE_EXTRA_CA_CERTS, NANODE_*, PI_*, LD_*).",
+            "This name is reserved: the machine sets it itself, or it would change how the agent's programs run (PATH, HOME, the shell's prompt and start-up names, the proxy and certificate names, NODE_OPTIONS, git's command and configuration names, NANODE_*, PI_*, LD_*).",
         ));
     }
     Ok(())

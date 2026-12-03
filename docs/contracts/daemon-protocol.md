@@ -445,8 +445,9 @@ daemon and outlives every attach.
   (harness-pi.md, "The shared shell"); the daemon makes it at the agent's
   first command, or when it is first opened. User terminals are `u1`,
   `u2`, …, made by `term.open` without `terminal_id`; a machine has at
-  most 8 of them (`terminal_limit`). An id is not used twice in a
-  machine's life.
+  most 8 of them (`terminal_limit`). A user terminal's id is not used
+  twice in a machine's life. `agent` is: when the agent's shell has ended,
+  the next command starts a new terminal under the same id.
 - **Attaches.** Every `term.open` answers a new `number`, never reused on
   a connection; one that is refused uses no number. The `res` is sent
   before any output frame for its number. Output goes out as one binary frame per read to every
@@ -615,9 +616,12 @@ same.
 
 The control plane sends `secrets.changed` to each of the user's connected
 daemons when a secret was set or deleted, and not when a request changed
-nothing. On `secrets.changed` the daemon asks again. Terminals opened afterwards
-and the harness at its next start get the new values; nothing running is
-restarted. The list of values to scrub is updated at once, and values
+nothing. On `secrets.changed` the daemon asks again, and asks once more when a
+change arrives while it is waiting for an answer: the last change is
+never lost. Terminals made afterwards and the harness at its next start
+get the new values; nothing running is restarted. The agent's terminal is
+kept between commands, so it has the values of the moment it was made
+until its shell ends; so does every program left running. The list of values to scrub is updated at once, and values
 that were removed or replaced stay on it for the life of the daemon.
 
 Before anything leaves the sandbox the daemon replaces each exact secret

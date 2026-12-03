@@ -639,14 +639,27 @@ pub fn is_reserved_secret_name(name: &str) -> bool {
         "USER",
         "SHELL",
         "TERM",
+        "ENV",
+        "BASH_ENV",
+        "PROMPT_COMMAND",
+        "PS0",
+        "PS1",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "ALL_PROXY",
         "NO_PROXY",
         "NODE_OPTIONS",
         "NODE_EXTRA_CA_CERTS",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "CURL_CA_BUNDLE",
+        "REQUESTS_CA_BUNDLE",
+        "GIT_SSH_COMMAND",
+        "GIT_PROXY_COMMAND",
+        "GIT_ASKPASS",
+        "GIT_TERMINAL_PROMPT",
     ];
-    const PREFIXES: &[&str] = &["NANODE_", "PI_", "LD_"];
+    const PREFIXES: &[&str] = &["NANODE_", "PI_", "LD_", "GIT_CONFIG_"];
     NAMES.contains(&name) || PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
@@ -727,10 +740,22 @@ mod tests {
             "NANODE_HOME",
             "PI_X",
             "LD_PRELOAD",
+            "BASH_ENV",
+            "PROMPT_COMMAND",
+            "SSL_CERT_FILE",
+            "GIT_SSH_COMMAND",
+            "GIT_CONFIG_COUNT",
         ] {
             assert!(is_reserved_secret_name(name), "{name}");
         }
-        for name in ["NPM_TOKEN", "PATHS", "MY_HTTPS_PROXY", "API_KEY"] {
+        for name in [
+            "NPM_TOKEN",
+            "PATHS",
+            "MY_HTTPS_PROXY",
+            "API_KEY",
+            "GIT_TOKEN",
+            "ENVIRONMENT",
+        ] {
             assert!(!is_reserved_secret_name(name), "{name}");
         }
     }

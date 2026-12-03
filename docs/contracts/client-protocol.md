@@ -203,10 +203,11 @@ monthly budget only.
 | `PUT /v1/devices/{device_id}` | `apns_token` (hex), `environment` (`sandbox`, `production`; anything else is 400 `invalid_request`), `bundle_id` (one of the apps the service is configured to push to; any other is 400 `invalid_request`. When the service sends no pushes, any bundle id of the right shape is stored: letters, digits, dots and dashes, at most 155 characters) | 204. A `device_id` that is not a UUID is 400 `invalid_request`. Registers the device for push. An APNs token belongs to one device of one user at a time: registering it removes it from any other device row, of any user. A user has at most 10 devices with a token: registering an eleventh is 400 `invalid_request`, while registering a `device_id` the user already has is always allowed. | Upsert; repeating has no further effect |
 | `DELETE /v1/devices/{device_id}` | | 204 | 204 whether or not the device exists |
 | `GET /v1/secrets` | | `{secrets: [{name, updated_at}]}`; values are never returned | Safe |
-| `PUT /v1/secrets/{name}` | `value` (1 byte to 64 KiB, no NUL byte) | 204. `name` matches `[A-Z_][A-Z0-9_]{0,63}` and is not reserved; else 400 `invalid_request`. Reserved are names the machine sets itself and names that would change how the agent's own programs run or where their traffic goes: `PATH`, `HOME`, `USER`, `SHELL`, `TERM`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `NODE_OPTIONS`, `NODE_EXTRA_CA_CERTS`, and any name starting `NANODE_`, `PI_` or `LD_`. A user has at most 100 secrets (400 `invalid_request` for one more). | Upsert |
+| `PUT /v1/secrets/{name}` | `value` (1 byte to 64 KiB, no NUL byte) | 204. `name` matches `[A-Z_][A-Z0-9_]{0,63}` and is not reserved; else 400 `invalid_request`. Reserved are names the machine sets itself and names that would change how the agent's own programs run or where their traffic goes: `PATH`, `HOME`, `USER`, `SHELL`, `TERM`, `ENV`, `BASH_ENV`, `PROMPT_COMMAND`, `PS0`, `PS1`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `NODE_OPTIONS`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `GIT_SSH_COMMAND`, `GIT_PROXY_COMMAND`, `GIT_ASKPASS`, `GIT_TERMINAL_PROMPT`, and any name starting `NANODE_`, `PI_`, `LD_` or `GIT_CONFIG_`. A user has at most 100 secrets, and their values together hold at most 256 KiB (400 `invalid_request` past either): the values travel in a process's environment, which the machine bounds. | Upsert |
 | `DELETE /v1/secrets/{name}` | | 204 | 204 whether or not it exists |
 | `GET /v1/github/repos` | | `{github_login?, installations: [{installation_id, account, repos: [{owner, name, default_branch}]}]}`: the repositories the user has linked (see Linking GitHub below). `github_login` is absent when nothing is linked. | Safe |
-| `GET /v1/github/install-url` | | `{url, authorize_url, expires_at}`. `url` is where the user installs Nanode's GitHub App or adds repositories to it; `authorize_url` is where a user whose repositories already have the App lets Nanode read again which of them they can reach. Both are opened in a browser and both end at the linking page below. They are good for ten minutes. | Each call makes new URLs |
+| `GET /v1/github/install-url` | | `{url, authorize_url, expires_at}`. `url` is where the user installs Nanode's GitHub App or adds repositories to it; `authorize_url` is where a user whose repositories already have the App lets Nanode read again which of them they can reach. Both are opened in a browser and both end at the linking page below. They are good for ten minutes. A user may ask 6 times a minute (429 `rate_limited`). | Each call makes new URLs |
+| `POST /v1/github/link` | `code`: the link code the linking page showed | 204: the user's GitHub account and repositories are now what the page listed. 400 `invalid_request` when the code is unknown, used, older than ten minutes, or was made for another user's `install-url` (nothing says which, and such a try does not use the code up). | A code works once |
 | `DELETE /v1/github/link` | | 204. Forgets the user's GitHub account and repositories. Threads keep their history; their next git or GitHub call is refused. | 204 whether or not anything was linked |
 
 Settings, with their defaults and the ranges `PATCH /v1/me/settings` accepts
@@ -253,19 +254,29 @@ establishes the first two and a first answer to the third:
    for a token of the GitHub user; reads who they are and, as them, every
    installation of the App they can reach and the repositories in each
    that they can push to; and drops the token. Nothing is linked yet.
-3. The callback answers a page that names the Nanode account, the GitHub
-   account and the repositories, with one button. The page exists because
-   the link in step 1 can be sent to someone else: without it, a person
-   tricked into opening another user's link would hand that user their
-   repositories without seeing anything. The button posts to
-   `POST /v1/github/callback/confirm`, and only then is the link written:
-   the user's GitHub account and repositories are **replaced** by what was
-   read in step 2. An unconfirmed page is good for ten minutes.
+3. The callback answers a page that names the GitHub account and the
+   repositories and shows a **link code**, good for ten minutes. Nothing
+   in a browser can finish the link. When the service is configured with
+   the app's address (`NANODE_APP_LINK_URL`), the page has a button that
+   opens `<that address>?code=<link code>`; it always shows the code to
+   copy, for a client that cannot be opened that way.
+4. The client, signed in, sends the code to `POST /v1/github/link`. Only
+   then is the link written, and only when the caller is the user the
+   `state` of step 1 was made for: the user's GitHub account and
+   repositories are **replaced** by what was read in step 2.
 
-A user has one GitHub account linked at a time. Both routes of steps 2 and
-3 are for browsers: they take no `Authorization` header, answer small HTML
-pages with no script, cannot be framed, and say nothing more than "linked"
-or "not linked, start again from the app" when something is wrong.
+Step 4 exists because the link of step 1 can be sent to someone else, and
+GitHub does not ask again for an App a person has already authorised. A
+person tricked into opening another user's link reaches a page with a
+code that only that other user's client could use, and the other user
+never sees it; the person's own client, given the code, is refused. The
+page says not to give the code to anyone. A client shows the code's entry
+only as part of a linking it started itself.
+
+A user has one GitHub account linked at a time. The callback is for
+browsers: it takes no `Authorization` header, answers small HTML pages
+with no script, cannot be framed, and says nothing more than "not linked,
+start again from the app" when something is wrong.
 
 When a thread is created on a repository, and whenever its machine uses
 git or opens a pull request, the control plane also asks GitHub, with the
@@ -441,8 +452,20 @@ bytes 1-2   channel, unsigned 16-bit big-endian, from term.attached
 bytes 3-    raw terminal bytes, possibly none
 ```
 
-Terminal bytes are forwarded as they arrive and are never batched with
-events. On attach the server first sends the terminal's recent scrollback
+Terminal bytes are forwarded as they arrive, unchanged, and are never
+batched with events. They are written by whatever runs in the machine, so
+a client's terminal emulator must not let them act on the device: it
+answers no query (clipboard read by OSC 52, title and icon reports,
+colour and status reports: every answer would be typed into the agent's
+shell), does not write the clipboard without the user agreeing, and shows
+a hyperlink's target before opening it.
+
+**Whose terminal it is.** Every terminal's shell runs as the agent's user
+in the agent's home, a user terminal like the agent's own. The agent can
+therefore see what is typed into any terminal and change how its shell
+behaves (it owns the shell's start-up files and history). A client says
+so where a terminal is opened, as it does for the desktop: nothing typed
+there is hidden from the agent. On attach the server first sends the terminal's recent scrollback
 (at most 256 KiB) as ordinary output frames. Terminal bytes are never
 stored outside the thread's machine.
 

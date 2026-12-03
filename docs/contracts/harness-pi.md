@@ -276,10 +276,22 @@ keeps:
 - The agent's terminal sets `PAGER=cat`, `GIT_PAGER=cat` and
   `GIT_TERMINAL_PROMPT=0`. A command's standard input is the terminal: one
   that asks for input waits for the user to type it, or for the timeout.
-- The marks hang on the shell's prompt settings. If the user replaces
-  `PROMPT_COMMAND` or `PS1` outright the daemon puts its part back at the
-  next prompt; a command sent in between still ends, by its timeout at
-  the latest.
+- The marks hang on the shell's prompt settings. Before each of the
+  agent's commands the shell puts its part of `PROMPT_COMMAND`, `PS0` and
+  `PS1` back if something replaced it; a command that itself replaces
+  them still ends, when the shell is next ready for input, with the exit
+  status unknown (reported as 0 with a line saying so).
+- A command that is not complete (an open quote, a missing `fi` or
+  `done`, a here-document without its end word) fails at once with exit
+  status 2 and bash's complaint, as `bash -c` would; it is never left
+  waiting for more input. An empty command or a comment exits 0.
+- What ends a command is a mark carrying a value the daemon made for that
+  one command and a value of the terminal's that is in no process's
+  environment. A program left running in the shell (a server started
+  with `&`) keeps the terminal as its output: what it prints while a
+  later command runs lands in that command's output. The output of the
+  shared shell is what appeared on the terminal while the command ran,
+  not proof of who printed it.
 - On a timeout or an abort the daemon interrupts the command (as Ctrl-C
   would), and after 2 seconds kills what is left of it. If the shell does
   not come back to its prompt, the terminal is ended and the next command
