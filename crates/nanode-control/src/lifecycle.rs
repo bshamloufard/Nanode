@@ -391,6 +391,11 @@ impl Core {
             }
             return Ok(());
         }
+        if thread.pending_abort.is_some() {
+            // Asked for but not yet delivered: the next welcome carries it,
+            // and an absent daemon is step 3's business.
+            return Ok(());
+        }
         let started = thread.turn_started_at.unwrap_or(now);
         let max_turn = chrono::Duration::seconds(i64::from(max_turn_secs));
         let idle = chrono::Duration::from_std(self.tunables.turn_idle_limit).unwrap_or_default();

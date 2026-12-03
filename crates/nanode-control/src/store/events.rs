@@ -94,8 +94,9 @@ const APPEND_UPDATE: &str = "UPDATE threads SET
                           WHEN $6 = 'turn.completed' THEN NULL ELSE open_turn_id END,
       turn_started_at = CASE WHEN $6 = 'turn.started' THEN now()
                              WHEN $6 = 'turn.completed' THEN NULL ELSE turn_started_at END,
-      abort_requested_at = CASE WHEN $6 = 'turn.completed' THEN NULL ELSE abort_requested_at END,
-      pending_abort = CASE WHEN $6 = 'turn.completed' THEN NULL ELSE pending_abort END
+      abort_requested_at = CASE WHEN $6 IN ('turn.started', 'turn.completed') THEN NULL
+                                ELSE abort_requested_at END,
+      pending_abort = CASE WHEN $6 IN ('turn.started', 'turn.completed') THEN NULL ELSE pending_abort END
     WHERE id = $1 AND ($4::uuid IS NULL OR (daemon_boot_id = $4 AND acked_event_n = $5 - 1))
     RETURNING ";
 

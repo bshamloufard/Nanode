@@ -520,6 +520,111 @@ async fn an_abort_reaches_the_daemon_now_or_in_the_next_welcome() {
 }
 
 #[tokio::test]
+async fn an_abort_that_arrives_after_its_turn_ended_touches_no_later_turn() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let input = app
+        .core
+        .store
+        .thread(thread)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_input_seq;
+    let x = Uuid::new_v4();
+    d.event(turn_started(1, x, &[input])).await.unwrap();
+    // The abort reads the thread with turn X open ...
+    let read = app.core.store.thread(thread).await.unwrap().unwrap();
+    // ... X ends before the abort is stored.
+    d.event(turn_completed(2, x)).await.unwrap();
+    nanode_control::ops::send_abort(&app.core, &read, nanode_proto::common::AbortReason::User)
+        .await
+        .unwrap();
+    let t = app.core.store.thread(thread).await.unwrap().unwrap();
+    assert!(t.pending_abort.is_none(), "{:?}", t.pending_abort);
+    assert!(t.abort_requested_at.is_none());
+
+    // A stale abort left on the row from before never reaches a new turn.
+    sqlx::query(
+        "UPDATE threads SET pending_abort = '{\"reason\":\"user\",\"through_input_seq\":1}',
+         abort_requested_at = now() - interval '1 hour' WHERE id = $1",
+    )
+    .bind(thread)
+    .execute(&app.db.pool)
+    .await
+    .unwrap();
+    let seq = app.message(&token, thread, "m-2", "again").await;
+    let y = Uuid::new_v4();
+    d.event(turn_started(3, y, &[seq])).await.unwrap();
+    let t = app.core.store.thread(thread).await.unwrap().unwrap();
+    assert_eq!(t.open_turn_id, Some(y));
+    assert!(t.pending_abort.is_none() && t.abort_requested_at.is_none());
+    app.core.tick().await.unwrap();
+    assert_eq!(app.state(thread).await, "active");
+}
+
+#[tokio::test]
+async fn the_abort_clock_starts_when_the_abort_reaches_the_daemon() {
+    let db = need_db!();
+    let grace = std::time::Duration::from_millis(300);
+    let app = TestApp::start_with(db, |t| t.abort_grace = grace).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, w) = app.running_daemon(&token, thread).await;
+    let input = app
+        .core
+        .store
+        .thread(thread)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_input_seq;
+    let turn = Uuid::new_v4();
+    d.event(turn_started(1, turn, &[input])).await.unwrap();
+    let boot_id = app
+        .core
+        .store
+        .thread(thread)
+        .await
+        .unwrap()
+        .unwrap()
+        .daemon_boot_id
+        .unwrap();
+    drop(d);
+    while app.core.hub.daemon(thread).is_some() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Asked while the daemon is away: no clock yet, and the grace passing
+    // does not make the daemon lost.
+    let (code, _) = app
+        .post(&token, &format!("/v1/threads/{thread}/abort"), json!({}))
+        .await;
+    assert_eq!(code, 202);
+    let t = app.core.store.thread(thread).await.unwrap().unwrap();
+    assert!(t.pending_abort.is_some() && t.abort_requested_at.is_none());
+    tokio::time::sleep(grace * 2).await;
+    app.core.tick().await.unwrap();
+    assert_eq!(app.state(thread).await, "active");
+
+    // The welcome delivers it and starts the clock.
+    let mut d = DaemonConn::connect(&app, Some(w.session_token.expose()))
+        .await
+        .unwrap();
+    let w2 = d.hello(hello(boot_id, input, 2, Some(turn))).await;
+    assert!(w2.abort.is_some());
+    let t = app.core.store.thread(thread).await.unwrap().unwrap();
+    assert!(t.abort_requested_at.is_some());
+    // A turn still open a grace after delivery means the daemon is lost.
+    tokio::time::sleep(grace * 2).await;
+    app.core.tick().await.unwrap();
+    assert_eq!(app.state(thread).await, "failed");
+}
+
+#[tokio::test]
 async fn pr_open_with_one_key_opens_one_pull_request() {
     let db = need_db!();
     let app = TestApp::start(db).await;

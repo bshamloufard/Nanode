@@ -463,6 +463,10 @@ impl Session {
             _ => None,
         };
         self.welcome_abort = abort.is_some();
+        if abort.is_some() {
+            // The abort clock runs from delivery, not from the request.
+            core.store.abort_delivered(thread_id).await?;
+        }
         let now = Utc::now();
         let (session_token, session) =
             core.signer

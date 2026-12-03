@@ -482,19 +482,40 @@ impl Store {
         Ok(())
     }
 
-    /// Store an abort the daemon has not received or confirmed.
+    /// Store an abort of `turn`, for the next `welcome`, if that turn is
+    /// still open. `delivered`: it reached a connected daemon, which starts
+    /// the abort clock.
     pub async fn set_pending_abort(
         &self,
         thread_id: Uuid,
+        turn: Uuid,
         abort: &nanode_proto::daemon::Abort,
+        delivered: bool,
     ) -> StoreResult<()> {
         let value = serde_json::to_value(abort).map_err(|e| StoreError::Corrupt(e.to_string()))?;
         sqlx::query(
-            "UPDATE threads SET pending_abort = $2, abort_requested_at = COALESCE(abort_requested_at, now())
-             WHERE id = $1",
+            "UPDATE threads SET pending_abort = $3,
+               abort_requested_at = CASE WHEN $4 THEN COALESCE(abort_requested_at, now())
+                                         ELSE abort_requested_at END
+             WHERE id = $1 AND open_turn_id = $2",
         )
         .bind(thread_id)
+        .bind(turn)
         .bind(value)
+        .bind(delivered)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// A `welcome` carried the pending abort: its clock starts now, unless
+    /// it already runs.
+    pub async fn abort_delivered(&self, thread_id: Uuid) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE threads SET abort_requested_at = COALESCE(abort_requested_at, now())
+             WHERE id = $1 AND pending_abort IS NOT NULL AND open_turn_id IS NOT NULL",
+        )
+        .bind(thread_id)
         .execute(&self.pool)
         .await?;
         Ok(())

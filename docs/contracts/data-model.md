@@ -49,9 +49,12 @@ Notes on `threads`:
   or delta the daemon sends for the open turn, and on a `status` whose
   `last_activity_at` has moved. Together they drive the turn
   limits.
-- `pending_abort` holds the reason and `through_input_seq` of an abort that
-  could not be sent because the daemon was not connected; it goes out in
-  the next `welcome`.
+- `pending_abort` holds the reason and `through_input_seq` of an abort of
+  the open turn, for the next `welcome`. It is written only while that turn
+  is still open (under the thread's lock), and `turn.started` and
+  `turn.completed` clear it. `abort_requested_at` is when the abort reached
+  a daemon, live or in a `welcome`; the 60 seconds of the abort grace count
+  from it.
 - `daemon_boot_id` and `acked_event_n` are the last daemon boot seen and the
   highest `n` taken from it.
 - `delivered_input_seq` mirrors the daemon's input mark (from `status`,

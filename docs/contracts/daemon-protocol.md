@@ -385,7 +385,9 @@ minutes, the control plane sends `abort` with reason `max_turn` or
 `last_activity_at` has moved. The daemon moves `last_activity_at` on every
 harness event and, while a tool call is executing and its process is alive,
 at least once a minute, so a long silent build is not mistaken for a hung
-run; a tool that never returns is bounded by `max_turn_secs`. If no `turn.completed` arrives within 60 seconds it treats the
+run; a tool that never returns is bounded by `max_turn_secs`. If no `turn.completed` arrives within 60 seconds
+of the abort reaching the daemon (live, or in a `welcome` when it was away)
+it treats the
 daemon as lost at once: it bumps the generation (closing the socket with
 4410), closes the turn with code `daemon_lost`, and re-drives the thread.
 
