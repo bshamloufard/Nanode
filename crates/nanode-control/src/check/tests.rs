@@ -652,3 +652,23 @@ fn account_deletion_says_what_a_deletion_leaves() {
     );
     assert!(!on.render().contains("nanode-dummy-supabase-secret"));
 }
+
+/// Newcomer (3): Supabase Cron reaches the service from outside, so an
+/// http address does for this computer only, and the check says so.
+#[test]
+fn cron_with_an_http_address_says_the_jobs_need_https() {
+    let secret = (
+        "CRON_SHARED_SECRET",
+        "nanode-dummy-cron-secret-of-32-bytes-or-more",
+    );
+    let report = check(&env(&with(&[
+        secret,
+        ("PUBLIC_BASE_URL", "http://127.0.0.1:8080"),
+    ])));
+    assert!(report.would_start(), "{}", report.render());
+    let cron = line(&report, Feature::Cron);
+    assert!(cron.starts_with("cron (optional): ok ("), "{cron}");
+    assert!(cron.contains("https"), "{cron}");
+    let report = check(&env(&with(&[secret])));
+    assert_eq!(line(&report, Feature::Cron), "cron (optional): ok");
+}
