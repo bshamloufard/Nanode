@@ -25,9 +25,12 @@ FROM rust:1.97-slim-bookworm AS daemon
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml ./
 COPY crates ./crates
+# Empty means cargo's default (one job per CPU).
+ARG CARGO_BUILD_JOBS=
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     --mount=type=secret,id=extra_ca,required=false \
+    if [ -z "$CARGO_BUILD_JOBS" ]; then unset CARGO_BUILD_JOBS; fi; \
     if [ -s /run/secrets/extra_ca ]; then export SSL_CERT_FILE=/run/secrets/extra_ca CARGO_HTTP_CAINFO=/run/secrets/extra_ca; fi; \
     cargo build --release --locked -p nanode-daemon --bin nanoded \
  && cp target/release/nanoded /nanoded
@@ -38,8 +41,7 @@ FROM ubuntu:24.04
 ARG NODE_VERSION=22.23.5
 ARG DEBIAN_FRONTEND=noninteractive
 
-# Tools an agent expects on a development machine. The desktop (X server,
-# window manager, VNC, browser, recorder) is added in phase 5.
+# Tools an agent expects on a development machine.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates curl wget gnupg \
@@ -53,6 +55,48 @@ RUN apt-get update \
  && locale-gen en_US.UTF-8 \
  && rm -rf /var/lib/apt/lists/*
 ENV LANG=en_US.UTF-8
+
+# The desktop (docs/specs/p5-desktop.md). Nothing here runs until a thread
+# asks for a screen; the daemon then starts it as the agent user.
+#   display server, window manager, VNC server: xvfb, openbox, x11vnc
+#   noVNC's pages in /usr/share/novnc, served by `nanoded desktop-bridge`
+#   input and inspection: xdotool, x11-utils (xprop, xdpyinfo, xev)
+#   screenshots and video: scrot, imagemagick (import), ffmpeg (ffprobe)
+# The novnc package depends on Ubuntu's nodejs; /usr/local/bin comes first
+# on PATH, so `node` stays the one installed below. The last group is what
+# Chrome for Testing links against (its deb.deps, under Ubuntu 24.04's names).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      xvfb xauth openbox x11vnc novnc xdotool x11-utils \
+      scrot imagemagick ffmpeg \
+      fonts-liberation fonts-dejavu-core fonts-noto-color-emoji \
+      libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 \
+      libcairo2 libcups2t64 libcurl4t64 libdbus-1-3 libexpat1 libgbm1 \
+      libglib2.0-0t64 libgtk-3-0t64 libnspr4 libnss3 libpango-1.0-0 libudev1 \
+      libvulkan1 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 \
+      libxfixes3 libxkbcommon0 libxrandr2 xdg-utils \
+ && rm -rf /var/lib/apt/lists/* \
+ && install -d -m 1777 -o root -g root /tmp/.X11-unix \
+ && test -f /usr/share/novnc/vnc.html
+
+# Chromium: Ubuntu 24.04's package only installs a snap, so the image takes
+# Chrome for Testing, pinned by version and checked against its sha256. It
+# is published for x86-64 only.
+ARG CHROME_VERSION=158.0.8127.36
+ARG CHROME_SHA256=dba9cc838e1ce269c33ea68170881127bd15d078fc3ca5891c90802819a4d7c7
+RUN --mount=type=secret,id=extra_ca,required=false set -eu; \
+    if [ -s /run/secrets/extra_ca ]; then export CURL_CA_BUNDLE=/run/secrets/extra_ca; fi; \
+    arch="$(dpkg --print-architecture)"; \
+    [ "$arch" = amd64 ] || { echo "no Chrome for Testing build for $arch" >&2; exit 1; }; \
+    cd /tmp; \
+    curl -fsSL -o chrome.zip "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64/chrome-linux64.zip"; \
+    echo "${CHROME_SHA256}  chrome.zip" | sha256sum -c -; \
+    unzip -q chrome.zip; \
+    mv chrome-linux64 /opt/chromium; \
+    rm -f chrome.zip; \
+    chown -R root:root /opt/chromium; chmod -R go-w /opt/chromium; \
+    ln -s /opt/chromium/chrome /usr/local/bin/chromium; \
+    chromium --version
 
 # Node from the official tarball, checked against the release's checksum file.
 RUN --mount=type=secret,id=extra_ca,required=false set -eu; \

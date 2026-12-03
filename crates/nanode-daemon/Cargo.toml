@@ -20,6 +20,7 @@ axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
+des.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
 hex.workspace = true
 http.workspace = true

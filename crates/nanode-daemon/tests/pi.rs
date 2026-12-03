@@ -855,15 +855,23 @@ async fn the_input_mark_survives_sigkill_of_the_daemon() {
             .expect("turn");
     completed(&s.cp, turn).await;
     s.cp.input(2, MessageMode::Queue, "BASH:sleep 30");
-    // Killed right after the event that settles input 2.
     s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([2]))
         .await;
+    // Input 2 is settled once Pi has it in its session, which may be a
+    // moment after `turn.started`. Killed as soon as the mark is on disk.
+    let state_file = s.sb.home.join("state.json");
+    let mark = || {
+        let state: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_file).expect("state.json")).expect("json");
+        state["last_input_seq"].as_i64()
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while mark() != Some(2) {
+        assert!(std::time::Instant::now() < until, "input 2 was never settled");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     s.daemon.kill().await;
-
-    let state: Value =
-        serde_json::from_str(&std::fs::read_to_string(s.sb.home.join("state.json")).expect("state.json"))
-            .expect("json");
-    assert_eq!(state["last_input_seq"], 2);
+    assert_eq!(mark(), Some(2));
     let _again = s.sb.spawn(&[ROOT_AGENT]);
     let hello =
         s.cp.wait("a hello from the new daemon", |cp| cp.hellos().get(1).cloned())

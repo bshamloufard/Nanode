@@ -183,7 +183,7 @@ fn local_target(root: PathBuf, daemon_bin: Option<PathBuf>) -> anyhow::Result<Ch
     Ok(CheckTarget {
         provider: provider.clone(),
         hooks: provider,
-        can_revoke_ports: false,
+        can_revoke_ports: true,
         verify_isolation: None,
     })
 }

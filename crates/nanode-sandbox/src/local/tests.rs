@@ -776,6 +776,8 @@ fn most_running_counts_each_machine_once() {
 #[derive(Default)]
 struct Seen {
     requests: Mutex<Vec<(String, bool)>>,
+    /// Each request's `X-Forwarded-Host`.
+    forwarded_hosts: Mutex<Vec<Option<String>>>,
 }
 
 impl Seen {
@@ -792,6 +794,15 @@ fn note(seen: &Seen, uri: &axum::http::Uri, headers: &axum::http::HeaderMap) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((uri.to_string(), private));
+    seen.forwarded_hosts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(
+            headers
+                .get("x-forwarded-host")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned),
+        );
 }
 
 /// A stand-in for the desktop's web port: `/hello` answers text and tries
@@ -929,6 +940,7 @@ async fn an_exposed_port_carries_http_and_a_websocket() {
         .header("cookie", "control=1")
         .header("authorization", "Bearer tok-1")
         .header("referer", exposed.url.as_str())
+        .header("x-forwarded-host", "elsewhere.test")
         .send()
         .await
         .expect("get");
@@ -975,6 +987,15 @@ async fn an_exposed_port_carries_http_and_a_websocket() {
         ],
         "the token is not passed on, nor cookies, credentials or the referrer"
     );
+    // The host the client asked the proxy for, whatever the client claimed:
+    // the desktop's bridge compares it with a viewer's `Origin`.
+    let asked = format!("127.0.0.1:{}", exposed.url.port().expect("port"));
+    let hosts = seen
+        .forwarded_hosts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    assert_eq!(hosts, vec![Some(asked.clone()), Some(asked.clone()), Some(asked)]);
     fx.provider.destroy(&sb).await.expect("destroy");
 }
 

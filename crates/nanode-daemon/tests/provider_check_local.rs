@@ -84,7 +84,7 @@ async fn the_provider_check_passes_against_the_local_provider() {
     let target = CheckTarget {
         provider: provider.clone(),
         hooks: provider,
-        can_revoke_ports: false,
+        can_revoke_ports: true,
         verify_isolation: None,
     };
 
@@ -111,17 +111,16 @@ async fn the_provider_check_passes_against_the_local_provider() {
     for step in &report.steps {
         match &step.outcome {
             Outcome::Pass => assert!(
-                step.number != 4 && step.number != 10,
+                step.number != 4,
                 "step {} cannot pass in full on the local provider",
                 step.number
             ),
-            // Process isolation ignores the exec user (step 4), and a local
-            // port cannot be revoked (step 10).
-            Outcome::Partial(points) => assert!(
-                step.number == 4 || (step.number == 10 && has_python),
-                "step {} not checked: {points:?}",
-                step.number
-            ),
+            // Process isolation ignores the exec user (step 4). A local port
+            // is behind the provider's proxy, so its URL is revoked for real
+            // (step 10).
+            Outcome::Partial(points) => {
+                assert!(step.number == 4, "step {} not checked: {points:?}", step.number)
+            }
             Outcome::Skip(reason) => assert!(
                 step.number == 10 && !has_python,
                 "step {} skipped: {reason}",
@@ -134,7 +133,9 @@ async fn the_provider_check_passes_against_the_local_provider() {
     assert!(!report.fully_checked());
     let verdict = report.verdict();
     assert!(
-        verdict.starts_with("PASS with ") && verdict.contains("step 4: ") && verdict.contains("step 10"),
+        verdict.starts_with("PASS with ")
+            && verdict.contains("step 4: ")
+            && (has_python != verdict.contains("step 10")),
         "{verdict}"
     );
 
@@ -223,7 +224,7 @@ async fn step_5_fails_when_the_boot_file_carries_another_token() {
     let target = CheckTarget {
         provider: Arc::new(WrongBootToken(local.clone())),
         hooks: local,
-        can_revoke_ports: false,
+        can_revoke_ports: true,
         verify_isolation: None,
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

@@ -333,6 +333,13 @@ async fn handle(route: Arc<Route>, mut req: Request<Incoming>) -> Response<Body>
         parts.headers.remove(name);
     }
     parts.headers.remove("x-forwarded-for");
+    // The host the client used, for a server that compares it with a
+    // WebSocket's `Origin`. Never the client's own claim of it.
+    let asked = parts.headers.get(header::HOST).cloned();
+    parts.headers.remove("x-forwarded-host");
+    if let Some(asked) = asked {
+        parts.headers.insert("x-forwarded-host", asked);
+    }
     let host = format!("127.0.0.1:{}", route.port);
     if let Ok(v) = HeaderValue::from_str(&host) {
         parts.headers.insert(header::HOST, v);
