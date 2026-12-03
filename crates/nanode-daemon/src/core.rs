@@ -1796,7 +1796,7 @@ impl Core {
     }
 
     fn on_assistant_end(&mut self, message: &Value) {
-        let outs = self.items.message_end();
+        let outs = self.items.message_end(&self.redactor);
         self.emit_outs(outs);
         let Some(turn) = self.turn.as_mut() else {
             return;
@@ -1849,7 +1849,7 @@ impl Core {
 
     fn on_settled(&mut self, aborted: bool) {
         self.cancel_approvals();
-        let outs = self.items.close_all();
+        let outs = self.items.close_all(&self.redactor);
         self.emit_outs(outs);
         let by = self.run_abort.take();
         let fate = self.started_fate();
@@ -1912,7 +1912,7 @@ impl Core {
         if self.stopping {
             return;
         }
-        let outs = self.items.close_all();
+        let outs = self.items.close_all(&self.redactor);
         self.emit_outs(outs);
         let fate = self.started_fate();
         if let Some(turn) = self.turn.take() {

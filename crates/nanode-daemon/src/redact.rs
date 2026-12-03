@@ -1,7 +1,10 @@
 //! Replaces known values with `[redacted:<name>]` in everything that leaves
 //! the sandbox as text (daemon-protocol.md, Secrets): the daemon's own
-//! tokens and the user's secrets. Best effort: a value that was encoded,
-//! split across deltas or printed in part passes through.
+//! tokens and the user's secrets. Best effort: a value that was encoded or
+//! printed in part passes through. A stream sent in pieces (an item's
+//! deltas) holds back an end that could be the start of a value until the
+//! next piece shows whether it is ([`Redactor::hold_from`]), so a value
+//! split across deltas is scrubbed whole.
 //!
 //! A [`Redactor`] is a handle: its clones share one list, so a value added
 //! once is scrubbed at once by every holder (the core, a capsule write in
@@ -104,6 +107,31 @@ impl Redactor {
             Some(replaced) => replaced,
             None => text.to_owned(),
         }
+    }
+
+    /// Where to cut `text`, the stream so far of something sent in pieces,
+    /// so that what is before the cut can be redacted and sent: before the
+    /// longest end of it that is the start of a known value (shorter than
+    /// the value), and before a value that would be cut. `text.len()` when
+    /// nothing need wait.
+    pub fn hold_from(&self, text: &str) -> usize {
+        let table = self.current();
+        let bytes = text.as_bytes();
+        let mut held = 0;
+        for entry in &table.entries {
+            let value = entry.value.as_bytes();
+            let longest = (value.len() - 1).min(bytes.len());
+            if let Some(k) = (held + 1..=longest).rev().find(|&k| bytes.ends_with(&value[..k])) {
+                held = k;
+            }
+        }
+        let mut cut = text.len() - held;
+        for (start, entry) in table.matches(text) {
+            if start < cut && cut < start + table.entries[entry].value.len() {
+                cut = start;
+            }
+        }
+        cut
     }
 
     /// The name of a known value `text` holds, if any.
@@ -303,6 +331,24 @@ impl Drop for LogRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_is_held_from_an_end_that_could_start_a_value() {
+        let r = Redactor::default();
+        assert_eq!(r.hold_from("nothing known"), 13);
+        r.add_secrets([("A", "sk-ant-fake-é-1"), ("B", "fake-é-1-and-more")]);
+        // No end of it starts a value.
+        assert_eq!(r.hold_from("all good"), 8);
+        assert_eq!(r.hold_from(""), 0);
+        // The longest end that does, shorter than the value.
+        assert_eq!(r.hold_from("x s"), 2);
+        assert_eq!(r.hold_from("x sk-ant-fake-\u{e9}"), 2);
+        // A whole value is not held, but one that the start of another cuts
+        // is held from its own start.
+        assert_eq!(r.hold_from("x sk-ant-fake-é-1 ok"), "x sk-ant-fake-é-1 ok".len());
+        assert_eq!(r.hold_from("x sk-ant-fake-é-1"), 2);
+        assert_eq!(r.hold_from("sk-ant-fake-é-1-and"), 0);
+    }
 
     #[test]
     fn exact_values_are_replaced_by_name() {
