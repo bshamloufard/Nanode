@@ -75,15 +75,17 @@ async fn run(core: Core, socket: WebSocket, token: Option<Secret>, device: Optio
         return;
     }
     let (sink, rx, closer) = ClientSink::new(user.user_id, core.tunables.client_queue);
-    if let Some(old) = core.hub.register_socket(device_id, &sink) {
-        old.close(close::REPLACED);
-    }
+    // Queued before the socket is registered: once registered it receives
+    // the user's thread patches, and `ready` must come first.
     sink.send(&ServerMsg::Ready(Ready {
         protocol: PROTOCOL_VERSION,
         user_id: user.user_id,
         device_id,
         server_time: Utc::now(),
     }));
+    if let Some(old) = core.hub.register_socket(device_id, &sink) {
+        old.close(close::REPLACED);
+    }
     let (ws_tx, ws_rx) = socket.split();
     let last_pong = Arc::new(Mutex::new(Instant::now()));
     let writer = tokio::spawn(write_loop(

@@ -37,9 +37,16 @@ pub enum Op {
     /// Unpacks the archive on the input; answers an
     /// [`archive::UnpackReport`].
     Unpack(UnpackRequest),
-    /// Outputs a file's bytes; an error when it is longer than `max_bytes`.
-    /// Answers `{"exists": false}` (and outputs nothing) when it is absent.
-    Read { path: PathBuf, max_bytes: u64 },
+    /// Outputs a file's bytes; an error when it is longer than `max_bytes`,
+    /// unless `cut`, which outputs its first `max_bytes` and answers
+    /// `{"cut": true, "len": <its length>}`. Answers `{"exists": false}`
+    /// (and outputs nothing) when it is absent.
+    Read {
+        path: PathBuf,
+        max_bytes: u64,
+        #[serde(default)]
+        cut: bool,
+    },
     /// Writes the input to `path`. `in_place` truncates the existing file
     /// (never following a symbolic link) for a file in a directory the
     /// agent cannot write; otherwise a new file is renamed over the entry.
@@ -48,14 +55,20 @@ pub enum Op {
         mode: u32,
         in_place: bool,
     },
-    /// Copies a regular file; answers `{"copied": false}` when there is
-    /// none.
+    /// Copies a regular file and its modification time; answers
+    /// `{"copied": false}` when there is none. (A copy of git's index
+    /// needs the time: git compares it with its files' to tell an edit
+    /// made in the same instant as the index.)
     Copy { from: PathBuf, to: PathBuf },
     /// Removes a file; nothing when it is absent.
     Remove { path: PathBuf },
+    /// Removes everything in the directory `dir` (not `dir` itself) except
+    /// the paths in `keep` and the directories on their way. Symbolic
+    /// links are removed, never followed. Nothing when `dir` is absent.
+    Clear { dir: PathBuf, keep: Vec<PathBuf> },
     /// Answers `{"repos": [...]}`: the directories under `root` (relative)
-    /// that hold a `.git`, not looking inside them, in cache directories,
-    /// or in `skip_abs`.
+    /// that hold a `.git`, repositories inside repositories included, not
+    /// looking in `.git` directories, cache directories or `skip_abs`.
     FindRepos { root: PathBuf, skip_abs: Vec<PathBuf> },
     /// Answers `{"name": ...}`: the session file in `dir` whose header
     /// names `id`, or `null`.
@@ -278,7 +291,7 @@ pub fn perform(op: &Op, input: &mut impl Read, out: &mut impl Write) -> io::Resu
             let report = archive::unpack(request, input)?;
             answer(out, &report)
         }
-        Op::Read { path, max_bytes } => {
+        Op::Read { path, max_bytes, cut } => {
             let file = match OpenOptions::new()
                 .read(true)
                 .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
@@ -294,13 +307,14 @@ pub fn perform(op: &Op, input: &mut impl Read, out: &mut impl Write) -> io::Resu
             if !meta.is_file() {
                 return Err(io::Error::other(format!("{} is not a file", path.display())));
             }
-            if meta.len() > *max_bytes {
+            let over = meta.len() > *max_bytes;
+            if over && !*cut {
                 return Err(io::Error::other(format!(
                     "{} is larger than {max_bytes} bytes",
                     path.display()
                 )));
             }
-            answer(out, &json!({"exists": true}))?;
+            answer(out, &json!({"exists": true, "cut": over, "len": meta.len()}))?;
             io::copy(&mut file.take(*max_bytes), out)?;
             Ok(())
         }
@@ -358,6 +372,7 @@ pub fn perform(op: &Op, input: &mut impl Read, out: &mut impl Write) -> io::Resu
                 .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
                 .open(to)?;
             io::copy(&mut source, &mut target)?;
+            target.set_modified(source.metadata()?.modified()?)?;
             answer(out, &json!({"copied": true}))
         }
         Op::Remove { path } => {
@@ -366,6 +381,10 @@ pub fn perform(op: &Op, input: &mut impl Read, out: &mut impl Write) -> io::Resu
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
+            answer(out, &json!({}))
+        }
+        Op::Clear { dir, keep } => {
+            clear(dir, keep)?;
             answer(out, &json!({}))
         }
         Op::FindRepos { root, skip_abs } => {
@@ -378,6 +397,32 @@ pub fn perform(op: &Op, input: &mut impl Read, out: &mut impl Write) -> io::Resu
     }
 }
 
+/// Removes what is in `dir` except `keep` (see [`Op::Clear`]).
+fn clear(dir: &Path, keep: &[PathBuf]) -> io::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if keep.contains(&path) {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            if keep.iter().any(|k| k.starts_with(&path)) {
+                clear(&path, keep)?;
+            } else {
+                std::fs::remove_dir_all(&path)?;
+            }
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
 /// The repositories under `root/rel`: directories holding `.git`.
 fn find_repos(root: &Path, rel: &str, skip_abs: &[PathBuf], found: &mut Vec<String>) {
     let dir = if rel.is_empty() {
@@ -388,9 +433,10 @@ fn find_repos(root: &Path, rel: &str, skip_abs: &[PathBuf], found: &mut Vec<Stri
     if skip_abs.contains(&dir) {
         return;
     }
+    // A repository's own directories are searched too: a repository may
+    // hold another one (the writer decides what becomes of it).
     if !rel.is_empty() && std::fs::symlink_metadata(dir.join(".git")).is_ok() {
         found.push(rel.to_owned());
-        return;
     }
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
@@ -471,6 +517,7 @@ mod tests {
             Op::Read {
                 path: file.clone(),
                 max_bytes: 100,
+                cut: false,
             },
             Input::None,
             Output::Bytes(100),
@@ -478,6 +525,7 @@ mod tests {
         .await
         .expect("read");
         assert_eq!(done.answer["exists"], true);
+        assert_eq!(done.answer["cut"], false);
         assert_eq!(done.bytes, b"hello\nworld");
         assert!(
             run(
@@ -485,7 +533,8 @@ mod tests {
                 exe,
                 Op::Read {
                     path: file.clone(),
-                    max_bytes: 3
+                    max_bytes: 3,
+                    cut: false,
                 },
                 Input::None,
                 Output::Bytes(100)
@@ -493,12 +542,31 @@ mod tests {
             .await
             .is_err()
         );
+        let cut = run(
+            &runner,
+            exe,
+            Op::Read {
+                path: file.clone(),
+                max_bytes: 3,
+                cut: true,
+            },
+            Input::None,
+            Output::Bytes(100),
+        )
+        .await
+        .expect("read");
+        assert_eq!(
+            (&cut.answer["cut"], &cut.answer["len"]),
+            (&json!(true), &json!(11))
+        );
+        assert_eq!(cut.bytes, b"hel");
         let missing = run(
             &runner,
             exe,
             Op::Read {
                 path: dir.path().join("none"),
                 max_bytes: 3,
+                cut: false,
             },
             Input::None,
             Output::Bytes(100),
@@ -527,6 +595,71 @@ mod tests {
     }
 
     #[test]
+    fn a_clear_removes_all_but_what_is_kept_and_follows_no_link() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let ws = dir.path().join("ws");
+        let outside = dir.path().join("outside");
+        for d in ["ws/repo/.git", "ws/deep/home/run", "ws/deep/other", "outside"] {
+            std::fs::create_dir_all(dir.path().join(d)).expect("dirs");
+        }
+        std::fs::write(outside.join("keep.txt"), "keep").expect("write");
+        std::fs::write(ws.join("a.txt"), "a").expect("write");
+        std::fs::write(ws.join("deep/home/run/token"), "t").expect("write");
+        std::fs::write(ws.join("deep/other/b.txt"), "b").expect("write");
+        std::os::unix::fs::symlink(&outside, ws.join("link")).expect("symlink");
+        std::os::unix::fs::symlink(&outside, ws.join("repo/link")).expect("symlink");
+        perform(
+            &Op::Clear {
+                dir: ws.clone(),
+                keep: vec![ws.join("deep/home")],
+            },
+            &mut io::empty(),
+            &mut Vec::new(),
+        )
+        .expect("clear");
+        let mut left: Vec<String> = walk_all(&ws)
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&ws)
+                    .expect("inside")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["deep", "deep/home", "deep/home/run", "deep/home/run/token"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("keep.txt")).expect("kept"),
+            "keep"
+        );
+        // An absent directory is nothing to clear.
+        perform(
+            &Op::Clear {
+                dir: dir.path().join("none"),
+                keep: vec![],
+            },
+            &mut io::empty(),
+            &mut Vec::new(),
+        )
+        .expect("clear");
+    }
+
+    fn walk_all(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).expect("dir").flatten() {
+            let p = e.path();
+            out.push(p.clone());
+            if std::fs::symlink_metadata(&p).expect("meta").is_dir() {
+                out.extend(walk_all(&p));
+            }
+        }
+        out
+    }
+
+    #[test]
     fn repositories_and_sessions_are_found() {
         let dir = tempfile::tempdir().expect("tmp");
         for d in [
@@ -541,7 +674,7 @@ mod tests {
         let mut found = Vec::new();
         find_repos(dir.path(), "", &[dir.path().join("home")], &mut found);
         found.sort();
-        assert_eq!(found, ["tools/api", "web"]);
+        assert_eq!(found, ["tools/api", "web", "web/inner"]);
 
         let sessions = dir.path().join("s");
         std::fs::create_dir(&sessions).expect("dir");

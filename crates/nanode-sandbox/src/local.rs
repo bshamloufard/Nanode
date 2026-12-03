@@ -15,6 +15,14 @@
 //! | the workspace | `<dir>/workspace` (also the working directory of `exec`) |
 //! | the agent user's home | `<dir>/home` (`HOME` of the daemon and of `exec`) |
 //!
+//! With [`LocalConfig::agent_user`] set (the provider runs as root), the
+//! daemon is told to run the agent as that user (`NANODE_AGENT_USER`), and
+//! the machine directory and `NANODE_HOME`, with the directories between
+//! them, are made passable (0711) so the agent can reach what the daemon
+//! hands it there. They stay root's, so the
+//! agent can neither list them nor swap their entries. Without one, every
+//! machine directory is 0700.
+//!
 //! A running machine has a process group whose leader is a placeholder
 //! process (`sleep`), standing in for the machine's kernel: the daemon and
 //! every `exec` join that group, so `pause` (`SIGSTOP` to the group) freezes
@@ -41,7 +49,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -106,6 +114,10 @@ pub struct LocalConfig {
     /// Fault mode: `pause` kills and removes the machine, so `get` and
     /// `resume` report `NotFound` (the warm-is-lost path).
     pub lose_paused: bool,
+    /// An unprivileged user the daemon runs the agent as, given to it as
+    /// `NANODE_AGENT_USER` (see the module documentation). Only useful when
+    /// the provider, and so the daemon, runs as root.
+    pub agent_user: Option<String>,
 }
 
 impl LocalConfig {
@@ -117,6 +129,7 @@ impl LocalConfig {
             pass_env: Vec::new(),
             daemon_env: Vec::new(),
             lose_paused: false,
+            agent_user: None,
         }
     }
 }
@@ -243,6 +256,12 @@ impl LocalProvider {
             )
             .env("NANODE_HOME", machine.nanode_home())
             .env("NANODE_WORKSPACE", machine.workspace())
+            .envs(
+                self.config
+                    .agent_user
+                    .iter()
+                    .map(|u| ("NANODE_AGENT_USER", u.as_str())),
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(log_err))
@@ -361,7 +380,7 @@ impl SandboxProvider for LocalProvider {
         // with one key race on it and exactly one wins; the loser finds a
         // complete machine, never a half-made one.
         let staged = Machine::new(staging.clone());
-        staged.make_dirs().await?;
+        staged.make_dirs(self.config.agent_user.is_some()).await?;
         let lock = lock_file(staged.lock_file()).await?;
         let meta = Meta {
             key: spec.key.clone(),
@@ -821,18 +840,28 @@ impl Machine {
         self.dir.join("daemon.log")
     }
 
-    async fn make_dirs(&self) -> Result<(), ProviderError> {
-        let mut builder = tokio::fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        for dir in [
-            self.dir.clone(),
-            self.dir.join("run/nanode"),
-            self.nanode_home(),
-            self.workspace(),
-            self.user_home(),
+    /// Makes the machine's directories, all 0700, except that with
+    /// `passable` the machine directory and `NANODE_HOME`, with the
+    /// directories between them, are 0711 for an agent user.
+    async fn make_dirs(&self, passable: bool) -> Result<(), ProviderError> {
+        let open = if passable { 0o711 } else { 0o700 };
+        for (dir, mode) in [
+            (self.dir.clone(), open),
+            (self.dir.join("run/nanode"), 0o700),
+            (self.dir.join("var"), open),
+            (self.dir.join("var/lib"), open),
+            (self.nanode_home(), open),
+            (self.workspace(), 0o700),
+            (self.user_home(), 0o700),
         ] {
-            builder
+            tokio::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
                 .create(&dir)
+                .await
+                .map_err(|e| io_fatal("creating the machine directory", e))?;
+            // Set apart from creating: the umask may narrow a created mode.
+            tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode))
                 .await
                 .map_err(|e| io_fatal("creating the machine directory", e))?;
         }

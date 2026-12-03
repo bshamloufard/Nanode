@@ -293,6 +293,10 @@ struct Store {
     fail_puts: bool,
     /// Each PUT is answered this late.
     put_delay: Duration,
+    /// GETs served.
+    gets: usize,
+    /// Each GET is answered this late.
+    get_delay: Duration,
 }
 
 struct Inner {
@@ -473,6 +477,16 @@ impl Cp {
         lock(&self.inner).store.put_delay = delay;
     }
 
+    /// Each blob download is answered this late.
+    pub fn set_get_delay(&self, delay: Duration) {
+        lock(&self.inner).store.get_delay = delay;
+    }
+
+    /// Blob downloads served.
+    pub fn gets(&self) -> usize {
+        lock(&self.inner).store.gets
+    }
+
     /// The committed manifests, each with its `n`.
     pub fn manifests(&self) -> Vec<Manifest> {
         lock(&self.inner).store.manifests.clone()
@@ -526,12 +540,20 @@ impl Cp {
         lock(&self.inner).responses.iter().find(|r| r.id == id).cloned()
     }
 
+    /// Forgets a stored blob (as verification does with a bad one).
+    pub fn remove_blob(&self, digest: &str) {
+        lock(&self.inner).store.blobs.remove(digest);
+    }
+
     /// Sends `capsule.write` and returns its request id.
     pub fn capsule_write(&self) -> u64 {
+        self.capsule_write_for(nanode_proto::daemon::CapsuleWriteReason::Manual)
+    }
+
+    /// Sends `capsule.write` with `reason` and returns its request id.
+    pub fn capsule_write_for(&self, reason: nanode_proto::daemon::CapsuleWriteReason) -> u64 {
         self.request(nanode_proto::daemon::ControlCall::CapsuleWrite(
-            nanode_proto::daemon::CapsuleWrite {
-                reason: nanode_proto::daemon::CapsuleWriteReason::Manual,
-            },
+            nanode_proto::daemon::CapsuleWrite { reason },
         ))
     }
 
@@ -1027,7 +1049,11 @@ async fn blob_put(State(cp): State<Cp>, UrlPath(key): UrlPath<String>, body: Byt
 
 /// A signed GET URL.
 async fn blob_get(State(cp): State<Cp>, UrlPath(key): UrlPath<String>) -> Response {
-    match lock(&cp.inner).store.blobs.get(&key) {
+    let delay = lock(&cp.inner).store.get_delay;
+    tokio::time::sleep(delay).await;
+    let mut inner = lock(&cp.inner);
+    inner.store.gets += 1;
+    match inner.store.blobs.get(&key) {
         Some(bytes) => (StatusCode::OK, bytes.clone()).into_response(),
         None => (StatusCode::NOT_FOUND, "no such blob").into_response(),
     }

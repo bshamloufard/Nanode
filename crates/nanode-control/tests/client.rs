@@ -966,6 +966,37 @@ async fn thread_patches_reach_every_socket_of_the_user() {
     assert_eq!(patched["thread"]["id"], thread.to_string());
 }
 
+/// `ready` is a socket's first message even while the user's threads change
+/// (client-protocol.md, Opening, step 1): a socket is registered for
+/// `thread.patch` only once `ready` is queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ready_comes_first_while_threads_change() {
+    let db = need_db!();
+    let app = std::sync::Arc::new(TestApp::start(db).await);
+    let (_, token) = app.user();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut storm = Vec::new();
+    for _ in 0..3 {
+        let (app, token, stop) = (app.clone(), token.clone(), stop.clone());
+        storm.push(tokio::spawn(async move {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                app.thread(&token).await;
+            }
+        }));
+    }
+    for _ in 0..150 {
+        let mut c = ClientConn::connect(&app, Some(&token), Some(Uuid::new_v4())).await;
+        match c.recv().await {
+            ServerMsg::Ready(_) => {}
+            other => panic!("the first message is not ready: {other:?}"),
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for task in storm {
+        task.await.expect("the thread storm");
+    }
+}
+
 #[tokio::test]
 async fn shutdown_closes_client_sockets_with_1012() {
     let db = need_db!();

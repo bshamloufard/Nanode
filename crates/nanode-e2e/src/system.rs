@@ -8,14 +8,16 @@ use std::sync::Once;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use nanode_control::config::{Config, GitHubAppConfig, LocalSandboxConfig, SandboxProviderConfig};
+use nanode_control::config::{Config, GitHubAppConfig, LocalSandboxConfig, S3Config, SandboxProviderConfig};
 use nanode_control::{Core, Deps, Tunables};
 use nanode_fakes::anthropic::{FakeAnthropic, FakeAnthropicConfig};
 use nanode_fakes::github::{AppInfo, FakeGitHub, FakeGitHubConfig};
+use nanode_fakes::s3::{FakeS3, FakeS3Config};
 use nanode_fakes::supabase_auth::{FakeSupabaseAuth, FakeSupabaseAuthConfig};
 use nanode_proto::Secret;
-use nanode_sandbox::SandboxProvider as _;
 use nanode_sandbox::local::{LocalConfig, LocalProvider};
+use nanode_sandbox::{LABEL_THREAD, ProviderCheckHooks as _, SandboxInfo, SandboxProvider as _};
+use sha2::{Digest as _, Sha256};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -46,10 +48,18 @@ const MACHINE_SOCKET_SUFFIX_LEN: usize =
 /// What to change from the defaults when starting a system.
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// Timings and limits of the control plane.
+    /// Timings and limits of the control plane. The default lets a user set
+    /// `idle_to_warm_secs` and `warm_to_cold_secs` as low as one second
+    /// (the product's lower bounds are a minute and an hour).
     pub tunables: Tunables,
+    /// How often the control plane's reaper ticks (`config.tick_interval`);
+    /// `None` keeps the configuration's default.
+    pub tick_interval: Option<Duration>,
     /// Sign the user in on [`System::device`] with `nanode login`.
     pub sign_in: bool,
+    /// The user the daemons run the agent as. Needs the tests to run as
+    /// root, and the user to exist; the system is skipped otherwise.
+    pub agent_user: Option<String>,
 }
 
 impl Default for Options {
@@ -57,9 +67,24 @@ impl Default for Options {
         Self {
             tunables: Tunables {
                 create_auth_users: true,
+                min_idle_to_warm_secs: 1,
+                min_warm_to_cold_secs: 1,
                 ..Tunables::default()
             },
+            tick_interval: None,
             sign_in: true,
+            agent_user: None,
+        }
+    }
+}
+
+impl Options {
+    /// Options for the sleep tests: the reaper ticks every 200 ms, so a
+    /// thread moves within a fraction of a second of its interval.
+    pub fn sleepy() -> Self {
+        Self {
+            tick_interval: Some(Duration::from_millis(200)),
+            ..Self::default()
         }
     }
 }
@@ -75,6 +100,19 @@ pub struct StoredEvent {
     pub turn_id: Option<Uuid>,
     /// Its data.
     pub data: serde_json::Value,
+}
+
+/// The lifecycle columns of a thread's row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadRow {
+    /// `threads.state`.
+    pub state: String,
+    /// `threads.generation`.
+    pub generation: i64,
+    /// The latest capsule's number.
+    pub capsule_n: Option<i64>,
+    /// Whether the latest capsule is behind.
+    pub capsule_stale: bool,
 }
 
 /// A user known to the fake Supabase Auth.
@@ -99,6 +137,8 @@ pub struct System {
     pub auth: FakeSupabaseAuth,
     /// The fake GitHub.
     pub github: FakeGitHub,
+    /// The fake S3 bucket capsules are kept in.
+    pub s3: FakeS3,
     /// Nanode's App in the fake GitHub.
     pub app: AppInfo,
     /// The control plane's shared state.
@@ -114,6 +154,8 @@ pub struct System {
     control_addr: SocketAddr,
     relay: Relay,
     sandbox_root: PathBuf,
+    cron_secret: String,
+    agent_user: Option<AgentUser>,
     dir: Option<tempfile::TempDir>,
     serve: Option<JoinHandle<()>>,
     torn_down: bool,
@@ -168,7 +210,7 @@ macro_rules! system_or_skip {
                 eprintln!(
                     "{}: fake-only (every vendor is a fake; Postgres, the control plane, nanoded, Pi and git are real){}",
                     $name,
-                    $crate::system::root_note()
+                    system.root_note()
                 );
                 system
             }
@@ -181,25 +223,88 @@ macro_rules! system_or_skip {
     };
 }
 
-/// A note for test output when the tests run as root: the daemon then finds
-/// no agent user and runs Pi as root, which the local provider allows.
-pub fn root_note() -> &'static str {
-    let root = std::fs::read_to_string("/proc/self/status")
+/// Whether the tests run as root (effective user id 0).
+pub fn running_as_root() -> bool {
+    std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|s| {
             s.lines()
                 .find(|l| l.starts_with("Uid:"))
-                .map(|l| l.split_whitespace().nth(1) == Some("0"))
+                .map(|l| l.split_whitespace().nth(2) == Some("0"))
         })
-        .unwrap_or(false);
-    if root {
-        "; running as root, so the daemon runs Pi as root (no agent user)"
-    } else {
-        ""
+        .unwrap_or(false)
+}
+
+/// A user the agent runs as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentUser {
+    /// The login name.
+    pub name: String,
+    /// The user id.
+    pub uid: u32,
+    /// The primary group id.
+    pub gid: u32,
+}
+
+impl AgentUser {
+    /// The user named `name` in `/etc/passwd`, if there is one.
+    pub fn lookup(name: &str) -> Option<Self> {
+        let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+        passwd.lines().find_map(|line| {
+            let fields: Vec<&str> = line.split(':').collect();
+            if fields.len() < 4 || fields[0] != name {
+                return None;
+            }
+            Some(Self {
+                name: name.to_owned(),
+                uid: fields[2].parse().ok()?,
+                gid: fields[3].parse().ok()?,
+            })
+        })
     }
 }
 
+/// Makes `dir` passable by every user (0711), and checks that each of its
+/// parents already is, so an agent user can reach the machines under it.
+fn make_passable(dir: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o711))
+        .with_context(|| format!("making {} passable", dir.display()))?;
+    for parent in dir.ancestors().skip(1) {
+        let mode = std::fs::metadata(parent)
+            .with_context(|| format!("reading {}", parent.display()))?
+            .permissions()
+            .mode();
+        anyhow::ensure!(
+            mode & 0o001 != 0,
+            "{} is not passable by other users (mode {:o}), so the agent user cannot reach its machines; \
+             set TMPDIR to a directory whose every parent is",
+            parent.display(),
+            mode & 0o7777
+        );
+    }
+    Ok(())
+}
+
 impl System {
+    /// A note for test output on who the agent runs as, when the tests run
+    /// as root: without an agent user the daemon runs Pi as root, which the
+    /// local provider allows.
+    pub fn root_note(&self) -> String {
+        match &self.agent_user {
+            Some(user) => format!("; the daemon runs as root and the agent as {}", user.name),
+            None if running_as_root() => {
+                "; running as root, so the daemon runs Pi as root (no agent user)".to_owned()
+            }
+            None => String::new(),
+        }
+    }
+
+    /// The user the agent runs as, when one was asked for.
+    pub fn agent_user(&self) -> Option<&AgentUser> {
+        self.agent_user.as_ref()
+    }
+
     /// Starts a system with the default options.
     pub async fn start() -> Result<Self, StartError> {
         Self::start_with(Options::default()).await
@@ -221,6 +326,18 @@ impl System {
                 crate::db::DATABASE_URL_VAR
             )));
         };
+        let agent_user = match options.agent_user.as_deref() {
+            None => None,
+            Some(_) if !running_as_root() => {
+                return Err(StartError::Skip(
+                    "running the agent as another user needs the tests to run as root".to_owned(),
+                ));
+            }
+            Some(name) => match AgentUser::lookup(name) {
+                Some(user) => Some(user),
+                None => return Err(StartError::Skip(format!("there is no user {name}"))),
+            },
+        };
         let bins = bins()?;
         // Short names: the daemon's socket lives deep inside a machine's
         // directory, and a Unix socket path must fit in 107 bytes.
@@ -238,6 +355,10 @@ impl System {
             )));
         }
         std::fs::create_dir_all(&sandbox_root).context("making the sandbox root")?;
+        if agent_user.is_some() {
+            make_passable(&sandbox_root)?;
+            make_passable(dir.path())?;
+        }
 
         let anthropic = FakeAnthropic::start(FakeAnthropicConfig::default())
             .await
@@ -251,6 +372,9 @@ impl System {
         })
         .await
         .context("starting the fake GitHub")?;
+        let s3 = FakeS3::start(FakeS3Config::default())
+            .await
+            .context("starting the fake S3")?;
         github
             .create_repo(REPO_OWNER, REPO_NAME, DEFAULT_BRANCH, &[(SEED_FILE, SEED_TEXT)])
             .context("seeding the repository")?;
@@ -293,7 +417,20 @@ impl System {
             daemon_bin: bins.nanoded.clone(),
             pi_bin: Some(bins.pi.clone()),
             extension_dir: Some(bins.extension_dir.clone()),
+            agent_user: agent_user.as_ref().map(|u| u.name.clone()),
         });
+        config.s3 = Some(S3Config {
+            endpoint: s3.endpoint().clone(),
+            region: s3.region().to_owned(),
+            bucket: s3.bucket().to_owned(),
+            access_key_id: s3.access_key_id().to_owned(),
+            secret_access_key: Secret::new(s3.secret_access_key().to_owned()),
+        });
+        let cron_secret = format!("nanode-dummy-cron-{}", Uuid::new_v4().simple());
+        config.cron_shared_secret = Some(Secret::new(cron_secret.clone()));
+        if let Some(tick) = options.tick_interval {
+            config.tick_interval = tick;
+        }
         // The local provider has one size class; the default names another.
         config.sandbox_size = nanode_sandbox::local::SIZE.to_owned();
         // Every vendor is on loopback: no proxy, whatever the environment says.
@@ -336,6 +473,7 @@ impl System {
             anthropic,
             auth,
             github,
+            s3,
             app,
             core,
             user: user.clone(),
@@ -345,6 +483,8 @@ impl System {
             control_addr,
             relay,
             sandbox_root,
+            cron_secret,
+            agent_user,
             dir: Some(dir),
             serve: Some(serve),
             torn_down: false,
@@ -513,6 +653,211 @@ impl System {
         &self.sandbox_root
     }
 
+    /// Every machine the local provider reports, of any thread.
+    pub async fn machines(&self) -> Vec<SandboxInfo> {
+        let provider = LocalProvider::new(LocalConfig::new(&self.sandbox_root, &self.bins.nanoded));
+        provider
+            .list(&BTreeMap::new())
+            .await
+            .expect("listing the local provider's machines")
+    }
+
+    /// The machines the local provider reports for `thread`.
+    pub async fn machines_of(&self, thread: Uuid) -> Vec<SandboxInfo> {
+        let id = thread.to_string();
+        self.machines()
+            .await
+            .into_iter()
+            .filter(|m| m.labels.get(LABEL_THREAD) == Some(&id))
+            .collect()
+    }
+
+    /// A machine's directory under the local provider's root.
+    pub fn machine_dir(&self, machine: &SandboxInfo) -> PathBuf {
+        self.sandbox_root.join(&machine.sandbox.id)
+    }
+
+    /// The thread's one machine; panics unless there is exactly one.
+    pub async fn only_machine(&self, thread: Uuid) -> SandboxInfo {
+        let mut machines = self.machines_of(thread).await;
+        assert_eq!(machines.len(), 1, "one machine for {thread}: {machines:?}");
+        machines.remove(0)
+    }
+
+    /// Kills every process of the machine (its daemon, Pi, whatever the
+    /// agent runs) and keeps its directory, as a machine that crashed.
+    pub async fn kill_machine(&self, machine: &SandboxInfo) {
+        let provider = LocalProvider::new(LocalConfig::new(&self.sandbox_root, &self.bins.nanoded));
+        provider
+            .force_stop(&machine.sandbox)
+            .await
+            .expect("killing the machine's processes");
+    }
+
+    /// The thread's workspace in its one machine.
+    pub async fn workspace(&self, thread: Uuid) -> PathBuf {
+        let machine = self.only_machine(thread).await;
+        self.machine_dir(&machine).join("workspace")
+    }
+
+    /// The thread's row as the database holds it.
+    pub async fn thread_row(&self, thread: Uuid) -> Option<ThreadRow> {
+        sqlx::query_as::<_, (String, i64, Option<i64>, bool)>(
+            "SELECT state, generation, capsule_n, capsule_stale FROM threads WHERE id = $1",
+        )
+        .bind(thread)
+        .fetch_optional(&self.db.pool)
+        .await
+        .expect("reading the thread")
+        .map(|(state, generation, capsule_n, capsule_stale)| ThreadRow {
+            state,
+            generation,
+            capsule_n,
+            capsule_stale,
+        })
+    }
+
+    /// How many rows mention the thread, per table: `threads` by `id`, and
+    /// every other table of the `public` schema with a `thread_id` column.
+    /// Tables with none are left out.
+    pub async fn rows_of(&self, thread: Uuid) -> Vec<(String, i64)> {
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT table_name::text FROM information_schema.columns \
+             WHERE table_schema = 'public' AND column_name = 'thread_id' ORDER BY table_name",
+        )
+        .fetch_all(&self.db.pool)
+        .await
+        .expect("listing the tables");
+        let mut counts = Vec::new();
+        let queries =
+            std::iter::once(("threads".to_owned(), "id")).chain(tables.into_iter().map(|t| (t, "thread_id")));
+        for (table, column) in queries {
+            let sql = format!("SELECT count(*) FROM public.{table} WHERE {column} = $1");
+            let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .bind(thread)
+                .fetch_one(&self.db.pool)
+                .await
+                .expect("counting rows");
+            if n > 0 {
+                counts.push((table, n));
+            }
+        }
+        counts
+    }
+
+    /// Waits until the thread is in `state` (checked every 50 ms) and
+    /// returns its row; panics after `limit`, naming the state it is in.
+    pub async fn wait_state(&self, thread: Uuid, state: &str, limit: Duration) -> ThreadRow {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let row = self.thread_row(thread).await;
+            if let Some(row) = row.as_ref().filter(|r| r.state == state) {
+                return row.clone();
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("thread {thread} not {state} within {limit:?}; it is {row:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Sets the signed-in user's `idle_to_warm_secs` and
+    /// `warm_to_cold_secs` with `nanode settings set`, as a user would.
+    pub async fn set_sleep_intervals(&self, idle_to_warm_secs: u64, warm_to_cold_secs: u64) {
+        for (key, value) in [
+            ("idle_to_warm_secs", idle_to_warm_secs),
+            ("warm_to_cold_secs", warm_to_cold_secs),
+        ] {
+            let out = self
+                .run_nanode(
+                    &self.device,
+                    &["settings", "set", key, &value.to_string(), "--json"],
+                    Duration::from_secs(30),
+                )
+                .await;
+            assert_eq!(out.code(), 0, "nanode settings set {key}: {}", out.stderr);
+            assert_eq!(
+                out.records().0.first().map(|s| s[key].clone()),
+                Some(value.into())
+            );
+        }
+    }
+
+    /// `POST /internal/cron/<which>` (`tick` or `sweep`) with the cron
+    /// secret; returns the answer's body.
+    pub async fn cron(&self, which: &str) -> serde_json::Value {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("an HTTP client");
+        let res = http
+            .post(format!("{}/internal/cron/{which}", self.direct_url()))
+            .bearer_auth(&self.cron_secret)
+            .send()
+            .await
+            .expect("calling the cron endpoint");
+        let status = res.status();
+        let body = res.text().await.unwrap_or_default();
+        assert!(status.is_success(), "cron {which}: {status} {body}");
+        serde_json::from_str(&body).unwrap_or(serde_json::Value::Null)
+    }
+
+    /// Checks the thread's latest capsule from both sides: the control
+    /// plane recorded every blob of its manifest as verified, and every
+    /// blob is in the fake S3 under the thread's prefix with bytes that hash
+    /// to its name. Returns the capsule's number; panics otherwise.
+    pub async fn assert_latest_capsule_verified(&self, thread: Uuid) -> i64 {
+        let row = self.thread_row(thread).await.expect("the thread");
+        let n = row
+            .capsule_n
+            .unwrap_or_else(|| panic!("thread {thread} has no capsule"));
+        let (manifest,): (serde_json::Value,) =
+            sqlx::query_as("SELECT manifest FROM capsules WHERE thread_id = $1 AND n = $2")
+                .bind(thread)
+                .bind(n)
+                .fetch_one(&self.db.pool)
+                .await
+                .expect("the latest capsule's manifest");
+        let prefix = format!("capsules/{}/{thread}/", self.user.id);
+        assert!(
+            self.s3.object(&format!("{prefix}manifests/{n}.json")).is_some(),
+            "manifest {n} of {thread} is in storage"
+        );
+        let mut blobs = Vec::new();
+        blob_refs(&manifest, &mut blobs);
+        assert!(!blobs.is_empty(), "a manifest refers to blobs: {manifest}");
+        for digest in blobs {
+            let (verified,): (Option<chrono::DateTime<chrono::Utc>>,) =
+                sqlx::query_as("SELECT verified_at FROM capsule_blobs WHERE thread_id = $1 AND sha256 = $2")
+                    .bind(thread)
+                    .bind(&digest)
+                    .fetch_one(&self.db.pool)
+                    .await
+                    .unwrap_or_else(|e| panic!("blob {digest} of {thread} is recorded: {e}"));
+            assert!(verified.is_some(), "blob {digest} of {thread} is verified");
+            let bytes = self
+                .s3
+                .object(&format!("{prefix}blobs/{digest}"))
+                .unwrap_or_else(|| panic!("blob {digest} of {thread} is in storage"));
+            assert_eq!(
+                hex::encode(Sha256::digest(&bytes)),
+                digest,
+                "blob {digest} hashes to its name"
+            );
+        }
+        n
+    }
+
+    /// The object keys under the thread's capsule prefix in the fake S3.
+    pub fn capsule_keys(&self, thread: Uuid) -> Vec<String> {
+        let prefix = format!("capsules/{}/{thread}/", self.user.id);
+        self.s3
+            .keys()
+            .into_iter()
+            .filter(|k| k.starts_with(&prefix))
+            .collect()
+    }
+
     /// Stops everything: the control plane, every sandbox process, the
     /// fakes; drops the database and removes every directory.
     pub async fn stop(mut self) {
@@ -558,6 +903,22 @@ impl Drop for System {
         .join();
         self.db.drop_now();
         drop(self.dir.take());
+    }
+}
+
+/// The digests of every `"blob": "sha256:…"` reference in a manifest.
+fn blob_refs(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                match (k.as_str(), v.as_str().and_then(|s| s.strip_prefix("sha256:"))) {
+                    ("blob", Some(digest)) => out.push(digest.to_owned()),
+                    _ => blob_refs(v, out),
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|v| blob_refs(v, out)),
+        _ => {}
     }
 }
 
