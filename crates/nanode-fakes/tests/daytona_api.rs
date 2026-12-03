@@ -129,3 +129,24 @@ async fn names_are_unique_and_containers_cannot_pause_fake_only() {
     assert_eq!(status, 502);
     api.fake.shutdown().await;
 }
+
+/// The fake's sandboxes are processes on this computer: a daemon the
+/// adapter starts with `NANODE_FIREWALL=metadata` must not change this
+/// computer's firewall, so the fake runs it with `off`.
+#[tokio::test]
+async fn the_metadata_firewall_is_not_asked_of_this_computer_fake_only() {
+    let api = Api::start().await;
+    let sb = api.started("firewall", "nanode-vm").await;
+    let execute = format!(
+        "{}/{}/process/execute",
+        sb["toolboxProxyUrl"].as_str().expect("toolbox"),
+        sb["id"].as_str().expect("id")
+    );
+    let command = "/usr/bin/env NANODE_FIREWALL=metadata sh -c 'echo fw=$NANODE_FIREWALL'";
+    let (status, body) = api
+        .call(reqwest::Method::POST, &execute, Some(json!({"command": command})))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"].as_str().map(str::trim), Some("fw=off"), "{body}");
+    api.fake.shutdown().await;
+}

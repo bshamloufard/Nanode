@@ -1371,6 +1371,36 @@ async fn a_root_daemon_with_no_agent_user_does_not_run_pi_as_root() {
     );
 }
 
+/// A firewall setting the daemon does not know keeps the agent from
+/// running, and the owner is told why (S10). The rules themselves are not
+/// added here: that would change this computer's firewall. The image's
+/// checks add them in a container.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_firewall_setting_keeps_the_agent_from_running() {
+    let pi = pi_or_skip!("an_unknown_firewall_setting_keeps_the_agent_from_running");
+    let mut sb = common::Sandbox::new(pi);
+    let cp = Cp::start(&sb.git_root).await;
+    sb.write_boot(&cp, "tok-boot-1");
+    let daemon = sb.spawn(&[ROOT_AGENT, ("NANODE_FIREWALL", "metadta")]);
+    let notice = cp
+        .wait_event("notice", |e| e.data["code"] == "harness_unavailable")
+        .await;
+    let message = notice.data["message"].as_str().expect("message");
+    assert!(
+        message.contains("firewall") && message.contains("NANODE_FIREWALL"),
+        "{message}"
+    );
+    cp.wait_status(|st| st.harness == HarnessStatus::Unavailable)
+        .await;
+    cp.input(1, MessageMode::Queue, "say hello");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(common::pi_pids(daemon.pid).is_empty(), "Pi was started");
+    assert!(
+        !sb.home.join("pi-agent").exists(),
+        "nothing is set up for an agent that will not run"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn no_descriptor_the_daemon_inherited_reaches_pi() {
     let pi = pi_or_skip!("no_descriptor_the_daemon_inherited_reaches_pi");

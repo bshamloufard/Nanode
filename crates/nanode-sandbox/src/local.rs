@@ -364,6 +364,9 @@ impl LocalProvider {
             )
             .env("NANODE_HOME", machine.nanode_home())
             .env("NANODE_WORKSPACE", machine.workspace())
+            // The daemon runs on this computer: it must never change its
+            // firewall, whatever `pass_env` or `daemon_env` say.
+            .env_remove("NANODE_FIREWALL")
             .envs(
                 self.config
                     .agent_user
