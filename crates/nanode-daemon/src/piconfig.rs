@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
+use crate::agentfs::{FileText, WriteFiles};
+
 /// The only key Pi ever holds. The forwarder drops it.
 pub const DUMMY_KEY: &str = "nanode-dummy-key";
 
@@ -27,26 +29,23 @@ pub struct PiFiles<'a> {
 }
 
 impl PiFiles<'_> {
-    /// Writes the files, replacing earlier ones. Returns every path written.
-    pub fn write(&self) -> std::io::Result<Vec<PathBuf>> {
-        let dir = self.agent_dir;
-        std::fs::create_dir_all(dir.join("skills/nanode"))?;
-        let files = [
-            (dir.join("models.json"), pretty(&self.models())),
-            (dir.join("settings.json"), pretty(&self.settings())),
-            (dir.join("APPEND_SYSTEM.md"), self.addendum()),
-            (dir.join("skills/nanode/SKILL.md"), SKILL.to_owned()),
-            (
-                dir.join(EXTENSION_CONFIG),
-                pretty(&json!({ "socket": self.socket })),
-            ),
-        ];
-        let mut written = vec![dir.join("skills"), dir.join("skills/nanode")];
-        for (path, text) in files {
-            std::fs::write(&path, text)?;
-            written.push(path);
+    /// The files, for [`crate::agentfs::write_as_agent`]: the agent owns
+    /// the agent directory, so the agent writes them.
+    pub fn files(&self) -> WriteFiles {
+        let file = |path: &str, text: String| FileText {
+            path: PathBuf::from(path),
+            text,
+        };
+        WriteFiles {
+            dir: self.agent_dir.to_path_buf(),
+            files: vec![
+                file("models.json", pretty(&self.models())),
+                file("settings.json", pretty(&self.settings())),
+                file("APPEND_SYSTEM.md", self.addendum()),
+                file("skills/nanode/SKILL.md", SKILL.to_owned()),
+                file(EXTENSION_CONFIG, pretty(&json!({ "socket": self.socket }))),
+            ],
         }
-        Ok(written)
     }
 
     fn models(&self) -> serde_json::Value {
@@ -139,7 +138,7 @@ mod tests {
             socket: Path::new("/var/lib/nanode/run/daemon.sock"),
             notes: Path::new("/var/lib/nanode/notes.md"),
         };
-        files.write().expect("write");
+        crate::agentfs::write_here(&files.files()).expect("write");
         let models: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.path().join("models.json")).unwrap()).unwrap();
         let provider = &models["providers"]["nanode"];

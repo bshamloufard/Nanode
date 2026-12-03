@@ -508,6 +508,15 @@ impl Cp {
             .collect()
     }
 
+    pub fn statuses_on(&self, connection: usize) -> Vec<Status> {
+        lock(&self.inner)
+            .statuses
+            .iter()
+            .filter(|(c, _)| *c == connection)
+            .map(|(_, s)| s.clone())
+            .collect()
+    }
+
     pub fn requests(&self) -> Vec<DaemonRequest> {
         lock(&self.inner).requests.clone()
     }

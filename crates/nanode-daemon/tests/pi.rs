@@ -746,6 +746,91 @@ async fn pi_and_its_tools_run_as_the_agent_user() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn links_the_agent_plants_where_the_daemon_writes_reach_nothing_of_roots() {
+    let name = "links_the_agent_plants_where_the_daemon_writes_reach_nothing_of_roots";
+    let pi = pi_or_skip!(name);
+    if !nix::unistd::Uid::effective().is_root() {
+        eprintln!("SKIPPED {name}: the test process is not root");
+        return;
+    }
+    let Ok(Some(nobody)) = nix::unistd::User::from_name("nobody") else {
+        eprintln!("SKIPPED {name}: there is no user nobody");
+        return;
+    };
+    let agent = [("NANODE_AGENT_USER", "nobody")];
+    let mut s = Setup::start(pi, false, &agent).await;
+    s.cp.wait_status(|st| st.harness == HarnessStatus::Running).await;
+    s.daemon.kill().await;
+
+    // What the agent user could do between two starts of the daemon: put
+    // links to root's files where the daemon writes.
+    let victims = s.sb.tmp.path().join("root-only");
+    std::fs::create_dir(&victims).expect("dir");
+    let agent_dir = s.sb.home.join("pi-agent");
+    let plants = [
+        agent_dir.join("nanode.json"),
+        agent_dir.join("models.json"),
+        agent_dir.join("skills/nanode/SKILL.md"),
+        s.sb.home.join("pi-sessions/planted"),
+    ];
+    let mut targets = Vec::new();
+    for (i, plant) in plants.iter().enumerate() {
+        let victim = victims.join(format!("victim-{i}"));
+        std::fs::write(&victim, "untouched\n").expect("victim");
+        let _ = std::fs::remove_file(plant);
+        std::os::unix::fs::symlink(&victim, plant).expect("symlink");
+        std::os::unix::fs::lchown(plant, Some(nobody.uid.as_raw()), Some(nobody.gid.as_raw()))
+            .expect("lchown");
+        targets.push(victim);
+    }
+    // The agent's directory itself swapped for a link to a directory of
+    // root's.
+    let sessions = s.sb.home.join("pi-sessions");
+    let moved = s.sb.home.join("pi-sessions-moved");
+    std::fs::rename(&sessions, &moved).expect("rename");
+    let root_dir = victims.join("root-dir");
+    std::fs::create_dir(&root_dir).expect("dir");
+    std::os::unix::fs::symlink(&root_dir, &sessions).expect("symlink");
+
+    let before = s.cp.connections();
+    s.daemon = s.sb.spawn(&agent);
+    // Pi runs again only once the set-up is done.
+    s.cp.wait("Pi running under the restarted daemon", |cp| {
+        cp.statuses_on(before + 1)
+            .into_iter()
+            .find(|st| st.harness == HarnessStatus::Running)
+    })
+    .await;
+
+    for victim in targets.iter().chain(std::iter::once(&root_dir)) {
+        let meta = std::fs::metadata(victim).expect("victim");
+        assert_eq!(
+            std::os::unix::fs::MetadataExt::uid(&meta),
+            0,
+            "{} was given away",
+            victim.display()
+        );
+        if meta.is_file() {
+            assert_eq!(
+                std::fs::read_to_string(victim).expect("read"),
+                "untouched\n",
+                "{} was written",
+                victim.display()
+            );
+        }
+    }
+    assert_eq!(
+        std::fs::read_dir(&root_dir).expect("dir").count(),
+        0,
+        "something was written into root's directory"
+    );
+    // The daemon's files are in place again, as the agent's.
+    let config = std::fs::symlink_metadata(agent_dir.join("nanode.json")).expect("nanode.json");
+    assert!(config.file_type().is_file());
+    assert_eq!(std::os::unix::fs::MetadataExt::uid(&config), nobody.uid.as_raw());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_failed_model_call_fails_the_turn_with_the_code_of_its_status() {
     let pi = pi_or_skip!("a_failed_model_call_fails_the_turn_with_the_code_of_its_status");
     let s = Setup::start(pi, false, &[ROOT_AGENT]).await;

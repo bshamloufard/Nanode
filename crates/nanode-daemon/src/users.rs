@@ -197,38 +197,6 @@ impl Runner {
         }
         Ok(())
     }
-
-    /// Gives `path` to the agent user (nothing when children do not switch).
-    pub fn chown(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(user) = &self.user {
-            nix::unistd::chown(
-                path,
-                Some(Uid::from_raw(user.uid)),
-                Some(nix::unistd::Gid::from_raw(user.gid)),
-            )
-            .map_err(|e| anyhow::anyhow!("giving {} to {}: {e}", path.display(), user.name))?;
-        }
-        Ok(())
-    }
-
-    /// [`Runner::chown`] for `path` and everything under it, without
-    /// following symbolic links.
-    pub fn chown_tree(&self, path: &Path) -> anyhow::Result<()> {
-        if self.user.is_none() {
-            return Ok(());
-        }
-        let meta = std::fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
-            return Ok(());
-        }
-        self.chown(path)?;
-        if meta.is_dir() {
-            for entry in std::fs::read_dir(path)? {
-                self.chown_tree(&entry?.path())?;
-            }
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]

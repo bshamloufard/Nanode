@@ -3,6 +3,7 @@
 //! its environment, keeps a single instance per `NANODE_HOME`, dials the
 //! control plane and stays connected, and drives Pi for the agent.
 
+mod agentfs;
 mod conn;
 mod core;
 mod files;
@@ -81,12 +82,18 @@ enum Command {
         /// `get`, `store` or `erase`.
         action: String,
     },
+    /// Writes files into a directory the agent owns, as the agent user: the
+    /// daemon runs it so that root never writes there itself.
+    #[command(hide = true)]
+    WriteFiles,
 }
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    if let Some(Command::GitCredential { socket, action }) = &args.command {
-        return git_credential(socket, action);
+    match &args.command {
+        Some(Command::GitCredential { socket, action }) => return git_credential(socket, action),
+        Some(Command::WriteFiles) => return agentfs::write_files_command(),
+        None => {}
     }
     let Some(boot_file) = args.boot_file.clone() else {
         eprintln!("nanoded: --boot-file is required");

@@ -31,6 +31,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use url::Url;
 use uuid::Uuid;
 
+use crate::agentfs;
 use crate::forwarder::Target;
 use crate::gitsetup::{self, GitContext};
 use crate::harness::{self, Launch, Output, Pi};
@@ -1795,6 +1796,11 @@ async fn default_branch(git: &GitContext, dir: &std::path::Path) -> Option<Strin
 /// Lays out the directories, writes the agent's git configuration, clones
 /// the repository and writes Pi's files. Returns Pi's working directory.
 /// Problems are reported on `problems` and do not stop the harness.
+///
+/// Root never acts on a path the agent can change (see `agentfs`):
+/// `$NANODE_HOME` and the workspace's parent are root's, so root creates
+/// entries there and hands single entries over; what goes into the
+/// directories the agent owns is written by the agent user.
 async fn setup(
     settings: &Settings,
     runner: &Runner,
@@ -1807,32 +1813,42 @@ async fn setup(
         tracing::error!(%message, "set-up");
         let _ = problems.send(Internal::SetupProblem(message));
     };
-    let dirs = [
-        settings.workspace.clone(),
-        settings.pi_agent_dir(),
-        settings.pi_sessions_dir(),
-    ];
-    for dir in &dirs {
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            report(format!("creating {}: {e}", dir.display()));
-        }
+    // The workspace itself only, never what is in it.
+    if let Err(e) = std::fs::create_dir_all(&settings.workspace)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| runner.give(&settings.workspace))
+    {
+        report(format!("preparing {}: {e:#}", settings.workspace.display()));
     }
+    let mut dirs = vec![settings.pi_agent_dir(), settings.pi_sessions_dir()];
     if runner.user().is_some_and(|u| u.home.is_none()) || std::env::var_os("HOME").is_none() {
-        let home = settings.fallback_agent_home();
-        if let Err(e) = std::fs::create_dir_all(&home)
-            .map_err(anyhow::Error::from)
-            .and_then(|()| runner.chown(&home))
-        {
-            report(format!("preparing {}: {e:#}", home.display()));
+        dirs.push(settings.fallback_agent_home());
+    }
+    for dir in &dirs {
+        if let Err(e) = agentfs::fresh_dir(runner, dir) {
+            report(format!("preparing {}: {e:#}", dir.display()));
         }
     }
-    if !settings.notes().exists() {
-        let _ = std::fs::write(settings.notes(), "");
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(settings.notes())
+    {
+        Ok(_) => {
+            if let Err(e) = runner.give(&settings.notes()) {
+                report(format!("{e:#}"));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => report(format!("creating {}: {e}", settings.notes().display())),
     }
     let helper = gitsetup::helper_command(&settings.exe, &socket::path(&settings.home));
     let git_config = gitsetup::config_text(&config.git_user, &config.git_proxy_url, &helper);
-    if let Err(e) = std::fs::write(settings.git_config(), git_config) {
-        report(format!("writing the git configuration: {e}"));
+    if let Err(e) = crate::files::write_atomic(&settings.git_config(), git_config.as_bytes(), 0o644)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| runner.give(&settings.git_config()))
+    {
+        report(format!("writing the git configuration: {e:#}"));
     }
     let socket_path = socket::path(&settings.home);
     let files = PiFiles {
@@ -1842,22 +1858,8 @@ async fn setup(
         socket: &socket_path,
         notes: &settings.notes(),
     };
-    if let Err(e) = files.write() {
-        report(format!("writing Pi's configuration: {e}"));
-    }
-    for path in [
-        settings.workspace.clone(),
-        settings.git_config(),
-        settings.notes(),
-    ] {
-        if let Err(e) = runner.chown(&path) {
-            report(format!("{e:#}"));
-        }
-    }
-    for path in [settings.pi_agent_dir(), settings.pi_sessions_dir()] {
-        if let Err(e) = runner.chown_tree(&path) {
-            report(format!("giving {} to the agent user: {e:#}", path.display()));
-        }
+    if let Err(e) = agentfs::write_as_agent(runner, &settings.exe, files.files()).await {
+        report(format!("writing Pi's configuration: {e:#}"));
     }
 
     let Some(repo) = &config.repo else {
