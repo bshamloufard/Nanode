@@ -47,20 +47,20 @@ happens when the same call is made again, for example after a lost response.
 
 | Method and path | Body or query | Returns | Repeat |
 |---|---|---|---|
-| `POST /v1/threads` | `id` (a UUID the client chooses), `title?`, `repo?` (`{provider: "github", owner, name, base_branch?}`), `model?`, `message?` (`{client_msg_id, text, mode?}`) | `Thread`, 201 when created | Same `id` from the same user: 200 with the existing `Thread`; the body is ignored and the message is not sent again. An `id` another user holds: 409 `thread_id_taken`. |
+| `POST /v1/threads` | `id` (a UUID the client chooses), `title?` (when absent the server takes the start of the first message, else `New thread`), `repo?` (`{provider: "github", owner, name, base_branch?}`; when `base_branch` is absent the control plane fills in the repository's default branch), `model?`, `message?` (`{client_msg_id, text, mode?}`) | `Thread`, 201 when created | Same `id` from the same user: 200 with the existing `Thread`; the body is ignored and the message is not sent again. An `id` another user holds: 409 `thread_id_taken`. |
 | `GET /v1/threads` | query `include_archived?` (default false) | `{threads: [Thread]}`, by `last_activity_at`, newest first | Safe |
 | `GET /v1/threads/{id}` | | `Thread` | Safe |
 | `PATCH /v1/threads/{id}` | `title?`, `archived?` | `Thread` | Sets values; repeating has no further effect |
 | `DELETE /v1/threads/{id}` | | 202. The thread enters `deleting`; its sandboxes, capsules, artifacts and events are removed in the background, then the thread itself. | 202 while `deleting`; 404 once it is gone |
 | `PUT /v1/threads/{id}/read` | `seq` | 204. Sets `last_read_seq` to the larger of its current value and `seq`, capped at `last_seq`. | Never moves backwards, so repeats are harmless |
-| `GET /v1/threads/{id}/events` | query `after_seq` or `before_seq` (not both; default `after_seq=0`), `limit` (default 500, max 2000) | `{events: [Event], last_seq}` | Safe |
+| `GET /v1/threads/{id}/events` | query `after_seq` or `before_seq` (not both; default `after_seq=0`), `limit` (default 500; a value outside 1 to 2000 is clamped into that range, not refused) | `{events: [Event], last_seq}` | Safe |
 | `POST /v1/threads/{id}/messages` | `client_msg_id`, `text`, `mode?` (`queue` or `steer`, default `queue`) | `{seq}`, 202 | Same `client_msg_id` from the same user: 202 with the original `seq`; nothing is appended |
 | `POST /v1/threads/{id}/abort` | | 202. Aborts the open turn, if any; the turn ends with `status: aborted`, `aborted_by: user`. | Aborting with no open turn does nothing and still answers 202 |
 | `POST /v1/threads/{id}/approvals/{approval_id}` | `decision` (`approved`, `denied`) | 204 | The same decision again: 204. A different decision, or any decision on an approval resolved otherwise: 409 `approval_already_resolved`. |
 | `GET /v1/threads/{id}/artifacts/{artifact_id}/url` | | `{url, expires_at}`; the URL is signed and short-lived | Each call signs a new URL |
 | `GET /v1/threads/{id}/usage` | | `Usage` | Safe |
-| `GET /v1/threads/{id}/files` | query `path` | `{entries: [{name, kind, bytes}]}` or `{path, bytes, text?, truncated}`; needs an `active` thread | Safe |
-| `GET /v1/threads/{id}/diff` | | `{repos: [{path, base, diff, truncated}]}`; needs an `active` thread | Safe |
+| `GET /v1/threads/{id}/files` | query `path` | `{entries: [{name, kind, bytes?}]}` or `{path, bytes, text?, truncated}` (see Files below); needs an `active` thread | Safe |
+| `GET /v1/threads/{id}/diff` | | `{repos: [{path, base, diff, truncated}]}`, `base` being the base commit id; needs an `active` thread | Safe |
 | `POST /v1/threads/{id}/desktop/live-view` | | `{url, kind, expires_at}`; needs an `active` thread | Each call signs a new URL |
 | `POST /v1/threads/{id}/desktop/control` | `holder` (`user`, `agent`) | 204 | Sets the holder; repeating has no further effect |
 
@@ -71,6 +71,10 @@ both directions. With `after_seq=s` it returns the first `limit` events with
 the lowest `seq` it holds. `last_seq` is the thread's newest `seq` at the
 time of the call. Because `seq` has no gaps, a page that starts at `seq` 1 is
 the start of the history.
+
+**Files.** An entry's `kind` is `file`, `directory`, `symlink` or `other`;
+`bytes` is omitted for a directory. A directory listing is told from a file
+by having `entries`. `text` is absent for a file that is not text.
 
 **Live view.** `POST …/desktop/live-view` starts the desktop if it is not
 running, then returns a URL signed by the sandbox provider, scoped to the
@@ -117,7 +121,11 @@ desktop stops or the thread leaves `active`.
   means `last_seq > last_read_seq`.
 - `waiting_for_slot` is true when the thread should be awake but the user
   is at `max_active_threads`; it wakes when a slot frees.
-- `repo` is omitted for a thread without a repository.
+- `title` is always present (see `POST /v1/threads` for the server's choice
+  when the client gives none).
+- `repo` is omitted for a thread without a repository. Its `base_branch` is
+  optional wherever the shape appears, but a stored thread's `repo` always
+  has it: the control plane fills it in at creation.
 
 `Usage` is the object above. Its model fields mean the same as in a turn's
 `usage` ([events.md](events.md)); `sandbox_secs` and
@@ -129,8 +137,8 @@ holds in storage now.
 | Method and path | Body or query | Returns | Repeat |
 |---|---|---|---|
 | `GET /v1/me` | | `{user_id, settings, limits}` | Safe |
-| `PATCH /v1/me/settings` | any of the settings below | `settings` | Sets values; repeating has no further effect |
-| `GET /v1/usage` | query `from?`, `to?` | `{total: Usage, threads: [{thread_id, title, usage}]}` | Safe |
+| `PATCH /v1/me/settings` | any of the settings below; `notify` may hold only some of its flags | `settings` | Sets values; repeating has no further effect |
+| `GET /v1/usage` | query `from?`, `to?` (RFC 3339 timestamps) | `{total: Usage, threads: [{thread_id, title, usage}]}` | Safe |
 | `GET /v1/models` | | `{models: [{id, name}]}`: the models a thread may use | Safe |
 | `PUT /v1/devices/{device_id}` | `apns_token`, `environment` (`sandbox`, `production`), `bundle_id` | 204. Registers the device for push. An APNs token belongs to one device of one user at a time: registering it removes it from any other device row, of any user. | Upsert; repeating has no further effect |
 | `DELETE /v1/devices/{device_id}` | | 204 | 204 whether or not the device exists |
@@ -154,8 +162,9 @@ Settings, with their defaults and the ranges `PATCH /v1/me/settings` accepts
 | `default_model` | the server's default | an `id` from `GET /v1/models` (else 400 `unknown_model`) |
 | `notify` | all true | `{turn_done, needs_input, artifact}`, booleans |
 
-`limits` holds the server's caps, such as the largest `max_active_threads`
-a user may set.
+`limits` holds the server's caps. For now it has one,
+`max_active_threads`: the largest a user may set. A reader ignores caps it
+does not know.
 
 ### Other
 
@@ -178,7 +187,8 @@ HTTP upgrade.
 
 ### Opening
 
-1. The server sends `ready`.
+1. The server sends `ready`, which states the protocol version. The client
+   states none.
 2. The client sends `presence`, then one `subscribe` per open thread,
    stating the last `seq` it applied, or no `seq` to start from the latest.
 3. For each `subscribe` the server registers the thread's live listener,
@@ -234,7 +244,7 @@ gets `error` with `thread_not_found`.
 | `term.resize` | `channel`, `cols`, `rows` | none | Sets the size |
 | `term.detach` | `channel` | none | No effect on a channel already detached |
 | `auth` | `token` | `auth.ok`, or close 4401 | Sent whenever the client refreshes its session |
-| `ping` | `t?` | `pong` with the same `t` | |
+| `ping` | `t?` (any JSON value) | `pong` with the same `t`, echoed as sent | |
 
 A socket is `background` until its first `presence`. The client sends
 `presence` whenever the app moves between foreground and background or the
@@ -290,7 +300,7 @@ deleted thread's rows are gone, the server sends `deleted: true` once.
 ```
 byte 0      kind: 1 = terminal input (client to server), 2 = terminal output (server to client)
 bytes 1-2   channel, unsigned 16-bit big-endian, from term.attached
-bytes 3-    raw terminal bytes
+bytes 3-    raw terminal bytes, possibly none
 ```
 
 Terminal bytes are forwarded as they arrive and are never batched with
@@ -321,8 +331,9 @@ the user's `notify` settings. Pushes go to each of the user's devices that
 has a registered token, decided per device: a device is skipped only when
 its own socket is open, its last `presence` is `foreground`, and its
 `thread_id` is the thread the push is about. The payload carries
-`thread_id`, `seq` and a `kind` (`turn_done`, `needs_input`, `artifact`) so
-the app can open the thread and resume from its own last `seq`. A token APNs
+`thread_id`, `seq` and a `kind` (`turn_done`, `needs_input`, `artifact`) as
+top-level keys beside `aps`, so the app can open the thread and resume from
+its own last `seq`. A token APNs
 reports as unregistered is removed from its device.
 
 ## Codes

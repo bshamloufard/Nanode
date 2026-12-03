@@ -48,6 +48,9 @@ PI_CODING_AGENT_DIR=$NANODE_HOME/pi-agent PI_OFFLINE=1 \
   is logged and never parsed.
 - The user's secrets (`secrets.list`) are in Pi's environment. Nothing else
   of the daemon's is.
+- The daemon runs as root (daemon-protocol.md, Boot file). It starts Pi as
+  the unprivileged agent user, so Pi and every tool the agent runs are that
+  user and cannot read the root-only boot file or session-token file.
 
 When a session is restored into a directory that differs from the one in the
 session header, the daemon rewrites the header's `cwd` before starting Pi.

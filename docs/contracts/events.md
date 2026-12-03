@@ -33,12 +33,12 @@ harness's own protocol.
 
 | Type | `data` | Written by |
 |---|---|---|
-| `message.user` | `client_msg_id`, `text`, `mode` (`queue`, `steer`) | Control plane, when it accepts a message |
-| `trigger.received` | `trigger_id`, `source` (`github_ci`, `schedule`, `webhook`, `recovery`), `text` (the prompt the agent will see), `summary`, `ref` (free-form object: repository, branch, run URL) | Control plane, when a webhook or schedule wakes a thread, or after an interrupted turn |
+| `message.user` | `client_msg_id`, `text`, `mode` (`queue`, `steer`; always written, and a reader takes an absent `mode` as `queue`) | Control plane, when it accepts a message |
+| `trigger.received` | `trigger_id` (an opaque string), `source` (`github_ci`, `schedule`, `webhook`, `recovery`), `text` (the prompt the agent will see), `summary`, `ref` (free-form object: repository, branch, run URL; always written, possibly `{}`) | Control plane, when a webhook or schedule wakes a thread, or after an interrupted turn |
 | `turn.started` | `trigger` (`user`, `trigger`), `input_seqs` (the inputs that started the turn) | Daemon |
 | `input.consumed` | `input_seq` | Daemon, when the harness takes an input into its context during a turn, or handles it without starting one |
 | `input.cancelled` | `input_seqs`, `reason` (`user`, `max_turn`, `no_events`, `offline`, `turn_closed`, `refused`) | Daemon, when inputs it held are dropped without reaching the harness's context |
-| `turn.completed` | `status` (`completed`, `aborted`, `failed`), `error` (optional `{code, message}`), `aborted_by` (optional, present when `status` is `aborted` and the cause is known: `user`, `max_turn`, `no_events`, `offline`), `usage`, `harness_usage` (optional: absent when the control plane closed the turn), `duration_ms` | Daemon; the control plane adds `usage`. The control plane writes it alone when it closes a turn itself (guarantee 5). |
+| `turn.completed` | `status` (`completed`, `aborted`, `failed`), `error` (optional `{code, message}`), `aborted_by` (optional, present when `status` is `aborted` and the cause is known: `user`, `max_turn`, `no_events`, `offline`), `usage` (absent in the daemon's `event`, always present in the stored event), `harness_usage` (optional: absent when the control plane closed the turn), `duration_ms` | Daemon; the control plane adds `usage` before it appends. The control plane writes it alone when it closes a turn itself (guarantee 5). |
 | `item.started` | `item` (see Items) | Daemon |
 | `item.completed` | `item`, in its final form | Daemon |
 | `context.compacted` | `tokens_before`, `tokens_after`, `summary_chars` | Daemon |
@@ -99,14 +99,15 @@ the item as a generic step showing `title`.
 `running`, no `output`). `item.completed` carries the whole item. A reader
 that missed every delta can render the item from `item.completed` alone.
 
-Tool output in an event is capped at 32 KiB: the first 8 KiB and the last
-24 KiB, with `truncated: true` and the real size in `total_bytes`.
+Tool output in an event is capped at 32 KiB: the first 8 KiB joined directly
+to the last 24 KiB, with no separator, `truncated: true` and the real size in
+`total_bytes`.
 
 ### Approvals, artifacts and notices
 
 | Type | `data` | Written by |
 |---|---|---|
-| `approval.requested` | `approval_id`, `kind` (`push_default_branch`, `deploy`, `spend`, `other`), `summary`, `details` (object), `item_id` (optional: the tool call that asked), `expires_at` (optional) | Control plane, on a daemon request |
+| `approval.requested` | `approval_id`, `kind` (`push_default_branch`, `deploy`, `spend`, `other`), `summary`, `details` (object), `item_id` (optional: the tool call that asked), `expires_at` (optional; set by the control plane, never in phase 1: the daemon's request has none) | Control plane, on a daemon request |
 | `approval.resolved` | `approval_id`, `decision` (`approved`, `denied`, `cancelled`), `by` (`user`, `timeout`, `policy`, `daemon`, `turn_closed`) | Control plane |
 | `artifact.created` | `artifact_id`, `kind` (`video`, `screenshot`, `file`, `diff`, `pull_request`, `preview`), `title`, `mime` (optional), `bytes` (optional), `duration_ms` (optional, video), `url` (optional, for things that live elsewhere such as a pull request), `stored` (true when the bytes are in Nanode's storage), `expires_at` (optional) | Control plane, on a daemon request |
 | `notice` | `level` (`info`, `warning`, `error`), `code` (stable string, listed in [client-protocol.md](client-protocol.md#codes)), `message` | Either |
@@ -130,13 +131,13 @@ short-lived signed URL. The storage path is never in an event.
 
 | Type | `data` | Written by |
 |---|---|---|
-| `thread.created` | `title`, `repo` (optional `{provider, owner, name, base_branch}`), `model` | Control plane |
-| `thread.state` | `state` (see data-model.md), `reason` (stable string such as `user_message`, `pending_input`, `idle`, `aged`, `trigger`, `capacity`, `capsule_stale`, `deleted`, `error`), `detail` (optional) | Control plane |
+| `thread.created` | `title` (always set), `repo` (optional `{provider, owner, name, base_branch}`, with `base_branch` filled in), `model` | Control plane |
+| `thread.state` | `state` (see data-model.md), `reason` (stable string such as `user_message`, `pending_input`, `idle`, `aged`, `trigger`, `capacity`, `capsule_stale`, `deleted`, `error`; an open list, and a reader keeps a value it does not know), `detail` (optional string, for people) | Control plane |
 | `capsule.written` | `capsule_n`, `at_seq`, `bytes`, `new_bytes` (uploaded this time) | Control plane, when a capsule is committed |
 | `thread.restored` | `capsule_n`, `at_seq` | Control plane, after a cold restore completes |
 | `terminal.opened` | `terminal_id`, `title`, `owner` (`agent`, `user`), `cols`, `rows` | Daemon |
 | `terminal.closed` | `terminal_id`, `exit_code` (optional) | Daemon |
-| `desktop.state` | `running`, `control` (`agent`, `user`), `reason` | Daemon |
+| `desktop.state` | `running`, `control` (`agent`, `user`), `reason` (a free string) | Daemon |
 
 ### What the daemon may write
 
@@ -165,7 +166,9 @@ socket with code 4400.
 
 `kind` is `text` (for `agent_message`), `reasoning`, or `tool_output`.
 `offset` is the number of characters of this item and kind that come before
-this delta's `text`. Deltas have no `seq` and are not stored.
+this delta's `text`. Deltas have no `seq` and are not stored. This is the
+form the control plane forwards to clients; the daemon's `delta` has no
+`thread_id`, since the thread comes from its connection's token.
 
 The control plane coalesces deltas for the same item and kind and forwards
 them about every 50 ms. For each open item it holds the text streamed so far,

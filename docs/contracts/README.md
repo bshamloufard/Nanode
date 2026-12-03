@@ -18,9 +18,10 @@ Rust types and their tests win and the document is fixed.
 
 ## Conventions shared by every contract
 
-- **Protocol version.** Every wire contract is version `1`. A peer states the
-  version it speaks in its first message. A breaking change bumps the number;
-  additive changes do not.
+- **Protocol version.** Every wire contract is version `1`. The client states
+  no version in a message: the server states it in `ready`. On the daemon
+  protocol the daemon states it in `hello` and the control plane in
+  `welcome`. A breaking change bumps the number; additive changes do not.
 - **Forward compatibility.** Readers ignore unknown JSON fields and unknown
   message or event types. Writers never repurpose a field.
 - **Unknown enum values.** A reader accepts a value it does not know in any
@@ -32,10 +33,13 @@ Rust types and their tests win and the document is fixed.
   not omitted, when the field is required.
 - **Identifiers.** `thread_id`, `user_id`, `turn_id`, `artifact_id`,
   `approval_id`, `boot_id` and `device_id` are UUIDs, lower-case, hyphenated.
-  `item_id` and `terminal_id` are opaque strings of at most 64 ASCII
-  characters, unique within a thread. `client_msg_id`, `req_id` and the
-  daemon's request `key` are opaque strings of at most 64 ASCII characters
-  chosen by the sender.
+  An opaque id is 1 to 64 ASCII characters, never empty. `item_id` and
+  `terminal_id` are opaque ids, unique within a thread. `client_msg_id`,
+  `req_id` and the daemon's request `key` are opaque ids chosen by the
+  sender. `trigger_id` is an opaque string. `installation_id` is GitHub's
+  integer id. A terminal `channel` (client protocol) is an unsigned 16-bit
+  integer and a terminal `number` (daemon protocol) an unsigned 32-bit
+  integer.
 - **Sequence numbers.** `seq` is a signed 64-bit integer, per thread, starting
   at 1, with no gaps. JSON carries it as a number. An input is identified by
   the `seq` of its event; fields that hold such a number are named

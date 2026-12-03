@@ -94,7 +94,7 @@ and sweep each take the thread's advisory lock, so they never interleave.
   "notes": { "blob": "sha256:…", "bytes": 640, "format": "text" },
   "omitted": [ { "path": "web/data/big.sqlite", "reason": "over_file_cap", "bytes": 73400320 },
                { "path": "web/.env", "reason": "secret_file" } ],
-  "total_bytes": 62264
+  "total_bytes": 62045
 }
 ```
 
@@ -139,9 +139,12 @@ Field notes:
 - `untracked` holds files `git ls-files --others --exclude-standard` lists,
   within the caps. `loose_files` holds files in the workspace outside any
   repository, within the same caps; both are omitted when empty.
-- `env.installed.steps` are commands the agent recorded with the
-  `record_setup_step` tool. The others are found by comparing package lists
-  with the base image's.
+- `env.installed` has `apt`, `npm_global`, `pip` and `steps`. `steps` are
+  commands the agent recorded with the `record_setup_step` tool. The others
+  are found by comparing package lists with the base image's.
+- `notes` and `env.setup_script` are omitted when there is none.
+- `total_bytes` is the sum of the stored sizes of every blob the manifest
+  refers to.
 - `omitted` entries are `{path, reason, bytes?, detail?}`, with the reasons
   in the table above. `detail` names the stash, branch or LFS object count.
 - A `blob` reference is `sha256:` plus the lower-case hex digest of the
@@ -242,17 +245,17 @@ that has just connected (`welcome.restore`):
    6. Delete the three `refs/nanode/*` refs.
    7. Unpack `untracked` into the repository.
 3. Unpack `loose_files` into the workspace.
-4. Put back `notes.md` and the harness session, set the input mark from
-   `last_input_seq` and `consumed_input_seqs`, and start the harness
-   resuming that session.
+4. Put back `notes.md` (when the manifest has `notes`) and the harness
+   session, set the input mark from `last_input_seq` and
+   `consumed_input_seqs`, and start the harness resuming that session.
 5. Send `restore.done` with the manifest's `n` and the input mark. If
    `omitted` has `secret_file` entries, post a `notice`
    (`files_not_restored`) naming them.
 6. In the background, as the agent's user, run the environment recipe: the
-   setup script, then the recorded installs in the order apt, npm, pip,
-   steps, each under a 10-minute timeout. A failing step posts a `notice`
-   (`setup_step_failed`) and does not stop the others. The thread accepts
-   input meanwhile.
+   setup script (when there is one), then the recorded installs in the
+   order `apt`, `npm_global`, `pip`, `steps`, each under a 10-minute
+   timeout. A failing step posts a `notice` (`setup_step_failed`) and does
+   not stop the others. The thread accepts input meanwhile.
 
 **Unpacking.** Every tar part is unpacked with these rules: an entry with an
 absolute path, a `..` component, or of type device, socket or FIFO is

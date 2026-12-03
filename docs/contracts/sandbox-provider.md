@@ -21,7 +21,7 @@ the machine goes through the daemon, which is the same on every provider.
 | `resume(ref, boot)` | Bring a paused or stopped machine back, and always deliver a fresh boot file. Returns `ResumeOutcome::Memory` when the processes survived (the running daemon reconnects by itself and finds the file if it needs it), or `ResumeOutcome::Restarted` when the machine booted afresh and the adapter started the daemon again with `start_daemon`. A machine that is gone is `NotFound`. Idempotent: on a machine already running it writes the file, starts the daemon if it is not running, and reports `Restarted` if it had to. |
 | `destroy(ref)` | Delete the machine and its disk. Idempotent: destroying something already gone succeeds. |
 | `list(labels)` | Every machine the provider holds that carries all the given labels, in any state. The adapter pages through the vendor's list itself. Used by the sweep and by `create`'s idempotency where names are not unique. |
-| `exec(ref, spec)` | Run one program (`argv`, no shell) as `spec.user` with a timeout, and return its exit code and output. **Never resumes a machine**: on a machine that is not `Running` it fails with `Fatal` and changes nothing. Used to bootstrap, to diagnose and by the provider check, never for agent work. |
+| `exec(ref, spec)` | Run one program (`argv`, no shell) as `spec.user` with a timeout, and return its exit code and output. A program that runs past its timeout is killed and reported with exit code 124; one that cannot be started is reported with 127 (not found) or 126 (not executable). **Never resumes a machine**: on a machine that is not `Running` it fails with `Fatal` and changes nothing. Used to bootstrap, to diagnose and by the provider check, never for agent work. |
 | `expose_port(ref, port, ttl)` | A URL at which that one port inside the machine can be reached from the internet, expiring no later than `ttl` from now. The URL must be scoped to that port; an adapter never hands out a credential that reaches anything else in the machine. |
 | `revoke_port(ref, exposed)` | Make an exposed URL stop working before it expires. Idempotent. |
 
@@ -151,14 +151,21 @@ which of the two its exposed URL reaches.
 
 ## Boot file
 
+The daemon runs as root inside the machine: it starts the desktop, manages
+terminals and writes the capsule. The harness and the agent's tools run as
+the unprivileged agent user. The boot file and the session-token file are
+root-only.
+
 The boot token is never put in the create environment, in labels or on a
 command line, where vendors log and display them. `start_daemon` and
 `resume` write `BootFile` as JSON to `BOOT_FILE_PATH`, on a tmpfs the image
-mounts at `/run/nanode`, with mode 0600 and owned by the daemon's user, and
-`start_daemon` then runs `nanoded --boot-file /run/nanode/boot.json`. The
-daemon reads the file, deletes it, and scrubs its own environment before it
-starts anything (daemon-protocol.md, Boot file). On the local provider the
-path is inside the machine's temporary directory.
+mounts at `/run/nanode`, with mode 0600 and owned by root, which the daemon
+runs as, and `start_daemon` then runs
+`nanoded --boot-file /run/nanode/boot.json`. The daemon reads the file,
+deletes it, and scrubs its own environment before it starts anything
+(daemon-protocol.md, Boot file). On the local provider, which has no
+isolation, the path is inside the machine's temporary directory and the
+daemon, the file and every program belong to the user running the provider.
 
 ## Rules for adapters
 
@@ -213,7 +220,8 @@ path is inside the machine's temporary directory.
 **Local.** `pause` sends `SIGSTOP` to the machine's whole process group and
 `resume` sends `SIGCONT`, so the daemon, the harness and everything they
 started stop and continue together. `exec` runs the program in the
-machine's directory. `expose_port` returns a `http://127.0.0.1` URL and
+machine's directory, as the user running the provider whatever `spec.user`
+says. `expose_port` returns a `http://127.0.0.1` URL and
 `revoke_port` does nothing. A fault mode, set in the provider's
 configuration (`lose_paused`), kills and removes a machine when it is
 paused, so `get` and `resume` report `NotFound`: the warm-is-lost path can
@@ -232,9 +240,9 @@ and checks at startup that each is `linux-vm`.
 | `pause` | `POST /api/sandbox/{id}/pause`, poll until `paused`. `Memory`. A rollback to `started` is `Transient`. |
 | `resume` | `POST /api/sandbox/{id}/start` (the toolbox does not answer while the sandbox is paused), poll until `started`, then upload a fresh boot file. From `paused`: `Memory`. From `stopped`: `start_daemon`, `Restarted`. |
 | `destroy` | `DELETE /api/sandbox/{id}`, poll until `destroyed` or 404. |
-| `list` | `GET /api/sandbox?labels=<json>&limit=200`, following `nextCursor`. |
-| `exec` | Toolbox `POST /process/execute` with the argv shell-quoted into `command`, run through `sudo -u <user>` when `user` is set, `timeout` in seconds. |
-| `expose_port` | `GET /api/sandbox/{id}/ports/{port}/signed-preview-url?expiresInSeconds=<ttl>`. Never the standard preview token, which reaches the toolbox. `live_view_kind` is `NoVncPage`. |
+| `list` | `GET /api/sandbox?labels=<json>&limit=200&includeErroredDeleted=true`, following `nextCursor`, so the sweep also sees machines in `error`. |
+| `exec` | Toolbox `POST /process/execute` with the argv shell-quoted into `command`, run through `sudo -u <user>` when `user` is set, `timeout` in seconds. Daytona answers a timeout with 408, which the adapter reports as `Fatal`, not as exit code 124; the exit code of a program that cannot be started is whatever Daytona reports. |
+| `expose_port` | `GET /api/sandbox/{id}/ports/{port}/signed-preview-url?expiresInSeconds=<ttl>`. Never the standard preview token, which reaches the toolbox. The `handle` holds the port and the URL's token, which is what `revoke_port` needs. `live_view_kind` is `NoVncPage`. |
 | `revoke_port` | `POST /api/sandbox/{id}/ports/{port}/signed-preview-url/{token}/expire`. |
 
 `autoArchiveInterval` cannot be turned off; it applies to stopped containers
@@ -262,11 +270,13 @@ Error mapping:
 |---|---|
 | 409 (state change in progress) | `Transient { retry_after: None }` |
 | 429 | `Transient`, `retry_after` from the `Retry-After-*` header |
-| 5xx, timeout, connection failure | `Transient` |
-| 404 | `NotFound` |
+| 408, 5xx, timeout, connection failure | `Transient` |
+| 404, 410 | `NotFound` |
 | 422 (not supported for the class) | `Unsupported` |
 | 400 "Snapshot … is inactive" | the adapter activates the snapshot and retries once, then `Fatal` |
-| quota or organisation resource pool exhausted | `Capacity` |
+| 400 "Total CPU limit exceeded" (likewise memory, disk, GPU): the organisation's resource pool is exhausted | `Capacity` |
+| 400 "… exceeds maximum allowed per sandbox" (a per-sandbox limit) | `Fatal` |
+| 403 (for example a region not available to the organisation) | `Fatal` |
 | any other 400 | `Fatal` |
 
 ## The provider check
@@ -274,7 +284,13 @@ Error mapping:
 `nanode-provider-check` runs the following against any configured provider
 and prints a pass or fail per step. It is the phase 0 exit check for Daytona
 and the smoke test for any future adapter. It is given a control-plane URL
-that it serves itself for the duration of the check.
+that it serves itself for the duration of the check. A provider that only
+simulates a vendor on the checking computer (the fake Daytona) is run with
+`--simulated`, which reports user switching and the own-kernel point of
+step 4 as not checked. Step 1's isolation check and step 10's "stops
+answering" are only as strong as what the adapter can verify and revoke:
+without an isolation probe, or on a provider whose `revoke_port` does
+nothing, the check says so and does not fail.
 
 1. `capabilities()`; with `Vm` isolation, the configured image yields it.
 2. Two concurrent `create` calls with one key make one machine; `get`

@@ -27,7 +27,7 @@ generation, and expire.
 | Token | Lifetime | Use |
 |---|---|---|
 | Boot token | 15 minutes, **single use** | Delivered in the boot file (below). Opens a WebSocket when the daemon has no valid session token. |
-| Session token | 24 hours | Returned in every `welcome`. Reopens the WebSocket after a drop. Kept in daemon memory and in a root-only file (`$NANODE_HOME/run/session_token`) so a restarted daemon can reconnect. |
+| Session token | 24 hours | Returned in every `welcome`. Reopens the WebSocket after a drop. Kept in daemon memory and in a root-only file (`$NANODE_HOME/run/session_token`, mode 0600, owner root) so a restarted daemon can reconnect. |
 | Proxy token | 1 hour | Returned in `welcome`, refreshed by a `token` message before it expires. Authorises model calls for this thread only. |
 | Git token | 1 hour | Returned in `welcome`, refreshed together with the proxy token. Authorises the git proxy for this thread's repository only. |
 
@@ -57,9 +57,14 @@ Rules:
 
 ### Boot file
 
+The daemon runs as root inside the machine: it starts the desktop, manages
+terminals and writes the capsule. The harness and the agent's tools run as
+the unprivileged agent user, which can read neither the boot file nor the
+session-token file.
+
 The boot token never travels in the machine's create environment, its labels
 or a command line. The sandbox adapter writes a file on tmpfs,
-`/run/nanode/boot.json`, mode 0600, owned by the daemon's user:
+`/run/nanode/boot.json`, mode 0600, owned by root, which the daemon runs as:
 
 ```json
 { "control_url": "https://cp.example", "boot_token": "…", "thread_id": "…" }
@@ -163,7 +168,7 @@ bytes:
 ```
 byte 0      kind: 1 = terminal input (control plane to daemon), 2 = terminal output (daemon to control plane)
 bytes 1-4   terminal number, unsigned 32-bit big-endian, from term.open's result
-bytes 5-    raw bytes
+bytes 5-    raw bytes, possibly none
 ```
 
 Either side sends a WebSocket ping every 15 seconds and treats two missed
@@ -214,12 +219,17 @@ seconds to 10 seconds, with jitter, forever.
   unacknowledged event that carries that `turn_id`, and numbers the events
   it still holds from `acked_event_n + 1`.
 - `resolved_approvals` gives the decision for each of `open_approvals` that
-  was resolved while the daemon was away (including `cancelled`).
+  was resolved while the daemon was away (including `cancelled`). It is
+  always written, possibly empty.
 - `abort`, when present, is an abort of the daemon's open turn that the
   control plane could not deliver while the daemon was away, with the
   fields of the `abort` message.
 - `restore`, when present, is a capsule to restore: the daemon must restore
   it before it accepts input, and report the result with `restore.done`.
+- `config.repo` has the shape of the client protocol's `repo` and is
+  omitted for a thread without one. `config.git_user` is required.
+  `config.limits` is an object; version 1 names no fields in it, so a
+  reader treats it as opaque.
 - Optional fields are omitted when they have no value.
 
 After acting on `welcome` the daemon resends its unacknowledged events, then
@@ -248,11 +258,16 @@ The control plane closes the socket with these codes:
 |---|---|---|
 | `hello` | above | First message on every connection |
 | `event` | `n`, `ts`, `type`, `turn_id?`, `data` | A durable event. The control plane assigns `seq`. |
-| `delta` | `item_id`, `kind`, `offset`, `text` | Ephemeral streamed text |
-| `status` | `turn_id?`, `last_input_seq`, `last_activity_at`, `terminals`, `desktop`, `dirty`, `harness` (`running`, `restarting`, `unavailable`) | Sent on every change and at least every 30 seconds. `dirty` means the workspace changed since the last capsule. |
-| `restore.done` | `ok`, `capsule_n`, `last_input_seq`, `error?`, `warnings` | Result of a requested restore |
+| `delta` | `item_id`, `kind`, `offset`, `text` | Ephemeral streamed text. No `thread_id`: the thread is the connection's. |
+| `status` | `turn_id?`, `last_input_seq`, `last_activity_at`, `terminals`, `desktop`, `dirty`, `harness` (`running`, `restarting`, `unavailable`) | Sent on every change and at least every 30 seconds. `terminals` and `desktop` have the shapes of `caught_up`'s in the client protocol. `dirty` means the workspace changed since the last capsule. |
+| `restore.done` | `ok`, `capsule_n`, `last_input_seq`, `error?` (`{code, message}`), `warnings` (strings; always written, possibly empty) | Result of a requested restore |
 | `req` | `id`, `key`, `method`, `params` | A request to the control plane (table below) |
 | `res` | `id`, `ok`, `result?`, `error?` | The answer to a control-plane request |
+
+`id` on `req` and `res` is an unsigned integer, unique per connection among
+the requests one sender makes. A method with no params sends `params: {}`;
+an absent or `null` `params` reads the same. A method with no result
+answers `ok: true` and omits `result`.
 
 ### Requests the daemon makes
 
@@ -265,13 +280,13 @@ without acting again.
 
 | `method` | `params` | `result` |
 |---|---|---|
-| `capsule.begin` | `blobs: [{sha256, bytes}]` | `missing: [{sha256, put_url}]`. Answered from the control plane's blob records. Each `put_url` accepts one object at that blob's key. |
+| `capsule.begin` | `blobs: [{sha256, bytes}]`, `sha256` being the bare digest (64 lower-case hex, no `sha256:` prefix, unlike the manifest's blob references) | `missing: [{sha256, put_url}]`. Answered from the control plane's blob records. Each `put_url` accepts one object at that blob's key. |
 | `capsule.commit` | `manifest` (without `n`) | `capsule_n`. See capsule.md for the checks. |
 | `artifact.begin` | `kind`, `title`, `mime`, `bytes`, `duration_ms?` | `artifact_id`, `put_url` |
 | `artifact.commit` | `artifact_id` | none. The control plane appends `artifact.created`. |
 | `artifact.link` | `kind`, `title`, `url` | `artifact_id`. For things stored elsewhere. |
-| `pr.open` | `repo`, `head`, `base`, `title`, `body`, `draft?` | `url`, `number` |
-| `approval.request` | `kind`, `summary`, `details`, `item_id?` | `approval_id`. The decision arrives later as `approval.resolved`. |
+| `pr.open` | `repo` (`owner/name`), `head`, `base`, `title`, `body`, `draft?` | `url`, `number` |
+| `approval.request` | `kind`, `summary`, `details`, `item_id?` | `approval_id`. The decision arrives later as `approval.resolved`. No `expires_at`: the control plane sets that on `approval.requested` (never, in phase 1). |
 | `approval.cancel` | `approval_id` | none. The control plane resolves the approval `cancelled`, by `daemon`. Cancelling an approval already resolved does nothing. |
 | `secrets.list` | none | `secrets: [{name, value}]`: the user's secrets, for injection into the harness environment. Never logged, never in a capsule. |
 
@@ -281,7 +296,7 @@ without acting again.
 |---|---|---|
 | `welcome` | above | Reply to `hello` |
 | `event.ack` | `n`, `seq` | Everything up to `n` is taken; `seq` is what `n` became, omitted when the event was dropped |
-| `input` | `seq`, `kind` (`message`, `trigger`), `mode` (`queue`, `steer`; always `queue` for a trigger), `text`, `source?` | Deliver to the harness |
+| `input` | `seq`, `kind` (`message`, `trigger`), `mode` (`queue`, `steer`; required, and always `queue` for a trigger), `text`, `source?` | Deliver to the harness |
 | `abort` | `reason` (`user`, `max_turn`, `no_events`), `through_input_seq` | Stop the open turn. `through_input_seq` is the thread's newest input when the abort was asked for. |
 | `approval.resolved` | `approval_id`, `decision` (`approved`, `denied`, `cancelled`) | Answer to an earlier `approval.request` |
 | `token` | `proxy_token`, `git_token` | Fresh tokens, sent before the old ones expire |
@@ -298,10 +313,10 @@ without acting again.
 | `term.detach` | `number` | none |
 | `fs.read` | `path`, `max_bytes?` | a directory listing or file contents, as in the client protocol |
 | `git.diff` | none | per-repository diffs against base, as in the client protocol |
-| `desktop.start` | `width?`, `height?` | `display`, `web_port` (serves a noVNC page at `/vnc.html` and RFB over WebSocket at `/websockify`) |
+| `desktop.start` | `width?`, `height?` | `display` (the X display as a string, such as `:1`), `web_port` (serves a noVNC page at `/vnc.html` and RFB over WebSocket at `/websockify`) |
 | `desktop.stop` | none | none |
 | `desktop.control` | `holder` | none |
-| `shutdown` | `reason` | none. Stop the harness cleanly and exit. |
+| `shutdown` | `reason` (a free string) | none. Stop the harness cleanly and exit. |
 
 Every control-plane request is safe to repeat except `term.open` without
 `terminal_id`, which creates another terminal. `capsule.write` while a
@@ -424,7 +439,15 @@ Per-thread limits. Defaults are configuration of the control plane.
 | `approval_required` | git proxy `report-status` | A push to the default branch without a matching approval |
 
 The model proxy passes the provider's own errors (for example 429 and 529)
-through unchanged. Close codes are listed under [Handshake](#handshake).
+through unchanged. Its own errors and the git proxy's have the client
+protocol's error body, `{"error": {"code", "message"}}`. The model proxy's
+body also carries Anthropic's error envelope so the harness can read it:
+
+```json
+{ "type": "error", "error": { "type": "<anthropic error type>", "message": "…", "code": "<nanode code>" } }
+```
+
+Close codes are listed under [Handshake](#handshake).
 
 ## Harness mapping
 
