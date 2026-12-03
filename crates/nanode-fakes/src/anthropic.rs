@@ -157,9 +157,10 @@ use crate::serve::{Served, serve_listener};
 /// `anthropic-version` values the provider has published.
 pub const KNOWN_VERSIONS: &[&str] = &["2023-01-01", "2023-06-01", "2026-10-21"];
 
-/// The largest body the fake accepts, as the provider's Messages limit.
-/// Guess: the documented limit is 32 MB; the exact byte count is not.
-pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// The largest body the fake accepts: the Messages limit of 128 MB
+/// (`docs/research/platform.md` §8.4). Above it the answer is a plain 413,
+/// as the provider's edge answers. Guess: MB read as MiB.
+pub const MAX_BODY_BYTES: usize = 128 * 1024 * 1024;
 
 /// Builds a script block from step strings, each holding that step's
 /// directives one per line: `script(&["say: hi\nbash: ls", "say: done"])`.

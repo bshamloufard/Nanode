@@ -199,6 +199,14 @@ fn authenticate(s: &Shared, headers: &HeaderMap) -> (Credential, Result<Auth, An
         };
     }
     if value.split('.').count() == 3 {
+        // GitHub: a JWT must use the Bearer scheme.
+        if !raw.to_ascii_lowercase().starts_with("bearer ") {
+            return (
+                Credential::Invalid("App JWT not sent as Bearer".to_owned()),
+                // Guess: the wording.
+                Err(Answer::error(401, "A JSON web token could not be decoded")),
+            );
+        }
         return match verify_app_jwt(s, value) {
             Ok(app_id) => (Credential::AppJwt { app_id }, Ok(Auth::App(app_id))),
             Err((reason, answer)) => (Credential::Invalid(reason), Err(answer)),

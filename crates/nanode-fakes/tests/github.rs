@@ -385,6 +385,14 @@ async fn app_jwt_checks() {
     )
     .unwrap();
     assert_eq!(hub.get("app", &hs).await.0, 401);
+    let as_token = hub
+        .call(
+            hub.http
+                .get(hub.api("app"))
+                .header("authorization", format!("token {ok}")),
+        )
+        .await;
+    assert_eq!(as_token.0, 401, "a JWT must be sent as Bearer");
     assert_eq!(hub.call(hub.http.get(hub.api("app"))).await.0, 401);
 
     let creds: Vec<Credential> = hub.fake.requests().iter().map(|r| r.credential.clone()).collect();
