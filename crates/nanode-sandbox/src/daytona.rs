@@ -49,6 +49,12 @@ pub const DAEMON_SESSION: &str = "nanode";
 /// Daytona's longest signed preview URL.
 const MAX_PREVIEW_SECS: u64 = 86_400;
 
+/// Most pages `list` reads (200 sandboxes each).
+const MAX_LIST_PAGES: usize = 500;
+
+/// Longest list cursor taken; the seen ones are kept to spot a loop.
+const MAX_LIST_CURSOR: usize = 4096;
+
 /// Builds the adapter from the environment (see [`DaytonaConfig::from_env`]).
 /// The value is both a [`SandboxProvider`] and its [`ProviderCheckHooks`].
 pub fn from_env() -> Result<DaytonaProvider, ProviderError> {
@@ -731,8 +737,17 @@ impl SandboxProvider for DaytonaProvider {
         let mut cursor: Option<String> = None;
         let mut seen_cursors = BTreeSet::new();
         let mut out = Vec::new();
-        loop {
-            let deadline = Instant::now() + self.config.deadlines.request;
+        // The whole walk, however many pages, ends by the lifecycle deadline
+        // and after at most MAX_LIST_PAGES pages: an answer that keeps
+        // handing out new cursors cannot keep the caller forever.
+        let overall = Instant::now() + self.config.deadlines.lifecycle;
+        for _ in 0..MAX_LIST_PAGES {
+            let now = Instant::now();
+            if now >= overall {
+                tracing::warn!("daytona list ran past its deadline");
+                return Err(ProviderError::transient());
+            }
+            let deadline = (now + self.config.deadlines.request).min(overall);
             let mut url = self.api(&["sandbox"])?;
             {
                 let mut q = url.query_pairs_mut();
@@ -765,6 +780,9 @@ impl SandboxProvider for DaytonaProvider {
             }
             match page.next_cursor.filter(|c| !c.is_empty()) {
                 None => return Ok(out),
+                Some(c) if c.len() > MAX_LIST_CURSOR => {
+                    return Err(ProviderError::fatal("Daytona sent an oversized list cursor"));
+                }
                 Some(c) => {
                     if !seen_cursors.insert(c.clone()) {
                         return Err(ProviderError::fatal("Daytona repeated a list cursor"));
@@ -773,6 +791,9 @@ impl SandboxProvider for DaytonaProvider {
                 }
             }
         }
+        Err(ProviderError::fatal(format!(
+            "Daytona's list ran past {MAX_LIST_PAGES} pages"
+        )))
     }
 
     async fn exec(&self, sandbox: &SandboxRef, spec: &ExecSpec) -> Result<ExecOutput, ProviderError> {
@@ -967,6 +988,57 @@ mod tests {
         assert!(!c.blocks_metadata);
         assert_eq!(c.sizes.len(), 3);
         assert!(!format!("{p:?}").contains("nanode-dummy-key"));
+    }
+
+    /// A list endpoint that hands out a new cursor on every page, after
+    /// `delay`. Returns its API URL and the count of pages served.
+    async fn endless_list(delay: Duration) -> (Url, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let served = Arc::new(AtomicUsize::new(0));
+        let counter = served.clone();
+        let app = axum::Router::new().route(
+            "/api/sandbox",
+            axum::routing::get(move || {
+                let counter = counter.clone();
+                async move {
+                    tokio::time::sleep(delay).await;
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({ "items": [], "nextCursor": format!("c{n}") }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (Url::parse(&format!("http://{addr}/api")).unwrap(), served)
+    }
+
+    fn provider_at(api: Url, lifecycle: Duration) -> DaytonaProvider {
+        let mut config = DaytonaConfig::new(api, "nanode-dummy-key");
+        config.deadlines.lifecycle = lifecycle;
+        config.deadlines.request = Duration::from_secs(5);
+        DaytonaProvider::new(config).unwrap()
+    }
+
+    /// An answer that never stops paging used to keep `list` forever.
+    #[tokio::test]
+    async fn list_stops_at_its_deadline_and_its_page_cap() {
+        let (api, _) = endless_list(Duration::from_millis(50)).await;
+        let p = provider_at(api, Duration::from_secs(1));
+        let started = Instant::now();
+        let r = tokio::time::timeout(Duration::from_secs(30), p.list(&BTreeMap::new()))
+            .await
+            .expect("list must end by its deadline");
+        assert!(matches!(r, Err(ProviderError::Transient { .. })), "{r:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let (api, served) = endless_list(Duration::ZERO).await;
+        let p = provider_at(api, Duration::from_secs(60));
+        let r = tokio::time::timeout(Duration::from_secs(30), p.list(&BTreeMap::new()))
+            .await
+            .expect("list must end at its page cap");
+        assert!(matches!(r, Err(ProviderError::Fatal { .. })), "{r:?}");
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), MAX_LIST_PAGES);
     }
 
     #[test]
