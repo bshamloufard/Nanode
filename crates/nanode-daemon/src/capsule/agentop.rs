@@ -37,9 +37,16 @@ pub enum Op {
     /// Unpacks the archive on the input; answers an
     /// [`archive::UnpackReport`].
     Unpack(UnpackRequest),
-    /// Outputs a file's bytes; an error when it is longer than `max_bytes`.
-    /// Answers `{"exists": false}` (and outputs nothing) when it is absent.
-    Read { path: PathBuf, max_bytes: u64 },
+    /// Outputs a file's bytes; an error when it is longer than `max_bytes`,
+    /// unless `cut`, which outputs its first `max_bytes` and answers
+    /// `{"cut": true, "len": <its length>}`. Answers `{"exists": false}`
+    /// (and outputs nothing) when it is absent.
+    Read {
+        path: PathBuf,
+        max_bytes: u64,
+        #[serde(default)]
+        cut: bool,
+    },
     /// Writes the input to `path`. `in_place` truncates the existing file
     /// (never following a symbolic link) for a file in a directory the
     /// agent cannot write; otherwise a new file is renamed over the entry.
@@ -284,7 +291,7 @@ pub fn perform(op: &Op, input: &mut impl Read, out: &mut impl Write) -> io::Resu
             let report = archive::unpack(request, input)?;
             answer(out, &report)
         }
-        Op::Read { path, max_bytes } => {
+        Op::Read { path, max_bytes, cut } => {
             let file = match OpenOptions::new()
                 .read(true)
                 .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
@@ -300,13 +307,14 @@ pub fn perform(op: &Op, input: &mut impl Read, out: &mut impl Write) -> io::Resu
             if !meta.is_file() {
                 return Err(io::Error::other(format!("{} is not a file", path.display())));
             }
-            if meta.len() > *max_bytes {
+            let over = meta.len() > *max_bytes;
+            if over && !*cut {
                 return Err(io::Error::other(format!(
                     "{} is larger than {max_bytes} bytes",
                     path.display()
                 )));
             }
-            answer(out, &json!({"exists": true}))?;
+            answer(out, &json!({"exists": true, "cut": over, "len": meta.len()}))?;
             io::copy(&mut file.take(*max_bytes), out)?;
             Ok(())
         }
@@ -509,6 +517,7 @@ mod tests {
             Op::Read {
                 path: file.clone(),
                 max_bytes: 100,
+                cut: false,
             },
             Input::None,
             Output::Bytes(100),
@@ -516,6 +525,7 @@ mod tests {
         .await
         .expect("read");
         assert_eq!(done.answer["exists"], true);
+        assert_eq!(done.answer["cut"], false);
         assert_eq!(done.bytes, b"hello\nworld");
         assert!(
             run(
@@ -523,7 +533,8 @@ mod tests {
                 exe,
                 Op::Read {
                     path: file.clone(),
-                    max_bytes: 3
+                    max_bytes: 3,
+                    cut: false,
                 },
                 Input::None,
                 Output::Bytes(100)
@@ -531,12 +542,31 @@ mod tests {
             .await
             .is_err()
         );
+        let cut = run(
+            &runner,
+            exe,
+            Op::Read {
+                path: file.clone(),
+                max_bytes: 3,
+                cut: true,
+            },
+            Input::None,
+            Output::Bytes(100),
+        )
+        .await
+        .expect("read");
+        assert_eq!(
+            (&cut.answer["cut"], &cut.answer["len"]),
+            (&json!(true), &json!(11))
+        );
+        assert_eq!(cut.bytes, b"hel");
         let missing = run(
             &runner,
             exe,
             Op::Read {
                 path: dir.path().join("none"),
                 max_bytes: 3,
+                cut: false,
             },
             Input::None,
             Output::Bytes(100),

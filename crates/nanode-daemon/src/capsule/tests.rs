@@ -200,6 +200,8 @@ impl World {
             redactor: Redactor::default(),
             file_cap: 1000,
             total_cap: 3000,
+            blob_cap: super::DEFAULT_BLOB_CAP,
+            capsule_cap: super::DEFAULT_CAPSULE_CAP,
             // `web`, cloned from `remote.git` (an absolute path), stands
             // for the thread's own repository.
             thread_repo: Some(ThreadRepo {
@@ -976,4 +978,100 @@ async fn an_edit_in_the_same_instant_as_the_index_is_captured() {
         "b3\n"
     );
     assert_eq!(there.sh("ws/racy", "git show :b.txt"), "b2\n");
+}
+
+#[tokio::test]
+async fn what_would_pass_a_cap_is_left_out_and_listed() {
+    let cloud = Cloud::start().await;
+    let mut world = World::new();
+    world.ctx.blob_cap = 256 * 1024;
+    world.ctx.capsule_cap = 260 * 1024;
+    // Content that does not compress, so each bundle is about its size.
+    for (repo, kib) in [("big", 400), ("mid", 150), ("lil", 120)] {
+        world.sh("ws", &format!("mkdir {repo}"));
+        world.sh(
+            &format!("ws/{repo}"),
+            &format!("git init -q; head -c {kib}K /dev/urandom > data.bin; git add -A; git commit -qm data"),
+        );
+    }
+    // More ignored files than a manifest lists.
+    world.sh(
+        "ws/lil",
+        "printf '*.log\\n' > .gitignore; for i in $(seq 1200); do : > f$i.log; done",
+    );
+    // A repository git cannot read.
+    world.sh(
+        "ws",
+        "mkdir broken; cd broken; git init -q; printf 'x\\n' > x; git add x; git commit -qm x; \
+         printf 'not an index' > .git/index",
+    );
+    // A session log over the blob cap.
+    let name = format!("2026-12-03_{THREAD}.jsonl");
+    let mut log = format!("{{\"type\":\"session\",\"version\":3,\"id\":\"{THREAD}\",\"cwd\":\"/old\"}}\n");
+    for i in 0..20_000 {
+        log.push_str(&format!("{{\"type\":\"message\",\"n\":{i}}}\n"));
+    }
+    assert!(log.len() > 300 * 1024);
+    std::fs::write(world.ctx.sessions_dir.join(&name), &log).expect("write");
+
+    let (written, _) = world.write(Last::default(), &cloud).await;
+    assert!(written.is_ok(), "{written:?}");
+    let manifest = cloud.last_manifest();
+    let paths: Vec<&str> = manifest.repos.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths, ["lil"]);
+    assert!(manifest.total_bytes <= world.ctx.capsule_cap);
+    let not_captured: BTreeMap<&str, &Omitted> = manifest
+        .omitted
+        .iter()
+        .filter(|o| o.reason == OmittedReason::NotCaptured)
+        .map(|o| (o.path.as_str(), o))
+        .collect();
+    assert_eq!(
+        not_captured.keys().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from(["big", "broken", "mid", name.as_str()]),
+        "{:?}",
+        manifest.omitted
+    );
+    assert!(
+        not_captured["big"]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("blob cap")
+    );
+    assert!(
+        not_captured["mid"]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("capsule")
+    );
+    assert_eq!(not_captured[name.as_str()].bytes, Some(log.len() as u64));
+    let last = manifest.omitted.last().expect("omitted");
+    assert_eq!(last.reason, OmittedReason::NotListed);
+    assert!(manifest.omitted.len() <= 1001);
+    let listed = manifest.omitted.len() - 1;
+    let rest: usize = last
+        .detail
+        .as_deref()
+        .and_then(|d| d.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .expect("a count");
+    assert!(listed + rest >= 1200, "{listed} + {rest}");
+
+    let there = World::new();
+    let restored = there.restore_from(&cloud).await.expect("restore");
+    for repo in ["big", "mid", "broken"] {
+        assert!(
+            restored
+                .warnings
+                .iter()
+                .any(|w| w.starts_with(&format!("{repo}: not in the capsule"))),
+            "{:?}",
+            restored.warnings
+        );
+    }
+    let session = std::fs::read_to_string(there.ctx.sessions_dir.join(&name)).expect("session");
+    assert!(session.len() < 256 * 1024 && session.ends_with('\n'));
+    assert_eq!(session.lines().nth(1), Some("{\"type\":\"message\",\"n\":0}"));
 }

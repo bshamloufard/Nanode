@@ -164,6 +164,12 @@ string_enum! {
         /// A repository inside another one (not a submodule) that cannot
         /// be captured as a repository of its own.
         NestedRepo => "nested_repo",
+        /// A repository, the notes or the end of the session that could
+        /// not be captured or would pass a cap; `detail` says why.
+        NotCaptured => "not_captured",
+        /// Entries past the most a manifest lists; `detail` gives how
+        /// many.
+        NotListed => "not_listed",
     }
 }
 

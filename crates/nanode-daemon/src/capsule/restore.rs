@@ -230,6 +230,13 @@ async fn restore_in(
     if let Some(script) = &manifest.env.setup_script {
         restored.setup_script = std::fs::read(file(&script.blob)).ok();
     }
+    // What the writer had to leave out whole is said, not only listed.
+    for o in &manifest.omitted {
+        if matches!(o.reason, OmittedReason::NotCaptured | OmittedReason::NestedRepo) {
+            let why = o.detail.as_deref().unwrap_or(o.reason.as_str());
+            warnings.push(format!("{}: not in the capsule: {why}", o.path));
+        }
+    }
     restored.warnings = warnings;
     restored.secret_files = manifest
         .omitted

@@ -42,9 +42,21 @@ use crate::redact::Redactor;
 pub const DEFAULT_FILE_CAP: u64 = 5 * 1024 * 1024;
 /// `untracked_total_cap` unless `config.limits` gives one.
 pub const DEFAULT_TOTAL_CAP: u64 = 50 * 1024 * 1024;
+/// The per-blob cap (daemon-protocol.md, Quotas) unless `config.limits`
+/// gives `capsule_blob_cap`.
+pub const DEFAULT_BLOB_CAP: u64 = 512 * 1024 * 1024;
+/// The per-capsule cap unless `config.limits` gives `capsule_total_cap`.
+pub const DEFAULT_CAPSULE_CAP: u64 = 2048 * 1024 * 1024;
 /// The largest session log and notes file captured.
 const MAX_SESSION_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_NOTES_BYTES: u64 = 16 * 1024 * 1024;
+/// The most repositories captured: with two blobs each, a capsule stays
+/// well under the 2,048 blobs `capsule.begin` takes.
+const MAX_REPOS: usize = 256;
+/// The most `omitted` entries listed, and their most path and detail
+/// bytes in all; one `not_listed` entry counts the rest.
+const MAX_OMITTED: usize = 1000;
+const MAX_OMITTED_BYTES: usize = 1024 * 1024;
 
 /// What the writer and restorer work with.
 #[derive(Clone)]
@@ -59,6 +71,10 @@ pub struct Ctx {
     pub redactor: Redactor,
     pub file_cap: u64,
     pub total_cap: u64,
+    /// The caps storage enforces: what would pass them is left out and
+    /// listed, so an agent cannot make every write fail.
+    pub blob_cap: u64,
+    pub capsule_cap: u64,
     /// The thread's own repository.
     pub thread_repo: Option<ThreadRepo>,
     /// The image's base lists ([`recipe::BASE_DIR`] except in tests).
@@ -98,6 +114,56 @@ pub fn caps(limits: &serde_json::Map<String, Value>) -> (u64, u64) {
         get("untracked_file_cap", DEFAULT_FILE_CAP),
         get("untracked_total_cap", DEFAULT_TOTAL_CAP),
     )
+}
+
+/// The per-blob and per-capsule caps `config.limits` sets, else the
+/// contract's defaults.
+pub fn quota_caps(limits: &serde_json::Map<String, Value>) -> (u64, u64) {
+    let get = |name: &str, default: u64| limits.get(name).and_then(Value::as_u64).unwrap_or(default);
+    (
+        get("capsule_blob_cap", DEFAULT_BLOB_CAP),
+        get("capsule_total_cap", DEFAULT_CAPSULE_CAP),
+    )
+}
+
+/// An `omitted` entry for something left out whole.
+fn not_captured(path: &str, bytes: Option<u64>, detail: String) -> Omitted {
+    Omitted {
+        path: path.to_owned(),
+        reason: OmittedReason::NotCaptured,
+        bytes,
+        detail: Some(detail),
+    }
+}
+
+/// `omitted` cut to [`MAX_OMITTED`] entries and [`MAX_OMITTED_BYTES`],
+/// with one entry counting the rest, so the manifest stays small however
+/// many files an agent makes. What was left out whole is listed first.
+fn bound_omitted(mut omitted: Vec<Omitted>) -> Vec<Omitted> {
+    let size = |o: &Omitted| o.path.len() + o.detail.as_ref().map_or(0, String::len);
+    if omitted.len() > MAX_OMITTED || omitted.iter().map(size).sum::<usize>() > MAX_OMITTED_BYTES {
+        omitted.sort_by_key(|o| !matches!(o.reason, OmittedReason::NotCaptured | OmittedReason::NestedRepo));
+    }
+    let mut used = 0;
+    let keep = omitted
+        .iter()
+        .position(|o| {
+            used += size(o);
+            used > MAX_OMITTED_BYTES
+        })
+        .unwrap_or(omitted.len())
+        .min(MAX_OMITTED);
+    if keep < omitted.len() {
+        let rest = omitted.len() - keep;
+        omitted.truncate(keep);
+        omitted.push(Omitted {
+            path: ".".to_owned(),
+            reason: OmittedReason::NotListed,
+            bytes: None,
+            detail: Some(format!("{rest} more entries")),
+        });
+    }
+    omitted
 }
 
 /// Makes root's capsule directories, mode 0700. `$NANODE_HOME` is root's,
@@ -301,14 +367,29 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
                 }
             }
         }
+        // What cannot be carried is left out and listed, never a failed
+        // write: an agent must not be able to stop every capsule.
+        if repos.len() >= MAX_REPOS {
+            omitted.push(not_captured(
+                path,
+                None,
+                format!("more than {MAX_REPOS} repositories"),
+            ));
+            continue;
+        }
         let own = ctx.thread_repo.as_ref();
         let base = own
             .filter(|t| t.path == *path)
             .and_then(|t| t.base_branch.as_deref());
         let reachable = own.map(|t| t.remote.as_str());
-        let c = git::capture(&ctx.git, &ctx.workspace, path, reachable, base)
-            .await
-            .map_err(|e| format!("capturing {path}: {e}"))?;
+        let c = match git::capture(&ctx.git, &ctx.workspace, path, reachable, base).await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(repo = %path, error = %e, "a repository is not captured");
+                omitted.push(not_captured(path, None, e));
+                continue;
+            }
+        };
         let key = c.bundle_key();
         let mut reused = last
             .bundles
@@ -329,13 +410,26 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
             Some(kept) => kept.clone(),
             None => {
                 let out = tmp("bundle");
-                git::bundle(&ctx.git, &ctx.workspace, &c, &out)
-                    .await
-                    .map_err(|e| format!("bundling {path}: {e}"))?;
+                if let Err(e) = git::bundle(&ctx.git, &ctx.workspace, &c, &out).await {
+                    tracing::warn!(repo = %path, error = %e, "a repository is not captured");
+                    omitted.push(not_captured(path, None, e));
+                    continue;
+                }
                 let (blob, bytes, _) = finish_blob(&out, &ctx.keep_dir()).await?;
                 KeptBundle { key, blob, bytes }
             }
         };
+        if bundle.bytes > ctx.blob_cap {
+            if !last.bundles.iter().any(|b| b.blob == bundle.blob) {
+                let _ = std::fs::remove_file(ctx.keep_dir().join(bundle.blob.digest().as_str()));
+            }
+            omitted.push(not_captured(
+                path,
+                Some(bundle.bytes),
+                format!("its bundle is over the {}-byte blob cap", ctx.blob_cap),
+            ));
+            continue;
+        }
         files.insert(
             bundle.blob.clone(),
             (ctx.keep_dir().join(bundle.blob.digest().as_str()), bundle.bytes),
@@ -447,7 +541,11 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
         })
     };
 
-    // 2. The session log, to its last complete line, redacted.
+    // 2. The session log, to its last complete line, redacted. One that
+    // would pass the blob cap keeps its beginning, to a line, and the rest
+    // is listed: Pi resumes from an earlier point rather than no capsule.
+    // (The margin covers the archive's headers and zstd's worst case.)
+    let cap = MAX_SESSION_BYTES.min(ctx.blob_cap.saturating_sub(ctx.blob_cap / 64 + 4096));
     let thread = ctx.thread_id.to_string();
     let found = op(
         Op::FindSession {
@@ -460,25 +558,42 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
     .await
     .map_err(|e| format!("finding the session: {e:#}"))?;
     let name = found.answer["name"].as_str().map(str::to_owned);
-    let (name, log) = match name {
+    let (name, log, len) = match name {
         Some(name) => {
             let read = op(
                 Op::Read {
                     path: ctx.sessions_dir.join(&name),
-                    max_bytes: MAX_SESSION_BYTES,
+                    max_bytes: cap,
+                    cut: true,
                 },
                 Input::None,
-                Output::Bytes(MAX_SESSION_BYTES),
+                Output::Bytes(cap),
             )
             .await
             .map_err(|e| format!("reading the session: {e:#}"))?;
-            (name, read.bytes)
+            let len = read.answer["len"].as_u64();
+            (name, read.bytes, len)
         }
         // No session yet (no turn has run): an empty log.
-        None => (format!("{thread}.jsonl"), Vec::new()),
+        None => (format!("{thread}.jsonl"), Vec::new(), None),
     };
     let text = String::from_utf8_lossy(to_last_line(&log));
-    let redacted = ctx.redactor.text(&text);
+    let mut redacted = ctx.redactor.text(&text);
+    let mut cut = len.is_some_and(|len| len > cap);
+    let cap_usize = usize::try_from(cap).unwrap_or(usize::MAX);
+    if redacted.len() > cap_usize {
+        // Redaction, or bytes that are not UTF-8, made it longer.
+        let end = to_last_line(&redacted.as_bytes()[..cap_usize]).len();
+        redacted.truncate(end);
+        cut = true;
+    }
+    if cut {
+        omitted.push(not_captured(
+            &name,
+            len,
+            format!("the session log past its first {} bytes", redacted.len()),
+        ));
+    }
     let archive =
         single_file_archive(&name, redacted.as_bytes()).map_err(|e| format!("packing the session: {e}"))?;
     let out = tmp("session");
@@ -496,6 +611,7 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
         Op::Read {
             path: ctx.notes.clone(),
             max_bytes: MAX_NOTES_BYTES,
+            cut: false,
         },
         Input::None,
         Output::Bytes(MAX_NOTES_BYTES),
@@ -516,9 +632,47 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
         Ok(_) => None,
         Err(e) => {
             tracing::warn!(error = format!("{e:#}"), "the notes are not captured");
+            let name = ctx.notes.file_name().unwrap_or_default().to_string_lossy();
+            omitted.push(not_captured(&name, None, format!("{e:#}")));
             None
         }
     };
+
+    // Past the per-capsule cap, the largest repositories are left out.
+    let part_bytes = |r: &RepoPart| r.bundle.bytes + r.untracked.as_ref().map_or(0, |u| u.bytes);
+    let mut total_bytes: u64 = files.values().map(|(_, b)| *b).sum();
+    while total_bytes > ctx.capsule_cap {
+        let Some(i) = (0..repos.len()).max_by_key(|&i| part_bytes(&repos[i])) else {
+            return Err(format!(
+                "the capsule is {total_bytes} bytes, over the {}-byte cap, with no repository to leave out",
+                ctx.capsule_cap
+            ));
+        };
+        let r = repos.remove(i);
+        omitted.push(not_captured(
+            &r.path,
+            Some(part_bytes(&r)),
+            format!("the capsule would pass its {}-byte cap", ctx.capsule_cap),
+        ));
+        // A blob goes unless another part has the same bytes.
+        let mut used: Vec<&BlobRef> = vec![&session.blob];
+        used.extend(notes.as_ref().map(|n| &n.blob));
+        used.extend(loose_files.as_ref().map(|l| &l.blob));
+        for other in &repos {
+            used.push(&other.bundle.blob);
+            used.extend(other.untracked.as_ref().map(|u| &u.blob));
+        }
+        files.retain(|blob, _| used.contains(&blob));
+        bundles.retain(|b| {
+            let keep = used.contains(&&b.blob);
+            if !keep && !last.bundles.iter().any(|old| old.blob == b.blob) {
+                let _ = std::fs::remove_file(ctx.keep_dir().join(b.blob.digest().as_str()));
+            }
+            keep
+        });
+        total_bytes = files.values().map(|(_, b)| *b).sum();
+    }
+    let omitted = bound_omitted(omitted);
 
     // The environment recipe.
     let installed =
@@ -529,7 +683,6 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
         installed,
     };
 
-    let total_bytes = files.values().map(|(_, b)| *b).sum();
     let mut manifest = Manifest {
         schema: MANIFEST_SCHEMA,
         thread_id: ctx.thread_id,

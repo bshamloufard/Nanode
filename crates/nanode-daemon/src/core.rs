@@ -2083,6 +2083,7 @@ impl Core {
         let thread_id = self.thread_id?;
         let config = self.config.as_ref()?;
         let (file_cap, total_cap) = capsule::caps(&config.limits);
+        let (blob_cap, capsule_cap) = capsule::quota_caps(&config.limits);
         let mut env = self.base_env();
         env.extend(gitsetup::git_env(&self.settings.git_config()));
         Some(capsule::Ctx {
@@ -2100,6 +2101,8 @@ impl Core {
             redactor: self.redactor.clone(),
             file_cap,
             total_cap,
+            blob_cap,
+            capsule_cap,
             thread_repo: config.repo.as_ref().map(|r| capsule::ThreadRepo {
                 path: gitsetup::repo_dir(Path::new(""), r)
                     .to_string_lossy()
@@ -2303,10 +2306,18 @@ impl Core {
             ));
         }
         match self.mark.record_step(command) {
-            Ok(added) => {
+            Ok(Some(added)) => {
                 self.changes += 1;
                 Ok(json!({ "recorded": true, "new": added }))
             }
+            Ok(None) => Err(ErrorInfo::new(
+                codes::QUOTA_EXCEEDED,
+                format!(
+                    "at most {} set-up steps ({} KiB in all) are kept; put several commands in one step",
+                    crate::state::MAX_STEPS,
+                    crate::state::MAX_STEP_BYTES / 1024
+                ),
+            )),
             Err(e) => Err(ErrorInfo::new(
                 codes::INTERNAL,
                 format!("cannot save the step: {e}"),

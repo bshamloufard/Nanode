@@ -40,7 +40,9 @@
     { "path": "web", "reason": "branch", "detail": "experiment/retry" },
     { "path": "web/vendor/ui", "reason": "submodule" },
     { "path": "web", "reason": "lfs", "bytes": 52428800, "detail": "12 objects" },
-    { "path": "web/node_modules/left-pad", "reason": "nested_repo" }
+    { "path": "web/node_modules/left-pad", "reason": "nested_repo" },
+    { "path": "data", "reason": "not_captured", "bytes": 734003200, "detail": "its bundle is over the 536870912-byte blob cap" },
+    { "path": ".", "reason": "not_listed", "detail": "1520 more entries" }
   ],
   "total_bytes": 59485
 }

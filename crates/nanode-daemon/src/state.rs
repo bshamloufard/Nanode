@@ -20,6 +20,10 @@ use std::path::{Path, PathBuf};
 use nanode_proto::CancelReason;
 use serde::{Deserialize, Serialize};
 
+/// The most set-up steps kept, and their most bytes in all.
+pub const MAX_STEPS: usize = 256;
+pub const MAX_STEP_BYTES: usize = 256 * 1024;
+
 /// What `state.json` holds.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Persisted {
@@ -126,12 +130,18 @@ impl InputMark {
 
     /// Appends a setup step (once: a command already recorded is not
     /// added again). Returns whether it was added.
-    pub fn record_step(&mut self, command: &str) -> std::io::Result<bool> {
+    /// `None` when [`MAX_STEPS`] or [`MAX_STEP_BYTES`] would be passed:
+    /// every manifest carries the steps, so they stay small.
+    pub fn record_step(&mut self, command: &str) -> std::io::Result<Option<bool>> {
         if self.setup_steps.iter().any(|s| s == command) {
-            return Ok(false);
+            return Ok(Some(false));
+        }
+        let bytes: usize = self.setup_steps.iter().map(String::len).sum();
+        if self.setup_steps.len() >= MAX_STEPS || bytes + command.len() > MAX_STEP_BYTES {
+            return Ok(None);
         }
         self.setup_steps.push(command.to_owned());
-        self.save().map(|()| true)
+        self.save().map(|()| Some(true))
     }
 
     /// The capsule this home was restored from.
@@ -324,8 +334,8 @@ mod tests {
     fn steps_and_a_restore_are_saved() {
         let home = tempfile::tempdir().expect("tmp");
         let mut m = InputMark::load(home.path());
-        assert!(m.record_step("npm i -g pnpm").expect("save"));
-        assert!(!m.record_step("npm i -g pnpm").expect("save"));
+        assert_eq!(m.record_step("npm i -g pnpm").expect("save"), Some(true));
+        assert_eq!(m.record_step("npm i -g pnpm").expect("save"), Some(false));
         m.begin_restore(7).expect("save");
         assert_eq!(InputMark::load(home.path()).restoring_n(), Some(7));
         m.restore(7, 20, &[22, 3], &["make".to_owned()]).expect("save");
@@ -336,6 +346,26 @@ mod tests {
         assert_eq!(again.setup_steps(), ["make"]);
         assert_eq!(again.restored_n(), Some(7));
         assert_eq!(again.restoring_n(), None, "the restore is over");
+    }
+
+    #[test]
+    fn steps_stop_at_their_count_and_their_bytes() {
+        let home = tempfile::tempdir().expect("tmp");
+        let mut m = InputMark::load(home.path());
+        for i in 0..MAX_STEPS {
+            assert_eq!(m.record_step(&format!("step {i}")).expect("save"), Some(true));
+        }
+        assert_eq!(m.record_step("one more").expect("save"), None);
+        assert_eq!(m.record_step("step 3").expect("save"), Some(false), "a known one");
+        assert_eq!(m.setup_steps().len(), MAX_STEPS);
+
+        let home = tempfile::tempdir().expect("tmp");
+        let mut m = InputMark::load(home.path());
+        let long = "x".repeat(4096);
+        for i in 0..MAX_STEP_BYTES / 4100 {
+            assert_eq!(m.record_step(&format!("{i:03}{long}")).expect("save"), Some(true));
+        }
+        assert_eq!(m.record_step(&format!("new{long}")).expect("save"), None);
     }
 
     #[test]
