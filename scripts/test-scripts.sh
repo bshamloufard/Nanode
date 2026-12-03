@@ -293,6 +293,36 @@ done
 check "  line 1 and 8 are not" bash -c "! grep -qE 'line (1|8) ' '$d/out'"
 check "  no value is printed" lacks "$d/out" "nanode-dummy"
 check "  nothing is run" test ! -e "$d/ran"
+# Each with what kind of thing is wrong, which shows nothing of the line.
+check "  line 2: a space in a value without quotes" has "$d/out" "line 2 of .env: a space, tab or # in a value without quotes"
+check "  line 3: a quote not closed" has "$d/out" "line 3 of .env: unbalanced quotes"
+check "  line 4: no =" has "$d/out" "line 4 of .env: no = in it"
+check "  line 5: export" has "$d/out" "line 5 of .env: export before the name"
+check "  line 6: the name" has "$d/out" "line 6 of .env: the name is not letters, digits and _"
+check "  line 7: quotes of two kinds" has "$d/out" "line 7 of .env: unbalanced quotes"
+check "  several lines are those lines" has "$d/out" "Fix those lines of .env"
+
+printf 'PLAIN = nanode-dummy-spaced\n' >"$d/.env"
+setup_dotenv
+check "a space around = is named as such" has "$d/out" "line 1 of .env: space around the ="
+check "  one line is that line" has "$d/out" "Fix that line of .env"
+check "  no value is printed" lacks "$d/out" "nanode-dummy"
+
+# The build: said to take minutes only when there is no control plane
+# binary yet. The cargo stand-in "builds" it by copying the stand-in.
+printf '#!/bin/sh\nmkdir -p target/debug && cp "%s/control" target/debug/nanode-control\n' "$d" >"$d/stubs/cargo"
+echo "# Answers --check-config." >>"$d/control"
+echo "PLAIN=nanode-dummy-plain" >"$d/.env"
+setup_build() {
+  status=0
+  (cd "$d" && PATH="$d/stubs:$PATH" timeout 30 bash scripts/setup.sh) >"$d/out" 2>&1 </dev/null || status=$?
+}
+setup_build
+check "the first build reaches the control plane" has "$d/out" "stand-in: checked"
+check "  and says it takes minutes" has "$d/out" "the first build takes several minutes"
+setup_build
+check "a later check reaches the control plane" has "$d/out" "stand-in: checked"
+check "  and does not say the build takes minutes" lacks "$d/out" "several minutes"
 
 # ---- check-readme.sh --------------------------------------------------
 
