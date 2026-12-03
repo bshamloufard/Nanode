@@ -279,8 +279,9 @@ impl Store {
     /// user's link with what the attempt found. Returns the user, or `None`
     /// when the value is unknown, expired or already used.
     pub async fn confirm_github_link(&self, confirm_hash: &[u8]) -> StoreResult<Option<Uuid>> {
+        type Found = (Uuid, Option<i64>, Option<String>, Option<serde_json::Value>);
         let mut tx = self.pool.begin().await?;
-        let row: Option<(Uuid, Option<i64>, Option<String>, Option<serde_json::Value>)> = sqlx::query_as(
+        let row: Option<Found> = sqlx::query_as(
             "UPDATE github_link_attempts SET confirm_hash = NULL
              WHERE confirm_hash = $1 AND expires_at > now() AND found IS NOT NULL
              RETURNING user_id, github_user_id, github_login, found",

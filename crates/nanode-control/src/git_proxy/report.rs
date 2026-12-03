@@ -137,7 +137,7 @@ impl ReportReader {
 pub(super) fn pushed_branches(commands: &[Command], accepted: &[String]) -> Vec<PushedBranch> {
     commands
         .iter()
-        .filter(|c| accepted.iter().any(|a| *a == c.refname))
+        .filter(|c| accepted.contains(&c.refname))
         .filter_map(|c| {
             let branch = c.refname.strip_prefix("refs/heads/")?;
             Some(PushedBranch {
