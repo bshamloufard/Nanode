@@ -1,0 +1,47 @@
+{
+  "t": "req",
+  "id": 18,
+  "key": "capsule-0193a6c7-commit",
+  "method": "capsule.commit",
+  "params": {
+    "manifest": {
+      "schema": 1,
+      "thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01",
+      "created_at": "2026-12-03T01:02:03.123Z",
+      "at_seq": 118,
+      "last_input_seq": 97,
+      "consumed_input_seqs": [99],
+      "daemon_version": "0.1.0",
+      "harness": {
+        "name": "pi",
+        "version": "1.7.0",
+        "session": { "blob": "sha256:66216110697ee175acfccdd84a624f7f8892fc8d284f355eaeb5ffd88ce9cc88", "bytes": 48211, "format": "tar+zstd" },
+        "session_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01"
+      },
+      "repos": [
+        {
+          "path": "web",
+          "remote": "https://github.com/acme/web.git",
+          "base_branch": "main",
+          "base_commit": "4f2a9b7c1d3e5f60718293a4b5c6d7e8f9012345",
+          "branch": "nanode/fix-flaky-login",
+          "head_commit": "9c1e2d3f4a5b6c7d8e9f00112233445566778899",
+          "pushed": false,
+          "bundle": { "blob": "sha256:3bacc16c57cb2bb70dcec6087cadc9291fe11a7ffc495884318316e59ebd0929", "bytes": 10422, "format": "git-bundle" },
+          "wip_index_commit": "a71b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b",
+          "wip_worktree_commit": "0d3c4b5a69788796a5b4c3d2e1f0a9b8c7d6e5f4",
+          "untracked": { "blob": "sha256:204a348e79e9eca7a57f3e567f04b9f512eb2eb470850b65fb37ced2aadc1794", "bytes": 2048, "format": "tar+zstd", "files": 3 }
+        }
+      ],
+      "loose_files": { "blob": "sha256:07edcfbe85d5a249ee27df00f7c3fc1564c7779ab18cb341a917ea30a5f6b043", "bytes": 512, "format": "tar+zstd", "files": 1 },
+      "env": {
+        "base_image": "nanode-base:2026-12-01",
+        "setup_script": { "blob": "sha256:e31093fb3bd590186d295fda65d990cfd4f430870371cc157e7e47deea9baf90", "bytes": 212, "format": "text" },
+        "installed": { "apt": ["ripgrep"], "npm_global": ["pnpm@9"], "pip": [], "steps": ["curl -fsSL https://bun.sh/install | bash"] }
+      },
+      "notes": { "blob": "sha256:81da68c8aec8a49fd53e468dad93cd911b9741f07b9d0aef3c5198266af4e0f1", "bytes": 640, "format": "text" },
+      "omitted": [{ "path": "web/.env", "reason": "secret_file" }],
+      "total_bytes": 62045
+    }
+  }
+}

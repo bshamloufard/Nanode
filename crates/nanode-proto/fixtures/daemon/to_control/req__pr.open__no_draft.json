@@ -1,0 +1,7 @@
+{
+  "t": "req",
+  "id": 24,
+  "key": "pr-toolu_01Pu7e1",
+  "method": "pr.open",
+  "params": { "repo": "acme/web", "head": "nanode/bump-deps", "base": "main", "title": "Bump dependencies", "body": "" }
+}

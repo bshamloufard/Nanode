@@ -1,0 +1,1 @@
+{ "t": "res", "id": 32, "ok": false, "error": { "code": "internal", "message": "capsule write failed: git write-tree exited 128." } }

@@ -1,0 +1,9 @@
+{
+  "t": "status",
+  "last_input_seq": 110,
+  "last_activity_at": "2026-12-03T01:03:00.550Z",
+  "terminals": [],
+  "desktop": { "running": false, "control": "agent" },
+  "dirty": false,
+  "harness": "restarting"
+}

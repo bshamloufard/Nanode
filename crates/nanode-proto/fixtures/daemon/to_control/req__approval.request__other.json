@@ -1,0 +1,7 @@
+{
+  "t": "req",
+  "id": 26,
+  "key": "approval-confirm-3",
+  "method": "approval.request",
+  "params": { "kind": "other", "summary": "Reset the database?", "details": { "message": "This drops every table in the dev database." } }
+}

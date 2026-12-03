@@ -1,0 +1,8 @@
+{
+  "t": "input",
+  "seq": 40,
+  "kind": "trigger",
+  "mode": "queue",
+  "text": "CI failed on branch nanode/fix-flaky-login (job test, ubuntu-latest). Read the log at the run URL and fix the failure.",
+  "source": "github_ci"
+}

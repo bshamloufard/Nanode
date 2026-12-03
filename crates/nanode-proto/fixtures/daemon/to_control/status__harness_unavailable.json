@@ -1,0 +1,9 @@
+{
+  "t": "status",
+  "last_input_seq": 117,
+  "last_activity_at": "2026-12-03T01:09:30.000Z",
+  "terminals": [{ "terminal_id": "agent", "title": "agent", "owner": "agent", "cols": 120, "rows": 32 }],
+  "desktop": { "running": false, "control": "agent" },
+  "dirty": false,
+  "harness": "unavailable"
+}

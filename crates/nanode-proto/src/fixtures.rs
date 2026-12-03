@@ -100,11 +100,18 @@ fn check_tool_output(typed: &EventData) -> Result<(), String> {
         return Ok(());
     };
     let len = out.text.len() as u64;
-    let consistent = if out.truncated { out.total_bytes > len } else { out.total_bytes == len };
+    let consistent = if out.truncated {
+        out.total_bytes > len
+    } else {
+        out.total_bytes == len
+    };
     if consistent {
         Ok(())
     } else {
-        Err(format!("output text is {len} bytes, total_bytes {} (truncated {})", out.total_bytes, out.truncated))
+        Err(format!(
+            "output text is {len} bytes, total_bytes {} (truncated {})",
+            out.total_bytes, out.truncated
+        ))
     }
 }
 

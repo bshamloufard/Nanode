@@ -1,0 +1,7 @@
+{
+  "t": "req",
+  "id": 19,
+  "key": "artifact-rec-1",
+  "method": "artifact.begin",
+  "params": { "kind": "video", "title": "Login flow, after the fix", "mime": "video/mp4", "bytes": 4812004, "duration_ms": 18400 }
+}

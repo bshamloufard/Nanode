@@ -1,0 +1,12 @@
+{
+  "t": "req",
+  "id": 25,
+  "key": "approval-toolu_01Rw9g2",
+  "method": "approval.request",
+  "params": {
+    "kind": "push_default_branch",
+    "summary": "Push 2 commits to main in acme/web",
+    "details": { "repo": "acme/web", "ref": "refs/heads/main", "new_sha": "9c1e2d3f4a5b6c7d8e9f00112233445566778899" },
+    "item_id": "toolu_01Rw9g2"
+  }
+}

@@ -1,0 +1,1 @@
+{ "error": { "code": "thread_not_running", "message": "The thread is not waking, active or pausing." } }

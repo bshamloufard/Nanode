@@ -1,0 +1,7 @@
+{
+  "t": "event",
+  "n": 4,
+  "ts": "2026-12-02T23:31:12.400Z",
+  "type": "input.cancelled",
+  "data": { "input_seqs": [58, 59], "reason": "turn_closed" }
+}
