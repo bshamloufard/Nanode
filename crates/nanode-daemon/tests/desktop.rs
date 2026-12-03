@@ -814,9 +814,14 @@ async fn the_desktop_outlives_its_display_server_but_not_its_daemon() {
     let started = desktop_start(&cp, None).await;
     let pgid = group(&sb).expect("group");
     kill(Pid::from_raw(pgid), Signal::SIGKILL).expect("kill Xvfb");
-    until("a new group", || group(&sb).is_some_and(|g| g != pgid)).await;
+    // A group is recorded as soon as its display server starts, so a try on
+    // the old display that fails (another program took it) is recorded
+    // before the group on a free one: the set comes back in the last group.
+    until("the whole set to be back", || {
+        group(&sb).is_some_and(|g| g != pgid && members(g).len() >= 4)
+    })
+    .await;
     let pgid = group(&sb).expect("group");
-    until("the whole set to be back", || members(pgid).len() >= 4).await;
     // The same web port and path: a live view keeps working. The display is
     // the same unless another program took it meanwhile.
     let again = desktop_start(&cp, None).await;
