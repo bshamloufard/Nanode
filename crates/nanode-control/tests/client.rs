@@ -42,7 +42,7 @@ async fn http_api_basics() {
     let id = Uuid::new_v4();
     let r = app
         .http
-        .delete(app.url(&format!("/v1/threads/{id}")))
+        .put(app.url(&format!("/v1/threads/{id}")))
         .bearer_auth(&token)
         .send()
         .await
@@ -51,6 +51,19 @@ async fn http_api_basics() {
     assert_eq!(
         r.json::<serde_json::Value>().await.unwrap()["error"]["code"],
         "not_found"
+    );
+    // Deleting a thread that does not exist (phase 3 serves the route).
+    let r = app
+        .http
+        .delete(app.url(&format!("/v1/threads/{id}")))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+        "thread_not_found"
     );
 
     // Create, repeat, title from the message.

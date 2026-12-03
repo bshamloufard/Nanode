@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use nanode_proto::Event;
 use nanode_proto::client::{Baseline, CaughtUp, EventMsg, ServerMsg, Thread, ThreadPatch};
 use nanode_proto::common::{ControlHolder, DeltaKind, DesktopInfo, TerminalInfo};
-use nanode_proto::daemon::{Abort, ApprovalResolution, Tokens};
+use nanode_proto::daemon::{Abort, ApprovalResolution, ControlCall, Response, Tokens};
 use nanode_proto::events::{Delta, OpenItem, is_input_type};
 use nanode_proto::text::{STREAM_WINDOW_BYTES, char_len, cut_to_chars, tail_bytes};
 use tokio::sync::mpsc;
@@ -140,6 +140,19 @@ pub enum DaemonCmd {
     Tokens(Tokens),
     /// Close the connection with this code.
     Close(u16),
+    /// Stop sending inputs: the thread is pausing.
+    HoldInputs,
+    /// Send the inputs held back, and make the thread `active` again if
+    /// the harness runs: a message won over a pause.
+    ReleaseInputs,
+    /// A control-plane request (`capsule.write`, `shutdown`); the answer
+    /// goes to `reply`. Dropped unanswered when the connection ends.
+    Request {
+        /// The method and its params.
+        call: ControlCall,
+        /// Where the answer goes.
+        reply: tokio::sync::oneshot::Sender<Response>,
+    },
 }
 
 /// The registered daemon connection of a thread.
@@ -781,6 +794,30 @@ impl Hub {
     /// Threads with a daemon connected.
     pub fn connected_threads(&self) -> HashSet<Uuid> {
         self.lock().daemons.keys().copied().collect()
+    }
+
+    /// No client socket and no daemon connection is open.
+    pub fn is_idle(&self) -> bool {
+        let inner = self.lock();
+        inner.users.is_empty() && inner.daemons.is_empty()
+    }
+
+    /// The thread is gone: tell every socket of its owner, and forget what
+    /// the hub held for it.
+    pub fn thread_deleted(&self, thread_id: Uuid, user_id: Uuid, rev: i64) {
+        let msg = ServerMsg::ThreadPatch(ThreadPatch::Deleted {
+            thread_id,
+            rev,
+            deleted: true,
+        });
+        let mut inner = self.lock();
+        inner.threads.remove(&thread_id);
+        let Some(text) = encode(&msg) else { return };
+        if let Some(sockets) = inner.users.get(&user_id) {
+            for sink in sockets.values() {
+                sink.send_text(text.clone());
+            }
+        }
     }
 }
 

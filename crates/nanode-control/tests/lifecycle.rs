@@ -199,7 +199,10 @@ async fn the_user_cap_makes_threads_wait_for_a_slot() {
     let (_, t) = app.get(&token, &format!("/v1/threads/{b}")).await;
     assert_eq!(t["waiting_for_slot"], true);
     // A frees its slot (here: it fails); the tick wakes B.
-    app.core.daemon_lost(a).await.unwrap();
+    app.core
+        .fail(a, &["waking", "active"], "test".to_owned())
+        .await
+        .unwrap();
     app.core.tick().await.unwrap();
     app.provider.boot(2).await;
     assert_eq!(app.state(b).await, "waking");
@@ -296,7 +299,8 @@ async fn a_slow_wake_does_not_hold_up_the_rest_of_the_tick() {
         .await
         .expect("the tick waits for no wake")
         .unwrap();
-    app.wait_state(b, "failed").await;
+    // B's daemon is lost: re-driven into a new generation (phase 3).
+    app.wait_state(b, "waking").await;
     drop(gate);
 }
 
@@ -367,7 +371,7 @@ async fn after_a_restart_daemons_get_the_full_interval_to_reconnect() {
 }
 
 #[tokio::test]
-async fn a_daemon_gone_for_too_long_closes_the_turn_and_fails_the_thread() {
+async fn a_daemon_gone_for_too_long_closes_the_turn_and_restores_the_thread() {
     let db = need_db!();
     let app = TestApp::start_with(db, |t| t.daemon_lost_after = Duration::from_millis(300)).await;
     let (_, token) = app.user();
@@ -398,10 +402,18 @@ async fn a_daemon_gone_for_too_long_closes_the_turn_and_fails_the_thread() {
     tokio::time::sleep(Duration::from_millis(400)).await;
     app.core.tick().await.unwrap();
     assert_eq!(app.state(thread).await, "active");
+    let before = app.core.store.thread(thread).await.unwrap().unwrap().generation;
     drop(d);
     tokio::time::sleep(Duration::from_millis(500)).await;
     app.core.tick().await.unwrap();
-    app.wait_state(thread, "failed").await;
+    // Re-driven, not failed (phase 3): a new generation, the old machine
+    // destroyed before the new one is made.
+    app.wait_state(thread, "waking").await;
+    app.provider.boot(2).await;
+    let after = app.core.store.thread(thread).await.unwrap().unwrap();
+    assert!(after.generation > before);
+    assert_eq!(app.provider.with(|s| s.live.len()), 1);
+    assert_eq!(app.provider.with(|s| s.destroyed.len()), 1);
     let data: serde_json::Value = sqlx::query_scalar(
         "SELECT data FROM events WHERE thread_id = $1 AND type = 'turn.completed' AND turn_id = $2",
     )
@@ -411,7 +423,6 @@ async fn a_daemon_gone_for_too_long_closes_the_turn_and_fails_the_thread() {
     .await
     .unwrap();
     assert_eq!(data["error"]["code"], "daemon_lost");
-    assert!(app.provider.with(|s| s.live.is_empty()));
     // Its open approval was resolved cancelled, by turn_closed.
     let approval: (Option<String>, Option<String>) =
         sqlx::query_as("SELECT decision, resolved_by FROM approvals WHERE thread_id = $1")
@@ -459,5 +470,6 @@ async fn turn_limits_abort_then_declare_the_daemon_lost() {
     tokio::time::sleep(Duration::from_millis(400)).await;
     app.core.tick().await.unwrap();
     assert_eq!(d.closed().await, close::STALE_GENERATION);
-    app.wait_state(thread, "failed").await;
+    // Re-driven into a new generation (phase 3; phase 1 failed it).
+    app.wait_state(thread, "waking").await;
 }

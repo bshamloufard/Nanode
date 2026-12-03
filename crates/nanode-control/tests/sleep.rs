@@ -1,0 +1,914 @@
+//! Sleep and wake against real Postgres: pausing, `warm`, archiving,
+//! restore, re-drive, deleting and the reaper, with the stub provider, an
+//! in-test daemon and the scripted capsule service. Time is moved by short
+//! tunables and intervals of 0.
+
+mod common;
+
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use chrono::Utc;
+use common::{
+    CRON_SECRET, ClientConn, DaemonConn, StubProvider, TestApp, WAIT, fast_tunables, hello, status,
+    turn_started,
+};
+use nanode_control::capsule::VerifyOutcome;
+use nanode_control::config::Config;
+use nanode_control::store::Move;
+use nanode_control::{Deps, ProviderHandle, Tunables};
+use nanode_proto::client::{ServerMsg, ThreadPatch};
+use nanode_proto::common::{ErrorInfo, ThreadState, ThreadStateReason};
+use nanode_proto::daemon::{
+    ControlCall, ControlToDaemon, DaemonToControl, RestoreDone, StartKind, Welcome, close,
+};
+use serde_json::json;
+use uuid::Uuid;
+
+/// The engine's own code for "going away".
+const GOING_AWAY: u16 = 1001;
+
+fn sleepy(t: &mut Tunables) {
+    t.min_idle_to_warm_secs = 0;
+    t.min_warm_to_cold_secs = 0;
+    t.capsule_write_timeout = Duration::from_secs(1);
+    t.shutdown_wait = Duration::from_millis(200);
+}
+
+async fn start(db: common::TestDb) -> TestApp {
+    TestApp::start_with(db, sleepy).await
+}
+
+/// Wait until `check` holds.
+async fn eventually<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let ok = tokio::time::timeout(WAIT, async {
+        loop {
+            if check().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(ok.is_ok(), "never happened: {what}");
+}
+
+async fn row(app: &TestApp, thread: Uuid) -> nanode_control::store::ThreadRow {
+    app.core.store.thread(thread).await.unwrap().expect("thread row")
+}
+
+async fn next_input(d: &mut DaemonConn) -> i64 {
+    d.until(|m| match m {
+        ControlToDaemon::Input(i) => Some(i.seq),
+        _ => None,
+    })
+    .await
+}
+
+/// An `active` thread whose daemon has taken its one input and is idle.
+async fn idle_thread(app: &TestApp, token: &str) -> (Uuid, DaemonConn, Welcome, i64) {
+    let thread = app.thread(token).await;
+    let (mut d, welcome) = app.running_daemon(token, thread).await;
+    let mark = next_input(&mut d).await;
+    d.send(&DaemonToControl::Status(status(None, mark))).await;
+    eventually("the input is delivered", || async {
+        row(app, thread).await.delivered_input_seq == mark
+    })
+    .await;
+    (thread, d, welcome, mark)
+}
+
+/// Tick, answer `capsule.write` (committing a capsule or failing it), and
+/// wait for `warm`.
+async fn pause(app: &TestApp, d: &mut DaemonConn, thread: Uuid, commit: bool, mark: i64) -> Option<i64> {
+    app.core.tick().await.unwrap();
+    let n = d.write_capsule(thread, commit, mark).await;
+    assert_eq!(d.closed().await, GOING_AWAY);
+    app.wait_state(thread, "warm").await;
+    n
+}
+
+/// Age the `warm` thread and archive it.
+async fn archive(app: &TestApp, token: &str, thread: Uuid) {
+    app.intervals(token, 0, 0).await;
+    app.core.tick().await.unwrap();
+    app.wait_state(thread, "cold").await;
+}
+
+/// Connect the daemon of the `n`th boot file as a new machine would.
+async fn fresh_daemon(app: &TestApp, n: usize) -> (DaemonConn, Welcome) {
+    let boot = app.provider.boot(n).await;
+    let mut d = DaemonConn::connect(app, Some(&boot.boot_token))
+        .await
+        .expect("daemon accepted");
+    let w = d.hello(hello(Uuid::new_v4(), 0, 1, None)).await;
+    (d, w)
+}
+
+/// Report a restore of capsule `n` with input mark `mark`, then a running
+/// harness.
+async fn restored(d: &mut DaemonConn, n: i64, mark: i64) {
+    d.send(&DaemonToControl::RestoreDone(RestoreDone {
+        ok: true,
+        capsule_n: n,
+        last_input_seq: mark,
+        error: None,
+        warnings: Vec::new(),
+    }))
+    .await;
+    d.send(&DaemonToControl::Status(status(None, mark))).await;
+}
+
+fn restore_failed(n: i64) -> DaemonToControl {
+    DaemonToControl::RestoreDone(RestoreDone {
+        ok: false,
+        capsule_n: n,
+        last_input_seq: 0,
+        error: Some(ErrorInfo::new(nanode_proto::codes::UNAVAILABLE, "scripted")),
+        warnings: Vec::new(),
+    })
+}
+
+/// Inputs among `msgs`.
+fn inputs(msgs: &[ControlToDaemon]) -> Vec<i64> {
+    msgs.iter()
+        .filter_map(|m| match m {
+            ControlToDaemon::Input(i) => Some(i.seq),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_happy_round_pauses_archives_and_restores() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+
+    // Idle: a capsule is written, the machine paused, the daemon closed.
+    assert_eq!(pause(&app, &mut d, thread, true, mark).await, Some(1));
+    let t = row(&app, thread).await;
+    assert_eq!(t.capsule_n, Some(1));
+    assert!(!t.capsule_stale);
+    assert_eq!(app.provider.with(|s| s.paused.clone()), ["m-1"]);
+    assert!(app.provider.with(|s| s.destroyed.is_empty()));
+    assert_eq!(app.capsules.calls("verify_latest"), 0);
+
+    // Aged: verified, then destroyed, then cold.
+    archive(&app, &token, thread).await;
+    assert!(app.capsules.calls("verify_latest") >= 1);
+    assert_eq!(app.provider.with(|s| s.destroyed.clone()), ["m-1"]);
+    assert_eq!(
+        app.states(thread).await,
+        ["waking", "active", "pausing", "warm", "archiving", "cold"]
+    );
+
+    // A message restores capsule 1 into a new machine and is delivered.
+    let seq = app.message(&token, thread, "m-again", "again").await;
+    let (mut d, w) = fresh_daemon(&app, 2).await;
+    assert_eq!(w.restore.expect("a restore").manifest.n, Some(1));
+    restored(&mut d, 1, mark).await;
+    assert_eq!(next_input(&mut d).await, seq);
+    app.wait_state(thread, "active").await;
+    let types: Vec<String> = app
+        .event_types(thread)
+        .await
+        .into_iter()
+        .map(|(_, t)| t)
+        .collect();
+    assert!(types.iter().any(|t| t == "thread.restored"), "{types:?}");
+    assert!(!types.iter().any(|t| t == "notice"), "{types:?}");
+    assert_eq!(app.provider.total_creates(), 2);
+}
+
+#[tokio::test]
+async fn a_failed_capsule_pauses_stale_and_is_woken_to_write_one_before_archiving() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+
+    // The capsule fails: paused anyway, stale.
+    assert_eq!(pause(&app, &mut d, thread, false, mark).await, None);
+    assert!(row(&app, thread).await.capsule_stale);
+    assert_eq!(app.provider.with(|s| s.paused.clone()), ["m-1"]);
+
+    // Aged and stale: woken (the paused machine resumed), not archived.
+    app.intervals(&token, 0, 0).await;
+    app.core.tick().await.unwrap();
+    let boot = app.provider.boot(2).await;
+    assert_eq!(app.provider.with(|s| s.resumed.clone()), ["m-1"]);
+    assert!(app.provider.with(|s| s.destroyed.is_empty()));
+    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token))
+        .await
+        .expect("daemon accepted");
+    let mut h = hello(Uuid::new_v4(), mark, 1, None);
+    h.start = StartKind::Restarted;
+    let w = d.hello(h).await;
+    assert!(w.restore.is_none());
+    d.send(&DaemonToControl::Status(status(None, mark))).await;
+
+    // Active, then pausing at once: this time the capsule is written.
+    assert_eq!(d.write_capsule(thread, true, mark).await, Some(1));
+    assert_eq!(d.closed().await, GOING_AWAY);
+    app.wait_state(thread, "warm").await;
+    assert!(!row(&app, thread).await.capsule_stale);
+    assert!(app.provider.with(|s| s.destroyed.is_empty()));
+
+    // Now it is archived.
+    app.core.tick().await.unwrap();
+    app.wait_state(thread, "cold").await;
+    assert_eq!(app.provider.with(|s| s.destroyed.clone()), ["m-1"]);
+    assert_eq!(app.provider.total_creates(), 1);
+    assert_eq!(
+        app.states(thread).await,
+        [
+            "waking",
+            "active",
+            "pausing",
+            "warm",
+            "waking",
+            "active",
+            "pausing",
+            "warm",
+            "archiving",
+            "cold"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_capsule_that_takes_too_long_pauses_stale() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, _) = idle_thread(&app, &token).await;
+    app.core.tick().await.unwrap();
+    // The request comes and is never answered.
+    d.until(|m| match m {
+        ControlToDaemon::Req(r) if matches!(r.call, ControlCall::CapsuleWrite(_)) => Some(()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(d.closed().await, GOING_AWAY);
+    app.wait_state(thread, "warm").await;
+    let t = row(&app, thread).await;
+    assert!(t.capsule_stale);
+    assert_eq!(t.capsule_n, None);
+    assert_eq!(app.provider.with(|s| s.paused.len()), 1);
+}
+
+#[tokio::test]
+async fn a_corrupt_blob_destroys_nothing() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+    pause(&app, &mut d, thread, true, mark).await;
+    app.capsules.with(|s| {
+        s.verify = Some(VerifyOutcome::Bad {
+            capsule_n: 1,
+            sha256: "0".repeat(64),
+            why: "mismatch",
+        });
+    });
+    app.intervals(&token, 0, 0).await;
+    app.core.tick().await.unwrap();
+    eventually("archiving gives up", || async {
+        let states = app.states(thread).await;
+        states.windows(2).any(|w| w == ["archiving", "warm"])
+    })
+    .await;
+    let t = row(&app, thread).await;
+    assert!(t.capsule_stale);
+    assert!(app.provider.with(|s| s.destroyed.is_empty()));
+    assert!(app.provider.with(|s| s.live.contains_key("m-1")));
+}
+
+#[tokio::test]
+async fn a_wake_from_warm_resumes_the_same_machine() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+    pause(&app, &mut d, thread, true, mark).await;
+    let generation = row(&app, thread).await.generation;
+
+    let seq = app.message(&token, thread, "m-warm", "back").await;
+    let boot = app.provider.boot(2).await;
+    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token))
+        .await
+        .expect("daemon accepted");
+    let mut h = hello(Uuid::new_v4(), mark, 1, None);
+    h.start = StartKind::Restarted;
+    assert!(d.hello(h).await.restore.is_none());
+    d.send(&DaemonToControl::Status(status(None, mark))).await;
+    assert_eq!(next_input(&mut d).await, seq);
+    app.wait_state(thread, "active").await;
+    assert_eq!(app.provider.with(|s| s.resumed.clone()), ["m-1"]);
+    assert_eq!(app.provider.total_creates(), 1);
+    assert_eq!(row(&app, thread).await.generation, generation);
+}
+
+#[tokio::test]
+async fn a_paused_machine_that_is_gone_is_restored_from_the_capsule() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+    pause(&app, &mut d, thread, true, mark).await;
+    app.provider.with(|s| s.resume_not_found = true);
+
+    let seq = app.message(&token, thread, "m-gone", "back").await;
+    let (mut d, w) = fresh_daemon(&app, 2).await;
+    assert_eq!(w.restore.expect("a restore").manifest.n, Some(1));
+    restored(&mut d, 1, mark).await;
+    assert_eq!(next_input(&mut d).await, seq);
+    app.wait_state(thread, "active").await;
+    assert_eq!(app.provider.total_creates(), 2);
+}
+
+#[tokio::test]
+async fn a_failed_restore_falls_back_to_the_older_capsule_with_a_notice() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+    assert_eq!(d.commit_capsule(thread, mark).await, 1);
+    assert_eq!(pause(&app, &mut d, thread, true, mark).await, Some(2));
+    archive(&app, &token, thread).await;
+
+    let seq = app.message(&token, thread, "m-fallback", "back").await;
+    let (mut d, w) = fresh_daemon(&app, 2).await;
+    assert_eq!(w.restore.expect("a restore").manifest.n, Some(2));
+    d.send(&restore_failed(2)).await;
+    assert_eq!(d.closed().await, close::STALE_GENERATION);
+
+    let (mut d, w) = fresh_daemon(&app, 3).await;
+    assert_eq!(w.restore.expect("a restore").manifest.n, Some(1));
+    restored(&mut d, 1, mark).await;
+    assert_eq!(next_input(&mut d).await, seq);
+    app.wait_state(thread, "active").await;
+    let code: Option<String> = sqlx::query_scalar(
+        "SELECT data->>'code' FROM events WHERE thread_id = $1 AND type = 'notice' ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(thread)
+    .fetch_optional(&app.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(code.as_deref(), Some("restored_older_capsule"));
+    // Each failed machine was destroyed before the next was made.
+    assert_eq!(app.provider.with(|s| s.live.len()), 1);
+}
+
+#[tokio::test]
+async fn a_failed_restore_with_nothing_older_fails_the_thread() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+    pause(&app, &mut d, thread, true, mark).await;
+    archive(&app, &token, thread).await;
+
+    app.message(&token, thread, "m-nothing", "back").await;
+    let (mut d, w) = fresh_daemon(&app, 2).await;
+    assert_eq!(w.restore.expect("a restore").manifest.n, Some(1));
+    d.send(&restore_failed(1)).await;
+    app.wait_state(thread, "failed").await;
+    assert!(app.provider.with(|s| s.live.is_empty()));
+}
+
+#[tokio::test]
+async fn a_message_while_pausing_wins_and_is_delivered_once() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+    app.core.tick().await.unwrap();
+    app.wait_state(thread, "pausing").await;
+    let seq = app.message(&token, thread, "m-pausing", "wait").await;
+    assert_eq!(d.write_capsule(thread, true, mark).await, Some(1));
+    assert_eq!(next_input(&mut d).await, seq);
+    d.send(&DaemonToControl::Status(status(None, seq))).await;
+    app.wait_state(thread, "active").await;
+    let later = d.drain(Duration::from_millis(500)).await;
+    assert!(inputs(&later).is_empty(), "delivered again: {later:?}");
+    assert!(app.provider.with(|s| s.paused.is_empty()));
+    let states = app.states(thread).await;
+    assert_eq!(states[states.len() - 3..], ["pausing", "waking", "active"]);
+}
+
+#[tokio::test]
+async fn a_message_while_archiving_wins_and_is_delivered_once() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+    pause(&app, &mut d, thread, true, mark).await;
+
+    // Verification is in flight when the message comes.
+    let gate = app.capsules.verify_gate.lock().await;
+    app.intervals(&token, 0, 0).await;
+    app.core.tick().await.unwrap();
+    app.wait_state(thread, "archiving").await;
+    eventually("verification starts", || async {
+        app.capsules.calls("verify_latest") >= 1
+    })
+    .await;
+    let seq = app.message(&token, thread, "m-archiving", "wait").await;
+    assert_eq!(app.state(thread).await, "archiving");
+    drop(gate);
+
+    // Archiving finishes, and the message wakes the thread from `cold`.
+    let (mut d, w) = fresh_daemon(&app, 2).await;
+    assert_eq!(w.restore.expect("a restore").manifest.n, Some(1));
+    restored(&mut d, 1, mark).await;
+    assert_eq!(next_input(&mut d).await, seq);
+    d.send(&DaemonToControl::Status(status(None, seq))).await;
+    app.wait_state(thread, "active").await;
+    let later = d.drain(Duration::from_millis(500)).await;
+    assert!(inputs(&later).is_empty(), "delivered again: {later:?}");
+    assert_eq!(app.provider.with(|s| s.destroyed.clone()), ["m-1"]);
+    let states = app.states(thread).await;
+    assert!(
+        states.windows(2).any(|w| w == ["archiving", "cold"]),
+        "{states:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_message_while_storage_is_down_resumes_instead_of_waiting() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| {
+        sleepy(t);
+        t.archiving_deadline = Duration::from_millis(300);
+    })
+    .await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+    pause(&app, &mut d, thread, true, mark).await;
+
+    // Archiving stalls on storage, and a message comes.
+    app.capsules.with(|s| s.verify_fails = true);
+    app.intervals(&token, 0, 0).await;
+    app.core.tick().await.unwrap();
+    app.wait_state(thread, "archiving").await;
+    let seq = app.message(&token, thread, "m-storage", "wait").await;
+
+    // The next try goes back to `warm` and the paused machine is resumed.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    app.core.tick().await.unwrap();
+    let boot = app.provider.boot(2).await;
+    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token))
+        .await
+        .expect("daemon accepted");
+    let mut h = hello(Uuid::new_v4(), mark, 1, None);
+    h.start = StartKind::Restarted;
+    assert!(d.hello(h).await.restore.is_none());
+    d.send(&DaemonToControl::Status(status(None, mark))).await;
+    assert_eq!(next_input(&mut d).await, seq);
+    app.wait_state(thread, "active").await;
+    assert!(app.provider.with(|s| s.destroyed.is_empty()));
+    assert_eq!(app.provider.with(|s| s.resumed.clone()), ["m-1"]);
+}
+
+#[tokio::test]
+async fn a_daemon_lost_mid_turn_is_restored_into_a_new_generation() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| {
+        sleepy(t);
+        t.daemon_lost_after = Duration::from_millis(300);
+    })
+    .await;
+    let (_, token) = app.user();
+    let (thread, mut d, welcome, mark) = idle_thread(&app, &token).await;
+    assert_eq!(d.commit_capsule(thread, mark).await, 1);
+    let seq = app.message(&token, thread, "m-turn", "work").await;
+    assert_eq!(next_input(&mut d).await, seq);
+    let turn = Uuid::new_v4();
+    d.event(turn_started(1, turn, &[seq])).await.unwrap();
+    let before = row(&app, thread).await.generation;
+
+    drop(d);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    app.core.tick().await.unwrap();
+    app.wait_state(thread, "waking").await;
+    assert!(row(&app, thread).await.generation > before);
+    let data: serde_json::Value = sqlx::query_scalar(
+        "SELECT data FROM events WHERE thread_id = $1 AND type = 'turn.completed' AND turn_id = $2",
+    )
+    .bind(thread)
+    .bind(turn)
+    .fetch_one(&app.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(data["error"]["code"], "daemon_lost");
+
+    // The old generation's daemon comes back too late.
+    match DaemonConn::connect(&app, Some(welcome.session_token.expose())).await {
+        Err(code) => assert_eq!(code, close::STALE_GENERATION),
+        Ok(mut old) => {
+            old.send(&DaemonToControl::Hello(hello(Uuid::new_v4(), seq, 2, Some(turn))))
+                .await;
+            assert_eq!(old.closed().await, close::STALE_GENERATION);
+        }
+    }
+
+    // The new machine restores the capsule.
+    let (mut d, w) = fresh_daemon(&app, 2).await;
+    assert_eq!(w.restore.expect("a restore").manifest.n, Some(1));
+    restored(&mut d, 1, mark).await;
+    app.wait_state(thread, "active").await;
+    assert_eq!(app.provider.with(|s| s.destroyed.clone()), ["m-1"]);
+}
+
+#[tokio::test]
+async fn after_a_crash_mid_pause_and_mid_archive_two_ticks_finish_the_job_once() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+
+    // The process died right after moving the thread to `pausing`.
+    let m = Move::new(&["active"], ThreadState::Pausing, ThreadStateReason::Idle).deadline(Duration::ZERO);
+    assert!(
+        app.core
+            .store
+            .transition(thread, None, &m)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (a, b) = tokio::join!(app.core.tick(), app.core.tick());
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(d.write_capsule(thread, true, mark).await, Some(1));
+    let rest = d.drain(Duration::from_millis(500)).await;
+    assert!(
+        !rest
+            .iter()
+            .any(|m| matches!(m, ControlToDaemon::Req(r) if matches!(r.call, ControlCall::CapsuleWrite(_)))),
+        "a second capsule.write"
+    );
+    app.wait_state(thread, "warm").await;
+    assert_eq!(app.provider.with(|s| s.paused.len()), 1);
+
+    // The process died right after moving the thread to `archiving`.
+    let m = Move::new(&["warm"], ThreadState::Archiving, ThreadStateReason::Aged).deadline(Duration::ZERO);
+    assert!(
+        app.core
+            .store
+            .transition(thread, None, &m)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (a, b) = tokio::join!(app.core.tick(), app.core.tick());
+    a.unwrap();
+    b.unwrap();
+    app.wait_state(thread, "cold").await;
+    assert_eq!(app.capsules.calls("verify_latest"), 1);
+    assert_eq!(app.provider.with(|s| s.destroyed.clone()), ["m-1"]);
+    // A later tick finds nothing to do again.
+    app.core.tick().await.unwrap();
+    assert_eq!(app.state(thread).await, "cold");
+    assert_eq!(app.capsules.calls("verify_latest"), 1);
+}
+
+#[tokio::test]
+async fn after_a_crash_mid_restore_two_ticks_make_one_machine() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| {
+        sleepy(t);
+        t.waking_deadline = Duration::from_secs(1);
+    })
+    .await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+    pause(&app, &mut d, thread, true, mark).await;
+    archive(&app, &token, thread).await;
+
+    // The new machine is made but its daemon never connects.
+    app.message(&token, thread, "m-crash", "back").await;
+    app.provider.boot(2).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let (a, b) = tokio::join!(app.core.tick(), app.core.tick());
+    a.unwrap();
+    b.unwrap();
+    let (mut d, w) = fresh_daemon(&app, 3).await;
+    assert_eq!(w.restore.expect("a restore").manifest.n, Some(1));
+    assert_eq!(app.provider.total_creates(), 3);
+    restored(&mut d, 1, mark).await;
+    app.wait_state(thread, "active").await;
+    assert_eq!(app.provider.with(|s| s.live.len()), 1);
+}
+
+#[tokio::test]
+async fn after_a_crash_mid_delete_two_ticks_delete_once() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    let (thread, mut d, _, _) = idle_thread(&app, &token).await;
+
+    // The process died right after moving the thread to `deleting`.
+    assert!(
+        app.core
+            .store
+            .begin_delete(thread, Duration::ZERO)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (a, b) = tokio::join!(app.core.tick(), app.core.tick());
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(d.closed().await, close::STALE_GENERATION);
+    eventually("the row is gone", || async {
+        app.core.store.thread(thread).await.unwrap().is_none()
+    })
+    .await;
+    assert_eq!(app.capsules.calls("delete_all"), 1);
+    assert_eq!(app.provider.with(|s| s.destroyed.clone()), ["m-1"]);
+    app.core.tick().await.unwrap();
+    assert_eq!(app.capsules.calls("delete_all"), 1);
+}
+
+/// Machines the provider still has for `thread`.
+fn machines_of(app: &TestApp, thread: Uuid) -> usize {
+    let id = thread.to_string();
+    app.provider.with(|s| {
+        s.live
+            .values()
+            .filter(|l| l.get(nanode_sandbox::LABEL_THREAD) == Some(&id))
+            .count()
+    })
+}
+
+#[tokio::test]
+async fn a_thread_is_deleted_from_every_state() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (user, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+
+    // warm
+    let (warm, mut d, _, mark) = idle_thread(&app, &token).await;
+    pause(&app, &mut d, warm, true, mark).await;
+    app.intervals(&token, 600, 3600).await;
+    // active
+    let (active, _active_daemon, _, _) = idle_thread(&app, &token).await;
+    // failed
+    let (failed, _failed_daemon, _, _) = idle_thread(&app, &token).await;
+    assert!(
+        app.core
+            .fail(failed, &["active"], "test".to_owned())
+            .await
+            .unwrap()
+    );
+    // waking: its daemon never connects
+    let waking = app.thread(&token).await;
+    app.message(&token, waking, "m-waking", "hi").await;
+    app.wait_state(waking, "waking").await;
+    // cold
+    let cold = app.thread(&token).await;
+
+    let mut client = ClientConn::open(&app, &token).await;
+    for (state, thread) in [
+        ("warm", warm),
+        ("active", active),
+        ("failed", failed),
+        ("waking", waking),
+        ("cold", cold),
+    ] {
+        assert_eq!(app.state(thread).await, state);
+        sqlx::query("INSERT INTO usage_ledger (user_id, thread_id, kind, cost_usd_micros) VALUES ($1, $2, 'model', 5)")
+            .bind(user)
+            .bind(thread)
+            .execute(&app.db.pool)
+            .await
+            .unwrap();
+        let (status, body) = app.delete(&token, &format!("/v1/threads/{thread}")).await;
+        assert_eq!(status, 202, "{state}: {body}");
+        let rev = client
+            .until(|m| match m {
+                ServerMsg::ThreadPatch(ThreadPatch::Deleted {
+                    thread_id,
+                    rev,
+                    deleted,
+                    ..
+                }) if *thread_id == thread => {
+                    assert!(*deleted);
+                    Some(*rev)
+                }
+                _ => None,
+            })
+            .await;
+        assert!(rev > 0);
+        assert!(app.core.store.thread(thread).await.unwrap().is_none(), "{state}");
+        assert_eq!(machines_of(&app, thread), 0, "{state}");
+        assert!(app.capsules.with(|s| s.deleted.contains(&thread)), "{state}");
+        let kept: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM usage_ledger WHERE user_id = $1 AND thread_id IS NULL")
+                .bind(user)
+                .fetch_one(&app.db.pool)
+                .await
+                .unwrap();
+        assert!(kept >= 1, "{state}");
+        let (status, body) = app.delete(&token, &format!("/v1/threads/{thread}")).await;
+        assert_eq!(status, 404, "{state}: {body}");
+        assert_eq!(body["error"]["code"], "thread_not_found");
+    }
+    let kept: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM usage_ledger WHERE user_id = $1 AND thread_id IS NULL")
+            .bind(user)
+            .fetch_one(&app.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, 5);
+}
+
+#[tokio::test]
+async fn the_sweep_destroys_unknown_machines_and_spares_young_ones() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    let env = app.core.config.env.clone();
+    let labels = |env: &str, key: &str| {
+        [
+            (nanode_sandbox::LABEL_NANODE, "1"),
+            (nanode_sandbox::LABEL_ENV, env),
+            (nanode_sandbox::LABEL_KEY, key),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+    };
+    let old = Utc::now() - chrono::Duration::hours(1);
+    app.provider.with(|s| {
+        s.plant("x-old", labels(&env, "k-old"), Some(old));
+        s.plant("x-young", labels(&env, "k-young"), Some(Utc::now()));
+        s.plant("x-elsewhere", labels("elsewhere", "k-elsewhere"), Some(old));
+    });
+    // A row whose create never reached the provider.
+    let thread = app.thread(&token).await;
+    sqlx::query(
+        "INSERT INTO sandboxes (id, thread_id, generation, key, provider, state, size, created_at)
+         VALUES ($1, $2, 0, 'k-lost', 'stub', 'creating', 'medium', now() - interval '1 hour')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(thread)
+    .execute(&app.db.pool)
+    .await
+    .unwrap();
+
+    let (status, report) = app.cron("sweep", Some(CRON_SECRET)).await;
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report["machines_destroyed"], 1, "{report}");
+    assert_eq!(report["rows_cleared"], 1, "{report}");
+    let live: Vec<String> = app.provider.with(|s| s.live.keys().cloned().collect());
+    assert_eq!(live, ["x-elsewhere", "x-young"]);
+    let cleared: bool =
+        sqlx::query_scalar("SELECT destroyed_at IS NOT NULL FROM sandboxes WHERE key = 'k-lost'")
+            .fetch_one(&app.db.pool)
+            .await
+            .unwrap();
+    assert!(cleared);
+    // A second sweep does nothing more.
+    let (_, report) = app.cron("sweep", Some(CRON_SECRET)).await;
+    assert_eq!(report["machines_destroyed"], 0, "{report}");
+    assert_eq!(report["rows_cleared"], 0, "{report}");
+}
+
+#[tokio::test]
+async fn the_cron_endpoints_want_the_secret() {
+    let db = need_db!();
+    let app = start(db).await;
+    for what in ["tick", "sweep"] {
+        assert_eq!(app.cron(what, None).await.0, 401, "{what}");
+        assert_eq!(app.cron(what, Some("nanode-dummy-wrong")).await.0, 401, "{what}");
+        assert_eq!(app.cron(what, Some("")).await.0, 401, "{what}");
+        let (status, body) = app.cron(what, Some(CRON_SECRET)).await;
+        assert_eq!(status, 200, "{what}: {body}");
+    }
+    let (_, body) = app.cron("tick", Some(CRON_SECRET)).await;
+    assert_eq!(body, json!({ "due": 0, "busy": 0 }));
+}
+
+#[tokio::test]
+async fn the_idle_timer_makes_no_query() {
+    let db = need_db!();
+    let count = Arc::new(AtomicU64::new(0));
+    let pool = db.counting_pool(count.clone()).await;
+    let app = TestApp::start_full(
+        db,
+        |_| {},
+        |c| c.tick_interval = Duration::from_millis(150),
+        Some(pool),
+    )
+    .await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    assert_eq!(app.state(thread).await, "cold");
+
+    // Every thread cold and no client: several ticks long, no query.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let idle = count.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(count.load(Ordering::SeqCst), idle, "an idle service queried");
+
+    // A client starts it again; it ticks while the client is there.
+    let client = ClientConn::open(&app, &token).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let open = count.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(count.load(Ordering::SeqCst) >= open + 3, "no tick with a client");
+
+    // And it stops again once the client is gone.
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let idle = count.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(count.load(Ordering::SeqCst), idle, "an idle service queried");
+}
+
+#[tokio::test]
+async fn the_sleep_intervals_have_bounds() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let t = Tunables::default();
+    let (lo_idle, lo_warm) = (t.min_idle_to_warm_secs, t.min_warm_to_cold_secs);
+    for (patch, ok) in [
+        (json!({ "idle_to_warm_secs": lo_idle - 1 }), false),
+        (json!({ "idle_to_warm_secs": lo_idle }), true),
+        (json!({ "idle_to_warm_secs": 86_400 }), true),
+        (json!({ "idle_to_warm_secs": 86_401 }), false),
+        (json!({ "warm_to_cold_secs": lo_warm - 1 }), false),
+        (json!({ "warm_to_cold_secs": lo_warm }), true),
+        (json!({ "warm_to_cold_secs": 2_592_000 }), true),
+        (json!({ "warm_to_cold_secs": 2_592_001 }), false),
+    ] {
+        let (status, body) = app.patch(&token, "/v1/me/settings", patch.clone()).await;
+        if ok {
+            assert_eq!(status, 200, "{patch}: {body}");
+        } else {
+            assert_eq!(status, 400, "{patch}: {body}");
+            assert_eq!(body["error"]["code"], "setting_out_of_range", "{patch}");
+        }
+    }
+    let (_, me) = app.get(&token, "/v1/me").await;
+    assert_eq!(me["settings"]["idle_to_warm_secs"], 86_400);
+    assert_eq!(me["settings"]["warm_to_cold_secs"], 2_592_000);
+}
+
+#[tokio::test]
+async fn build_refuses_a_size_the_provider_does_not_have() {
+    let db = need_db!();
+    let mut config = Config::for_tests();
+    config.sandbox_size = "huge".to_owned();
+    let provider: Arc<StubProvider> = StubProvider::new();
+    let refused = nanode_control::build(
+        config,
+        Deps {
+            pool: Some(db.pool.clone()),
+            provider: Some(ProviderHandle {
+                name: "stub".to_owned(),
+                provider,
+            }),
+            tunables: Some(fast_tunables()),
+            ..Deps::default()
+        },
+    )
+    .await;
+    let Err(e) = refused else {
+        panic!("built with an unknown size");
+    };
+    let message = e.to_string();
+    assert!(
+        message.contains("huge") && message.contains("medium"),
+        "{message}"
+    );
+}
