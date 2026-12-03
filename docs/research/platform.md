@@ -199,6 +199,8 @@ PUT  /storage/v1/object/upload/sign/{bucket}/{path}?token=…
 
 ## 4. Supabase Cron → control plane — **confirmed**
 Sources: https://supabase.com/docs/guides/cron/quickstart , https://supabase.com/docs/guides/database/extensions/pg_net , https://supabase.com/docs/guides/functions/schedule-functions
+
+Nanode's own schedule is `scripts/install-cron.sh` (SQL in `scripts/cron/`), built on the pattern below and checked again on 2026-12-03: it calls `/internal/cron/tick` every minute and `/internal/cron/sweep` hourly (the `/reap` path below was a placeholder).
 ```sql
 -- secrets in Vault, not in job text
 select vault.create_secret('https://nanode-api.example/internal/cron', 'cp_url');
@@ -541,7 +543,7 @@ export default defineRailway(project("nanode", {
 ```
 - CLI: `railway config init|pull|plan|apply`. GitHub Action: `railwayapp/config@v1`.
 - No IaC key for serverless or outbound IPv6 is documented — **unconfirmed**; set both in the dashboard.
-- Dockerfile: auto-detected at the repo root, or set with the `RAILWAY_DOCKERFILE_PATH` variable.
+- Dockerfile: auto-detected at the repo root, or set with the `RAILWAY_DOCKERFILE_PATH` variable. Nanode's is `images/control/Dockerfile`; its header lists the service settings (checked again on 2026-12-03: config as code is still deprecated, with the same cut-off).
 - Runtime:
   - Railway injects `PORT`; bind to `0.0.0.0:$PORT` (or `[::]`).
   - Health checks run **only at deploy time**. They need a 2xx from `Host: healthcheck.railway.app`, within a timeout of 300 s by default (`RAILWAY_HEALTHCHECK_TIMEOUT_SEC`). There is no ongoing liveness probe.
@@ -654,6 +656,8 @@ Phase 1 built the Anthropic, Supabase Auth and GitHub fakes in `crates/nanode-fa
 
 ## Environment variables
 
+This table is the plan made before the code. The list the control plane reads is `.env.example`, with a comment for each, and the same list in code is `crates/nanode-control/src/config/vars.rs`; a test fails when the two differ, and `nanode-control --check-config` reports against it. Of the names below, `S3_FORCE_PATH_STYLE`, `SIGNED_URL_TTL_SECS`, `SUPABASE_PUBLISHABLE_KEY` and `SUPABASE_SECRET_KEY` are not read by the control plane (addressing is always path-style, link lifetimes are fixed in the code, the publishable key is the command-line client's setting, and nothing calls the admin APIs yet).
+
 `S` = secret: keep it out of git and logs; on Railway set it with `preserve()`, on Render with `sync: false`. Every `*_URL` exists so tests can point at fakes.
 
 | Name | S | Purpose / example |
@@ -700,3 +704,17 @@ Phase 1 built the Anthropic, Supabase Auth and GitHub fakes in `crates/nanode-fa
 | `PROXY_TOKEN_SIGNING_KEY` | S | signs per-thread short-lived proxy tokens given to the VM |
 | `DAEMON_TOKEN_SIGNING_KEY` | S | signs daemon WebSocket credentials |
 | `PRICING_TABLE_PATH` | | optional; overrides the built-in per-model prices (§8.6) |
+
+### The daemon's variables
+
+`nanode-daemon` runs in the sandbox and reads its own variables. The operator sets none of them: the control plane or the sandbox provider passes them when it starts the daemon, so they are not in `.env.example`.
+
+| Name | Set by | Purpose |
+|---|---|---|
+| `NANODE_HOME`, `NANODE_WORKSPACE` | the provider | the daemon's state directory and the agent's checkout |
+| `NANODE_AGENT_USER` | the provider | the user the agent runs as (Daytona: from `DAYTONA_AGENT_USER`) |
+| `NANODE_FIREWALL` | the provider | `metadata` on Daytona: block the cloud metadata address |
+| `NANODE_PI_BIN`, `NANODE_EXTENSION_DIR`, `NANODE_CHROMIUM_BIN` | the image's defaults; the control plane for the local provider (from `NANODE_LOCAL_*`) | the agent runtime, its extensions, the browser |
+| `NANODE_ALLOW_ROOT_AGENT` | the control plane, local provider only | lets the agent run as root, for development only |
+| `NANODE_TERMINAL`, `NANODE_VNC_PASSWORD`, `NANODE_WEB_PATH`, `NANODE_BROWSER_TMP` | the daemon | set for its own children |
+| `NANODE_TEST_*` | tests | test-only switches |
