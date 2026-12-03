@@ -85,20 +85,31 @@ pub fn http_client() -> anyhow::Result<reqwest::Client> {
         .context("building the HTTP client")
 }
 
+/// The local provider's settings. The local provider runs daemons as the
+/// developer's own user, with no agent user to drop to, so it sets the
+/// daemon's explicit development switch for running the agent as the
+/// daemon's user (`NANODE_ALLOW_ROOT_AGENT=1`). No other provider sets it.
+fn local_config(local: &crate::config::LocalSandboxConfig) -> nanode_sandbox::local::LocalConfig {
+    let mut cfg = nanode_sandbox::local::LocalConfig::new(&local.root, &local.daemon_bin);
+    cfg.pass_env = vec!["RUST_LOG".to_owned()];
+    if let Some(pi) = &local.pi_bin {
+        cfg.daemon_env
+            .push(("NANODE_PI_BIN".to_owned(), pi.display().to_string()));
+    }
+    if let Some(dir) = &local.extension_dir {
+        cfg.daemon_env
+            .push(("NANODE_EXTENSION_DIR".to_owned(), dir.display().to_string()));
+    }
+    cfg.daemon_env
+        .push(("NANODE_ALLOW_ROOT_AGENT".to_owned(), "1".to_owned()));
+    cfg
+}
+
 /// The provider `Config::sandbox` names.
 pub fn configured_provider(config: &Config) -> anyhow::Result<ProviderHandle> {
     match &config.sandbox {
         SandboxProviderConfig::Local(local) => {
-            let mut cfg = nanode_sandbox::local::LocalConfig::new(&local.root, &local.daemon_bin);
-            cfg.pass_env = vec!["RUST_LOG".to_owned()];
-            if let Some(pi) = &local.pi_bin {
-                cfg.daemon_env
-                    .push(("NANODE_PI_BIN".to_owned(), pi.display().to_string()));
-            }
-            if let Some(dir) = &local.extension_dir {
-                cfg.daemon_env
-                    .push(("NANODE_EXTENSION_DIR".to_owned(), dir.display().to_string()));
-            }
+            let cfg = local_config(local);
             let provider: Arc<dyn SandboxProvider> = Arc::new(nanode_sandbox::local::LocalProvider::new(cfg));
             Ok(ProviderHandle {
                 name: "local".to_owned(),
@@ -233,5 +244,25 @@ pub async fn shutdown(core: &Core) {
         && (!core.hub.all_sockets().is_empty() || !core.hub.connected_threads().is_empty())
     {
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_local_provider_lets_the_agent_run_as_the_daemons_user() {
+        let local = crate::config::LocalSandboxConfig {
+            root: "/tmp/sandboxes".into(),
+            daemon_bin: "/usr/local/bin/nanoded".into(),
+            pi_bin: None,
+            extension_dir: None,
+        };
+        let cfg = local_config(&local);
+        assert!(
+            cfg.daemon_env
+                .contains(&("NANODE_ALLOW_ROOT_AGENT".to_owned(), "1".to_owned()))
+        );
     }
 }
