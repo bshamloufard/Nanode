@@ -10,6 +10,7 @@ mod conn;
 mod core;
 mod desktop;
 mod files;
+mod firewall;
 mod forwarder;
 mod gitsetup;
 mod harness;
@@ -77,6 +78,8 @@ struct Args {
     #[arg(long, hide = true)]
     chromium_bin: Option<PathBuf>,
     #[arg(long, hide = true)]
+    firewall: Option<String>,
+    #[arg(long, hide = true)]
     test_outbox_max_events: Option<usize>,
     #[arg(long, hide = true)]
     test_offline_abort_ms: Option<u64>,
@@ -118,6 +121,11 @@ enum Command {
         #[arg(long)]
         web: PathBuf,
     },
+    /// Adds the firewall rules that refuse the cloud metadata addresses
+    /// and reads them back, as the daemon does at start with
+    /// `NANODE_FIREWALL=metadata`. For the image's checks.
+    #[command(hide = true)]
+    Firewall,
 }
 
 fn main() -> ExitCode {
@@ -129,6 +137,7 @@ fn main() -> ExitCode {
         Some(Command::DesktopBridge { port, vnc_port, web }) => {
             return desktop::bridge_command(*port, *vnc_port, web.clone());
         }
+        Some(Command::Firewall) => return firewall::command(),
         None => {}
     }
     let Some(boot_file) = args.boot_file.clone() else {
@@ -161,6 +170,11 @@ fn main() -> ExitCode {
             .clone()
             .or_else(|| std::env::var_os("NANODE_CHROMIUM_BIN").map(PathBuf::from))
             .filter(|p| !p.as_os_str().is_empty()),
+        firewall: args
+            .firewall
+            .clone()
+            .or_else(|| std::env::var("NANODE_FIREWALL").ok())
+            .filter(|v| !v.is_empty()),
         test: TestLimits {
             outbox_max_events: args
                 .test_outbox_max_events
@@ -228,6 +242,9 @@ fn run(boot_file: PathBuf, settings: Settings) -> anyhow::Result<()> {
         .build()
         .context("starting the runtime")?;
     runtime.block_on(async move {
+        // Before anything of the agent's can run. When the rules are asked
+        // for and not in place, the core does not start the harness.
+        let firewall_problem = firewall::at_start(settings.firewall.as_deref()).await;
         let (stop_tx, stop_rx) = watch::channel(false);
         let mut term = signal(SignalKind::terminate()).context("installing the SIGTERM handler")?;
         let mut int = signal(SignalKind::interrupt()).context("installing the SIGINT handler")?;
@@ -248,7 +265,15 @@ fn run(boot_file: PathBuf, settings: Settings) -> anyhow::Result<()> {
         tracing::info!(%forwarder, "forwarder listening");
 
         let boot_id = Uuid::new_v4();
-        let (core_tx, core_task) = core::start(settings, users, boot_id, stop_tx, target_tx, forwarder);
+        let (core_tx, core_task) = core::start(
+            settings,
+            users,
+            firewall_problem,
+            boot_id,
+            stop_tx,
+            target_tx,
+            forwarder,
+        );
         let daemon = conn::Daemon::start(
             boot_file,
             home,
@@ -304,6 +329,9 @@ fn scrub_environment(boot_file: &Path, settings: &Settings) -> Option<String> {
     }
     if let Some(bin) = &settings.chromium_bin {
         command.arg("--chromium-bin").arg(bin);
+    }
+    if let Some(firewall) = &settings.firewall {
+        command.arg("--firewall").arg(firewall);
     }
     if let Some(n) = settings.test.outbox_max_events {
         command.arg("--test-outbox-max-events").arg(n.to_string());

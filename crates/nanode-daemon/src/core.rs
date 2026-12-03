@@ -164,6 +164,7 @@ const APPROVAL_TITLE: &str = "nanode-approval";
 pub fn start(
     settings: Settings,
     users: Resolution,
+    firewall_problem: Option<String>,
     boot_id: Uuid,
     stop: watch::Sender<bool>,
     target: watch::Sender<Target>,
@@ -180,7 +181,9 @@ pub fn start(
         Resolution::Switch(user) => (Runner::new(Some(user)), None),
         Resolution::Fatal(e) => (Runner::new(None), Some((NoticeLevel::Error, e))),
     };
-    let fatal = matches!(user_problem, Some((NoticeLevel::Error, _)));
+    let user_fatal = matches!(user_problem, Some((NoticeLevel::Error, _)));
+    // The metadata firewall was asked for and is not in place (S10).
+    let fatal = user_fatal || firewall_problem.is_some();
     let desktop = crate::desktop::Desktop::with_setup(
         runner.clone(),
         &settings.workspace,
@@ -298,12 +301,16 @@ pub fn start(
     harness::end_leftover(&core.settings.home);
     if let Some((level, message)) = user_problem {
         tracing::warn!(%message, "agent user");
-        if fatal {
+        if user_fatal {
             let message = format!("{message}; the harness is not started");
             core.notice(level, codes::HARNESS_UNAVAILABLE, &message);
         } else {
             core.notice(level, codes::AGENT_RUNS_AS_ROOT, &message);
         }
+    }
+    if let Some(message) = firewall_problem {
+        let message = format!("{message}; the harness is not started");
+        core.notice(NoticeLevel::Error, codes::HARNESS_UNAVAILABLE, &message);
     }
     if let Err(e) = socket::serve(&core.settings.home, &core.runner, core.local_tx.clone()) {
         tracing::error!(error = format!("{e:#}"), "cannot serve the local socket");
