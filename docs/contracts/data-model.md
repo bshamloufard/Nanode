@@ -52,8 +52,10 @@ Notes on `threads`:
 - `rev` is bumped by every update that changes a field of the client's
   `Thread`, in the same statement.
 - `last_activity_at` moves only when an input is appended or the daemon
-  appends an event. `last_used_at` is the idle clock: it also moves on
-  terminal traffic (at most once a minute) and on live-view requests.
+  appends an event. `last_used_at` is the idle clock: it moves when an input
+  is appended, when a turn ends (`turn.completed`), on terminal traffic (at
+  most once a minute) and on live-view requests. Other daemon events and
+  daemon reports (`status`, deltas) do not move it.
 - `open_turn_id` and `turn_started_at` are set by `turn.started` and
   cleared by `turn.completed`. `last_daemon_output_at` moves on every event
   or delta the daemon sends for the open turn, and on a `status` whose
@@ -184,9 +186,10 @@ slot frees, the thread that has waited longest wakes.
 - **A message while pausing or archiving wins.** The thread goes back to
   `waking` once the in-flight step finishes; a paused VM is resumed, a
   destroyed one is restored.
-- **Activity resets the idle clock** (`last_used_at`): a user input, a
-  daemon event, terminal traffic, or a live-view request. A turn in progress
-  blocks pausing entirely.
+- **Activity resets the idle clock** (`last_used_at`): a user input, the
+  end of a turn, terminal traffic, or a live-view request. A turn in
+  progress blocks pausing entirely; with no turn open, nothing the daemon
+  reports keeps the thread awake.
 - **Daemon tokens are accepted only while** the thread is `waking`,
   `active` or `pausing` (daemon-protocol.md, Tokens). A revoked session
   token presented again bumps `generation` and re-drives the thread.
@@ -220,7 +223,9 @@ safe to run concurrently and does, in order:
    (`sandboxes.last_seen_at`, no socket connected): declare the daemon lost.
 
 4. `active` threads idle past the user's `idle_to_warm_secs` with no open
-   turn, and `active` threads woken for `capsule_stale`: start pausing.
+   turn, and `active` threads woken for `capsule_stale`: start pausing. An
+   input appended to a thread clears its mark of being woken for
+   `capsule_stale`, so it then pauses only once idle.
 5. `warm` threads older than `warm_to_cold_secs`: start archiving, or wake
    them if `capsule_stale` is set.
 6. Transitional threads past `state_deadline`: re-drive.

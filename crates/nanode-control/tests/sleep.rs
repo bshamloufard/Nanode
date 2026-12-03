@@ -1020,3 +1020,77 @@ async fn inputs_settled_after_the_capsule_are_not_sent_again_after_a_restore() {
     let sent = inputs(&d.drain(Duration::from_millis(500)).await);
     assert_eq!(sent, [later]);
 }
+
+/// Move the thread's idle clock (and its time in this state) an hour back.
+async fn backdate_use(app: &TestApp, thread: Uuid) {
+    sqlx::query(
+        "UPDATE threads SET last_used_at = now() - interval '1 hour',
+                            state_since = now() - interval '1 hour' WHERE id = $1",
+    )
+    .bind(thread)
+    .execute(&app.db.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn daemon_activity_with_no_turn_open_does_not_hold_the_thread_awake() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 60, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+    backdate_use(&app, thread).await;
+    let used = row(&app, thread).await.last_used_at;
+
+    // The daemon reports activity again and again, with no turn open.
+    for _ in 0..3 {
+        d.send(&DaemonToControl::Status(status(None, mark))).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    eventually("the activity is recorded", || async {
+        row(&app, thread)
+            .await
+            .last_daemon_output_at
+            .is_some_and(|t| t > used)
+    })
+    .await;
+    assert_eq!(row(&app, thread).await.last_used_at, used);
+    app.core.tick().await.unwrap();
+    app.wait_state(thread, "pausing").await;
+}
+
+#[tokio::test]
+async fn the_idle_clock_runs_from_the_end_of_the_last_turn() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    let (thread, mut d, _, _) = idle_thread(&app, &token).await;
+    let seq = app.message(&token, thread, "m-turn", "work").await;
+    assert_eq!(next_input(&mut d).await, seq);
+    let turn = Uuid::new_v4();
+    d.event(turn_started(1, turn, &[seq])).await.unwrap();
+    backdate_use(&app, thread).await;
+    let used = row(&app, thread).await.last_used_at;
+    d.event(common::item(2, "item.started", turn, "it_1", ""))
+        .await
+        .unwrap();
+    assert_eq!(row(&app, thread).await.last_used_at, used);
+    d.event(common::turn_completed(3, turn)).await.unwrap();
+    assert!(row(&app, thread).await.last_used_at > used);
+}
+
+#[tokio::test]
+async fn a_message_clears_the_capsule_wake_mark() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    let (thread, _d, _, _) = idle_thread(&app, &token).await;
+    sqlx::query("UPDATE threads SET woken_for = 'capsule_stale' WHERE id = $1")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    app.message(&token, thread, "m-user", "hello").await;
+    assert_eq!(row(&app, thread).await.woken_for, None);
+}
