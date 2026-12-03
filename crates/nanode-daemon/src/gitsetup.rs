@@ -140,6 +140,10 @@ pub struct PushTarget {
     pub dst: Option<String>,
 }
 
+/// The [`PushTarget`] of a push of tags (`--tags`, `--follow-tags`,
+/// `--mirror`).
+pub const TAGS: &str = "@tags";
+
 /// The ref updates of every `git push` in a shell command, read the simple
 /// way (the git proxy enforces the rule; this only gives the agent a clear
 /// message early).
@@ -170,9 +174,15 @@ pub fn push_targets(command: &str) -> Vec<PushTarget> {
         }
         let mut positional = Vec::new();
         let mut all = false;
+        let mut tags = false;
         while let Some(w) = rest.next() {
             match w.as_str() {
-                "--all" | "--mirror" | "--branches" => all = true,
+                "--all" | "--branches" => all = true,
+                "--mirror" => {
+                    all = true;
+                    tags = true;
+                }
+                "--tags" | "--follow-tags" => tags = true,
                 "-o" | "--push-option" | "--repo" | "--receive-pack" | "--exec" => {
                     rest.next();
                 }
@@ -181,6 +191,12 @@ pub fn push_targets(command: &str) -> Vec<PushTarget> {
             }
         }
         let refspecs = positional.get(1..).unwrap_or_default();
+        if tags {
+            targets.push(PushTarget {
+                src: Some(TAGS.to_owned()),
+                dst: Some(TAGS.to_owned()),
+            });
+        }
         if all {
             // Every branch, the default one included.
             targets.push(PushTarget {
@@ -188,7 +204,7 @@ pub fn push_targets(command: &str) -> Vec<PushTarget> {
                 dst: Some("@all".to_owned()),
             });
         }
-        if refspecs.is_empty() && !all {
+        if refspecs.is_empty() && !all && !tags {
             targets.push(PushTarget { src: None, dst: None });
         }
         for spec in refspecs {
@@ -289,6 +305,22 @@ mod tests {
             push_targets("echo git push"),
             vec![t(None, None)],
             "read the simple way"
+        );
+        assert_eq!(
+            push_targets("git push --tags origin"),
+            vec![t(Some(TAGS), Some(TAGS))]
+        );
+        assert_eq!(
+            push_targets("git push --follow-tags origin main"),
+            vec![t(Some(TAGS), Some(TAGS)), t(Some("main"), Some("main"))]
+        );
+        assert_eq!(
+            push_targets("git push --mirror origin"),
+            vec![t(Some(TAGS), Some(TAGS)), t(Some("@all"), Some("@all"))]
+        );
+        assert_eq!(
+            push_targets("git push origin v1:refs/tags/v1"),
+            vec![t(Some("v1"), Some("refs/tags/v1"))]
         );
     }
 

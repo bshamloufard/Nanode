@@ -590,6 +590,95 @@ async fn a_push_to_the_default_branch_is_blocked_until_approved() {
     assert!(!output.contains("approval_required"), "{output}");
 }
 
+/// The output of the `nth` (from 0) completed bash item.
+async fn bash_output(cp: &Cp, nth: usize) -> String {
+    let tool = cp
+        .wait(&format!("bash item #{nth}"), |cp| {
+            unique(cp.events())
+                .into_iter()
+                .filter(|e| e.event_type == "item.completed" && item(e)["tool"] == "bash")
+                .nth(nth)
+        })
+        .await;
+    item(&tool)["output"]["text"].as_str().unwrap_or("").to_owned()
+}
+
+/// Runs `text` as the next input and waits for its turn to complete.
+async fn run_input(cp: &Cp, seq: i64, text: &str) {
+    cp.input(seq, MessageMode::Queue, text);
+    let started = cp
+        .wait_event("turn.started", |e| e.data["input_seqs"] == json!([seq]))
+        .await;
+    completed(cp, started.turn_id.expect("turn")).await;
+}
+
+/// Input `seq` asks for a push approval with `details`; the user approves
+/// it (the `nth` approval request) and the turn completes.
+async fn approve_push(cp: &Cp, seq: i64, details: &Value, nth: usize) {
+    cp.input(seq, MessageMode::Queue, &format!("PUSH:{details}"));
+    let started = cp
+        .wait_event("turn.started", |e| e.data["input_seqs"] == json!([seq]))
+        .await;
+    let req = cp.wait_request("approval.request", nth).await;
+    cp.resolve(cp.approval_id(&req), ApprovalDecision::Approved);
+    completed(cp, started.turn_id.expect("turn")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_approval_names_the_old_commit_and_lets_one_push_through_and_tags_are_refused() {
+    let pi =
+        pi_or_skip!("a_push_approval_names_the_old_commit_and_lets_one_push_through_and_tags_are_refused");
+    let s = Setup::start(pi, true, &[ROOT_AGENT]).await;
+    let clone = s.sb.workspace.join("r");
+    let head = std::process::Command::new("git")
+        .args(["-C", &clone.to_string_lossy(), "rev-parse", "HEAD"])
+        .output()
+        .expect("git");
+    let head = String::from_utf8_lossy(&head.stdout).trim().to_owned();
+    assert_eq!(head.len(), 40);
+    // The remote's main is where the clone is: old_sha and new_sha agree.
+    let details = json!({"repo": "o/r", "ref": "refs/heads/main", "old_sha": head, "new_sha": head});
+
+    run_input(&s.cp, 1, "BASH:git push origin main").await;
+    let blocked = bash_output(&s.cp, 0).await;
+    assert!(blocked.contains("approval_required"), "{blocked}");
+    assert!(blocked.contains(&format!("\"old_sha\":\"{head}\"")), "{blocked}");
+    assert!(
+        blocked.contains("git ls-remote origin refs/heads/main"),
+        "{blocked}"
+    );
+    assert!(blocked.contains("exactly one push"), "{blocked}");
+
+    // An approval for another old commit does not do.
+    let wrong = json!({"repo": "o/r", "ref": "refs/heads/main", "old_sha": "1".repeat(40), "new_sha": head});
+    approve_push(&s.cp, 2, &wrong, 0).await;
+    run_input(&s.cp, 3, "BASH:git push origin main").await;
+    let output = bash_output(&s.cp, 1).await;
+    assert!(output.contains("approval_required"), "{output}");
+
+    // The right one lets one push through, and only one.
+    approve_push(&s.cp, 4, &details, 1).await;
+    run_input(&s.cp, 5, "BASH:git push origin main").await;
+    let output = bash_output(&s.cp, 2).await;
+    assert!(!output.contains("approval_required"), "{output}");
+    run_input(&s.cp, 6, "BASH:git push origin main").await;
+    let output = bash_output(&s.cp, 3).await;
+    assert!(output.contains("approval_required"), "used once: {output}");
+
+    // Tags are not pushed at all. (The hook reads the repository before
+    // the command runs, so the tag is made first.)
+    run_input(&s.cp, 7, "BASH:git tag v1").await;
+    for (seq, command) in [
+        (8, "git push origin v1"),
+        (9, "git push --tags origin"),
+        (10, "git push origin HEAD:refs/tags/v2"),
+    ] {
+        run_input(&s.cp, seq, &format!("BASH:{command}")).await;
+        let output = bash_output(&s.cp, seq as usize - 3).await;
+        assert!(output.contains("ref_not_allowed"), "{command}: {output}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn no_token_reaches_the_daemons_or_pis_environment_and_pi_holds_only_the_dummy_key() {
     let pi = pi_or_skip!("no_token_reaches_the_daemons_or_pis_environment_and_pi_holds_only_the_dummy_key");
