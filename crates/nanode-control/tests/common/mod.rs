@@ -506,6 +506,9 @@ pub struct CapsuleScript {
 pub struct ScriptedCapsules {
     pool: PgPool,
     pub script: Mutex<CapsuleScript>,
+    /// `verify_latest` waits for this after counting the call: a test holds
+    /// it to keep a verification in flight.
+    pub verify_gate: tokio::sync::Mutex<()>,
 }
 
 fn db_err(e: sqlx::Error) -> CapsuleError {
@@ -517,6 +520,7 @@ impl ScriptedCapsules {
         Arc::new(Self {
             pool,
             script: Mutex::new(CapsuleScript::default()),
+            verify_gate: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -600,6 +604,7 @@ impl Capsules for ScriptedCapsules {
 
     async fn verify_latest(&self, thread: CapsuleThread) -> Result<VerifyOutcome, CapsuleError> {
         self.count("verify_latest");
+        drop(self.verify_gate.lock().await);
         let (fails, scripted) = self.with(|s| (s.verify_fails, s.verify.clone()));
         if fails {
             return Err(CapsuleError::Storage(

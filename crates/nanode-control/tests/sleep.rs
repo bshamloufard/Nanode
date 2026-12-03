@@ -417,6 +417,45 @@ async fn a_message_while_pausing_wins_and_is_delivered_once() {
 #[tokio::test]
 async fn a_message_while_archiving_wins_and_is_delivered_once() {
     let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+    pause(&app, &mut d, thread, true, mark).await;
+
+    // Verification is in flight when the message comes.
+    let gate = app.capsules.verify_gate.lock().await;
+    app.intervals(&token, 0, 0).await;
+    app.core.tick().await.unwrap();
+    app.wait_state(thread, "archiving").await;
+    eventually("verification starts", || async {
+        app.capsules.calls("verify_latest") >= 1
+    })
+    .await;
+    let seq = app.message(&token, thread, "m-archiving", "wait").await;
+    assert_eq!(app.state(thread).await, "archiving");
+    drop(gate);
+
+    // Archiving finishes, and the message wakes the thread from `cold`.
+    let (mut d, w) = fresh_daemon(&app, 2).await;
+    assert_eq!(w.restore.expect("a restore").manifest.n, Some(1));
+    restored(&mut d, 1, mark).await;
+    assert_eq!(next_input(&mut d).await, seq);
+    d.send(&DaemonToControl::Status(status(None, seq))).await;
+    app.wait_state(thread, "active").await;
+    let later = d.drain(Duration::from_millis(500)).await;
+    assert!(inputs(&later).is_empty(), "delivered again: {later:?}");
+    assert_eq!(app.provider.with(|s| s.destroyed.clone()), ["m-1"]);
+    let states = app.states(thread).await;
+    assert!(
+        states.windows(2).any(|w| w == ["archiving", "cold"]),
+        "{states:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_message_while_storage_is_down_resumes_instead_of_waiting() {
+    let db = need_db!();
     let app = TestApp::start_with(db, |t| {
         sleepy(t);
         t.archiving_deadline = Duration::from_millis(300);
@@ -427,27 +466,28 @@ async fn a_message_while_archiving_wins_and_is_delivered_once() {
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     pause(&app, &mut d, thread, true, mark).await;
 
-    // Archiving stalls on storage.
+    // Archiving stalls on storage, and a message comes.
     app.capsules.with(|s| s.verify_fails = true);
     app.intervals(&token, 0, 0).await;
     app.core.tick().await.unwrap();
     app.wait_state(thread, "archiving").await;
-    let seq = app.message(&token, thread, "m-archiving", "wait").await;
-    assert_eq!(app.state(thread).await, "archiving");
+    let seq = app.message(&token, thread, "m-storage", "wait").await;
 
-    // Storage is back: archiving finishes, and the message wakes it.
-    app.capsules.with(|s| s.verify_fails = false);
+    // The next try goes back to `warm` and the paused machine is resumed.
     tokio::time::sleep(Duration::from_millis(400)).await;
     app.core.tick().await.unwrap();
-    let (mut d, w) = fresh_daemon(&app, 2).await;
-    assert_eq!(w.restore.expect("a restore").manifest.n, Some(1));
-    restored(&mut d, 1, mark).await;
+    let boot = app.provider.boot(2).await;
+    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token))
+        .await
+        .expect("daemon accepted");
+    let mut h = hello(Uuid::new_v4(), mark, 1, None);
+    h.start = StartKind::Restarted;
+    assert!(d.hello(h).await.restore.is_none());
+    d.send(&DaemonToControl::Status(status(None, mark))).await;
     assert_eq!(next_input(&mut d).await, seq);
-    d.send(&DaemonToControl::Status(status(None, seq))).await;
     app.wait_state(thread, "active").await;
-    let later = d.drain(Duration::from_millis(500)).await;
-    assert!(inputs(&later).is_empty(), "delivered again: {later:?}");
-    assert_eq!(app.provider.with(|s| s.destroyed.clone()), ["m-1"]);
+    assert!(app.provider.with(|s| s.destroyed.is_empty()));
+    assert_eq!(app.provider.with(|s| s.resumed.clone()), ["m-1"]);
 }
 
 #[tokio::test]

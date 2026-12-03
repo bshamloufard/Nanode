@@ -848,6 +848,19 @@ impl Core {
                 Ok(v) => v,
                 Err(e) => {
                     tracing::warn!(%thread_id, error = %e, "verifying the capsule failed; trying later");
+                    // An input waiting does not wait for storage: back to
+                    // `warm`, nothing destroyed, and the input wakes it.
+                    if self
+                        .store
+                        .thread(thread_id)
+                        .await?
+                        .is_some_and(|t| t.state() == ThreadState::Archiving && t.has_pending_inputs())
+                    {
+                        let m = Move::new(&["archiving"], ThreadState::Warm, ThreadStateReason::PendingInput);
+                        if self.move_thread(thread_id, Some(thread.generation), m).await? {
+                            self.no_stranded(thread_id).await?;
+                        }
+                    }
                     return Ok(());
                 }
             };
