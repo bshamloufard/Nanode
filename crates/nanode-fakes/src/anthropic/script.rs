@@ -480,10 +480,11 @@ fn check_step(step: &Step) -> Result<(), ScriptError> {
         }
         return Ok(());
     }
-    if let Some(l) = error_once {
-        if content.is_none() && ending.is_none() {
-            return Err(err(l, "`error-once` needs content (or `hang`) for the retry"));
-        }
+    if let Some(l) = error_once
+        && content.is_none()
+        && ending.is_none()
+    {
+        return Err(err(l, "`error-once` needs content (or `hang`) for the retry"));
     }
     if content.is_none() && ending.is_none() {
         return Err(err(first_line, format!("step {} has no content", step.number)));

@@ -1,1 +1,152 @@
-fn main() {}
+//! Serves the fake Anthropic API, Supabase Auth and GitHub for manual runs,
+//! and prints the environment that points a control plane at them:
+//!
+//! ```text
+//! nanode-fakes --user ada@example.test:pw-1 --repo acme/web > fakes.env
+//! ```
+//!
+//! Each line is `NAME=value`. The GitHub App's private key is printed with
+//! its newlines written as `\n`, which the control plane's configuration
+//! turns back into newlines. Every key is generated at start unless passed.
+
+use std::net::{IpAddr, SocketAddr};
+
+use anyhow::{Context, bail};
+use clap::Parser;
+use nanode_fakes::anthropic::{FakeAnthropic, FakeAnthropicConfig};
+use nanode_fakes::github::{FakeGitHub, FakeGitHubConfig};
+use nanode_fakes::supabase_auth::{FakeSupabaseAuth, FakeSupabaseAuthConfig};
+
+/// Fakes of the vendors a Nanode control plane talks to.
+#[derive(Parser, Debug)]
+#[command(version)]
+struct Args {
+    /// Address to listen on.
+    #[arg(long, default_value = "127.0.0.1")]
+    host: IpAddr,
+    /// Port of the Anthropic API; 0 picks a free one.
+    #[arg(long, default_value_t = 0)]
+    anthropic_port: u16,
+    /// Port of Supabase Auth.
+    #[arg(long, default_value_t = 0)]
+    supabase_port: u16,
+    /// Port of the GitHub REST API.
+    #[arg(long, default_value_t = 0)]
+    github_api_port: u16,
+    /// Port of GitHub's git endpoint.
+    #[arg(long, default_value_t = 0)]
+    github_git_port: u16,
+    /// The model API key to accept; generated when absent.
+    #[arg(long, env = "NANODE_FAKES_ANTHROPIC_API_KEY")]
+    anthropic_api_key: Option<String>,
+    /// A user to create, `email:password`; repeatable.
+    #[arg(long = "user")]
+    users: Vec<String>,
+    /// A repository to create, `owner/name`, with a README on `main`;
+    /// repeatable. The App is installed on every owner named.
+    #[arg(long = "repo")]
+    repos: Vec<String>,
+    /// The GitHub App's slug.
+    #[arg(long, default_value = "nanode-dev")]
+    app_slug: String,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .init();
+    let args = Args::parse();
+    let at = |port| SocketAddr::new(args.host, port);
+
+    let anthropic = FakeAnthropic::start(FakeAnthropicConfig {
+        api_key: args.anthropic_api_key.clone(),
+        addr: at(args.anthropic_port),
+        ..FakeAnthropicConfig::default()
+    })
+    .await
+    .context("starting the fake Anthropic API")?;
+    let auth = FakeSupabaseAuth::start(FakeSupabaseAuthConfig {
+        addr: at(args.supabase_port),
+        ..FakeSupabaseAuthConfig::default()
+    })
+    .await
+    .context("starting the fake Supabase Auth")?;
+    let github = FakeGitHub::start(FakeGitHubConfig {
+        api_addr: at(args.github_api_port),
+        git_addr: at(args.github_git_port),
+        ..FakeGitHubConfig::default()
+    })
+    .await
+    .context("starting the fake GitHub")?;
+
+    for u in &args.users {
+        let Some((email, password)) = u.split_once(':') else {
+            bail!("--user takes email:password, got {u:?}");
+        };
+        auth.create_user(email, password);
+    }
+    let app = github.create_app(&args.app_slug);
+    let mut owners: Vec<&str> = Vec::new();
+    for r in &args.repos {
+        let Some((owner, name)) = r.split_once('/') else {
+            bail!("--repo takes owner/name, got {r:?}");
+        };
+        github
+            .create_repo(owner, name, "main", &[("README.md", &format!("# {name}\n"))])
+            .with_context(|| format!("creating {r}"))?;
+        if !owners.contains(&owner) {
+            owners.push(owner);
+        }
+    }
+    for owner in owners {
+        github
+            .create_installation(
+                app.id,
+                owner,
+                None,
+                &[
+                    ("contents", "write"),
+                    ("pull_requests", "write"),
+                    ("metadata", "read"),
+                ],
+            )
+            .with_context(|| format!("installing the App on {owner}"))?;
+    }
+
+    let trim = |u: &url::Url| u.as_str().trim_end_matches('/').to_owned();
+    // Generated dummy keys, printed so a manual run can use them.
+    let lines = [
+        ("ANTHROPIC_BASE_URL", trim(anthropic.base_url())),
+        ("ANTHROPIC_API_KEY", anthropic.api_key().to_owned()),
+        ("SUPABASE_URL", trim(auth.url())),
+        ("SUPABASE_JWT_ISSUER", auth.issuer().to_owned()),
+        ("SUPABASE_JWKS_URL", auth.jwks_url()),
+        ("SUPABASE_JWT_AUDIENCE", auth.audience().to_owned()),
+        ("SUPABASE_PUBLISHABLE_KEY", auth.publishable_key().to_owned()),
+        ("SUPABASE_SECRET_KEY", auth.secret_key().to_owned()),
+        ("SUPABASE_JWT_SECRET", auth.legacy_jwt_secret().to_owned()),
+        ("GITHUB_API_URL", trim(github.api_url())),
+        ("GITHUB_GIT_URL", trim(github.git_url())),
+        ("GITHUB_API_VERSION", "2026-03-10".to_owned()),
+        ("GITHUB_APP_ID", app.id.to_string()),
+        ("GITHUB_APP_CLIENT_ID", app.client_id.clone()),
+        ("GITHUB_APP_SLUG", app.slug.clone()),
+        ("GITHUB_APP_PRIVATE_KEY", app.private_key_pem.replace('\n', "\\n")),
+    ];
+    for (name, value) in lines {
+        println!("{name}={value}");
+    }
+
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("installing the SIGTERM handler")?;
+    tokio::select! {
+        r = tokio::signal::ctrl_c() => r.context("waiting for ctrl-c")?,
+        _ = term.recv() => {}
+    }
+    anthropic.shutdown().await;
+    auth.shutdown().await;
+    github.shutdown().await;
+    Ok(())
+}

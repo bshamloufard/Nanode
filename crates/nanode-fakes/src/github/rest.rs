@@ -225,7 +225,7 @@ fn verify_app_jwt(s: &Shared, jwt: &str) -> Result<u64, (String, Answer)> {
     let claims = jwt
         .split('.')
         .nth(1)
-        .and_then(|p| base64_url_decode(p))
+        .and_then(base64_url_decode)
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .ok_or_else(|| undecodable("bad JWT claims"))?;
     let iss = match &claims["iss"] {
