@@ -2,6 +2,7 @@
 
 use std::io::{BufRead as _, IsTerminal as _, Write as _};
 use std::ops::ControlFlow;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Context as _, bail};
 use clap::{Parser, Subcommand};
 use nanode_proto::client::{CreateThread, EventsQuery, NewMessage};
-use nanode_proto::common::{ApprovalDecision, MessageMode, RepoProvider, RepoRef, TurnStatus};
+use nanode_proto::common::{ApprovalDecision, ControlHolder, MessageMode, RepoProvider, RepoRef, TurnStatus};
 use nanode_proto::events::{Delta, Event, EventData};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -138,6 +139,38 @@ pub enum Command {
         /// The end of the period.
         #[arg(long, value_parser = parse_time)]
         to: Option<String>,
+    },
+    /// List a thread's artifacts (videos, screenshots, files, pull
+    /// requests), oldest first.
+    Artifacts {
+        /// The thread.
+        thread: Uuid,
+    },
+    /// Download a stored artifact's bytes.
+    Artifact {
+        /// The thread.
+        thread: Uuid,
+        /// The artifact.
+        artifact: Uuid,
+        /// Where to write it (default: the artifact's id, with an extension
+        /// for its type, in the current directory).
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
+    /// Start the thread's desktop if needed and print a URL that shows it
+    /// live. The URL is a credential and expires within the hour.
+    LiveView {
+        /// The thread.
+        thread: Uuid,
+    },
+    /// Give the desktop's keyboard and mouse to the user or back to the
+    /// agent.
+    Control {
+        /// The thread.
+        thread: Uuid,
+        /// `user` or `agent`.
+        #[arg(value_parser = parse_holder)]
+        holder: ControlHolder,
     },
     /// Show or change settings: `settings`, `settings get`, `settings set
     /// <key> <value>` (`notify.turn_done false` for a notify flag).
@@ -367,6 +400,128 @@ async fn dispatch(args: Args) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Settings { action, key, value } => settings_command(&ctx, action, key, value).await,
+        Command::Artifacts { thread } => artifacts(&ctx, thread).await,
+        Command::Artifact {
+            thread,
+            artifact,
+            output,
+        } => download_artifact(&ctx, thread, artifact, output).await,
+        Command::LiveView { thread } => {
+            let view = ctx.api.live_view(thread).await?;
+            ctx.print(&serde_json::to_value(&view)?, |v| {
+                v["url"].as_str().unwrap_or("").to_owned()
+            });
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Control { thread, holder } => {
+            ctx.api.desktop_control(thread, holder.clone()).await?;
+            ctx.print(&json!({ "thread_id": thread, "holder": holder }), |v| {
+                format!(
+                    "The {} has the desktop's keyboard and mouse.",
+                    v["holder"].as_str().unwrap_or("")
+                )
+            });
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn parse_holder(raw: &str) -> Result<ControlHolder, String> {
+    match raw {
+        "user" => Ok(ControlHolder::User),
+        "agent" => Ok(ControlHolder::Agent),
+        other => Err(format!("{other:?} is neither user nor agent")),
+    }
+}
+
+/// The thread's `artifact.created` events, read page by page from the start.
+async fn artifacts(ctx: &Ctx, thread: Uuid) -> anyhow::Result<ExitCode> {
+    let mut after = 0;
+    let mut found = Vec::new();
+    loop {
+        let page = ctx
+            .api
+            .events(
+                thread,
+                &EventsQuery {
+                    after_seq: Some(after),
+                    before_seq: None,
+                    limit: Some(EVENTS_PAGE),
+                },
+            )
+            .await?;
+        for event in &page.events {
+            if let Ok(EventData::ArtifactCreated(a)) = event.parse() {
+                found.push((event.seq, a));
+            }
+        }
+        match page.events.last() {
+            Some(last) if last.seq < page.last_seq => after = last.seq,
+            _ => break,
+        }
+    }
+    for (seq, a) in &found {
+        let mut value = serde_json::to_value(a)?;
+        value["seq"] = json!(seq);
+        ctx.print(&value, |v| {
+            let size = v["bytes"]
+                .as_u64()
+                .map(|b| format!(" {b} bytes"))
+                .unwrap_or_default();
+            let place = if v["stored"] == true {
+                String::new()
+            } else {
+                format!(" {}", v["url"].as_str().unwrap_or(""))
+            };
+            format!(
+                "{} {:<12} {}{size}{place}",
+                v["artifact_id"].as_str().unwrap_or(""),
+                v["kind"].as_str().unwrap_or(""),
+                v["title"].as_str().unwrap_or("")
+            )
+        });
+    }
+    if !ctx.json && found.is_empty() {
+        line("No artifacts.");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// How many events `artifacts` reads per request.
+const EVENTS_PAGE: u32 = 1000;
+
+async fn download_artifact(
+    ctx: &Ctx,
+    thread: Uuid,
+    artifact: Uuid,
+    output: Option<PathBuf>,
+) -> anyhow::Result<ExitCode> {
+    let url = ctx.api.artifact_url(thread, artifact).await?;
+    let (bytes, mime) = ctx.api.download(&url).await?;
+    let path = output.unwrap_or_else(|| {
+        PathBuf::from(format!(
+            "{artifact}{}",
+            extension_for(mime.as_deref().unwrap_or(""))
+        ))
+    });
+    std::fs::write(&path, &bytes).with_context(|| format!("writing {}", path.display()))?;
+    ctx.print(
+        &json!({ "artifact_id": artifact, "path": path.display().to_string(), "bytes": bytes.len(), "mime": mime }),
+        |v| format!("Saved {} bytes to {}.", v["bytes"], v["path"].as_str().unwrap_or("")),
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// A file extension for a media type, with its dot; empty when unknown.
+fn extension_for(mime: &str) -> &'static str {
+    match mime.split(';').next().unwrap_or("").trim() {
+        "video/mp4" => ".mp4",
+        "video/webm" => ".webm",
+        "image/png" => ".png",
+        "image/jpeg" => ".jpg",
+        "text/plain" => ".txt",
+        "application/json" => ".json",
+        _ => "",
     }
 }
 

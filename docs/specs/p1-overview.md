@@ -66,7 +66,7 @@ Every setting is an environment variable, read once into
 | `NANODE_ENV` | Label value for sandboxes (`dev`, `test`, `prod`) |
 | `NANODE_SANDBOX_PROVIDER` | `local` or `daytona` |
 | `NANODE_ALLOW_INSECURE_LOCAL_PROVIDER` | Must be `1` to use `local` |
-| `NANODE_LOCAL_SANDBOX_ROOT`, `NANODE_LOCAL_DAEMON_BIN`, `NANODE_LOCAL_PI_BIN`, `NANODE_LOCAL_EXTENSION_DIR` | The local provider's settings |
+| `NANODE_LOCAL_SANDBOX_ROOT`, `NANODE_LOCAL_DAEMON_BIN`, `NANODE_LOCAL_PI_BIN`, `NANODE_LOCAL_EXTENSION_DIR`, `NANODE_LOCAL_CHROMIUM_BIN` | The local provider's settings |
 | `NANODE_SANDBOX_IMAGE`, `NANODE_SANDBOX_SIZE` | Passed to `SandboxSpec` |
 | `NANODE_DEFAULT_MODEL` | Default `claude-opus-5-5` |
 

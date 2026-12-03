@@ -101,6 +101,15 @@ async fn set_holder(cp: &Cp, holder: ControlHolder) {
     desktop_call(cp, ControlCall::DesktopControl(DesktopControlParams { holder })).await;
 }
 
+/// The browser the tools start: `NANODE_CHROMIUM_BIN`, else the one a
+/// browser-automation install keeps at `/opt/pw-browsers/chromium`.
+fn browser() -> Option<PathBuf> {
+    std::env::var_os("NANODE_CHROMIUM_BIN")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from("/opt/pw-browsers/chromium")))
+        .filter(|p| p.is_file())
+}
+
 /// The `desktop.state` events so far.
 fn states(cp: &Cp) -> Vec<DesktopState> {
     common::unique(cp.events())
@@ -184,6 +193,39 @@ fn left_on_display(display: &str, ours: &[i32]) -> Vec<i32> {
         .into_iter()
         .filter(|pid| ours.contains(pid))
         .collect()
+}
+
+/// `(pid, pgid)` of every live browser process on `display`: started with a
+/// profile directory, with `DISPLAY` set to it.
+fn browser_on(display: &str) -> Vec<(i32, i32)> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir("/proc").expect("proc").flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        let (Ok(cmdline), Ok(environ), Ok(stat)) = (
+            std::fs::read(format!("/proc/{pid}/cmdline")),
+            std::fs::read(format!("/proc/{pid}/environ")),
+            std::fs::read_to_string(format!("/proc/{pid}/stat")),
+        ) else {
+            continue;
+        };
+        let wanted = format!("DISPLAY={display}");
+        if !String::from_utf8_lossy(&cmdline).contains("--user-data-dir=")
+            || !environ.split(|b| *b == 0).any(|v| v == wanted.as_bytes())
+        {
+            continue;
+        }
+        let Some(close) = stat.rfind(')') else { continue };
+        let fields: Vec<&str> = stat[close + 2..].split(' ').collect();
+        if fields.first() == Some(&"Z") {
+            continue;
+        }
+        if let Some(pgid) = fields.get(2).and_then(|p| p.parse().ok()) {
+            out.push((pid, pgid));
+        }
+    }
+    out
 }
 
 /// Every TCP socket in LISTEN state held by `pids`, as `(address, port)`.
@@ -561,6 +603,121 @@ async fn a_pause_or_a_shutdown_leaves_no_desktop() {
     assert!(status.success(), "{status}");
     assert!(members(pgid).is_empty(), "{:?}", members(pgid));
     assert_eq!(left_on_display(&started.display, &ours), Vec::<i32>::new());
+    daemon.kill().await;
+}
+
+/// `(shmid, creator pid)` of every System V shared memory segment.
+fn shared_memory() -> Vec<(i64, i32)> {
+    let table = std::fs::read_to_string("/proc/sysvipc/shm").expect("/proc/sysvipc/shm");
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            Some((fields.get(1)?.parse().ok()?, fields.get(4)?.parse().ok()?))
+        })
+        .collect()
+}
+
+/// A pause kills the desktop outright, so nothing of it may hold what only
+/// a clean exit gives back: no shared memory segment made by any of its
+/// processes outlives it (the host has 4096 in all, and each is memory).
+#[tokio::test]
+async fn a_paused_desktop_leaves_no_shared_memory() {
+    skip_without_programs!("a_paused_desktop_leaves_no_shared_memory");
+    let (cp, sb, mut daemon) = start().await;
+    let started = desktop_start(&cp, None).await;
+    let pgid = group(&sb).expect("group");
+    // A viewer, so the VNC server reads the screen.
+    let (viewer, _) = Viewer::connect(started.web_port).await;
+    let pids: Vec<i32> = members(pgid).into_iter().map(|(pid, _, _)| pid).collect();
+    assert!(!pids.is_empty());
+    cp.capsule_write_for(CapsuleWriteReason::Pause);
+    cp.wait_event("desktop.state", |e| e.data["running"] == false)
+        .await;
+    until("the desktop to end", || members(pgid).is_empty()).await;
+    let left: Vec<(i64, i32)> = shared_memory()
+        .into_iter()
+        .filter(|(_, creator)| pids.contains(creator))
+        .collect();
+    assert_eq!(left, Vec::new(), "segments of the desktop's processes");
+    drop(viewer);
+    daemon.kill().await;
+}
+
+/// The provider may freeze the machine the moment `capsule.write` for a
+/// pause is answered, and the desktop does not live in the machine's
+/// process group: by then the desktop must be gone and its stop reported,
+/// or it runs on while the thread is asleep and clients are told it runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_is_answered_only_once_the_desktop_is_gone() {
+    skip_without_programs!("a_pause_is_answered_only_once_the_desktop_is_gone");
+    let Some(pi) = common::pi("a_pause_is_answered_only_once_the_desktop_is_gone") else {
+        return;
+    };
+    // A browser on the desktop, as after a browser tool.
+    let Some(browser) = browser() else {
+        eprintln!(
+            "SKIPPED a_pause_is_answered_only_once_the_desktop_is_gone: no Chromium (NANODE_CHROMIUM_BIN)"
+        );
+        return;
+    };
+    let browser = browser.display().to_string();
+    let mut env: Vec<(&str, &str)> = if agent_uid().is_some() {
+        vec![("NANODE_AGENT_USER", "nobody")]
+    } else {
+        vec![common::ROOT_AGENT]
+    };
+    env.push(("NANODE_CHROMIUM_BIN", &browser));
+    let s = common::Setup::start(pi, true, &env).await;
+    // A capsule already written, as at the end of every turn: the pause's
+    // own write then finds nothing changed and answers at once.
+    let first = s.cp.wait_response(s.cp.capsule_write()).await;
+    assert!(first.ok, "{:?}", first.error);
+    let started = desktop_start(&s.cp, None).await;
+    let pgid = group(&s.sb).expect("group");
+    let opened = common::local_call(
+        &s.sb.socket(),
+        "browser.open",
+        serde_json::json!({"url": "data:text/html,<title>Page</title>"}),
+    )
+    .await;
+    assert_eq!(opened["ok"], true, "{opened}");
+    let ours = on_display(&started.display);
+    let browser = browser_on(&started.display);
+    // A browser that does not answer `Browser.close`: its main process is
+    // stopped, so ending it takes as long as the daemon gives it.
+    let leader = browser
+        .iter()
+        .find(|(pid, pgid)| pid == pgid)
+        .map(|(pid, _)| *pid)
+        .unwrap_or_else(|| panic!("no browser leads its group: {browser:?}"));
+    kill(Pid::from_raw(leader), Signal::SIGSTOP).expect("stop the browser");
+    let id = s.cp.capsule_write_for(CapsuleWriteReason::Pause);
+    let written = s.cp.wait_response(id).await;
+    assert!(written.ok, "{:?}", written.error);
+    assert!(
+        members(pgid).is_empty(),
+        "the desktop still runs when capsule.write answers: {:?}",
+        members(pgid)
+    );
+    assert_eq!(left_on_display(&started.display, &ours), Vec::<i32>::new());
+    let pids: Vec<i32> = browser.iter().map(|(pid, _)| *pid).collect();
+    let left: Vec<(i32, i32)> = browser_on(&started.display)
+        .into_iter()
+        .filter(|(pid, _)| pids.contains(pid))
+        .collect();
+    assert_eq!(
+        left,
+        Vec::new(),
+        "the browser still runs when capsule.write answers"
+    );
+    let stop = states(&s.cp)
+        .into_iter()
+        .find(|state| !state.running)
+        .expect("the desktop's stop is reported before capsule.write answers");
+    assert_eq!(stop.reason, "pause");
+    let mut daemon = s.daemon;
     daemon.kill().await;
 }
 
