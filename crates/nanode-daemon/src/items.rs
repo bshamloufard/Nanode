@@ -13,7 +13,9 @@ use nanode_proto::daemon::DaemonDelta;
 use nanode_proto::events::{
     EventData, Item, ItemDetail, ItemEvent, TextItem, ToolCall, ToolChannel, ToolOutput, ToolStatus,
 };
-use nanode_proto::text::{STREAM_WINDOW_BYTES, char_len, tail_bytes};
+use nanode_proto::text::{
+    STREAM_WINDOW_BYTES, TOOL_OUTPUT_HEAD_BYTES, TOOL_OUTPUT_TAIL_BYTES, char_len, cut_to_bytes, tail_bytes,
+};
 use serde_json::Value;
 
 use crate::redact::Redactor;
@@ -85,8 +87,29 @@ struct OpenTool {
     stopped: bool,
     /// Characters streamed so far (redacted).
     sent_chars: u64,
+    /// Bytes streamed so far (redacted).
+    sent_bytes: u64,
+    /// The first [`TOOL_OUTPUT_HEAD_BYTES`] of what was streamed.
+    head: String,
     /// The last [`STREAM_WINDOW_BYTES`] of what was streamed.
     window: String,
+}
+
+impl OpenTool {
+    /// What was streamed, as an event carries a tool's output: within the
+    /// cap, the head and tail of the whole when it was longer.
+    fn streamed_output(&self) -> ToolOutput {
+        if self.sent_bytes == self.window.len() as u64 {
+            // The window still holds all of it.
+            return ToolOutput::from_full(&self.window);
+        }
+        let tail = tail_bytes(&self.window, TOOL_OUTPUT_TAIL_BYTES);
+        ToolOutput {
+            text: format!("{}{tail}", self.head),
+            truncated: true,
+            total_bytes: self.sent_bytes,
+        }
+    }
 }
 
 /// The items of the open turn.
@@ -218,6 +241,8 @@ impl Items {
             raw: String::new(),
             stopped: false,
             sent_chars: 0,
+            sent_bytes: 0,
+            head: String::new(),
             window: String::new(),
         };
         let item = open.item(&id);
@@ -257,6 +282,13 @@ impl Items {
         };
         open.raw = partial;
         open.sent_chars += char_len(&text) as u64;
+        // The head grows only while it is all that was streamed, so that it
+        // stays one piece when a cut falls inside a character.
+        if open.head.len() as u64 == open.sent_bytes {
+            let room = TOOL_OUTPUT_HEAD_BYTES - open.head.len();
+            open.head.push_str(cut_to_bytes(&text, room));
+        }
+        open.sent_bytes += text.len() as u64;
         open.window.push_str(&text);
         if open.window.len() > 2 * STREAM_WINDOW_BYTES {
             open.window = tail_bytes(&open.window, STREAM_WINDOW_BYTES).to_owned();
@@ -303,12 +335,7 @@ impl Items {
         let mut out = self.message_end();
         for (id, mut open) in std::mem::take(&mut self.tools) {
             open.call.status = ToolStatus::Error;
-            let streamed = std::mem::take(&mut open.window);
-            open.call.output = Some(ToolOutput {
-                total_bytes: streamed.len() as u64,
-                text: streamed,
-                truncated: false,
-            });
+            open.call.output = Some(open.streamed_output());
             open.call.duration_ms = Some(open.started_at.elapsed().as_millis() as u64);
             out.push(Out::Event(EventData::ItemCompleted(ItemEvent {
                 item: open.item(&id),
@@ -625,5 +652,64 @@ mod tests {
         let repair = &items.repair()[0];
         assert_eq!(repair.text.len(), STREAM_WINDOW_BYTES);
         assert_eq!(repair.offset as usize + repair.text.len(), acc.len());
+    }
+
+    /// The output `close_all` gives a tool that streamed `chunks`.
+    fn closed_output(chunks: &[String]) -> Value {
+        let r = Redactor::default();
+        let mut items = Items::default();
+        items.tool_start(
+            &json!({"toolCallId": "t4", "toolName": "bash", "args": {"command": "x"}}),
+            &r,
+        );
+        let mut acc = String::new();
+        for chunk in chunks {
+            acc.push_str(chunk);
+            items.tool_update(
+                &json!({"toolCallId": "t4", "partialResult": {"content": [{"type": "text", "text": acc}]}}),
+                &r,
+            );
+        }
+        let out = items.close_all();
+        let Out::Event(EventData::ItemCompleted(done)) = &out[0] else {
+            panic!()
+        };
+        serde_json::to_value(&done.item).unwrap()["output"].clone()
+    }
+
+    #[test]
+    fn close_all_keeps_the_output_cap_and_the_real_total() {
+        // Short: all of it.
+        let v = closed_output(&["ab".into(), "cd".into()]);
+        assert_eq!(v, json!({"text": "abcd", "truncated": false, "total_bytes": 4}));
+
+        // Within the window but over the cap: head and tail, as tool_end
+        // would give them.
+        let whole: String = (0..40_000).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        let chunks: Vec<String> = whole
+            .as_bytes()
+            .chunks(1000)
+            .map(|c| String::from_utf8(c.to_vec()).unwrap())
+            .collect();
+        let v = closed_output(&chunks);
+        assert_eq!(v, serde_json::to_value(ToolOutput::from_full(&whole)).unwrap(),);
+
+        // Far past the window, with characters of several bytes cut at the
+        // head's end: the head is one piece and the total is real.
+        let mut chunks = vec!["h".repeat(TOOL_OUTPUT_HEAD_BYTES - 1), "日本".into(), "x".into()];
+        chunks.extend((0..100).map(|i| format!("{i:04}").repeat(500)));
+        let whole: String = chunks.concat();
+        let v = closed_output(&chunks);
+        let text = v["text"].as_str().unwrap();
+        assert_eq!(v["truncated"], true);
+        assert_eq!(v["total_bytes"], whole.len() as u64);
+        assert!(text.len() <= TOOL_OUTPUT_HEAD_BYTES + TOOL_OUTPUT_TAIL_BYTES);
+        let head = "h".repeat(TOOL_OUTPUT_HEAD_BYTES - 1);
+        assert!(text.starts_with(&head));
+        assert!(
+            !text[head.len()..].starts_with('x'),
+            "the head skipped a character"
+        );
+        assert!(text.ends_with(tail_bytes(&whole, TOOL_OUTPUT_TAIL_BYTES)));
     }
 }
