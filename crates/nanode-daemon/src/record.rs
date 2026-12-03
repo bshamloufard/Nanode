@@ -39,6 +39,9 @@ pub const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const FRAME_RATE: u32 = 10;
 /// The largest frame recorded; a larger display is scaled down.
 const MAX_FRAME: (u32, u32) = (1280, 800);
+/// A recording's media type, named in `artifact.begin` and sent with the
+/// upload.
+const MIME: &str = "video/mp4";
 /// The title when the agent gives none.
 const DEFAULT_TITLE: &str = "Screen recording";
 /// The longest title kept.
@@ -398,17 +401,27 @@ impl Job {
         } else {
             self.started.elapsed().as_millis() as u64
         };
-        let begin = DaemonCall::ArtifactBegin(ArtifactBegin {
+        let begin = ArtifactBegin {
             kind: ArtifactKind::Video,
             title: title.to_owned(),
-            mime: "video/mp4".to_owned(),
+            mime: MIME.to_owned(),
             bytes,
             duration_ms: Some(duration_ms),
-        });
-        let begun: ArtifactBeginResult = serde_json::from_value(self.ask(begin).await?)
-            .map_err(|e| format!("a malformed artifact.begin result: {e}"))?;
-        crate::capsule::transfer::upload(&self.config.http, begun.put_url.expose(), &self.path, bytes)
-            .await?;
+        };
+        // The upload sends the media type the begin named: it is signed into
+        // the upload URL.
+        let mime = begin.mime.clone();
+        let begun: ArtifactBeginResult =
+            serde_json::from_value(self.ask(DaemonCall::ArtifactBegin(begin)).await?)
+                .map_err(|e| format!("a malformed artifact.begin result: {e}"))?;
+        crate::capsule::transfer::upload_as(
+            &self.config.http,
+            begun.put_url.expose(),
+            &self.path,
+            bytes,
+            Some(&mime),
+        )
+        .await?;
         self.ask(DaemonCall::ArtifactCommit(ArtifactCommit {
             artifact_id: begun.artifact_id,
         }))

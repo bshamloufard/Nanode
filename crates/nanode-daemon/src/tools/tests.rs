@@ -247,6 +247,11 @@ async fn upload(
     if length != Some(begun.bytes) || body.len() as u64 != begun.bytes {
         return StatusCode::FORBIDDEN;
     }
+    // So is the media type named in `artifact.begin`.
+    let mime = headers.get("content-type").and_then(|v| v.to_str().ok());
+    if mime != Some(begun.mime.as_str()) {
+        return StatusCode::FORBIDDEN;
+    }
     a.puts += 1;
     a.uploaded.insert(id, body.to_vec());
     StatusCode::OK

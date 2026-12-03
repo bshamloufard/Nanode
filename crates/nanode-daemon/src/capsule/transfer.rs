@@ -1,6 +1,7 @@
 //! Moving blobs to and from storage through signed URLs. A URL is opaque:
 //! the daemon PUTs or GETs exactly the URL it was given, with no headers of
-//! its own beyond the body's length, and never builds one.
+//! its own beyond the body's length (and, for an artifact, the media type
+//! signed into the URL), and never builds one.
 
 use std::path::Path;
 use std::time::Duration;
@@ -67,6 +68,18 @@ fn retryable(status: reqwest::StatusCode) -> bool {
 /// PUTs a file to `url`, streamed, retrying a failure up to [`RETRIES`]
 /// times.
 pub async fn upload(client: &reqwest::Client, url: &str, file: &Path, bytes: u64) -> Result<(), String> {
+    upload_as(client, url, file, bytes, None).await
+}
+
+/// [`upload`] with a `Content-Type`, sent exactly as given: an artifact's
+/// upload URL has its media type signed in.
+pub async fn upload_as(
+    client: &reqwest::Client,
+    url: &str,
+    file: &Path,
+    bytes: u64,
+    content_type: Option<&str>,
+) -> Result<(), String> {
     let mut last = String::new();
     for attempt in 0..=RETRIES {
         if attempt > 0 {
@@ -76,9 +89,11 @@ pub async fn upload(client: &reqwest::Client, url: &str, file: &Path, bytes: u64
             Ok(f) => reqwest::Body::from(f),
             Err(e) => return Err(format!("opening {}: {e}", file.display())),
         };
-        let sent = client
-            .put(url)
-            .header(reqwest::header::CONTENT_LENGTH, bytes)
+        let mut put = client.put(url).header(reqwest::header::CONTENT_LENGTH, bytes);
+        if let Some(content_type) = content_type {
+            put = put.header(reqwest::header::CONTENT_TYPE, content_type);
+        }
+        let sent = put
             .body(body)
             .timeout(TRANSFER_TIMEOUT)
             .send()
