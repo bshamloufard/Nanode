@@ -657,7 +657,7 @@ mod tests {
 
     #[test]
     fn other_tools_send_an_update_only_when_it_extends_and_tokens_are_redacted() {
-        let mut r = Redactor::default();
+        let r = Redactor::default();
         r.add("git_token", "nanode-dummy-git-7");
         let mut items = Items::default();
         items.tool_start(
