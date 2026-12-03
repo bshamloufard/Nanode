@@ -270,9 +270,31 @@ pub struct StubState {
     /// What `list` reports as a machine's creation time; none when absent.
     pub created_at: HashMap<String, DateTime<Utc>>,
     next_id: u32,
+    /// `create` fails with `Capacity` for a key that contains any of these.
+    pub capacity_keys: Vec<String>,
+    /// `resume` fails with `Capacity` while set.
+    pub resume_capacity: bool,
+    /// The `retry_after` of the scripted `Transient` failures.
+    pub transient_retry_after: Option<Duration>,
+    /// Machines running: made or resumed, and not paused or destroyed since.
+    pub running: std::collections::BTreeSet<String>,
+    /// `create` calls not yet answered.
+    pub creating: usize,
+    /// The most machines running plus creates unanswered at any moment
+    /// since the start or [`StubState::reset_high_water`].
+    pub high_water: usize,
 }
 
 impl StubState {
+    fn note_high_water(&mut self) {
+        self.high_water = self.high_water.max(self.running.len() + self.creating);
+    }
+
+    /// Start the high-water mark again from what runs now.
+    pub fn reset_high_water(&mut self) {
+        self.high_water = self.running.len() + self.creating;
+    }
+
     /// Put a machine there that no create made, as a leak would.
     pub fn plant(&mut self, id: &str, labels: BTreeMap<String, String>, created_at: Option<DateTime<Utc>>) {
         self.live.insert(id.to_owned(), labels);
@@ -348,14 +370,21 @@ impl SandboxProvider for StubProvider {
     }
 
     async fn create(&self, spec: &SandboxSpec) -> Result<SandboxRef, ProviderError> {
-        self.with(|s| *s.create_calls.entry(spec.key.clone()).or_default() += 1);
+        self.with(|s| {
+            *s.create_calls.entry(spec.key.clone()).or_default() += 1;
+            s.creating += 1;
+            s.note_high_water();
+        });
         let _held = self.create_gate.lock().await;
         let mut s = self.state.lock().unwrap();
+        s.creating -= 1;
         if s.transient > 0 {
             s.transient -= 1;
-            return Err(ProviderError::Transient { retry_after: None });
+            return Err(ProviderError::Transient {
+                retry_after: s.transient_retry_after,
+            });
         }
-        if s.capacity {
+        if s.capacity || s.capacity_keys.iter().any(|k| spec.key.contains(k.as_str())) {
             return Err(ProviderError::Capacity);
         }
         if s.fatal {
@@ -375,6 +404,8 @@ impl SandboxProvider for StubProvider {
                 id
             }
         };
+        s.running.insert(id.clone());
+        s.note_high_water();
         Ok(SandboxRef {
             provider: "stub".to_owned(),
             id,
@@ -410,6 +441,7 @@ impl SandboxProvider for StubProvider {
             return Err(ProviderError::NotFound);
         }
         s.paused.push(sandbox.id.clone());
+        s.running.remove(&sandbox.id);
         Ok(PauseKind::Memory)
     }
 
@@ -425,8 +457,13 @@ impl SandboxProvider for StubProvider {
             if s.resume_fails {
                 return Err(ProviderError::fatal("scripted resume failure"));
             }
+            if s.resume_capacity {
+                return Err(ProviderError::Capacity);
+            }
             s.resumed.push(sandbox.id.clone());
             s.boots.push(boot.clone());
+            s.running.insert(sandbox.id.clone());
+            s.note_high_water();
         }
         self.booted.notify_waiters();
         Ok(ResumeOutcome::Restarted)
@@ -437,6 +474,7 @@ impl SandboxProvider for StubProvider {
         if s.live.remove(&sandbox.id).is_some() {
             s.destroyed.push(sandbox.id.clone());
         }
+        s.running.remove(&sandbox.id);
         Ok(())
     }
 

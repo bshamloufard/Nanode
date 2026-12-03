@@ -532,6 +532,10 @@ async fn patch_settings(
     // A user who never chose a model keeps following the server default.
     let model = patch.default_model.as_deref().or(row.default_model.as_deref());
     let row = core.store.put_settings(user, &settings, model).await?;
+    if patch.max_active_threads.is_some() {
+        // A raised cap starts queued threads at once.
+        core.slot_freed(user);
+    }
     Ok(Json(row.to_api(&core.config.anthropic.default_model)))
 }
 
