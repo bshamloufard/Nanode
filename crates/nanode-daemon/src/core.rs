@@ -2100,13 +2100,12 @@ impl Core {
             redactor: self.redactor.clone(),
             file_cap,
             total_cap,
-            thread_repo: config.repo.as_ref().map(|r| {
-                (
-                    gitsetup::repo_dir(Path::new(""), r)
-                        .to_string_lossy()
-                        .into_owned(),
-                    r.base_branch.clone(),
-                )
+            thread_repo: config.repo.as_ref().map(|r| capsule::ThreadRepo {
+                path: gitsetup::repo_dir(Path::new(""), r)
+                    .to_string_lossy()
+                    .into_owned(),
+                base_branch: r.base_branch.clone(),
+                remote: gitsetup::remote_url(r),
             }),
             base_dir: PathBuf::from(capsule::recipe::BASE_DIR),
         })

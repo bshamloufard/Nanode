@@ -59,11 +59,21 @@ pub struct Ctx {
     pub redactor: Redactor,
     pub file_cap: u64,
     pub total_cap: u64,
-    /// The thread's repository (its directory in the workspace) and base
-    /// branch.
-    pub thread_repo: Option<(String, Option<String>)>,
+    /// The thread's own repository.
+    pub thread_repo: Option<ThreadRepo>,
     /// The image's base lists ([`recipe::BASE_DIR`] except in tests).
     pub base_dir: PathBuf,
+}
+
+/// The thread's own repository (`welcome.config.repo`).
+#[derive(Clone, Debug)]
+pub struct ThreadRepo {
+    /// Its directory in the workspace.
+    pub path: String,
+    pub base_branch: Option<String>,
+    /// Its canonical remote: the only remote a fresh machine is known to
+    /// reach (through the git proxy), so the only one a restore clones.
+    pub remote: String,
 }
 
 impl Ctx {
@@ -253,12 +263,12 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
     let mut repos = Vec::new();
     let mut bundles = Vec::new();
     for path in &paths {
-        let base = ctx
-            .thread_repo
-            .as_ref()
-            .filter(|(p, _)| p == path)
-            .and_then(|(_, b)| b.as_deref());
-        let c = git::capture(&ctx.git, &ctx.workspace, path, base)
+        let own = ctx.thread_repo.as_ref();
+        let base = own
+            .filter(|t| t.path == *path)
+            .and_then(|t| t.base_branch.as_deref());
+        let reachable = own.map(|t| t.remote.as_str());
+        let c = git::capture(&ctx.git, &ctx.workspace, path, reachable, base)
             .await
             .map_err(|e| format!("capturing {path}: {e}"))?;
         let key = c.bundle_key();

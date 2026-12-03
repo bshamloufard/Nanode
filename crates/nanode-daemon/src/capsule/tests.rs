@@ -200,7 +200,13 @@ impl World {
             redactor: Redactor::default(),
             file_cap: 1000,
             total_cap: 3000,
-            thread_repo: Some(("web".into(), Some("main".into()))),
+            // `web`, cloned from `remote.git` (an absolute path), stands
+            // for the thread's own repository.
+            thread_repo: Some(ThreadRepo {
+                path: "web".into(),
+                base_branch: Some("main".into()),
+                remote: root.join("remote.git").to_string_lossy().into_owned(),
+            }),
             base_dir: root.join("base"),
         };
         Self { _tmp: tmp, root, ctx }
@@ -344,7 +350,9 @@ fn build_main_world(world: &World) {
          printf '#!/bin/sh\\n' > run.sh; printf 'd\\n' > d.txt; printf 'e\\n' > e.txt; printf 'f\\n' > f.txt; \
          printf '*.log\\n' > .gitignore; ln -s a.txt link; git add -A; git commit -qm base; git push -q origin main",
     );
-    world.sh("ws", "git clone -q ../remote.git web");
+    // By its absolute path, which is then the URL `origin` records.
+    let remote = world.root.join("remote.git");
+    world.sh("ws", &format!("git clone -q {} web", remote.display()));
     world.sh(
         "ws/web",
         "git checkout -q -b feature; printf 'more\\n' >> a.txt; git commit -qam 'feature work'; \
@@ -745,4 +753,86 @@ async fn a_restore_after_an_unfinished_one_clears_what_it_left() {
     assert!(!there.ctx.sessions_dir.join("other.jsonl").exists());
     assert_eq!(std::fs::read_to_string(&there.ctx.notes).expect("notes"), "notes");
     assert!(own.is_file(), "the daemon's directory is not touched");
+}
+
+#[tokio::test]
+async fn a_repository_whose_remote_is_out_of_reach_comes_back_from_its_bundle() {
+    let cloud = Cloud::start().await;
+    let world = World::new();
+    build_main_world(&world);
+    // A clone of another repository, which a fresh machine cannot reach.
+    world.sh(".", "git clone -q --bare seed other.git");
+    let other = world.root.join("other.git").to_string_lossy().into_owned();
+    world.sh("ws", &format!("git clone -q {other} fork"));
+    world.sh(
+        "ws/fork",
+        "git checkout -q -b work; printf 'x\\n' >> a.txt; git commit -qam x; printf 'y\\n' >> b.txt",
+    );
+
+    let (written, _) = world.write(Last::default(), &cloud).await;
+    assert!(written.is_ok(), "{written:?}");
+    let manifest = cloud.last_manifest();
+    let by_path: BTreeMap<&str, &RepoPart> = manifest.repos.iter().map(|r| (r.path.as_str(), r)).collect();
+    assert!(
+        by_path["web"].base_commit.is_some(),
+        "the thread's own remote is a base"
+    );
+    let fork = by_path["fork"];
+    assert_eq!(fork.remote.as_deref(), Some(other.as_str()));
+    assert_eq!((&fork.base_commit, &fork.base_branch), (&None, &None));
+
+    // The other repository is gone by the time of the restore.
+    std::fs::rename(world.root.join("other.git"), world.root.join("other-gone.git")).expect("rename");
+    let there = World::new();
+    there.restore_from(&cloud).await.expect("restore");
+    assert_eq!(snap(&there, "fork", &[]), snap(&world, "fork", &[]));
+    assert_eq!(there.sh("ws/fork", "git config remote.origin.url").trim(), other);
+
+    // The thread's own remote out of reach at capture: no base, so the
+    // restore does not depend on it; its clone then fails too, and the
+    // bundle is enough.
+    std::fs::rename(world.root.join("remote.git"), world.root.join("remote-gone.git")).expect("rename");
+    std::fs::write(world.ws().join("web/a.txt"), "changed\n").expect("write");
+    let (written, _) = world.write(Last::default(), &cloud).await;
+    assert!(written.is_ok(), "{written:?}");
+    let manifest = cloud.last_manifest();
+    let web = manifest.repos.iter().find(|r| r.path == "web").expect("web");
+    assert_eq!((&web.base_commit, &web.base_branch), (&None, &None));
+    let mut there = World::new();
+    // The same thread, so the restore tries the clone first.
+    there.ctx.thread_repo = world.ctx.thread_repo.clone();
+    there.restore_from(&cloud).await.expect("restore");
+    let left_out = [".env", "key.pem", "big.bin", "t4.bin", "debug.log"];
+    assert_eq!(snap(&there, "web", &[]), snap(&world, "web", &left_out));
+    assert_eq!(
+        there.sh("ws/web", "git config remote.origin.url"),
+        world.sh("ws/web", "git config remote.origin.url")
+    );
+}
+
+#[test]
+fn remotes_compare_by_repository() {
+    for (a, b) in [
+        ("https://github.com/acme/web.git", "https://github.com/acme/web"),
+        ("git@github.com:Acme/Web.git", "https://github.com/acme/web.git"),
+        (
+            "ssh://git@github.com/acme/web.git",
+            "https://github.com/acme/web/",
+        ),
+    ] {
+        assert!(git::same_remote(a, b), "{a} {b}");
+    }
+    for (a, b) in [
+        (
+            "https://github.com/acme/web.git",
+            "https://github.com/acme/api.git",
+        ),
+        (
+            "https://github.com/acme/web.git",
+            "https://gitlab.com/acme/web.git",
+        ),
+        ("/srv/web.git", "https://github.com/acme/web.git"),
+    ] {
+        assert!(!git::same_remote(a, b), "{a} {b}");
+    }
 }

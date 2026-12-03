@@ -156,7 +156,8 @@ async fn restore_in(
             wip_index_commit: repo.wip_index_commit.clone(),
             wip_worktree_commit: repo.wip_worktree_commit.clone(),
         };
-        let repo_dir = git::restore(&ctx.git, &ctx.workspace, &to, &file(&repo.bundle.blob))
+        let reachable = ctx.thread_repo.as_ref().map(|t| t.remote.as_str());
+        let repo_dir = git::restore(&ctx.git, &ctx.workspace, &to, &file(&repo.bundle.blob), reachable)
             .await
             .map_err(|e| format!("restoring {}: {e}", repo.path))?;
         for w in &repo.warnings {
