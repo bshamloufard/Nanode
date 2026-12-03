@@ -184,8 +184,12 @@ pub struct Captured {
     pub warnings: Vec<RepoWarning>,
     /// Ignored files, stashes, other branches, submodules, LFS objects.
     pub omitted: Vec<Omitted>,
-    /// What `git ls-files --others --exclude-standard` lists.
+    /// What `git ls-files --others --exclude-standard` lists, but for
+    /// directories.
     pub untracked: Vec<String>,
+    /// The directories it lists: repositories inside this one, relative to
+    /// the workspace.
+    pub nested: Vec<String>,
     /// The repository's git directory (absolute).
     pub git_dir: PathBuf,
 }
@@ -204,14 +208,36 @@ impl Captured {
     }
 }
 
+/// Whether two remote URLs name the same repository: the same after the
+/// GitHub SSH forms are read as HTTPS, and a trailing `/` and `.git` are
+/// dropped, in any letter case.
+pub fn same_remote(a: &str, b: &str) -> bool {
+    fn norm(url: &str) -> String {
+        let url = url.trim();
+        let url = url
+            .strip_prefix("git@github.com:")
+            .or_else(|| url.strip_prefix("ssh://git@github.com/"))
+            .map_or_else(|| url.to_owned(), |rest| format!("https://github.com/{rest}"));
+        let url = url.trim_end_matches('/');
+        url.strip_suffix(".git").unwrap_or(url).to_ascii_lowercase()
+    }
+    norm(a) == norm(b)
+}
+
 /// Captures the repository at `workspace/path` (Writing step 1.1 to 1.4):
 /// nothing in the user's index, working tree, HEAD, branches or stash
 /// changes. `default_base` is the thread's base branch, for its own
 /// repository.
+///
+/// A capsule depends on a remote only when a fresh machine can reach it:
+/// `reachable` is that remote (the thread's own). For any other `origin`,
+/// or when the base branch cannot be fetched now, `base_commit` is left
+/// out, so the bundle holds the whole history.
 pub async fn capture(
     git: &Git,
     workspace: &Path,
     path: &str,
+    reachable: Option<&str>,
     default_base: Option<&str>,
 ) -> Result<Captured, String> {
     let dir = workspace.join(path);
@@ -236,7 +262,12 @@ pub async fn capture(
         .ok()
         .filter(|r| !r.is_empty());
 
-    if c.remote.is_some() {
+    let can_clone = c
+        .remote
+        .as_deref()
+        .zip(reachable)
+        .is_some_and(|(remote, reachable)| same_remote(remote, reachable));
+    if can_clone {
         let base = match default_base {
             Some(base) => Some(base.to_owned()),
             None => git
@@ -249,10 +280,10 @@ pub async fn capture(
                 .and_then(|b| b.strip_prefix("origin/").map(str::to_owned)),
         };
         if let Some(base) = base.filter(|b| valid_branch(b)) {
-            // The remote-tracking ref is updated; when the fetch fails the
-            // one already there is used.
+            // The remote-tracking ref is updated. When the fetch fails, the
+            // restore could not count on the base either: no base.
             let refspec = format!("+refs/heads/{base}:refs/remotes/origin/{base}");
-            let _ = git
+            let fetched = git
                 .run(
                     &dir,
                     &[
@@ -267,7 +298,9 @@ pub async fn capture(
                     Some(FETCH_TIMEOUT),
                 )
                 .await;
-            if let Some(head) = &c.head_commit {
+            if let Some(head) = &c.head_commit
+                && fetched.ok
+            {
                 let tracking = format!("refs/remotes/origin/{base}");
                 if let Ok(mb) = git.text(&dir, &["merge-base", head, &tracking]).await
                     && !mb.is_empty()
@@ -277,13 +310,15 @@ pub async fn capture(
                 }
             }
         }
-        if let (Some(branch), Some(head)) = (&c.branch, &c.head_commit) {
-            let tracking = format!("refs/remotes/origin/{branch}");
-            c.pushed = git
-                .text(&dir, &["rev-parse", "--verify", "--quiet", &tracking])
-                .await
-                .is_ok_and(|t| t == *head);
-        }
+    }
+    if c.remote.is_some()
+        && let (Some(branch), Some(head)) = (&c.branch, &c.head_commit)
+    {
+        let tracking = format!("refs/remotes/origin/{branch}");
+        c.pushed = git
+            .text(&dir, &["rev-parse", "--verify", "--quiet", &tracking])
+            .await
+            .is_ok_and(|t| t == *head);
     }
 
     // The date of both commits: the committer date of the head, so an
@@ -325,6 +360,16 @@ pub async fn capture(
         }
         let with_copy = [("GIT_INDEX_FILE", copy_str.as_str())];
         let index_tree = git.text_env(&dir, &["write-tree"], &with_copy).await;
+        // Files marked assume-unchanged are looked at too. Its exit status
+        // only says some files need updating, which `add` does next.
+        let _ = git
+            .run(
+                &dir,
+                &["update-index", "-q", "--really-refresh"],
+                &with_copy,
+                None,
+            )
+            .await;
         git.text_env(&dir, &["add", "--update", "--", "."], &with_copy)
             .await?;
         let worktree_tree = git.text_env(&dir, &["write-tree"], &with_copy).await?;
@@ -453,13 +498,61 @@ pub async fn capture(
     if !ran.ok {
         return Err(format!("listing untracked files: {}", first_line(&ran.stderr)));
     }
-    c.untracked = ran
-        .stdout
-        .split(|b| *b == 0)
-        .filter(|p| !p.is_empty() && !p.ends_with(b"/"))
-        .filter_map(|p| std::str::from_utf8(p).ok().map(str::to_owned))
-        .collect();
+    // Git lists a directory holding a repository of its own as `dir/`.
+    for entry in ran.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        match entry.strip_suffix(b"/") {
+            Some(nested) => c.nested.push(prefix(&String::from_utf8_lossy(nested))),
+            None => match std::str::from_utf8(entry) {
+                Ok(name) => c.untracked.push(name.to_owned()),
+                Err(_) => c.omitted.push(omitted(
+                    prefix(&String::from_utf8_lossy(entry)),
+                    OmittedReason::NotCaptured,
+                    Some("its name is not UTF-8".to_owned()),
+                )),
+            },
+        }
+    }
     Ok(c)
+}
+
+/// What a repository tracks at or under `rel`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tracked {
+    Nothing,
+    /// A submodule at `rel` itself.
+    Submodule,
+    /// Files.
+    Files,
+}
+
+/// What the repository at `workspace/path` tracks at or under `rel` (a
+/// path inside it), for a repository found at `rel`: a submodule's
+/// checkout is not captured, nor one whose files the outer one tracks.
+pub async fn tracked_under(git: &Git, workspace: &Path, path: &str, rel: &str) -> Result<Tracked, String> {
+    let spec = format!(":(literal){rel}");
+    let ran = git
+        .run(
+            &workspace.join(path),
+            &["ls-files", "--stage", "-z", "--", &spec],
+            &[],
+            None,
+        )
+        .await;
+    if !ran.ok {
+        return Err(format!("listing {rel} in {path}: {}", first_line(&ran.stderr)));
+    }
+    let mut tracked = Tracked::Nothing;
+    for entry in ran.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let entry = String::from_utf8_lossy(entry);
+        if let Some((meta, p)) = entry.split_once('\t')
+            && meta.starts_with("160000 ")
+            && p == rel
+        {
+            return Ok(Tracked::Submodule);
+        }
+        tracked = Tracked::Files;
+    }
+    Ok(tracked)
 }
 
 /// A work-in-progress commit (Writing step 1.4).
@@ -589,63 +682,94 @@ pub fn check(r: &ToRestore) -> Result<(), String> {
 
 /// Rebuilds a repository (Restoring step 2.1 to 2.6) from its bundle, a
 /// file of root's.
+///
+/// Only a remote this machine can reach is cloned: one the bundle depends
+/// on (`base_commit` set), or `reachable` (the thread's own). Any other
+/// repository, and one whose clone fails while its bundle is complete, is
+/// made with `git init`, given its remote's URL back, and taken whole
+/// from the bundle.
 pub async fn restore(
     git: &Git,
     workspace: &Path,
     r: &ToRestore,
     bundle_file: &Path,
+    reachable: Option<&str>,
 ) -> Result<PathBuf, String> {
     check(r)?;
     let dir = workspace.join(&r.path);
-    match &r.remote {
-        Some(remote) => {
+    let clone_from = r.remote.as_deref().filter(|remote| {
+        r.base_commit.is_some() || reachable.is_some_and(|reachable| same_remote(remote, reachable))
+    });
+    let mut cloned = false;
+    if let Some(remote) = clone_from {
+        let ran = git
+            .run(
+                workspace,
+                &["clone", "--quiet", "--no-checkout", "--", remote, &r.path],
+                &[],
+                Some(RESTORE_NET_TIMEOUT),
+            )
+            .await;
+        if ran.ok {
+            cloned = true;
+        } else if r.base_commit.is_some() {
+            return Err(format!("cloning {remote}: {}", first_line(&ran.stderr)));
+        } else {
+            tracing::warn!(
+                path = %r.path,
+                error = %first_line(&ran.stderr),
+                "the clone failed; the repository is taken from its bundle alone"
+            );
+            // A clone stopped by its timeout may have left files.
+            git.op(
+                Op::Clear {
+                    dir: dir.clone(),
+                    keep: Vec::new(),
+                },
+                Input::None,
+                Output::Bytes(0),
+            )
+            .await?;
+        }
+    }
+    if cloned {
+        if let Some(base) = &r.base_commit
+            && !git
+                .run(
+                    &dir,
+                    &["cat-file", "-e", &format!("{base}^{{commit}}")],
+                    &[],
+                    None,
+                )
+                .await
+                .ok
+        {
             let ran = git
                 .run(
-                    workspace,
-                    &["clone", "--quiet", "--no-checkout", "--", remote, &r.path],
+                    &dir,
+                    &[
+                        "fetch",
+                        "--quiet",
+                        "--no-tags",
+                        "--no-write-fetch-head",
+                        "origin",
+                        base,
+                    ],
                     &[],
                     Some(RESTORE_NET_TIMEOUT),
                 )
                 .await;
             if !ran.ok {
-                return Err(format!("cloning {remote}: {}", first_line(&ran.stderr)));
-            }
-            if let Some(base) = &r.base_commit
-                && !git
-                    .run(
-                        &dir,
-                        &["cat-file", "-e", &format!("{base}^{{commit}}")],
-                        &[],
-                        None,
-                    )
-                    .await
-                    .ok
-            {
-                let ran = git
-                    .run(
-                        &dir,
-                        &[
-                            "fetch",
-                            "--quiet",
-                            "--no-tags",
-                            "--no-write-fetch-head",
-                            "origin",
-                            base,
-                        ],
-                        &[],
-                        Some(RESTORE_NET_TIMEOUT),
-                    )
-                    .await;
-                if !ran.ok {
-                    return Err(format!(
-                        "fetching the base commit {base}: {}",
-                        first_line(&ran.stderr)
-                    ));
-                }
+                return Err(format!(
+                    "fetching the base commit {base}: {}",
+                    first_line(&ran.stderr)
+                ));
             }
         }
-        None => {
-            git.text(workspace, &["init", "--quiet", "--", &r.path]).await?;
+    } else {
+        git.text(workspace, &["init", "--quiet", "--", &r.path]).await?;
+        if let Some(remote) = &r.remote {
+            git.text(&dir, &["remote", "add", "--", "origin", remote]).await?;
         }
     }
     let git_dir = PathBuf::from(git.text(&dir, &["rev-parse", "--absolute-git-dir"]).await?);

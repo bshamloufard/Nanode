@@ -10,6 +10,8 @@ pub struct Schedule<W> {
     running: Option<Vec<W>>,
     /// The next write, asked for and not started, with its waiters.
     pending: Option<Vec<W>>,
+    /// The next write must not be skipped: a `repair` asked for it.
+    pending_repair: bool,
 }
 
 impl<W> Default for Schedule<W> {
@@ -17,29 +19,29 @@ impl<W> Default for Schedule<W> {
         Self {
             running: None,
             pending: None,
+            pending_repair: false,
         }
     }
 }
 
 impl<W> Schedule<W> {
-    /// Asks for a write. It joins the next one to start.
-    pub fn ask(&mut self, waiter: Option<W>) {
+    /// Asks for a write. It joins the next one to start, which then never
+    /// skips when `repair` is set.
+    pub fn ask(&mut self, waiter: Option<W>, repair: bool) {
         self.pending.get_or_insert_with(Vec::new).extend(waiter);
+        self.pending_repair |= repair;
     }
 
-    /// Starts the next write when none runs and one was asked for. `true`:
-    /// the caller starts it now.
-    pub fn next(&mut self) -> bool {
+    /// Starts the next write when none runs and one was asked for.
+    /// `Some(repair)`: the caller starts it now, and must not skip it when
+    /// `repair` is set.
+    pub fn next(&mut self) -> Option<bool> {
         if self.running.is_some() {
-            return false;
+            return None;
         }
-        match self.pending.take() {
-            Some(waiters) => {
-                self.running = Some(waiters);
-                true
-            }
-            None => false,
-        }
+        let waiters = self.pending.take()?;
+        self.running = Some(waiters);
+        Some(std::mem::take(&mut self.pending_repair))
     }
 
     /// The running write ended. Returns its waiters, to answer.
@@ -76,27 +78,42 @@ mod tests {
     #[test]
     fn asks_during_a_write_become_one_more_write() {
         let mut s: Schedule<&str> = Schedule::default();
-        s.ask(None);
-        assert!(s.next(), "an idle writer starts at once");
+        s.ask(None, false);
+        assert_eq!(s.next(), Some(false), "an idle writer starts at once");
         // Two asks while it runs, one of them a capsule.write.
-        s.ask(Some("req-1"));
-        s.ask(None);
-        assert!(!s.next(), "nothing starts beside a running write");
+        s.ask(Some("req-1"), false);
+        s.ask(None, false);
+        assert_eq!(s.next(), None, "nothing starts beside a running write");
         assert!(s.finished().is_empty(), "nobody waited for the first write");
-        assert!(s.next(), "one more write");
-        assert!(!s.next());
+        assert_eq!(s.next(), Some(false), "one more write");
+        assert_eq!(s.next(), None);
         assert_eq!(s.finished(), ["req-1"]);
-        assert!(!s.next(), "and no other");
+        assert_eq!(s.next(), None, "and no other");
     }
 
     #[test]
     fn a_write_asked_while_idle_keeps_its_waiter() {
         let mut s: Schedule<u32> = Schedule::default();
-        s.ask(Some(7));
+        s.ask(Some(7), false);
         assert!(s.is_pending());
-        assert!(s.next());
+        assert_eq!(s.next(), Some(false));
         assert!(s.is_running());
         assert_eq!(s.finished(), [7]);
         assert!(!s.is_running());
+    }
+
+    #[test]
+    fn a_repair_joined_to_a_pending_write_makes_it_a_repair() {
+        let mut s: Schedule<u32> = Schedule::default();
+        s.ask(None, false);
+        assert_eq!(s.next(), Some(false));
+        s.ask(Some(1), false);
+        s.ask(Some(2), true);
+        s.ask(None, false);
+        s.finished();
+        assert_eq!(s.next(), Some(true), "the next write never skips");
+        assert_eq!(s.finished(), [1, 2]);
+        s.ask(None, false);
+        assert_eq!(s.next(), Some(false), "and the one after may again");
     }
 }

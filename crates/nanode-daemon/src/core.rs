@@ -15,9 +15,10 @@ use chrono::Utc;
 use nanode_proto::capsule::EnvPart;
 use nanode_proto::codes;
 use nanode_proto::daemon::{
-    Abort, ApprovalCancel, ApprovalRequest, ApprovalRequestResult, ApprovalResolution, CapsuleWriteResult,
-    ControlCall, ControlRequest, ControlToDaemon, DaemonCall, DaemonConfig, DaemonEvent, DaemonRequest,
-    DaemonToControl, HarnessStatus, InputKind, PrOpen, PrOpenResult, Response, Restore, RestoreDone, Welcome,
+    Abort, ApprovalCancel, ApprovalRequest, ApprovalRequestResult, ApprovalResolution, CapsuleWriteReason,
+    CapsuleWriteResult, ControlCall, ControlRequest, ControlToDaemon, DaemonCall, DaemonConfig, DaemonEvent,
+    DaemonRequest, DaemonToControl, HarnessStatus, InputKind, PrOpen, PrOpenResult, Response, Restore,
+    RestoreDone, Welcome,
 };
 use nanode_proto::events::{
     ContextCompacted, EventData, InputCancelled, InputConsumed, Notice, NoticeLevel,
@@ -636,6 +637,9 @@ impl Core {
         if let Some(abort) = &welcome.abort {
             self.on_abort(abort);
         }
+        // The control plane offers a restore on every welcome until it has
+        // its `restore.done`. One this daemon is running is ignored; the
+        // result of one it finished is sent again (below).
         let asks_restore = welcome.restore.is_some();
         if let Some(restore) = welcome.restore {
             let n = restore.manifest.n.unwrap_or(0);
@@ -730,7 +734,7 @@ impl Core {
                         ErrorInfo::new(codes::INTERNAL, "no capsule can be written now"),
                     )
                 } else {
-                    self.ask_write(Some(req.id));
+                    self.ask_write(Some(req.id), w.reason == CapsuleWriteReason::Repair);
                     return;
                 }
             }
@@ -1016,7 +1020,16 @@ impl Core {
         let internal = self.internal_tx.clone();
         let base_env = self.base_env();
         let restore = match (self.pending_restore.take(), self.capsule_ctx()) {
-            (Some(restore), Some(ctx)) => Some((restore, ctx, self.http.clone())),
+            (Some(restore), Some(ctx)) => {
+                // A restore an earlier daemon started and did not finish
+                // left files behind. This one is recorded before it writes
+                // anything.
+                let clear = self.mark.restoring_n().is_some();
+                if let Err(e) = self.mark.begin_restore(restore.manifest.n.unwrap_or(0)) {
+                    tracing::error!(error = %e, "cannot write state.json");
+                }
+                Some((restore, ctx, self.http.clone(), clear))
+            }
             _ => None,
         };
         self.restoring = restore.is_some();
@@ -1544,7 +1557,7 @@ impl Core {
         }
         // The end of every turn writes a capsule.
         self.changes += 1;
-        self.ask_write(None);
+        self.ask_write(None, false);
     }
 
     fn on_pi_exit(&mut self, how: &str) {
@@ -1595,7 +1608,7 @@ impl Core {
         }
         // A turn the crash ended is a turn's end too.
         self.changes += 1;
-        self.ask_write(None);
+        self.ask_write(None, false);
 
         let now = Instant::now();
         self.crashes.push_back(now);
@@ -2070,6 +2083,7 @@ impl Core {
         let thread_id = self.thread_id?;
         let config = self.config.as_ref()?;
         let (file_cap, total_cap) = capsule::caps(&config.limits);
+        let (blob_cap, capsule_cap) = capsule::quota_caps(&config.limits);
         let mut env = self.base_env();
         env.extend(gitsetup::git_env(&self.settings.git_config()));
         Some(capsule::Ctx {
@@ -2087,22 +2101,23 @@ impl Core {
             redactor: self.redactor.clone(),
             file_cap,
             total_cap,
-            thread_repo: config.repo.as_ref().map(|r| {
-                (
-                    gitsetup::repo_dir(Path::new(""), r)
-                        .to_string_lossy()
-                        .into_owned(),
-                    r.base_branch.clone(),
-                )
+            blob_cap,
+            capsule_cap,
+            thread_repo: config.repo.as_ref().map(|r| capsule::ThreadRepo {
+                path: gitsetup::repo_dir(Path::new(""), r)
+                    .to_string_lossy()
+                    .into_owned(),
+                base_branch: r.base_branch.clone(),
+                remote: gitsetup::remote_url(r),
             }),
             base_dir: PathBuf::from(capsule::recipe::BASE_DIR),
         })
     }
 
     /// Asks for a capsule write; `request` is a `capsule.write` to answer
-    /// when it ends.
-    fn ask_write(&mut self, request: Option<u64>) {
-        self.capsules.ask(request.map(|id| (self.conn_gen, id)));
+    /// when it ends, `repair` one that must not be skipped.
+    fn ask_write(&mut self, request: Option<u64>, repair: bool) {
+        self.capsules.ask(request.map(|id| (self.conn_gen, id)), repair);
         self.maybe_write();
     }
 
@@ -2115,9 +2130,9 @@ impl Core {
         let Some(ctx) = self.capsule_ctx() else {
             return;
         };
-        if !self.capsules.next() {
+        let Some(repair) = self.capsules.next() else {
             return;
-        }
+        };
         let last = self.capsule_last.take().unwrap_or_default();
         let marks = capsule::Marks {
             at_seq: self.acked_seq,
@@ -2132,9 +2147,9 @@ impl Core {
         };
         let client = self.http.clone();
         let internal = self.internal_tx.clone();
-        tracing::info!("writing a capsule");
+        tracing::info!(repair, "writing a capsule");
         tokio::spawn(async move {
-            let (result, last) = capsule::write(&ctx, &marks, last, &caller, &client).await;
+            let (result, last) = capsule::write(&ctx, &marks, last, repair, &caller, &client).await;
             let _ = internal.send(Internal::CapsuleWritten { result, last });
         });
     }
@@ -2291,10 +2306,18 @@ impl Core {
             ));
         }
         match self.mark.record_step(command) {
-            Ok(added) => {
+            Ok(Some(added)) => {
                 self.changes += 1;
                 Ok(json!({ "recorded": true, "new": added }))
             }
+            Ok(None) => Err(ErrorInfo::new(
+                codes::QUOTA_EXCEEDED,
+                format!(
+                    "at most {} set-up steps ({} KiB in all) are kept; put several commands in one step",
+                    crate::state::MAX_STEPS,
+                    crate::state::MAX_STEP_BYTES / 1024
+                ),
+            )),
             Err(e) => Err(ErrorInfo::new(
                 codes::INTERNAL,
                 format!("cannot save the step: {e}"),
@@ -2346,7 +2369,7 @@ impl Core {
             && !self.capsules.is_running()
             && !self.capsules.is_pending()
         {
-            self.ask_write(None);
+            self.ask_write(None, false);
         }
         let offline = self
             .disconnected_since
@@ -2563,7 +2586,7 @@ async fn setup(
     forwarder: std::net::SocketAddr,
     base_env: Vec<(String, String)>,
     problems: &mpsc::UnboundedSender<Internal>,
-    restore: Option<(Restore, capsule::Ctx, reqwest::Client)>,
+    restore: Option<(Restore, capsule::Ctx, reqwest::Client, bool)>,
 ) -> (PathBuf, Option<RestoreOutcome>) {
     let report = |message: String| {
         tracing::error!(%message, "set-up");
@@ -2618,7 +2641,7 @@ async fn setup(
         report(format!("writing Pi's configuration: {e:#}"));
     }
 
-    if let Some((restore, ctx, client)) = restore {
+    if let Some((restore, ctx, client, clear)) = restore {
         // The repositories come from the capsule, not from a clone. Pi
         // starts in the thread's repository when the capsule had it.
         let repo_dir = config
@@ -2634,7 +2657,7 @@ async fn setup(
         };
         let manifest = &restore.manifest;
         tracing::info!(n = ?manifest.n, "restoring a capsule");
-        let result = capsule::restore::restore(&ctx, manifest, &restore.blobs, &pi_cwd, &client).await;
+        let result = capsule::restore::restore(&ctx, manifest, &restore.blobs, &pi_cwd, &client, clear).await;
         let outcome = RestoreOutcome {
             n: manifest.n.unwrap_or(0),
             last_input_seq: manifest.last_input_seq,

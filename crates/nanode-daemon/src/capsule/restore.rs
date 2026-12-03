@@ -36,12 +36,17 @@ fn download_dir(ctx: &Ctx) -> PathBuf {
 /// Restores `manifest` into the workspace. `pi_cwd` is the directory Pi
 /// will start in: the session header's `cwd` is set to it. `Err` is a
 /// failure of steps 1 to 4 (`restore.done` with `ok: false`).
+///
+/// `clear` is set when an earlier restore in this machine started and did
+/// not finish: what it left in the workspace, the session directory and
+/// the notes is removed first, so this one starts as on a fresh machine.
 pub async fn restore(
     ctx: &Ctx,
     manifest: &Manifest,
     urls: &BTreeMap<BlobRef, Secret>,
     pi_cwd: impl Fn() -> PathBuf,
     client: &reqwest::Client,
+    clear: bool,
 ) -> Result<Restored, String> {
     if !manifest.schema_is_known() {
         return Err(format!(
@@ -53,12 +58,45 @@ pub async fn restore(
         return Err("the manifest is of another thread".to_owned());
     }
     super::ensure_dirs(ctx).map_err(|e| format!("preparing {}: {e}", ctx.dir().display()))?;
+    if clear {
+        clear_leftovers(ctx).await?;
+    }
     let dir = download_dir(ctx);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir(&dir).map_err(|e| format!("preparing {}: {e}", dir.display()))?;
     let result = restore_in(ctx, manifest, urls, &dir, pi_cwd, client).await;
     let _ = std::fs::remove_dir_all(&dir);
     result
+}
+
+/// Removes, as the agent user, what an unfinished restore wrote: the
+/// workspace's contents (never the daemon's own directory, should it lie
+/// inside), the session directory's, and the notes.
+async fn clear_leftovers(ctx: &Ctx) -> Result<(), String> {
+    tracing::warn!("an earlier restore did not finish; clearing what it left");
+    let op = |op: Op, input: Input| agentop::run(&ctx.git.runner, &ctx.git.exe, op, input, Output::Bytes(0));
+    for dir in [&ctx.workspace, &ctx.sessions_dir] {
+        op(
+            Op::Clear {
+                dir: dir.clone(),
+                keep: vec![ctx.home.clone()],
+            },
+            Input::None,
+        )
+        .await
+        .map_err(|e| format!("clearing {}: {e:#}", dir.display()))?;
+    }
+    op(
+        Op::Write {
+            path: ctx.notes.clone(),
+            mode: 0o600,
+            in_place: true,
+        },
+        Input::Bytes(Vec::new()),
+    )
+    .await
+    .map_err(|e| format!("clearing the notes: {e:#}"))?;
+    Ok(())
 }
 
 async fn restore_in(
@@ -106,9 +144,11 @@ async fn restore_in(
     let op = |op: Op, input: Input| agentop::run(&ctx.git.runner, &ctx.git.exe, op, input, Output::Bytes(0));
     let mut restored = Restored::default();
 
-    // 2. The repositories.
+    // 2. The repositories, each before those inside it.
     let mut warnings = Vec::new();
-    for repo in &manifest.repos {
+    let mut repos: Vec<_> = manifest.repos.iter().collect();
+    repos.sort_by(|a, b| a.path.cmp(&b.path));
+    for repo in repos {
         let to = git::ToRestore {
             path: repo.path.clone(),
             remote: repo.remote.clone(),
@@ -118,7 +158,8 @@ async fn restore_in(
             wip_index_commit: repo.wip_index_commit.clone(),
             wip_worktree_commit: repo.wip_worktree_commit.clone(),
         };
-        let repo_dir = git::restore(&ctx.git, &ctx.workspace, &to, &file(&repo.bundle.blob))
+        let reachable = ctx.thread_repo.as_ref().map(|t| t.remote.as_str());
+        let repo_dir = git::restore(&ctx.git, &ctx.workspace, &to, &file(&repo.bundle.blob), reachable)
             .await
             .map_err(|e| format!("restoring {}: {e}", repo.path))?;
         for w in &repo.warnings {
@@ -188,6 +229,13 @@ async fn restore_in(
 
     if let Some(script) = &manifest.env.setup_script {
         restored.setup_script = std::fs::read(file(&script.blob)).ok();
+    }
+    // What the writer had to leave out whole is said, not only listed.
+    for o in &manifest.omitted {
+        if matches!(o.reason, OmittedReason::NotCaptured | OmittedReason::NestedRepo) {
+            let why = o.detail.as_deref().unwrap_or(o.reason.as_str());
+            warnings.push(format!("{}: not in the capsule: {why}", o.path));
+        }
     }
     restored.warnings = warnings;
     restored.secret_files = manifest

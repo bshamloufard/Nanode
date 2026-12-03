@@ -200,7 +200,15 @@ impl World {
             redactor: Redactor::default(),
             file_cap: 1000,
             total_cap: 3000,
-            thread_repo: Some(("web".into(), Some("main".into()))),
+            blob_cap: super::DEFAULT_BLOB_CAP,
+            capsule_cap: super::DEFAULT_CAPSULE_CAP,
+            // `web`, cloned from `remote.git` (an absolute path), stands
+            // for the thread's own repository.
+            thread_repo: Some(ThreadRepo {
+                path: "web".into(),
+                base_branch: Some("main".into()),
+                remote: root.join("remote.git").to_string_lossy().into_owned(),
+            }),
             base_dir: root.join("base"),
         };
         Self { _tmp: tmp, root, ctx }
@@ -230,16 +238,33 @@ impl World {
     }
 
     async fn write(&self, last: Last, cloud: &Cloud) -> (Result<Written, String>, Last) {
+        self.write_as(last, cloud, false).await
+    }
+
+    async fn write_as(&self, last: Last, cloud: &Cloud, repair: bool) -> (Result<Written, String>, Last) {
         let marks = Marks {
             at_seq: 40,
             last_input_seq: 12,
             consumed_input_seqs: vec![14],
             steps: vec!["echo step".into()],
         };
-        write(&self.ctx, &marks, last, &cloud.caller, &transfer::client()).await
+        write(
+            &self.ctx,
+            &marks,
+            last,
+            repair,
+            &cloud.caller,
+            &transfer::client(),
+        )
+        .await
     }
 
     async fn restore_from(&self, cloud: &Cloud) -> Result<restore::Restored, String> {
+        self.restore_cleared(cloud, false).await
+    }
+
+    /// A restore; with `clear`, over an earlier one that did not finish.
+    async fn restore_cleared(&self, cloud: &Cloud, clear: bool) -> Result<restore::Restored, String> {
         let manifest = cloud.last_manifest();
         let ws = self.ws();
         restore::restore(
@@ -248,6 +273,7 @@ impl World {
             &cloud.urls(),
             move || ws.clone(),
             &transfer::client(),
+            clear,
         )
         .await
     }
@@ -326,7 +352,9 @@ fn build_main_world(world: &World) {
          printf '#!/bin/sh\\n' > run.sh; printf 'd\\n' > d.txt; printf 'e\\n' > e.txt; printf 'f\\n' > f.txt; \
          printf '*.log\\n' > .gitignore; ln -s a.txt link; git add -A; git commit -qm base; git push -q origin main",
     );
-    world.sh("ws", "git clone -q ../remote.git web");
+    // By its absolute path, which is then the URL `origin` records.
+    let remote = world.root.join("remote.git");
+    world.sh("ws", &format!("git clone -q {} web", remote.display()));
     world.sh(
         "ws/web",
         "git checkout -q -b feature; printf 'more\\n' >> a.txt; git commit -qam 'feature work'; \
@@ -538,6 +566,17 @@ async fn empty_repositories_conflicts_and_submodules_round_trip() {
         "{:?}",
         manifest.omitted
     );
+    // A submodule's checkout is not a repository of its own in the capsule.
+    let paths: Vec<&str> = manifest.repos.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths, ["empty", "merge", "sup"]);
+    assert!(
+        !manifest
+            .omitted
+            .iter()
+            .any(|o| o.reason == OmittedReason::NestedRepo),
+        "{:?}",
+        manifest.omitted
+    );
 
     let there = World::new();
     let restored = there.restore_from(&cloud).await.expect("restore");
@@ -635,4 +674,432 @@ async fn a_bad_or_truncated_blob_fails_the_restore() {
     let there = World::new();
     let err = there.restore_from(&cloud).await.expect_err("truncated");
     assert!(err.contains("bytes"), "{err}");
+}
+
+#[tokio::test]
+async fn a_repair_write_never_skips_and_uploads_what_storage_lacks() {
+    let cloud = Cloud::start().await;
+    let world = World::new();
+    world.sh(
+        "ws",
+        "mkdir web; cd web; git init -q; printf 'a\\n' > a.txt; git add a.txt; git commit -qm a; \
+         printf 'b\\n' >> a.txt; cd ..; printf 'loose' > l.txt",
+    );
+    let (written, last) = world.write(Last::default(), &cloud).await;
+    assert!(
+        matches!(written, Ok(Written::Committed { n: 1, .. })),
+        "{written:?}"
+    );
+    let first = cloud.last_manifest();
+    let loose = first.loose_files.as_ref().expect("loose").blob.clone();
+    let bundle = first.repos[0].bundle.blob.clone();
+    // Verification found both blobs bad: storage forgot them, and the
+    // bundle kept for reuse was damaged on disk meanwhile.
+    {
+        let mut s = cloud.store.lock().expect("lock");
+        s.blobs.remove(loose.digest().as_str());
+        s.blobs.remove(bundle.digest().as_str());
+    }
+    let kept = world.ctx.keep_dir().join(bundle.digest().as_str());
+    std::fs::write(&kept, b"not a bundle").expect("write");
+
+    // Nothing changed: an ordinary write skips.
+    let (skipped, last) = world.write(last, &cloud).await;
+    assert_eq!(skipped, Ok(Written::Skipped { n: Some(1) }));
+    // A repair does not.
+    let (repaired, last) = world.write_as(last, &cloud, true).await;
+    assert!(
+        matches!(repaired, Ok(Written::Committed { n: 2, uploaded }) if uploaded >= 2),
+        "{repaired:?}"
+    );
+    let second = cloud.last_manifest();
+    assert_eq!(second.loose_files, first.loose_files);
+    assert!(
+        cloud
+            .store
+            .lock()
+            .expect("lock")
+            .blobs
+            .contains_key(second.repos[0].bundle.blob.digest().as_str())
+    );
+    let there = World::new();
+    there
+        .restore_from(&cloud)
+        .await
+        .expect("the repaired capsule restores");
+    assert_eq!(snap(&there, "web", &[]), snap(&world, "web", &[]));
+    // And the next ordinary write skips again.
+    let (again, _) = world.write(last, &cloud).await;
+    assert_eq!(again, Ok(Written::Skipped { n: Some(2) }));
+}
+
+#[tokio::test]
+async fn a_restore_after_an_unfinished_one_clears_what_it_left() {
+    let cloud = Cloud::start().await;
+    let world = World::new();
+    build_main_world(&world);
+    std::fs::write(&world.ctx.notes, "notes").expect("notes");
+    let (written, _) = world.write(Last::default(), &cloud).await;
+    assert!(written.is_ok(), "{written:?}");
+
+    // An earlier restore got this far, and more was written meanwhile.
+    let there = World::new();
+    there.restore_from(&cloud).await.expect("restore");
+    std::fs::write(there.ws().join("web/stray.txt"), "stray").expect("write");
+    std::fs::write(there.ctx.sessions_dir.join("other.jsonl"), "{}\n").expect("write");
+    std::fs::write(&there.ctx.notes, "half written").expect("write");
+    ensure_dirs(&there.ctx).expect("dirs");
+    let own = there.ctx.dir().join("kept");
+    std::fs::write(&own, "the daemon's own").expect("write");
+
+    // Restoring over it as it is fails.
+    let err = there.restore_from(&cloud).await.expect_err("not empty");
+    assert!(err.contains("already exists"), "{err}");
+    // Cleared first, it works and matches a fresh restore.
+    there.restore_cleared(&cloud, true).await.expect("restore");
+    let fresh = World::new();
+    fresh.restore_from(&cloud).await.expect("restore");
+    for repo in ["web", "tools/api"] {
+        assert_eq!(snap(&there, repo, &[]), snap(&fresh, repo, &[]), "{repo}");
+    }
+    assert!(!there.ws().join("web/stray.txt").exists());
+    assert!(!there.ctx.sessions_dir.join("other.jsonl").exists());
+    assert_eq!(std::fs::read_to_string(&there.ctx.notes).expect("notes"), "notes");
+    assert!(own.is_file(), "the daemon's directory is not touched");
+}
+
+#[tokio::test]
+async fn a_repository_whose_remote_is_out_of_reach_comes_back_from_its_bundle() {
+    let cloud = Cloud::start().await;
+    let world = World::new();
+    build_main_world(&world);
+    // A clone of another repository, which a fresh machine cannot reach.
+    world.sh(".", "git clone -q --bare seed other.git");
+    let other = world.root.join("other.git").to_string_lossy().into_owned();
+    world.sh("ws", &format!("git clone -q {other} fork"));
+    world.sh(
+        "ws/fork",
+        "git checkout -q -b work; printf 'x\\n' >> a.txt; git commit -qam x; printf 'y\\n' >> b.txt",
+    );
+
+    let (written, _) = world.write(Last::default(), &cloud).await;
+    assert!(written.is_ok(), "{written:?}");
+    let manifest = cloud.last_manifest();
+    let by_path: BTreeMap<&str, &RepoPart> = manifest.repos.iter().map(|r| (r.path.as_str(), r)).collect();
+    assert!(
+        by_path["web"].base_commit.is_some(),
+        "the thread's own remote is a base"
+    );
+    let fork = by_path["fork"];
+    assert_eq!(fork.remote.as_deref(), Some(other.as_str()));
+    assert_eq!((&fork.base_commit, &fork.base_branch), (&None, &None));
+
+    // The other repository is gone by the time of the restore.
+    std::fs::rename(world.root.join("other.git"), world.root.join("other-gone.git")).expect("rename");
+    let there = World::new();
+    there.restore_from(&cloud).await.expect("restore");
+    assert_eq!(snap(&there, "fork", &[]), snap(&world, "fork", &[]));
+    assert_eq!(there.sh("ws/fork", "git config remote.origin.url").trim(), other);
+
+    // The thread's own remote out of reach at capture: no base, so the
+    // restore does not depend on it; its clone then fails too, and the
+    // bundle is enough.
+    std::fs::rename(world.root.join("remote.git"), world.root.join("remote-gone.git")).expect("rename");
+    std::fs::write(world.ws().join("web/a.txt"), "changed\n").expect("write");
+    let (written, _) = world.write(Last::default(), &cloud).await;
+    assert!(written.is_ok(), "{written:?}");
+    let manifest = cloud.last_manifest();
+    let web = manifest.repos.iter().find(|r| r.path == "web").expect("web");
+    assert_eq!((&web.base_commit, &web.base_branch), (&None, &None));
+    let mut there = World::new();
+    // The same thread, so the restore tries the clone first.
+    there.ctx.thread_repo = world.ctx.thread_repo.clone();
+    there.restore_from(&cloud).await.expect("restore");
+    let left_out = [".env", "key.pem", "big.bin", "t4.bin", "debug.log"];
+    assert_eq!(snap(&there, "web", &[]), snap(&world, "web", &left_out));
+    assert_eq!(
+        there.sh("ws/web", "git config remote.origin.url"),
+        world.sh("ws/web", "git config remote.origin.url")
+    );
+}
+
+#[test]
+fn remotes_compare_by_repository() {
+    for (a, b) in [
+        ("https://github.com/acme/web.git", "https://github.com/acme/web"),
+        ("git@github.com:Acme/Web.git", "https://github.com/acme/web.git"),
+        (
+            "ssh://git@github.com/acme/web.git",
+            "https://github.com/acme/web/",
+        ),
+    ] {
+        assert!(git::same_remote(a, b), "{a} {b}");
+    }
+    for (a, b) in [
+        (
+            "https://github.com/acme/web.git",
+            "https://github.com/acme/api.git",
+        ),
+        (
+            "https://github.com/acme/web.git",
+            "https://gitlab.com/acme/web.git",
+        ),
+        ("/srv/web.git", "https://github.com/acme/web.git"),
+    ] {
+        assert!(!git::same_remote(a, b), "{a} {b}");
+    }
+}
+
+#[tokio::test]
+async fn repositories_inside_repositories_are_captured_or_listed() {
+    let cloud = Cloud::start().await;
+    let world = World::new();
+    world.sh("ws", "mkdir top");
+    world.sh(
+        "ws/top",
+        "git init -q; printf 'a\\n' > a.txt; printf 'vendor/\\n' > .gitignore; mkdir tr; \
+         printf 't\\n' > tr/t.txt; git add -A; git commit -qm top; printf 'more\\n' >> a.txt",
+    );
+    // A sub-project: its own commits, staged and unstaged work, an
+    // untracked file.
+    world.sh(
+        "ws/top",
+        "mkdir inner; cd inner; git init -q; printf 'x\\n' > x.txt; git add x.txt; git commit -qm x; \
+         printf 'staged\\n' >> x.txt; git add x.txt; printf 'unstaged\\n' >> x.txt; printf 'u\\n' > u.txt",
+    );
+    // A cloned dependency in a directory the outer one ignores.
+    world.sh(
+        "ws/top",
+        "mkdir -p vendor/lib; cd vendor/lib; git init -q; printf 'y\\n' > y.txt; git add y.txt; \
+         git commit -qm y; printf 'local\\n' >> y.txt",
+    );
+    // The outer one tracks files in this one: git itself mixes the two.
+    world.sh("ws/top/tr", "git init -q; printf 'u\\n' > u.txt");
+    // In a cache directory, never searched, and not ignored.
+    world.sh(
+        "ws/top",
+        "mkdir -p node_modules/dep; cd node_modules/dep; git init -q; printf 'd\\n' > d.js; \
+         git add d.js; git commit -qm d",
+    );
+
+    let (written, _) = world.write(Last::default(), &cloud).await;
+    assert!(written.is_ok(), "{written:?}");
+    let manifest = cloud.last_manifest();
+    let paths: Vec<&str> = manifest.repos.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths, ["top", "top/inner", "top/vendor/lib"]);
+    let nested: BTreeSet<&str> = manifest
+        .omitted
+        .iter()
+        .filter(|o| o.reason == OmittedReason::NestedRepo)
+        .map(|o| o.path.as_str())
+        .collect();
+    assert_eq!(
+        nested,
+        BTreeSet::from(["top/tr", "top/node_modules/dep"]),
+        "{:?}",
+        manifest.omitted
+    );
+    // The outer repository's untracked files hold nothing of the inner ones.
+    let top_untracked = manifest.repos[0].untracked.as_ref().expect("untracked");
+    assert_eq!(top_untracked.files, 1, "tr/u.txt only");
+
+    let there = World::new();
+    there.restore_from(&cloud).await.expect("restore");
+    for repo in ["top/inner", "top/vendor/lib"] {
+        assert_eq!(snap(&there, repo, &[]), snap(&world, repo, &[]), "{repo}");
+    }
+    let (a, b) = (snap(&there, "top", &[]), snap(&world, "top", &[]));
+    assert_eq!(
+        (&a.head, &a.branch, &a.diff, &a.cached),
+        (&b.head, &b.branch, &b.diff, &b.cached)
+    );
+    assert_eq!(
+        std::fs::read_to_string(there.ws().join("top/tr/u.txt")).expect("read"),
+        "u\n"
+    );
+    assert!(!there.ws().join("top/node_modules").exists());
+}
+
+#[tokio::test]
+async fn an_edit_git_is_told_to_overlook_is_still_captured() {
+    let cloud = Cloud::start().await;
+    let world = World::new();
+    world.sh("ws", "mkdir solo");
+    world.sh(
+        "ws/solo",
+        "git init -q; printf 'a\\n' > a.txt; printf 'b\\n' > b.txt; git add -A; git commit -qm one; \
+         git update-index --assume-unchanged a.txt; printf 'edited\\n' > a.txt; \
+         printf 'b2\\n' > b.txt; git add b.txt; git update-index --assume-unchanged b.txt; \
+         printf 'b3\\n' > b.txt",
+    );
+    assert_eq!(
+        world.sh("ws/solo", "git diff --name-only"),
+        "",
+        "git overlooks both"
+    );
+
+    let (written, _) = world.write(Last::default(), &cloud).await;
+    assert!(written.is_ok(), "{written:?}");
+    let there = World::new();
+    there.restore_from(&cloud).await.expect("restore");
+    let read = |f: &str| std::fs::read_to_string(there.ws().join("solo").join(f)).expect("read");
+    assert_eq!(read("a.txt"), "edited\n");
+    assert_eq!(read("b.txt"), "b3\n");
+    assert_eq!(there.sh("ws/solo", "git show :b.txt"), "b2\n");
+}
+
+#[tokio::test]
+async fn an_edit_in_the_same_instant_as_the_index_is_captured() {
+    let cloud = Cloud::start().await;
+    let world = World::new();
+    world.sh("ws", "mkdir racy");
+    // The staging, the index and the next edit all carry one time, as
+    // when they fall in one clock tick. With ctime not trusted, only the
+    // index's own time tells git to look at the content.
+    world.sh(
+        "ws/racy",
+        "git init -q; git config core.trustctime false; printf 'b1\\n' > b.txt; git add b.txt; \
+         git commit -qm one; printf 'b2\\n' > b.txt; touch -d '2026-01-01 00:00:00' b.txt; \
+         git add b.txt; touch -d '2026-01-01 00:00:00' .git/index; printf 'b3\\n' > b.txt; \
+         touch -d '2026-01-01 00:00:00' b.txt",
+    );
+    assert_eq!(
+        world.sh("ws/racy", "git diff --name-only"),
+        "b.txt\n",
+        "git sees it"
+    );
+
+    let (written, _) = world.write(Last::default(), &cloud).await;
+    assert!(written.is_ok(), "{written:?}");
+    let there = World::new();
+    there.restore_from(&cloud).await.expect("restore");
+    assert_eq!(
+        std::fs::read_to_string(there.ws().join("racy/b.txt")).expect("read"),
+        "b3\n"
+    );
+    assert_eq!(there.sh("ws/racy", "git show :b.txt"), "b2\n");
+}
+
+#[tokio::test]
+async fn what_would_pass_a_cap_is_left_out_and_listed() {
+    let cloud = Cloud::start().await;
+    let mut world = World::new();
+    world.ctx.blob_cap = 256 * 1024;
+    world.ctx.capsule_cap = 260 * 1024;
+    // Content that does not compress, so each bundle is about its size.
+    for (repo, kib) in [("big", 400), ("mid", 150), ("lil", 120)] {
+        world.sh("ws", &format!("mkdir {repo}"));
+        world.sh(
+            &format!("ws/{repo}"),
+            &format!("git init -q; head -c {kib}K /dev/urandom > data.bin; git add -A; git commit -qm data"),
+        );
+    }
+    // More ignored files than a manifest lists.
+    world.sh(
+        "ws/lil",
+        "printf '*.log\\n' > .gitignore; for i in $(seq 1200); do : > f$i.log; done",
+    );
+    // A repository git cannot read.
+    world.sh(
+        "ws",
+        "mkdir broken; cd broken; git init -q; printf 'x\\n' > x; git add x; git commit -qm x; \
+         printf 'not an index' > .git/index",
+    );
+    // A session log over the blob cap.
+    let name = format!("2026-12-03_{THREAD}.jsonl");
+    let mut log = format!("{{\"type\":\"session\",\"version\":3,\"id\":\"{THREAD}\",\"cwd\":\"/old\"}}\n");
+    for i in 0..20_000 {
+        log.push_str(&format!("{{\"type\":\"message\",\"n\":{i}}}\n"));
+    }
+    assert!(log.len() > 300 * 1024);
+    std::fs::write(world.ctx.sessions_dir.join(&name), &log).expect("write");
+
+    let (written, _) = world.write(Last::default(), &cloud).await;
+    assert!(written.is_ok(), "{written:?}");
+    let manifest = cloud.last_manifest();
+    let paths: Vec<&str> = manifest.repos.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths, ["lil"]);
+    assert!(manifest.total_bytes <= world.ctx.capsule_cap);
+    let not_captured: BTreeMap<&str, &Omitted> = manifest
+        .omitted
+        .iter()
+        .filter(|o| o.reason == OmittedReason::NotCaptured)
+        .map(|o| (o.path.as_str(), o))
+        .collect();
+    assert_eq!(
+        not_captured.keys().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from(["big", "broken", "mid", name.as_str()]),
+        "{:?}",
+        manifest.omitted
+    );
+    assert!(
+        not_captured["big"]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("blob cap")
+    );
+    assert!(
+        not_captured["mid"]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("capsule")
+    );
+    assert_eq!(not_captured[name.as_str()].bytes, Some(log.len() as u64));
+    let last = manifest.omitted.last().expect("omitted");
+    assert_eq!(last.reason, OmittedReason::NotListed);
+    assert!(manifest.omitted.len() <= 1001);
+    let listed = manifest.omitted.len() - 1;
+    let rest: usize = last
+        .detail
+        .as_deref()
+        .and_then(|d| d.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .expect("a count");
+    assert!(listed + rest >= 1200, "{listed} + {rest}");
+
+    let there = World::new();
+    let restored = there.restore_from(&cloud).await.expect("restore");
+    for repo in ["big", "mid", "broken"] {
+        assert!(
+            restored
+                .warnings
+                .iter()
+                .any(|w| w.starts_with(&format!("{repo}: not in the capsule"))),
+            "{:?}",
+            restored.warnings
+        );
+    }
+    let session = std::fs::read_to_string(there.ctx.sessions_dir.join(&name)).expect("session");
+    assert!(session.len() < 256 * 1024 && session.ends_with('\n'));
+    assert_eq!(session.lines().nth(1), Some("{\"type\":\"message\",\"n\":0}"));
+}
+
+#[tokio::test]
+async fn a_file_whose_name_is_not_utf8_is_listed() {
+    let cloud = Cloud::start().await;
+    let world = World::new();
+    world.sh(
+        "ws",
+        "mkdir r; cd r; git init -q; : > ok.txt; : > $'bad\\xffin-repo'",
+    );
+    world.sh("ws", ": > $'bad\\xffloose'; : > fine.txt");
+    let (written, _) = world.write(Last::default(), &cloud).await;
+    assert!(written.is_ok(), "{written:?}");
+    let manifest = cloud.last_manifest();
+    let listed: BTreeSet<&str> = manifest
+        .omitted
+        .iter()
+        .filter(|o| o.reason == OmittedReason::NotCaptured)
+        .map(|o| o.path.as_str())
+        .collect();
+    assert_eq!(
+        listed,
+        BTreeSet::from(["r/bad\u{fffd}in-repo", "bad\u{fffd}loose"]),
+        "{:?}",
+        manifest.omitted
+    );
+    assert_eq!(manifest.repos[0].untracked.as_ref().map(|u| u.files), Some(1));
+    assert_eq!(manifest.loose_files.as_ref().map(|l| l.files), Some(1));
 }
