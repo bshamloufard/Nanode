@@ -119,9 +119,15 @@ pub struct Tunables {
     pub terminal_open_wait: Duration,
     /// How long `fs.read` and `git.diff` are waited for (10 seconds).
     pub workspace_timeout: Duration,
-    /// GitHub (phase 6): how long GitHub's answer to "may this user push to
+    /// GitHub (phase 6): how long GitHub's yes to "may this user push to
     /// this repository" is kept per user and repository (5 minutes).
     pub github_access_ttl: Duration,
+    /// GitHub: how long its no to the same question is kept (30 seconds),
+    /// so that someone given access soon sees it.
+    pub github_refusal_ttl: Duration,
+    /// GitHub: `GET /v1/github/install-url` calls one user may make a
+    /// minute (6).
+    pub install_urls_per_minute: usize,
     /// GitHub: how long `GET /v1/github/repos` is kept per user (1 minute).
     pub github_repos_ttl: Duration,
     /// GitHub: how long a webhook delivery's work may stay undone before
@@ -177,6 +183,8 @@ impl Default for Tunables {
             terminal_open_wait: Duration::from_secs(90),
             workspace_timeout: Duration::from_secs(10),
             github_access_ttl: Duration::from_secs(5 * 60),
+            github_refusal_ttl: Duration::from_secs(30),
+            install_urls_per_minute: 6,
             github_repos_ttl: Duration::from_secs(60),
             webhook_work_stale: Duration::from_secs(60),
         }

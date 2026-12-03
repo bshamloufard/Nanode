@@ -124,6 +124,7 @@ impl Gh {
             db,
             |t| {
                 t.github_access_ttl = ACCESS_TTL;
+                t.github_refusal_ttl = ACCESS_TTL;
                 tune(t);
             },
             move |c| {
@@ -844,6 +845,97 @@ async fn losing_push_on_github_is_refused_within_the_cache_time() {
         "{body}"
     );
     assert_eq!(gh.git_refs(&git).await, (502, "github_error".to_owned()));
+    gh.fake.shutdown().await;
+}
+
+#[tokio::test]
+async fn githubs_refusal_is_kept_for_less_time_than_an_allowance() {
+    assert_eq!(
+        nanode_control::Tunables::default().github_refusal_ttl,
+        Duration::from_secs(30)
+    );
+    let db = need_db!();
+    let refusal = Duration::from_millis(300);
+    let gh = Gh::start_with(db, |t| {
+        t.github_access_ttl = Duration::from_secs(60);
+        t.github_refusal_ttl = refusal;
+    })
+    .await;
+    // An allowance is kept: a permission taken away is not seen at once.
+    let octo = gh.octo("octo");
+    let (_, token) = gh.app.user();
+    gh.link(&token, &octo).await;
+    assert_eq!(gh.new_thread(&token, "acme", "web").await.0, 201);
+    gh.fake.set_role("acme", "web", octo.id, Some("read")).unwrap();
+    tokio::time::sleep(refusal + Duration::from_millis(100)).await;
+    assert_eq!(gh.new_thread(&token, "acme", "web").await.0, 201);
+
+    // A refusal is kept for its shorter time.
+    let other = gh.octo("hubot");
+    let (_, token) = gh.app.user();
+    gh.link(&token, &other).await;
+    gh.fake.set_role("acme", "web", other.id, Some("read")).unwrap();
+    assert_eq!(gh.new_thread(&token, "acme", "web").await.0, 400);
+    gh.fake.set_role("acme", "web", other.id, Some("write")).unwrap();
+    assert_eq!(gh.new_thread(&token, "acme", "web").await.0, 400, "kept");
+    tokio::time::sleep(refusal + Duration::from_millis(100)).await;
+    assert_eq!(gh.new_thread(&token, "acme", "web").await.0, 201);
+    gh.fake.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_taken_thread_id_is_refused_before_github_is_asked() {
+    let db = need_db!();
+    let mut gh = Gh::start(db).await;
+    let octo = gh.octo("octo");
+    let (_, owner) = gh.app.user();
+    let id = Uuid::new_v4();
+    let (s, body) = gh.app.post(&owner, "/v1/threads", json!({ "id": id })).await;
+    assert_eq!(s, 201, "{body}");
+    let (_, token) = gh.app.user();
+    gh.link(&token, &octo).await;
+    // GitHub stops answering: asking it would be 502.
+    let unused = FakeGitHub::start(FakeGitHubConfig::default()).await.unwrap();
+    std::mem::replace(&mut gh.fake, unused).shutdown().await;
+    let create = json!({ "id": id, "repo": { "provider": "github", "owner": "acme", "name": "web" } });
+    let (_, body) = gh.app.post(&token, "/v1/threads", create.clone()).await;
+    assert_eq!(body["error"]["code"], "thread_id_taken", "{body}");
+    // The owner repeating the id gets the thread, without GitHub either.
+    let (s, body) = gh.app.post(&owner, "/v1/threads", create).await;
+    assert_eq!((s, &body["id"]), (200, &json!(id)), "{body}");
+    gh.fake.shutdown().await;
+}
+
+#[tokio::test]
+async fn install_url_is_limited_per_user_and_minute() {
+    let db = need_db!();
+    let gh = Gh::start(db).await;
+    let ask = |token: String| {
+        let rb = gh
+            .browser
+            .get(gh.app.url("/v1/github/install-url"))
+            .bearer_auth(token);
+        async move {
+            let r = rb.send().await.unwrap();
+            let status = r.status().as_u16();
+            let retry = r
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+            let body: Value = r.json().await.unwrap_or(Value::Null);
+            (status, retry, body["error"]["code"].clone())
+        }
+    };
+    let (_, token) = gh.app.user();
+    for _ in 0..6 {
+        assert_eq!(ask(token.clone()).await.0, 200);
+    }
+    let (s, retry, code) = ask(token.clone()).await;
+    assert_eq!((s, code), (429, json!("rate_limited")));
+    assert!(retry.is_some_and(|r| (1..=60).contains(&r)), "{retry:?}");
+    // Per user.
+    let (_, other) = gh.app.user();
+    assert_eq!(ask(other).await.0, 200);
     gh.fake.shutdown().await;
 }
 

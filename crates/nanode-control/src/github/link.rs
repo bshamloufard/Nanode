@@ -96,13 +96,24 @@ fn callback_url(core: &Core) -> String {
     )
 }
 
-async fn install_url(State(core): State<Core>, User(user): User) -> ApiResult<Json<InstallUrl>> {
+async fn install_url(State(core): State<Core>, User(user): User) -> ApiResult<Response> {
     let Some(s) = settings(&core) else {
         return Err(ApiError::new(
             ErrorCode::Unavailable,
             "Linking GitHub is not configured on this server.",
         ));
     };
+    // Each call writes a row and starts a sign-in at GitHub.
+    if let Err(wait) = core.github_state.install_urls.admit(
+        user,
+        core.tunables.install_urls_per_minute,
+        std::time::Instant::now(),
+    ) {
+        return Ok(crate::rate::rate_limited(
+            wait,
+            "Too many install-url requests; retry after the time given.",
+        ));
+    }
     let state = random_value();
     let expires_at = Utc::now() + chrono::Duration::from_std(ATTEMPT_TTL).unwrap_or_default();
     core.store
@@ -125,7 +136,8 @@ async fn install_url(State(core): State<Core>, User(user): User) -> ApiResult<Js
         url: Secret::new(url.to_string()),
         authorize_url: Secret::new(authorize.to_string()),
         expires_at,
-    }))
+    })
+    .into_response())
 }
 
 fn urlencode(s: &str) -> String {
