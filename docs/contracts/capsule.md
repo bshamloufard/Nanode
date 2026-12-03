@@ -216,14 +216,19 @@ A capsule exists only once step 5 succeeds. A failure at any step leaves the
 previous capsule in force. The daemon skips the write when nothing changed
 since the last capsule (same commits, same part hashes, same input mark).
 
-**Validation on commit.** The control plane checks that `thread_id` is the thread of the daemon's token; that
+**Validation on commit.** The control plane checks that the daemon's
+generation is still the thread's and that the thread is `active`,
+`pausing`, or `waking` with its restore done (else `thread_not_running`,
+which `capsule.begin` checks too); that `thread_id` is the thread of the daemon's token; that
 `schema` is known; that every blob reference has the form above; and that
 every referenced blob exists in storage under this thread's prefix, taking
 its size from storage, not from the manifest, which must agree (read before
 it takes the thread's advisory lock, and checked against the sweep under
 it). It enforces the per-blob and per-capsule caps on those sizes. It never fetches a URL
-found in a manifest. A failed check is `manifest_invalid`, `blob_missing`,
-`blob_too_large` or `quota_exceeded`.
+found in a manifest. A failed check is `thread_not_running`,
+`manifest_invalid`, `blob_missing`, `blob_too_large` or `quota_exceeded`.
+A commit recorded just as the thread starts deleting takes back the
+manifest copy it stored, so no object outlives the thread.
 
 ## Restoring
 

@@ -233,6 +233,7 @@ async fn run(core: Core, mut socket: WebSocket, token: Option<Secret>) {
             core.tunables.request_rate,
             core.tunables.rate_window,
         ))),
+        capsule_gate: Arc::new(tokio::sync::Mutex::new(())),
         delta_bytes: Bucket::new(core.tunables.delta_byte_rate, core.tunables.rate_window),
         last_seen_write: None,
         last_activity: None,
@@ -299,6 +300,8 @@ struct Session {
     welcome_abort: bool,
     events: Bucket,
     requests: Arc<Mutex<Bucket>>,
+    /// One capsule request at a time on this connection.
+    capsule_gate: Arc<tokio::sync::Mutex<()>>,
     delta_bytes: Bucket,
     last_seen_write: Option<Instant>,
     last_activity: Option<chrono::DateTime<Utc>>,
@@ -541,6 +544,7 @@ impl Session {
         let ct = CapsuleThread {
             thread_id: self.thread_id,
             user_id: self.user_id,
+            generation: self.generation,
         };
         match self.core.capsules.restore_plan(ct, Some(n)).await {
             Ok(plan) => {
@@ -972,6 +976,8 @@ impl Session {
             core: self.core.clone(),
             thread_id: self.thread_id,
             user_id: self.user_id,
+            generation: self.generation,
+            capsule_gate: self.capsule_gate.clone(),
         };
         tokio::spawn(async move {
             let id = req.id;
@@ -1053,6 +1059,11 @@ struct RequestCtx {
     core: Core,
     thread_id: Uuid,
     user_id: Uuid,
+    /// The connection's generation.
+    generation: i64,
+    /// Held by the connection's capsule request in progress: a second
+    /// waits for it (one storage-bound request per daemon at a time).
+    capsule_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 fn stored_to_response(id: u64, stored: StoredResponse) -> Response {
@@ -1349,6 +1360,7 @@ impl RequestCtx {
         CapsuleThread {
             thread_id: self.thread_id,
             user_id: self.user_id,
+            generation: self.generation,
         }
     }
 
@@ -1392,6 +1404,7 @@ impl RequestCtx {
         b: nanode_proto::daemon::CapsuleBegin,
     ) -> StoreResult<StoredResponse> {
         const METHOD: &str = "capsule.begin";
+        let _one_at_a_time = self.capsule_gate.lock().await;
         match self.core.capsules.begin(self.capsule_thread(), b).await {
             Ok(result) => self.store_ok(key, METHOD, &result).await,
             Err(e) => self.capsule_failure(key, METHOD, e).await,
@@ -1404,6 +1417,7 @@ impl RequestCtx {
         c: nanode_proto::daemon::CapsuleCommit,
     ) -> StoreResult<StoredResponse> {
         const METHOD: &str = "capsule.commit";
+        let _one_at_a_time = self.capsule_gate.lock().await;
         match crate::capsule::commit_and_publish(&self.core, self.capsule_thread(), c).await {
             Ok(result) => self.store_ok(key, METHOD, &result).await,
             Err(e) => self.capsule_failure(key, METHOD, e).await,

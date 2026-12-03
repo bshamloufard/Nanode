@@ -104,6 +104,7 @@ impl Fx {
             thread: CapsuleThread {
                 thread_id: Uuid::nil(),
                 user_id: Uuid::nil(),
+                generation: 0,
             },
         };
         fx.thread = fx.new_thread().await;
@@ -119,13 +120,21 @@ impl Fx {
             .execute(&self.db.pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO threads (id, user_id, title, model) VALUES ($1, $2, 't', 'm')")
-            .bind(thread_id)
-            .bind(user_id)
-            .execute(&self.db.pool)
-            .await
-            .unwrap();
-        CapsuleThread { thread_id, user_id }
+        // A running thread at generation 0, as a daemon writing a capsule
+        // finds it.
+        sqlx::query(
+            "INSERT INTO threads (id, user_id, title, model, state) VALUES ($1, $2, 't', 'm', 'active')",
+        )
+        .bind(thread_id)
+        .bind(user_id)
+        .execute(&self.db.pool)
+        .await
+        .unwrap();
+        CapsuleThread {
+            thread_id,
+            user_id,
+            generation: 0,
+        }
     }
 
     fn key(&self, b: &Blob) -> String {
@@ -780,4 +789,68 @@ async fn no_storage_call_runs_inside_a_database_transaction() {
     })
     .await;
     assert!(fx.mem.object(&fx.key(&b)).is_none());
+}
+
+#[tokio::test]
+async fn capsule_calls_act_only_for_the_current_generation_of_a_running_thread() {
+    let db = need_db!();
+    let fx = Arc::new(Fx::new(db, CapsuleLimits::default()).await);
+    let a = blob("a");
+    fx.upload(&[&a]);
+    let set = |sql: &'static str| {
+        let fx = fx.clone();
+        async move {
+            sqlx::query(sql)
+                .bind(fx.thread.thread_id)
+                .execute(&fx.db.pool)
+                .await
+                .unwrap();
+        }
+    };
+    let refused = |e: CapsuleError| assert!(matches!(e, CapsuleError::NotRunning), "{e:?}");
+
+    // A replaced generation.
+    set("UPDATE threads SET generation = 1 WHERE id = $1").await;
+    refused(fx.caps.begin(fx.thread, begin_of(&[&a])).await.unwrap_err());
+    refused(fx.commit(&[&a]).await.unwrap_err());
+    set("UPDATE threads SET generation = 0 WHERE id = $1").await;
+
+    // Waking with a restore pending, `warm`, `deleting`: refused.
+    for sql in [
+        "UPDATE threads SET state = 'waking', restore_n = 1 WHERE id = $1",
+        "UPDATE threads SET state = 'warm', restore_n = NULL WHERE id = $1",
+        "UPDATE threads SET state = 'deleting' WHERE id = $1",
+    ] {
+        set(sql).await;
+        refused(fx.caps.begin(fx.thread, begin_of(&[&a])).await.unwrap_err());
+        refused(fx.commit(&[&a]).await.unwrap_err());
+    }
+    assert_eq!(fx.capsule_n().await, None);
+    assert!(fx.mem.keys().iter().all(|k| !k.contains("/manifests/")));
+
+    // `waking` once restored, `active` and `pausing`: accepted.
+    for (sql, n) in [
+        ("UPDATE threads SET state = 'waking' WHERE id = $1", 1),
+        ("UPDATE threads SET state = 'active' WHERE id = $1", 2),
+        ("UPDATE threads SET state = 'pausing' WHERE id = $1", 3),
+    ] {
+        set(sql).await;
+        fx.caps.begin(fx.thread, begin_of(&[&a])).await.unwrap();
+        assert_eq!(fx.commit(&[&a]).await.unwrap(), n);
+    }
+
+    // A commit still reading storage when the thread starts deleting
+    // leaves no manifest behind.
+    fx.mem.set_latency(Duration::from_millis(100));
+    let committing = {
+        let (fx, a) = (fx.clone(), a.clone());
+        tokio::spawn(async move { fx.commit(&[&a]).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    set("UPDATE threads SET state = 'deleting' WHERE id = $1").await;
+    refused(committing.await.unwrap().unwrap_err());
+    fx.mem.set_latency(Duration::ZERO);
+    let user = fx.thread.user_id;
+    let thread = fx.thread.thread_id;
+    assert!(fx.mem.object(&manifest_key(user, thread, 4)).is_none());
 }

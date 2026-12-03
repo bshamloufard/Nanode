@@ -849,6 +849,7 @@ impl Core {
             let ct = CapsuleThread {
                 thread_id,
                 user_id: thread.user_id,
+                generation: thread.generation,
             };
             let verified = match self.capsules.verify_latest(ct).await {
                 Ok(v) => v,
@@ -973,6 +974,7 @@ impl Core {
         let ct = CapsuleThread {
             thread_id,
             user_id: thread.user_id,
+            generation: thread.generation,
         };
         if let Err(e) = self.capsules.delete_all(ct).await {
             tracing::warn!(%thread_id, error = %e, "deleting the thread's objects failed; trying later");

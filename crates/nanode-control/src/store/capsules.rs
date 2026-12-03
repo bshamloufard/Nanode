@@ -48,13 +48,35 @@ pub struct CapsuleThreadRow {
     pub capsule_n: Option<i64>,
     /// Bumped by every sweep step that marks or removes blob rows.
     pub sweeps: i64,
+    /// The thread's generation.
+    pub generation: i64,
+    /// `active`, `pausing` or `waking` with no restore pending: a daemon
+    /// may write a capsule.
+    pub running: bool,
+    /// `deleting`.
+    pub deleting: bool,
 }
+
+impl CapsuleThreadRow {
+    /// Whether a daemon of `generation` may write a capsule now.
+    pub fn takes_capsules_from(&self, generation: i64) -> bool {
+        self.running && self.generation == generation
+    }
+}
+
+const THREAD_SQL: &str = "SELECT user_id, capsule_n, capsule_sweeps, generation,
+       (state IN ('active', 'pausing') OR (state = 'waking' AND restore_n IS NULL)) AS running,
+       state = 'deleting' AS deleting
+     FROM threads WHERE id = $1";
 
 fn thread_row(r: &sqlx::postgres::PgRow) -> StoreResult<CapsuleThreadRow> {
     Ok(CapsuleThreadRow {
         user_id: r.try_get("user_id")?,
         capsule_n: r.try_get("capsule_n")?,
         sweeps: r.try_get("capsule_sweeps")?,
+        generation: r.try_get("generation")?,
+        running: r.try_get("running")?,
+        deleting: r.try_get("deleting")?,
     })
 }
 
@@ -113,7 +135,7 @@ impl Store {
 
     /// The thread's owner and latest capsule, when the thread exists.
     pub async fn capsule_thread(&self, thread_id: Uuid) -> StoreResult<Option<CapsuleThreadRow>> {
-        let row = sqlx::query("SELECT user_id, capsule_n, capsule_sweeps FROM threads WHERE id = $1")
+        let row = sqlx::query(THREAD_SQL)
             .bind(thread_id)
             .fetch_optional(&self.pool)
             .await?;
@@ -198,7 +220,7 @@ fn parse_manifest(value: serde_json::Value) -> StoreResult<Manifest> {
 impl CapsuleTx {
     /// The thread, read under the lock.
     pub async fn thread(&mut self) -> StoreResult<Option<CapsuleThreadRow>> {
-        let row = sqlx::query("SELECT user_id, capsule_n, capsule_sweeps FROM threads WHERE id = $1")
+        let row = sqlx::query(THREAD_SQL)
             .bind(self.thread_id)
             .fetch_optional(&mut *self.tx)
             .await?;

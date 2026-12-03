@@ -181,7 +181,11 @@ impl Capsules for CapsuleService {
         let claims: Vec<(String, u64)> = sizes.iter().map(|(d, b)| (d.clone(), *b)).collect();
         let mut tx = self.store.capsule_tx(thread.thread_id).await?;
         match tx.thread().await? {
-            Some(row) if row.user_id == thread.user_id => {}
+            Some(row) if row.user_id == thread.user_id => {
+                if !row.takes_capsules_from(thread.generation) {
+                    return Err(CapsuleError::NotRunning);
+                }
+            }
             _ => return Err(missing_thread()),
         }
         let in_flight = tx.note_begin(&claims).await?;
@@ -240,7 +244,12 @@ impl Capsules for CapsuleService {
         let (n, manifest, recorded) = loop {
             rounds += 1;
             let before = match self.store.capsule_thread(thread.thread_id).await? {
-                Some(row) if row.user_id == thread.user_id => row.sweeps,
+                Some(row) if row.user_id == thread.user_id => {
+                    if !row.takes_capsules_from(thread.generation) {
+                        return Err(CapsuleError::NotRunning);
+                    }
+                    row.sweeps
+                }
                 _ => return Err(missing_thread()),
             };
             let stored = self.stored_sizes(thread, &manifest).await?;
@@ -254,6 +263,11 @@ impl Capsules for CapsuleService {
                 Some(row) if row.user_id == thread.user_id => row,
                 _ => return Err(missing_thread()),
             };
+            // A daemon replaced, or a thread paused, archived or being
+            // deleted since it asked, records nothing.
+            if !row.takes_capsules_from(thread.generation) {
+                return Err(CapsuleError::NotRunning);
+            }
             if row.sweeps != before {
                 drop(tx);
                 if rounds < COMMIT_ROUNDS {
@@ -296,6 +310,18 @@ impl Capsules for CapsuleService {
             .await
         {
             tracing::warn!(thread_id = %thread.thread_id, n, error = %e, "could not store the manifest's copy");
+        }
+        // A deletion that began since the record may have listed the
+        // thread's objects before that copy landed: take it back.
+        match self.store.capsule_thread(thread.thread_id).await? {
+            Some(row) if !row.deleting => {}
+            _ => {
+                let key = manifest_key(thread.user_id, thread.thread_id, n);
+                if let Err(e) = self.objects.delete(&key).await {
+                    tracing::warn!(thread_id = %thread.thread_id, n, error = %e,
+                        "could not delete the manifest of a thread being deleted");
+                }
+            }
         }
 
         for old in recorded.dropped {

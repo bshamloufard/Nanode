@@ -311,6 +311,9 @@ result of each request, or the error when it is not `internal`, per thread
 and `key` for 24 hours, and answers a repeated `key` with the stored result
 without acting again.
 
+The control plane runs one `capsule.begin` or `capsule.commit` per
+connection at a time; a second waits for the first to be answered.
+
 | `method` | `params` | `result` |
 |---|---|---|
 | `capsule.begin` | `blobs: [{sha256, bytes}]`, `sha256` being the bare digest (64 lower-case hex, no `sha256:` prefix, unlike the manifest's blob references) | `missing: [{sha256, put_url}]`. Answered from the control plane's blob records. Each `put_url` accepts one object at that blob's key, of exactly the size the daemon named: `Content-Length` is signed into it, so the upload must send that header and a body of that length. |
@@ -475,7 +478,7 @@ Per-thread limits. Defaults are configuration of the control plane.
 | `desktop_unavailable` | `res` to `desktop.*` | The image has no desktop |
 | `harness_unavailable` | `res` from the daemon | The harness is not running (three crashes in five minutes) |
 | `unauthorized` | git proxy 401 | Missing or invalid git token |
-| `thread_not_running` | model and git proxy 403 | The thread is not `waking`, `active` or `pausing` |
+| `thread_not_running` | model and git proxy 403; `res` to `capsule.begin`, `capsule.commit` | The thread is not `waking`, `active` or `pausing`. For a capsule request also: the daemon's generation is no longer the thread's, or the thread is `waking` with its restore not yet done |
 | `proxy_unauthorized` | model proxy 401 | Missing, invalid or expired proxy token |
 | `budget_exceeded` | model proxy 402 | The thread or monthly budget is spent |
 | `approval_required` | git proxy `report-status` | A push to the default branch without a matching approval |

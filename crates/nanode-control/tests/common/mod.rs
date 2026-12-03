@@ -511,6 +511,8 @@ pub struct ScriptedCapsules {
     /// `verify_latest` waits for this after counting the call: a test holds
     /// it to keep a verification in flight.
     pub verify_gate: tokio::sync::Mutex<()>,
+    /// `begin` waits for this after counting the call.
+    pub begin_gate: tokio::sync::Mutex<()>,
 }
 
 fn db_err(e: sqlx::Error) -> CapsuleError {
@@ -523,6 +525,7 @@ impl ScriptedCapsules {
             pool,
             script: Mutex::new(CapsuleScript::default()),
             verify_gate: tokio::sync::Mutex::new(()),
+            begin_gate: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -558,6 +561,7 @@ impl Capsules for ScriptedCapsules {
         _request: CapsuleBegin,
     ) -> Result<CapsuleBeginResult, CapsuleError> {
         self.count("begin");
+        drop(self.begin_gate.lock().await);
         Ok(CapsuleBeginResult { missing: Vec::new() })
     }
 

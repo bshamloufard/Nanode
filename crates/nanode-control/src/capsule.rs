@@ -21,14 +21,19 @@ use crate::store::{Committed, Store, StoreError};
 
 mod service;
 
-/// The thread a capsule call is about. Both ids come from the database row
-/// behind the caller's token, never from a daemon's message.
+/// The thread a capsule call is about. The ids and the generation come from
+/// the database row behind the caller's token, never from a daemon's
+/// message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CapsuleThread {
     /// The thread.
     pub thread_id: Uuid,
     /// Its owner, which is part of every storage key.
     pub user_id: Uuid,
+    /// The generation of the daemon that asked. `begin` and `commit` act
+    /// only while the thread is still at it, and `waking` with no restore
+    /// pending, `active` or `pausing`. The other calls ignore it.
+    pub generation: i64,
 }
 
 /// Limits and lifetimes the contracts fix. Tests shorten them.
@@ -82,6 +87,10 @@ pub enum CapsuleError {
     /// The thread has no capsule (or not the one asked for).
     #[error("no such capsule")]
     NoCapsule,
+    /// The caller's generation is no longer the thread's, or the thread is
+    /// in no state to take a capsule. Daemon code `thread_not_running`.
+    #[error("the thread is not running at this generation")]
+    NotRunning,
     /// Storage failed. Daemon code `unavailable`; retry later.
     #[error(transparent)]
     Storage(#[from] ObjectError),
@@ -99,6 +108,7 @@ impl CapsuleError {
             Self::BlobMissing(_) => codes::BLOB_MISSING,
             Self::BlobTooLarge(_) => codes::BLOB_TOO_LARGE,
             Self::QuotaExceeded => codes::QUOTA_EXCEEDED,
+            Self::NotRunning => codes::THREAD_NOT_RUNNING,
             Self::Storage(_) | Self::Store(_) => codes::UNAVAILABLE,
         }
     }

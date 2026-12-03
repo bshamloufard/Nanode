@@ -1094,3 +1094,38 @@ async fn a_message_clears_the_capsule_wake_mark() {
     app.message(&token, thread, "m-user", "hello").await;
     assert_eq!(row(&app, thread).await.woken_for, None);
 }
+
+#[tokio::test]
+async fn a_daemon_connection_runs_one_capsule_request_at_a_time() {
+    use nanode_proto::daemon::{BlobSize, CapsuleBegin, DaemonCall, DaemonRequest};
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    let (_thread, mut d, _, _) = idle_thread(&app, &token).await;
+
+    let gate = app.capsules.begin_gate.lock().await;
+    for id in [1, 2] {
+        d.send(&DaemonToControl::Req(DaemonRequest {
+            id,
+            key: format!("cap-{id}-begin"),
+            call: DaemonCall::CapsuleBegin(CapsuleBegin {
+                blobs: vec![BlobSize {
+                    sha256: nanode_proto::capsule::Sha256Hex::parse(&"a".repeat(64)).unwrap(),
+                    bytes: 1,
+                }],
+            }),
+        }))
+        .await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(app.capsules.calls("begin"), 1);
+    drop(gate);
+    let done = d
+        .drain(Duration::from_millis(500))
+        .await
+        .into_iter()
+        .filter(|m| matches!(m, ControlToDaemon::Res(r) if r.ok))
+        .count();
+    assert_eq!(done, 2);
+    assert_eq!(app.capsules.calls("begin"), 2);
+}
