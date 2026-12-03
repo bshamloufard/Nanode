@@ -14,7 +14,8 @@ use axum::response::Response;
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use nanode_proto::client::{
-    Ack, AuthOk, ClientOp, ErrorMsg, EventMsg, MAX_REPLAY_EVENTS, Ready, Resync, ServerMsg, Subscribe, close,
+    Ack, AuthOk, ClientOp, ErrorMsg, EventMsg, MAX_REPLAY_EVENTS, PresenceState, Ready, Resync, ServerMsg,
+    Subscribe, close,
 };
 use nanode_proto::common::{MessageMode, ThreadState};
 use nanode_proto::{ErrorCode, PROTOCOL_VERSION, Secret};
@@ -100,7 +101,6 @@ async fn run(core: Core, socket: WebSocket, token: Option<Secret>, device: Optio
         sink: sink.clone(),
         user_id: user.user_id,
         expires_at: user.expires_at,
-        presence_thread: None,
     };
     conn.read_loop(ws_rx, &closer, &last_pong).await;
     if closer.code().is_none() {
@@ -164,8 +164,6 @@ struct Conn {
     sink: ClientSink,
     user_id: Uuid,
     expires_at: DateTime<Utc>,
-    /// The thread on screen. Seat (phase 4): push decisions read it.
-    presence_thread: Option<Uuid>,
 }
 
 fn error_msg(e: &ApiError, reference: Option<String>) -> ServerMsg {
@@ -230,7 +228,13 @@ impl Conn {
         let core = self.core.clone();
         match op {
             ClientOp::Presence(p) => {
-                self.presence_thread = p.thread_id;
+                // Held in the hub, where the push sender reads it. A socket
+                // that never sent one is `background`.
+                let on_screen = match p.state {
+                    PresenceState::Foreground => p.thread_id,
+                    _ => None,
+                };
+                core.hub.set_presence(&self.sink, on_screen);
             }
             ClientOp::Subscribe(s) => self.subscribe(s).await,
             ClientOp::Unsubscribe(r) => core.hub.unsubscribe(r.thread_id, self.sink.id),
