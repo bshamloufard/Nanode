@@ -7,8 +7,16 @@
 //! an `await` is read again before it acts. A driver that dies between two
 //! steps leaves the thread past its deadline, and the tick drives it again
 //! from the step the database says it is at.
+//!
+//! The cap and the queue: a thread starts holding a slot only through the
+//! store's gate ([`crate::store::Store::begin_wake`]), from [`Core::wake`]
+//! or [`Core::promote`]. Every move that gives a slot back (out of
+//! `waking`, `active` or `pausing`: paused, failed, deleted, archived) and a
+//! raised `max_active_threads` call [`Core::slot_freed`], which starts the
+//! user's queue at once; the tick's last step does the same for any start
+//! that was missed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -27,8 +35,8 @@ use crate::capsule::{CapsuleThread, VerifyOutcome};
 use crate::core::Core;
 use crate::hub::DaemonCmd;
 use crate::store::{
-    Committed, DueThreads, Move, RestoreFailed, ResumeRetry, StoreResult, ThreadRow, WakeBegin, WakeStep,
-    WakeWay,
+    CapacityWait, Committed, DueThreads, Move, RestoreFailed, ResumeRetry, StoreResult, ThreadRow, WaitWhy,
+    WakeBegin, WakeStep, WakeWay,
 };
 use crate::tokens::TokenKind;
 
@@ -40,7 +48,7 @@ enum Attempt {
     /// The daemon was started (or the machine resumed); it connects on its
     /// own.
     Started,
-    /// The provider has no capacity: the thread waits in `cold`.
+    /// The provider has no capacity: the thread is queued again.
     NoCapacity,
     /// The attempt failed; another may follow.
     Failed(String),
@@ -75,35 +83,95 @@ impl Core {
         });
     }
 
-    /// Wake a `cold`, `warm` or `failed` thread: into `waking` under the
-    /// user's lock (or waiting for a slot), then create or resume its
-    /// machine. Returns when the daemon has been started, or the attempt has
-    /// ended.
+    /// Wake a `cold`, `warm` or `failed` thread: into `waking` through the
+    /// gate (or queued), then create or resume its machine. Returns when
+    /// the daemon has been started, or the attempt has ended.
     pub async fn wake(&self, thread_id: Uuid, reason: ThreadStateReason) -> StoreResult<()> {
-        let deadline = self.tunables.waking_deadline;
-        let provider = self.provider.name.clone();
-        let size = self.config.sandbox_size.clone();
-        let begin = self
-            .commit(thread_id, move |store| async move {
-                let begin = store
-                    .begin_wake(thread_id, reason, deadline, &provider, &size)
-                    .await?;
-                let committed = match &begin {
-                    WakeBegin::Woken(step) => step.committed.clone(),
-                    WakeBegin::Waiting(c) => c.clone(),
-                    _ => Committed::none(),
-                };
-                Ok((begin, committed))
-            })
-            .await?;
-        match begin {
+        match self.begin(thread_id, reason).await? {
             WakeBegin::Woken(step) => self.drive(thread_id, step).await,
-            WakeBegin::Waiting(_) => {
-                tracing::info!(%thread_id, "thread waits for a slot");
+            WakeBegin::Waiting { why, user_id, .. } => {
+                tracing::info!(%thread_id, ?why, "thread waits for a slot");
+                // `Behind`: a slot is free and an older thread should have
+                // it. At a cap: a slot given back while this thread was being
+                // queued started the queue before this thread was in it, so
+                // look again now that it is. (A slot given back later starts
+                // the queue after this commit, and finds it.)
+                if why != WaitWhy::Backoff {
+                    self.slot_freed(user_id);
+                }
                 Ok(())
             }
             WakeBegin::Awake | WakeBegin::NotNow => Ok(()),
         }
+    }
+
+    /// The gate, with what it committed published.
+    async fn begin(&self, thread_id: Uuid, reason: ThreadStateReason) -> StoreResult<WakeBegin> {
+        let deadline = self.tunables.waking_deadline;
+        let provider = self.provider.name.clone();
+        let size = self.config.sandbox_size.clone();
+        let max_sandboxes = self.config.max_sandboxes;
+        self.commit(thread_id, move |store| async move {
+            let begin = store
+                .begin_wake(thread_id, reason, deadline, (&provider, &size), max_sandboxes)
+                .await?;
+            let committed = match &begin {
+                WakeBegin::Woken(step) => step.committed.clone(),
+                WakeBegin::Waiting { committed, .. } => committed.clone(),
+                _ => Committed::none(),
+            };
+            Ok((begin, committed))
+        })
+        .await
+    }
+
+    /// A slot of `user_id` may have been given back, or their
+    /// `max_active_threads` raised: start their queue (everyone's, under the
+    /// global cap) in the background.
+    pub fn slot_freed(&self, user_id: Uuid) {
+        let core = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = core.promote(Some(user_id)).await {
+                tracing::warn!(%user_id, error = %e, "starting queued threads failed; the tick tries again");
+            }
+        });
+    }
+
+    /// Start queued threads of `user` (of every user when `None`, and
+    /// always under the global cap) in queue order, through the gate, until
+    /// it answers that no slot is left. Each started thread's machine is
+    /// made in the background.
+    pub async fn promote(&self, user: Option<Uuid>) -> StoreResult<()> {
+        let scope = if self.config.max_sandboxes > 0 { None } else { user };
+        let mut full = HashSet::new();
+        for waiter in self.store.waiting_to_start(scope).await? {
+            if full.contains(&waiter.user_id) {
+                continue;
+            }
+            let reason = if !waiter.for_input && waiter.capsule_stale {
+                ThreadStateReason::CapsuleStale
+            } else {
+                ThreadStateReason::Capacity
+            };
+            match self.begin(waiter.thread_id, reason).await? {
+                WakeBegin::Woken(step) => {
+                    tracing::info!(thread_id = %waiter.thread_id, "queued thread starts");
+                    self.drive_soon(waiter.thread_id, step);
+                }
+                WakeBegin::Waiting {
+                    why: WaitWhy::GlobalCap,
+                    ..
+                } => break,
+                WakeBegin::Waiting {
+                    why: WaitWhy::UserCap,
+                    ..
+                } => {
+                    full.insert(waiter.user_id);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn drive_soon(&self, thread_id: Uuid, step: WakeStep) {
@@ -126,17 +194,10 @@ impl Core {
             match outcome {
                 Attempt::Started | Attempt::Superseded => return Ok(()),
                 Attempt::NoCapacity => {
-                    self.destroy_sandboxes(thread_id, None).await;
-                    let generation = step.generation;
-                    self.commit(thread_id, move |store| async move {
-                        let c = store
-                            .back_to_cold(thread_id, generation, ThreadStateReason::Capacity)
-                            .await?
-                            .unwrap_or_default();
-                        Ok(((), c))
-                    })
-                    .await?;
-                    return Ok(());
+                    if step.way == WakeWay::Fresh {
+                        self.destroy_sandboxes(thread_id, None).await;
+                    }
+                    return self.no_capacity(thread_id, &step).await;
                 }
                 Attempt::ResumeFailed(detail) => {
                     tracing::warn!(%thread_id, generation = step.generation, %detail, "resume failed; the machine is kept");
@@ -177,6 +238,54 @@ impl Core {
             .await
     }
 
+    /// The provider had no machine for `step`: the thread is queued again
+    /// (a paused machine is kept), or `failed` once the allowed attempts
+    /// had that answer. The slot it gave back is not offered to the queue
+    /// now: the provider has just said it has no machine, and a thread
+    /// started into that answer spends one of its attempts. The tick, or
+    /// the next slot given back, starts the queue again.
+    async fn no_capacity(&self, thread_id: Uuid, step: &WakeStep) -> StoreResult<()> {
+        let (generation, way, max, backoff) = (
+            step.generation,
+            step.way,
+            self.tunables.max_wake_attempts,
+            self.tunables.resume_retry_backoff,
+        );
+        let wait = self
+            .commit(thread_id, move |store| async move {
+                let wait = store
+                    .capacity_wait(thread_id, generation, way, max, backoff)
+                    .await?;
+                let c = match &wait {
+                    Some(CapacityWait::Waiting(c)) => (**c).clone(),
+                    _ => Committed::none(),
+                };
+                Ok((wait, c))
+            })
+            .await?;
+        match wait {
+            Some(CapacityWait::Waiting(_)) => {
+                tracing::info!(%thread_id, generation, "the provider has no machine free; the thread waits");
+            }
+            Some(CapacityWait::Exhausted) => {
+                let detail = "the sandbox provider had no machine free".to_owned();
+                let keeps_work = way == WakeWay::Resume
+                    && self
+                        .store
+                        .thread(thread_id)
+                        .await?
+                        .is_some_and(|t| t.capsule_stale);
+                if keeps_work {
+                    self.fail_keeping_machine(thread_id, generation, detail).await?;
+                } else {
+                    self.fail(thread_id, &["waking"], detail).await?;
+                }
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
     /// A resume failed on a machine that holds work no capsule has: back to
     /// `warm` to try again later, or, once the attempts are used up,
     /// `failed` with the machine kept (data-model.md, Rules).
@@ -199,18 +308,40 @@ impl Core {
                 Ok((retry, c))
             })
             .await?;
-        if !matches!(retry, Some(ResumeRetry::Exhausted)) {
-            return Ok(());
+        match retry {
+            Some(ResumeRetry::Later(c)) => {
+                if let Some(t) = &c.thread {
+                    self.slot_freed(t.user_id);
+                }
+                Ok(())
+            }
+            Some(ResumeRetry::Exhausted) => self.fail_keeping_machine(thread_id, generation, detail).await,
+            None => Ok(()),
         }
+    }
+
+    /// `waking` at `generation` → `failed`, keeping the paused machine of
+    /// that generation, which holds work no capsule has; older ones are
+    /// destroyed. The thread holds no slot afterwards: its machine is not
+    /// running.
+    async fn fail_keeping_machine(
+        &self,
+        thread_id: Uuid,
+        generation: i64,
+        detail: String,
+    ) -> StoreResult<()> {
         let failed = self
             .commit(thread_id, move |store| async move {
                 let c = store.fail_keeping_machine(thread_id, generation, detail).await?;
-                Ok((c.is_some(), c.unwrap_or_default()))
+                Ok((c.clone(), c.unwrap_or_default()))
             })
             .await?;
-        if failed {
+        if let Some(c) = failed {
             tracing::warn!(%thread_id, "thread failed; its paused machine is kept");
             self.destroy_sandboxes(thread_id, Some(generation)).await;
+            if let Some(t) = &c.thread {
+                self.slot_freed(t.user_id);
+            }
         }
         Ok(())
     }
@@ -359,6 +490,8 @@ impl Core {
                 self.store.sandbox_destroyed(row.id).await?;
                 Ok(Attempt::Failed("resume: the paused machine is gone".to_owned()))
             }
+            // The machine stays paused; the thread waits for the provider.
+            Err(ProviderError::Capacity) => Ok(Attempt::NoCapacity),
             Err(e) if thread.capsule_stale => Ok(Attempt::ResumeFailed(format!("resume: {e}"))),
             Err(e) => Ok(Attempt::Failed(format!("resume: {e}"))),
         }
@@ -540,6 +673,8 @@ impl Core {
             tracing::warn!(%thread_id, "thread failed");
             self.hub.close_daemon(thread_id, close::STALE_GENERATION);
             self.destroy_sandboxes(thread_id, None).await;
+            // Once its machines are gone, so the next one never runs beside them.
+            self.slot_freed(thread.user_id);
         }
         Ok(moved)
     }
@@ -794,6 +929,7 @@ impl Core {
                         let m = Move::new(&["pausing"], ThreadState::Archiving, reason.clone())
                             .deadline(self.tunables.archiving_deadline);
                         if self.move_thread(thread_id, Some(generation), m).await? {
+                            self.slot_freed(thread.user_id);
                             return self.drive_archive(thread_id).await;
                         }
                         return Ok(());
@@ -822,6 +958,7 @@ impl Core {
         let m = Move::new(&["pausing"], ThreadState::Warm, reason);
         if self.move_thread(thread_id, Some(generation), m).await? {
             tracing::info!(%thread_id, "thread warm");
+            self.slot_freed(thread.user_id);
             self.no_stranded(thread_id).await?;
         }
         Ok(())
@@ -1073,12 +1210,14 @@ impl Core {
                 .await;
             self.hub.close_daemon(thread_id, close::STALE_GENERATION);
         }
-        // 1. Machines.
+        // 1. Machines. Then the slot (if the thread held one) goes to the
+        //    queue, so the next machine never runs beside this one.
         self.destroy_sandboxes(thread_id, None).await;
         if self.machines_left(thread_id).await? {
             tracing::warn!(%thread_id, "a machine is still there; deleting again later");
             return Ok(());
         }
+        self.slot_freed(thread.user_id);
         // 2. Objects in storage. Seat (phase 5): artifacts with bytes.
         let ct = CapsuleThread {
             thread_id,
@@ -1111,16 +1250,11 @@ impl Core {
             self.prune_locks();
             return Ok(due);
         }
-        // 1, 8. Sleeping threads with inputs waiting (and threads waiting
-        //    for a slot): wake, longest waiting first, in the background so
-        //    a slow provider does not hold up the later steps.
+        // 1. Sleeping threads with inputs waiting that are not queued: wake,
+        //    in the background so a slow provider does not hold up the later
+        //    steps. Queued ones start in step 8, in queue order.
         for thread in self.store.threads_to_wake().await? {
-            let reason = if thread.waiting_for_slot_at.is_some() {
-                ThreadStateReason::Capacity
-            } else {
-                ThreadStateReason::PendingInput
-            };
-            self.wake_soon(thread.id, reason);
+            self.wake_soon(thread.id, ThreadStateReason::PendingInput);
         }
         // 2. Turn limits.
         for (thread, max_turn_secs) in self.store.threads_with_open_turn().await? {
@@ -1147,7 +1281,12 @@ impl Core {
             self.pause_soon(thread.id);
         }
         // 5. Aged `warm` threads: archive, or wake to write a capsule.
+        //    A queued thread is left to step 8: it starts on its paused
+        //    machine once a slot frees.
         for thread in self.store.aged_warm().await? {
+            if thread.waiting_for_slot_at.is_some() {
+                continue;
+            }
             if thread.capsule_stale {
                 self.wake_soon(thread.id, ThreadStateReason::CapsuleStale);
             } else {
@@ -1158,6 +1297,9 @@ impl Core {
         for thread in self.store.overdue().await? {
             self.redrive(&thread).await?;
         }
+        // 8. The queue, for every user with a free slot: starts that a lost
+        //    task missed, and threads whose provider backoff has passed.
+        self.promote(None).await?;
         self.prune_locks();
         Ok(due)
     }

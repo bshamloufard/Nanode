@@ -1,7 +1,13 @@
 //! Lifecycle moves (data-model.md, Thread lifecycle). Every move is a
-//! compare-and-swap on `(id, state)`; every move into `waking` from a
-//! sleeping state first takes the user's transaction-scoped advisory lock
-//! and counts the user's awake threads.
+//! compare-and-swap on `(id, state)`.
+//!
+//! The slot gate is [`Store::begin_wake`], the only move that makes a
+//! thread start holding a slot: it takes the user's transaction-scoped
+//! advisory lock (and, under `NANODE_MAX_SANDBOXES`, the lock of all
+//! slots), counts the `waking`, `active` and `pausing` threads, and either
+//! moves the thread into `waking` or queues it (`waiting_for_slot_at`).
+//! Every other move into `waking` starts from `waking`, `active` or
+//! `pausing`, so it keeps the slot the thread already holds.
 
 use std::time::Duration;
 
@@ -25,13 +31,57 @@ use crate::capsule::{CAPSULE_FAILING, CAPSULE_INCOMPLETE};
 pub enum WakeBegin {
     /// Moved into `waking`, with the generation to drive.
     Woken(WakeStep),
-    /// The user is at `max_active_threads`: `waiting_for_slot_at` is set.
-    Waiting(Committed),
+    /// Queued: `waiting_for_slot_at` is set.
+    Waiting {
+        /// What was committed.
+        committed: Committed,
+        /// Why it waits.
+        why: WaitWhy,
+        /// The thread's owner.
+        user_id: Uuid,
+    },
     /// Already `waking`, `active` or `pausing`.
     Awake,
     /// `archiving` or `deleting` (the step in flight wakes it when it ends),
     /// or gone.
     NotNow,
+}
+
+/// Why a thread was queued instead of moving into `waking`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitWhy {
+    /// The user is at `max_active_threads`.
+    UserCap,
+    /// `NANODE_MAX_SANDBOXES` threads hold a slot across all users.
+    GlobalCap,
+    /// A slot is free, but a thread queued before this one goes first (or
+    /// one waiting for a user's input, when this one only needs a capsule).
+    Behind,
+    /// The provider had no machine for it, and its next try is not due.
+    Backoff,
+}
+
+/// What the provider's `Capacity` answer to a wake leads to.
+#[derive(Debug)]
+pub enum CapacityWait {
+    /// Back to sleep and queued; started again by the queue once
+    /// `capacity_retry_at` has passed.
+    Waiting(Box<Committed>),
+    /// The allowed attempts are used up: the caller fails the thread.
+    Exhausted,
+}
+
+/// A queued thread, for the promotion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waiter {
+    /// The thread.
+    pub thread_id: Uuid,
+    /// Its owner.
+    pub user_id: Uuid,
+    /// It waits for a user's input, not only to write a capsule.
+    pub for_input: bool,
+    /// `capsule_stale`.
+    pub capsule_stale: bool,
 }
 
 /// How a generation gets its machine.
@@ -181,6 +231,146 @@ async fn lock_user(conn: &mut PgConnection, user_id: Uuid) -> StoreResult<()> {
     Ok(())
 }
 
+/// The key of the lock on all slots, taken after the user's while
+/// `NANODE_MAX_SANDBOXES` is set. It is in the one-key space of the user
+/// locks, whose key is the first eight bytes of the user's id; no RFC 9562
+/// id has those all zero (byte 6 holds the version), so no user shares it.
+const ALL_SLOTS_LOCK: i64 = 0;
+
+async fn lock_all_slots(conn: &mut PgConnection) -> StoreResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(ALL_SLOTS_LOCK)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// The states that hold a slot.
+const SLOT_STATES: &str = "('waking', 'active', 'pausing')";
+
+/// A queued thread that may be started now, for a query over `threads w`:
+/// asleep, and held back neither by the provider's backoff nor by a resume
+/// retry.
+const STARTABLE: &str = "w.waiting_for_slot_at IS NOT NULL AND w.state IN ('cold', 'warm', 'failed')
+      AND NOT COALESCE(w.capacity_retry_at > now(), false)
+      AND NOT (w.state = 'warm' AND COALESCE(w.resume_retry_at > now(), false))";
+
+/// The thread waits for a user's input (a message or a trigger). Only a
+/// reaper-initiated `capsule_stale` wake waits without one.
+const FOR_INPUT: &str = "(w.last_input_seq > w.delivered_input_seq)";
+
+/// The user of `threads w` has a free slot.
+const USER_HAS_ROOM: &str = "(SELECT count(*) FROM threads a WHERE a.user_id = w.user_id
+        AND a.state IN ('waking', 'active', 'pausing'))
+      < COALESCE((SELECT max_active_threads FROM user_settings s WHERE s.user_id = w.user_id), 5)";
+
+/// The thread waking under the gate, as the gate sees it.
+struct Candidate {
+    thread_id: Uuid,
+    user_id: Uuid,
+    waiting_since: Option<DateTime<Utc>>,
+    for_input: bool,
+    backoff: bool,
+}
+
+/// Why `c` must wait, or `None` when it may take a slot. Under the user's
+/// lock, and the lock of all slots when `max_sandboxes` is set: the one
+/// place slots are counted.
+async fn wait_reason(
+    conn: &mut PgConnection,
+    c: &Candidate,
+    max_sandboxes: u32,
+) -> StoreResult<Option<WaitWhy>> {
+    if c.backoff {
+        return Ok(Some(WaitWhy::Backoff));
+    }
+    let (awake, cap) = awake_and_cap(conn, c.user_id).await?;
+    if awake >= cap {
+        return Ok(Some(WaitWhy::UserCap));
+    }
+    let global = max_sandboxes > 0;
+    if global {
+        let sql = format!("SELECT count(*) FROM threads WHERE state IN {SLOT_STATES}");
+        let all: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_one(&mut *conn)
+            .await?;
+        if all >= i64::from(max_sandboxes) {
+            return Ok(Some(WaitWhy::GlobalCap));
+        }
+    }
+    // Oldest first: a queued thread that could start goes before this one.
+    // One waiting for an input goes before one woken for `capsule_stale`
+    // whatever their ages. Other users' queues count only under the global
+    // cap, and only while their user has room (read without their lock, so
+    // only an order, never a count of slots).
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 FROM threads w
+           WHERE w.id <> $1 AND {STARTABLE}
+             AND (w.user_id = $2 OR ($3 AND {USER_HAS_ROOM}))
+             AND (({FOR_INPUT} AND NOT $4)
+                  OR ({FOR_INPUT} = $4
+                      AND (w.waiting_for_slot_at, w.id) < (COALESCE($5, 'infinity'::timestamptz), $1))))"
+    );
+    let behind: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(c.thread_id)
+        .bind(c.user_id)
+        .bind(global)
+        .bind(c.for_input)
+        .bind(c.waiting_since)
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(behind.then_some(WaitWhy::Behind))
+}
+
+/// Queue the thread (it keeps its place if it was queued already) and, when
+/// the provider is the reason, post `provider_busy` once per wait.
+async fn enqueue(
+    conn: &mut PgConnection,
+    thread_id: Uuid,
+    why: WaitWhy,
+    committed: &mut Committed,
+) -> StoreResult<()> {
+    let sql = format!(
+        "UPDATE threads SET waiting_for_slot_at = COALESCE(waiting_for_slot_at, clock_timestamp()),
+           rev = rev + CASE WHEN waiting_for_slot_at IS NULL THEN 1 ELSE 0 END
+         WHERE id = $1 RETURNING {THREAD_COLS}"
+    );
+    committed.thread = Some(
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(thread_id)
+            .fetch_one(&mut *conn)
+            .await?,
+    );
+    if why == WaitWhy::GlobalCap {
+        busy_notice(conn, thread_id, committed).await?;
+    }
+    Ok(())
+}
+
+/// Post `provider_busy` unless the thread has for its current wait.
+async fn busy_notice(conn: &mut PgConnection, thread_id: Uuid, committed: &mut Committed) -> StoreResult<()> {
+    let first = sqlx::query("UPDATE threads SET busy_noticed = true WHERE id = $1 AND NOT busy_noticed")
+        .bind(thread_id)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected()
+        == 1;
+    if first {
+        let notice = NewEvent::control(
+            None,
+            &EventData::Notice(Notice {
+                level: NoticeLevel::Info,
+                code: ErrorCode::ProviderBusy,
+                message: "The sandbox provider has no machine free. The thread waits, and starts as soon as \
+                          one is."
+                    .to_owned(),
+            }),
+        )?;
+        append_into(conn, thread_id, &notice, committed).await?;
+    }
+    Ok(())
+}
+
 fn secs(d: Duration) -> f64 {
     d.as_secs_f64()
 }
@@ -259,6 +449,12 @@ async fn cas_state(
            restore_n = CASE WHEN $3 IN ('cold', 'failed', 'deleting', 'warm') THEN NULL ELSE restore_n END,
            restore_fallback_n = CASE WHEN $3 IN ('cold', 'failed', 'deleting', 'warm') THEN NULL
                                      ELSE restore_fallback_n END,
+           waiting_for_slot_at = CASE WHEN $3 IN ('waking', 'active', 'pausing', 'failed', 'deleting') THEN NULL
+                                      ELSE waiting_for_slot_at END,
+           capacity_failures = CASE WHEN $3 IN ('active', 'failed', 'deleting') THEN 0 ELSE capacity_failures END,
+           capacity_retry_at = CASE WHEN $3 IN ('active', 'failed', 'deleting') THEN NULL
+                                    ELSE capacity_retry_at END,
+           busy_noticed = CASE WHEN $3 IN ('active', 'failed', 'deleting') THEN false ELSE busy_noticed END,
            rev = rev + 1
          WHERE id = $1 AND state = ANY($2)",
     )
@@ -293,12 +489,11 @@ async fn awake_and_cap(conn: &mut PgConnection, user_id: Uuid) -> StoreResult<(i
     .bind(user_id)
     .fetch_one(&mut *conn)
     .await?;
-    let awake: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM threads WHERE user_id = $1 AND state IN ('waking', 'active', 'pausing')",
-    )
-    .bind(user_id)
-    .fetch_one(&mut *conn)
-    .await?;
+    let sql = format!("SELECT count(*) FROM threads WHERE user_id = $1 AND state IN {SLOT_STATES}");
+    let awake: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(user_id)
+        .fetch_one(&mut *conn)
+        .await?;
     Ok((awake, i64::from(max_active)))
 }
 
@@ -359,17 +554,20 @@ const PAUSE_DUE: &str = "t.state = 'active' AND t.open_turn_id IS NULL
       AND t.last_input_seq <= t.delivered_input_seq AND t.restore_n IS NULL";
 
 impl Store {
-    /// Move a sleeping thread into `waking` under the user's lock, or mark
-    /// it waiting for a slot. From `cold` (and `failed`, by way of `cold`) a
-    /// new generation is made; from `warm` the paused machine is resumed when
-    /// its row says it is there.
+    /// The slot gate. Move a sleeping thread into `waking` under the user's
+    /// lock (and the lock of all slots when `max_sandboxes`, the global cap,
+    /// is not 0), or queue it: when the user is at `max_active_threads`,
+    /// `max_sandboxes` threads hold a slot, an older queued thread should go
+    /// first, or the provider's backoff has not passed. From `cold` (and
+    /// `failed`, by way of `cold`) a new generation is made; from `warm` the
+    /// paused machine is resumed when its row says it is there.
     pub async fn begin_wake(
         &self,
         thread_id: Uuid,
         reason: ThreadStateReason,
         deadline: Duration,
-        provider: &str,
-        size: &str,
+        (provider, size): (&str, &str),
+        max_sandboxes: u32,
     ) -> StoreResult<WakeBegin> {
         let Some(user_id): Option<Uuid> = sqlx::query_scalar("SELECT user_id FROM threads WHERE id = $1")
             .bind(thread_id)
@@ -380,14 +578,19 @@ impl Store {
         };
         let mut tx = self.pool.begin().await?;
         lock_user(&mut tx, user_id).await?;
-        let row: Option<(String, i64, bool)> = sqlx::query_as(
-            "SELECT state, generation, COALESCE(resume_retry_at > now(), false) FROM threads
-             WHERE id = $1 FOR UPDATE",
+        if max_sandboxes > 0 {
+            lock_all_slots(&mut tx).await?;
+        }
+        type GateRow = (String, i64, bool, Option<DateTime<Utc>>, bool, bool);
+        let row: Option<GateRow> = sqlx::query_as(
+            "SELECT state, generation, COALESCE(resume_retry_at > now(), false), waiting_for_slot_at,
+                    last_input_seq > delivered_input_seq, COALESCE(capacity_retry_at > now(), false)
+             FROM threads WHERE id = $1 FOR UPDATE",
         )
         .bind(thread_id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((state, generation, resume_later)) = row else {
+        let Some((state, generation, resume_later, waiting_since, for_input, backoff)) = row else {
             return Ok(WakeBegin::NotNow);
         };
         let mut committed = Committed::none();
@@ -417,27 +620,30 @@ impl Store {
             ThreadState::Waking | ThreadState::Active | ThreadState::Pausing => return Ok(WakeBegin::Awake),
             _ => return Ok(WakeBegin::NotNow),
         };
-        let (awake, cap) = awake_and_cap(&mut tx, user_id).await?;
-        if awake >= cap {
-            let sql = format!(
-                "UPDATE threads SET waiting_for_slot_at = COALESCE(waiting_for_slot_at, now()),
-                   rev = rev + CASE WHEN waiting_for_slot_at IS NULL THEN 1 ELSE 0 END
-                 WHERE id = $1 RETURNING {THREAD_COLS}"
-            );
-            let thread = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-                .bind(thread_id)
-                .fetch_one(&mut *tx)
-                .await?;
+        let candidate = Candidate {
+            thread_id,
+            user_id,
+            waiting_since,
+            for_input,
+            backoff,
+        };
+        if let Some(why) = wait_reason(&mut tx, &candidate, max_sandboxes).await? {
+            enqueue(&mut tx, thread_id, why, &mut committed).await?;
             tx.commit().await?;
-            committed.thread = Some(thread);
-            return Ok(WakeBegin::Waiting(committed));
+            return Ok(WakeBegin::Waiting {
+                committed,
+                why,
+                user_id,
+            });
         }
+        // The move clears `waiting_for_slot_at` in the same statement, so
+        // the thread's patch leaves the queue with it.
         let from_states = [from];
         let waking = Move::new(&from_states, ThreadState::Waking, reason).deadline(deadline);
         if !cas_state(&mut tx, thread_id, &waking, &mut committed).await? {
             return Err(StoreError::Corrupt("thread moved under its row lock".into()));
         }
-        sqlx::query("UPDATE threads SET waiting_for_slot_at = NULL, wake_attempts = 0 WHERE id = $1")
+        sqlx::query("UPDATE threads SET wake_attempts = 0 WHERE id = $1")
             .bind(thread_id)
             .execute(&mut *tx)
             .await?;
@@ -589,20 +795,62 @@ impl Store {
         Ok(Some(committed))
     }
 
-    /// Move to `cold` from `waking` (the provider has no capacity): the
-    /// thread waits, and is woken again by the tick while inputs are pending.
-    pub async fn back_to_cold(
+    /// The provider answered `Capacity` to the wake of `generation`: the
+    /// thread gives its slot back and is queued again, with a `notice`
+    /// (`provider_busy`) the first time in this wait. A fresh machine's
+    /// thread goes back to `cold` (bumping the generation); a paused one
+    /// goes back to `warm` with its machine kept. It may be started again
+    /// at once the first time, then after `backoff`, doubling each time
+    /// (`capacity_retry_at`). [`CapacityWait::Exhausted`] once `max`
+    /// attempts have had that answer. `None` when the thread is no longer
+    /// `waking` at `generation`.
+    pub async fn capacity_wait(
         &self,
         thread_id: Uuid,
         generation: i64,
-        reason: ThreadStateReason,
-    ) -> StoreResult<Option<Committed>> {
-        self.transition(
-            thread_id,
-            Some(generation),
-            &Move::new(&["waking"], ThreadState::Cold, reason).bump(),
+        way: WakeWay,
+        max: i32,
+        backoff: Duration,
+    ) -> StoreResult<Option<CapacityWait>> {
+        let mut tx = self.pool.begin().await?;
+        let row: Option<(String, i64, i32)> = sqlx::query_as(
+            "SELECT state, generation, capacity_failures FROM threads WHERE id = $1 FOR UPDATE",
         )
-        .await
+        .bind(thread_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((state, at, failures)) = row else {
+            return Ok(None);
+        };
+        if state != "waking" || at != generation {
+            return Ok(None);
+        }
+        if failures + 1 >= max {
+            return Ok(Some(CapacityWait::Exhausted));
+        }
+        // Queued at the back. In the statement, `capacity_failures` is the
+        // count before this answer.
+        sqlx::query(
+            "UPDATE threads SET capacity_failures = capacity_failures + 1,
+               capacity_retry_at = now() + make_interval(secs => CASE WHEN capacity_failures = 0 THEN 0
+                 ELSE $2 * power(2, LEAST(capacity_failures - 1, 20)) END),
+               waiting_for_slot_at = clock_timestamp()
+             WHERE id = $1",
+        )
+        .bind(thread_id)
+        .bind(secs(backoff))
+        .execute(&mut *tx)
+        .await?;
+        let m = match way {
+            WakeWay::Fresh => Move::new(&["waking"], ThreadState::Cold, ThreadStateReason::Capacity).bump(),
+            WakeWay::Resume => Move::new(&["waking"], ThreadState::Warm, ThreadStateReason::Capacity),
+        }
+        .detail("The sandbox provider has no machine free.");
+        let mut committed = Committed::none();
+        cas_state(&mut tx, thread_id, &m, &mut committed).await?;
+        busy_notice(&mut tx, thread_id, &mut committed).await?;
+        tx.commit().await?;
+        Ok(Some(CapacityWait::Waiting(Box::new(committed))))
     }
 
     /// The resume of the paused machine at `generation`, which holds work no
@@ -1062,19 +1310,22 @@ impl Store {
 
     /// The reaper's first query: whether any step of the tick has
     /// anything to do, whether any thread is awake or in a transition, and
-    /// when the next `warm` thread ages.
+    /// when the next `warm` thread ages. A queued thread is always due, so
+    /// the in-process timer keeps running while anything waits.
     pub async fn due_threads(&self) -> StoreResult<DueThreads> {
         let sql = format!(
             "SELECT count(*) FILTER (WHERE
                       t.state IN ('waking', 'active', 'pausing', 'archiving', 'deleting')
                    OR (t.state IN ('warm', 'cold') AND t.last_input_seq > t.delivered_input_seq)
                    OR ({FAILED_WAKES})
-                   OR (t.state = 'warm' AND {WARM_DUE} AND {WARM_DUE_AT} < now())),
+                   OR (t.state = 'warm' AND {WARM_DUE} AND {WARM_DUE_AT} < now())
+                   OR t.waiting_for_slot_at IS NOT NULL),
                     count(*) FILTER (WHERE
                       t.state IN ('waking', 'active', 'pausing', 'archiving', 'deleting')),
                     min({WARM_DUE_AT}) FILTER (WHERE t.state = 'warm' AND {WARM_DUE})
              FROM threads t
-             WHERE t.state <> 'cold' OR t.last_input_seq > t.delivered_input_seq"
+             WHERE t.state <> 'cold' OR t.last_input_seq > t.delivered_input_seq
+                OR t.waiting_for_slot_at IS NOT NULL"
         );
         let (due, busy, next_at): (i64, i64, Option<DateTime<Utc>>) =
             sqlx::query_as(sqlx::AssertSqlSafe(sql))
@@ -1316,17 +1567,45 @@ impl Store {
     /// waiting, and `failed` threads with an input newer than the failure
     /// (a new message retries; the inputs that were waiting when the thread
     /// failed do not by themselves, or a thread that cannot start would
-    /// loop). Longest waiting for a slot first.
+    /// loop). Not queued ones: [`Store::waiting_to_start`] has those, in
+    /// order.
     pub async fn threads_to_wake(&self) -> StoreResult<Vec<ThreadRow>> {
         let sql = format!(
             "SELECT {THREAD_COLS} FROM threads t
-             WHERE (t.state IN ('cold', 'warm') AND t.last_input_seq > t.delivered_input_seq)
-                OR ({FAILED_WAKES})
-             ORDER BY t.waiting_for_slot_at NULLS LAST, t.state_since"
+             WHERE t.waiting_for_slot_at IS NULL
+               AND ((t.state IN ('cold', 'warm') AND t.last_input_seq > t.delivered_input_seq)
+                    OR ({FAILED_WAKES}))
+             ORDER BY t.state_since"
         );
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .fetch_all(&self.pool)
             .await?)
+    }
+
+    /// The queue of `user` (of every user when `None`), in the order the
+    /// threads start: those waiting for a user's input before those woken
+    /// for `capsule_stale`, each oldest `waiting_for_slot_at` first. Only
+    /// threads that may start now; whether a slot is free is the gate's
+    /// business.
+    pub async fn waiting_to_start(&self, user: Option<Uuid>) -> StoreResult<Vec<Waiter>> {
+        let sql = format!(
+            "SELECT w.id, w.user_id, {FOR_INPUT}, w.capsule_stale FROM threads w
+             WHERE {STARTABLE} AND ($1::uuid IS NULL OR w.user_id = $1)
+             ORDER BY {FOR_INPUT} DESC, w.waiting_for_slot_at, w.id"
+        );
+        let rows: Vec<(Uuid, Uuid, bool, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(user)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(thread_id, user_id, for_input, capsule_stale)| Waiter {
+                thread_id,
+                user_id,
+                for_input,
+                capsule_stale,
+            })
+            .collect())
     }
 
     /// `active` threads whose current sandbox has not been seen for
