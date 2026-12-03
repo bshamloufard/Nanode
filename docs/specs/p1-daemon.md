@@ -90,6 +90,22 @@ its private message types with `nanode-proto`.
     delta (replace exact values with `[redacted:<name>]`). User secrets are
     phase 6.
 
+### Added after the reviews
+
+- **Agent user** (decision 0015): a root daemon runs Pi and everything Pi
+  starts as the agent user, named by `NANODE_AGENT_USER` or the root-owned
+  file `/etc/nanode/agent-user`, never by `SUDO_USER`. With neither, it
+  refuses to run the agent unless `NANODE_ALLOW_ROOT_AGENT=1` (or
+  `--allow-root-agent`), which only the local provider sets; the thread
+  then carries a warning.
+- **Writes into the agent's directories** go through the hidden subcommand
+  `nanoded write-files`, run as the agent user, so a root process never
+  follows a path the agent controls.
+- **Test-only settings**, read only from the environment and never set by a
+  provider: `NANODE_TEST_OUTBOX_MAX_EVENTS` (a small outbox, to test the
+  full-outbox path) and `NANODE_TEST_OFFLINE_ABORT_MS` (a short wait before
+  an offline daemon abandons its turn).
+
 ## How we will know it works
 
 Tests run the real Pi against an in-test model server (a canned Anthropic

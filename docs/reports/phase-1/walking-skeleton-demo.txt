@@ -1,0 +1,37 @@
+# Walking skeleton, run by hand through the command-line client.
+# Stack: scripts/dev-up.sh (fake model API, fake sign-in, fake GitHub; real Postgres,
+# control plane, daemon, Pi 1.7.0 and git; local sandbox provider).
+# Command: nanode run --repo acme/web '<the prompt below>'
+
+thread 45cf49c2-88a5-4b6b-8efa-a8358407dc6f
+[1] thread created: Add a greeting to README.md and open a pull request. on acme/web@main (claude-opus-5-5)
+[2] you: Add a greeting to README.md and open a pull request.
+  
+  [[nanode-fake-script
+  1:
+    say: I'll add the greeting on a branch of its own.
+    bash: echo 'Hello from Nanode.' >> README.md && git checkout -q -b nanode/greeting && git commit -qam "Add a greeting" && git push -q origin nanode/greeting && git log --oneline -1
+  2:
+    tool: open_pull_request {"title": "Add a greeting", "body": "Adds one line to the README."}
+  3:
+    bash: git push --no-verify origin HEAD:main
+  4:
+    say: Opened the pull request. Pushing to main needs your approval.
+  ]]
+[3] thread waking (user_message)
+[4] warning setup_step_failed: the daemon runs as root and no agent user is configured (NANODE_AGENT_USER or /etc/nanode/agent-user); NANODE_ALLOW_ROOT_AGENT=1, so the agent's processes run as root
+[5] thread active (daemon_connected)
+[6] turn started
+agent: I'll add the greeting on a branch of its own.
+  $ echo 'Hello from Nanode.' >> README.md && git checkout -q -b nanode/greeting && git commit -qam "Add a greeting" && git push -q origin nanode/greeting && git log --oneline -1
+    dd045e6 Add a greeting
+    [ok (exit 0)]
+  $ Pull request: Add a greeting
+[12] pull request: Add a greeting http://127.0.0.1:43903/acme/web/pull/1
+    Opened pull request #1: http://127.0.0.1:43903/acme/web/pull/1
+    [ok]
+  $ git push --no-verify origin HEAD:main
+    approval_required: pushing to main needs approval (push_default_branch). Push a branch of your own and call open_pull_request, or call request_approval with kind "push_default_branch" and details {"new_sha":"dd045e69d3ddd77de87816b196b7774f45df57cf","old_sha":"618788d2ea33675794bc4ac76a109b64b6b6a2a4","ref":"refs/heads/main","repo":"acme/web"} first. old_sha is the commit refs/heads/main is at on the remote now (git ls-remote origin refs/heads/main; forty zeros if it does not exist) and new_sha the commit you push. An approval lets exactly one push through.
+    [error]
+agent: Opened the pull request. Pushing to main needs your approval.
+[18] turn completed; 5060 in, 111 out tokens, 4 model calls, $0.0356
