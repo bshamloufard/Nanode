@@ -646,7 +646,7 @@ async fn the_vendors_own_ports_and_system_ports_are_not_exposed_fake_only() {
     let env = Env::new().await;
     let sb = env.create().await;
     let caps = env.p.capabilities();
-    for port in [0, 80, 1023, 2280, 22222, 33333] {
+    for port in [0, 80, 1023, 2280, 22220, 22222, 33333] {
         assert!(!caps.may_expose(port), "port {port} may be exposed");
         let refused = env.p.expose_port(&sb, port, Duration::from_secs(60)).await;
         assert!(

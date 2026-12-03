@@ -50,9 +50,10 @@ pub const DAEMON_SESSION: &str = "nanode";
 const MAX_PREVIEW_SECS: u64 = 86_400;
 
 /// Ports in a Daytona machine that are never exposed: the vendor's toolbox
-/// agent (2280) and the services it runs beside it (22222, 33333). A
-/// signed preview of one would hand a client the vendor's own agent.
-pub const RESERVED_PORTS: [u16; 3] = [2280, 22222, 33333];
+/// agent (2280) and the services it runs beside it (SSH on 22220, the web
+/// terminal on 22222, the recording dashboard on 33333). A signed preview
+/// of one would hand a client the vendor's own agent.
+pub const RESERVED_PORTS: [u16; 4] = [2280, 22220, 22222, 33333];
 
 /// TCP ports in a Daytona machine that the agent's user may never connect
 /// to: Daytona's own daemon listens on them, on every address, and takes

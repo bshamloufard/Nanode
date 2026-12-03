@@ -659,6 +659,6 @@ the op failed for that reason), `turn` for `turn.completed.error.code`, and
 | `capsule_failing` | notice | The thread's work could not be saved; its machine is kept and saving is tried again, less and less often |
 | `ci_trigger_limit` | notice | CI failed a fourth time on a branch the thread pushed, after three failures the agent was woken for with no message from the user between them. The agent is not woken again for that branch until the user sends a message (a passing run does not start the count again). The notice comes once |
 | `provider_busy` | notice | No machine is free for the thread now: the sandbox provider has none, or the service runs as many as it allows (`message` says which). The thread waits (`waiting_for_slot`) and is started as soon as one is |
-| `agent_runs_as_root` | notice | The agent's processes run as root; only the local development provider allows this |
+| `agent_runs_as_root` | notice | The agent's processes run as root; only the local development provider allows this. Also sent when the provider asked for ports to be closed to the agent, which no rule can do for a root agent |
 
 Close codes are listed under [Closing](#closing).

@@ -320,7 +320,13 @@ writes through a path the agent controls (`agentfs.rs`). Where the
 provider cannot block cloud metadata addresses (Daytona v0 cannot), the
 adapter starts the daemon with `NANODE_FIREWALL=metadata` and the daemon
 adds nftables rules before the agent starts, or does not start the agent
-(`firewall.rs`).
+(`firewall.rs`). In the same way the adapter names the ports of the
+provider's own in-machine services (`NANODE_FIREWALL_CLOSED_PORTS`;
+Daytona's toolbox, SSH, web terminal and recording dashboard), and the
+daemon refuses the agent's user those ports on every address: by
+Daytona's published source those services take commands from anyone
+inside the machine and would make the agent root (security pass, H2;
+not yet shown or disproved on a real sandbox).
 
 **The desktop and live view.** The control plane never carries pixels:
 the daemon's `desktop.start` answers a loopback port and a random path,

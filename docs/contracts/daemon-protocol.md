@@ -682,7 +682,7 @@ Per-thread limits. Defaults are configuration of the control plane.
 | `terminal_limit` | `res` to `term.open` | The machine already has 8 user terminals |
 | `path_not_found` | `res` to `fs.read` | No such path |
 | `desktop_unavailable` | `res` to `desktop.*` | The machine has no desktop (a program it needs is missing); or `desktop.control` asked to give the user control while no desktop runs |
-| `harness_unavailable` | `res` from the daemon | The harness is not running: three crashes in five minutes, no harness or no usable agent user in the machine, or the metadata firewall the daemon was asked for (`NANODE_FIREWALL`, sandbox-provider.md) is not in place |
+| `harness_unavailable` | `res` from the daemon | The harness is not running: three crashes in five minutes, no harness or no usable agent user in the machine, or a firewall rule the daemon was asked for (`NANODE_FIREWALL`, `NANODE_FIREWALL_CLOSED_PORTS`, sandbox-provider.md) is not in place |
 | `unauthorized` | git proxy 401 | Missing or invalid git token |
 | `thread_not_running` | model and git proxy 403; `res` to `capsule.begin`, `capsule.commit`, `artifact.begin`, `artifact.commit` | The thread is not `waking`, `active` or `pausing`. For a capsule or artifact request also: the daemon's generation is no longer the thread's. For a capsule request also: the thread is `waking` with its restore not yet done |
 | `proxy_unauthorized` | model proxy 401 | Missing, invalid or expired proxy token |
