@@ -223,6 +223,17 @@ async fn a_daemon_gone_for_too_long_closes_the_turn_and_fails_the_thread() {
         .last_input_seq;
     let turn = Uuid::new_v4();
     d.event(turn_started(1, turn, &[input])).await.unwrap();
+    d.send_raw(
+        &json!({ "t": "req", "id": 1, "key": "ap-1", "method": "approval.request",
+            "params": { "kind": "other", "summary": "May I?", "details": {} } })
+        .to_string(),
+    )
+    .await;
+    d.until(|m| match m {
+        ControlToDaemon::Res(r) if r.id == 1 => Some(()),
+        _ => None,
+    })
+    .await;
     // While connected the daemon is never lost.
     tokio::time::sleep(Duration::from_millis(400)).await;
     app.core.tick().await.unwrap();
@@ -241,6 +252,17 @@ async fn a_daemon_gone_for_too_long_closes_the_turn_and_fails_the_thread() {
     .unwrap();
     assert_eq!(data["error"]["code"], "daemon_lost");
     assert!(app.provider.with(|s| s.live.is_empty()));
+    // Its open approval was resolved cancelled, by turn_closed.
+    let approval: (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT decision, resolved_by FROM approvals WHERE thread_id = $1")
+            .bind(thread)
+            .fetch_one(&app.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        approval,
+        (Some("cancelled".to_owned()), Some("turn_closed".to_owned()))
+    );
 }
 
 #[tokio::test]

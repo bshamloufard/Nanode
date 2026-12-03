@@ -420,6 +420,10 @@ impl Core {
         };
         let detail = "the daemon did not connect in time".to_owned();
         if let Some(next) = self.next_attempt(thread.id, &step, detail).await? {
+            // A daemon of the old generation that connected but never got
+            // its harness running holds a stale token now.
+            self.hub
+                .close_daemon(thread.id, nanode_proto::daemon::close::STALE_GENERATION);
             let core = self.clone();
             let thread_id = thread.id;
             tokio::spawn(async move {
