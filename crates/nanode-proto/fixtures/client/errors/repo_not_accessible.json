@@ -1,0 +1,1 @@
+{ "error": { "code": "repo_not_accessible", "message": "acme/secret is not in any of your GitHub App installations." } }
