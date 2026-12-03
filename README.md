@@ -243,7 +243,7 @@ each item blocks; [.env.example](.env.example) lists every setting.
 
 | Account | Why | Cost (from `docs/research/` and the build plan, read 2026-12-03) | Variables |
 |---|---|---|---|
-| Supabase project | Sign-in, Postgres, Storage for capsules and videos | Storage: 100 GB included on Pro, then $0.0213 per GB-month | `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, `DATABASE_URL` (the session pooler, port 5432), `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` |
+| Supabase project | Sign-in, Postgres, Storage for capsules and videos | Storage: 100 GB included on Pro, then $0.0213 per GB-month | `SUPABASE_URL`, `SUPABASE_SECRET_KEY` (only for deleting a sign-in when an account is deleted), `DATABASE_URL` (the session pooler, port 5432), `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` |
 | Daytona | One VM per thread | $200 of free compute; 2 vCPU and 4 GiB is about $0.17 an hour running, paused costs disk only. Tier 1 caps the account at 10 vCPU; a custom domain for the control plane needs Tier 3 ($500 top-up) | `DAYTONA_API_KEY`, `DAYTONA_ORGANIZATION_ID`, `DAYTONA_SNAPSHOTS` |
 | Anthropic | The model; the key stays in the control plane | Opus 5.5: $4 per million input tokens, $20 per million output | `ANTHROPIC_API_KEY` |
 | GitHub App (yours) | Clone, push, pull requests, CI webhooks | Free | `GITHUB_APP_ID`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET` |
@@ -265,10 +265,18 @@ With a `.env`, `scripts/setup.sh` refuses to run unless git ignores it,
 runs `nanode-control --check-config` (one line per feature: configured,
 missing with the variable names, or malformed, never a value), and names
 the item of `NEEDS_FROM_OWNER.md` that supplies each missing value. It
-applies nothing to a database and starts nothing until `--start`.
+applies nothing to a database and starts nothing until `--start`. It
+reads `.env` as `NAME=value` lines and never runs it as shell; the header
+of `scripts/setup.sh` says which quoting it accepts, and a line it cannot
+read is named by its number only.
 `scripts/setup.sh --fake` runs the fake stack even when a `.env` exists.
 Keys that are PEM files (`GITHUB_APP_PRIVATE_KEY`, `APNS_PRIVATE_KEY`) go
 on one line with `\n` for each newline.
+
+The `nanode` client reads its own three settings from its environment:
+`NANODE_URL` (the control plane's address), `SUPABASE_URL` and
+`SUPABASE_PUBLISHABLE_KEY` (the project's publishable key, which is
+public by design; the control plane does not read it).
 
 **The GitHub App.** Register one (Settings, Developer settings, GitHub
 Apps) with: webhook active at `<PUBLIC_BASE_URL>/v1/webhooks/github` with
@@ -350,6 +358,8 @@ not), [docs/plan/build-plan.md](docs/plan/build-plan.md) (the plan),
 
 Enforced by the code, whatever the model does:
 
+- Only the people `NANODE_ALLOWED_USERS` lists can use the service at
+  all, and each of them is rate-limited.
 - The model key never enters a sandbox: the daemon's local forwarder swaps
   a dummy key for a short-lived proxy token; the control plane adds the key.
 - Sandboxes take no inbound connections; the daemon dials out. In the
@@ -362,15 +372,18 @@ Enforced by the code, whatever the model does:
   events (not from terminals); users are kept apart by row-level security,
   and storage is reached only through short-lived signed URLs.
 - Every model call has a ledger row; what the agent does is an event in
-  the thread's log.
+  the thread's log, and every push GitHub accepted is recorded by the
+  control plane itself (`git.pushed`), not by the agent.
 
 Depends on the model behaving: everything else. The agent runs with every
 secret of its user and open internet access, and text in a repository or a
 web page can steer it; asking before it deploys or spends money is its own
-choice. Not yet checked: whether, on Daytona, the agent can become root
-through Daytona's own in-machine tools. The fake stack's local sandboxes
-have no isolation at all. Details and known gaps:
-[docs/architecture.md](docs/architecture.md) (sections 6 and 12) and
+choice. On Daytona, the vendor's own in-machine tools run commands as
+root for whoever reaches them; the daemon's firewall refuses the agent
+their ports, which has not yet been checked on a real Daytona sandbox.
+The fake stack's local sandboxes have no isolation at all. Details and
+known gaps:
+[docs/architecture.md](docs/architecture.md) (sections 6, 11 and 13) and
 [docs/reports/phase-7/security-pass.md](docs/reports/phase-7/security-pass.md).
 
 ## What is not built, and what is not verified
