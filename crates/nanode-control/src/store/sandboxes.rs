@@ -1,0 +1,187 @@
+//! `sandboxes`: one row per machine ever created, written before the
+//! provider is called (data-model.md, Rules).
+
+use chrono::{DateTime, Utc};
+use uuid::Uuid;
+
+use super::{Store, StoreResult};
+
+/// A `sandboxes` row.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct SandboxRow {
+    /// Row id.
+    pub id: Uuid,
+    /// The thread.
+    pub thread_id: Uuid,
+    /// The generation it serves.
+    pub generation: i64,
+    /// `nanode-{thread_id}-{generation}`.
+    pub key: String,
+    /// Provider name.
+    pub provider: String,
+    /// The provider's id; empty until `create` returned.
+    pub provider_ref: String,
+    /// `creating`, `running`, `destroyed`.
+    pub state: String,
+    /// Size class.
+    pub size: String,
+    /// When destroyed.
+    pub destroyed_at: Option<DateTime<Utc>>,
+    /// Last sign of its daemon.
+    pub last_seen_at: Option<DateTime<Utc>>,
+    /// The boot token's id.
+    pub boot_jti: Option<Uuid>,
+    /// When the boot token was used.
+    pub boot_used_at: Option<DateTime<Utc>>,
+    /// The confirmed session token's id.
+    pub session_jti: Option<Uuid>,
+    /// The session token of the last `welcome`, unconfirmed.
+    pub pending_session_jti: Option<Uuid>,
+}
+
+const SANDBOX_COLS: &str = "id, thread_id, generation, key, provider, provider_ref, state, size, destroyed_at, \
+     last_seen_at, boot_jti, boot_used_at, session_jti, pending_session_jti";
+
+/// How a session token stands against the sandbox row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionCheck {
+    /// The confirmed token, or the one issued in the last `welcome`.
+    Valid,
+    /// A token this generation issued before and has revoked: two machines
+    /// hold the thread's credentials.
+    Revoked,
+}
+
+impl Store {
+    /// The sandbox of a thread's generation.
+    pub async fn sandbox(&self, thread_id: Uuid, generation: i64) -> StoreResult<Option<SandboxRow>> {
+        let sql = format!("SELECT {SANDBOX_COLS} FROM sandboxes WHERE thread_id = $1 AND generation = $2");
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(thread_id)
+            .bind(generation)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    /// Every sandbox of the thread not yet destroyed, oldest first.
+    pub async fn live_sandboxes(&self, thread_id: Uuid) -> StoreResult<Vec<SandboxRow>> {
+        let sql = format!(
+            "SELECT {SANDBOX_COLS} FROM sandboxes WHERE thread_id = $1 AND destroyed_at IS NULL ORDER BY generation"
+        );
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(thread_id)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    /// Record what `create` returned.
+    pub async fn sandbox_created(&self, id: Uuid, provider: &str, provider_ref: &str) -> StoreResult<()> {
+        sqlx::query("UPDATE sandboxes SET provider = $2, provider_ref = $3, state = 'running' WHERE id = $1")
+            .bind(id)
+            .bind(provider)
+            .bind(provider_ref)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Record the boot token about to be delivered; the previous one is
+    /// refused from now on.
+    pub async fn sandbox_boot_token(&self, id: Uuid, jti: Uuid) -> StoreResult<()> {
+        sqlx::query("UPDATE sandboxes SET boot_jti = $2, boot_used_at = NULL WHERE id = $1")
+            .bind(id)
+            .bind(jti)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Mark the sandbox destroyed.
+    pub async fn sandbox_destroyed(&self, id: Uuid) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE sandboxes SET state = 'destroyed', destroyed_at = COALESCE(destroyed_at, now()) WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Use a boot token: true exactly once per token, for the current
+    /// generation's sandbox.
+    pub async fn use_boot_token(&self, thread_id: Uuid, generation: i64, jti: Uuid) -> StoreResult<bool> {
+        let used = sqlx::query(
+            "UPDATE sandboxes SET boot_used_at = now(), last_seen_at = now()
+             WHERE thread_id = $1 AND generation = $2 AND boot_jti = $3 AND boot_used_at IS NULL
+               AND destroyed_at IS NULL",
+        )
+        .bind(thread_id)
+        .bind(generation)
+        .bind(jti)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(used == 1)
+    }
+
+    /// How a session token stands.
+    pub async fn check_session(
+        &self,
+        thread_id: Uuid,
+        generation: i64,
+        jti: Uuid,
+    ) -> StoreResult<SessionCheck> {
+        let row: Option<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+            "SELECT session_jti, pending_session_jti FROM sandboxes
+             WHERE thread_id = $1 AND generation = $2 AND destroyed_at IS NULL",
+        )
+        .bind(thread_id)
+        .bind(generation)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(match row {
+            Some((current, pending)) if current == Some(jti) || pending == Some(jti) => SessionCheck::Valid,
+            _ => SessionCheck::Revoked,
+        })
+    }
+
+    /// Record the session token issued in a `welcome`. It replaces any
+    /// earlier unconfirmed one, which is thereby discarded.
+    pub async fn session_issued(&self, thread_id: Uuid, generation: i64, jti: Uuid) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE sandboxes SET pending_session_jti = $3, last_seen_at = now()
+             WHERE thread_id = $1 AND generation = $2",
+        )
+        .bind(thread_id)
+        .bind(generation)
+        .bind(jti)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The daemon's first `status` confirmed it saved token `jti`: it becomes
+    /// the only valid session token, revoking the one used to connect.
+    pub async fn session_confirmed(&self, thread_id: Uuid, generation: i64, jti: Uuid) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE sandboxes SET session_jti = $3, pending_session_jti = NULL, last_seen_at = now()
+             WHERE thread_id = $1 AND generation = $2 AND pending_session_jti = $3",
+        )
+        .bind(thread_id)
+        .bind(generation)
+        .bind(jti)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The daemon showed a sign of life.
+    pub async fn sandbox_seen(&self, thread_id: Uuid, generation: i64) -> StoreResult<()> {
+        sqlx::query("UPDATE sandboxes SET last_seen_at = now() WHERE thread_id = $1 AND generation = $2")
+            .bind(thread_id)
+            .bind(generation)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}
