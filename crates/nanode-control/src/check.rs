@@ -151,12 +151,12 @@ pub fn check(get: &dyn Fn(&str) -> Option<String>) -> Report {
         return report(get, None, problems);
     };
 
-    // Daytona's own settings, read the way `app::configured_provider` reads
-    // them, unless the provider variable itself needed a stand-in.
+    // Daytona's own settings, read the way `app::build` reads them, unless
+    // the provider variable itself needed a stand-in.
     let mut daytona = None;
     if config.sandbox == SandboxProviderConfig::Daytona && !problems.contains_key(&Feature::Sandbox) {
         let (provider, found) = read_with_stand_ins(get, |lookup| {
-            nanode_sandbox::daytona::DaytonaConfig::from_lookup(lookup)
+            crate::config::daytona_config(lookup)
                 .and_then(nanode_sandbox::daytona::DaytonaProvider::new)
                 .map_err(provider_problem)
         });
@@ -228,7 +228,7 @@ fn provider_problem(e: nanode_sandbox::ProviderError) -> ConfigError {
         };
     };
     let rest = message[v.name.len()..].trim_start_matches([' ', ':']);
-    if rest == "is not set" {
+    if rest == "is not set" || rest.starts_with("is not set:") {
         return ConfigError::Missing(v.name);
     }
     // The JSON settings describe their shape in braces before the colon.

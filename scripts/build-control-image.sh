@@ -82,7 +82,7 @@ set +e
 out="$(docker run --rm --network none "$TAG" --check-config)"
 code=$?
 set -e
-[ "$code" = 1 ] && for v in PUBLIC_BASE_URL NANODE_ALLOWED_USERS DAEMON_TOKEN_SIGNING_KEY DATABASE_URL SUPABASE_URL ANTHROPIC_API_KEY DAYTONA_API_KEY S3_ENDPOINT GITHUB_APP_ID APNS_TEAM_ID SECRETS_ENCRYPTION_KEY CRON_SHARED_SECRET; do
+[ "$code" = 1 ] && for v in PUBLIC_BASE_URL NANODE_ALLOWED_USERS DAEMON_TOKEN_SIGNING_KEY DATABASE_URL SUPABASE_URL ANTHROPIC_API_KEY DAYTONA_API_KEY DAYTONA_SNAPSHOTS S3_ENDPOINT GITHUB_APP_ID APNS_TEAM_ID SECRETS_ENCRYPTION_KEY CRON_SHARED_SECRET; do
   printf '%s' "$out" | grep -q "$v" || { echo "      --check-config did not name $v"; code=99; }
 done
 printf '%s' "$out" | grep -q '^nanode-control would not start' || code=98
@@ -122,6 +122,7 @@ container="$(docker run -d --network host \
   -e SUPABASE_URL=http://127.0.0.1:1 -e ANTHROPIC_BASE_URL=http://127.0.0.1:1 -e NANODE_ALLOWED_USERS='*' \
   -e ANTHROPIC_API_KEY=sk-ant-fake-image-check \
   -e DAYTONA_API_URL="http://127.0.0.1:$daytona_port/api" -e DAYTONA_API_KEY=nanode-dummy-image-check \
+  -e DAYTONA_SNAPSHOTS='{"default": {"medium": "nanode-vm-image-check"}}' \
   -e DAEMON_TOKEN_SIGNING_KEY="$(openssl rand -base64 48)" \
   -e PROXY_TOKEN_SIGNING_KEY="$(openssl rand -base64 48)" \
   -e NANODE_ENV=image-check -e RUST_LOG=info \

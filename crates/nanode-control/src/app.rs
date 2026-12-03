@@ -238,7 +238,7 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
             (SandboxProviderConfig::Daytona, Some(daytona)) => verified_daytona(daytona).await?,
             (SandboxProviderConfig::Daytona, None) => {
                 verified_daytona(
-                    nanode_sandbox::daytona::DaytonaConfig::from_env()
+                    crate::config::daytona_config(|name| std::env::var(name).ok())
                         .map_err(|e| anyhow::anyhow!("daytona provider: {e}"))?,
                 )
                 .await?

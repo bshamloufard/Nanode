@@ -28,6 +28,7 @@ const MINIMUM: &[(&str, &str)] = &[
     ("SUPABASE_URL", "https://project.supabase.example.test"),
     ("ANTHROPIC_API_KEY", "sk-ant-fake-check-tests"),
     ("DAYTONA_API_KEY", "nanode-dummy-daytona-key"),
+    ("DAYTONA_SNAPSHOTS", r#"{"default": {"medium": "nanode-vm-1"}}"#),
     ("NANODE_ALLOWED_USERS", "owner@example.test"),
 ];
 
@@ -402,6 +403,10 @@ fn adapter_errors_name_their_variable() {
         ConfigError::Missing("DAYTONA_API_KEY")
     );
     assert_eq!(
+        provider_problem(fatal("DAYTONA_SNAPSHOTS is not set: it names a snapshot")),
+        ConfigError::Missing("DAYTONA_SNAPSHOTS")
+    );
+    assert_eq!(
         provider_problem(fatal("DAYTONA_API_URL is not a URL: relative URL without a base")),
         ConfigError::Invalid {
             name: "DAYTONA_API_URL",
@@ -578,4 +583,36 @@ fn no_value_is_printed_when_every_variable_is_wrong() {
     }
     let text = check(&lookup(&vars)).render();
     assert_no_marker(&vars, &text);
+}
+
+/// Newcomer (1): with Daytona, the service needs a snapshot of Nanode's
+/// sandbox image. Daytona's stock snapshots have no Nanode daemon in them,
+/// so there is no default to fall back on.
+#[test]
+fn daytona_needs_a_snapshot_of_nanodes_image() {
+    let report = check(&env(&with(&[("DAYTONA_SNAPSHOTS", "")])));
+    assert!(!report.would_start(), "{}", report.render());
+    assert_eq!(
+        status(&report, Feature::Sandbox),
+        &Status::Problems {
+            missing: vec!["DAYTONA_SNAPSHOTS"],
+            invalid: vec![],
+        }
+    );
+    assert!(
+        line(&report, Feature::Sandbox).contains("\"The sandbox image\""),
+        "{}",
+        report.render()
+    );
+    // The local provider needs none.
+    let report = check(&env(&with(&[
+        ("DAYTONA_SNAPSHOTS", ""),
+        ("DAYTONA_API_KEY", ""),
+        ("NANODE_SANDBOX_PROVIDER", "local"),
+        ("NANODE_ALLOW_INSECURE_LOCAL_PROVIDER", "1"),
+        ("NANODE_LOCAL_SANDBOX_ROOT", "/tmp/nowhere"),
+        ("NANODE_LOCAL_DAEMON_BIN", "/tmp/nowhere/nanoded"),
+        ("NANODE_SANDBOX_SIZE", "local"),
+    ])));
+    assert!(report.would_start(), "{}", report.render());
 }

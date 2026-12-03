@@ -118,7 +118,9 @@ impl Feature {
             }
             Feature::Database | Feature::SignIn | Feature::Storage => "See NEEDS_FROM_OWNER.md item 7.",
             Feature::Model => "See NEEDS_FROM_OWNER.md item 4.",
-            Feature::Sandbox => "See NEEDS_FROM_OWNER.md items 1 and 3.",
+            Feature::Sandbox => {
+                "See NEEDS_FROM_OWNER.md items 1 and 3; DAYTONA_SNAPSHOTS names your snapshot of Nanode's sandbox image (README.md, \"The sandbox image\")."
+            }
             Feature::GitHub => "See NEEDS_FROM_OWNER.md item 12.",
             Feature::Push => "See NEEDS_FROM_OWNER.md item 9.",
             Feature::Secrets => "See NEEDS_FROM_OWNER.md item 13.",
@@ -146,8 +148,8 @@ pub enum Need {
 pub enum ReadBy {
     /// [`super::Config::from_lookup`].
     Config,
-    /// `nanode_sandbox::daytona::DaytonaConfig::from_lookup`, when the
-    /// provider is Daytona.
+    /// [`super::daytona_config`] (`DaytonaConfig::from_lookup` and the
+    /// snapshot requirement), when the provider is Daytona.
     Daytona,
     /// The log filter, set up in `main`.
     Logging,
@@ -267,7 +269,11 @@ pub const VARS: &[Var] = &[
         .stand_in(DUMMY_KEY),
     var("DAYTONA_ORGANIZATION_ID", F::Sandbox, Optional).read_by(ReadBy::Daytona),
     var("DAYTONA_TARGET", F::Sandbox, Optional).read_by(ReadBy::Daytona),
-    var("DAYTONA_SNAPSHOTS", F::Sandbox, Optional).read_by(ReadBy::Daytona),
+    // Required: the adapter's default, Daytona's stock snapshots, has no
+    // Nanode daemon (super::daytona_config).
+    var("DAYTONA_SNAPSHOTS", F::Sandbox, Required)
+        .read_by(ReadBy::Daytona)
+        .stand_in(r#"{"default": {"medium": "nanode-dummy-snapshot"}}"#),
     var("DAYTONA_SIZES", F::Sandbox, Optional).read_by(ReadBy::Daytona),
     var("DAYTONA_POOL", F::Sandbox, Optional).read_by(ReadBy::Daytona),
     var("DAYTONA_AGENT_USER", F::Sandbox, Optional).read_by(ReadBy::Daytona),
@@ -391,15 +397,13 @@ mod tests {
             .collect();
         assert_eq!(read, listed, "Config::from_lookup and VARS differ");
 
-        let daytona = asked(&full(&[]), |get| {
-            nanode_sandbox::daytona::DaytonaConfig::from_lookup(get)
-        });
+        let daytona = asked(&full(&[]), |get| crate::config::daytona_config(get));
         let listed: BTreeSet<String> = VARS
             .iter()
             .filter(|v| v.read_by == ReadBy::Daytona)
             .map(|v| v.name.to_owned())
             .collect();
-        assert_eq!(daytona, listed, "DaytonaConfig::from_lookup and VARS differ");
+        assert_eq!(daytona, listed, "daytona_config and VARS differ");
     }
 
     #[test]
@@ -504,6 +508,21 @@ mod tests {
             if find(name).is_some_and(|v| v.secret) {
                 assert!(value.is_empty(), "{name} has a value in .env.example");
             }
+        }
+    }
+
+    /// What the service cannot start without is set, not commented out,
+    /// in `.env.example`.
+    #[test]
+    fn env_example_leaves_no_required_variable_commented_out() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.env.example");
+        let text = std::fs::read_to_string(path).expect(".env.example");
+        for v in VARS.iter().filter(|v| v.feature.required() && v.need == Required) {
+            assert!(
+                text.lines().any(|l| l.starts_with(&format!("{}=", v.name))),
+                "{} is required and commented out in .env.example",
+                v.name
+            );
         }
     }
 

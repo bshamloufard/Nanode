@@ -33,7 +33,7 @@ pub enum ConfigError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SandboxProviderConfig {
     /// Daytona, configured from the `DAYTONA_*` variables by
-    /// `nanode_sandbox::daytona::from_env`.
+    /// [`daytona_config`].
     Daytona,
     /// Sandboxes as plain processes on this computer. No isolation: allowed
     /// only with `NANODE_ALLOW_INSECURE_LOCAL_PROVIDER=1`.
@@ -551,6 +551,24 @@ impl Config {
     }
 }
 
+/// The Daytona adapter's settings as the control plane takes them: read by
+/// `DaytonaConfig::from_lookup`, with `DAYTONA_SNAPSHOTS` required. The
+/// adapter's own default is Daytona's stock snapshots, which have no Nanode
+/// daemon in them, so every thread would fail on one; the provider check
+/// (`nanode-provider-check`) keeps that default for its own runs.
+pub fn daytona_config(
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<nanode_sandbox::daytona::DaytonaConfig, nanode_sandbox::ProviderError> {
+    let config = nanode_sandbox::daytona::DaytonaConfig::from_lookup(&get)?;
+    if get("DAYTONA_SNAPSHOTS").is_none_or(|v| v.trim().is_empty()) {
+        return Err(nanode_sandbox::ProviderError::fatal(
+            "DAYTONA_SNAPSHOTS is not set: it names the snapshot of Nanode's sandbox image \
+             (README.md, \"The sandbox image\"); Daytona's own snapshots have no Nanode daemon",
+        ));
+    }
+    Ok(config)
+}
+
 /// A URL as text without its trailing slash.
 fn trimmed(url: &Url) -> &str {
     url.as_str().trim_end_matches('/')
@@ -700,6 +718,25 @@ mod tests {
             Config::from_lookup(with(Some("*"))).unwrap().auth.allowed_users,
             crate::auth::AllowedUsers::Anyone
         );
+    }
+
+    /// Newcomer (1): the control plane takes no stock Daytona snapshot.
+    #[test]
+    fn daytona_needs_a_snapshot_named() {
+        let with = |snapshots: Option<&'static str>| {
+            move |name: &str| match name {
+                "DAYTONA_API_KEY" => Some("nanode-dummy-daytona".to_owned()),
+                "DAYTONA_SNAPSHOTS" => snapshots.map(str::to_owned),
+                _ => None,
+            }
+        };
+        for unset in [None, Some(""), Some("  ")] {
+            let err = daytona_config(with(unset)).unwrap_err().to_string();
+            assert!(err.contains("DAYTONA_SNAPSHOTS is not set"), "{err}");
+        }
+        let config = daytona_config(with(Some(r#"{"default": {"medium": "nanode-vm-1"}}"#))).expect("config");
+        assert_eq!(config.snapshot_for("default", "medium"), Some("nanode-vm-1"));
+        assert_eq!(config.snapshot_for("default", "small"), None);
     }
 
     #[test]
