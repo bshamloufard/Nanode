@@ -534,20 +534,24 @@ impl SandboxProvider for StubProvider {
         port: u16,
         ttl: Duration,
     ) -> Result<ExposedPort, ProviderError> {
-        self.with(|s| s.expose_calls += 1);
+        let exposed = {
+            let mut s = self.state.lock().unwrap();
+            s.expose_calls += 1;
+            if s.expose_unsupported {
+                return Err(ProviderError::Unsupported);
+            }
+            let n = s.exposed.len() + 1;
+            let handle = format!("h-{n}");
+            s.exposed.push((sandbox.id.clone(), port, handle.clone()));
+            ExposedPort {
+                url: Url::parse(&format!("http://127.0.0.1:9/tok-{n}/")).expect("url"),
+                expires_at: Utc::now() + chrono::Duration::from_std(ttl).expect("ttl"),
+                handle,
+            }
+        };
+        // The URL exists at the vendor's from here; the answer is slow.
         let _held = self.expose_gate.lock().await;
-        let mut s = self.state.lock().unwrap();
-        if s.expose_unsupported {
-            return Err(ProviderError::Unsupported);
-        }
-        let n = s.exposed.len() + 1;
-        let handle = format!("h-{n}");
-        s.exposed.push((sandbox.id.clone(), port, handle.clone()));
-        Ok(ExposedPort {
-            url: Url::parse(&format!("http://127.0.0.1:9/tok-{n}/")).expect("url"),
-            expires_at: Utc::now() + chrono::Duration::from_std(ttl).expect("ttl"),
-            handle,
-        })
+        Ok(exposed)
     }
 
     async fn revoke_port(&self, _sandbox: &SandboxRef, exposed: &ExposedPort) -> Result<(), ProviderError> {

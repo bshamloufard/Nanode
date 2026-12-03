@@ -357,11 +357,64 @@ async fn live_view(State(core): State<Core>, User(user): User, P(id): P<Uuid>) -
         provider: row.provider.clone(),
         id: row.provider_ref.clone(),
     };
+    let exposing = Exposing {
+        watch,
+        thread_id: id,
+        generation,
+        sandbox,
+        kind,
+        web_port: started.web_port,
+        web_path,
+    };
+    // Exposing and remembering run in a task of their own: neither the
+    // request's timeout nor a client that goes away can stop it between
+    // the two, which would leave a URL the provider made and nothing here
+    // to revoke it. A view nobody is left to receive is revoked at once.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let task = core.clone();
+    tokio::spawn(async move {
+        let made = expose_and_remember(&task, exposing).await;
+        if let Err(Ok((_, handle))) = tx.send(made) {
+            if let Some(held) = task.live_views.take_one(id, &handle) {
+                task.revoke_held(id, held, "not delivered").await;
+            }
+        }
+    });
+    let (view, _) = rx.await.map_err(|_| ApiError::internal())??;
+    Ok(Json(view))
+}
+
+/// What a live view is made from once the desktop runs.
+struct Exposing {
+    watch: Watching,
+    thread_id: Uuid,
+    generation: i64,
+    sandbox: SandboxRef,
+    kind: LiveViewKind,
+    web_port: u16,
+    web_path: WebPath,
+}
+
+/// Expose the desktop's web port, remember it, and check that the thread
+/// is still active on the same machine and that its desktop has not
+/// stopped since it was asked for; revoke it otherwise. The view, and the
+/// provider's handle for it.
+async fn expose_and_remember(core: &Core, e: Exposing) -> ApiResult<(LiveView, String)> {
+    let Exposing {
+        watch,
+        thread_id: id,
+        generation,
+        sandbox,
+        kind,
+        web_port,
+        web_path,
+    } = e;
+    let provider = core.provider.provider.clone();
     let ttl = core.tunables.live_view_ttl.min(LIVE_VIEW_MAX_TTL);
     let exposed = core
         .with_retries(|| {
             let (provider, sandbox) = (provider.clone(), sandbox.clone());
-            async move { provider.expose_port(&sandbox, started.web_port, ttl).await }
+            async move { provider.expose_port(&sandbox, web_port, ttl).await }
         })
         .await
         .map_err(|e| match e {
@@ -396,27 +449,36 @@ async fn live_view(State(core): State<Core>, User(user): User, P(id): P<Uuid>) -
     let still = core
         .store
         .thread(id)
-        .await?
-        .is_some_and(|t| t.state() == ThreadState::Active && t.generation == generation);
+        .await
+        .map(|t| t.is_some_and(|t| t.state() == ThreadState::Active && t.generation == generation));
     if let Err(held) = remembered {
         core.revoke_held(id, held, "desktop stopped").await;
-        return Err(if still {
-            unavailable_desktop("The desktop stopped while its live view was made; ask again.")
-        } else {
-            not_active()
+        return Err(match still {
+            Ok(true) => unavailable_desktop("The desktop stopped while its live view was made; ask again."),
+            Ok(false) => not_active(),
+            Err(e) => e.into(),
         });
     }
-    let Some((url, client_kind)) = built.filter(|_| still) else {
-        if let Some(held) = core.live_views.take_one(id, &handle) {
-            core.revoke_held(id, held, "not active").await;
-        }
-        return Err(if still { ApiError::internal() } else { not_active() });
+    let built = match still {
+        Ok(true) => built.ok_or_else(ApiError::internal),
+        Ok(false) => Err(not_active()),
+        Err(e) => Err(e.into()),
     };
-    Ok(Json(LiveView {
+    let (url, client_kind) = match built {
+        Ok(built) => built,
+        Err(e) => {
+            if let Some(held) = core.live_views.take_one(id, &handle) {
+                core.revoke_held(id, held, "not active").await;
+            }
+            return Err(e);
+        }
+    };
+    let view = LiveView {
         url: Secret::new(url.to_string()),
         kind: client_kind,
         expires_at,
-    }))
+    };
+    Ok((view, handle))
 }
 
 /// `POST /v1/threads/{id}/desktop/control`: forwards `desktop.control`;

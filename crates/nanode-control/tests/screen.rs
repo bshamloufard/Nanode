@@ -1084,6 +1084,85 @@ async fn a_desktop_that_stops_while_its_live_view_is_made_has_it_revoked() {
 }
 
 #[tokio::test]
+async fn a_live_view_nobody_waits_for_is_still_remembered_and_then_revoked() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+
+    // The provider has made the URL but not yet answered when the client
+    // goes away.
+    let gate = app.provider.expose_gate.lock().await;
+    let asked = ask_live_view(&app, &token, thread);
+    answer_start(&mut d, 6080).await;
+    eventually("the port is being exposed", || async {
+        app.provider.with(|s| s.expose_calls) == 1
+    })
+    .await;
+    asked.abort();
+    let _ = asked.await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(gate);
+
+    // The exposure ran to its end and, with nobody to hand it to, was
+    // revoked: no URL is left that nothing here knows of.
+    eventually("the undelivered view is revoked", || async {
+        revoked(&app) == ["h-1"]
+    })
+    .await;
+    assert_eq!(app.core.live_views.count(thread), 0);
+}
+
+#[tokio::test]
+async fn a_daemon_that_disconnects_leaves_no_desktop_running_in_caught_up() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    // A subscriber keeps the thread in the hub.
+    let mut c = ClientConn::open(&app, &token).await;
+    c.send(&ClientOp::Subscribe(Subscribe {
+        thread_id: thread,
+        after_seq: Some(0),
+    }))
+    .await;
+    c.until(|m| matches!(m, ServerMsg::CaughtUp(_)).then_some(()))
+        .await;
+    d.send(&desktop_status(true, ControlHolder::User, 0)).await;
+    eventually("the desktop runs", || async {
+        app.core.hub.desktop(thread).running
+    })
+    .await;
+
+    drop(d);
+    eventually("the daemon is gone", || async {
+        app.core.hub.daemon(thread).is_none()
+    })
+    .await;
+    let mut late = ClientConn::open(&app, &token).await;
+    late.send(&ClientOp::Subscribe(Subscribe {
+        thread_id: thread,
+        after_seq: None,
+    }))
+    .await;
+    let desktop = late
+        .until(|m| match m {
+            ServerMsg::CaughtUp(cu) => Some(cu.desktop.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(
+        desktop,
+        DesktopInfo {
+            running: false,
+            control: ControlHolder::Agent,
+        }
+    );
+}
+
+#[tokio::test]
 async fn control_reaches_the_daemon_and_the_state_reaches_clients() {
     let db = need_db!();
     let app = start(db).await;
