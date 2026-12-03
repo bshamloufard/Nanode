@@ -231,6 +231,25 @@ pub enum Command {
         /// The thread.
         thread: Uuid,
     },
+    /// The account: `account delete` deletes it, after asking.
+    Account {
+        /// `delete`.
+        #[command(subcommand)]
+        action: AccountAction,
+    },
+}
+
+/// What `nanode account` does.
+#[derive(Debug, Subcommand)]
+pub enum AccountAction {
+    /// Delete the account: every thread, its machines and stored files,
+    /// secrets, the GitHub link, devices and settings. There is no undo.
+    /// Asks for the word `delete` first, unless `--yes`; signs out after.
+    Delete {
+        /// Do not ask.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 /// What `nanode secrets` does.
@@ -371,6 +390,9 @@ async fn dispatch(args: Args) -> anyhow::Result<ExitCode> {
     match args.command {
         Command::Login { .. } | Command::Logout => unreachable!("handled above"),
         Command::Whoami => whoami(&ctx).await,
+        Command::Account {
+            action: AccountAction::Delete { yes },
+        } => delete_account(&ctx, yes).await,
         Command::Threads { all } => threads(&ctx, all).await,
         Command::New(a) => {
             let thread = create(&ctx, &a).await?;
@@ -902,6 +924,49 @@ fn prompt_hidden(prompt: &str) -> anyhow::Result<String> {
     }
     read.context("reading standard input")?;
     Ok(answer.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+/// What deleting the account does, for the user to read before they
+/// confirm. `deletes_sign_in` is the server's `limits.deletes_sign_in`.
+fn deletion_notice(deletes_sign_in: bool) -> String {
+    let sign_in = if deletes_sign_in {
+        "Your sign-in is deleted too."
+    } else {
+        "Your sign-in stays: signing in again finds an empty account."
+    };
+    format!(
+        "This deletes your Nanode account: every thread with its machines and stored files, \
+         your secrets, GitHub link, devices and settings. There is no undo.\n{sign_in}\n\
+         Not deleted: commits, branches and pull requests on GitHub (remove Nanode's GitHub App \
+         there yourself), what the model and sandbox providers keep under their own rules, \
+         and the service's logs (ids, no content)."
+    )
+}
+
+async fn delete_account(ctx: &Ctx, yes: bool) -> anyhow::Result<ExitCode> {
+    let me = ctx.api.get_value("/v1/me", &[]).await?;
+    let deletes_sign_in = me["limits"]["deletes_sign_in"].as_bool().unwrap_or(false);
+    eprintln!("{}", deletion_notice(deletes_sign_in));
+    if !yes {
+        eprint!("Type delete to confirm: ");
+        let _ = std::io::stderr().flush();
+        let mut answer = String::new();
+        std::io::stdin()
+            .read_line(&mut answer)
+            .context("reading the confirmation")?;
+        if answer.trim() != "delete" {
+            bail!("not confirmed; nothing was deleted");
+        }
+    }
+    // The server wants a token issued in the last few minutes.
+    ctx.api.sessions().lock().await.refresh().await?;
+    ctx.api.delete_me().await?;
+    ctx.api.sessions().lock().await.logout().await?;
+    ctx.print(
+        &json!({ "deleting": true, "deletes_sign_in": deletes_sign_in }),
+        |_| "The account is being deleted. Signed out.".to_owned(),
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn whoami(ctx: &Ctx) -> anyhow::Result<ExitCode> {
