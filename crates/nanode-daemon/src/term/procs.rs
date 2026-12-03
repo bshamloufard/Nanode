@@ -236,17 +236,137 @@ pub fn end_left(text: &str, key: &str) -> bool {
     ended
 }
 
+/// Yama's setting of who may trace a process.
+const PTRACE_SCOPE: &str = "/proc/sys/kernel/yama/ptrace_scope";
+
+/// What to write to [`PTRACE_SCOPE`], given whether the daemon is root and
+/// what it holds now (`None`: no Yama): `1` in place of `0`, so that a
+/// process may trace only its own descendants, nothing otherwise.
+fn ptrace_scope_raise(root: bool, current: Option<&str>) -> Option<&'static str> {
+    (root && current.map(str::trim) == Some("0")).then_some("1")
+}
+
+/// Where it can, makes the agent unable to trace the user's programs in
+/// the terminals it does not run itself (every terminal runs as the agent
+/// user): Yama's `ptrace_scope` goes from 0 to 1. A container usually
+/// cannot write it; that is no error.
+pub fn harden_ptrace() {
+    let root = nix::unistd::Uid::effective().is_root();
+    let current = std::fs::read_to_string(PTRACE_SCOPE).ok();
+    let Some(value) = ptrace_scope_raise(root, current.as_deref()) else {
+        return;
+    };
+    match std::fs::write(PTRACE_SCOPE, value) {
+        Ok(()) => tracing::info!("ptrace_scope raised to {value}: a process may trace only its descendants"),
+        Err(e) => tracing::info!(error = %e, "ptrace_scope is 0 and cannot be raised"),
+    }
+}
+
 /// Sends `signal` to the foreground process group of `shell`'s terminal.
 /// Returns that group.
 pub fn signal_foreground(shell: i32, signal: Signal) -> Option<i32> {
-    let p = stat(shell)?;
-    // Only a group of the shell's own session: the terminal is its.
-    let group = stat(p.tpgid).filter(|g| g.sid == shell).map(|g| g.pgrp)?;
+    let group = stat(shell)?.tpgid;
     if group <= 1 {
+        return None;
+    }
+    // Only a group of the shell's own session: the terminal is its. The
+    // group's members are looked for, not its leader, which may have
+    // exited while the rest runs (the first process of a pipeline).
+    if !all().iter().any(|p| p.pgrp == group && p.sid == shell) {
         return None;
     }
     let _ = killpg(Pid::from_raw(group), signal);
     Some(group)
+}
+
+/// The last process id given out in the daemon's pid namespace.
+pub fn last_pid() -> Option<i32> {
+    std::fs::read_to_string("/proc/sys/kernel/ns_last_pid")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Whether `pid` was given out after `from`, up to `to` (ids wrap).
+pub fn given_between(pid: i32, from: i32, to: i32) -> bool {
+    if from <= to {
+        pid > from && pid <= to
+    } else {
+        pid > from || pid <= to
+    }
+}
+
+/// The members of process group `group` in session `sid`, with their
+/// start times.
+pub fn group_members(group: i32, sid: i32) -> BTreeSet<(i32, u64)> {
+    all()
+        .into_iter()
+        .filter(|p| p.pgrp == group && p.sid == sid)
+        .map(|p| (p.pid, p.start))
+        .collect()
+}
+
+/// Whether `pid` ignores both SIGINT and SIGQUIT, as bash makes a
+/// background job do when job control is off.
+fn ignores_int_and_quit(pid: i32) -> bool {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return false;
+    };
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("SigIgn:"))
+        .and_then(|m| u64::from_str_radix(m.trim(), 16).ok())
+        .is_some_and(|m| m & 0b110 == 0b110)
+}
+
+/// Kills what is left of the command in `shell`'s foreground: its process
+/// group, when job control put it in one of its own; otherwise (job
+/// control off, the command in the shell's own group) the group's members
+/// that were not there before the command (`before`), but neither the
+/// shell nor a background job. Returns how many groups or processes.
+pub fn kill_foreground(shell: i32, before: &BTreeSet<(i32, u64)>) -> usize {
+    let Some(group) = stat(shell).map(|p| p.tpgid) else {
+        return 0;
+    };
+    if group > 1 && group != shell {
+        return usize::from(signal_foreground(shell, Signal::SIGKILL).is_some());
+    }
+    let mut n = 0;
+    for p in all() {
+        if p.pgrp == shell
+            && p.sid == shell
+            && p.pid != shell
+            && !before.contains(&(p.pid, p.start))
+            && !ignores_int_and_quit(p.pid)
+        {
+            let _ = kill(Pid::from_raw(p.pid), Signal::SIGKILL);
+            n += 1;
+        }
+    }
+    n
+}
+
+/// The number of `pselect6`, in which bash's line editor waits for keys.
+#[cfg(target_arch = "x86_64")]
+const PSELECT6: Option<&str> = Some("270");
+#[cfg(target_arch = "aarch64")]
+const PSELECT6: Option<&str> = Some("72");
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+const PSELECT6: Option<&str> = None;
+
+/// Whether `shell` waits in its line editor: no job of its own in the
+/// foreground and blocked where the line editor waits (`read` and
+/// `select` wait elsewhere; a child, in `wait4`).
+pub fn in_line_editor(shell: i32) -> bool {
+    let Some(pselect) = PSELECT6 else {
+        return false;
+    };
+    if stat(shell).is_none_or(|p| p.tpgid != shell) {
+        return false;
+    }
+    std::fs::read_to_string(format!("/proc/{shell}/syscall"))
+        .is_ok_and(|s| s.split_whitespace().next() == Some(pselect))
 }
 
 #[cfg(test)]
@@ -355,5 +475,15 @@ mod tests {
         assert!(end_now(&target));
         let _ = child.wait();
         assert!(!end_now(&target));
+    }
+
+    #[test]
+    fn ptrace_scope_is_raised_from_0_by_root_only() {
+        assert_eq!(ptrace_scope_raise(true, Some("0\n")), Some("1"));
+        for kept in ["1\n", "2", "3", "x"] {
+            assert_eq!(ptrace_scope_raise(true, Some(kept)), None, "{kept}");
+        }
+        assert_eq!(ptrace_scope_raise(true, None), None, "no Yama");
+        assert_eq!(ptrace_scope_raise(false, Some("0")), None, "not root");
     }
 }

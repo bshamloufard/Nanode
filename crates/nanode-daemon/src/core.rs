@@ -229,6 +229,7 @@ pub fn start(
     // The user's secrets, read afresh each time a terminal is made, so a
     // deleted secret is in no shell opened afterwards.
     let secrets = Secrets::default();
+    crate::term::procs::harden_ptrace();
     let terms = crate::term::Terminals::new(
         runner.clone(),
         &settings.home,
@@ -375,6 +376,18 @@ pub fn start(
     ) {
         tracing::error!(error = format!("{e:#}"), "cannot serve the local socket");
     }
+    // What a diff that timed out under an earlier daemon left in `.git`.
+    let mut git_env = core.base_env();
+    git_env.extend(gitsetup::git_env(&core.settings.git_config()));
+    tokio::spawn(crate::workspace::remove_index_copies(
+        capsule::git::Git {
+            runner: core.runner.clone(),
+            env: git_env,
+            exe: core.settings.exe.clone(),
+        },
+        core.settings.workspace.clone(),
+        core.settings.home.clone(),
+    ));
     let handle = tokio::spawn(core.run(rx, pi_rx, local_rx, internal_rx, capsule_rx));
     (tx, handle, terms)
 }
@@ -1783,7 +1796,7 @@ impl Core {
     }
 
     fn on_assistant_end(&mut self, message: &Value) {
-        let outs = self.items.message_end();
+        let outs = self.items.message_end(&self.redactor);
         self.emit_outs(outs);
         let Some(turn) = self.turn.as_mut() else {
             return;
@@ -1836,7 +1849,7 @@ impl Core {
 
     fn on_settled(&mut self, aborted: bool) {
         self.cancel_approvals();
-        let outs = self.items.close_all();
+        let outs = self.items.close_all(&self.redactor);
         self.emit_outs(outs);
         let by = self.run_abort.take();
         let fate = self.started_fate();
@@ -1899,7 +1912,7 @@ impl Core {
         if self.stopping {
             return;
         }
-        let outs = self.items.close_all();
+        let outs = self.items.close_all(&self.redactor);
         self.emit_outs(outs);
         let fate = self.started_fate();
         if let Some(turn) = self.turn.take() {

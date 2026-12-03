@@ -727,6 +727,55 @@ async fn abort_and_the_timeout_stop_a_command_and_the_shell_carries_on() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_bash_tool_takes_a_timeout_as_pi_does_and_says_what_its_shell_keeps() {
+    let (pi, env) = pi_or_skip!("the_bash_tool_takes_a_timeout_as_pi_does_and_says_what_its_shell_keeps");
+    let s = Setup::start(pi, false, &env).await;
+    // A timeout Pi refuses is refused, and the command does not run.
+    for (seq, timeout, refusal) in [
+        (1, json!(0), "Invalid timeout: must be a finite number of seconds"),
+        (
+            2,
+            json!(-1),
+            "Invalid timeout: must be a finite number of seconds",
+        ),
+        (
+            3,
+            json!(3_000_000),
+            "Invalid timeout: maximum is 2147483.647 seconds",
+        ),
+    ] {
+        s.cp.push_replies([Reply::Tool {
+            name: "bash".into(),
+            input: json!({"command": "echo ran-4170091", "timeout": timeout}),
+        }]);
+        s.cp.input(seq, MessageMode::Queue, "a command with a bad timeout");
+        let started =
+            s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([seq]))
+                .await;
+        s.cp.wait_event("turn.completed", |e| e.turn_id == started.turn_id)
+            .await;
+        let item = bash_items(&s.cp).pop().expect("the item");
+        assert_eq!(item["status"], "error", "{timeout}: {item}");
+        let text = item["output"]["text"].as_str().expect("text");
+        assert!(text.contains(refusal), "{timeout}: {text}");
+        assert!(!text.contains("ran-4170091"), "{timeout}: {text}");
+    }
+    // The description says what the shared shell does differently.
+    let tools = s.cp.model_requests()[0].body["tools"].clone();
+    let bash = tools
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|t| t["name"] == "bash")
+        .expect("bash")
+        .clone();
+    let description = bash["description"].as_str().expect("description");
+    assert!(!description.contains("do not get input"), "{description}");
+    assert!(description.contains("waits for the user"), "{description}");
+    assert!(description.contains("keep running"), "{description}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_busy_terminal_fails_the_command_and_a_dead_shell_is_replaced() {
     let (pi, mut env) = pi_or_skip!("a_busy_terminal_fails_the_command_and_a_dead_shell_is_replaced");
     env.push(("NANODE_TEST_TERM_BUSY_MS", "1500"));

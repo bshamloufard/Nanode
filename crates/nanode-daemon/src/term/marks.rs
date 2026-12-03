@@ -29,10 +29,21 @@ pub enum Mark {
     /// A command starts running (bash's `PS0`).
     Start,
     /// A command ended and the prompt is next: its exit status, and the
-    /// daemon's id for it when the daemon sent it.
-    Prompt { id: Option<u64>, status: i32 },
+    /// daemon's id for it and the value the daemon made for it, when the
+    /// daemon sent it.
+    Prompt {
+        id: Option<u64>,
+        nonce: String,
+        status: i32,
+    },
     /// The prompt is on the screen and the line editor reads keys.
     Ready,
+    /// The shell did not take command `id`, and asks for it again once its
+    /// next prompt is drawn.
+    Again { id: u64 },
+    /// The daemon asked, and the shell is at a new prompt since command
+    /// `id` (with its value): that command ended without its end mark.
+    Unknown { id: u64, nonce: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,11 +109,13 @@ impl Parser {
                 }
             },
             State::Esc => self.after_esc(b),
-            State::EscInter => {
-                if !(0x20..=0x2f).contains(&b) {
-                    self.state = State::Normal;
-                }
-            }
+            // An ESC starts a new sequence, as in a terminal: output cut
+            // short before a mark must not swallow it.
+            State::EscInter => match b {
+                0x1b => self.state = State::Esc,
+                0x20..=0x2f => {}
+                _ => self.state = State::Normal,
+            },
             State::Csi => {
                 if (0x40..=0x7e).contains(&b) {
                     self.state = State::Normal;
@@ -182,27 +195,41 @@ impl Parser {
     }
 }
 
-/// `a;<id>[;<syntax>]`, `s`, `p;<id or empty>;<status>`, `r`.
+/// `a;<id>[;<syntax>]`, `s`, `p;<id or empty>;<nonce or empty>;<status>`,
+/// `r`, `u;<id>;<nonce>`, `w;<id>`.
 fn parse_mark(rest: &str) -> Option<Mark> {
-    let mut parts = rest.splitn(3, ';');
-    match parts.next()? {
+    let (kind, rest) = rest.split_once(';').unwrap_or((rest, ""));
+    match kind {
         "a" => {
+            let mut parts = rest.splitn(2, ';');
             let id = parts.next()?.parse().ok()?;
             let syntax = parts.next().map(str::to_owned).filter(|s| !s.is_empty());
             Some(Mark::Ack { id, syntax })
         }
         "s" => Some(Mark::Start),
         "p" => {
+            let mut parts = rest.splitn(3, ';');
             let id = parts.next()?;
             let id = if id.is_empty() {
                 None
             } else {
                 Some(id.parse().ok()?)
             };
+            let nonce = parts.next()?.to_owned();
             let status = parts.next()?.parse().ok()?;
-            Some(Mark::Prompt { id, status })
+            Some(Mark::Prompt { id, nonce, status })
         }
         "r" => Some(Mark::Ready),
+        "w" => Some(Mark::Again {
+            id: rest.parse().ok()?,
+        }),
+        "u" => {
+            let (id, nonce) = rest.split_once(';')?;
+            Some(Mark::Unknown {
+                id: id.parse().ok()?,
+                nonce: nonce.to_owned(),
+            })
+        }
         _ => None,
     }
 }
@@ -298,6 +325,17 @@ impl Tail {
         self.text.drain(..from);
     }
 
+    /// The kept text, for a test.
+    #[cfg(test)]
+    pub fn clone_text(&self) -> String {
+        self.text.clone()
+    }
+
+    /// Whether the text is empty or ends a line.
+    pub fn ends_with_newline(&self) -> bool {
+        self.text.is_empty() || self.text.ends_with('\n')
+    }
+
     /// The kept text and whether anything was cut from its front.
     pub fn take(&mut self) -> (String, bool) {
         self.cut();
@@ -334,7 +372,7 @@ mod tests {
 
     #[test]
     fn one_command_as_bash_prints_it() {
-        let stream: &[u8] = b"\r\x1b[K\r\x1b]6973;TOK;a;1\x07$ echo hi\r\n\x1b[?2004l\r\x1b]6973;TOK;s\x07hi\r\n\x1b]6973;TOK;p;1;0\x07\x1b]6973;TOK;r\x07\x1b[?2004h$ ";
+        let stream: &[u8] = b"\r\x1b[K\r\x1b]6973;TOK;a;1\x07$ echo hi\r\n\x1b[?2004l\r\x1b]6973;TOK;s\x07hi\r\n\x1b]6973;TOK;p;1;n1;0\x07\x1b]6973;TOK;r\x07\x1b[?2004h$ ";
         assert_eq!(
             parse("TOK", &[stream]),
             vec![
@@ -346,6 +384,7 @@ mod tests {
                 t("hi\n"),
                 Piece::Mark(Mark::Prompt {
                     id: Some(1),
+                    nonce: "n1".to_owned(),
                     status: 0
                 }),
                 Piece::Mark(Mark::Ready),
@@ -356,7 +395,7 @@ mod tests {
 
     #[test]
     fn marks_split_across_reads_are_found() {
-        let stream: &[u8] = b"x\x1b]6973;TOK;p;12;130\x07y";
+        let stream: &[u8] = b"x\x1b]6973;TOK;p;12;f00d;130\x07y";
         for cut in 0..stream.len() {
             let (a, b) = stream.split_at(cut);
             assert_eq!(
@@ -365,6 +404,7 @@ mod tests {
                     t("x"),
                     Piece::Mark(Mark::Prompt {
                         id: Some(12),
+                        nonce: "f00d".to_owned(),
                         status: 130
                     }),
                     t("y")
@@ -377,11 +417,25 @@ mod tests {
     #[test]
     fn a_mark_with_another_token_is_text_left_out() {
         assert_eq!(
-            parse("TOK", &[b"a\x1b]6973;OTHER;p;1;0\x07b\x1b]6973;TOK;p;;0\x1b\\c"]),
-            vec![t("ab"), Piece::Mark(Mark::Prompt { id: None, status: 0 }), t("c")]
+            parse(
+                "TOK",
+                &[b"a\x1b]6973;OTHER;p;1;n;0\x07b\x1b]6973;TOK;p;;;0\x1b\\c"]
+            ),
+            vec![
+                t("ab"),
+                Piece::Mark(Mark::Prompt {
+                    id: None,
+                    nonce: String::new(),
+                    status: 0
+                }),
+                t("c")
+            ]
         );
         // Printed as plain text (no escape), it is just text.
-        assert_eq!(parse("TOK", &[b"]6973;TOK;p;1;0"]), vec![t("]6973;TOK;p;1;0")]);
+        assert_eq!(
+            parse("TOK", &[b"]6973;TOK;p;1;n;0"]),
+            vec![t("]6973;TOK;p;1;n;0")]
+        );
     }
 
     #[test]
@@ -395,6 +449,40 @@ mod tests {
                 ]
             ),
             vec![t("red\nbar\r50%\nend")]
+        );
+    }
+
+    #[test]
+    fn an_escape_cut_short_does_not_swallow_the_next_mark() {
+        // Output that ends in ESC and an intermediate byte, or in an
+        // unfinished CSI: the ESC of the mark starts a new sequence, as in
+        // a terminal.
+        for cut in [&b"\x1b("[..], b"\x1b#", b"\x1b ( ", b"\x1b[", b"\x1b[1;"] {
+            let stream = [b"x".as_slice(), cut, b"\x1b]6973;TOK;p;3;n;0\x07y"].concat();
+            assert_eq!(
+                parse("TOK", &[&stream]),
+                vec![
+                    t("x"),
+                    Piece::Mark(Mark::Prompt {
+                        id: Some(3),
+                        nonce: "n".to_owned(),
+                        status: 0
+                    }),
+                    t("y")
+                ],
+                "{cut:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_end_carries_the_id_and_the_value() {
+        assert_eq!(
+            parse("T", &[b"\x1b]6973;T;u;5;ab12\x07\x1b]6973;T;u;;\x07"]),
+            vec![Piece::Mark(Mark::Unknown {
+                id: 5,
+                nonce: "ab12".to_owned()
+            })]
         );
     }
 

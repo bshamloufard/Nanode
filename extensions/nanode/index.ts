@@ -67,6 +67,24 @@ function call(method: string, params: Record<string, unknown>): Promise<Record<s
   });
 }
 
+// The longest timeout Pi's own shell takes (a timer's limit), in ms.
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+// Why Pi's own shell would refuse `timeout`, in its words; undefined when it
+// takes it.
+function invalidTimeout(timeout: number | undefined): string | undefined {
+  if (timeout === undefined) {
+    return undefined;
+  }
+  if (!Number.isFinite(timeout) || timeout <= 0) {
+    return "Invalid timeout: must be a finite number of seconds";
+  }
+  if (timeout * 1000 > MAX_TIMEOUT_MS) {
+    return `Invalid timeout: maximum is ${MAX_TIMEOUT_MS / 1000} seconds`;
+  }
+  return undefined;
+}
+
 // Pi's `bash` with its command run by the daemon in the `agent` terminal
 // (docs/contracts/harness-pi.md, The shared shell): `bash.run` answers with
 // `{"delta"}` lines as output arrives, then the result. Closing the
@@ -77,6 +95,11 @@ const terminalBash: BashOperations = {
     new Promise((resolve, reject) => {
       if (signal?.aborted) {
         reject(new Error("aborted"));
+        return;
+      }
+      const invalid = invalidTimeout(timeout);
+      if (invalid !== undefined) {
+        reject(new Error(invalid));
         return;
       }
       let socket: ReturnType<typeof createConnection>;
@@ -165,8 +188,10 @@ function registerBash(pi: ExtensionAPI) {
       "this shell and typing into it. Returns the output (stdout and stderr together, as a terminal shows " +
       `them) and the exit status. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ` +
       `${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp ` +
-      "file. Optionally provide a timeout in seconds. Commands do not get input: avoid ones that wait for " +
-      "it (editors, pagers, prompts).",
+      "file. Optionally provide a timeout in seconds. A command that asks for input waits for the user to " +
+      "type it, or for the timeout: avoid ones that wait for input (editors, pagers, prompts). Background " +
+      "jobs a command starts, those of a command that timed out among them, keep running in the shell " +
+      "until they end or are killed.",
   });
 }
 

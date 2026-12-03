@@ -182,10 +182,11 @@ impl Asking {
         true
     }
 
-    /// An answer came: whether to ask again at once.
+    /// An answer came: whether to ask again at once. None is out now, so
+    /// the [`Asking::on_change`] that asks again sends the request.
     pub fn on_answer(&mut self) -> bool {
         self.settled = true;
-        self.out = self.again;
+        self.out = false;
         std::mem::take(&mut self.again)
     }
 }
@@ -259,15 +260,50 @@ mod tests {
         ));
     }
 
+    /// The core's use of [`Asking`]: it asks when `on_connect` or
+    /// `on_change` says so, and on an answer that asks again it calls
+    /// `on_change` (`ask_secrets(true)`).
+    #[derive(Default)]
+    struct Core {
+        asking: Asking,
+        out: usize,
+    }
+
+    impl Core {
+        /// Runs `steps`; returns how many requests were sent.
+        fn run(&mut self, steps: &[&str]) -> usize {
+            let mut sent = 0;
+            for step in steps {
+                let send = match *step {
+                    // The one out is sent again on the new connection.
+                    "connect" => self.asking.on_connect(),
+                    "change" => self.asking.on_change(),
+                    "answer" => {
+                        assert_eq!(self.out, 1, "an answer to the one request out");
+                        self.out = 0;
+                        self.asking.on_answer() && self.asking.on_change()
+                    }
+                    other => panic!("{other}"),
+                };
+                if send {
+                    sent += 1;
+                    self.out += 1;
+                    assert_eq!(self.out, 1, "one request at a time");
+                }
+            }
+            sent
+        }
+    }
+
     #[test]
     fn one_request_at_a_time_and_one_more_after_a_change() {
-        let mut a = Asking::default();
-        assert!(a.on_connect());
-        assert!(!a.on_connect(), "the one out is sent again by the core");
-        assert!(!a.on_change());
-        assert!(a.on_answer(), "a change during the request asks again");
-        assert!(a.settled);
-        assert!(!a.on_answer());
-        assert!(a.on_change());
+        let mut c = Core::default();
+        assert_eq!(c.run(&["connect", "connect"]), 1);
+        // Changes while it is out: one more request, after its answer.
+        assert_eq!(c.run(&["change", "change", "answer"]), 1);
+        assert!(c.asking.settled);
+        assert_eq!(c.run(&["answer"]), 0);
+        // Never stuck: every later change and reconnect asks.
+        assert_eq!(c.run(&["change", "answer", "connect", "answer", "change"]), 3);
     }
 }

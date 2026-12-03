@@ -459,6 +459,113 @@ async fn safe_env(git: &Git, dir: &Path) -> Vec<(String, String)> {
     env
 }
 
+/// The start of the name of a diff's copy of the index, in the git dir.
+const INDEX_COPY_PREFIX: &str = "nanode-diff-index-";
+
+/// A diff's copy of the index (and git's lock of it), removed however the
+/// diff ends: when the diff is dropped at its deadline, by a task of its
+/// own.
+struct IndexCopy {
+    runner: crate::users::Runner,
+    exe: PathBuf,
+    path: Option<PathBuf>,
+}
+
+impl IndexCopy {
+    fn paths(path: &Path) -> [PathBuf; 2] {
+        let mut lock = path.as_os_str().to_owned();
+        lock.push(".lock");
+        [path.to_path_buf(), PathBuf::from(lock)]
+    }
+
+    async fn remove_now(runner: &crate::users::Runner, exe: &Path, path: &Path) {
+        for path in Self::paths(path) {
+            let _ = agentop::run(runner, exe, Op::Remove { path }, Input::None, Output::Bytes(0)).await;
+        }
+    }
+
+    /// Removes it and waits.
+    async fn remove(mut self) {
+        if let Some(path) = self.path.take() {
+            Self::remove_now(&self.runner, &self.exe, &path).await;
+        }
+    }
+}
+
+impl Drop for IndexCopy {
+    fn drop(&mut self) {
+        let Some(path) = self.path.take() else {
+            return;
+        };
+        let (runner, exe) = (self.runner.clone(), self.exe.clone());
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move { Self::remove_now(&runner, &exe, &path).await });
+        }
+    }
+}
+
+/// Removes the index copies diffs of an earlier daemon left in the
+/// workspace's repositories (one that timed out before the copy was
+/// removed on drop). No diff runs meanwhile.
+pub async fn remove_index_copies(git: Git, workspace: PathBuf, home: PathBuf) {
+    let Ok(_all) = AT_ONCE.acquire_many(4).await else {
+        return;
+    };
+    let found = agentop::run(
+        &git.runner,
+        &git.exe,
+        Op::FindRepos {
+            root: workspace.clone(),
+            skip_abs: vec![home],
+        },
+        Input::None,
+        Output::Bytes(0),
+    )
+    .await;
+    let Ok(found) = found else {
+        return;
+    };
+    let paths: Vec<String> = serde_json::from_value(found.answer["repos"].clone()).unwrap_or_default();
+    for path in paths {
+        let dir = workspace.join(&path);
+        let owned = safe_env(&git, &dir).await;
+        let env: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let ran = git
+            .run(
+                &dir,
+                &["rev-parse", "--absolute-git-dir"],
+                &env,
+                Some(Duration::from_secs(10)),
+            )
+            .await;
+        if !ran.ok {
+            continue;
+        }
+        let git_dir = PathBuf::from(ran.text());
+        let Ok(entries) = std::fs::read_dir(&git_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .as_bytes()
+                .starts_with(INDEX_COPY_PREFIX.as_bytes())
+            {
+                let path = entry.path();
+                tracing::info!(path = %path.display(), "removing a diff's left-over index copy");
+                let _ = agentop::run(
+                    &git.runner,
+                    &git.exe,
+                    Op::Remove { path },
+                    Input::None,
+                    Output::Bytes(0),
+                )
+                .await;
+            }
+        }
+    }
+}
+
 /// One repository's diff against its base: `(base, diff, truncated)`.
 /// `own` is the thread's base branch when this is the thread's repository.
 async fn diff_repo(
@@ -479,8 +586,13 @@ async fn diff_repo(
 
     // The untracked files are added, as intent-to-add, to a copy of the
     // index: the user's index is not touched.
-    let copy = git_dir.join(format!("nanode-diff-index-{}", uuid::Uuid::new_v4().simple()));
+    let copy = git_dir.join(format!("{INDEX_COPY_PREFIX}{}", uuid::Uuid::new_v4().simple()));
     let copy_str = copy.to_string_lossy().into_owned();
+    let guard = IndexCopy {
+        runner: git.runner.clone(),
+        exe: git.exe.clone(),
+        path: Some(copy.clone()),
+    };
     let index = git
         .run(
             dir,
@@ -533,14 +645,7 @@ async fn diff_repo(
         diff_limited(git, dir, &env, &base).await
     }
     .await;
-    let _ = agentop::run(
-        &git.runner,
-        &git.exe,
-        Op::Remove { path: copy },
-        Input::None,
-        Output::Bytes(0),
-    )
-    .await;
+    guard.remove().await;
     let (diff, truncated) = result?;
     Ok((base, diff, truncated))
 }
@@ -783,5 +888,92 @@ mod tests {
         }
         let fifo = request(&ws, "fifo", 100);
         assert!(fifo.get("text").is_none(), "{fifo}");
+    }
+
+    /// git as the test process, in a repository of `dir`.
+    fn test_git() -> Git {
+        Git {
+            runner: crate::users::Runner::new(None),
+            env: vec![
+                ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+                ("GIT_CONFIG_GLOBAL".to_owned(), "/dev/null".to_owned()),
+                ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+            ],
+            exe: PathBuf::from("/nonexistent"),
+        }
+    }
+
+    fn init_repo(dir: &Path) {
+        std::fs::create_dir_all(dir).expect("dir");
+        let out = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("git init");
+        assert!(out.status.success());
+    }
+
+    fn index_copies(git_dir: &Path) -> Vec<String> {
+        std::fs::read_dir(git_dir)
+            .expect("git dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(INDEX_COPY_PREFIX))
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_diff_dropped_at_its_deadline_leaves_no_index_copy() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let repo = dir.path().join("r");
+        init_repo(&repo);
+        // Enough new files that the diff takes a while.
+        for i in 0..3000 {
+            std::fs::write(repo.join(format!("f{i}.txt")), format!("{i}\n")).expect("write");
+        }
+        let git = test_git();
+        let git_dir = repo.join(".git");
+        let mut dropped = false;
+        for _ in 0..20 {
+            let diff = diff_repo(&git, &repo, None);
+            tokio::pin!(diff);
+            // Dropped as soon as its copy of the index exists.
+            let seen = async {
+                while index_copies(&git_dir).is_empty() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            tokio::select! {
+                _ = &mut diff => continue,
+                () = seen => {}
+            }
+            dropped = true;
+            break;
+        }
+        assert!(dropped, "the diff always ended before its copy was seen");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !index_copies(&git_dir).is_empty() {
+            assert!(Instant::now() < deadline, "left: {:?}", index_copies(&git_dir));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn index_copies_left_by_an_earlier_daemon_are_removed() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let ws = dir.path().join("ws");
+        for repo in ["r", "tools/other"] {
+            init_repo(&ws.join(repo));
+            let git_dir = ws.join(repo).join(".git");
+            std::fs::write(git_dir.join(format!("{INDEX_COPY_PREFIX}0123")), "x").expect("write");
+            std::fs::write(git_dir.join("nanode-other"), "kept").expect("write");
+        }
+        remove_index_copies(test_git(), ws.clone(), dir.path().join("home")).await;
+        for repo in ["r", "tools/other"] {
+            let git_dir = ws.join(repo).join(".git");
+            assert_eq!(index_copies(&git_dir), Vec::<String>::new());
+            assert!(git_dir.join("nanode-other").exists());
+        }
     }
 }
