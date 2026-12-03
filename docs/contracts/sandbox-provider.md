@@ -20,7 +20,7 @@ daemon, which is the same on every provider.
 | `destroy(ref)` | Delete the machine and its disk. Idempotent: destroying something already gone succeeds. |
 | `list(labels)` | Every machine the provider holds that carries all the given labels, in any state. Used by the orphan sweep. |
 | `exec(ref, command)` | Run one command and return its exit code and output. Used to bootstrap and diagnose, never for agent work. |
-| `live_view(ref, port)` | A URL at which the given port inside the machine can be reached by the phone, with whatever token the provider needs, and its expiry. |
+| `live_view(ref, port)` | A `LiveView`: a URL at which the given port inside the machine can be reached by the phone, its kind (`NoVncPage` for an HTTPS page, `VncWebSocket` for a raw RFB-over-WebSocket endpoint), and its expiry. The URL must be scoped to that port and must expire; an adapter never hands out a credential that reaches anything else in the machine. |
 | `capabilities()` | What this provider can do (below). |
 
 ## Types
@@ -28,7 +28,7 @@ daemon, which is the same on every provider.
 ```rust
 pub struct SandboxSpec {
     pub key: String,                 // idempotency key: "{thread_id}-{generation}"
-    pub image: String,               // provider-specific snapshot or image name
+    pub image: String,               // opaque template handle; the adapter's configuration maps it to a snapshot or image
     pub size: SandboxSize,           // vcpus, memory_mib, disk_gib
     pub labels: BTreeMap<String, String>,   // always includes nanode=1, nanode-thread, nanode-env
     pub boot: BootEnv,
@@ -60,6 +60,7 @@ pub struct Capabilities {
     pub pause: Option<PauseKind>,    // None: cannot pause at all; warm is skipped and threads go active → cold
     pub isolation: Isolation,        // Vm (own kernel), Container (shared kernel), Process (local development only)
     pub live_view: bool,
+    pub blocks_metadata: bool,
     pub max_concurrent: Option<u32>,
     pub rates: Rates,                // per-second prices for metering
 }
@@ -76,8 +77,20 @@ after first use.
   Everything it needs to act on a machine is in `SandboxRef` or can be found
   from the labels. The control plane can restart at any time.
 - **Errors say whether to retry.** Every error is `Transient` (timeouts, 5xx,
-  rate limits; the caller retries with backoff), `NotFound`, `Capacity`
-  (quota or concurrency limit; the caller queues the thread), or `Fatal`.
+  conflicts while the machine is busy, rate limits with an optional
+  retry-after; the caller retries with backoff), `NotFound`, `Capacity`
+  (quota or concurrency limit; the caller queues the thread), `Unsupported`
+  (the provider cannot do this at all), or `Fatal`.
+- **Operations finish before they return.** Vendors differ: some answer at
+  once and expect polling, some return an operation handle. The adapter
+  hides that and returns when the machine has reached the requested state
+  or the deadline has passed.
+- **Nanode owns the clocks.** The adapter turns off the vendor's own
+  auto-stop, auto-pause and auto-delete timers at create. Idle and age are
+  decided by the control plane alone.
+- **Warm can be lost.** A vendor may drop a paused machine. `resume` on a
+  machine that is gone returns `NotFound`, and the control plane falls back
+  to a cold restore. A thread is never warm without a committed capsule.
 - **Timeouts.** Every call has a deadline. `create` and `resume` return when
   the machine is running, not when the daemon has connected; the control
   plane waits for the daemon separately.
@@ -86,7 +99,12 @@ after first use.
   `capabilities()`. The control plane refuses to start with a provider whose
   isolation is `Process` unless `NANODE_ALLOW_INSECURE_LOCAL_PROVIDER=1`.
 - **Network policy.** Where the provider allows it, the adapter blocks cloud
-  metadata addresses (`169.254.0.0/16`, `fd00:ec2::/32`) at create.
+  metadata addresses (`169.254.0.0/16`, `fd00:ec2::/32`) at create. Where it
+  does not, `capabilities().blocks_metadata` is false and the daemon applies
+  a firewall rule at boot as a second-best measure.
+- **The image decides the isolation class** on vendors where that is how it
+  works. The adapter checks at startup that the configured template yields
+  the isolation it reports, and refuses to start otherwise.
 - **Labels.** Every machine is labelled so `list` can find it and a human can
   tell what it is in the vendor's console.
 
@@ -110,7 +128,8 @@ and the smoke test for any future adapter.
 4. `pause`; `get` reports `Paused`; time it.
 5. `resume`; time it; the file is there; for a `Memory` pause the background
    process is still running.
-6. Start a desktop and fetch `live_view`; the URL answers.
+6. Start a virtual display and a VNC server with `exec`, fetch `live_view`
+   for its port; the URL answers.
 7. `list` by label finds the machine.
 8. `destroy`; `get` reports `Destroyed` or `None`; `list` no longer finds it.
 9. `create` twice with one key returns one machine.
