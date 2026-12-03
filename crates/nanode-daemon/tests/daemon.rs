@@ -340,6 +340,76 @@ async fn a_restarted_daemon_says_restarted_and_uses_its_saved_token() {
 }
 
 #[tokio::test]
+async fn a_restarted_daemon_without_a_boot_file_dials_the_saved_control_url() {
+    let mut e = Env::new().await;
+    e.write_boot("nanode-dummy-boot-1");
+    let mut first = e.spawn(&[]);
+    let hello = e.cp.wait_for_hello(0, DEADLINE).await.expect("hello");
+    assert!(e.cp.wait_for_status(hello.conn, DEADLINE).await);
+    let saved = std::fs::read_to_string(e.home.join("run/control_url")).expect("control URL saved");
+    assert_eq!(saved, format!("http://{}/", e.cp.local_addr()));
+    let _ = killpg(Pid::from_raw(first.pid), Signal::SIGKILL);
+    first.exit_within(DEADLINE).await.expect("killed");
+
+    // No boot file this time: the session token and the saved URL suffice.
+    assert!(!e.boot.exists());
+    let _second = e.spawn(&[]);
+    let again =
+        e.cp.wait_for_hello(1, DEADLINE)
+            .await
+            .expect("hello from the restarted daemon");
+    assert_eq!(again.start, "restarted");
+    assert_eq!(again.bearer, hello.session_token);
+}
+
+#[tokio::test]
+async fn a_boot_file_is_deleted_after_every_welcome() {
+    let mut e = Env::new().await;
+    e.write_boot("nanode-dummy-boot-1");
+    let _d = e.spawn(&[]);
+    let first = e.cp.wait_for_hello(0, DEADLINE).await.expect("hello");
+    assert!(e.cp.wait_for_status(first.conn, DEADLINE).await);
+
+    // A resume writes a fresh file; the daemon reconnects with its session
+    // token and must not leave the boot token lying there.
+    e.write_boot("nanode-dummy-boot-2");
+    e.cp.close_all(1001);
+    let second = e.cp.wait_for_hello(1, DEADLINE).await.expect("second hello");
+    assert_eq!(second.bearer, first.session_token);
+    assert!(e.cp.wait_for_status(second.conn, DEADLINE).await);
+    assert!(!e.boot.exists(), "the unused boot file is deleted after welcome");
+}
+
+#[tokio::test]
+async fn the_run_directory_is_traversable_and_its_token_files_private() {
+    let mut e = Env::new().await;
+    e.write_boot("nanode-dummy-boot-1");
+    let _d = e.spawn(&[]);
+    let hello = e.cp.wait_for_hello(0, DEADLINE).await.expect("hello");
+    assert!(e.cp.wait_for_status(hello.conn, DEADLINE).await);
+    let mode = |p: PathBuf| {
+        std::fs::metadata(&p)
+            .unwrap_or_else(|err| panic!("{}: {err}", p.display()))
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    // The agent user will reach `daemon.sock` here in phase 1.
+    let dir = mode(e.home.join("run"));
+    assert_eq!(dir & 0o111, 0o111, "run/ is traversable: {dir:o}");
+    assert_eq!(dir & 0o044, 0, "run/ cannot be listed by others: {dir:o}");
+    assert_eq!(mode(e.home.join("run/session_token")), 0o600);
+    assert_eq!(mode(e.home.join("run/control_url")), 0o600);
+    // No temporary file is left behind.
+    let names: Vec<String> = std::fs::read_dir(e.home.join("run"))
+        .expect("run dir")
+        .flatten()
+        .map(|d| d.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.iter().all(|n| !n.starts_with('.')), "{names:?}");
+}
+
+#[tokio::test]
 async fn a_daemon_without_a_boot_file_waits_for_one() {
     let mut e = Env::new().await;
     let _d = e.spawn(&[]);

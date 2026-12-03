@@ -68,6 +68,8 @@ pub struct Daemon {
     timing: Timing,
     boot_id: Uuid,
     control_url: Option<Url>,
+    /// What `$NANODE_HOME/run/control_url` holds.
+    saved_control_url: Option<Url>,
     boot_token: Option<String>,
     session_token: Option<String>,
     /// Whether a session-token file existed when this process started.
@@ -104,14 +106,20 @@ impl Daemon {
     ) -> Self {
         let boot = files::take_boot_file(&boot_file).await;
         let session_token = files::read_session_token(&home).await;
+        let saved_control_url = files::read_control_url(&home).await;
         let boot_id = Uuid::new_v4();
-        tracing::info!(%boot_id, has_boot_file = boot.is_some(), has_session_token = session_token.is_some(), "daemon starting");
+        tracing::info!(%boot_id, has_boot_file = boot.is_some(), has_session_token = session_token.is_some(), has_control_url = saved_control_url.is_some(), "daemon starting");
         Self {
             boot_file,
             home,
             timing,
             boot_id,
-            control_url: boot.as_ref().map(|b| b.control_url.clone()),
+            // A boot file's URL is the newest word on where to dial.
+            control_url: boot
+                .as_ref()
+                .map(|b| b.control_url.clone())
+                .or_else(|| saved_control_url.clone()),
+            saved_control_url,
             boot_token: boot.map(|b| b.boot_token),
             had_session_file: session_token.is_some(),
             session_token,
@@ -261,6 +269,14 @@ impl Daemon {
             }
         };
 
+        // The URL that answered is kept beside the session token, so a
+        // restarted daemon without a boot file knows where to dial.
+        if self.saved_control_url.as_ref() != Some(url) {
+            if let Err(e) = files::save_control_url(&self.home, url).await {
+                return Ended::Failed(format!("saving the control URL: {e}"));
+            }
+            self.saved_control_url = Some(url.clone());
+        }
         // The new session token is saved before anything else happens, and
         // the `status` that follows confirms the save to the control plane.
         if let Err(e) = files::save_session_token(&self.home, welcome.session_token.expose()).await {
@@ -273,6 +289,9 @@ impl Daemon {
         self.welcomed = true;
         backoff.reset();
         tracing::info!(thread_id = %welcome.thread_id, "welcome; session token saved");
+        // Connected: a boot file written meanwhile (as resume does) is not
+        // needed, and its token must not sit on disk for its whole life.
+        files::discard_boot_file(&self.boot_file).await;
 
         let mut last_activity = chrono::Utc::now();
         if let Err(e) = send_json(&mut ws, &messages::status(last_activity)).await {
