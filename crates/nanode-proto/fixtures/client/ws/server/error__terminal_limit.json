@@ -1,0 +1,1 @@
+{ "op": "error", "code": "terminal_limit", "message": "This socket already holds 8 terminals.", "ref": "r4" }

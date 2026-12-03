@@ -80,6 +80,8 @@ tagged_union! {
         "approval.resolved" => ApprovalResolved(ApprovalResolution),
         /// Fresh proxy and git tokens.
         "token" => Token(Tokens),
+        /// The user's secrets changed: ask `secrets.list` again.
+        "secrets.changed" => SecretsChanged(Empty),
         /// A request to the daemon.
         "req" => Req(ControlRequest),
         /// The answer to a daemon request.

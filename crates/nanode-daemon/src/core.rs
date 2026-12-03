@@ -768,6 +768,8 @@ impl Core {
             ControlToDaemon::Abort(abort) => self.on_abort(&abort),
             ControlToDaemon::ApprovalResolved(resolution) => self.on_resolved(&resolution),
             ControlToDaemon::Token(tokens) => self.set_tokens(&tokens.proxy_token, &tokens.git_token),
+            // Seat (phase 6): ask `secrets.list` again.
+            ControlToDaemon::SecretsChanged(_) => tracing::debug!("secrets.changed ignored"),
             ControlToDaemon::Req(req) => self.on_control_request(req),
             ControlToDaemon::Res(res) => self.on_response(res),
             ControlToDaemon::Welcome(_) => tracing::warn!("a second welcome on one connection ignored"),

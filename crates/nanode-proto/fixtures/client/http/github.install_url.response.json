@@ -1,1 +1,5 @@
-{ "url": "https://github.com/apps/nanode-dev/installations/new" }
+{
+  "url": "https://github.com/apps/nanode-dev/installations/new?state=st-1",
+  "authorize_url": "https://github.com/login/oauth/authorize?client_id=Iv1.example&state=st-1&redirect_uri=https%3A%2F%2Fcp.example%2Fv1%2Fgithub%2Fcallback",
+  "expires_at": "2026-12-03T12:10:00.000Z"
+}

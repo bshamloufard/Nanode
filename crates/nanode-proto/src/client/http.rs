@@ -628,7 +628,11 @@ pub fn is_valid_secret_name(name: &str) -> bool {
 /// `GET /v1/github/repos`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GithubRepos {
-    /// The user's installations of Nanode's GitHub App.
+    /// The GitHub account the user linked; absent when nothing is linked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_login: Option<String>,
+    /// The installations of Nanode's GitHub App the user reaches, with the
+    /// repositories the user has linked in each.
     pub installations: Vec<GithubInstallation>,
 }
 
@@ -658,7 +662,14 @@ pub struct GithubRepo {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallUrl {
     /// Where the user installs the GitHub App or adds repositories to it.
-    pub url: String,
+    /// Carries the linking `state`; a credential for ten minutes.
+    pub url: Secret,
+    /// Where a user whose repositories already have the App lets Nanode
+    /// read again which of them they can reach. Carries the same `state`.
+    pub authorize_url: Secret,
+    /// When both stop working.
+    #[serde(with = "crate::time::ts")]
+    pub expires_at: DateTime<Utc>,
 }
 
 /// `GET /healthz`.

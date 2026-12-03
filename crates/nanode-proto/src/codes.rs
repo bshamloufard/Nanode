@@ -23,6 +23,9 @@ pub const APPROVAL_NOT_FOUND: &str = "approval_not_found";
 pub const ARTIFACT_NOT_FOUND: &str = "artifact_not_found";
 /// HTTP 404. `term.open` named a terminal that does not exist. Also `res` from the daemon.
 pub const TERMINAL_NOT_FOUND: &str = "terminal_not_found";
+/// HTTP 409. One more terminal or attach than a socket, a thread or a
+/// machine may have. Also `res` to `term.open`.
+pub const TERMINAL_LIMIT: &str = "terminal_limit";
 /// HTTP 404. `GET …/files` named a path that does not exist. Also `res` to `fs.read`.
 pub const PATH_NOT_FOUND: &str = "path_not_found";
 /// HTTP 404. No such route.
@@ -93,6 +96,9 @@ pub const CAPSULE_INCOMPLETE: &str = "capsule_incomplete";
 /// Notice. The sandbox provider has no room; the thread waits and is tried
 /// again.
 pub const PROVIDER_BUSY: &str = "provider_busy";
+/// Notice. CI failed again on a branch the thread pushed after three
+/// triggers in a row; the agent is not woken for it again.
+pub const CI_TRIGGER_LIMIT: &str = "ci_trigger_limit";
 
 // Daemon protocol only (daemon-protocol.md, Codes).
 
@@ -126,6 +132,7 @@ pub const ALL: &[&str] = &[
     APPROVAL_NOT_FOUND,
     ARTIFACT_NOT_FOUND,
     TERMINAL_NOT_FOUND,
+    TERMINAL_LIMIT,
     PATH_NOT_FOUND,
     NOT_FOUND,
     THREAD_ID_TAKEN,
@@ -160,6 +167,7 @@ pub const ALL: &[&str] = &[
     CAPSULE_FAILING,
     CAPSULE_INCOMPLETE,
     PROVIDER_BUSY,
+    CI_TRIGGER_LIMIT,
     UNKNOWN_METHOD,
     QUOTA_EXCEEDED,
     MANIFEST_INVALID,
@@ -194,6 +202,8 @@ string_enum! {
         ArtifactNotFound => "artifact_not_found",
         /// See [`TERMINAL_NOT_FOUND`].
         TerminalNotFound => "terminal_not_found",
+        /// See [`TERMINAL_LIMIT`].
+        TerminalLimit => "terminal_limit",
         /// See [`PATH_NOT_FOUND`].
         PathNotFound => "path_not_found",
         /// See [`NOT_FOUND`].
@@ -262,6 +272,8 @@ string_enum! {
         CapsuleIncomplete => "capsule_incomplete",
         /// See [`PROVIDER_BUSY`].
         ProviderBusy => "provider_busy",
+        /// See [`CI_TRIGGER_LIMIT`].
+        CiTriggerLimit => "ci_trigger_limit",
         /// See [`UNKNOWN_METHOD`].
         UnknownMethod => "unknown_method",
         /// See [`QUOTA_EXCEEDED`].
@@ -298,6 +310,7 @@ impl ErrorCode {
             | ApprovalAlreadyResolved
             | ThreadNotActive
             | ThreadDeleting
+            | TerminalLimit
             | DesktopUnavailable => 409,
             PayloadTooLarge => 413,
             RateLimited => 429,
