@@ -1,0 +1,763 @@
+//! The real `nanoded` driving the real Pi (pinned in `harness/`) against an
+//! in-test control plane, model server and git server. Skipped, with a
+//! message, when `harness/node_modules` is absent.
+
+mod common;
+
+use std::time::Duration;
+
+use common::{Cp, NextWelcome, Reply, Setup, environ, rebuild, unique, wait_pi};
+use nanode_proto::daemon::{DaemonCall, HarnessStatus};
+use nanode_proto::{ApprovalDecision, MessageMode};
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+use serde_json::{Value, json};
+
+macro_rules! pi_or_skip {
+    ($name:expr) => {
+        match common::pi($name) {
+            Some(pi) => pi,
+            None => return,
+        }
+    };
+}
+
+fn item(e: &nanode_proto::daemon::DaemonEvent) -> &Value {
+    &e.data["item"]
+}
+
+/// The turn's events, by type, in order, each `n` once.
+fn types_of_turn(cp: &Cp, turn: &str) -> Vec<String> {
+    unique(cp.events())
+        .into_iter()
+        .filter(|e| e.turn_id.map(|t| t.to_string()).as_deref() == Some(turn))
+        .map(|e| e.event_type)
+        .collect()
+}
+
+async fn completed(cp: &Cp, turn: uuid::Uuid) -> nanode_proto::daemon::DaemonEvent {
+    cp.wait_event("turn.completed", |e| e.turn_id == Some(turn)).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_streams_a_text_item_and_completes_with_harness_usage() {
+    let pi = pi_or_skip!("a_prompt_streams_a_text_item_and_completes_with_harness_usage");
+    let s = Setup::start(pi, false, &[]).await;
+    let hello = &s.cp.hellos()[0];
+    assert_eq!(hello.harness.name, "pi");
+    assert_eq!(hello.harness.version, "1.7.0");
+
+    // Pi is idle: a prompt with a streaming behaviour starts a run.
+    s.cp.input(1, MessageMode::Queue, "say hello");
+    let started = s.cp.wait_event("turn.started", |_| true).await;
+    assert_eq!(started.data["input_seqs"], json!([1]));
+    assert_eq!(started.data["trigger"], "user");
+    let turn = started.turn_id.expect("turn id");
+    let done = completed(&s.cp, turn).await;
+    assert_eq!(done.data["status"], "completed");
+    let usage = &done.data["harness_usage"];
+    assert_eq!(usage["model_calls"], 1);
+    assert_eq!(usage["input_tokens"], 100);
+    assert_eq!(usage["output_tokens"], 7);
+
+    let events = unique(s.cp.events());
+    let message = events
+        .iter()
+        .find(|e| e.event_type == "item.completed" && item(e)["kind"] == "agent_message")
+        .expect("a message item");
+    assert_eq!(item(message)["text"], "Hello there.");
+    let id = item(message)["id"].as_str().expect("id").to_owned();
+    assert_eq!(rebuild(&s.cp.deltas(), &id), "Hello there.", "the deltas add up");
+    let started_item = events
+        .iter()
+        .position(|e| e.event_type == "item.started" && item(e)["id"] == id.as_str())
+        .expect("item.started");
+    let completed_item = events
+        .iter()
+        .position(|e| e.event_type == "item.completed" && item(e)["id"] == id.as_str())
+        .expect("item.completed");
+    assert!(started_item < completed_item);
+
+    // The model call went through the forwarder: the proxy token, the
+    // turn, and never the dummy key.
+    let request = &s.cp.model_requests()[0];
+    assert_eq!(request.header("authorization"), Some("Bearer tok-proxy-1"));
+    assert_eq!(request.header("x-api-key"), None);
+    assert_eq!(request.header("x-nanode-turn"), Some(turn.to_string().as_str()));
+    assert_eq!(request.body["model"], common::MODEL);
+
+    // The mark moved and `status` says so.
+    s.cp.wait_status(|st| st.last_input_seq == 1 && st.turn_id.is_none())
+        .await;
+    assert_eq!(s.cp.unparsed(), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bash_call_becomes_a_tool_item_with_suffix_deltas_and_an_exit_code() {
+    let pi = pi_or_skip!("a_bash_call_becomes_a_tool_item_with_suffix_deltas_and_an_exit_code");
+    let s = Setup::start(pi, false, &[]).await;
+    s.cp.input(
+        1,
+        MessageMode::Queue,
+        "BASH:for i in 1 2 3; do echo line$i; sleep 0.4; done",
+    );
+    let turn =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    let done = completed(&s.cp, turn).await;
+    assert_eq!(done.data["status"], "completed");
+    assert_eq!(done.data["harness_usage"]["model_calls"], 2);
+
+    let events = unique(s.cp.events());
+    let tool = events
+        .iter()
+        .find(|e| e.event_type == "item.completed" && item(e)["kind"] == "tool_call")
+        .expect("a tool item");
+    let t = item(tool);
+    assert_eq!(t["tool"], "bash");
+    assert_eq!(t["channel"], "shell");
+    assert_eq!(t["status"], "ok");
+    assert_eq!(t["exit_code"], 0);
+    assert_eq!(t["output"]["text"], "line1\nline2\nline3\n");
+    assert_eq!(t["output"]["truncated"], false);
+    assert!(
+        t["input"]["command"]
+            .as_str()
+            .expect("command")
+            .starts_with("for i")
+    );
+    let id = t["id"].as_str().expect("id");
+    let deltas: Vec<_> = s.cp.deltas().into_iter().filter(|d| d.item_id == id).collect();
+    assert!(
+        deltas.len() >= 2,
+        "partial output streams as several deltas: {deltas:?}"
+    );
+    assert!(
+        deltas
+            .iter()
+            .all(|d| d.kind == nanode_proto::DeltaKind::ToolOutput)
+    );
+    assert_eq!(rebuild(&deltas, id), "line1\nline2\nline3\n");
+    assert!(types_of_turn(&s.cp, &turn.to_string()).ends_with(&["turn.completed".to_owned()]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queue_and_steer_join_the_running_turn_and_an_input_after_idle_starts_a_new_one() {
+    let pi = pi_or_skip!("queue_and_steer_join_the_running_turn_and_an_input_after_idle_starts_a_new_one");
+    let s = Setup::start(pi, false, &[]).await;
+    s.cp.input(1, MessageMode::Queue, "BASH:sleep 2; echo slept");
+    let turn =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    s.cp.wait_event("item.started", |e| item(e)["kind"] == "tool_call")
+        .await;
+    s.cp.input(2, MessageMode::Queue, "queued words");
+    s.cp.input(3, MessageMode::Steer, "steered words");
+
+    let done = completed(&s.cp, turn).await;
+    assert_eq!(done.data["status"], "completed");
+    for seq in [2, 3] {
+        let consumed =
+            s.cp.wait_event("input.consumed", |e| e.data["input_seq"] == seq)
+                .await;
+        assert_eq!(consumed.turn_id, Some(turn), "input {seq} joins the running turn");
+    }
+    let turns = unique(s.cp.events())
+        .into_iter()
+        .filter(|e| e.event_type == "turn.started")
+        .count();
+    assert_eq!(turns, 1, "one turn for all three inputs");
+    let texts: Vec<String> =
+        s.cp.model_requests()
+            .iter()
+            .map(|r| common::last_user_text(&r.body))
+            .collect();
+    assert!(texts.iter().any(|t| t.contains("steered words")), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains("queued words")), "{texts:?}");
+
+    // Idle again: the next input starts a new turn.
+    s.cp.input(4, MessageMode::Queue, "again");
+    let second = s.cp.wait_nth("turn.started", 1).await;
+    assert_eq!(second.data["input_seqs"], json!([4]));
+    assert_ne!(second.turn_id, Some(turn));
+    completed(&s.cp, second.turn_id.expect("turn")).await;
+    s.cp.wait_status(|st| st.last_input_seq == 4).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_starting_with_a_slash_reaches_the_model_and_is_not_a_command() {
+    let pi = pi_or_skip!("a_text_starting_with_a_slash_reaches_the_model_and_is_not_a_command");
+    let s = Setup::start(pi, false, &[]).await;
+    // `/model` is one of Pi's own commands.
+    s.cp.input(1, MessageMode::Queue, "/model something");
+    let started = s.cp.wait_event("turn.started", |_| true).await;
+    assert_eq!(started.data["input_seqs"], json!([1]));
+    completed(&s.cp, started.turn_id.expect("turn")).await;
+    let text = common::last_user_text(&s.cp.model_requests()[0].body);
+    assert_eq!(text.trim_start(), "/model something");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn abort_cancels_queued_inputs_ends_the_turn_aborted_and_cancels_late_inputs() {
+    let pi = pi_or_skip!("abort_cancels_queued_inputs_ends_the_turn_aborted_and_cancels_late_inputs");
+    let s = Setup::start(pi, false, &[]).await;
+    s.cp.input(1, MessageMode::Queue, "BASH:sleep 30");
+    let turn =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    s.cp.wait_event("item.started", |e| item(e)["kind"] == "tool_call")
+        .await;
+    s.cp.input(2, MessageMode::Queue, "queued then aborted");
+    // Let Pi take it into its queue.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    s.cp.abort(3);
+
+    let cancelled =
+        s.cp.wait_event("input.cancelled", |e| e.data["input_seqs"] == json!([2]))
+            .await;
+    assert_eq!(cancelled.data["reason"], "user");
+    assert_eq!(cancelled.turn_id, None);
+    let done = completed(&s.cp, turn).await;
+    assert_eq!(done.data["status"], "aborted");
+    assert_eq!(done.data["aborted_by"], "user");
+    let tool =
+        s.cp.wait_event("item.completed", |e| item(e)["kind"] == "tool_call")
+            .await;
+    assert_eq!(item(&tool)["status"], "error");
+
+    // An input at or below `through_input_seq` that arrives late is cancelled.
+    s.cp.input(3, MessageMode::Queue, "late");
+    let late =
+        s.cp.wait_event("input.cancelled", |e| e.data["input_seqs"] == json!([3]))
+            .await;
+    assert_eq!(late.data["reason"], "user");
+    // One above it starts a new turn.
+    s.cp.input(4, MessageMode::Queue, "after the abort");
+    let next = s.cp.wait_nth("turn.started", 1).await;
+    assert_eq!(next.data["input_seqs"], json!([4]));
+    completed(&s.cp, next.turn_id.expect("turn")).await;
+    s.cp.wait_status(|st| st.last_input_seq == 4).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_is_asked_for_and_its_decision_reaches_the_tool() {
+    let pi = pi_or_skip!("an_approval_is_asked_for_and_its_decision_reaches_the_tool");
+    let s = Setup::start(pi, false, &[]).await;
+    s.cp.input(1, MessageMode::Queue, "APPROVE:Deploy the thing");
+    let turn =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    let req = s.cp.wait_request("approval.request", 0).await;
+    let DaemonCall::ApprovalRequest(params) = &req.call else {
+        panic!("not an approval request")
+    };
+    assert_eq!(params.kind, nanode_proto::ApprovalKind::Other);
+    assert_eq!(params.summary, "Deploy the thing");
+    assert_eq!(params.details.get("why"), Some(&json!("a test")));
+    let tool =
+        s.cp.wait_event("item.started", |e| item(e)["tool"] == "request_approval")
+            .await;
+    assert_eq!(params.item_id.as_deref(), item(&tool)["id"].as_str());
+    s.cp.wait_status(|st| st.turn_id == Some(turn)).await;
+
+    s.cp.resolve(s.cp.approval_id(&req), ApprovalDecision::Approved);
+    let done = completed(&s.cp, turn).await;
+    assert_eq!(done.data["status"], "completed");
+    let tool =
+        s.cp.wait_event("item.completed", |e| item(e)["tool"] == "request_approval")
+            .await;
+    assert_eq!(item(&tool)["output"]["text"], "Approved.");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_approval_does_not_keep_an_aborted_run_alive() {
+    let pi = pi_or_skip!("an_open_approval_does_not_keep_an_aborted_run_alive");
+    let s = Setup::start(pi, false, &[]).await;
+    s.cp.input(1, MessageMode::Queue, "APPROVE:Spend money");
+    let turn =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    let req = s.cp.wait_request("approval.request", 0).await;
+    s.cp.abort(1);
+    // Pi does not cancel its own dialog on abort: the daemon answers it,
+    // withdraws the approval, and the run ends.
+    let cancel = s.cp.wait_request("approval.cancel", 0).await;
+    let DaemonCall::ApprovalCancel(c) = &cancel.call else {
+        panic!("not a cancel")
+    };
+    assert_eq!(c.approval_id, s.cp.approval_id(&req));
+    let done = completed(&s.cp, turn).await;
+    assert_eq!(done.data["status"], "aborted");
+    assert_eq!(done.data["aborted_by"], "user");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_reconnect_unacknowledged_events_come_again_with_the_same_n() {
+    let pi = pi_or_skip!("after_a_reconnect_unacknowledged_events_come_again_with_the_same_n");
+    let s = Setup::start(pi, false, &[]).await;
+    s.cp.set_auto_ack(false);
+    s.cp.input(1, MessageMode::Queue, "say hello");
+    let turn =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    completed(&s.cp, turn).await;
+    let first: Vec<_> = s.cp.events_on(1);
+    let k = first.iter().map(|e| e.n).min().expect("events") + 1;
+    s.cp.set_next_welcome(NextWelcome {
+        acked_event_n: Some(k),
+        ..NextWelcome::default()
+    });
+    s.cp.close(1001);
+    s.cp.wait("a second connection", |cp| (cp.connections() == 2).then_some(()))
+        .await;
+    let expected: Vec<_> = first.iter().filter(|e| e.n > k).cloned().collect();
+    let again =
+        s.cp.wait("the resend", |cp| {
+            let got = cp.events_on(2);
+            (got.len() >= expected.len()).then_some(got)
+        })
+        .await;
+    assert_eq!(
+        &again[..expected.len()],
+        &expected[..],
+        "same n, same order, same content"
+    );
+    assert_eq!(
+        s.cp.hellos()[1].next_event_n,
+        first.iter().map(|e| e.n).max().expect("n") + 1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_turn_is_dropped_and_repair_deltas_follow_welcome() {
+    let pi = pi_or_skip!("a_closed_turn_is_dropped_and_repair_deltas_follow_welcome");
+    let s = Setup::start(pi, false, &[]).await;
+    // Repair: a slow text item is open across a reconnect.
+    s.cp.input(1, MessageMode::Queue, "SLOW");
+    let turn =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    s.cp.wait("a few deltas", |cp| (cp.deltas().len() >= 3).then_some(()))
+        .await;
+    s.cp.close(1001);
+    let repair =
+        s.cp.wait("a repair delta", |cp| {
+            cp.deltas_on(2).into_iter().find(|d| d.offset == 0)
+        })
+        .await;
+    assert!(repair.text.starts_with("part0 part1 "), "{repair:?}");
+    let done = completed(&s.cp, turn).await;
+    assert_eq!(done.data["status"], "completed");
+    let message =
+        s.cp.wait_event("item.completed", |e| item(e)["kind"] == "agent_message")
+            .await;
+    let id = item(&message)["id"].as_str().expect("id");
+    assert_eq!(
+        rebuild(&s.cp.deltas_on(2), id),
+        item(&message)["text"].as_str().expect("text")
+    );
+
+    // `closed_turn_id`: the control plane closed the open turn while away.
+    s.cp.set_auto_ack(false);
+    s.cp.input(2, MessageMode::Queue, "BASH:sleep 30");
+    let open = s.cp.wait_nth("turn.started", 1).await.turn_id.expect("turn");
+    s.cp.wait_event("item.started", |e| e.turn_id == Some(open)).await;
+    s.cp.set_next_welcome(NextWelcome {
+        closed_turn_id: Some(open),
+        ..NextWelcome::default()
+    });
+    s.cp.close(1001);
+    s.cp.wait("a third connection", |cp| (cp.connections() == 3).then_some(()))
+        .await;
+    s.cp.set_auto_ack(true);
+    // The daemon stops the run; nothing of that turn comes again.
+    s.cp.wait_status(|st| st.turn_id.is_none() && st.last_input_seq == 2)
+        .await;
+    s.cp.input(3, MessageMode::Queue, "next");
+    let next =
+        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([3]))
+            .await;
+    completed(&s.cp, next.turn_id.expect("turn")).await;
+    assert!(
+        s.cp.events_on(3).iter().all(|e| e.turn_id != Some(open)),
+        "no event of the closed turn after welcome"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn killing_pi_fails_the_turn_restarts_it_and_three_crashes_stop_the_restarts() {
+    let pi = pi_or_skip!("killing_pi_fails_the_turn_restarts_it_and_three_crashes_stop_the_restarts");
+    let s = Setup::start(pi, false, &[]).await;
+    let first = wait_pi(s.daemon.pid, &[]).await;
+    s.cp.input(1, MessageMode::Queue, "BASH:sleep 30");
+    let turn =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    s.cp.wait_event("item.started", |e| item(e)["kind"] == "tool_call")
+        .await;
+    // Held by Pi, not consumed: handed over again after the restart.
+    s.cp.input(2, MessageMode::Queue, "held across the crash");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    kill(Pid::from_raw(first), Signal::SIGKILL).expect("kill Pi");
+
+    let done = completed(&s.cp, turn).await;
+    assert_eq!(done.data["status"], "failed");
+    assert_eq!(done.data["error"]["code"], "harness_crashed");
+    let tool =
+        s.cp.wait_event("item.completed", |e| item(e)["kind"] == "tool_call")
+            .await;
+    assert_eq!(item(&tool)["status"], "error");
+    s.cp.wait_event("notice", |e| e.data["code"] == "harness_restarted")
+        .await;
+    let second = wait_pi(s.daemon.pid, &[first]).await;
+    let resumed =
+        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([2]))
+            .await;
+    completed(&s.cp, resumed.turn_id.expect("turn")).await;
+    // The same session: the restarted Pi sends the model the conversation
+    // so far.
+    let last = s.cp.model_requests().last().cloned().expect("a model call");
+    let history = last.body["messages"].to_string();
+    assert!(history.contains("BASH:sleep 30"), "{history}");
+
+    kill(Pid::from_raw(second), Signal::SIGKILL).expect("kill Pi");
+    let third = wait_pi(s.daemon.pid, &[first, second]).await;
+    kill(Pid::from_raw(third), Signal::SIGKILL).expect("kill Pi");
+    s.cp.wait_event("notice", |e| e.data["code"] == "harness_unavailable")
+        .await;
+    s.cp.wait_status(|st| st.harness == HarnessStatus::Unavailable)
+        .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        common::pi_pids(s.daemon.pid).is_empty(),
+        "no restart after three crashes"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_repository_is_cloned_through_the_git_proxy_with_the_credential_helper() {
+    let pi = pi_or_skip!("the_repository_is_cloned_through_the_git_proxy_with_the_credential_helper");
+    let s = Setup::start(pi, true, &[]).await;
+    let readme = s.sb.workspace.join("r/README.md");
+    assert_eq!(
+        std::fs::read_to_string(&readme).expect("cloned"),
+        "hello from the test repository\n"
+    );
+    // The first request has no credentials; git asks the helper, which asks
+    // the daemon.
+    let auth = s.cp.git_auth();
+    assert_eq!(auth.first(), Some(&None));
+    assert!(auth.iter().flatten().count() >= 1);
+    // The remote keeps its GitHub URL; the rewrite happens in the config.
+    let remote = std::process::Command::new("git")
+        .args(["config", "--get", "remote.origin.url"])
+        .current_dir(s.sb.workspace.join("r"))
+        .output()
+        .expect("git");
+    assert_eq!(
+        String::from_utf8_lossy(&remote.stdout).trim(),
+        "https://github.com/o/r.git"
+    );
+    // No token was written into the workspace.
+    let grep = std::process::Command::new("grep")
+        .args(["-r", "-l", "tok-", "."])
+        .current_dir(&s.sb.workspace)
+        .output()
+        .expect("grep");
+    assert!(
+        grep.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&grep.stdout)
+    );
+
+    // The helper answers for the git proxy's host and for nothing else.
+    let helper = |input: &str| {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_nanoded"))
+            .args(["git-credential", "--socket"])
+            .arg(s.sb.socket())
+            .arg("get")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("helper");
+        std::io::Write::write_all(child.stdin.as_mut().expect("stdin"), input.as_bytes()).expect("write");
+        let out = child.wait_with_output().expect("helper output");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let ours = helper(&format!("protocol=http\nhost={}\n\n", s.cp.addr));
+    assert!(ours.contains("username=x-nanode\n"), "{ours}");
+    assert!(
+        ours.contains(&format!("password={}\n", s.cp.git_token())),
+        "{ours}"
+    );
+    assert_eq!(helper("protocol=https\nhost=github.com\n\n"), "");
+    assert_eq!(helper("protocol=https\nhost=example.com\n\n"), "");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_pull_request_reaches_the_control_plane_and_returns_its_url() {
+    let pi = pi_or_skip!("open_pull_request_reaches_the_control_plane_and_returns_its_url");
+    let s = Setup::start(pi, true, &[]).await;
+    s.cp.input(1, MessageMode::Queue, "PR:Fix the thing");
+    let turn =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    let req = s.cp.wait_request("pr.open", 0).await;
+    let DaemonCall::PrOpen(pr) = &req.call else {
+        panic!("not pr.open")
+    };
+    assert_eq!(pr.repo, "o/r");
+    assert_eq!(pr.head, "main", "the current branch");
+    assert_eq!(pr.base, "main", "the thread's base branch");
+    assert_eq!(pr.title, "Fix the thing");
+    completed(&s.cp, turn).await;
+    let tool =
+        s.cp.wait_event("item.completed", |e| item(e)["tool"] == "open_pull_request")
+            .await;
+    assert_eq!(item(&tool)["status"], "ok");
+    assert_eq!(item(&tool)["channel"], "nanode");
+    assert!(
+        item(&tool)["output"]["text"]
+            .as_str()
+            .expect("output")
+            .contains("https://github.com/o/r/pull/7")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_to_the_default_branch_is_blocked_until_approved() {
+    let pi = pi_or_skip!("a_push_to_the_default_branch_is_blocked_until_approved");
+    let s = Setup::start(pi, true, &[]).await;
+    s.cp.input(1, MessageMode::Queue, "BASH:git push origin main");
+    let turn =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    completed(&s.cp, turn).await;
+    let tool =
+        s.cp.wait_event("item.completed", |e| item(e)["tool"] == "bash")
+            .await;
+    assert_eq!(item(&tool)["status"], "error");
+    let output = item(&tool)["output"]["text"].as_str().expect("output");
+    assert!(output.contains("approval_required"), "{output}");
+    assert!(output.contains("request_approval"), "{output}");
+    // A push of another branch is not touched by the hook.
+    s.cp.input(2, MessageMode::Queue, "BASH:git push origin HEAD:refs/heads/work");
+    let next = s.cp.wait_nth("turn.started", 1).await.turn_id.expect("turn");
+    completed(&s.cp, next).await;
+    let tool =
+        s.cp.wait("the second bash item", |cp| {
+            unique(cp.events())
+                .into_iter()
+                .filter(|e| e.event_type == "item.completed" && item(e)["tool"] == "bash")
+                .nth(1)
+        })
+        .await;
+    let output = item(&tool)["output"]["text"].as_str().unwrap_or("").to_owned();
+    assert!(!output.contains("approval_required"), "{output}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_token_reaches_the_daemons_or_pis_environment_and_pi_holds_only_the_dummy_key() {
+    let pi = pi_or_skip!("no_token_reaches_the_daemons_or_pis_environment_and_pi_holds_only_the_dummy_key");
+    let s = Setup::start(pi, true, &[]).await;
+    let pi_pid = wait_pi(s.daemon.pid, &[]).await;
+    for (who, pid) in [("daemon", s.daemon.pid), ("Pi", pi_pid)] {
+        let env = environ(pid);
+        assert!(env.iter().all(|v| !v.contains("tok-")), "{who}: {env:?}");
+        assert!(env.iter().all(|v| !v.starts_with("NANODE_")), "{who}: {env:?}");
+        let cmdline =
+            String::from_utf8_lossy(&std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default())
+                .into_owned();
+        assert!(!cmdline.contains("tok-"), "{who}: {cmdline}");
+    }
+    let env = environ(pi_pid);
+    let keys: Vec<&String> = env
+        .iter()
+        .filter(|v| {
+            let name = v.split('=').next().unwrap_or("").to_ascii_uppercase();
+            name.contains("KEY") || name.contains("TOKEN") || name.contains("SECRET")
+        })
+        .collect();
+    assert_eq!(keys, Vec::<&String>::new());
+    // Pi's configuration names the dummy key and the forwarder only.
+    let models = std::fs::read_to_string(s.sb.home.join("pi-agent/models.json")).expect("models.json");
+    let models: Value = serde_json::from_str(&models).expect("json");
+    let provider = &models["providers"]["nanode"];
+    assert_eq!(provider["apiKey"], "nanode-dummy-key");
+    assert!(
+        provider["baseUrl"]
+            .as_str()
+            .expect("url")
+            .starts_with("http://127.0.0.1:")
+    );
+    for dir in [s.sb.home.join("pi-agent"), s.sb.workspace.clone()] {
+        let grep = std::process::Command::new("grep")
+            .args(["-r", "-l", "tok-"])
+            .arg(&dir)
+            .output()
+            .expect("grep");
+        assert!(
+            grep.stdout.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&grep.stdout)
+        );
+    }
+    // And a run's events hold no token either.
+    s.cp.input(
+        1,
+        MessageMode::Queue,
+        "BASH:cat ~/.gitconfig $GIT_CONFIG_GLOBAL; echo tok-proxy-1",
+    );
+    let turn =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    completed(&s.cp, turn).await;
+    let tool =
+        s.cp.wait_event("item.completed", |e| item(e)["tool"] == "bash")
+            .await;
+    let output = item(&tool)["output"]["text"].as_str().expect("output");
+    assert!(output.contains("[redacted:proxy_token]"), "{output}");
+    let all = serde_json::to_string(&s.cp.events()).expect("json")
+        + &serde_json::to_string(&s.cp.deltas()).expect("json");
+    assert!(!all.contains("tok-proxy-1"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_input_mark_survives_sigkill_of_the_daemon() {
+    let pi = pi_or_skip!("the_input_mark_survives_sigkill_of_the_daemon");
+    let mut s = Setup::start(pi, false, &[]).await;
+    s.cp.input(1, MessageMode::Queue, "say hello");
+    let turn =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    completed(&s.cp, turn).await;
+    s.cp.input(2, MessageMode::Queue, "BASH:sleep 30");
+    // Killed right after the event that settles input 2.
+    s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([2]))
+        .await;
+    s.daemon.kill().await;
+
+    let state: Value =
+        serde_json::from_str(&std::fs::read_to_string(s.sb.home.join("state.json")).expect("state.json"))
+            .expect("json");
+    assert_eq!(state["last_input_seq"], 2);
+    let _again = s.sb.spawn(&[]);
+    let hello =
+        s.cp.wait("a hello from the new daemon", |cp| cp.hellos().get(1).cloned())
+            .await;
+    assert_eq!(hello.last_input_seq, 2);
+    assert_eq!(hello.start, nanode_proto::daemon::StartKind::Restarted);
+    // A redelivered input below the mark is ignored.
+    s.cp.wait_status(|st| st.harness == HarnessStatus::Running).await;
+    let before = s.cp.events().len();
+    s.cp.input(2, MessageMode::Queue, "BASH:sleep 30");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        s.cp.events()[before..]
+            .iter()
+            .all(|e| e.event_type != "turn.started"),
+        "input 2 is not run twice"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pi_and_its_tools_run_as_the_agent_user() {
+    let pi = pi_or_skip!("pi_and_its_tools_run_as_the_agent_user");
+    if !nix::unistd::Uid::effective().is_root() {
+        eprintln!("SKIPPED pi_and_its_tools_run_as_the_agent_user: the test process is not root");
+        return;
+    }
+    let Ok(Some(nobody)) = nix::unistd::User::from_name("nobody") else {
+        eprintln!("SKIPPED pi_and_its_tools_run_as_the_agent_user: there is no user nobody");
+        return;
+    };
+    let s = Setup::start(pi, true, &[("NANODE_AGENT_USER", "nobody")]).await;
+    let pi_pid = wait_pi(s.daemon.pid, &[]).await;
+    let status = std::fs::read_to_string(format!("/proc/{pi_pid}/status")).expect("status");
+    let uid_line = status.lines().find(|l| l.starts_with("Uid:")).expect("Uid");
+    assert!(
+        uid_line
+            .split_whitespace()
+            .skip(1)
+            .all(|u| u == nobody.uid.to_string()),
+        "{uid_line}"
+    );
+    let groups = status.lines().find(|l| l.starts_with("Groups:")).expect("Groups");
+    assert!(!groups.split_whitespace().skip(1).any(|g| g == "0"), "{groups}");
+    // The clone belongs to the agent user.
+    let owner = std::os::unix::fs::MetadataExt::uid(
+        &std::fs::metadata(s.sb.workspace.join("r/README.md")).expect("clone"),
+    );
+    assert_eq!(owner, nobody.uid.as_raw());
+
+    let token_file = s.sb.home.join("run/session_token");
+    let socket = s.sb.socket();
+    s.cp.input(
+        1,
+        MessageMode::Queue,
+        &format!(
+            "BASH:id -u; cat {} || echo CANNOT-READ; test -w {} && echo SOCKET-OK",
+            token_file.display(),
+            socket.display()
+        ),
+    );
+    let turn =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    completed(&s.cp, turn).await;
+    let tool =
+        s.cp.wait_event("item.completed", |e| item(e)["tool"] == "bash")
+            .await;
+    let output = item(&tool)["output"]["text"].as_str().expect("output");
+    assert!(output.starts_with(&format!("{}\n", nobody.uid)), "{output}");
+    assert!(output.contains("CANNOT-READ"), "{output}");
+    assert!(output.contains("SOCKET-OK"), "{output}");
+    assert!(!output.contains("tok-session"), "{output}");
+
+    // The extension reaches the socket as the agent user.
+    s.cp.input(2, MessageMode::Queue, "PR:From nobody");
+    s.cp.wait_request("pr.open", 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_model_call_fails_the_turn_with_the_code_of_its_status() {
+    let pi = pi_or_skip!("a_failed_model_call_fails_the_turn_with_the_code_of_its_status");
+    let s = Setup::start(pi, false, &[]).await;
+    let body = json!({"type": "error", "error": {"type": "budget_exceeded", "message": "the thread's budget is spent"}});
+    s.cp.push_replies((0..4).map(|_| Reply::Error(402, body.to_string())));
+    s.cp.input(1, MessageMode::Queue, "say hello");
+    let turn =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    let done = completed(&s.cp, turn).await;
+    assert_eq!(done.data["status"], "failed");
+    assert_eq!(done.data["error"]["code"], "budget_exceeded");
+}
