@@ -230,13 +230,25 @@ impl World {
     }
 
     async fn write(&self, last: Last, cloud: &Cloud) -> (Result<Written, String>, Last) {
+        self.write_as(last, cloud, false).await
+    }
+
+    async fn write_as(&self, last: Last, cloud: &Cloud, repair: bool) -> (Result<Written, String>, Last) {
         let marks = Marks {
             at_seq: 40,
             last_input_seq: 12,
             consumed_input_seqs: vec![14],
             steps: vec!["echo step".into()],
         };
-        write(&self.ctx, &marks, last, &cloud.caller, &transfer::client()).await
+        write(
+            &self.ctx,
+            &marks,
+            last,
+            repair,
+            &cloud.caller,
+            &transfer::client(),
+        )
+        .await
     }
 
     async fn restore_from(&self, cloud: &Cloud) -> Result<restore::Restored, String> {
@@ -635,4 +647,61 @@ async fn a_bad_or_truncated_blob_fails_the_restore() {
     let there = World::new();
     let err = there.restore_from(&cloud).await.expect_err("truncated");
     assert!(err.contains("bytes"), "{err}");
+}
+
+#[tokio::test]
+async fn a_repair_write_never_skips_and_uploads_what_storage_lacks() {
+    let cloud = Cloud::start().await;
+    let world = World::new();
+    world.sh(
+        "ws",
+        "mkdir web; cd web; git init -q; printf 'a\\n' > a.txt; git add a.txt; git commit -qm a; \
+         printf 'b\\n' >> a.txt; cd ..; printf 'loose' > l.txt",
+    );
+    let (written, last) = world.write(Last::default(), &cloud).await;
+    assert!(
+        matches!(written, Ok(Written::Committed { n: 1, .. })),
+        "{written:?}"
+    );
+    let first = cloud.last_manifest();
+    let loose = first.loose_files.as_ref().expect("loose").blob.clone();
+    let bundle = first.repos[0].bundle.blob.clone();
+    // Verification found both blobs bad: storage forgot them, and the
+    // bundle kept for reuse was damaged on disk meanwhile.
+    {
+        let mut s = cloud.store.lock().expect("lock");
+        s.blobs.remove(loose.digest().as_str());
+        s.blobs.remove(bundle.digest().as_str());
+    }
+    let kept = world.ctx.keep_dir().join(bundle.digest().as_str());
+    std::fs::write(&kept, b"not a bundle").expect("write");
+
+    // Nothing changed: an ordinary write skips.
+    let (skipped, last) = world.write(last, &cloud).await;
+    assert_eq!(skipped, Ok(Written::Skipped { n: Some(1) }));
+    // A repair does not.
+    let (repaired, last) = world.write_as(last, &cloud, true).await;
+    assert!(
+        matches!(repaired, Ok(Written::Committed { n: 2, uploaded }) if uploaded >= 2),
+        "{repaired:?}"
+    );
+    let second = cloud.last_manifest();
+    assert_eq!(second.loose_files, first.loose_files);
+    assert!(
+        cloud
+            .store
+            .lock()
+            .expect("lock")
+            .blobs
+            .contains_key(second.repos[0].bundle.blob.digest().as_str())
+    );
+    let there = World::new();
+    there
+        .restore_from(&cloud)
+        .await
+        .expect("the repaired capsule restores");
+    assert_eq!(snap(&there, "web", &[]), snap(&world, "web", &[]));
+    // And the next ordinary write skips again.
+    let (again, _) = world.write(last, &cloud).await;
+    assert_eq!(again, Ok(Written::Skipped { n: Some(2) }));
 }

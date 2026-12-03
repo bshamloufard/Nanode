@@ -526,12 +526,20 @@ impl Cp {
         lock(&self.inner).responses.iter().find(|r| r.id == id).cloned()
     }
 
+    /// Forgets a stored blob (as verification does with a bad one).
+    pub fn remove_blob(&self, digest: &str) {
+        lock(&self.inner).store.blobs.remove(digest);
+    }
+
     /// Sends `capsule.write` and returns its request id.
     pub fn capsule_write(&self) -> u64 {
+        self.capsule_write_for(nanode_proto::daemon::CapsuleWriteReason::Manual)
+    }
+
+    /// Sends `capsule.write` with `reason` and returns its request id.
+    pub fn capsule_write_for(&self, reason: nanode_proto::daemon::CapsuleWriteReason) -> u64 {
         self.request(nanode_proto::daemon::ControlCall::CapsuleWrite(
-            nanode_proto::daemon::CapsuleWrite {
-                reason: nanode_proto::daemon::CapsuleWriteReason::Manual,
-            },
+            nanode_proto::daemon::CapsuleWrite { reason },
         ))
     }
 

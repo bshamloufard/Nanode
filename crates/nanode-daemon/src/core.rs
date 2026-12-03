@@ -15,9 +15,10 @@ use chrono::Utc;
 use nanode_proto::capsule::EnvPart;
 use nanode_proto::codes;
 use nanode_proto::daemon::{
-    Abort, ApprovalCancel, ApprovalRequest, ApprovalRequestResult, ApprovalResolution, CapsuleWriteResult,
-    ControlCall, ControlRequest, ControlToDaemon, DaemonCall, DaemonConfig, DaemonEvent, DaemonRequest,
-    DaemonToControl, HarnessStatus, InputKind, PrOpen, PrOpenResult, Response, Restore, RestoreDone, Welcome,
+    Abort, ApprovalCancel, ApprovalRequest, ApprovalRequestResult, ApprovalResolution, CapsuleWriteReason,
+    CapsuleWriteResult, ControlCall, ControlRequest, ControlToDaemon, DaemonCall, DaemonConfig, DaemonEvent,
+    DaemonRequest, DaemonToControl, HarnessStatus, InputKind, PrOpen, PrOpenResult, Response, Restore,
+    RestoreDone, Welcome,
 };
 use nanode_proto::events::{
     ContextCompacted, EventData, InputCancelled, InputConsumed, Notice, NoticeLevel,
@@ -730,7 +731,7 @@ impl Core {
                         ErrorInfo::new(codes::INTERNAL, "no capsule can be written now"),
                     )
                 } else {
-                    self.ask_write(Some(req.id));
+                    self.ask_write(Some(req.id), w.reason == CapsuleWriteReason::Repair);
                     return;
                 }
             }
@@ -1544,7 +1545,7 @@ impl Core {
         }
         // The end of every turn writes a capsule.
         self.changes += 1;
-        self.ask_write(None);
+        self.ask_write(None, false);
     }
 
     fn on_pi_exit(&mut self, how: &str) {
@@ -1595,7 +1596,7 @@ impl Core {
         }
         // A turn the crash ended is a turn's end too.
         self.changes += 1;
-        self.ask_write(None);
+        self.ask_write(None, false);
 
         let now = Instant::now();
         self.crashes.push_back(now);
@@ -2100,9 +2101,9 @@ impl Core {
     }
 
     /// Asks for a capsule write; `request` is a `capsule.write` to answer
-    /// when it ends.
-    fn ask_write(&mut self, request: Option<u64>) {
-        self.capsules.ask(request.map(|id| (self.conn_gen, id)));
+    /// when it ends, `repair` one that must not be skipped.
+    fn ask_write(&mut self, request: Option<u64>, repair: bool) {
+        self.capsules.ask(request.map(|id| (self.conn_gen, id)), repair);
         self.maybe_write();
     }
 
@@ -2115,9 +2116,9 @@ impl Core {
         let Some(ctx) = self.capsule_ctx() else {
             return;
         };
-        if !self.capsules.next() {
+        let Some(repair) = self.capsules.next() else {
             return;
-        }
+        };
         let last = self.capsule_last.take().unwrap_or_default();
         let marks = capsule::Marks {
             at_seq: self.acked_seq,
@@ -2132,9 +2133,9 @@ impl Core {
         };
         let client = self.http.clone();
         let internal = self.internal_tx.clone();
-        tracing::info!("writing a capsule");
+        tracing::info!(repair, "writing a capsule");
         tokio::spawn(async move {
-            let (result, last) = capsule::write(&ctx, &marks, last, &caller, &client).await;
+            let (result, last) = capsule::write(&ctx, &marks, last, repair, &caller, &client).await;
             let _ = internal.send(Internal::CapsuleWritten { result, last });
         });
     }
@@ -2346,7 +2347,7 @@ impl Core {
             && !self.capsules.is_running()
             && !self.capsules.is_pending()
         {
-            self.ask_write(None);
+            self.ask_write(None, false);
         }
         let offline = self
             .disconnected_since

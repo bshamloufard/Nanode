@@ -223,8 +223,10 @@ fn to_last_line(bytes: &[u8]) -> &[u8] {
     }
 }
 
-/// Builds every part of a capsule (Writing steps 1 and 2).
-pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last) -> Result<Built, String> {
+/// Builds every part of a capsule (Writing steps 1 and 2). With `repair`,
+/// a bundle kept from the last capsule is reused only when its bytes still
+/// hash to its name.
+pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Result<Built, String> {
     ensure_dirs(ctx).map_err(|e| format!("preparing {}: {e}", ctx.dir().display()))?;
     let work = ctx.work_dir();
     let _ = std::fs::remove_dir_all(&work);
@@ -260,11 +262,21 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last) -> Result<Built, Strin
             .await
             .map_err(|e| format!("capturing {path}: {e}"))?;
         let key = c.bundle_key();
-        let reused = last
+        let mut reused = last
             .bundles
             .iter()
             .find(|b| b.key == key)
             .filter(|b| ctx.keep_dir().join(b.blob.digest().as_str()).is_file());
+        if repair && let Some(kept) = reused {
+            let file = ctx.keep_dir().join(kept.blob.digest().as_str());
+            let intact = transfer::hash_file(&file)
+                .await
+                .is_ok_and(|(digest, bytes)| digest == *kept.blob.digest() && bytes == kept.bytes);
+            if !intact {
+                tracing::warn!(blob = %kept.blob, "a kept bundle does not match its name; it is built again");
+                reused = None;
+            }
+        }
         let bundle = match reused {
             Some(kept) => kept.clone(),
             None => {
@@ -492,19 +504,22 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last) -> Result<Built, Strin
 }
 
 /// Writes a capsule (Writing steps 1 to 5). Returns how it ended, and what
-/// to remember of it.
+/// to remember of it. A `repair` write is never skipped: the stored capsule
+/// is known to be bad, so it asks for what storage lacks and commits even
+/// when nothing changed (daemon-protocol.md, `capsule.write`).
 pub async fn write(
     ctx: &Ctx,
     marks: &Marks,
     last: Last,
+    repair: bool,
     caller: &Caller,
     client: &reqwest::Client,
 ) -> (Result<Written, String>, Last) {
-    let built = match build(ctx, marks, &last).await {
+    let built = match build(ctx, marks, &last, repair).await {
         Ok(built) => built,
         Err(e) => return (Err(e), last),
     };
-    if last.n.is_some() && last.fingerprint.as_deref() == Some(built.fingerprint.as_str()) {
+    if !repair && last.n.is_some() && last.fingerprint.as_deref() == Some(built.fingerprint.as_str()) {
         let _ = std::fs::remove_dir_all(ctx.work_dir());
         return (Ok(Written::Skipped { n: last.n }), last);
     }

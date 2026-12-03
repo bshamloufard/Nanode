@@ -12,7 +12,9 @@ use std::time::Duration;
 use common::{Cp, NextWelcome, ROOT_AGENT, Sandbox, Setup, local_call};
 use nanode_proto::MessageMode;
 use nanode_proto::capsule::OmittedReason;
-use nanode_proto::daemon::{CapsuleWriteResult, ControlCall, HarnessStatus, Shutdown, StartKind};
+use nanode_proto::daemon::{
+    CapsuleWriteReason, CapsuleWriteResult, ControlCall, HarnessStatus, Shutdown, StartKind,
+};
 use serde_json::{Value, json};
 
 macro_rules! pi_or_skip {
@@ -359,6 +361,24 @@ async fn a_failed_upload_is_reported_and_the_previous_capsule_stays() {
     s.cp.set_fail_puts(false);
     let after = written(&s.cp, s.cp.capsule_write()).await;
     assert_eq!((after.capsule_n, after.skipped), (2, false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repair_write_is_never_skipped() {
+    let pi = pi_or_skip!("a_repair_write_is_never_skipped");
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
+    std::fs::write(s.sb.workspace.join("a.txt"), "one\n").expect("write");
+    assert_eq!(written(&s.cp, s.cp.capsule_write()).await.capsule_n, 1);
+    let loose = s.cp.manifests()[0].loose_files.clone().expect("loose files");
+    s.cp.remove_blob(loose.blob.digest().as_str());
+
+    let plain = written(&s.cp, s.cp.capsule_write()).await;
+    assert_eq!((plain.capsule_n, plain.skipped), (1, true));
+    let puts = s.cp.puts();
+    let repair = written(&s.cp, s.cp.capsule_write_for(CapsuleWriteReason::Repair)).await;
+    assert_eq!((repair.capsule_n, repair.skipped), (2, false));
+    assert_eq!(s.cp.puts(), puts + 1, "only the blob storage lacked goes up");
+    assert!(s.cp.blob(loose.blob.digest().as_str()).is_some());
 }
 
 #[tokio::test(flavor = "multi_thread")]
