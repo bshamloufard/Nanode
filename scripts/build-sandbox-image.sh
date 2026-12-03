@@ -61,5 +61,52 @@ as_agent "scrot and import take screenshots"  'scrot /tmp/s.png && test -s /tmp/
 as_agent "ffmpeg records the display as H.264" 'ffmpeg -loglevel error -f x11grab -video_size 1280x800 -framerate 10 -i :5 -t 1 -c:v libx264 -pix_fmt yuv420p /tmp/r.mp4 && ffprobe -v error -select_streams v -show_entries stream=codec_name -of csv=p=0 /tmp/r.mp4 | grep -qx h264'
 as_agent "Chromium runs headless"             'chromium --headless=new --no-sandbox --disable-gpu --dump-dom about:blank | grep -qi "<html"'
 as_agent "Chromium runs on the display"       'chromium --no-sandbox --no-first-run --user-data-dir=/tmp/c --remote-debugging-port=9333 about:blank >/dev/null 2>&1 & for i in $(seq 150); do curl -fs http://127.0.0.1:9333/json/version >/dev/null && exit 0; sleep 0.1; done; exit 1'
+# The metadata firewall, added by the daemon's own code: `nanoded firewall`
+# is what the daemon does at start with NANODE_FIREWALL=metadata. These run
+# as root in a container with a network, most with NET_ADMIN.
+check_net() { # check_net <description> <docker run options> <command>
+  local what="$1" opts="$2"; shift 2
+  # shellcheck disable=SC2086
+  if docker run --rm $opts --user root --entrypoint /bin/bash "$TAG" -c "$*" >/dev/null 2>&1; then
+    echo "ok    $what"
+  else
+    echo "FAIL  $what"; fail=1
+  fi
+}
+# fw adds the rules; probe <host> <port> prints how a TCP connection ends
+# within two seconds: connected, or the error's name.
+fw='fw() { /opt/nanode/bin/nanoded firewall; };
+probe() { timeout 3 python3 -c "
+import socket, sys
+s = socket.socket(socket.AF_INET6 if \":\" in sys.argv[1] else socket.AF_INET)
+s.settimeout(2)
+try:
+    s.connect((sys.argv[1], int(sys.argv[2]))); print(\"connected\")
+except Exception as e:
+    print(type(e).__name__)
+" "$1" "$2"; };'
+# IPv4 only: an IPv6 address is tried (here the IPv4 one written as IPv6)
+# only where the kernel has IPv6 at all.
+metadata='169.254.169.254 169.254.170.2 169.254.170.23 100.100.100.200'
+check_net "the firewall's tool is there"      '--network none' 'test -x /usr/sbin/nft'
+check_net "the firewall rules are added and read back" '--cap-add NET_ADMIN' "$fw"' fw'
+check_net "the metadata addresses are refused at once" '--cap-add NET_ADMIN' "$fw"' fw && a="'"$metadata"'"; python3 -c "import socket; socket.socket(socket.AF_INET6)" 2>/dev/null && a="$a ::ffff:169.254.169.254"; for h in $a; do test "$(probe $h 80)" = ConnectionRefusedError || exit 1; done'
+check_net "UDP to them is refused too"        '--cap-add NET_ADMIN' "$fw"' fw && python3 -c "
+import socket, time
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+u.settimeout(1)
+u.connect((\"169.254.169.254\", 53))
+try:
+    u.send(b\"x\"); time.sleep(0.3); u.send(b\"x\"); u.recv(1)
+except TimeoutError:
+    raise SystemExit(1)
+except OSError:
+    raise SystemExit(0)
+raise SystemExit(1)
+"'
+check_net "a public address is not affected"  '--cap-add NET_ADMIN' "$fw"' before=$(probe 1.1.1.1 443); fw && test "$(probe 1.1.1.1 443)" = "$before" && test "$before" != ConnectionRefusedError'
+check_net "applying twice leaves one set of rules" '--cap-add NET_ADMIN' "$fw"' fw && fw && test "$(nft list tables | grep -c nanode)" = 1 && test "$(nft list table inet nanode | grep -c reject)" = 4'
+check_net "the agent user cannot remove them" '--cap-add NET_ADMIN' "$fw"' fw && ! sudo -n -u agent nft delete table inet nanode && nft list table inet nanode >/dev/null'
+check_net "without NET_ADMIN it fails and says why" '' "$fw"' out=$(fw 2>&1); test $? -ne 0 && echo "$out" | grep -q "rules could not be added" && echo "$out" | grep -q "Operation not permitted"'
 check "no setuid file beyond the stock ones" 'test -z "$(find / -xdev -perm -4000 -type f 2>/dev/null | grep -Ev "^/usr/(bin/(su|sudo|mount|umount|passwd|chsh|chfn|gpasswd|newgrp)|lib/openssh/ssh-keysign|lib/dbus-1.0/dbus-daemon-launch-helper)$")"'
 [ "$fail" = 0 ] && echo "image $TAG is laid out as expected" || { echo "image $TAG failed its checks" >&2; exit 1; }

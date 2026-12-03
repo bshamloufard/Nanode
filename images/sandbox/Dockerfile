@@ -41,10 +41,12 @@ FROM ubuntu:24.04
 ARG NODE_VERSION=22.23.5
 ARG DEBIAN_FRONTEND=noninteractive
 
-# Tools an agent expects on a development machine.
+# Tools an agent expects on a development machine, and nftables: with
+# NANODE_FIREWALL=metadata the daemon refuses the cloud metadata addresses
+# with `nft` before the agent runs (crates/nanode-daemon/src/firewall.rs).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates curl wget gnupg \
+      ca-certificates curl wget gnupg nftables \
       git git-lfs openssh-client \
       sudo procps psmisc iproute2 iputils-ping dnsutils netcat-openbsd \
       build-essential pkg-config cmake \
