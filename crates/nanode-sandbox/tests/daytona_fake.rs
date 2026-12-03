@@ -485,10 +485,10 @@ async fn exec_output_is_capped_and_a_timeout_is_reported_fake_only() {
         user: None,
         timeout: Duration::from_secs(1),
     };
-    match env.p.exec(&sb, &spec).await {
-        Err(ProviderError::Fatal { message }) => assert!(message.contains("timed out"), "{message}"),
-        other => panic!("expected a timeout, got {other:?}"),
-    }
+    // A timeout is exit code 124, as the contract's `exec` row says.
+    let out = env.p.exec(&sb, &spec).await.expect("a timeout is an answer");
+    assert_eq!(out.exit_code, nanode_sandbox::EXEC_TIMEOUT_EXIT_CODE);
+    assert_eq!(out.exit_code, 124);
     assert!(started.elapsed() < Duration::from_secs(20));
     env.finish().await;
 }

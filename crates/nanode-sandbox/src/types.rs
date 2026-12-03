@@ -205,6 +205,10 @@ pub struct ExecSpec {
 /// Longest output `exec` returns.
 pub const EXEC_OUTPUT_CAP: usize = 1024 * 1024;
 
+/// Exit code `exec` reports for a program that ran past its timeout, as
+/// `timeout(1)` does.
+pub const EXEC_TIMEOUT_EXIT_CODE: i32 = 124;
+
 /// What a program printed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecOutput {

@@ -75,9 +75,7 @@ const SETTLE_DEADLINE: Duration = Duration::from_secs(20);
 /// How long `create` waits for a concurrent `create` of the same key.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-/// Exit code `exec` reports when it killed the program at its timeout, as
-/// `timeout(1)` does.
-pub const EXEC_TIMEOUT_EXIT_CODE: i32 = 124;
+pub use crate::EXEC_TIMEOUT_EXIT_CODE;
 
 /// Configuration of the local provider.
 #[derive(Debug, Clone)]

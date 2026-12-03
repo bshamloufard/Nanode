@@ -35,9 +35,9 @@ use wire::{
 };
 
 use crate::{
-    BOOT_FILE_PATH, BootFile, Capabilities, EXEC_OUTPUT_CAP, ExecOutput, ExecSpec, ExposedPort, Isolation,
-    LiveViewKind, PauseKind, ProviderCheckHooks, ProviderError, ResumeOutcome, SandboxInfo, SandboxProvider,
-    SandboxRef, SandboxSpec,
+    BOOT_FILE_PATH, BootFile, Capabilities, EXEC_OUTPUT_CAP, EXEC_TIMEOUT_EXIT_CODE, ExecOutput, ExecSpec,
+    ExposedPort, Isolation, LiveViewKind, PauseKind, ProviderCheckHooks, ProviderError, ResumeOutcome,
+    SandboxInfo, SandboxProvider, SandboxRef, SandboxSpec,
 };
 
 /// The provider name in every [`SandboxRef`] this adapter makes.
@@ -766,10 +766,15 @@ impl SandboxProvider for DaytonaProvider {
             .await
         {
             Ok(body) => body,
+            // The toolbox killed the program at its timeout: the contract's
+            // 124, as `timeout(1)` reports it. Its output is not sent.
             Err(f) if f.code() == Some(408) => {
-                return Err(ProviderError::fatal(format!(
-                    "command timed out after {timeout_secs}s"
-                )));
+                tracing::info!(sandbox = id, timeout_secs, "exec timed out");
+                return Ok(ExecOutput {
+                    exit_code: EXEC_TIMEOUT_EXIT_CODE,
+                    output: Vec::new(),
+                    truncated: false,
+                });
             }
             Err(f) => return Err(f.to_error()),
         };
