@@ -69,12 +69,53 @@ impl Fixture {
         self.provider.create(&self.spec()).await.expect("create")
     }
 
+    fn meta(&self, sandbox: &SandboxRef) -> Meta {
+        serde_json::from_slice(&std::fs::read(self.machine_dir(sandbox).join("meta.json")).expect("meta"))
+            .expect("meta.json")
+    }
+
     fn pgid(&self, sandbox: &SandboxRef) -> i32 {
-        let meta: Meta = serde_json::from_slice(
-            &std::fs::read(self.machine_dir(sandbox).join("meta.json")).expect("meta"),
-        )
-        .expect("meta.json");
-        meta.pgid.expect("a running machine has a process group")
+        self.meta(sandbox)
+            .pgid
+            .expect("a running machine has a process group")
+    }
+
+    /// The machine's live processes as the provider sees them: its group
+    /// and its daemons' sessions.
+    fn members(&self, sandbox: &SandboxRef) -> Vec<Member> {
+        let meta = self.meta(sandbox);
+        let sessions: Vec<i32> = meta.sessions.iter().map(|s| s.sid).collect();
+        machine_members(meta.pgid, &sessions)
+    }
+
+    /// Every live process that runs with the machine's home as `HOME`:
+    /// whatever the machine started, in any group or session, as found
+    /// without the provider's records.
+    fn home_processes(&self, sandbox: &SandboxRef) -> Vec<(i32, char)> {
+        let home = format!("HOME={}", self.machine_dir(sandbox).join("home").display());
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for entry in entries.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
+                continue;
+            };
+            let Ok(environ) = std::fs::read(entry.path().join("environ")) else {
+                continue;
+            };
+            if !environ.split(|b| *b == 0).any(|kv| kv == home.as_bytes()) {
+                continue;
+            }
+            if let Some((state, _)) = std::fs::read_to_string(entry.path().join("stat"))
+                .ok()
+                .and_then(|stat| parse_stat(&stat))
+                && !matches!(state, 'Z' | 'X' | 'x')
+            {
+                found.push((pid, state));
+            }
+        }
+        found
     }
 
     fn counter_len(&self, sandbox: &SandboxRef) -> u64 {
@@ -101,10 +142,20 @@ impl Drop for Fixture {
             let Ok(bytes) = std::fs::read(entry.path().join("meta.json")) else {
                 continue;
             };
-            if let Ok(Meta { pgid: Some(pgid), .. }) = serde_json::from_slice::<Meta>(&bytes)
-                && signallable(pgid)
-            {
-                let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+            let Ok(meta) = serde_json::from_slice::<Meta>(&bytes) else {
+                continue;
+            };
+            let sessions: Vec<i32> = meta
+                .sessions
+                .iter()
+                .filter(|s| is_our_session(**s))
+                .map(|s| s.sid)
+                .collect();
+            let group = meta.pgid.filter(|g| signallable(*g));
+            for member in machine_members(group, &sessions) {
+                if signallable(member.pgrp) {
+                    let _ = killpg(Pid::from_raw(member.pgrp), Signal::SIGKILL);
+                }
             }
         }
     }
@@ -126,11 +177,12 @@ fn exec_spec(argv: &[&str]) -> ExecSpec {
     }
 }
 
-/// Processes of the group whose command line mentions `needle`.
-fn members_running(pgid: i32, needle: &str) -> usize {
-    proc_group_members(pgid)
+/// Processes of the machine whose command line mentions `needle`.
+fn members_running(fx: &Fixture, m: &SandboxRef, needle: &str) -> usize {
+    fx.members(m)
         .iter()
-        .filter(|(pid, _)| {
+        .map(|m| m.pid)
+        .filter(|pid| {
             std::fs::read(format!("/proc/{pid}/cmdline"))
                 .map(|c| String::from_utf8_lossy(&c).contains(needle))
                 .unwrap_or(false)
@@ -175,7 +227,7 @@ async fn concurrent_creates_with_one_key_make_one_machine() {
     let by_key = BTreeMap::from([(crate::LABEL_KEY.to_owned(), spec.key.clone())]);
     assert_eq!(fx.provider.list(&by_key).await.expect("list").len(), 1);
     // Exactly one process group was started.
-    assert_eq!(members_running(fx.pgid(&refs[0]), "2147483647"), 1);
+    assert_eq!(members_running(&fx, &refs[0], "2147483647"), 1);
 }
 
 #[tokio::test]
@@ -314,7 +366,7 @@ async fn exec_kills_the_program_at_its_timeout() {
     let out = fx.provider.exec(&m, &spec).await.expect("exec");
     assert_eq!(out.exit_code, EXEC_TIMEOUT_EXIT_CODE);
     assert!(started.elapsed() < DEADLINE);
-    assert_eq!(members_running(fx.pgid(&m), "600"), 0, "the program was killed");
+    assert_eq!(members_running(&fx, &m, "600"), 0, "the program was killed");
 }
 
 #[tokio::test]
@@ -329,7 +381,7 @@ async fn exec_returns_while_a_background_child_keeps_its_pipes() {
     assert_eq!(out.exit_code, 0);
     assert_eq!(String::from_utf8_lossy(&out.output).trim(), "started");
     // The background child is in the machine's group, so destroy takes it.
-    assert_eq!(members_running(fx.pgid(&m), "600"), 1);
+    assert_eq!(members_running(&fx, &m, "600"), 1);
 }
 
 #[tokio::test]
@@ -343,7 +395,7 @@ async fn start_daemon_twice_runs_one_daemon() {
         .await
         .expect("start_daemon again");
     // The stand-in became `flock -n <lock> sh -c …`.
-    assert_eq!(members_running(fx.pgid(&m), "nanoded.lock"), 1);
+    assert_eq!(members_running(&fx, &m, "nanoded.lock"), 1);
     let boot_file = fx.machine_dir(&m).join("run/nanode/boot.json");
     let mode = std::fs::metadata(&boot_file)
         .expect("boot file")
@@ -352,17 +404,18 @@ async fn start_daemon_twice_runs_one_daemon() {
     assert_eq!(mode & 0o777, 0o600);
 }
 
-/// The value of `name` in the environment of the group's members whose
-/// command line mentions `needle`, one entry per member.
-fn members_env(pgid: i32, needle: &str, name: &str) -> Vec<Option<String>> {
-    proc_group_members(pgid)
+/// The value of `name` in the environment of the machine's processes whose
+/// command line mentions `needle`, one entry per process.
+fn members_env(fx: &Fixture, m: &SandboxRef, needle: &str, name: &str) -> Vec<Option<String>> {
+    fx.members(m)
         .iter()
-        .filter(|(pid, _)| {
+        .map(|m| m.pid)
+        .filter(|pid| {
             std::fs::read(format!("/proc/{pid}/cmdline"))
                 .map(|c| String::from_utf8_lossy(&c).contains(needle))
                 .unwrap_or(false)
         })
-        .map(|(pid, _)| {
+        .map(|pid| {
             let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
             let prefix = format!("{name}=");
             environ
@@ -397,7 +450,7 @@ async fn without_an_agent_user_every_machine_directory_is_private() {
         assert_eq!(mode_of(&dir.join(sub)), 0o700, "{sub}");
     }
     assert_eq!(
-        members_env(fx.pgid(&m), "nanoded.lock", "NANODE_AGENT_USER"),
+        members_env(&fx, &m, "nanoded.lock", "NANODE_AGENT_USER"),
         vec![None]
     );
 }
@@ -417,7 +470,7 @@ async fn an_agent_user_is_named_to_the_daemon_and_can_pass_its_directories() {
         assert_eq!(mode_of(&dir.join(sub)), 0o700, "{sub}");
     }
     assert_eq!(
-        members_env(fx.pgid(&m), "nanoded.lock", "NANODE_AGENT_USER"),
+        members_env(&fx, &m, "nanoded.lock", "NANODE_AGENT_USER"),
         vec![Some("nobody".to_owned())]
     );
 }
@@ -493,11 +546,14 @@ async fn destroy_leaves_no_process_behind() {
     fx.provider.pause(&m).await.expect("pause");
     assert!(group_alive(pgid).await);
 
+    let home = fx.home_processes(&m);
+    assert!(home.len() >= 3, "the placeholders and the daemon: {home:?}");
     fx.provider.destroy(&m).await.expect("destroy");
     assert!(
         proc_group_members(pgid).is_empty(),
         "no process is left in the group"
     );
+    assert_eq!(fx.home_processes(&m), [], "no process of the machine is left");
     assert!(!fx.machine_dir(&m).exists());
     assert_eq!(fx.provider.get(&m).await, Err(ProviderError::NotFound));
     fx.provider.destroy(&m).await.expect("destroy is idempotent");
@@ -514,6 +570,7 @@ async fn force_stop_then_resume_restarts_the_daemon() {
 
     fx.provider.force_stop(&m).await.expect("force_stop");
     assert!(!group_alive(pgid).await);
+    assert_eq!(fx.home_processes(&m), [], "no process of the machine is left");
     assert_eq!(
         fx.provider.get(&m).await.expect("get").state,
         SandboxState::Stopped
@@ -695,6 +752,198 @@ fn stat_lines_parse_with_odd_command_names() {
     assert_eq!(parse_stat("42 (a) b) T 1 77 77 0"), Some(('T', 77)));
     assert_eq!(parse_stat("7 (sleep) S 1 7 7 0 -1"), Some(('S', 7)));
     assert_eq!(parse_stat("garbage"), None);
+}
+
+/// A daemon whose programs run in process groups of their own, as the
+/// agent, the desktop, the browser and the recorder do: one counts, one
+/// only waits. Only `flock` holds the daemon's lock (`-o`), as only
+/// nanoded does.
+const GROUPS_OF_THEIR_OWN: &str = r#"#!/bin/sh
+mkdir -p "$NANODE_HOME/run"
+exec flock -o -n "$NANODE_HOME/run/nanoded.lock" bash -c 'set -m
+(while :; do echo x >> "$HOME/counter"; sleep 0.02; done) &
+sleep 2147483646 &
+while :; do sleep 1; done'
+"#;
+
+/// Whether the counter stays as it is for a while.
+async fn counter_frozen(fx: &Fixture, m: &SandboxRef) -> bool {
+    let before = fx.counter_len(m);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fx.counter_len(m) == before
+}
+
+#[tokio::test]
+async fn a_daemons_programs_in_groups_of_their_own_are_paused_resumed_and_ended() {
+    let fx = Fixture::new();
+    std::fs::write(&fx.provider.config.daemon_bin, GROUPS_OF_THEIR_OWN).expect("write the stand-in");
+    let m = fx.create().await;
+    fx.provider.start_daemon(&m, &boot()).await.expect("start_daemon");
+    fx.counter_grows(&m, 0).await;
+    let pgid = fx.pgid(&m);
+    let groups: Vec<i32> = fx
+        .home_processes(&m)
+        .iter()
+        .filter_map(|(pid, _)| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            parse_stat(&stat).map(|(_, pgrp)| pgrp)
+        })
+        .collect();
+    assert!(
+        groups.iter().filter(|g| **g != pgid).count() >= 3,
+        "the stand-in's programs are in groups of their own: {groups:?}"
+    );
+
+    // Pause stops every one of them; resume lets them all go on.
+    fx.provider.pause(&m).await.expect("pause");
+    let home = fx.home_processes(&m);
+    assert!(
+        home.iter().all(|(_, state)| is_stopped(*state)),
+        "a process of the machine still runs: {home:?}"
+    );
+    assert!(counter_frozen(&fx, &m).await, "the counter ran on while paused");
+    assert_eq!(
+        fx.provider.resume(&m, &boot()).await.expect("resume"),
+        ResumeOutcome::Memory
+    );
+    fx.counter_grows(&m, fx.counter_len(&m)).await;
+    assert!(
+        fx.home_processes(&m).iter().all(|(_, state)| !is_stopped(*state)),
+        "resume left a process stopped"
+    );
+
+    // Destroy ends them all.
+    fx.provider.destroy(&m).await.expect("destroy");
+    assert_eq!(fx.home_processes(&m), [], "no process of the machine is left");
+
+    // So does force_stop, and a daemon started again after it gets a new
+    // session; the old one is gone.
+    let m = fx.create().await;
+    fx.provider.start_daemon(&m, &boot()).await.expect("start_daemon");
+    fx.counter_grows(&m, 0).await;
+    let first = fx.meta(&m).sessions;
+    assert_eq!(first.len(), 1);
+    fx.provider.force_stop(&m).await.expect("force_stop");
+    assert_eq!(fx.home_processes(&m), []);
+    assert!(fx.meta(&m).sessions.is_empty());
+    fx.provider.resume(&m, &boot()).await.expect("resume");
+    let second = fx.meta(&m).sessions;
+    assert_eq!(second.len(), 1);
+    assert_ne!(first, second);
+}
+
+#[tokio::test]
+async fn a_daemon_that_dies_leaves_its_programs_to_be_ended() {
+    let fx = Fixture::new();
+    std::fs::write(&fx.provider.config.daemon_bin, GROUPS_OF_THEIR_OWN).expect("write the stand-in");
+    let m = fx.create().await;
+    fx.provider.start_daemon(&m, &boot()).await.expect("start_daemon");
+    fx.counter_grows(&m, 0).await;
+    // The daemon itself (`flock`, then `bash`) dies; its programs run on.
+    let daemon: Vec<i32> = fx
+        .members(&m)
+        .iter()
+        .map(|m| m.pid)
+        .filter(|pid| {
+            std::fs::read(format!("/proc/{pid}/cmdline"))
+                .map(|c| String::from_utf8_lossy(&c).contains("nanoded.lock"))
+                .unwrap_or(false)
+        })
+        .collect();
+    assert_eq!(daemon.len(), 1);
+    nix::sys::signal::kill(Pid::from_raw(daemon[0]), Signal::SIGKILL).expect("kill the daemon");
+    fx.counter_grows(&m, fx.counter_len(&m)).await;
+
+    // A new daemon is started; the old session still holds the programs and
+    // is kept, and pause stops them with the rest.
+    fx.provider.start_daemon(&m, &boot()).await.expect("start_daemon");
+    assert_eq!(fx.meta(&m).sessions.len(), 2);
+    fx.provider.pause(&m).await.expect("pause");
+    assert!(fx.home_processes(&m).iter().all(|(_, s)| is_stopped(*s)));
+    fx.provider.destroy(&m).await.expect("destroy");
+    assert_eq!(fx.home_processes(&m), []);
+}
+
+#[tokio::test]
+async fn a_session_with_only_its_placeholder_left_is_ended_at_the_next_start() {
+    let fx = Fixture::new();
+    let m = fx.create().await;
+    fx.provider.start_daemon(&m, &boot()).await.expect("start_daemon");
+    fx.counter_grows(&m, 0).await;
+    let first = fx.meta(&m).sessions[0];
+    // The daemon exits; only the session's placeholder is left.
+    let program: Vec<i32> = fx
+        .members(&m)
+        .iter()
+        .filter(|p| p.pid != first.sid && p.pgrp != fx.pgid(&m))
+        .map(|p| p.pgrp)
+        .collect();
+    for group in &program {
+        let _ = killpg(Pid::from_raw(*group), Signal::SIGKILL);
+    }
+    assert!(
+        wait_until(DEADLINE, || async {
+            fx.members(&m)
+                .iter()
+                .all(|p| p.pid == first.sid || p.pgrp == fx.pgid(&m))
+        })
+        .await
+    );
+    fx.provider.start_daemon(&m, &boot()).await.expect("start_daemon");
+    let sessions = fx.meta(&m).sessions;
+    assert_eq!(sessions.len(), 1);
+    assert_ne!(sessions[0], first);
+    assert!(
+        wait_until(DEADLINE, || async {
+            std::fs::read_to_string(format!("/proc/{}/stat", first.sid))
+                .ok()
+                .and_then(|stat| parse_stat(&stat))
+                .is_none_or(|(state, _)| matches!(state, 'Z' | 'X'))
+        })
+        .await,
+        "the old placeholder was ended"
+    );
+}
+
+/// A remembered session whose leader is not the process the provider
+/// started, and the provider's own session or init's, are never signalled.
+#[tokio::test]
+async fn a_session_not_the_providers_is_never_signalled() {
+    let fx = Fixture::new();
+    let m = fx.create().await;
+    fx.provider.start_daemon(&m, &boot()).await.expect("start_daemon");
+    fx.counter_grows(&m, 0).await;
+    let real = fx.meta(&m).sessions[0];
+    let own = own_session().expect("own session");
+    let own_start = leader_start_time(own).await;
+    let init_start = leader_start_time(1).await;
+    let mut cases = vec![
+        Session {
+            sid: real.sid,
+            start: real.start + 1,
+        },
+        Session { sid: 0, start: 0 },
+        Session { sid: -1, start: 0 },
+    ];
+    cases.extend(own_start.map(|start| Session { sid: own, start }));
+    cases.extend(init_start.map(|start| Session { sid: 1, start }));
+    for case in cases {
+        rewrite_meta(&fx, &m, |meta| meta.sessions = vec![case]);
+        assert!(!is_our_session(case), "{case:?}");
+        fx.provider.pause(&m).await.expect("pause");
+        fx.provider.resume(&m, &boot()).await.expect("resume");
+        // The daemon runs on in the session the provider no longer trusts.
+        let before = fx.counter_len(&m);
+        fx.counter_grows(&m, before).await;
+    }
+    // Restore the real one so the fixture can end it.
+    rewrite_meta(&fx, &m, |meta| meta.sessions = vec![real]);
+}
+
+#[test]
+fn sessions_parse() {
+    assert_eq!(parse_session("42 (a) b) T 1 77 78 0"), Some(78));
+    assert_eq!(parse_session("7 (x) S 1"), None);
 }
 
 /// The keys and changes of the run log, in order.
@@ -1111,6 +1360,23 @@ async fn a_wrong_token_is_refused_before_anything_is_forwarded() {
         .expect("expose");
     let resp = http().get(nothing.url.clone()).send().await.expect("get");
     assert_eq!(resp.status(), 502);
+    fx.provider.destroy(&sb).await.expect("destroy");
+}
+
+#[tokio::test]
+async fn a_system_port_is_not_exposed() {
+    let fx = Fixture::new();
+    let sb = fx.create().await;
+    assert!(!fx.provider.capabilities().may_expose(1023));
+    assert!(fx.provider.capabilities().may_expose(1024));
+    for port in [0, 22, 80, 443, 1023] {
+        let refused = fx.provider.expose_port(&sb, port, DEADLINE).await;
+        assert!(
+            matches!(refused, Err(ProviderError::Fatal { .. })),
+            "port {port} was exposed"
+        );
+    }
+    assert_eq!(fx.provider.proxies.open_count(), 0, "no proxy was started");
     fx.provider.destroy(&sb).await.expect("destroy");
 }
 

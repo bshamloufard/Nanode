@@ -49,6 +49,11 @@ pub const DAEMON_SESSION: &str = "nanode";
 /// Daytona's longest signed preview URL.
 const MAX_PREVIEW_SECS: u64 = 86_400;
 
+/// Ports in a Daytona machine that are never exposed: the vendor's toolbox
+/// agent (2280) and the services it runs beside it (22222, 33333). A
+/// signed preview of one would hand a client the vendor's own agent.
+pub const RESERVED_PORTS: [u16; 3] = [2280, 22222, 33333];
+
 /// Most pages `list` reads (200 sandboxes each).
 const MAX_LIST_PAGES: usize = 500;
 
@@ -120,6 +125,7 @@ impl DaytonaProvider {
             pool: config.pool,
             rates: config.rates,
             max_run: None,
+            reserved_ports: RESERVED_PORTS.to_vec(),
         };
         Ok(Self {
             config: Arc::new(config),
@@ -966,6 +972,7 @@ impl SandboxProvider for DaytonaProvider {
         port: u16,
         ttl: Duration,
     ) -> Result<ExposedPort, ProviderError> {
+        self.capabilities.check_exposable(port)?;
         let id = Self::check_ref(sandbox)?;
         // Rounded down so the URL never outlives the ttl.
         let secs = ttl.as_secs().min(MAX_PREVIEW_SECS);

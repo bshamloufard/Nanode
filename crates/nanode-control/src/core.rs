@@ -112,6 +112,8 @@ pub struct Tunables {
     /// How long `desktop.start` and `desktop.control` are waited for (the
     /// daemon protocol's 60 seconds).
     pub desktop_timeout: Duration,
+    /// Live-view requests one user may make a minute (6).
+    pub live_view_requests_per_minute: usize,
 }
 
 impl Default for Tunables {
@@ -158,6 +160,7 @@ impl Default for Tunables {
             artifacts: crate::artifacts::ArtifactLimits::default(),
             live_view_ttl: Duration::from_secs(15 * 60),
             desktop_timeout: Duration::from_secs(nanode_proto::daemon::REQUEST_TIMEOUT_SECS),
+            live_view_requests_per_minute: 6,
         }
     }
 }

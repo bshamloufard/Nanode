@@ -20,7 +20,14 @@
 //! Strict where S3 is: a header-signed PUT's body must hash to its
 //! `x-amz-content-sha256` (400 `XAmzContentSHA256Mismatch`), and every
 //! `x-amz-*` header sent must be signed, and a URL that signs
-//! `content-length` takes a body of that length only. Lax where Supabase
+//! `content-length` takes a body of that length only, and one that signs
+//! `content-type` a body sent with that type only (any other, or none, is
+//! a signature that does not match). An object keeps the `Content-Type` it
+//! was put with (`application/octet-stream` when none was sent) and is
+//! answered with it; a GET's `response-content-type` and
+//! `response-content-disposition` override the answer's headers, as on S3
+//! (where they are honoured only on signed requests, which every request
+//! here is). Lax where Supabase
 //! is: a PUT without `Content-Length` (a chunked body) is accepted when the
 //! length is not signed, and the region
 //! must match exactly (Supabase can be configured to accept `us-east-1` and
@@ -119,6 +126,8 @@ pub struct S3Request {
 
 struct World {
     objects: BTreeMap<String, Bytes>,
+    /// The `Content-Type` each object was put with.
+    types: BTreeMap<String, String>,
     requests: Vec<S3Request>,
     clock_offset: chrono::Duration,
 }
@@ -178,6 +187,7 @@ impl FakeS3 {
             cfg,
             world: Mutex::new(World {
                 objects: BTreeMap::new(),
+                types: BTreeMap::new(),
                 requests: Vec::new(),
                 clock_offset: chrono::Duration::zero(),
             }),
@@ -225,12 +235,21 @@ impl FakeS3 {
 
     /// Store an object directly.
     pub fn put_object(&self, key: &str, body: impl Into<Bytes>) {
-        self.shared.world().objects.insert(key.to_owned(), body.into());
+        let mut world = self.shared.world();
+        world.objects.insert(key.to_owned(), body.into());
+        world.types.remove(key);
+    }
+
+    /// The `Content-Type` an object was put with, if one was sent.
+    pub fn object_type(&self, key: &str) -> Option<String> {
+        self.shared.world().types.get(key).cloned()
     }
 
     /// Delete an object directly. True when it was there.
     pub fn delete_object(&self, key: &str) -> bool {
-        self.shared.world().objects.remove(key).is_some()
+        let mut world = self.shared.world();
+        world.types.remove(key);
+        world.objects.remove(key).is_some()
     }
 
     /// Flip the first byte of an object, keeping its size. True when it was
@@ -464,13 +483,14 @@ async fn serve(
             "multipart uploads are not served by this fake",
         ),
         (&Method::PUT, Some(key)) => put(shared, &key, headers, body, &checked).await,
-        (&Method::GET, Some(key)) => get(shared, &key, headers),
-        (&Method::HEAD, Some(key)) => match shared.world().objects.get(&key) {
-            Some(body) => Answer::ok(object_response(
+        (&Method::GET, Some(key)) => get(shared, &key, headers, &query),
+        (&Method::HEAD, Some(key)) => match shared.object_len(&key) {
+            Some(len) => Answer::ok(object_response(
                 StatusCode::OK,
-                body.len() as u64,
+                len as u64,
                 None,
                 Body::empty(),
+                &shared.content_headers(&key, &[]),
             )),
             None => Answer::err(
                 StatusCode::NOT_FOUND,
@@ -479,7 +499,9 @@ async fn serve(
             ),
         },
         (&Method::DELETE, Some(key)) => {
-            shared.world().objects.remove(&key);
+            let mut world = shared.world();
+            world.objects.remove(&key);
+            world.types.remove(&key);
             Answer::ok(StatusCode::NO_CONTENT.into_response())
         }
         (&Method::GET, None) => list(shared, &query),
@@ -532,7 +554,17 @@ async fn put(
         );
     }
     let etag = format!("\"{}\"", &hex::encode(Sha256::digest(&bytes))[..32]);
-    shared.world().objects.insert(key.to_owned(), bytes);
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let mut world = shared.world();
+    world.objects.insert(key.to_owned(), bytes);
+    match content_type {
+        Some(t) => world.types.insert(key.to_owned(), t),
+        None => world.types.remove(key),
+    };
+    drop(world);
     let mut response = StatusCode::OK.into_response();
     if let Ok(v) = HeaderValue::from_str(&etag) {
         response.headers_mut().insert(header::ETAG, v);
@@ -548,15 +580,56 @@ fn too_large() -> Answer {
     )
 }
 
-fn object_response(status: StatusCode, length: u64, range: Option<String>, body: Body) -> Response {
+/// The `Content-Type` and `Content-Disposition` an object is answered
+/// with.
+struct ContentHeaders {
+    content_type: String,
+    disposition: Option<String>,
+}
+
+impl Shared {
+    /// The object's size, with the world's lock taken and released here.
+    fn object_len(&self, key: &str) -> Option<usize> {
+        self.world().objects.get(key).map(Bytes::len)
+    }
+
+    /// The object's stored type, or what the GET's `response-*` parameters
+    /// ask for instead.
+    fn content_headers(&self, key: &str, query: &[(String, String)]) -> ContentHeaders {
+        let q = |name: &str| query.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+        let stored = self.world().types.get(key).cloned();
+        ContentHeaders {
+            content_type: q("response-content-type")
+                .or(stored)
+                .unwrap_or_else(|| "application/octet-stream".to_owned()),
+            disposition: q("response-content-disposition"),
+        }
+    }
+}
+
+fn object_response(
+    status: StatusCode,
+    length: u64,
+    range: Option<String>,
+    body: Body,
+    content: &ContentHeaders,
+) -> Response {
     let mut response = Response::new(body);
     *response.status_mut() = status;
     let h = response.headers_mut();
     h.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
     h.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static("application/octet-stream"),
+        HeaderValue::from_str(&content.content_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
     );
+    if let Some(v) = content
+        .disposition
+        .as_deref()
+        .and_then(|d| HeaderValue::from_str(d).ok())
+    {
+        h.insert(header::CONTENT_DISPOSITION, v);
+    }
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     if let Some(range) = range.and_then(|r| HeaderValue::from_str(&r).ok()) {
         h.insert(header::CONTENT_RANGE, range);
@@ -564,7 +637,7 @@ fn object_response(status: StatusCode, length: u64, range: Option<String>, body:
     response
 }
 
-fn get(shared: &Shared, key: &str, headers: &HeaderMap) -> Answer {
+fn get(shared: &Shared, key: &str, headers: &HeaderMap, query: &[(String, String)]) -> Answer {
     let Some(body) = shared.world().objects.get(key).cloned() else {
         return Answer::err(
             StatusCode::NOT_FOUND,
@@ -573,13 +646,20 @@ fn get(shared: &Shared, key: &str, headers: &HeaderMap) -> Answer {
         );
     };
     let len = body.len() as u64;
+    let content = shared.content_headers(key, query);
     let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
     // Several ranges get the whole object, as Supabase answers them.
     let Some(spec) = range
         .and_then(|r| r.strip_prefix("bytes="))
         .filter(|s| !s.contains(','))
     else {
-        return Answer::ok(object_response(StatusCode::OK, len, None, Body::from(body)));
+        return Answer::ok(object_response(
+            StatusCode::OK,
+            len,
+            None,
+            Body::from(body),
+            &content,
+        ));
     };
     let bounds = match spec.split_once('-') {
         Some(("", n)) => n
@@ -603,6 +683,7 @@ fn get(shared: &Shared, key: &str, headers: &HeaderMap) -> Answer {
                 end - start + 1,
                 Some(format!("bytes {start}-{end}/{len}")),
                 Body::from(slice),
+                &content,
             ))
         }
         _ => Answer::err(

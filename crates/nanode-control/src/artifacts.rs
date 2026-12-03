@@ -16,7 +16,7 @@ use std::time::Duration;
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use nanode_proto::client::SignedUrl;
 use nanode_proto::common::ArtifactKind;
 use nanode_proto::daemon::ArtifactBegin;
@@ -71,6 +71,32 @@ impl Default for ArtifactLimits {
 /// Rows one sweep handles per step.
 const SWEEP_BATCH: i64 = 1000;
 
+/// The media types an artifact of `kind` may have. The upload is signed
+/// with the type and the download is answered with it, as an attachment,
+/// so none of them is a type a browser would run (HTML, SVG and the like).
+pub fn allowed_mimes(kind: &ArtifactKind) -> &'static [&'static str] {
+    match kind {
+        ArtifactKind::Video => &["video/mp4"],
+        ArtifactKind::Screenshot => &["image/png", "image/jpeg"],
+        ArtifactKind::File | ArtifactKind::Diff => &[
+            "text/plain",
+            "application/octet-stream",
+            "application/zip",
+            "application/pdf",
+            "image/png",
+            "image/jpeg",
+            "video/mp4",
+        ],
+        _ => &[],
+    }
+}
+
+/// The type a download is answered with: the row's, or plain bytes for a
+/// row without one.
+fn download_type(row: &ArtifactRow) -> &str {
+    row.mime.as_deref().unwrap_or("application/octet-stream")
+}
+
 /// Check `artifact.begin`'s params. A refusal is `(code, message)`.
 pub fn check_begin(
     limits: &ArtifactLimits,
@@ -103,6 +129,16 @@ pub fn check_begin(
     if !mime_ok {
         return Err((ErrorCode::InvalidRequest, "mime must be a media type.".to_owned()));
     }
+    if !allowed_mimes(&b.kind).contains(&b.mime.as_str()) {
+        return Err((
+            ErrorCode::InvalidRequest,
+            format!(
+                "An artifact of kind {} may be {}.",
+                b.kind,
+                allowed_mimes(&b.kind).join(", ")
+            ),
+        ));
+    }
     if b.bytes > limits.max_bytes {
         return Err((
             ErrorCode::QuotaExceeded,
@@ -118,14 +154,39 @@ pub fn check_begin(
     })
 }
 
-/// A fresh upload URL for a pending artifact, at the size begin recorded.
-pub fn sign_put(core: &Core, row: &ArtifactRow) -> Result<Secret, ObjectError> {
+/// How long before the end of a pending artifact's window its upload URLs
+/// end, for the clocks of the control plane and the database to differ.
+pub const PENDING_MARGIN: Duration = Duration::from_secs(2 * 60);
+
+/// The shortest upload URL handed out: a repeat of `artifact.begin` with
+/// less of the window left is refused.
+pub const MIN_PUT_URL_TTL: Duration = Duration::from_secs(60);
+
+/// How long an upload URL for `row` may live from `now`: the usual
+/// `put_url_ttl`, and never past the end of the row's pending window (less
+/// [`PENDING_MARGIN`]), after which the sweep drops the row and would leave
+/// an object uploaded later outside every row. `None` when less than
+/// [`MIN_PUT_URL_TTL`] is left.
+pub fn put_url_ttl(limits: &ArtifactLimits, row: &ArtifactRow, now: DateTime<Utc>) -> Option<Duration> {
+    let window = chrono::Duration::from_std(limits.pending_ttl.saturating_sub(PENDING_MARGIN)).ok()?;
+    let left = (row.created_at + window - now).to_std().ok()?;
+    (left >= MIN_PUT_URL_TTL).then(|| left.min(limits.put_url_ttl))
+}
+
+/// A fresh upload URL for a pending artifact, good for `ttl`, at the size
+/// and media type begin recorded: the daemon sends exactly that
+/// `Content-Type`.
+pub fn sign_put(core: &Core, row: &ArtifactRow, ttl: Duration) -> Result<Secret, ObjectError> {
     let bytes = row
         .bytes
         .and_then(|b| u64::try_from(b).ok())
         .ok_or_else(|| ObjectError::Other("a pending artifact has no size".to_owned()))?;
+    let mime = row
+        .mime
+        .as_deref()
+        .ok_or_else(|| ObjectError::Other("a pending artifact has no media type".to_owned()))?;
     core.objects
-        .presign_put(&row.key(), bytes, core.tunables.artifacts.put_url_ttl)
+        .presign_put(&row.key(), bytes, Some(mime), ttl)
         .map(Secret::new)
 }
 
@@ -171,10 +232,13 @@ async fn artifact_url(
     if let Some(left) = row.expires_at.and_then(|e| (e - now).to_std().ok()) {
         ttl = ttl.min(left);
     }
-    let url = core.objects.presign_get(&row.key(), ttl).map_err(|e| {
-        tracing::warn!(%thread_id, %artifact_id, error = %e, "signing an artifact download failed");
-        ApiError::new(ErrorCode::Unavailable, "Storage is unavailable; retry later.")
-    })?;
+    let url = core
+        .objects
+        .presign_get(&row.key(), ttl, Some(download_type(&row)))
+        .map_err(|e| {
+            tracing::warn!(%thread_id, %artifact_id, error = %e, "signing an artifact download failed");
+            ApiError::new(ErrorCode::Unavailable, "Storage is unavailable; retry later.")
+        })?;
     let expires_at = now + chrono::Duration::from_std(ttl).unwrap_or_default();
     Ok(Json(SignedUrl {
         url: Secret::new(url),
@@ -214,9 +278,14 @@ pub async fn sweep(core: &Core) -> ArtifactSweep {
         Ok(rows) => {
             report.expired = rows.len() as u64;
             delete_objects(core, &rows).await;
-            let mut threads: Vec<Uuid> = rows.iter().map(|r| r.thread_id).collect();
-            threads.sort_unstable();
-            threads.dedup();
+        }
+        Err(e) => tracing::warn!(error = %e, "sweep: expiring artifacts failed"),
+    }
+    // Every thread noted for a recount, by this sweep or by an earlier one
+    // whose recount failed or never ran: the note stays until a recount
+    // succeeds.
+    match core.store.recounts_owed(SWEEP_BATCH).await {
+        Ok(threads) => {
             for thread_id in threads {
                 match core.store.recount_storage(thread_id).await {
                     Ok(thread) => core.publish(
@@ -226,11 +295,13 @@ pub async fn sweep(core: &Core) -> ArtifactSweep {
                             thread,
                         },
                     ),
-                    Err(e) => tracing::warn!(%thread_id, error = %e, "sweep: counting stored bytes failed"),
+                    Err(e) => {
+                        tracing::warn!(%thread_id, error = %e, "sweep: counting stored bytes failed; the next sweep tries again")
+                    }
                 }
             }
         }
-        Err(e) => tracing::warn!(error = %e, "sweep: expiring artifacts failed"),
+        Err(e) => tracing::warn!(error = %e, "sweep: reading the recounts owed failed"),
     }
     report
 }
@@ -257,9 +328,14 @@ async fn delete_objects(core: &Core, rows: &[ArtifactRow]) {
 }
 
 /// Delete every artifact object of the thread (Deleting, step 2). The rows
-/// go with the thread's row; the storage meter's last row is written when
-/// the capsules are deleted after this.
+/// go with the thread's row; they are marked as holding no bytes first, and
+/// the storage meter's last row is written when the capsules are deleted
+/// after this.
 pub async fn delete_all(core: &Core, user_id: Uuid, thread_id: Uuid) -> Result<(), ObjectError> {
+    core.store
+        .artifacts_deleting(thread_id)
+        .await
+        .map_err(|e| ObjectError::Other(format!("marking the thread's artifacts: {e}")))?;
     let prefix = artifact_prefix(user_id, thread_id);
     let mut next = None;
     loop {
@@ -336,6 +412,44 @@ mod tests {
             code(begin(ArtifactKind::Video, "t", "video/mp4", limits.max_bytes)),
             Ok(())
         );
+
+        // Only the media types allowed for the kind.
+        let allowed = [
+            (ArtifactKind::Video, "video/mp4"),
+            (ArtifactKind::Screenshot, "image/png"),
+            (ArtifactKind::Screenshot, "image/jpeg"),
+            (ArtifactKind::File, "text/plain"),
+            (ArtifactKind::File, "application/octet-stream"),
+            (ArtifactKind::File, "application/zip"),
+            (ArtifactKind::File, "application/pdf"),
+            (ArtifactKind::File, "image/png"),
+            (ArtifactKind::File, "image/jpeg"),
+            (ArtifactKind::File, "video/mp4"),
+            (ArtifactKind::Diff, "text/plain"),
+            (ArtifactKind::Diff, "application/zip"),
+        ];
+        for (kind, mime) in allowed {
+            assert_eq!(code(begin(kind.clone(), "t", mime, 1)), Ok(()), "{kind} {mime}");
+        }
+        let refused = [
+            (ArtifactKind::Video, "video/webm"),
+            (ArtifactKind::Video, "image/png"),
+            (ArtifactKind::Screenshot, "image/svg+xml"),
+            (ArtifactKind::Screenshot, "video/mp4"),
+            (ArtifactKind::File, "text/html"),
+            (ArtifactKind::File, "image/svg+xml"),
+            (ArtifactKind::File, "application/xhtml+xml"),
+            (ArtifactKind::File, "text/plain; charset=utf-8"),
+            (ArtifactKind::Diff, "text/html"),
+            (ArtifactKind::Diff, "TEXT/PLAIN"),
+        ];
+        for (kind, mime) in refused {
+            assert_eq!(
+                code(begin(kind.clone(), "t", mime, 1)),
+                Err(ErrorCode::InvalidRequest),
+                "{kind} {mime}"
+            );
+        }
         assert_eq!(
             code(begin(ArtifactKind::Video, "t", "video/mp4", limits.max_bytes + 1)),
             Err(ErrorCode::QuotaExceeded)

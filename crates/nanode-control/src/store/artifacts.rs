@@ -50,6 +50,8 @@ pub struct ArtifactRow {
     pub user_id: Uuid,
     /// Its kind, as stored.
     pub kind: String,
+    /// Its media type, as begin named it.
+    pub mime: Option<String>,
     /// Its size: what begin named, and what commit found in storage.
     pub bytes: Option<i64>,
     /// Its bytes are (or are to be) in Nanode's storage.
@@ -60,6 +62,8 @@ pub struct ArtifactRow {
     pub expires_at: Option<DateTime<Utc>>,
     /// When the sweep deleted its bytes.
     pub bytes_deleted_at: Option<DateTime<Utc>>,
+    /// When begin recorded it.
+    pub created_at: DateTime<Utc>,
 }
 
 impl ArtifactRow {
@@ -77,7 +81,8 @@ impl ArtifactRow {
     }
 }
 
-const ROW_COLS: &str = "id, thread_id, user_id, kind, bytes, stored, pending, expires_at, bytes_deleted_at";
+const ROW_COLS: &str =
+    "id, thread_id, user_id, kind, mime, bytes, stored, pending, expires_at, bytes_deleted_at, created_at";
 
 fn artifact_row(r: &sqlx::postgres::PgRow) -> StoreResult<ArtifactRow> {
     Ok(ArtifactRow {
@@ -85,11 +90,13 @@ fn artifact_row(r: &sqlx::postgres::PgRow) -> StoreResult<ArtifactRow> {
         thread_id: r.try_get("thread_id")?,
         user_id: r.try_get("user_id")?,
         kind: r.try_get("kind")?,
+        mime: r.try_get("mime")?,
         bytes: r.try_get("bytes")?,
         stored: r.try_get("stored")?,
         pending: r.try_get("pending")?,
         expires_at: r.try_get("expires_at")?,
         bytes_deleted_at: r.try_get("bytes_deleted_at")?,
+        created_at: r.try_get("created_at")?,
     })
 }
 
@@ -324,8 +331,43 @@ impl Store {
             .map(artifact_row)
             .collect::<StoreResult<Vec<_>>>()?;
         note_keys(&mut tx, &rows).await?;
+        // Their threads are counted again; noted with the change, so a
+        // recount that fails or never runs is not forgotten.
+        let threads: Vec<Uuid> = rows.iter().map(|r| r.thread_id).collect();
+        sqlx::query(
+            "INSERT INTO storage_recounts (thread_id) SELECT DISTINCT unnest($1::uuid[]) ON CONFLICT DO NOTHING",
+        )
+        .bind(&threads)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(rows)
+    }
+
+    /// Up to `limit` threads whose stored bytes are to be counted again
+    /// ([`Store::recount_storage`]), oldest first.
+    pub async fn recounts_owed(&self, limit: i64) -> StoreResult<Vec<Uuid>> {
+        Ok(
+            sqlx::query_scalar("SELECT thread_id FROM storage_recounts ORDER BY since LIMIT $1")
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    /// A thread being deleted: none of its artifacts' bytes count any more.
+    /// Done before the deletion writes the storage meter's last row (zero
+    /// bytes) for the thread, so nothing that counts its bytes afterwards
+    /// finds an artifact still counted.
+    pub async fn artifacts_deleting(&self, thread_id: Uuid) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE artifacts SET bytes_deleted_at = now()
+             WHERE thread_id = $1 AND stored AND bytes_deleted_at IS NULL",
+        )
+        .bind(thread_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Delete up to `limit` artifacts begun more than `ttl` ago and never
@@ -355,15 +397,28 @@ impl Store {
     }
 
     /// Count the thread's stored bytes again (after artifact bytes were
-    /// deleted): the storage meter's row when they changed. Returns the
-    /// thread when it changed.
+    /// deleted): the storage meter's row when they changed, and the
+    /// thread's note in `storage_recounts` removed, in one transaction.
+    /// Nothing is counted for a thread being deleted: its deletion writes
+    /// its last row. Returns the thread when it changed.
     pub async fn recount_storage(&self, thread_id: Uuid) -> StoreResult<Option<ThreadRow>> {
         let mut tx = self.pool.begin().await?;
-        if !lock_thread_owner(&mut tx, thread_id).await? {
-            return Ok(None);
-        }
-        let held = held_bytes(&mut tx, thread_id).await?;
-        let thread = record_storage(&mut tx, thread_id, held, None).await?;
+        let metered = lock_thread_owner(&mut tx, thread_id).await?;
+        let deleting: Option<bool> =
+            sqlx::query_scalar("SELECT state = 'deleting' FROM threads WHERE id = $1 FOR NO KEY UPDATE")
+                .bind(thread_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        sqlx::query("DELETE FROM storage_recounts WHERE thread_id = $1")
+            .bind(thread_id)
+            .execute(&mut *tx)
+            .await?;
+        let thread = if metered && deleting == Some(false) {
+            let held = held_bytes(&mut tx, thread_id).await?;
+            record_storage(&mut tx, thread_id, held, None).await?
+        } else {
+            None
+        };
         tx.commit().await?;
         Ok(thread)
     }

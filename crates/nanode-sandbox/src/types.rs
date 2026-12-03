@@ -264,6 +264,34 @@ pub struct Capabilities {
     pub rates: Rates,
     /// The longest a machine may run before the vendor stops it.
     pub max_run: Option<Duration>,
+    /// Ports inside the machine that `expose_port` refuses besides those
+    /// below 1024: the vendor's own agents and services listen there.
+    pub reserved_ports: Vec<u16>,
+}
+
+impl Capabilities {
+    /// The lowest port `expose_port` serves; the ones below are the
+    /// system's.
+    pub const FIRST_EXPOSABLE_PORT: u16 = 1024;
+
+    /// Whether `expose_port` serves `port`: not below 1024 and not one the
+    /// provider reserves. A caller told which port to expose by what runs
+    /// in the machine checks this before asking.
+    pub fn may_expose(&self, port: u16) -> bool {
+        port >= Self::FIRST_EXPOSABLE_PORT && !self.reserved_ports.contains(&port)
+    }
+
+    /// `expose_port`'s refusal of a port [`Self::may_expose`] does not
+    /// serve.
+    pub fn check_exposable(&self, port: u16) -> Result<(), ProviderError> {
+        if self.may_expose(port) {
+            Ok(())
+        } else {
+            Err(ProviderError::fatal(format!(
+                "port {port} is not one this provider exposes"
+            )))
+        }
+    }
 }
 
 /// How strongly a machine is isolated.

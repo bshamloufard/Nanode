@@ -1613,13 +1613,20 @@ impl RequestCtx {
                 "The artifact no longer waits for its bytes.",
             ));
         };
+        // An upload URL never outlives the row's pending window.
+        let Some(ttl) = crate::artifacts::put_url_ttl(&self.core.tunables.artifacts, &row, Utc::now()) else {
+            return Ok(fail(
+                ErrorCode::InvalidRequest,
+                "The artifact no longer waits for its bytes; begin it again under a new key.",
+            ));
+        };
         if !self.runs_here().await? {
             return Ok(fail(
                 ErrorCode::ThreadNotRunning,
                 "The thread is not running at this connection's generation.",
             ));
         }
-        match crate::artifacts::sign_put(&self.core, &row) {
+        match crate::artifacts::sign_put(&self.core, &row, ttl) {
             Ok(put_url) => {
                 let result =
                     serde_json::to_value(nanode_proto::daemon::ArtifactBeginResult { artifact_id, put_url })
@@ -1628,8 +1635,10 @@ impl RequestCtx {
             }
             Err(e) => {
                 tracing::warn!(thread_id = %self.thread_id, error = %e, "artifact.begin: signing the upload failed");
+                // `internal`: the daemon protocol's code for a fault on this
+                // side, retried with the same key.
                 Ok(fail(
-                    ErrorCode::Unavailable,
+                    ErrorCode::Internal,
                     "Storage is unavailable; try again later.",
                 ))
             }
@@ -1686,7 +1695,7 @@ impl RequestCtx {
             Err(e) => {
                 tracing::warn!(thread_id = %self.thread_id, error = %e, "artifact.commit: storage unavailable");
                 return Ok(StoredResponse::Err {
-                    error: ErrorInfo::new(ErrorCode::Unavailable, "Storage is unavailable; try again later."),
+                    error: ErrorInfo::new(ErrorCode::Internal, "Storage is unavailable; try again later."),
                 });
             }
         };

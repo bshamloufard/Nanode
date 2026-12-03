@@ -220,7 +220,7 @@ async fn a_20_mib_object_streams_both_ways() {
         Ok::<_, std::io::Error>(Bytes::from(vec![(i % 251) as u8; chunk]))
     });
     let url = s3
-        .presign_put(key, total as u64, Duration::from_secs(900))
+        .presign_put(key, total as u64, None, Duration::from_secs(900))
         .unwrap();
     let status = http()
         .put(url)
@@ -259,7 +259,7 @@ async fn a_20_mib_object_streams_both_ways() {
 async fn presigned_urls_work_for_their_key_and_method_only() {
     let fake = fake(FakeS3Config::default()).await;
     let s3 = client(&fake);
-    let put = s3.presign_put("k/one", 3, Duration::from_secs(60)).unwrap();
+    let put = s3.presign_put("k/one", 3, None, Duration::from_secs(60)).unwrap();
     assert_eq!(http().put(&put).body("abc").send().await.unwrap().status(), 200);
     assert_eq!(fake.object("k/one").unwrap(), Bytes::from_static(b"abc"));
 
@@ -272,7 +272,7 @@ async fn presigned_urls_work_for_their_key_and_method_only() {
     );
     assert!(fake.object("k/two").is_none());
 
-    let get = s3.presign_get("k/one", Duration::from_secs(60)).unwrap();
+    let get = s3.presign_get("k/one", Duration::from_secs(60), None).unwrap();
     let r = http().get(&get).header("range", "bytes=1-").send().await.unwrap();
     assert_eq!(r.status(), 206);
     assert_eq!(r.bytes().await.unwrap(), Bytes::from_static(b"bc"));
@@ -387,7 +387,9 @@ async fn an_object_over_the_size_limit_is_refused() {
             .await,
         Err(ObjectError::TooLarge)
     );
-    let url = s3.presign_put("big", 4096, Duration::from_secs(60)).unwrap();
+    let url = s3
+        .presign_put("big", 4096, None, Duration::from_secs(60))
+        .unwrap();
     let r = http().put(url).body(vec![0u8; 4096]).send().await.unwrap();
     assert_eq!(r.status(), 413);
     assert!(r.text().await.unwrap().contains("<Code>EntityTooLarge</Code>"));
@@ -398,7 +400,7 @@ async fn an_object_over_the_size_limit_is_refused() {
 async fn checksum_headers_are_ignored() {
     let fake = fake(FakeS3Config::default()).await;
     let s3 = client(&fake);
-    let url = s3.presign_put("c", 4, Duration::from_secs(60)).unwrap();
+    let url = s3.presign_put("c", 4, None, Duration::from_secs(60)).unwrap();
     let r = http()
         .put(url)
         .header("x-amz-checksum-crc32", "AAAAAA==")
@@ -415,7 +417,9 @@ async fn checksum_headers_are_ignored() {
 async fn a_presigned_put_takes_only_the_size_it_was_signed_for() {
     let fake = fake(FakeS3Config::default()).await;
     let s3 = client(&fake);
-    let url = s3.presign_put("k/sized", 3, Duration::from_secs(60)).unwrap();
+    let url = s3
+        .presign_put("k/sized", 3, None, Duration::from_secs(60))
+        .unwrap();
 
     // Longer, shorter, or with no length at all (a chunked body): refused.
     for body in ["abcd", "ab"] {
@@ -435,4 +439,51 @@ async fn a_presigned_put_takes_only_the_size_it_was_signed_for() {
     // The size it was signed for: stored.
     assert_eq!(http().put(&url).body("abc").send().await.unwrap().status(), 200);
     assert_eq!(fake.object("k/sized").unwrap(), Bytes::from_static(b"abc"));
+}
+
+/// An upload URL signed for a media type takes a body sent with exactly
+/// that `Content-Type`; anything else is a signature failure, as on S3.
+/// A download URL signed with a response type and `attachment` is answered
+/// with them.
+#[tokio::test]
+async fn a_presigned_put_takes_only_the_type_it_was_signed_for() {
+    let fake = fake(FakeS3Config::default()).await;
+    let s3 = client(&fake);
+    let url = s3
+        .presign_put("k/typed", 3, Some("video/mp4"), Duration::from_secs(60))
+        .unwrap();
+    for sent in [Some("text/html"), Some("video/mp4; x=1"), None] {
+        let mut rb = http().put(&url).body("abc");
+        if let Some(t) = sent {
+            rb = rb.header("content-type", t);
+        }
+        let r = rb.send().await.unwrap();
+        assert_eq!(r.status(), 403, "{sent:?}");
+        assert!(fake.object("k/typed").is_none(), "{sent:?}");
+    }
+    let r = http()
+        .put(&url)
+        .header("content-type", "video/mp4")
+        .body("abc")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+
+    let get = s3
+        .presign_get("k/typed", Duration::from_secs(60), Some("video/mp4"))
+        .unwrap();
+    let r = http().get(&get).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-type"], "video/mp4");
+    assert_eq!(r.headers()["content-disposition"], "attachment");
+    // The response type is signed: changing it breaks the URL.
+    let html = get.replace("video%2Fmp4", "text%2Fhtml");
+    assert_ne!(html, get);
+    assert_eq!(http().get(&html).send().await.unwrap().status(), 403);
+    // Without overrides the stored type is answered.
+    let plain = s3.presign_get("k/typed", Duration::from_secs(60), None).unwrap();
+    let r = http().get(&plain).send().await.unwrap();
+    assert_eq!(r.headers()["content-type"], "video/mp4");
+    assert!(r.headers().get("content-disposition").is_none());
 }
