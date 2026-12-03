@@ -62,6 +62,8 @@ alter table public.webhook_deliveries
 
 create index webhook_deliveries_pending on public.webhook_deliveries (received_at)
   where work is not null and processed_at is null;
+-- The hourly sweep deletes rows older than seven days.
+create index webhook_deliveries_received on public.webhook_deliveries (received_at);
 
 alter table public.github_links enable row level security;
 alter table public.github_installation_repos enable row level security;

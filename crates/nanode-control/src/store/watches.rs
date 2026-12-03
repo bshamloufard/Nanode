@@ -83,8 +83,9 @@ pub(crate) async fn delete_pull_request_watches(
 
 /// The watches a run on `head_sha` of `branch` concerns: the thread pushed
 /// exactly that commit, and the thread's user has the repository linked
-/// through `installation_id` (webhooks.md, CI runs). Whether the user may
-/// still push is for the caller to ask GitHub.
+/// through `installation_id` (webhooks.md, CI runs). An archived thread is
+/// left out. Whether the user may still push is for the caller to ask
+/// GitHub.
 pub(crate) async fn watches_for_run(
     conn: &mut PgConnection,
     repo_full_name: &str,
@@ -97,7 +98,7 @@ pub(crate) async fn watches_for_run(
          FROM thread_watches w
          JOIN threads t ON t.id = w.thread_id
          WHERE lower(w.repo_full_name) = lower($1) AND w.branch = $2 AND w.head_sha = $3
-           AND t.state NOT IN ('failed', 'deleting')
+           AND t.state NOT IN ('failed', 'deleting') AND t.archived_at IS NULL
            AND EXISTS (
              SELECT 1 FROM github_installation_repos r
              WHERE r.user_id = t.user_id AND r.installation_id = $4
@@ -195,7 +196,8 @@ impl Store {
     /// trigger was appended before or the branch has moved on, add one to
     /// the watch's failures and append `trigger` (up to three) or `notice`
     /// (the fourth; later ones append nothing); then take the thread off the
-    /// delivery's work. The thread must not be `failed` or being deleted.
+    /// delivery's work. The thread must not be `failed`, being deleted or
+    /// archived.
     pub async fn apply_ci_failure(
         &self,
         watch: &WatchKey,
@@ -206,11 +208,12 @@ impl Store {
     ) -> StoreResult<(CiStep, Committed)> {
         let mut tx = self.pool.begin().await?;
         let mut committed = Committed::none();
-        let state: Option<String> = sqlx::query_scalar("SELECT state FROM threads WHERE id = $1 FOR UPDATE")
-            .bind(watch.thread_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        let live = state.is_some_and(|s| s != "failed" && s != "deleting");
+        let state: Option<(String, bool)> =
+            sqlx::query_as("SELECT state, archived_at IS NOT NULL FROM threads WHERE id = $1 FOR UPDATE")
+                .bind(watch.thread_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let live = state.is_some_and(|(s, archived)| s != "failed" && s != "deleting" && !archived);
         let seen: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM events WHERE thread_id = $1 AND type = 'trigger.received'
                               AND data->>'trigger_id' = $2)",

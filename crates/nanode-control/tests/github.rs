@@ -1250,6 +1250,75 @@ async fn a_passing_run_between_failures_does_not_lift_the_limit() {
     gh.fake.shutdown().await;
 }
 
+/// Review finding C18: an archived thread gets neither trigger nor notice,
+/// and the sweep's filter on `received_at` has an index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_archived_thread_is_not_woken_by_ci() {
+    let db = need_db!();
+    let gh = Gh::start(db).await;
+    let octo = gh.octo("octo");
+    let (_, token) = gh.app.user();
+    gh.link(&token, &octo).await;
+    let thread = gh.thread_on_web(&token).await;
+    let head = gh
+        .fake
+        .commit("acme", "web", "nanode/fix", &[("a.txt", "a\n")], "A")
+        .unwrap();
+    gh.watch(thread, "nanode/fix", Some(&head)).await;
+    let (s, body) = gh
+        .app
+        .patch(
+            &token,
+            &format!("/v1/threads/{thread}"),
+            json!({ "archived": true }),
+        )
+        .await;
+    assert_eq!(s, 200, "{body}");
+    // Five failures: neither the triggers nor the notice.
+    for _ in 0..5 {
+        gh.fake
+            .script_ci("acme", "web", "nanode/fix", CiScript::fails("test", b"boom\n"))
+            .unwrap();
+        gh.fake
+            .run_ci_at("acme", "web", "nanode/fix", &head)
+            .await
+            .unwrap();
+    }
+    gh.settled().await;
+    assert!(gh.ci_events(thread).await.is_empty());
+    assert_eq!(gh.app.state(thread).await, "cold", "not woken");
+
+    // Taken out of the archive, the next failure triggers.
+    let (s, _) = gh
+        .app
+        .patch(
+            &token,
+            &format!("/v1/threads/{thread}"),
+            json!({ "archived": false }),
+        )
+        .await;
+    assert_eq!(s, 200);
+    gh.fake
+        .script_ci("acme", "web", "nanode/fix", CiScript::fails("test", b"boom\n"))
+        .unwrap();
+    gh.fake
+        .run_ci_at("acme", "web", "nanode/fix", &head)
+        .await
+        .unwrap();
+    gh.settled().await;
+    assert_eq!(gh.ci_events(thread).await.len(), 1);
+
+    let swept_by_index: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE tablename = 'webhook_deliveries'
+           AND indexdef LIKE '%(received_at)' )",
+    )
+    .fetch_one(&gh.app.db.pool)
+    .await
+    .unwrap();
+    assert!(swept_by_index, "an index for the sweep's received_at filter");
+    gh.fake.shutdown().await;
+}
+
 /// Review finding S1: a run counts only on the repository's own branch and
 /// only when a push or a pull request started it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
