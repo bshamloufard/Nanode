@@ -1,0 +1,1097 @@
+//! The daemon gateway, `GET /v1/daemon/ws` (daemon-protocol.md).
+//!
+//! The thread, its owner and the generation come from the connection's
+//! token, never from a message. One connection per thread: a newer one
+//! replaces the older (4409). Events are taken one at a time, in `n` order,
+//! and acknowledged after they commit; requests run beside them.
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::extract::State;
+use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
+use axum::http::HeaderMap;
+use axum::response::Response as HttpResponse;
+use chrono::Utc;
+use futures_util::{SinkExt, StreamExt};
+use nanode_proto::common::{ApprovalKind, ArtifactKind, ErrorInfo, ThreadState, is_valid_opaque_id};
+use nanode_proto::daemon::{
+    Abort, ApprovalRequestResult, ApprovalResolution, ArtifactLinkResult, ControlToDaemon, DaemonCall,
+    DaemonConfig, DaemonEvent, DaemonRequest, DaemonToControl, EventAck, HarnessStatus, Hello, Input,
+    InputKind, PrOpenResult, Response, Status, Tokens, Welcome, close,
+};
+use nanode_proto::events::{DaemonEventVerdict, check_daemon_event};
+use nanode_proto::events::{PushDefaultBranchDetails, TriggerReceived, TriggerSource};
+use nanode_proto::{ErrorCode, Event, EventData, PROTOCOL_VERSION, Secret};
+use serde_json::{Map, Value};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use crate::core::Core;
+use crate::hub::{DaemonCmd, DaemonLink, next_id};
+use crate::seams::{GitHubError, NewPullRequest, RepoName};
+use crate::store::{
+    Committed, DaemonAppend, LinkedArtifact, NewApproval, NewEvent, SessionCheck, StoreError, StoreResult,
+    StoredResponse, ThreadRow,
+};
+use crate::tokens::{Claims, TokenKind};
+
+/// Largest frame taken from a daemon.
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// How often bookkeeping writes (last seen, activity) may happen.
+const TOUCH_EVERY: Duration = Duration::from_secs(10);
+
+/// The text of the recovery trigger (daemon-protocol.md, Liveness).
+const RECOVERY_TEXT: &str = "Your last run was interrupted before it finished. Check the state of the \
+workspace (files, running processes, git status) before you continue.";
+
+/// `GET /v1/daemon/ws`.
+pub async fn upgrade(State(core): State<Core>, headers: HeaderMap, ws: WebSocketUpgrade) -> HttpResponse {
+    let token = crate::auth::bearer(&headers).map(str::to_owned);
+    ws.max_message_size(MAX_FRAME_BYTES)
+        .max_frame_size(MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| async move {
+            let token = token.map(Secret::new);
+            run(core, socket, token).await;
+        })
+}
+
+/// A token bucket: `rate` per second on average over `window`.
+#[derive(Debug)]
+struct Bucket {
+    capacity: f64,
+    rate: f64,
+    level: f64,
+    at: Instant,
+}
+
+impl Bucket {
+    fn new(rate: u32, window: Duration) -> Self {
+        let rate = f64::from(rate.max(1));
+        let capacity = rate * window.as_secs_f64().max(1.0);
+        Self {
+            capacity,
+            rate,
+            level: capacity,
+            at: Instant::now(),
+        }
+    }
+
+    fn take(&mut self) -> bool {
+        let now = Instant::now();
+        self.level = (self.level + now.duration_since(self.at).as_secs_f64() * self.rate).min(self.capacity);
+        self.at = now;
+        if self.level >= 1.0 {
+            self.level -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Why the connection ends: a close code and a reason for the log.
+#[derive(Debug)]
+struct Close(u16, &'static str);
+
+impl From<StoreError> for Close {
+    fn from(e: StoreError) -> Self {
+        tracing::warn!(error = %e, "daemon connection: database failure");
+        // 1011: an internal error; the daemon reconnects with backoff.
+        Close(1011, "internal error")
+    }
+}
+
+async fn close_with(mut socket: WebSocket, code: u16, reason: &'static str) {
+    let _ = socket
+        .send(Message::Close(Some(CloseFrame {
+            code,
+            reason: Utf8Bytes::from_static(reason),
+        })))
+        .await;
+}
+
+/// Check the token against the thread (daemon-protocol.md, Tokens).
+async fn admit(core: &Core, token: Option<Secret>) -> Result<(Claims, ThreadRow), Close> {
+    let Some(token) = token else {
+        return Err(Close(close::UNAUTHORIZED, "token missing"));
+    };
+    let now = Utc::now();
+    let claims = core
+        .signer
+        .verify(token.expose(), TokenKind::Session, now)
+        .or_else(|_| core.signer.verify(token.expose(), TokenKind::Boot, now))
+        .map_err(|_| Close(close::UNAUTHORIZED, "token invalid"))?;
+    let thread = core
+        .store
+        .thread(claims.thread_id)
+        .await?
+        .ok_or(Close(close::NOT_RUNNING, "no such thread"))?;
+    if thread.user_id != claims.user_id {
+        return Err(Close(close::UNAUTHORIZED, "token invalid"));
+    }
+    if !thread.state().admits_daemon() {
+        return Err(Close(close::NOT_RUNNING, "thread not running"));
+    }
+    if claims.generation != thread.generation {
+        return Err(Close(close::STALE_GENERATION, "stale generation"));
+    }
+    match claims.kind {
+        TokenKind::Boot => {
+            if !core
+                .store
+                .use_boot_token(thread.id, claims.generation, claims.jti)
+                .await?
+            {
+                return Err(Close(close::UNAUTHORIZED, "boot token used"));
+            }
+        }
+        TokenKind::Session => match core
+            .store
+            .check_session(thread.id, claims.generation, claims.jti)
+            .await?
+        {
+            SessionCheck::Valid => {}
+            SessionCheck::Revoked => {
+                // Two machines hold the thread's credentials.
+                tracing::warn!(thread_id = %thread.id, "revoked session token presented");
+                core.store.bump_generation(thread.id, claims.generation).await?;
+                core.hub.close_daemon(thread.id, close::STALE_GENERATION);
+                let c = core.clone();
+                let id = thread.id;
+                tokio::spawn(async move {
+                    if let Err(e) = c.daemon_lost(id).await {
+                        tracing::warn!(thread_id = %id, error = %e, "re-drive after a revoked token failed");
+                    }
+                });
+                return Err(Close(close::STALE_GENERATION, "token revoked"));
+            }
+        },
+        TokenKind::Proxy | TokenKind::Git => return Err(Close(close::UNAUTHORIZED, "token invalid")),
+    }
+    Ok((claims, thread))
+}
+
+async fn run(core: Core, mut socket: WebSocket, token: Option<Secret>) {
+    let (claims, thread) = match admit(&core, token).await {
+        Ok(ok) => ok,
+        Err(Close(code, reason)) => {
+            tracing::info!(code, reason, "daemon connection refused");
+            close_with(socket, code, reason).await;
+            return;
+        }
+    };
+    let hello = match tokio::time::timeout(core.tunables.hello_timeout, read_hello(&mut socket)).await {
+        Ok(Ok(hello)) => hello,
+        _ => {
+            close_with(socket, close::PROTOCOL_VIOLATION, "no valid hello").await;
+            return;
+        }
+    };
+    if hello.protocol != PROTOCOL_VERSION {
+        close_with(socket, close::PROTOCOL_VIOLATION, "unsupported protocol").await;
+        return;
+    }
+    let (tx, rx) = mpsc::unbounded_channel();
+    let conn = next_id();
+    let mut session = Session {
+        core: core.clone(),
+        thread_id: thread.id,
+        user_id: thread.user_id,
+        generation: claims.generation,
+        boot_id: hello.boot_id,
+        acked: 0,
+        last_input_sent: hello.last_input_seq,
+        unconfirmed_session: None,
+        welcome_abort: false,
+        events: Bucket::new(core.tunables.event_rate, core.tunables.rate_window),
+        requests: Arc::new(Mutex::new(Bucket::new(
+            core.tunables.request_rate,
+            core.tunables.rate_window,
+        ))),
+        last_seen_write: None,
+        last_activity: None,
+        last_mark: None,
+        active: thread.state() == ThreadState::Active,
+    };
+    if let Some(old) = core.hub.register_daemon(
+        thread.id,
+        DaemonLink {
+            conn,
+            generation: claims.generation,
+            tx,
+        },
+    ) {
+        let _ = old.tx.send(DaemonCmd::Close(close::REPLACED));
+    }
+    tracing::info!(thread_id = %thread.id, generation = claims.generation, "daemon connected");
+    if let Err(Close(code, reason)) = session.serve(socket, &hello, rx).await {
+        tracing::info!(thread_id = %thread.id, code, reason, "daemon connection closed");
+    }
+    core.hub.unregister_daemon(thread.id, conn);
+    // The 120 seconds of a lost daemon count from now.
+    if let Err(e) = core.store.sandbox_seen(thread.id, claims.generation).await {
+        tracing::debug!(error = %e, "recording last seen failed");
+    }
+}
+
+async fn read_hello(socket: &mut WebSocket) -> Result<Hello, Close> {
+    loop {
+        match socket.recv().await {
+            Some(Ok(Message::Text(text))) => {
+                return match serde_json::from_str::<DaemonToControl>(text.as_str()) {
+                    Ok(DaemonToControl::Hello(hello)) => Ok(hello),
+                    _ => Err(Close(close::PROTOCOL_VIOLATION, "expected hello")),
+                };
+            }
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            _ => return Err(Close(close::PROTOCOL_VIOLATION, "expected hello")),
+        }
+    }
+}
+
+/// One accepted daemon connection.
+struct Session {
+    core: Core,
+    thread_id: Uuid,
+    user_id: Uuid,
+    generation: i64,
+    boot_id: Uuid,
+    /// The highest `n` taken for `boot_id`.
+    acked: i64,
+    /// The highest input `seq` sent on this connection.
+    last_input_sent: i64,
+    /// The session token issued in `welcome`, until a `status` confirms it.
+    unconfirmed_session: Option<Uuid>,
+    /// `welcome` carried the pending abort.
+    welcome_abort: bool,
+    events: Bucket,
+    requests: Arc<Mutex<Bucket>>,
+    last_seen_write: Option<Instant>,
+    last_activity: Option<chrono::DateTime<Utc>>,
+    last_mark: Option<i64>,
+    active: bool,
+}
+
+type Sink = futures_util::stream::SplitSink<WebSocket, Message>;
+
+async fn send(sink: &mut Sink, msg: &ControlToDaemon) -> Result<(), Close> {
+    let text = serde_json::to_string(msg).map_err(|_| Close(1011, "encoding failed"))?;
+    sink.send(Message::Text(text.into()))
+        .await
+        .map_err(|_| Close(1006, "send failed"))
+}
+
+impl Session {
+    async fn serve(
+        &mut self,
+        socket: WebSocket,
+        hello: &Hello,
+        mut rx: mpsc::UnboundedReceiver<DaemonCmd>,
+    ) -> Result<(), Close> {
+        let (mut sink, mut stream) = socket.split();
+        let result = self.serve_inner(&mut sink, &mut stream, hello, &mut rx).await;
+        let (code, reason) = match &result {
+            Ok(()) => (1000, "bye"),
+            Err(Close(code, reason)) => (*code, *reason),
+        };
+        if code != 1006 {
+            let _ = sink
+                .send(Message::Close(Some(CloseFrame {
+                    code,
+                    reason: Utf8Bytes::from_static(reason),
+                })))
+                .await;
+        }
+        result
+    }
+
+    async fn serve_inner(
+        &mut self,
+        sink: &mut Sink,
+        stream: &mut futures_util::stream::SplitStream<WebSocket>,
+        hello: &Hello,
+        rx: &mut mpsc::UnboundedReceiver<DaemonCmd>,
+    ) -> Result<(), Close> {
+        let welcome = self.welcome(hello).await?;
+        send(sink, &ControlToDaemon::Welcome(welcome)).await?;
+        // Every input above the daemon's mark, once per connection.
+        for event in self
+            .core
+            .store
+            .inputs_after(self.thread_id, hello.last_input_seq)
+            .await?
+        {
+            self.send_input(sink, &event).await?;
+        }
+        self.after_welcome().await?;
+
+        let (res_tx, mut res_rx) = mpsc::unbounded_channel::<Response>();
+        let ping_every = self.core.tunables.daemon_ping_interval;
+        let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
+        let refresh_every = self.core.tunables.token_refresh_interval;
+        let mut refresh =
+            tokio::time::interval_at(tokio::time::Instant::now() + refresh_every, refresh_every);
+        let mut last_pong = Instant::now();
+        loop {
+            tokio::select! {
+                () = self.core.shutdown.cancelled() => return Err(Close(1012, "restarting")),
+                frame = stream.next() => {
+                    let Some(Ok(frame)) = frame else { return Err(Close(1006, "gone")) };
+                    match frame {
+                        Message::Text(text) => self.on_text(sink, text.as_str(), &res_tx).await?,
+                        Message::Binary(_) => {
+                            // Seat (phase 2): terminal output frames.
+                        }
+                        Message::Pong(_) => last_pong = Instant::now(),
+                        Message::Ping(_) => {}
+                        Message::Close(_) => return Ok(()),
+                    }
+                }
+                cmd = rx.recv() => {
+                    let Some(cmd) = cmd else { return Err(Close(close::REPLACED, "replaced")) };
+                    self.on_cmd(sink, cmd).await?;
+                }
+                res = res_rx.recv() => {
+                    if let Some(res) = res {
+                        send(sink, &ControlToDaemon::Res(res)).await?;
+                    }
+                }
+                _ = ping.tick() => {
+                    if last_pong.elapsed() > ping_every * 2 + Duration::from_secs(1) {
+                        return Err(Close(1001, "missed pongs"));
+                    }
+                    sink.send(Message::Ping(Default::default())).await.map_err(|_| Close(1006, "send failed"))?;
+                }
+                _ = refresh.tick() => {
+                    let tokens = self.fresh_tokens();
+                    send(sink, &ControlToDaemon::Token(tokens)).await?;
+                }
+            }
+        }
+    }
+
+    fn fresh_tokens(&self) -> Tokens {
+        let now = Utc::now();
+        let (proxy, _) = self.core.signer.mint(
+            TokenKind::Proxy,
+            self.thread_id,
+            self.user_id,
+            self.generation,
+            now,
+        );
+        let (git, _) =
+            self.core
+                .signer
+                .mint(TokenKind::Git, self.thread_id, self.user_id, self.generation, now);
+        Tokens {
+            proxy_token: Secret::new(proxy),
+            git_token: Secret::new(git),
+        }
+    }
+
+    /// Build `welcome`: the new-`boot_id` rule, the closed turn, decisions
+    /// made while away, a pending abort, fresh tokens.
+    async fn welcome(&mut self, hello: &Hello) -> Result<Welcome, Close> {
+        let core = self.core.clone();
+        let thread_id = self.thread_id;
+        let mut thread = core
+            .store
+            .thread(thread_id)
+            .await?
+            .ok_or(Close(close::NOT_RUNNING, "no such thread"))?;
+        if thread.daemon_boot_id != Some(hello.boot_id) {
+            if let Some(turn) = thread.open_turn_id {
+                core.close_turn(
+                    thread_id,
+                    turn,
+                    ErrorCode::DaemonRestarted,
+                    "The sandbox's daemon restarted during the turn.",
+                )
+                .await?;
+            }
+            core.store.set_daemon_boot(thread_id, hello.boot_id).await?;
+            thread = core
+                .store
+                .thread(thread_id)
+                .await?
+                .ok_or(Close(close::NOT_RUNNING, "no such thread"))?;
+        }
+        if thread.generation != self.generation || !thread.state().admits_daemon() {
+            return Err(Close(close::STALE_GENERATION, "stale generation"));
+        }
+        self.acked = thread.acked_event_n;
+        let closed_turn_id = match hello.turn_id {
+            Some(turn)
+                if thread.open_turn_id != Some(turn) && core.store.turn_in_log(thread_id, turn).await? =>
+            {
+                Some(turn)
+            }
+            _ => None,
+        };
+        let resolved_approvals = core
+            .store
+            .resolved_decisions(thread_id, &hello.open_approvals)
+            .await?
+            .into_iter()
+            .map(|(approval_id, decision)| ApprovalResolution {
+                approval_id,
+                decision,
+            })
+            .collect();
+        let abort = match (&thread.pending_abort, thread.open_turn_id) {
+            (Some(value), Some(_)) => serde_json::from_value::<Abort>(value.clone()).ok(),
+            _ => None,
+        };
+        self.welcome_abort = abort.is_some();
+        let now = Utc::now();
+        let (session_token, session) =
+            core.signer
+                .mint(TokenKind::Session, thread_id, self.user_id, self.generation, now);
+        core.store
+            .session_issued(thread_id, self.generation, session.jti)
+            .await?;
+        self.unconfirmed_session = Some(session.jti);
+        let tokens = self.fresh_tokens();
+        Ok(Welcome {
+            protocol: PROTOCOL_VERSION,
+            thread_id,
+            session_token: Secret::new(session_token),
+            proxy_token: tokens.proxy_token,
+            git_token: tokens.git_token,
+            acked_event_n: self.acked,
+            closed_turn_id,
+            resolved_approvals,
+            abort,
+            config: DaemonConfig {
+                model: thread.model.clone(),
+                repo: thread.repo(),
+                limits: Map::new(),
+                git_user: core.tunables.git_user.clone(),
+                git_proxy_url: core.config.git_proxy_url(),
+            },
+            // Seat (phase 3): the capsule to restore.
+            restore: None,
+        })
+    }
+
+    /// Open items for repair deltas, and the recovery trigger once per
+    /// closed turn.
+    async fn after_welcome(&mut self) -> Result<(), Close> {
+        let core = self.core.clone();
+        let thread_id = self.thread_id;
+        if let Some(thread) = core.store.thread(thread_id).await?
+            && let Some(turn) = thread.open_turn_id
+        {
+            let items = core.store.open_items(thread_id, turn).await?;
+            core.hub.restore_open_items(thread_id, &items);
+        }
+        if core.store.take_recovery_turn(thread_id).await?.is_some() {
+            let data = EventData::TriggerReceived(TriggerReceived {
+                trigger_id: format!("recovery-{}", Uuid::now_v7()),
+                source: TriggerSource::Recovery,
+                text: RECOVERY_TEXT.to_owned(),
+                summary: "Last run interrupted".to_owned(),
+                reference: Map::new(),
+            });
+            core.commit_events(thread_id, move |store| async move {
+                store
+                    .append_control(thread_id, &[NewEvent::control(None, &data)?])
+                    .await
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn send_input(&mut self, sink: &mut Sink, event: &Event) -> Result<(), Close> {
+        if event.seq <= self.last_input_sent {
+            return Ok(());
+        }
+        let input = match event.parse() {
+            Ok(EventData::MessageUser(m)) => Input {
+                seq: event.seq,
+                kind: InputKind::Message,
+                mode: m.mode,
+                text: m.text,
+                source: None,
+            },
+            Ok(EventData::TriggerReceived(t)) => Input {
+                seq: event.seq,
+                kind: InputKind::Trigger,
+                mode: nanode_proto::common::MessageMode::Queue,
+                text: t.text,
+                source: Some(t.source),
+            },
+            _ => return Ok(()),
+        };
+        self.last_input_sent = event.seq;
+        send(sink, &ControlToDaemon::Input(input)).await
+    }
+
+    async fn on_cmd(&mut self, sink: &mut Sink, cmd: DaemonCmd) -> Result<(), Close> {
+        match cmd {
+            DaemonCmd::Input(event) => self.send_input(sink, &event).await,
+            DaemonCmd::Abort(abort) => send(sink, &ControlToDaemon::Abort(abort)).await,
+            DaemonCmd::Approval(r) => send(sink, &ControlToDaemon::ApprovalResolved(r)).await,
+            DaemonCmd::Tokens(t) => send(sink, &ControlToDaemon::Token(t)).await,
+            DaemonCmd::Close(code) => Err(Close(
+                code,
+                match code {
+                    close::REPLACED => "replaced",
+                    close::STALE_GENERATION => "stale generation",
+                    close::NOT_RUNNING => "thread not running",
+                    _ => "closed",
+                },
+            )),
+        }
+    }
+
+    async fn on_text(
+        &mut self,
+        sink: &mut Sink,
+        text: &str,
+        res_tx: &mpsc::UnboundedSender<Response>,
+    ) -> Result<(), Close> {
+        let msg = match serde_json::from_str::<DaemonToControl>(text) {
+            Ok(msg) => msg,
+            Err(_) => {
+                // A request with params of the wrong shape is answered, not
+                // treated as a broken connection.
+                if let Ok(raw) = serde_json::from_str::<Value>(text)
+                    && raw.get("t").and_then(Value::as_str) == Some("req")
+                    && let Some(id) = raw.get("id").and_then(Value::as_u64)
+                {
+                    let res =
+                        Response::failure(id, ErrorInfo::new(ErrorCode::InvalidRequest, "Malformed params."));
+                    return send(sink, &ControlToDaemon::Res(res)).await;
+                }
+                return Err(Close(close::PROTOCOL_VIOLATION, "malformed message"));
+            }
+        };
+        match msg {
+            DaemonToControl::Hello(_) => Err(Close(close::PROTOCOL_VIOLATION, "second hello")),
+            DaemonToControl::Event(event) => self.on_event(sink, event).await,
+            DaemonToControl::Delta(delta) => {
+                self.core.hub.delta(
+                    self.thread_id,
+                    &delta.item_id,
+                    &delta.kind,
+                    delta.offset,
+                    &delta.text,
+                );
+                self.touch_activity().await
+            }
+            DaemonToControl::Status(status) => self.on_status(status).await,
+            DaemonToControl::RestoreDone(_) => {
+                // Seat (phase 3): restores. None is asked for in phase 1.
+                Ok(())
+            }
+            DaemonToControl::Req(req) => {
+                self.on_request(req, res_tx.clone());
+                Ok(())
+            }
+            DaemonToControl::Res(_) => {
+                // Seat (phase 2/3): answers to control-plane requests
+                // (terminals, capsules). None are made in phase 1.
+                Ok(())
+            }
+            DaemonToControl::Unknown { tag, .. } => {
+                tracing::debug!(thread_id = %self.thread_id, %tag, "unknown daemon message ignored");
+                Ok(())
+            }
+        }
+    }
+
+    /// Record activity for the turn limits, at most every few seconds.
+    async fn touch_activity(&mut self) -> Result<(), Close> {
+        let due = self.last_seen_write.is_none_or(|t| t.elapsed() >= TOUCH_EVERY);
+        if due {
+            self.last_seen_write = Some(Instant::now());
+            self.core.store.touch_daemon_output(self.thread_id).await?;
+            self.core
+                .store
+                .sandbox_seen(self.thread_id, self.generation)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn on_status(&mut self, status: Status) -> Result<(), Close> {
+        let core = self.core.clone();
+        if let Some(jti) = self.unconfirmed_session.take() {
+            // The daemon saved the new session token: the old one is revoked.
+            core.store
+                .session_confirmed(self.thread_id, self.generation, jti)
+                .await?;
+            if self.welcome_abort {
+                core.store.clear_pending_abort(self.thread_id).await?;
+                self.welcome_abort = false;
+            }
+        }
+        if self.last_mark != Some(status.last_input_seq) {
+            core.store
+                .set_delivered_input_seq(self.thread_id, self.generation, status.last_input_seq)
+                .await?;
+            self.last_mark = Some(status.last_input_seq);
+        }
+        core.hub
+            .set_machine(self.thread_id, status.terminals.clone(), status.desktop.clone());
+        if self.last_activity.is_some_and(|t| t != status.last_activity_at) {
+            self.last_seen_write = None;
+            self.touch_activity().await?;
+        } else if self.last_seen_write.is_none_or(|t| t.elapsed() >= TOUCH_EVERY) {
+            self.last_seen_write = Some(Instant::now());
+            core.store.sandbox_seen(self.thread_id, self.generation).await?;
+        }
+        self.last_activity = Some(status.last_activity_at);
+        if !self.active && status.harness == HarnessStatus::Running {
+            let (thread_id, generation) = (self.thread_id, self.generation);
+            core.commit(thread_id, move |store| async move {
+                let c = store.activate(thread_id, generation).await?;
+                Ok(((), c.unwrap_or_default()))
+            })
+            .await?;
+            self.active = true;
+            tracing::info!(%thread_id, "thread active");
+        }
+        Ok(())
+    }
+
+    async fn on_event(&mut self, sink: &mut Sink, event: DaemonEvent) -> Result<(), Close> {
+        if !self.events.take() {
+            return Err(Close(close::RATE_LIMITED, "over the event rate"));
+        }
+        let n = event.n;
+        if n <= self.acked {
+            // A resend of an event already taken.
+            let seq = self
+                .core
+                .store
+                .seq_of_boot_n(self.thread_id, self.boot_id, n)
+                .await?;
+            return send(sink, &ControlToDaemon::EventAck(EventAck { n, seq })).await;
+        }
+        if n != self.acked + 1 {
+            return Err(Close(close::PROTOCOL_VIOLATION, "event n out of order"));
+        }
+        let data = event
+            .parse()
+            .map_err(|_| Close(close::PROTOCOL_VIOLATION, "malformed event data"))?;
+        let core = self.core.clone();
+        let thread_id = self.thread_id;
+        let turn_id = event.turn_id;
+        let completes = matches!(data, EventData::TurnCompleted(_));
+        if completes && let Some(turn) = turn_id {
+            // Usage comes from the ledger, once the turn's model calls are in.
+            let waited = core
+                .in_flight
+                .wait_idle(thread_id, core.tunables.usage_wait)
+                .await;
+            if !waited {
+                tracing::warn!(%thread_id, %turn, "model calls still in flight at turn end");
+            }
+        }
+        let boot_id = self.boot_id;
+        let outcome = core
+            .commit(thread_id, move |store| async move {
+                let Some(thread) = store.thread(thread_id).await? else {
+                    return Ok((Verdict::Gone, Committed::none()));
+                };
+                let open = thread.open_turn_id;
+                let in_log = match turn_id {
+                    Some(t) if open != Some(t) => store.turn_in_log(thread_id, t).await?,
+                    _ => false,
+                };
+                let verdict = check_daemon_event(&event.event_type, turn_id, open, |_| in_log);
+                let mut event = event;
+                let closed = match verdict {
+                    DaemonEventVerdict::Reject => return Ok((Verdict::Reject, Committed::none())),
+                    DaemonEventVerdict::Drop => true,
+                    DaemonEventVerdict::Append => false,
+                };
+                if !closed && let (EventData::TurnCompleted(mut done), Some(turn)) = (data, turn_id) {
+                    done.usage = Some(store.turn_usage(thread_id, turn).await?.to_turn_usage());
+                    let (_, value) = EventData::TurnCompleted(done)
+                        .to_parts()
+                        .map_err(|e| StoreError::Corrupt(e.to_string()))?;
+                    event.data = value;
+                }
+                let appended = store
+                    .append_daemon(thread_id, NewEvent::daemon(boot_id, event), closed)
+                    .await?;
+                match appended {
+                    DaemonAppend::Appended(mut committed) => {
+                        let seq = committed.events.last().map(|e| e.seq);
+                        if completes && let Some(turn) = turn_id {
+                            let more = store.cancel_turn_approvals(thread_id, turn).await?;
+                            committed.events.extend(more.events);
+                            if more.thread.is_some() {
+                                committed.thread = more.thread;
+                            }
+                        }
+                        Ok((Verdict::Ack(seq), committed))
+                    }
+                    DaemonAppend::Resent(seq) => Ok((Verdict::Ack(seq), Committed::none())),
+                    DaemonAppend::Dropped => Ok((Verdict::Ack(None), Committed::none())),
+                }
+            })
+            .await?;
+        match outcome {
+            Verdict::Ack(seq) => {
+                self.acked = n;
+                send(sink, &ControlToDaemon::EventAck(EventAck { n, seq })).await
+            }
+            Verdict::Reject => Err(Close(close::PROTOCOL_VIOLATION, "event not allowed")),
+            Verdict::Gone => Err(Close(close::NOT_RUNNING, "no such thread")),
+        }
+    }
+
+    fn on_request(&self, req: DaemonRequest, res_tx: mpsc::UnboundedSender<Response>) {
+        let allowed = self
+            .requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let ctx = RequestCtx {
+            core: self.core.clone(),
+            thread_id: self.thread_id,
+            user_id: self.user_id,
+        };
+        tokio::spawn(async move {
+            let id = req.id;
+            let res = if allowed {
+                ctx.handle(req).await
+            } else {
+                Response::failure(
+                    id,
+                    ErrorInfo::new(ErrorCode::QuotaExceeded, "Over the request rate."),
+                )
+            };
+            let _ = res_tx.send(res);
+        });
+    }
+}
+
+/// What a committed daemon event comes to.
+enum Verdict {
+    Ack(Option<i64>),
+    Reject,
+    Gone,
+}
+
+/// Daemon requests in progress, by thread and key, so a resend that
+/// arrives while the first is running waits for it instead of acting again.
+fn key_lock(thread_id: Uuid, key: &str) -> KeyGuard {
+    static HELD: Mutex<Option<HashSet<(Uuid, String)>>> = Mutex::new(None);
+    KeyGuard {
+        held: &HELD,
+        key: (thread_id, key.to_owned()),
+    }
+}
+
+struct KeyGuard {
+    held: &'static Mutex<Option<HashSet<(Uuid, String)>>>,
+    key: (Uuid, String),
+}
+
+impl KeyGuard {
+    async fn acquire(&self) {
+        loop {
+            {
+                let mut held = self
+                    .held
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let set = held.get_or_insert_with(HashSet::new);
+                if set.insert(self.key.clone()) {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+impl Drop for KeyGuard {
+    fn drop(&mut self) {
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(set) = held.as_mut() {
+            set.remove(&self.key);
+        }
+    }
+}
+
+struct RequestCtx {
+    core: Core,
+    thread_id: Uuid,
+    user_id: Uuid,
+}
+
+fn stored_to_response(id: u64, stored: StoredResponse) -> Response {
+    match stored {
+        StoredResponse::Ok { result: Some(result) } => Response {
+            id,
+            ok: true,
+            result: Some(result),
+            error: None,
+        },
+        StoredResponse::Ok { result: None } => Response::done(id),
+        StoredResponse::Err { error } => Response::failure(id, error),
+    }
+}
+
+fn internal(id: u64) -> Response {
+    Response::failure(id, ErrorInfo::new(ErrorCode::Internal, "Try again."))
+}
+
+impl RequestCtx {
+    async fn handle(&self, req: DaemonRequest) -> Response {
+        let id = req.id;
+        if !is_valid_opaque_id(&req.key) {
+            return Response::failure(
+                id,
+                ErrorInfo::new(ErrorCode::InvalidRequest, "key must be 1 to 64 ASCII characters."),
+            );
+        }
+        let guard = key_lock(self.thread_id, &req.key);
+        guard.acquire().await;
+        match self.core.store.stored_request(self.thread_id, &req.key).await {
+            Ok(Some(stored)) => return stored_to_response(id, stored),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "reading a stored request failed");
+                return internal(id);
+            }
+        }
+        let method = req.call.tag().to_owned();
+        let result = match req.call {
+            DaemonCall::PrOpen(p) => self.pr_open(&req.key, p).await,
+            DaemonCall::ArtifactLink(a) => self.artifact_link(&req.key, a).await,
+            DaemonCall::ApprovalRequest(a) => self.approval_request(&req.key, a).await,
+            DaemonCall::ApprovalCancel(a) => self.approval_cancel(&req.key, a.approval_id).await,
+            // Seat (phase 3): capsules and stored artifacts; secrets.
+            _ => {
+                return Response::failure(
+                    id,
+                    ErrorInfo::new(ErrorCode::UnknownMethod, format!("{method} is not served yet.")),
+                );
+            }
+        };
+        drop(guard);
+        match result {
+            Ok(stored) => stored_to_response(id, stored),
+            Err(e) => {
+                tracing::warn!(thread_id = %self.thread_id, %method, error = %e, "daemon request failed");
+                internal(id)
+            }
+        }
+    }
+
+    /// Store an error answer (not `internal`) for the key.
+    async fn refuse(
+        &self,
+        key: &str,
+        method: &str,
+        code: ErrorCode,
+        message: impl Into<String>,
+    ) -> StoreResult<StoredResponse> {
+        self.core
+            .store
+            .store_request(
+                self.thread_id,
+                key,
+                method,
+                StoredResponse::Err {
+                    error: ErrorInfo::new(code, message),
+                },
+            )
+            .await
+    }
+
+    async fn link(
+        &self,
+        key: &str,
+        method: &'static str,
+        artifact: LinkedArtifact,
+        result: Value,
+    ) -> StoreResult<StoredResponse> {
+        let (thread_id, user_id, key) = (self.thread_id, self.user_id, key.to_owned());
+        self.core
+            .commit(thread_id, move |store| async move {
+                store
+                    .link_artifact(thread_id, user_id, &key, method, &artifact, move |artifact_id| {
+                        let mut result = result;
+                        if result.is_null() {
+                            result = serde_json::to_value(ArtifactLinkResult { artifact_id })
+                                .unwrap_or(Value::Null);
+                        }
+                        result
+                    })
+                    .await
+            })
+            .await
+    }
+
+    async fn pr_open(&self, key: &str, p: nanode_proto::daemon::PrOpen) -> StoreResult<StoredResponse> {
+        const METHOD: &str = "pr.open";
+        let thread = self.core.store.thread(self.thread_id).await?;
+        let repo = thread.as_ref().and_then(ThreadRow::repo);
+        let Some((owner, name)) = p.repo.split_once('/') else {
+            return self
+                .refuse(key, METHOD, ErrorCode::InvalidRequest, "repo must be owner/name.")
+                .await;
+        };
+        let attached = repo.as_ref().is_some_and(|r| {
+            RepoName {
+                owner: r.owner.clone(),
+                name: r.name.clone(),
+            }
+            .same_as(owner, name)
+        });
+        let Some(repo) = repo.filter(|_| attached) else {
+            return self
+                .refuse(
+                    key,
+                    METHOD,
+                    ErrorCode::RepoNotAttached,
+                    "The repository is not the thread's.",
+                )
+                .await;
+        };
+        let name = RepoName {
+            owner: repo.owner.clone(),
+            name: repo.name.clone(),
+        };
+        let pr = NewPullRequest {
+            head: p.head,
+            base: p.base,
+            title: p.title.clone(),
+            body: p.body,
+            draft: p.draft.unwrap_or(false),
+        };
+        match self.core.github.open_pull_request(&name, &pr).await {
+            Ok(opened) => {
+                let result = serde_json::to_value(PrOpenResult {
+                    url: opened.url.clone(),
+                    number: opened.number,
+                })
+                .map_err(|e| StoreError::Corrupt(e.to_string()))?;
+                let artifact = LinkedArtifact {
+                    kind: ArtifactKind::PullRequest,
+                    title: p.title,
+                    url: opened.url,
+                };
+                self.link(key, METHOD, artifact, result).await
+            }
+            Err(e) => {
+                let message = match &e {
+                    GitHubError::Rejected { message } => {
+                        format!("GitHub refused the pull request: {message}")
+                    }
+                    GitHubError::NotAccessible => {
+                        "Nanode's GitHub App cannot reach the repository.".to_owned()
+                    }
+                    GitHubError::NotConfigured => "No GitHub App is configured.".to_owned(),
+                    GitHubError::Upstream { .. } => "GitHub did not answer as expected.".to_owned(),
+                };
+                self.refuse(key, METHOD, ErrorCode::GithubError, message).await
+            }
+        }
+    }
+
+    async fn artifact_link(
+        &self,
+        key: &str,
+        a: nanode_proto::daemon::ArtifactLink,
+    ) -> StoreResult<StoredResponse> {
+        const METHOD: &str = "artifact.link";
+        let url_ok = url::Url::parse(&a.url).is_ok_and(|u| matches!(u.scheme(), "https" | "http"));
+        if !url_ok || a.title.is_empty() {
+            return self
+                .refuse(
+                    key,
+                    METHOD,
+                    ErrorCode::InvalidRequest,
+                    "An http(s) url and a title are required.",
+                )
+                .await;
+        }
+        let artifact = LinkedArtifact {
+            kind: a.kind,
+            title: a.title,
+            url: a.url,
+        };
+        self.link(key, METHOD, artifact, Value::Null).await
+    }
+
+    async fn approval_request(
+        &self,
+        key: &str,
+        a: nanode_proto::daemon::ApprovalRequest,
+    ) -> StoreResult<StoredResponse> {
+        const METHOD: &str = "approval.request";
+        if a.kind == ApprovalKind::PushDefaultBranch
+            && PushDefaultBranchDetails::from_details(&a.details).is_err()
+        {
+            return self
+                .refuse(
+                    key,
+                    METHOD,
+                    ErrorCode::InvalidRequest,
+                    "details must be {repo, ref, new_sha}.",
+                )
+                .await;
+        }
+        let (thread_id, user_id, key) = (self.thread_id, self.user_id, key.to_owned());
+        let new = NewApproval {
+            kind: a.kind,
+            summary: a.summary,
+            details: a.details,
+            item_id: a.item_id,
+        };
+        let stored = self
+            .core
+            .commit(thread_id, move |store| async move {
+                let turn = store.thread(thread_id).await?.and_then(|t| t.open_turn_id);
+                store.request_approval(thread_id, user_id, &key, turn, &new).await
+            })
+            .await?;
+        // Keep the result typed as the contract says.
+        if let StoredResponse::Ok { result: Some(r) } = &stored {
+            debug_assert!(serde_json::from_value::<ApprovalRequestResult>(r.clone()).is_ok());
+        }
+        Ok(stored)
+    }
+
+    async fn approval_cancel(&self, key: &str, approval_id: Uuid) -> StoreResult<StoredResponse> {
+        const METHOD: &str = "approval.cancel";
+        let (thread_id, key2) = (self.thread_id, key.to_owned());
+        let cancelled = self
+            .core
+            .commit(thread_id, move |store| async move {
+                match store.cancel_approval(thread_id, &key2, approval_id).await? {
+                    Some((stored, committed)) => Ok((Some(stored), committed)),
+                    None => Ok((None, Committed::none())),
+                }
+            })
+            .await?;
+        match cancelled {
+            Some(stored) => Ok(stored),
+            None => {
+                self.refuse(
+                    key,
+                    METHOD,
+                    ErrorCode::ApprovalNotFound,
+                    "No such approval in this thread.",
+                )
+                .await
+            }
+        }
+    }
+}
