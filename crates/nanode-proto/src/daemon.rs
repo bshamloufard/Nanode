@@ -141,6 +141,9 @@ string_enum! {
         Pause => "pause",
         /// Asked for by hand.
         Manual => "manual",
+        /// The stored capsule is known to be bad or incomplete: write one
+        /// even if nothing changed since the last.
+        Repair => "repair",
     }
 }
 

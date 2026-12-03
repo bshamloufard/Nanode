@@ -331,7 +331,7 @@ without acting again.
 
 | `method` | `params` | `result` |
 |---|---|---|
-| `capsule.write` | `reason` (`pause`, `manual`) | `capsule_n`, `skipped` (true when nothing changed; `capsule_n` is then the current one) |
+| `capsule.write` | `reason` (`pause`, `manual`, `repair`) | `capsule_n`, `skipped` (true when nothing changed; `capsule_n` is then the current one). With `repair` the daemon never skips: the stored capsule is known to be bad or incomplete, so it runs `capsule.begin`, uploads what storage lacks and commits, even when nothing changed. |
 | `term.open` | `terminal_id?`, `cols`, `rows` | `terminal_id`, `number`, `cols`, `rows`, `created` |
 | `term.resize` | `number`, `cols`, `rows` | none |
 | `term.detach` | `number` | none |
