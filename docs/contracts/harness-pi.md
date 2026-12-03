@@ -17,9 +17,9 @@ The daemon lays out its own directories and starts Pi as a child process:
 $NANODE_HOME/                      default /var/lib/nanode (local provider: a temp directory)
   pi-agent/                        PI_CODING_AGENT_DIR: models.json, settings.json, skills/, APPEND_SYSTEM.md
   pi-sessions/                     --session-dir: the session JSONL, part of the capsule
-  state.json                       daemon state: last_input_seq, consumed_input_seqs, session id, capsule bookkeeping
+  state.json                       daemon state: last_input_seq, consumed_input_seqs, the input outcomes not yet acknowledged, session id, capsule bookkeeping
   notes.md                         the agent's notes file, part of the capsule
-  run/                             sockets and token files, never in the capsule
+  run/                             sockets, token files and harness.pid (the harness's process group, so a new daemon can end one a killed daemon left), never in the capsule
 $NANODE_WORKSPACE/                 default /workspace; one directory per repository
 ```
 
@@ -50,7 +50,15 @@ PI_CODING_AGENT_DIR=$NANODE_HOME/pi-agent PI_OFFLINE=1 \
   of the daemon's is.
 - The daemon runs as root (daemon-protocol.md, Boot file). It starts Pi as
   the unprivileged agent user, so Pi and every tool the agent runs are that
-  user and cannot read the root-only boot file or session-token file.
+  user and cannot read the root-only boot file or session-token file. The
+  child keeps no privilege, no extra group and no inherited descriptor, and
+  cannot gain any (`setpriv` by its fixed path, with no-new-privileges).
+  Root never writes through a path the agent can change: files inside
+  agent-owned directories are written by a short-lived child running as
+  the agent user, and a directory is handed over once, empty. A root
+  daemon with no agent user named does not run the agent as root; it
+  reports `harness_unavailable`. `NANODE_ALLOW_ROOT_AGENT=1`, which only
+  the local development provider sets, allows it.
 
 When a session is restored into a directory that differs from the one in the
 session header, the daemon rewrites the header's `cwd` before starting Pi.
