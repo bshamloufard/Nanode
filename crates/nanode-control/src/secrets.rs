@@ -44,11 +44,12 @@ pub const KEY_BYTES: usize = 32;
 /// sealed value means nothing to any other use of the same key.
 const AAD_PREFIX: &[u8] = b"nanode/user_secrets/v1\0";
 
-/// Names the machine sets itself, which no secret may take
+/// Names the machine sets itself, and names that would change how the
+/// agent's own programs run or where their traffic goes; no secret may
+/// take one
 /// (client-protocol.md, `PUT /v1/secrets/{name}`).
 pub fn is_reserved_name(name: &str) -> bool {
-    matches!(name, "PATH" | "HOME" | "USER" | "SHELL" | "TERM")
-        || ["NANODE_", "PI_", "LD_"].iter().any(|p| name.starts_with(p))
+    nanode_proto::client::is_reserved_secret_name(name)
 }
 
 /// Why a value could not be sealed or opened. Says nothing of the value.
@@ -262,7 +263,7 @@ fn check_name(name: &str) -> ApiResult<()> {
     }
     if is_reserved_name(name) {
         return Err(ApiError::invalid(
-            "The machine sets this name itself (PATH, HOME, USER, SHELL, TERM, NANODE_*, PI_*, LD_*).",
+            "This name is reserved: the machine sets it itself, or it would change how the agent's programs run (PATH, HOME, USER, SHELL, TERM, the proxy names, NODE_OPTIONS, NODE_EXTRA_CA_CERTS, NANODE_*, PI_*, LD_*).",
         ));
     }
     Ok(())
@@ -506,6 +507,12 @@ mod tests {
             "NANODE_X",
             "PI_HOME",
             "LD_PRELOAD",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "NODE_OPTIONS",
+            "NODE_EXTRA_CA_CERTS",
         ] {
             assert!(is_reserved_name(name), "{name}");
         }

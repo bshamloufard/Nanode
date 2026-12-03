@@ -61,7 +61,7 @@ happens when the same call is made again, for example after a lost response.
 | `POST /v1/threads/{id}/approvals/{approval_id}` | `decision` (`approved`, `denied`) | 204 | The same decision again: 204. A different decision, or any decision on an approval resolved otherwise: 409 `approval_already_resolved`. |
 | `GET /v1/threads/{id}/artifacts/{artifact_id}/url` | | `{url, expires_at}`; the URL is signed and good for five minutes. It answers with the artifact's media type and as an attachment (see Artifacts below) | Each call signs a new URL |
 | `GET /v1/threads/{id}/usage` | | `Usage` | Safe |
-| `GET /v1/threads/{id}/files` | query `path` | `{entries: [{name, kind, bytes?}]}` or `{path, bytes, text?, truncated}` (see Files below); needs an `active` thread | Safe |
+| `GET /v1/threads/{id}/files` | query `path` (missing: the workspace itself) | `{entries: [{name, kind, bytes?}]}` or `{path, bytes, text?, truncated}` (see Files below); needs an `active` thread | Safe |
 | `GET /v1/threads/{id}/diff` | | `{repos: [{path, base, diff, truncated}]}`, `base` being the base commit id; needs an `active` thread | Safe |
 | `POST /v1/threads/{id}/desktop/live-view` | | `{url, kind, expires_at}`; needs an `active` thread | Each call signs a new URL, and counts against the limits below |
 | `POST /v1/threads/{id}/desktop/control` | `holder` (`user`, `agent`) | 204. `user` needs an open live view of this thread (409 `desktop_unavailable` otherwise) | Sets the holder; repeating has no further effect |
@@ -385,7 +385,7 @@ with `terminal_limit`. `cols` is 2 to 500 and `rows` 1 to 200 (else
 `invalid_request`). `term.open` on a thread that is asleep is answered when
 the thread is active, or with `unavailable` after 90 seconds; on a thread
 that cannot run (`failed`, `deleting`, archived) it is refused at once
-with the code a message would get.
+with `thread_not_active`.
 
 `term.closed` ends a channel. With `exit_code` the terminal's shell has
 ended and the terminal is gone. Without it the attach ended and the
@@ -445,16 +445,21 @@ events. On attach the server first sends the terminal's recent scrollback
 stored outside the thread's machine.
 
 An input frame carries at most 64 KiB; a longer one closes the socket with
-1009. A frame for a channel the socket does not hold is dropped. A client
-that sends input faster than the machine takes it is slowed down (the
-server stops reading the socket for a moment), not buffered without end.
+1009, as does any frame over the socket's 1 MiB limit. A frame for a
+channel the socket does not hold is dropped. A client that sends input
+faster than the machine takes it is slowed down (the server stops reading
+the socket for a moment), not buffered without end.
+
+An output frame carries at most 64 KiB; a longer read arrives as several
+frames. The server holds at most 4 MiB of unsent terminal output for a
+socket; a client that falls further behind is closed with 4408.
 
 ### Closing
 
 | Code | Meaning | What the client does |
 |---|---|---|
 | 1000, 1001 | Normal | Reconnect when it next needs the socket |
-| 1009 | A frame too large (a terminal input frame over 64 KiB) | Fix the client; reconnect |
+| 1009 | A frame too large (a terminal input frame over 64 KiB, or any frame over 1 MiB) | Fix the client; reconnect |
 | 1011 | The server could not set the connection up | Reconnect with backoff |
 | 1012 | Server restarting | Reconnect with backoff |
 | 4400 | Bad upgrade request (missing or malformed `device_id`) | Fix the request; do not retry unchanged |
@@ -516,7 +521,7 @@ the op failed for that reason), `turn` for `turn.completed.error.code`, and
 | `not_found` | 404 | No such route |
 | `thread_id_taken` | 409 | `POST /v1/threads` with an `id` another user holds |
 | `approval_already_resolved` | 409 | A decision on an approval that already has a different one |
-| `thread_not_active` | 409 | Files, diff, live view or desktop control asked of a thread that is not `active` |
+| `thread_not_active` | 409 | Files, diff, live view or desktop control asked of a thread that is not `active`; a terminal asked of a thread that cannot run |
 | `thread_deleting` | 409 | Any change to a thread that is `deleting` |
 | `terminal_limit` | 409 | One more terminal or attach than a socket, a thread or a machine may have |
 | `desktop_unavailable` | 409 | The thread's sandbox cannot show a desktop, the desktop stopped while its live view was being made, or control was asked for the user while the thread has no open live view |

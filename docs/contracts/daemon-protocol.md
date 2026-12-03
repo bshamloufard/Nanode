@@ -448,7 +448,8 @@ daemon and outlives every attach.
   most 8 of them (`terminal_limit`). An id is not used twice in a
   machine's life.
 - **Attaches.** Every `term.open` answers a new `number`, never reused on
-  a connection. Output goes out as one binary frame per read to every
+  a connection. The `res` is sent before any output frame for its
+  number. Output goes out as one binary frame per read to every
   attached number; an input frame is written to the terminal of its
   number. A frame for a number that is not attached is dropped. All
   attaches end when the connection does; the terminals stay.
@@ -605,7 +606,9 @@ their traffic goes) is never taken from a secret; the control plane
 refuses to store one, and the daemon leaves out any it is sent all the
 same.
 
-On `secrets.changed` the daemon asks again. Terminals opened afterwards
+The control plane sends `secrets.changed` to each of the user's connected
+daemons when a secret was set or deleted, and not when a request changed
+nothing. On `secrets.changed` the daemon asks again. Terminals opened afterwards
 and the harness at its next start get the new values; nothing running is
 restarted. The list of values to scrub is updated at once, and values
 that were removed or replaced stay on it for the life of the daemon.
