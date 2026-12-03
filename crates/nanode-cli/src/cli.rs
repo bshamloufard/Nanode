@@ -211,18 +211,13 @@ async fn dispatch(args: Args) -> anyhow::Result<ExitCode> {
             };
             let mut s = sessions.lock().await;
             let session = s.login(email, &password).await?;
-            let value = json!({ "user_id": session.user_id, "email": session.email });
             let device = settings.device_id()?;
             if json {
                 json_line(
                     &json!({ "user_id": session.user_id, "email": session.email, "device_id": device }),
                 );
             } else {
-                line(&format!(
-                    "Signed in as {} ({})",
-                    value["email"].as_str().unwrap_or(""),
-                    value["user_id"]
-                ));
+                line(&format!("Signed in as {} ({})", session.email, session.user_id));
             }
             return Ok(ExitCode::SUCCESS);
         }
