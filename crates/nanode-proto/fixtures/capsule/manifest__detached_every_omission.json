@@ -39,7 +39,8 @@
     { "path": "web", "reason": "stash", "detail": "stash@{0}: WIP on main: 9c1e2d3 Fix login" },
     { "path": "web", "reason": "branch", "detail": "experiment/retry" },
     { "path": "web/vendor/ui", "reason": "submodule" },
-    { "path": "web", "reason": "lfs", "bytes": 52428800, "detail": "12 objects" }
+    { "path": "web", "reason": "lfs", "bytes": 52428800, "detail": "12 objects" },
+    { "path": "web/node_modules/left-pad", "reason": "nested_repo" }
   ],
   "total_bytes": 59485
 }

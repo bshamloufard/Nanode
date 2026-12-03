@@ -564,6 +564,17 @@ async fn empty_repositories_conflicts_and_submodules_round_trip() {
         "{:?}",
         manifest.omitted
     );
+    // A submodule's checkout is not a repository of its own in the capsule.
+    let paths: Vec<&str> = manifest.repos.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths, ["empty", "merge", "sup"]);
+    assert!(
+        !manifest
+            .omitted
+            .iter()
+            .any(|o| o.reason == OmittedReason::NestedRepo),
+        "{:?}",
+        manifest.omitted
+    );
 
     let there = World::new();
     let restored = there.restore_from(&cloud).await.expect("restore");
@@ -835,4 +846,74 @@ fn remotes_compare_by_repository() {
     ] {
         assert!(!git::same_remote(a, b), "{a} {b}");
     }
+}
+
+#[tokio::test]
+async fn repositories_inside_repositories_are_captured_or_listed() {
+    let cloud = Cloud::start().await;
+    let world = World::new();
+    world.sh("ws", "mkdir top");
+    world.sh(
+        "ws/top",
+        "git init -q; printf 'a\\n' > a.txt; printf 'vendor/\\n' > .gitignore; mkdir tr; \
+         printf 't\\n' > tr/t.txt; git add -A; git commit -qm top; printf 'more\\n' >> a.txt",
+    );
+    // A sub-project: its own commits, staged and unstaged work, an
+    // untracked file.
+    world.sh(
+        "ws/top",
+        "mkdir inner; cd inner; git init -q; printf 'x\\n' > x.txt; git add x.txt; git commit -qm x; \
+         printf 'staged\\n' >> x.txt; git add x.txt; printf 'unstaged\\n' >> x.txt; printf 'u\\n' > u.txt",
+    );
+    // A cloned dependency in a directory the outer one ignores.
+    world.sh(
+        "ws/top",
+        "mkdir -p vendor/lib; cd vendor/lib; git init -q; printf 'y\\n' > y.txt; git add y.txt; \
+         git commit -qm y; printf 'local\\n' >> y.txt",
+    );
+    // The outer one tracks files in this one: git itself mixes the two.
+    world.sh("ws/top/tr", "git init -q; printf 'u\\n' > u.txt");
+    // In a cache directory, never searched, and not ignored.
+    world.sh(
+        "ws/top",
+        "mkdir -p node_modules/dep; cd node_modules/dep; git init -q; printf 'd\\n' > d.js; \
+         git add d.js; git commit -qm d",
+    );
+
+    let (written, _) = world.write(Last::default(), &cloud).await;
+    assert!(written.is_ok(), "{written:?}");
+    let manifest = cloud.last_manifest();
+    let paths: Vec<&str> = manifest.repos.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths, ["top", "top/inner", "top/vendor/lib"]);
+    let nested: BTreeSet<&str> = manifest
+        .omitted
+        .iter()
+        .filter(|o| o.reason == OmittedReason::NestedRepo)
+        .map(|o| o.path.as_str())
+        .collect();
+    assert_eq!(
+        nested,
+        BTreeSet::from(["top/tr", "top/node_modules/dep"]),
+        "{:?}",
+        manifest.omitted
+    );
+    // The outer repository's untracked files hold nothing of the inner ones.
+    let top_untracked = manifest.repos[0].untracked.as_ref().expect("untracked");
+    assert_eq!(top_untracked.files, 1, "tr/u.txt only");
+
+    let there = World::new();
+    there.restore_from(&cloud).await.expect("restore");
+    for repo in ["top/inner", "top/vendor/lib"] {
+        assert_eq!(snap(&there, repo, &[]), snap(&world, repo, &[]), "{repo}");
+    }
+    let (a, b) = (snap(&there, "top", &[]), snap(&world, "top", &[]));
+    assert_eq!(
+        (&a.head, &a.branch, &a.diff, &a.cached),
+        (&b.head, &b.branch, &b.diff, &b.cached)
+    );
+    assert_eq!(
+        std::fs::read_to_string(there.ws().join("top/tr/u.txt")).expect("read"),
+        "u\n"
+    );
+    assert!(!there.ws().join("top/node_modules").exists());
 }

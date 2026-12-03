@@ -24,7 +24,7 @@ use chrono::Utc;
 use nanode_proto::ErrorInfo;
 use nanode_proto::capsule::{
     BlobFormat, BlobPart, BlobRef, EnvPart, FilesPart, HarnessPart, MANIFEST_SCHEMA, Manifest, Omitted,
-    RepoPart,
+    OmittedReason, RepoPart,
 };
 use nanode_proto::daemon::{
     BlobSize, CapsuleBegin, CapsuleBeginResult, CapsuleCommit, CapsuleCommitResult, DaemonCall,
@@ -225,6 +225,11 @@ fn single_file_archive(name: &str, data: &[u8]) -> std::io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Whether the relative path `path` lies inside the directory `dir`.
+fn is_under(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// `bytes` cut after its last newline.
 fn to_last_line(bytes: &[u8]) -> &[u8] {
     match bytes.iter().rposition(|b| *b == b'\n') {
@@ -262,7 +267,40 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
     let paths: Vec<String> = serde_json::from_value(found.answer["repos"].clone()).unwrap_or_default();
     let mut repos = Vec::new();
     let mut bundles = Vec::new();
+    // Sorted, so a repository comes before those inside it. One inside
+    // another is captured as a repository of its own, unless it is a
+    // submodule's checkout (not carried, as the outer one records) or the
+    // outer one tracks files in it (listed as `nested_repo`).
+    let mut captured: Vec<&str> = Vec::new();
+    let mut submodules: Vec<&str> = Vec::new();
+    let mut nested: Vec<String> = Vec::new();
     for path in &paths {
+        if submodules.iter().any(|s| is_under(path, s)) {
+            continue;
+        }
+        if let Some(outer) = captured
+            .iter()
+            .filter(|c| is_under(path, c))
+            .max_by_key(|c| c.len())
+        {
+            let rel = &path[outer.len() + 1..];
+            match git::tracked_under(&ctx.git, &ctx.workspace, outer, rel).await {
+                Ok(git::Tracked::Nothing) => {}
+                Ok(git::Tracked::Submodule) => {
+                    submodules.push(path);
+                    continue;
+                }
+                Ok(git::Tracked::Files) | Err(_) => {
+                    omitted.push(Omitted {
+                        path: path.clone(),
+                        reason: OmittedReason::NestedRepo,
+                        bytes: None,
+                        detail: Some(format!("{outer} tracks files in it")),
+                    });
+                    continue;
+                }
+            }
+        }
         let own = ctx.thread_repo.as_ref();
         let base = own
             .filter(|t| t.path == *path)
@@ -359,6 +397,20 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
             untracked,
             warnings: c.warnings.clone(),
         });
+        captured.push(path);
+        nested.extend(c.nested);
+    }
+    // A repository git saw inside another that was not found (in a cache
+    // directory, say) is listed, never dropped silently.
+    for path in nested {
+        if !captured.contains(&path.as_str()) && !omitted.iter().any(|o| o.path == path) {
+            omitted.push(Omitted {
+                path,
+                reason: OmittedReason::NestedRepo,
+                bytes: None,
+                detail: None,
+            });
+        }
     }
 
     // Files outside any repository.

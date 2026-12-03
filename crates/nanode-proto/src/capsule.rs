@@ -161,6 +161,9 @@ string_enum! {
         Submodule => "submodule",
         /// Git LFS objects.
         Lfs => "lfs",
+        /// A repository inside another one (not a submodule) that cannot
+        /// be captured as a repository of its own.
+        NestedRepo => "nested_repo",
     }
 }
 

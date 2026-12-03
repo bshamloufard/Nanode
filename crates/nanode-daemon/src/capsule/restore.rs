@@ -144,9 +144,11 @@ async fn restore_in(
     let op = |op: Op, input: Input| agentop::run(&ctx.git.runner, &ctx.git.exe, op, input, Output::Bytes(0));
     let mut restored = Restored::default();
 
-    // 2. The repositories.
+    // 2. The repositories, each before those inside it.
     let mut warnings = Vec::new();
-    for repo in &manifest.repos {
+    let mut repos: Vec<_> = manifest.repos.iter().collect();
+    repos.sort_by(|a, b| a.path.cmp(&b.path));
+    for repo in repos {
         let to = git::ToRestore {
             path: repo.path.clone(),
             remote: repo.remote.clone(),

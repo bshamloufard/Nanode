@@ -58,8 +58,8 @@ pub enum Op {
     /// links are removed, never followed. Nothing when `dir` is absent.
     Clear { dir: PathBuf, keep: Vec<PathBuf> },
     /// Answers `{"repos": [...]}`: the directories under `root` (relative)
-    /// that hold a `.git`, not looking inside them, in cache directories,
-    /// or in `skip_abs`.
+    /// that hold a `.git`, repositories inside repositories included, not
+    /// looking in `.git` directories, cache directories or `skip_abs`.
     FindRepos { root: PathBuf, skip_abs: Vec<PathBuf> },
     /// Answers `{"name": ...}`: the session file in `dir` whose header
     /// names `id`, or `null`.
@@ -422,9 +422,10 @@ fn find_repos(root: &Path, rel: &str, skip_abs: &[PathBuf], found: &mut Vec<Stri
     if skip_abs.contains(&dir) {
         return;
     }
+    // A repository's own directories are searched too: a repository may
+    // hold another one (the writer decides what becomes of it).
     if !rel.is_empty() && std::fs::symlink_metadata(dir.join(".git")).is_ok() {
         found.push(rel.to_owned());
-        return;
     }
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
@@ -640,7 +641,7 @@ mod tests {
         let mut found = Vec::new();
         find_repos(dir.path(), "", &[dir.path().join("home")], &mut found);
         found.sort();
-        assert_eq!(found, ["tools/api", "web"]);
+        assert_eq!(found, ["tools/api", "web", "web/inner"]);
 
         let sessions = dir.path().join("s");
         std::fs::create_dir(&sessions).expect("dir");

@@ -184,8 +184,12 @@ pub struct Captured {
     pub warnings: Vec<RepoWarning>,
     /// Ignored files, stashes, other branches, submodules, LFS objects.
     pub omitted: Vec<Omitted>,
-    /// What `git ls-files --others --exclude-standard` lists.
+    /// What `git ls-files --others --exclude-standard` lists, but for
+    /// directories.
     pub untracked: Vec<String>,
+    /// The directories it lists: repositories inside this one, relative to
+    /// the workspace.
+    pub nested: Vec<String>,
     /// The repository's git directory (absolute).
     pub git_dir: PathBuf,
 }
@@ -484,13 +488,56 @@ pub async fn capture(
     if !ran.ok {
         return Err(format!("listing untracked files: {}", first_line(&ran.stderr)));
     }
-    c.untracked = ran
-        .stdout
-        .split(|b| *b == 0)
-        .filter(|p| !p.is_empty() && !p.ends_with(b"/"))
-        .filter_map(|p| std::str::from_utf8(p).ok().map(str::to_owned))
-        .collect();
+    // Git lists a directory holding a repository of its own as `dir/`.
+    for entry in ran.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        match entry.strip_suffix(b"/") {
+            Some(nested) => c.nested.push(prefix(&String::from_utf8_lossy(nested))),
+            None => c
+                .untracked
+                .extend(std::str::from_utf8(entry).ok().map(str::to_owned)),
+        }
+    }
     Ok(c)
+}
+
+/// What a repository tracks at or under `rel`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tracked {
+    Nothing,
+    /// A submodule at `rel` itself.
+    Submodule,
+    /// Files.
+    Files,
+}
+
+/// What the repository at `workspace/path` tracks at or under `rel` (a
+/// path inside it), for a repository found at `rel`: a submodule's
+/// checkout is not captured, nor one whose files the outer one tracks.
+pub async fn tracked_under(git: &Git, workspace: &Path, path: &str, rel: &str) -> Result<Tracked, String> {
+    let spec = format!(":(literal){rel}");
+    let ran = git
+        .run(
+            &workspace.join(path),
+            &["ls-files", "--stage", "-z", "--", &spec],
+            &[],
+            None,
+        )
+        .await;
+    if !ran.ok {
+        return Err(format!("listing {rel} in {path}: {}", first_line(&ran.stderr)));
+    }
+    let mut tracked = Tracked::Nothing;
+    for entry in ran.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let entry = String::from_utf8_lossy(entry);
+        if let Some((meta, p)) = entry.split_once('\t')
+            && meta.starts_with("160000 ")
+            && p == rel
+        {
+            return Ok(Tracked::Submodule);
+        }
+        tracked = Tracked::Files;
+    }
+    Ok(tracked)
 }
 
 /// A work-in-progress commit (Writing step 1.4).
