@@ -3141,6 +3141,7 @@ mod tests {
             allow_root_agent: true,
             exe: dir.path().join("no-nanoded"),
             chromium_bin: None,
+            firewall: None,
             test: Default::default(),
         };
         let (stop, mut stopped) = watch::channel(false);
@@ -3151,6 +3152,7 @@ mod tests {
             start(
                 settings,
                 Resolution::Same,
+                None,
                 Uuid::new_v4(),
                 stop,
                 target,
