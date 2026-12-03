@@ -477,6 +477,88 @@ async fn a_capsule_that_keeps_failing_is_retried_less_often() {
     assert_eq!(capsule_retry(&app, thread).await, (0, 0.0));
 }
 
+/// An incomplete capsule never lets the machine go: archiving leaves the
+/// thread `warm` and not stale, says so once, and neither archives nor wakes
+/// it again on a timer. A later capsule, once complete, is archived.
+#[tokio::test]
+async fn an_incomplete_capsule_keeps_the_machine_until_a_later_capsule() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+    assert_eq!(pause(&app, &mut d, thread, true, mark).await, Some(1));
+    app.capsules.with(|s| {
+        s.verify = Some(VerifyOutcome::Incomplete {
+            capsule_n: 1,
+            paths: vec!["data/big.bin".to_owned(), "logs".to_owned()],
+        });
+    });
+    app.intervals(&token, 0, 0).await;
+    app.core.tick().await.unwrap();
+    eventually("archiving gives up", || async {
+        app.states(thread)
+            .await
+            .windows(2)
+            .any(|w| w == ["archiving", "warm"])
+    })
+    .await;
+    let t = row(&app, thread).await;
+    assert!(!t.capsule_stale);
+    assert!(app.provider.with(|s| s.destroyed.is_empty()));
+    assert_eq!(notices(&app, thread, "capsule_incomplete").await, 1);
+    let message: String = sqlx::query_scalar(
+        "SELECT data->>'message' FROM events WHERE thread_id = $1 AND data->>'code' = 'capsule_incomplete'",
+    )
+    .bind(thread)
+    .fetch_one(&app.db.pool)
+    .await
+    .unwrap();
+    assert!(message.contains("data/big.bin"), "{message}");
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT data->>'level' FROM events WHERE thread_id = $1 AND data->>'code' = 'capsule_incomplete'"
+        )
+        .bind(thread)
+        .fetch_one(&app.db.pool)
+        .await
+        .unwrap(),
+        "warning"
+    );
+
+    // Not archived, not woken, nothing due.
+    let verifies = app.capsules.calls("verify_latest");
+    app.core.tick().await.unwrap();
+    let due = app.core.tick().await.unwrap();
+    assert_eq!(due.due, 0);
+    assert_eq!(app.capsules.calls("verify_latest"), verifies);
+    assert_eq!(row(&app, thread).await.state, "warm");
+    assert!(app.provider.with(|s| s.resumed.is_empty()));
+    assert_eq!(notices(&app, thread, "capsule_incomplete").await, 1);
+
+    // Used again, it writes a later capsule, which is complete.
+    app.capsules.with(|s| s.verify = None);
+    let seq = app.message(&token, thread, "m-more", "more").await;
+    let boot = app.provider.boot(2).await;
+    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token))
+        .await
+        .expect("daemon accepted");
+    let mut h = hello(Uuid::new_v4(), mark, 1, None);
+    h.start = StartKind::Restarted;
+    d.hello(h).await;
+    d.send(&DaemonToControl::Status(status(None, mark))).await;
+    assert_eq!(next_input(&mut d).await, seq);
+    d.send(&DaemonToControl::Status(status(None, seq))).await;
+    eventually("the input is delivered", || async {
+        row(&app, thread).await.delivered_input_seq == seq
+    })
+    .await;
+    assert_eq!(pause(&app, &mut d, thread, true, seq).await, Some(2));
+    app.core.tick().await.unwrap();
+    app.wait_state(thread, "cold").await;
+    assert_eq!(app.provider.with(|s| s.destroyed.clone()), ["m-1"]);
+}
+
 #[tokio::test]
 async fn a_wake_from_warm_resumes_the_same_machine() {
     let db = need_db!();

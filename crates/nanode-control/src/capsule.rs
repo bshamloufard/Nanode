@@ -129,6 +129,10 @@ pub struct CommitOutcome {
 /// (client-protocol.md, Error codes). Not in `nanode_proto::codes` yet.
 pub const CAPSULE_FAILING: &str = "capsule_failing";
 
+/// `notice` code: the latest capsule left something out, so the machine is
+/// kept (client-protocol.md, Error codes). Not in `nanode_proto::codes` yet.
+pub const CAPSULE_INCOMPLETE: &str = "capsule_incomplete";
+
 /// What verifying a thread's latest capsule found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyOutcome {
@@ -150,6 +154,15 @@ pub enum VerifyOutcome {
         sha256: String,
         /// `missing` or `mismatch`.
         why: &'static str,
+    },
+    /// Every blob of capsule `capsule_n` verified, but its manifest lists
+    /// something it could not carry (`omitted` with reason `not_captured`).
+    /// The machine holds the only full copy; nothing may be destroyed.
+    Incomplete {
+        /// The capsule that was verified.
+        capsule_n: i64,
+        /// The `not_captured` paths, in manifest order.
+        paths: Vec<String>,
     },
 }
 

@@ -10,7 +10,7 @@ use nanode_control::capsule::{CapsuleError, CapsuleLimits, CapsuleThread, Capsul
 use nanode_control::objects::memory::MemoryStore;
 use nanode_control::objects::{ObjectStore, blob_key, manifest_key, thread_prefix};
 use nanode_control::store::Store;
-use nanode_proto::capsule::{MANIFEST_SCHEMA, Manifest, Sha256Hex};
+use nanode_proto::capsule::{MANIFEST_SCHEMA, Manifest, Omitted, OmittedReason, Sha256Hex};
 use nanode_proto::daemon::{BlobSize, CapsuleBegin, CapsuleCommit};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -532,6 +532,48 @@ async fn verify_reads_each_good_blob_once_and_catches_bad_ones() {
             why: "missing"
         }
     );
+
+    // A capsule that says it left something out is incomplete, once its
+    // blobs verify. Other reasons to leave things out do not count.
+    let f = blob("f");
+    let begun = fx.caps.begin(fx.thread, begin_of(&[&a, &f])).await.unwrap();
+    assert_eq!(begun.missing.len(), 1);
+    fx.upload(&[&f]);
+    let mut m = manifest(fx.thread.thread_id, 0, &[&a, &f]);
+    for (path, reason) in [
+        ("node_modules", OmittedReason::Cache),
+        ("data/big.bin", OmittedReason::NotCaptured),
+        ("logs", OmittedReason::NotCaptured),
+    ] {
+        m.omitted.push(Omitted {
+            path: path.to_owned(),
+            reason,
+            bytes: None,
+            detail: None,
+        });
+    }
+    fx.caps
+        .commit(fx.thread, CapsuleCommit { manifest: m })
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.caps.verify_latest(fx.thread).await.unwrap(),
+        VerifyOutcome::Incomplete {
+            capsule_n: 4,
+            paths: vec!["data/big.bin".to_owned(), "logs".to_owned()],
+        }
+    );
+    // A blob that is bad is still reported first.
+    fx.mem.remove(&fx.key(&f));
+    sqlx::query("UPDATE capsule_blobs SET verified_at = NULL WHERE thread_id = $1")
+        .bind(fx.thread.thread_id)
+        .execute(&fx.db.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        fx.caps.verify_latest(fx.thread).await.unwrap(),
+        VerifyOutcome::Bad { capsule_n: 4, .. }
+    ));
 
     // A thread naming a capsule with no record is an error, not NoCapsule.
     sqlx::query("UPDATE threads SET capsule_n = 99 WHERE id = $1")

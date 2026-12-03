@@ -36,7 +36,7 @@ append) and so locked the user's row.
 | Table | One row per | Key columns |
 |---|---|---|
 | `user_settings` | user | `user_id`, `idle_to_warm_secs` (600), `warm_to_cold_secs` (259200), `max_active_threads` (5), `max_turn_secs` (7200), `thread_budget_usd_micros` (0), `monthly_budget_usd_micros` (0), `default_model`, `notify` |
-| `threads` | thread | `id` (chosen by the client), `user_id`, `title`, `repo` (json), `model`, `state`, `state_since`, `state_deadline`, `rev`, `generation`, `waiting_for_slot_at`, `capsule_stale`, `capsule_failures`, `capsule_retry_at`, `last_seq`, `last_read_seq`, `delivered_input_seq`, `last_activity_at`, `last_used_at`, `open_turn_id`, `turn_started_at`, `last_daemon_output_at`, `pending_abort`, `daemon_boot_id`, `acked_event_n`, `sandbox_id`, `capsule_n`, `archived_at`, `created_at`, usage totals (the `Usage` fields of client-protocol.md) |
+| `threads` | thread | `id` (chosen by the client), `user_id`, `title`, `repo` (json), `model`, `state`, `state_since`, `state_deadline`, `rev`, `generation`, `waiting_for_slot_at`, `capsule_stale`, `capsule_failures`, `capsule_retry_at`, `capsule_incomplete_n`, `last_seq`, `last_read_seq`, `delivered_input_seq`, `last_activity_at`, `last_used_at`, `open_turn_id`, `turn_started_at`, `last_daemon_output_at`, `pending_abort`, `daemon_boot_id`, `acked_event_n`, `sandbox_id`, `capsule_n`, `archived_at`, `created_at`, usage totals (the `Usage` fields of client-protocol.md) |
 | `events` | durable event | `(thread_id, seq)` primary key, `user_id`, `ts`, `type`, `turn_id`, `data` (json), `boot_id`, `boot_n`; unique `(thread_id, boot_id, boot_n)` when `boot_id` is set |
 | `client_messages` | accepted client message | `(user_id, client_msg_id)` primary key, `thread_id`, `seq`. Makes resends idempotent. |
 | `daemon_requests` | daemon request answered | `(thread_id, key)` primary key, `method`, `result` (json), `created_at`. Makes daemon requests idempotent; rows older than 24 hours are deleted by the sweep. |
@@ -84,6 +84,8 @@ Notes on `threads`:
   committed capsule, and `capsule_retry_at` is when a stale `warm` thread
   may next be woken to write one (Archiving destroys nothing unverified).
   The next committed capsule clears both.
+- `capsule_incomplete_n` is the capsule archiving found incomplete. While
+  it equals `capsule_n` the thread is not archived.
 
 Notes on `capsule_blobs`: `capsule.begin` answers from this table, inserting
 a row, with `unreferenced_since` set to now, for each named blob that has
@@ -201,6 +203,16 @@ slot frees, the thread that has waited longest wakes.
   The first failure since the last committed capsule posts a `notice`
   (`capsule_failing`). The bound only delays: the machine is kept, and
   nothing is destroyed unverified.
+  An incomplete capsule (capsule.md: an `omitted` entry with reason
+  `not_captured`) never lets the machine be destroyed either: when every
+  blob verifies but the capsule is incomplete, nothing is destroyed and the
+  thread goes back to `warm`, but it is not marked stale and is not woken
+  on a timer. The control plane posts one `notice` (`capsule_incomplete`,
+  level `warning`, naming up to three of the paths) and records the
+  capsule in `capsule_incomplete_n`; the thread is not archived again
+  until a later capsule is committed (by a pause after the thread is used
+  again), and that one is then verified as usual. Deleting the thread is
+  not affected.
 - **Entering `failed` destroys every sandbox the thread has.** Work since the
   last committed capsule is then lost.
 - **No stranded messages.** After any move into `warm`, `cold` or `failed`,
@@ -251,7 +263,8 @@ safe to run concurrently and does, in order:
    input appended to a thread clears its mark of being woken for
    `capsule_stale`, so it then pauses only once idle.
 5. `warm` threads older than `warm_to_cold_secs`: start archiving, or wake
-   them if `capsule_stale` is set and `capsule_retry_at` has passed.
+   them if `capsule_stale` is set and `capsule_retry_at` has passed. A
+   thread whose latest capsule was found incomplete is left alone.
 6. Transitional threads past `state_deadline`: re-drive.
 7. `deleting` threads: carry the deletion on.
 8. Threads waiting for a slot, when the user has a free slot: wake, longest

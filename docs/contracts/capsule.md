@@ -340,7 +340,10 @@ missing blob or a mismatch means the capsule cannot be trusted; the thread
 is handled as `capsule_stale` and nothing is destroyed. The control plane
 deletes a mismatching object and forgets the blob's recorded size, so the
 next `capsule.begin` asks for it again, and asks the daemon for a
-`capsule.write` with reason `repair` (daemon-protocol.md).
+`capsule.write` with reason `repair` (daemon-protocol.md). When every blob
+matches but the manifest lists a `not_captured` entry, the capsule is
+incomplete: nothing is destroyed either, and the thread waits for a later
+capsule (data-model.md, Archiving destroys nothing unverified).
 
 A commit that finds an object of the wrong size deletes it, so the next
 `capsule.begin` asks for it again, when no commit has recorded that blob

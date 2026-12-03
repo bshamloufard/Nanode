@@ -900,6 +900,28 @@ impl Core {
                 VerifyOutcome::Verified { .. } if !now.capsule_stale => {
                     return self.finish_archive(thread_id, now.generation).await;
                 }
+                VerifyOutcome::Incomplete { capsule_n, .. } if now.capsule_n != Some(capsule_n) => {
+                    continue;
+                }
+                VerifyOutcome::Incomplete { capsule_n, paths } if !now.capsule_stale => {
+                    // Not stale and no timer: the machine waits for a later
+                    // capsule, which use of the thread writes.
+                    tracing::warn!(%thread_id, capsule_n, ?paths, "latest capsule incomplete; nothing destroyed");
+                    self.commit_events(thread_id, move |store| async move {
+                        store.capsule_incomplete(thread_id, capsule_n, &paths).await
+                    })
+                    .await?;
+                    let m = Move::new(
+                        &["archiving"],
+                        ThreadState::Warm,
+                        ThreadStateReason::from("capsule_incomplete"),
+                    )
+                    .detail("The latest capsule is incomplete; the machine is kept.");
+                    if self.move_thread(thread_id, Some(now.generation), m).await? {
+                        self.no_stranded(thread_id).await?;
+                    }
+                    return Ok(());
+                }
                 other => {
                     tracing::warn!(%thread_id, outcome = ?other, "latest capsule not verified; nothing destroyed");
                     self.capsule_failed(thread_id).await?;

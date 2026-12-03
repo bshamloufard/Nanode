@@ -18,7 +18,7 @@ use super::events::append_into;
 use super::{
     Committed, LedgerTotals, NewEvent, Store, StoreError, StoreResult, THREAD_COLS, ThreadRow, user_lock_key,
 };
-use crate::capsule::CAPSULE_FAILING;
+use crate::capsule::{CAPSULE_FAILING, CAPSULE_INCOMPLETE};
 
 /// What an attempt to move a thread into `waking` did.
 #[derive(Debug)]
@@ -303,6 +303,13 @@ const WARM_SECS: &str =
 const WARM_DUE_AT: &str = "GREATEST(t.state_since + make_interval(secs => COALESCE(
       (SELECT warm_to_cold_secs FROM user_settings s WHERE s.user_id = t.user_id), 259200)),
       CASE WHEN t.capsule_stale THEN t.capsule_retry_at END)";
+
+/// A thread whose latest capsule was found incomplete: not archived until
+/// a later capsule.
+const HELD_INCOMPLETE: &str = "COALESCE(t.capsule_incomplete_n = t.capsule_n, false)";
+
+/// A `warm` thread the reaper has something to do for.
+const WARM_DUE: &str = "(t.capsule_stale OR NOT COALESCE(t.capsule_incomplete_n = t.capsule_n, false))";
 
 /// The longest delay between two capsule attempts of a stale thread.
 const CAPSULE_RETRY_MAX_SECS: i64 = 24 * 60 * 60;
@@ -620,7 +627,7 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         let sql = format!(
             "SELECT t.id FROM threads t
-             WHERE t.id = $1 AND t.state = 'warm' AND NOT t.capsule_stale
+             WHERE t.id = $1 AND t.state = 'warm' AND NOT t.capsule_stale AND NOT {HELD_INCOMPLETE}
                AND t.state_since < now() - make_interval(secs => {WARM_SECS})
              FOR UPDATE"
         );
@@ -695,6 +702,50 @@ impl Store {
                     message: "The thread's work could not be saved. Its machine is kept, and saving is \
                               tried again later."
                         .to_owned(),
+                }),
+            )?;
+            append_into(&mut tx, thread_id, &notice, &mut committed).await?;
+        }
+        tx.commit().await?;
+        Ok(committed)
+    }
+
+    /// Verification found capsule `n` incomplete (`paths` not captured):
+    /// hold the thread from archiving until a later capsule, and post a
+    /// `notice` (`capsule_incomplete`) the first time for `n`. Nothing when
+    /// `n` is no longer the latest.
+    pub async fn capsule_incomplete(
+        &self,
+        thread_id: Uuid,
+        n: i64,
+        paths: &[String],
+    ) -> StoreResult<Committed> {
+        let mut tx = self.pool.begin().await?;
+        let marked = sqlx::query(
+            "UPDATE threads SET capsule_incomplete_n = $2
+             WHERE id = $1 AND capsule_n = $2 AND capsule_incomplete_n IS DISTINCT FROM $2",
+        )
+        .bind(thread_id)
+        .bind(n)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let mut committed = Committed::none();
+        if marked == 1 {
+            const NAMED: usize = 3;
+            let mut named = paths.iter().take(NAMED).cloned().collect::<Vec<_>>().join(", ");
+            if paths.len() > NAMED {
+                named.push_str(&format!(" and {} more", paths.len() - NAMED));
+            }
+            let notice = NewEvent::control(
+                None,
+                &EventData::Notice(Notice {
+                    level: NoticeLevel::Warning,
+                    code: ErrorCode::from(CAPSULE_INCOMPLETE),
+                    message: format!(
+                        "The thread's latest capsule could not carry {named}. Its machine is kept until a \
+                         complete capsule is saved."
+                    ),
                 }),
             )?;
             append_into(&mut tx, thread_id, &notice, &mut committed).await?;
@@ -898,10 +949,10 @@ impl Store {
                       t.state IN ('waking', 'active', 'pausing', 'archiving', 'deleting')
                    OR (t.state IN ('warm', 'cold') AND t.last_input_seq > t.delivered_input_seq)
                    OR ({FAILED_WAKES})
-                   OR (t.state = 'warm' AND {WARM_DUE_AT} < now())),
+                   OR (t.state = 'warm' AND {WARM_DUE} AND {WARM_DUE_AT} < now())),
                     count(*) FILTER (WHERE
                       t.state IN ('waking', 'active', 'pausing', 'archiving', 'deleting')),
-                    min({WARM_DUE_AT}) FILTER (WHERE t.state = 'warm')
+                    min({WARM_DUE_AT}) FILTER (WHERE t.state = 'warm' AND {WARM_DUE})
              FROM threads t
              WHERE t.state <> 'cold' OR t.last_input_seq > t.delivered_input_seq"
         );
@@ -931,7 +982,7 @@ impl Store {
     pub async fn aged_warm(&self) -> StoreResult<Vec<ThreadRow>> {
         let sql = format!(
             "SELECT {THREAD_COLS} FROM threads t
-             WHERE t.state = 'warm' AND {WARM_DUE_AT} < now()"
+             WHERE t.state = 'warm' AND {WARM_DUE} AND {WARM_DUE_AT} < now()"
         );
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .fetch_all(&self.pool)

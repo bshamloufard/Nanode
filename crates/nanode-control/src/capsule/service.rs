@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::StreamExt as _;
 use nanode_proto::Secret;
-use nanode_proto::capsule::{BlobRef, Manifest};
+use nanode_proto::capsule::{BlobRef, Manifest, OmittedReason};
 use nanode_proto::daemon::{BlobSize, CapsuleBegin, CapsuleBeginResult, CapsuleCommit, MissingBlob, Restore};
 use sha2::{Digest as _, Sha256};
 
@@ -419,6 +419,15 @@ impl Capsules for CapsuleService {
                 sha256,
                 why,
             });
+        }
+        let paths: Vec<String> = manifest
+            .omitted
+            .iter()
+            .filter(|o| o.reason == OmittedReason::NotCaptured)
+            .map(|o| o.path.clone())
+            .collect();
+        if !paths.is_empty() {
+            return Ok(VerifyOutcome::Incomplete { capsule_n: n, paths });
         }
         Ok(VerifyOutcome::Verified { capsule_n: n })
     }
