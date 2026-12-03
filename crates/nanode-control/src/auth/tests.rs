@@ -97,6 +97,7 @@ async fn start(served: Served, max_age: Duration) -> (Verifier, String) {
         jwks_url: format!("http://{addr}/jwks").parse().unwrap(),
         audience: "authenticated".to_owned(),
         legacy_hs256_secret: None,
+        allowed_users: AllowedUsers::Anyone,
     };
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let verifier = Verifier::new(config, http).with_intervals(Duration::ZERO, max_age);
@@ -141,4 +142,28 @@ async fn a_removed_key_stops_being_trusted_once_the_set_is_old() {
     let before = served.fetches();
     assert!(verifier.verify(&b.token(&issuer)).await.is_ok());
     assert_eq!(served.fetches(), before + 1, "the old set was fetched again");
+}
+
+#[test]
+fn the_allowed_users_are_read_and_matched() {
+    let id = Uuid::new_v4();
+    let list = AllowedUsers::parse(&format!(" Owner@Example.TEST ,{id}, ")).unwrap();
+    assert!(list.allows(id, None));
+    assert!(list.allows(Uuid::new_v4(), Some("owner@example.test")));
+    assert!(list.allows(Uuid::new_v4(), Some(" OWNER@example.test")));
+    assert!(!list.allows(Uuid::new_v4(), Some("other@example.test")));
+    assert!(!list.allows(Uuid::new_v4(), Some("")));
+    assert!(!list.allows(Uuid::new_v4(), None));
+    assert_eq!(AllowedUsers::parse(" * "), Ok(AllowedUsers::Anyone));
+    assert!(AllowedUsers::Anyone.allows(Uuid::new_v4(), None));
+    assert_eq!(AllowedUsers::parse(""), Err(None));
+    assert_eq!(AllowedUsers::parse(" , "), Err(None));
+    assert!(matches!(
+        AllowedUsers::parse("*,owner@example.test"),
+        Err(Some(_))
+    ));
+    assert_eq!(
+        AllowedUsers::parse("owner@example.test,someone"),
+        Err(Some("entry 2 is neither an email nor a user id".to_owned()))
+    );
 }

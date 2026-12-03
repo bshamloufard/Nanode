@@ -4,7 +4,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{ClientConn, Read, TestApp, item, turn_started};
+use common::{ClientConn, Read, TestApp, WAIT, item, turn_started};
 use nanode_control::store::NewEvent;
 use nanode_proto::EventData;
 use nanode_proto::client::{ClientOp, SendMessage, ServerMsg, Subscribe, close};
@@ -424,6 +424,17 @@ async fn deleting_a_user_removes_their_rows_and_keeps_their_spend() {
         .execute(pool)
         .await
         .unwrap();
+    // The thread is kept, `deleting`, for the reaper to destroy its
+    // machines and objects first (data-model.md); its rows go with it.
+    assert_eq!(app.state(thread).await, "deleting");
+    let ok = tokio::time::timeout(WAIT, async {
+        while app.core.store.thread(thread).await.unwrap().is_some() {
+            app.core.tick().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(ok.is_ok(), "the reaper never deleted the thread");
     for table in [
         "events",
         "client_messages",
@@ -491,12 +502,12 @@ async fn deleting_a_user_between_two_updates_of_their_thread_does_not_deadlock()
         .expect("the second update of the thread row");
     tx.commit().await.unwrap();
     deleting.await.unwrap().expect("the user's deletion");
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM threads WHERE id = $1")
-        .bind(thread)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(left, 0, "the thread went with its user");
+    // The thread is kept for the reaper, `deleting` (data-model.md).
+    assert_eq!(
+        app.state(thread).await,
+        "deleting",
+        "the thread goes with its user"
+    );
 
     // A thread of no user is still refused.
     let orphan = sqlx::query("INSERT INTO threads (id, user_id, title, model) VALUES ($1, $2, 't', 'm')")
@@ -1011,4 +1022,126 @@ async fn shutdown_closes_client_sockets_with_1012() {
     nanode_control::app::shutdown(&app.core).await;
     assert_eq!(c.closed().await, close::SERVER_RESTART);
     assert_eq!(d.closed().await, 1012);
+}
+
+/// H1: a valid token is not enough. Only the users the operator lists (by
+/// id, or by email without regard to case) get in; anyone else gets 403
+/// `not_allowed` on every route and 4403 on the socket, and nothing is
+/// stored for them. An anonymous sign-in is refused even when listed, and
+/// also by `*`.
+#[tokio::test]
+async fn only_the_listed_users_may_use_the_service() {
+    use nanode_control::auth::AllowedUsers;
+    let db = need_db!();
+    let listed_id = Uuid::new_v4();
+    let allowed = AllowedUsers::parse(&format!("Owner@Example.test, {listed_id}")).unwrap();
+    let app = TestApp::start_full(db, |_| {}, |c| c.auth.allowed_users = allowed, None).await;
+    let by_id = app
+        .jwks
+        .token_with(listed_id, json!({"email": "", "is_anonymous": false}));
+    let by_email_user = Uuid::new_v4();
+    let by_email = app.jwks.token_with(
+        by_email_user,
+        json!({"email": "owner@EXAMPLE.test", "is_anonymous": false}),
+    );
+    let stranger = Uuid::new_v4();
+    let unlisted = app.jwks.token_with(
+        stranger,
+        json!({"email": "someone@example.test", "is_anonymous": false}),
+    );
+    let anonymous = app
+        .jwks
+        .token_with(listed_id, json!({"email": "", "is_anonymous": true}));
+
+    for token in [&by_id, &by_email] {
+        let (status, body) = app.get(token, "/v1/me").await;
+        assert_eq!(status, 200, "{body}");
+    }
+    for token in [&unlisted, &anonymous] {
+        for (status, body) in [
+            app.get(token, "/v1/me").await,
+            app.get(token, "/v1/threads").await,
+            app.post(token, "/v1/threads", json!({})).await,
+            app.delete(token, "/v1/me").await,
+        ] {
+            assert_eq!(
+                (status, body["error"]["code"].as_str()),
+                (403, Some("not_allowed")),
+                "{body}"
+            );
+        }
+        let mut socket = ClientConn::connect(&app, Some(token), Some(Uuid::new_v4())).await;
+        assert_eq!(socket.closed().await, close::NOT_ALLOWED);
+    }
+    // Nothing was stored for the stranger: no settings, and `DELETE
+    // /v1/me` (which has its own extractor) wrote no account deletion.
+    for table in ["user_settings", "account_deletions"] {
+        let rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select count(*) from {table} where user_id = $1"
+        )))
+        .bind(stranger)
+        .fetch_one(&app.db.pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, 0, "{table}");
+    }
+    // The request limit never gave them a bucket of their own.
+    assert_eq!(app.core.requests.users.len(), 2, "the two listed users only");
+
+    // `*` lets in anyone who can sign in, but never an anonymous sign-in.
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let anyone = app.jwks.token_with(
+        Uuid::new_v4(),
+        json!({"email": "anyone@example.test", "is_anonymous": false}),
+    );
+    assert_eq!(app.get(&anyone, "/v1/me").await.0, 200);
+    let anonymous = app.jwks.token_with(Uuid::new_v4(), json!({"is_anonymous": true}));
+    let (status, body) = app.get(&anonymous, "/v1/me").await;
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (403, Some("not_allowed"))
+    );
+}
+
+/// H1: the request limit counts a user who may not use the service by
+/// address, as it counts a request without a valid token, so a list of
+/// strangers' tokens does not buy anyone a bucket of their own.
+#[tokio::test]
+async fn a_user_who_is_not_allowed_draws_on_the_address_limit() {
+    use nanode_control::auth::AllowedUsers;
+    let db = need_db!();
+    let allowed = AllowedUsers::parse("owner@example.test").unwrap();
+    let app = TestApp::start_full(
+        db,
+        |t| {
+            t.address_requests_per_sec = 1;
+            t.address_request_burst = 3;
+        },
+        |c| c.auth.allowed_users = allowed,
+        None,
+    )
+    .await;
+    for _ in 0..3 {
+        let stranger = app.jwks.token_with(
+            Uuid::new_v4(),
+            json!({"email": "someone@example.test", "is_anonymous": false}),
+        );
+        assert_eq!(app.get(&stranger, "/v1/me").await.0, 403);
+    }
+    let stranger = app.jwks.token_with(Uuid::new_v4(), json!({"is_anonymous": true}));
+    let (status, body) = app.get(&stranger, "/v1/me").await;
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (429, Some("rate_limited"))
+    );
+    // The same bucket as a request without a token.
+    assert_eq!(app.get("not-a-token", "/v1/me").await.0, 429);
+    assert_eq!(app.core.requests.users.len(), 0);
+    // A listed user has their own.
+    let owner = app.jwks.token_with(
+        Uuid::new_v4(),
+        json!({"email": "owner@example.test", "is_anonymous": false}),
+    );
+    assert_eq!(app.get(&owner, "/v1/me").await.0, 200);
 }

@@ -1641,13 +1641,42 @@ impl Core {
         Ok(())
     }
 
-    /// `POST /internal/cron/sweep` (data-model.md, The reaper): destroy
-    /// machines carrying Nanode's label (for this environment) that the
-    /// database does not know, believes destroyed, holds for an older
-    /// generation, or whose thread should have none; skip any younger than
-    /// the waking deadline. Then clear rows whose create never reached the
-    /// provider, unreferenced capsule blobs, and expired rows.
-    pub async fn sweep(&self) -> StoreResult<SweepReport> {
+    /// Start a sweep in the background, unless one runs in this process
+    /// (data-model.md, The reaper: a second asked for meanwhile is not
+    /// started). `false` when one was running. The service's timer and
+    /// `POST /internal/cron/sweep` both start it this way, so neither a
+    /// request's time limit nor a caller that hangs up cuts it short.
+    pub fn sweep_soon(&self) -> bool {
+        let Ok(held) = self.sweeping.clone().try_lock_owned() else {
+            return false;
+        };
+        let core = self.clone();
+        tokio::spawn(async move {
+            match core.sweep_held().await {
+                Ok(report) => tracing::info!(?report, "sweep done"),
+                Err(e) => tracing::warn!(error = %e, "sweep failed"),
+            }
+            drop(held);
+        });
+        true
+    }
+
+    /// One sweep now, unless one runs in this process: `None` then.
+    pub async fn sweep(&self) -> StoreResult<Option<SweepReport>> {
+        let Ok(_held) = self.sweeping.try_lock() else {
+            return Ok(None);
+        };
+        self.sweep_held().await.map(Some)
+    }
+
+    /// The sweep (data-model.md, The reaper), with [`CoreInner::sweeping`]
+    /// held: destroy machines carrying Nanode's label (for this
+    /// environment) that the database does not know, believes destroyed,
+    /// holds for an older generation, or whose thread should have none;
+    /// skip any younger than the waking deadline. Then clear rows whose
+    /// create never reached the provider, unreferenced capsule blobs, and
+    /// expired rows.
+    async fn sweep_held(&self) -> StoreResult<SweepReport> {
         let mut report = SweepReport::default();
         let young =
             Utc::now() - chrono::Duration::from_std(self.tunables.waking_deadline).unwrap_or_default();
@@ -1742,10 +1771,12 @@ impl Core {
     /// deltas every `delta_flush_interval`, until shutdown. When a tick
     /// finds nothing due and no socket is open, both stop until
     /// [`Core::poke`] (any request) or until the next `warm` thread ages,
-    /// so an idle service makes no query and can be put to sleep.
+    /// so an idle service makes no query and can be put to sleep. Beside
+    /// them, the sweep's own timer ([`Core::sweep_timer`]).
     pub fn spawn_background(&self) -> tokio::task::JoinHandle<()> {
         let core = self.clone();
-        tokio::spawn(async move {
+        let sweeps = self.clone().sweep_timer();
+        let reaper = async move {
             let mut tick = tokio::time::interval(core.config.tick_interval.max(Duration::from_millis(100)));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut flush = tokio::time::interval(core.tunables.delta_flush_interval);
@@ -1789,7 +1820,35 @@ impl Core {
                     }
                 }
             }
+        };
+        tokio::spawn(async move {
+            tokio::join!(reaper, sweeps);
         })
+    }
+
+    /// Start the sweep `sweep_first_after` the start and then every
+    /// `sweep_interval` (data-model.md, The reaper: shortly after start,
+    /// then hourly), until shutdown. It does not stop when the service is
+    /// idle; a host that puts the service to sleep stops it, and Supabase
+    /// Cron's call starts the sweep then. A sweep still running when the
+    /// next is due is not started again.
+    async fn sweep_timer(self) {
+        let first = tokio::time::Instant::now() + self.tunables.sweep_first_after;
+        let mut every = tokio::time::interval_at(
+            first,
+            self.tunables.sweep_interval.max(Duration::from_millis(100)),
+        );
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = self.shutdown.cancelled() => break,
+                _ = every.tick() => {
+                    if !self.sweep_soon() {
+                        tracing::debug!("the previous sweep still runs; this one is not started");
+                    }
+                }
+            }
+        }
     }
 }
 

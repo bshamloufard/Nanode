@@ -30,6 +30,9 @@ pub const TERMINAL_LIMIT: &str = "terminal_limit";
 pub const PATH_NOT_FOUND: &str = "path_not_found";
 /// HTTP 403. `DELETE /v1/me` with a token issued more than 5 minutes ago.
 pub const RECENT_SIGN_IN_REQUIRED: &str = "recent_sign_in_required";
+/// HTTP 403. The signed-in user is not one the operator lets use this
+/// service (`NANODE_ALLOWED_USERS`), or signed in anonymously.
+pub const NOT_ALLOWED: &str = "not_allowed";
 /// HTTP 404. No such route.
 pub const NOT_FOUND: &str = "not_found";
 /// HTTP 409. `POST /v1/threads` with an `id` another user holds.
@@ -140,6 +143,7 @@ pub const ALL: &[&str] = &[
     TERMINAL_LIMIT,
     PATH_NOT_FOUND,
     RECENT_SIGN_IN_REQUIRED,
+    NOT_ALLOWED,
     NOT_FOUND,
     THREAD_ID_TAKEN,
     APPROVAL_ALREADY_RESOLVED,
@@ -215,6 +219,8 @@ string_enum! {
         PathNotFound => "path_not_found",
         /// See [`RECENT_SIGN_IN_REQUIRED`].
         RecentSignInRequired => "recent_sign_in_required",
+        /// See [`NOT_ALLOWED`].
+        NotAllowed => "not_allowed",
         /// See [`NOT_FOUND`].
         NotFound => "not_found",
         /// See [`THREAD_ID_TAKEN`].
@@ -315,7 +321,7 @@ impl ErrorCode {
         Some(match self {
             InvalidRequest | SettingOutOfRange | UnknownModel | RepoNotAccessible => 400,
             Unauthorized => 401,
-            RecentSignInRequired => 403,
+            RecentSignInRequired | NotAllowed => 403,
             ThreadNotFound | ApprovalNotFound | ArtifactNotFound | TerminalNotFound | PathNotFound
             | NotFound => 404,
             ThreadIdTaken

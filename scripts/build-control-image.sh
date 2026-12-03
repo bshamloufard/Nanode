@@ -45,10 +45,11 @@ result() { # result <description> <0 or not>
 }
 
 # Everything this script makes is removed on exit.
-container="" db_name="" scratch="$(mktemp -d)"
+container="" db_name="" scratch="$(mktemp -d)" daytona_pid=""
 ADMIN_URL=""
 cleanup() {
   [ -n "$container" ] && docker rm -f "$container" >/dev/null 2>&1
+  [ -n "$daytona_pid" ] && kill "$daytona_pid" 2>/dev/null
   [ -n "$db_name" ] && psql -X -q "$ADMIN_URL" -c "drop database if exists $db_name with (force)" >/dev/null 2>&1
   rm -rf "$scratch"
 }
@@ -81,15 +82,15 @@ set +e
 out="$(docker run --rm --network none "$TAG" --check-config)"
 code=$?
 set -e
-[ "$code" = 1 ] && for v in PUBLIC_BASE_URL DAEMON_TOKEN_SIGNING_KEY DATABASE_URL SUPABASE_URL ANTHROPIC_API_KEY DAYTONA_API_KEY S3_ENDPOINT GITHUB_APP_ID APNS_TEAM_ID SECRETS_ENCRYPTION_KEY CRON_SHARED_SECRET; do
+[ "$code" = 1 ] && for v in PUBLIC_BASE_URL NANODE_ALLOWED_USERS DAEMON_TOKEN_SIGNING_KEY DATABASE_URL SUPABASE_URL ANTHROPIC_API_KEY DAYTONA_API_KEY S3_ENDPOINT GITHUB_APP_ID APNS_TEAM_ID SECRETS_ENCRYPTION_KEY CRON_SHARED_SECRET; do
   printf '%s' "$out" | grep -q "$v" || { echo "      --check-config did not name $v"; code=99; }
 done
 printf '%s' "$out" | grep -q '^nanode-control would not start' || code=98
 result "--check-config exits 1 on an empty environment and names the variables" "$([ "$code" = 1 ] && echo 0 || echo 1)"
 
 # --- The service starts and answers /healthz, on a database of its own in
-# the development Postgres. Nothing else is reached at start: the other
-# addresses are loopback ports nothing listens on. It shares the host's
+# the development Postgres. Nothing else is reached at start but the
+# stand-in below: the other addresses are loopback ports nothing listens on. It shares the host's
 # network, so it listens on loopback only.
 ADMIN_URL="$(scripts/dev-db.sh start)"
 db_name="nanode_image_check_$$"
@@ -97,11 +98,30 @@ psql -X -q "$ADMIN_URL" -c "create database $db_name" >/dev/null
 DB_URL="${ADMIN_URL%/*}/$db_name"
 psql -X -q "$DB_URL" -f supabase/local/auth.sql >/dev/null
 port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+# The service checks at start that each Daytona snapshot is an active VM
+# (decision 0020, rule 3). A stand-in for Daytona's snapshot route answers
+# every snapshot as one; nothing else of Daytona is reached at start.
+daytona_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+python3 -c '
+import http.server, json, sys
+class Snapshot(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"name": self.path.rsplit("/", 1)[-1], "state": "active", "sandboxClass": "linux-vm"}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), Snapshot).serve_forever()
+' "$daytona_port" &
+daytona_pid=$!
 container="$(docker run -d --network host \
   -e PORT="$port" -e NANODE_BIND_ADDR=127.0.0.1 -e PUBLIC_BASE_URL="http://127.0.0.1:$port" -e DATABASE_URL="$DB_URL" \
-  -e SUPABASE_URL=http://127.0.0.1:1 -e ANTHROPIC_BASE_URL=http://127.0.0.1:1 \
+  -e SUPABASE_URL=http://127.0.0.1:1 -e ANTHROPIC_BASE_URL=http://127.0.0.1:1 -e NANODE_ALLOWED_USERS='*' \
   -e ANTHROPIC_API_KEY=sk-ant-fake-image-check \
-  -e DAYTONA_API_URL=http://127.0.0.1:1/api -e DAYTONA_API_KEY=nanode-dummy-image-check \
+  -e DAYTONA_API_URL="http://127.0.0.1:$daytona_port/api" -e DAYTONA_API_KEY=nanode-dummy-image-check \
   -e DAEMON_TOKEN_SIGNING_KEY="$(openssl rand -base64 48)" \
   -e PROXY_TOKEN_SIGNING_KEY="$(openssl rand -base64 48)" \
   -e NANODE_ENV=image-check -e RUST_LOG=info \

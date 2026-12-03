@@ -641,7 +641,10 @@ async fn an_idle_account_runs_nothing() {
     assert!(sys.core.hub.is_idle(), "no socket is open");
     let due = sys.core.store.due_threads().await.expect("due threads");
     assert_eq!((due.due, due.busy, due.next_at), (0, 0, None));
-    assert_eq!(sys.cron("tick").await, serde_json::json!({ "due": 0, "busy": 0 }));
+    let tick = sys.core.tick().await.expect("a tick");
+    assert_eq!((tick.due, tick.busy), (0, 0));
+    // The cron route starts one too, and answers at once.
+    assert_eq!(sys.cron("tick").await, serde_json::json!({ "started": true }));
     let s3_requests = sys.s3.requests().len();
     let mut events = Vec::new();
     for &thread in &threads {

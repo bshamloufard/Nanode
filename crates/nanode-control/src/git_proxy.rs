@@ -571,6 +571,8 @@ async fn receive_pack(
         Err(e) => return head_refusal(&e),
     };
 
+    // The approval each default-branch update used, by ref.
+    let mut approvals = Vec::new();
     if !head.commands.is_empty() {
         // Only branches: a tag, note or pull-request ref is never pushed,
         // so it cannot start a workflow that branch rules do not cover.
@@ -608,8 +610,8 @@ async fn receive_pack(
             // Using the approval marks it used before anything reaches
             // GitHub: a push that then fails there needs a new one.
             match s.backend.push_approved(grant.thread_id, &update).await {
-                Ok(true) => {}
-                Ok(false) => refused = true,
+                Ok(Some(id)) => approvals.push((c.refname.clone(), id)),
+                Ok(None) => refused = true,
                 Err(_) => return unavailable(),
             }
         }
@@ -637,16 +639,21 @@ async fn receive_pack(
         Some(body),
     )
     .await;
-    // Phase 6: the branches GitHub accepted become the thread's watches.
+    // Phase 6: the branches GitHub accepted become the thread's watches,
+    // and each a `git.pushed` event. Without `report-status` the proxy
+    // cannot tell what GitHub accepted, and records nothing.
     if !report_status {
         return answer;
     }
     report::watch_answer(
         answer,
         side_band,
-        commands,
-        s.backend.clone(),
-        grant.thread_id,
-        repo,
+        report::Pushed {
+            commands,
+            approvals,
+            backend: s.backend.clone(),
+            thread_id: grant.thread_id,
+            repo,
+        },
     )
 }

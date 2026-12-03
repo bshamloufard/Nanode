@@ -431,17 +431,20 @@ impl Harness {
             .count()
     }
 
-    fn approve(&self, git_ref: &str, old_sha: &str, new_sha: &str) {
+    fn approve(&self, git_ref: &str, old_sha: &str, new_sha: &str) -> uuid::Uuid {
+        let id = uuid::Uuid::new_v4();
         self.backend
             .approvals
             .lock()
             .unwrap()
             .push(crate::model_proxy::test_support::MemApproval {
+                id,
                 repo: "acme/web".to_owned(),
                 git_ref: git_ref.to_owned(),
                 old_sha: old_sha.to_owned(),
                 new_sha: new_sha.to_owned(),
             });
+        id
     }
 
     async fn push_raw(&self, body: Vec<u8>, gzip: bool) -> reqwest::Response {
@@ -591,7 +594,10 @@ async fn branches_github_accepts_are_recorded_for_the_thread() {
             "acme/web".to_owned(),
             vec![crate::seams::PushedBranch {
                 branch: "feature".to_owned(),
-                head_sha: Some(first)
+                head_sha: Some(first.clone()),
+                old_sha: ZERO.to_owned(),
+                new_sha: first.clone(),
+                approval_id: None,
             }]
         )]
     );
@@ -614,11 +620,17 @@ async fn branches_github_accepts_are_recorded_for_the_thread() {
         vec![
             crate::seams::PushedBranch {
                 branch: "feature".to_owned(),
-                head_sha: Some(second.clone())
+                head_sha: Some(second.clone()),
+                old_sha: first.clone(),
+                new_sha: second.clone(),
+                approval_id: None,
             },
             crate::seams::PushedBranch {
                 branch: "other".to_owned(),
-                head_sha: Some(second)
+                head_sha: Some(second.clone()),
+                old_sha: ZERO.to_owned(),
+                new_sha: second.clone(),
+                approval_id: None,
             },
         ]
     );
@@ -628,7 +640,10 @@ async fn branches_github_accepts_are_recorded_for_the_thread() {
         got[2].2,
         vec![crate::seams::PushedBranch {
             branch: "other".to_owned(),
-            head_sha: None
+            head_sha: None,
+            old_sha: second.clone(),
+            new_sha: ZERO.to_owned(),
+            approval_id: None,
         }]
     );
     // A fetch records nothing.
@@ -685,11 +700,22 @@ async fn pushing_the_default_branch_needs_a_matching_approval() {
     assert!(text(&out).contains("approval_required"));
     assert_eq!(h.receive_posts(), 0);
 
-    // The matching one does.
-    h.approve("refs/heads/main", &before, &sha);
+    // The matching one does, and the push GitHub accepted names it.
+    let approval = h.approve("refs/heads/main", &before, &sha);
     let out = h.git(&work, &["push", "origin", "HEAD:main"]).await;
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(h.upstream_ref("refs/heads/main").await.unwrap(), sha);
+    let got = pushed(&h, 1).await;
+    assert_eq!(
+        got[0].2,
+        vec![crate::seams::PushedBranch {
+            branch: "main".to_owned(),
+            head_sha: Some(sha.clone()),
+            old_sha: before.clone(),
+            new_sha: sha.clone(),
+            approval_id: Some(approval),
+        }]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

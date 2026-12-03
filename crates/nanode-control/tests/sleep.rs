@@ -1236,10 +1236,9 @@ async fn the_sweep_destroys_unknown_machines_and_spares_young_ones() {
     .await
     .unwrap();
 
-    let (status, report) = app.cron("sweep", Some(CRON_SECRET)).await;
-    assert_eq!(status, 200, "{report}");
-    assert_eq!(report["machines_destroyed"], 1, "{report}");
-    assert_eq!(report["rows_cleared"], 1, "{report}");
+    let report = app.core.sweep().await.unwrap().expect("no other sweep runs");
+    assert_eq!(report.machines_destroyed, 1, "{report:?}");
+    assert_eq!(report.rows_cleared, 1, "{report:?}");
     let live: Vec<String> = app.provider.with(|s| s.live.keys().cloned().collect());
     assert_eq!(live, ["x-elsewhere", "x-young"]);
     let cleared: bool =
@@ -1249,9 +1248,91 @@ async fn the_sweep_destroys_unknown_machines_and_spares_young_ones() {
             .unwrap();
     assert!(cleared);
     // A second sweep does nothing more.
-    let (_, report) = app.cron("sweep", Some(CRON_SECRET)).await;
-    assert_eq!(report["machines_destroyed"], 0, "{report}");
-    assert_eq!(report["rows_cleared"], 0, "{report}");
+    let report = app.core.sweep().await.unwrap().expect("no other sweep runs");
+    assert_eq!(report.machines_destroyed, 0, "{report:?}");
+    assert_eq!(report.rows_cleared, 0, "{report:?}");
+}
+
+/// An old machine of this environment that no row knows: the sweep
+/// destroys it.
+fn plant_orphan(app: &TestApp, id: &str) {
+    let labels = [
+        (nanode_sandbox::LABEL_NANODE, "1"),
+        (nanode_sandbox::LABEL_ENV, app.core.config.env.as_str()),
+        (nanode_sandbox::LABEL_KEY, id),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+    let old = Utc::now() - chrono::Duration::hours(1);
+    app.provider.with(|s| s.plant(id, labels, Some(old)));
+}
+
+/// M4: the cron routes start the work and answer 202 at once, so the
+/// request's time limit or a caller that hangs up cannot cut it short; one
+/// sweep runs at a time in the process, and one asked for meanwhile is not
+/// started.
+#[tokio::test]
+async fn the_cron_routes_answer_at_once_and_one_sweep_runs_at_a_time() {
+    let db = need_db!();
+    let app = start(db).await;
+    plant_orphan(&app, "x-orphan");
+    // The sweep's destroy waits until the test lets it go.
+    let gate = app.provider.destroy_gate.lock().await;
+    let (status, body) = tokio::time::timeout(Duration::from_secs(2), app.cron("sweep", Some(CRON_SECRET)))
+        .await
+        .expect("the route answers while the sweep runs");
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body, json!({ "started": true }));
+    eventually("the sweep reaches the machine", || async {
+        app.provider.with(|s| s.destroy_calls) > 0
+    })
+    .await;
+    // Meanwhile, no second sweep starts, by the route or the timer's way.
+    let (status, body) = app.cron("sweep", Some(CRON_SECRET)).await;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body, json!({ "started": false }));
+    assert!(app.core.sweep().await.unwrap().is_none(), "a second sweep ran");
+    assert_eq!(app.provider.with(|s| s.destroy_calls), 1);
+    // The work goes on after the answer.
+    drop(gate);
+    eventually("the machine is destroyed", || async {
+        app.provider.with(|s| s.live.is_empty())
+    })
+    .await;
+    eventually("the sweep is over", || async {
+        app.core.sweep().await.unwrap().is_some()
+    })
+    .await;
+
+    // The tick too: 202 at once.
+    let (status, body) = app.cron("tick", Some(CRON_SECRET)).await;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body, json!({ "started": true }));
+}
+
+/// M4: the service's own timer runs the sweep shortly after start and then
+/// every interval, with no cron.
+#[tokio::test]
+async fn the_service_sweeps_by_itself() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| {
+        sleepy(t);
+        t.sweep_first_after = Duration::from_millis(200);
+        t.sweep_interval = Duration::from_millis(500);
+    })
+    .await;
+    plant_orphan(&app, "x-first");
+    eventually("the first sweep destroys the machine", || async {
+        app.provider.with(|s| s.live.is_empty())
+    })
+    .await;
+    plant_orphan(&app, "x-later");
+    eventually("a later sweep destroys the next", || async {
+        app.provider.with(|s| s.live.is_empty())
+    })
+    .await;
+    assert_eq!(app.provider.with(|s| s.destroyed.clone()), ["x-first", "x-later"]);
 }
 
 #[tokio::test]
@@ -1263,10 +1344,10 @@ async fn the_cron_endpoints_want_the_secret() {
         assert_eq!(app.cron(what, Some("nanode-dummy-wrong")).await.0, 401, "{what}");
         assert_eq!(app.cron(what, Some("")).await.0, 401, "{what}");
         let (status, body) = app.cron(what, Some(CRON_SECRET)).await;
-        assert_eq!(status, 200, "{what}: {body}");
+        assert_eq!(status, 202, "{what}: {body}");
     }
     let (_, body) = app.cron("tick", Some(CRON_SECRET)).await;
-    assert_eq!(body, json!({ "due": 0, "busy": 0 }));
+    assert_eq!(body, json!({ "started": true }));
 }
 
 #[tokio::test]

@@ -128,6 +128,12 @@ pub async fn carry(core: &Core, user: Uuid) -> StoreResult<Carried> {
     if !core.store.account_deleting(user).await? {
         return Ok(Carried::NotDeleting);
     }
+    // Sockets the user still has here, when the deletion did not start in
+    // this process's `DELETE /v1/me` (a user deleted in the sign-in
+    // provider's dashboard, whose trigger records the deletion).
+    for sink in core.hub.user_sockets(user) {
+        sink.close(close::ACCOUNT_DELETING);
+    }
     // 1. Any thread not yet `deleting` (one a writer raced the request
     //    with). Each deletes itself; the reaper's steps 6 and 7 carry on any
     //    that stops.

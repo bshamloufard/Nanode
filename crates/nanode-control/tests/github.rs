@@ -316,6 +316,9 @@ impl Gh {
                 &[PushedBranch {
                     branch: branch.to_owned(),
                     head_sha: sha.map(str::to_owned),
+                    old_sha: "0".repeat(40),
+                    new_sha: sha.map_or_else(|| "0".repeat(40), str::to_owned),
+                    approval_id: None,
                 }],
                 chrono::Utc::now(),
             )
@@ -1051,6 +1054,9 @@ async fn installations_and_repositories_removed_on_github_are_unlinked() {
             &[PushedBranch {
                 branch: "nanode/b".to_owned(),
                 head_sha: Some("2222222222222222222222222222222222222222".to_owned()),
+                old_sha: "0".repeat(40),
+                new_sha: "2222222222222222222222222222222222222222".to_owned(),
+                approval_id: None,
             }],
             chrono::Utc::now(),
         )
@@ -1123,6 +1129,9 @@ async fn a_watch_holds_the_repository_name_as_github_spells_it() {
         [PushedBranch {
             branch: "nanode/a".to_owned(),
             head_sha: sha.map(str::to_owned),
+            old_sha: "0".repeat(40),
+            new_sha: sha.map_or_else(|| "0".repeat(40), str::to_owned),
+            approval_id: None,
         }]
     };
     let (one, two) = (
@@ -1175,6 +1184,9 @@ async fn a_watch_moves_only_in_the_order_github_answered_the_pushes() {
         [PushedBranch {
             branch: "nanode/a".to_owned(),
             head_sha: sha.map(str::to_owned),
+            old_sha: "0".repeat(40),
+            new_sha: sha.map_or_else(|| "0".repeat(40), str::to_owned),
+            approval_id: None,
         }]
     };
     let (older, newer) = (
@@ -1987,6 +1999,17 @@ async fn deleting_the_user_removes_every_row_linking_made() {
         .unwrap();
         assert_eq!(left, 0, "{table} kept rows of a deleted user");
     }
+    // The thread is kept, `deleting`, until the reaper deletes it; its
+    // watches go with it.
+    assert_eq!(gh.app.state(thread).await, "deleting");
+    let ok = tokio::time::timeout(WAIT, async {
+        while gh.app.core.store.thread(thread).await.unwrap().is_some() {
+            gh.app.core.tick().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(ok.is_ok(), "the reaper never deleted the thread");
     let watches: i64 = sqlx::query_scalar("SELECT count(*) FROM thread_watches WHERE thread_id = $1")
         .bind(thread)
         .fetch_one(pool)

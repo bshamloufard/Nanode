@@ -133,8 +133,13 @@ impl ReportReader {
     }
 }
 
-/// The branches `accepted` names among the push's commands.
-pub(super) fn pushed_branches(commands: &[Command], accepted: &[String]) -> Vec<PushedBranch> {
+/// The branches `accepted` names among the push's commands, each with the
+/// approval `approvals` gives its ref.
+pub(super) fn pushed_branches(
+    commands: &[Command],
+    accepted: &[String],
+    approvals: &[(String, Uuid)],
+) -> Vec<PushedBranch> {
     commands
         .iter()
         .filter(|c| accepted.contains(&c.refname))
@@ -143,18 +148,29 @@ pub(super) fn pushed_branches(commands: &[Command], accepted: &[String]) -> Vec<
             Some(PushedBranch {
                 branch: branch.to_owned(),
                 head_sha: (!c.new.bytes().all(|b| b == b'0')).then(|| c.new.clone()),
+                old_sha: c.old.clone(),
+                new_sha: c.new.clone(),
+                approval_id: approvals.iter().find(|(r, _)| *r == c.refname).map(|(_, id)| *id),
             })
         })
         .collect()
 }
 
+/// A push passed on to GitHub, and where to record what it accepted.
+pub(super) struct Pushed {
+    /// The push's ref-update commands.
+    pub commands: Vec<Command>,
+    /// The approval each default-branch update used, by ref.
+    pub approvals: Vec<(String, Uuid)>,
+    pub backend: Arc<dyn ProxyBackend>,
+    pub thread_id: Uuid,
+    pub repo: RepoName,
+}
+
 /// What happens when the answer has been passed on (or dropped).
 struct OnEnd {
     reader: Arc<Mutex<ReportReader>>,
-    commands: Vec<Command>,
-    backend: Arc<dyn ProxyBackend>,
-    thread_id: Uuid,
-    repo: RepoName,
+    pushed: Pushed,
 }
 
 impl Drop for OnEnd {
@@ -168,14 +184,15 @@ impl Drop for OnEnd {
         // Taken here, in the order the answers ended, not when the spawned
         // task gets to run: two quick pushes' tasks may run either way.
         let answered_at = chrono::Utc::now();
-        let branches = pushed_branches(&self.commands, &accepted);
+        let p = &self.pushed;
+        let branches = pushed_branches(&p.commands, &accepted, &p.approvals);
         if branches.is_empty() {
             return;
         }
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let (backend, thread_id, repo) = (self.backend.clone(), self.thread_id, self.repo.clone());
+        let (backend, thread_id, repo) = (p.backend.clone(), p.thread_id, p.repo.clone());
         rt.spawn(async move {
             if backend
                 .pushed(thread_id, &repo, &branches, answered_at)
@@ -189,27 +206,21 @@ impl Drop for OnEnd {
 }
 
 /// Pass `response` on unchanged, reading GitHub's report on the way; when
-/// the body ends, record the branches GitHub accepted as the thread's
-/// watches.
+/// the body ends, record the branches GitHub accepted (the thread's
+/// watches and its `git.pushed` events).
 pub(super) fn watch_answer(
     response: axum::response::Response,
     side_band: SideBand,
-    commands: Vec<Command>,
-    backend: Arc<dyn ProxyBackend>,
-    thread_id: Uuid,
-    repo: RepoName,
+    pushed: Pushed,
 ) -> axum::response::Response {
-    if !response.status().is_success() || commands.is_empty() {
+    if !response.status().is_success() || pushed.commands.is_empty() {
         return response;
     }
     let (parts, body) = response.into_parts();
     let reader = Arc::new(Mutex::new(ReportReader::new(side_band)));
     let on_end = OnEnd {
         reader: reader.clone(),
-        commands,
-        backend,
-        thread_id,
-        repo,
+        pushed,
     };
     let stream = body.into_data_stream().inspect(move |chunk| {
         // Held by the closure: dropped with the stream.
@@ -321,16 +332,24 @@ mod tests {
             },
         ];
         let accepted = vec!["refs/heads/a".to_owned(), "refs/heads/gone".to_owned()];
+        let approval = Uuid::new_v4();
+        let approvals = vec![("refs/heads/gone".to_owned(), approval)];
         assert_eq!(
-            pushed_branches(&commands, &accepted),
+            pushed_branches(&commands, &accepted, &approvals),
             vec![
                 PushedBranch {
                     branch: "a".to_owned(),
-                    head_sha: Some(A.to_owned())
+                    head_sha: Some(A.to_owned()),
+                    old_sha: Z.to_owned(),
+                    new_sha: A.to_owned(),
+                    approval_id: None,
                 },
                 PushedBranch {
                     branch: "gone".to_owned(),
-                    head_sha: None
+                    head_sha: None,
+                    old_sha: A.to_owned(),
+                    new_sha: Z.to_owned(),
+                    approval_id: Some(approval),
                 },
             ]
         );

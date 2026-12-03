@@ -97,6 +97,10 @@ impl Default for Options {
                 create_auth_users: true,
                 min_idle_to_warm_secs: 1,
                 min_warm_to_cold_secs: 1,
+                // The sweep's own timer would run in the middle of a
+                // test's checks that nothing touches the provider or
+                // storage; a test sweeps with the cron route.
+                sweep_first_after: Duration::from_secs(3600),
                 ..Tunables::default()
             },
             tick_interval: None,
@@ -491,6 +495,10 @@ impl System {
         config.database_url = Secret::new(db.url.to_string());
         config.auth.issuer = auth.issuer().to_owned();
         config.auth.jwks_url = auth.jwks_url().parse().context("JWKS URL")?;
+        // Users are made during a test (`System::create_user`), after the
+        // service starts, so the list is `*`: anyone the fake sign-in
+        // knows. The list itself is tested in nanode-control's client tests.
+        config.auth.allowed_users = nanode_control::auth::AllowedUsers::Anyone;
         config.anthropic.base_url = anthropic.base_url().clone();
         config.anthropic.api_key = Secret::new(anthropic.api_key());
         config.github_api_url = github.api_url().clone();

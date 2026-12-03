@@ -119,6 +119,9 @@ tagged_union! {
         "context.compacted" => ContextCompacted(ContextCompacted),
         /// The agent asks the user to approve something.
         "approval.requested" => ApprovalRequested(ApprovalRequested),
+        /// GitHub accepted a ref update pushed through the git proxy.
+        /// Control plane only.
+        "git.pushed" => GitPushed(GitPushed),
         /// An approval was decided.
         "approval.resolved" => ApprovalResolved(ApprovalResolved),
         /// An artifact exists.
@@ -494,6 +497,25 @@ impl PushDefaultBranchDetails {
     }
 }
 
+/// `git.pushed`: one ref update GitHub accepted from a push that went
+/// through the git proxy, as the control plane itself saw it (decision
+/// 0020, rule 5). The daemon can neither write it nor stop it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitPushed {
+    /// `owner/name`.
+    pub repo: String,
+    /// The ref updated, `refs/heads/<branch>`.
+    #[serde(rename = "ref")]
+    pub git_ref: String,
+    /// The commit before; forty zeros when the push created the ref.
+    pub old_sha: String,
+    /// The commit after; forty zeros when the push deleted the ref.
+    pub new_sha: String,
+    /// The approval that let a default-branch push through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<Uuid>,
+}
+
 /// `approval.resolved`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalResolved {
@@ -758,6 +780,7 @@ mod tests {
         }
         assert!(!daemon_may_write("message.user"));
         assert!(!daemon_may_write("approval.requested"));
+        assert!(!daemon_may_write("git.pushed"));
         assert_eq!(daemon_turn_rule("thread.state"), None);
     }
 

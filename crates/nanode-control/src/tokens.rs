@@ -40,7 +40,7 @@ impl TokenKind {
         match self {
             Self::Boot => Duration::minutes(15),
             Self::Session => Duration::hours(24),
-            Self::Proxy | Self::Git => Duration::hours(1),
+            Self::Proxy | Self::Git => Duration::minutes(15),
         }
     }
 
@@ -253,6 +253,29 @@ mod tests {
             s.verify(&token, TokenKind::Boot, claims.expires_at()),
             Err(TokenError::Expired)
         );
+    }
+
+    /// L2: proxy and git tokens live 15 minutes (daemon-protocol.md), and
+    /// the daemon's connection renews the pair when a third of that is
+    /// left.
+    #[test]
+    fn proxy_and_git_tokens_live_fifteen_minutes() {
+        let s = signer();
+        let now = Utc::now();
+        for kind in [TokenKind::Proxy, TokenKind::Git] {
+            let (token, claims) = s.mint(kind, Uuid::new_v4(), Uuid::new_v4(), 1, now);
+            assert!(s.verify(&token, kind, now + Duration::minutes(14)).is_ok());
+            assert_eq!(
+                s.verify(&token, kind, now + Duration::minutes(15)),
+                Err(TokenError::Expired)
+            );
+            assert_eq!(
+                claims.expires_at().timestamp(),
+                (now + Duration::minutes(15)).timestamp()
+            );
+        }
+        let refresh = crate::Tunables::default().token_refresh_interval;
+        assert_eq!(refresh, std::time::Duration::from_secs(10 * 60));
     }
 
     #[test]

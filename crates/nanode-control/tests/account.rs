@@ -329,14 +329,14 @@ async fn an_old_token_stays_refused_and_a_new_sign_in_starts_an_empty_account() 
     assert_eq!(rows_of(&app, user).await, vec![]);
 
     // The sweep deletes the row a day after it completed.
-    assert_eq!(app.cron("sweep", Some(CRON_SECRET)).await.0, 200);
+    app.core.sweep().await.unwrap().expect("no other sweep runs");
     assert!(completed(&app, user).await.is_some(), "kept for a day");
     sqlx::query("UPDATE account_deletions SET completed_at = now() - interval '25 hours' WHERE user_id = $1")
         .bind(user)
         .execute(&app.db.pool)
         .await
         .unwrap();
-    assert_eq!(app.cron("sweep", Some(CRON_SECRET)).await.0, 200);
+    app.core.sweep().await.unwrap().expect("no other sweep runs");
     assert_eq!(completed(&app, user).await, None);
 }
 
@@ -441,6 +441,100 @@ async fn with_the_admin_key_the_sign_in_user_goes_last() {
         .await
         .unwrap();
     assert_eq!(left, 0);
+}
+
+/// M4: a user deleted in the sign-in provider's dashboard (here a plain
+/// `DELETE FROM auth.users`) is deleted as an account. The trigger records
+/// the deletion and moves their threads to `deleting` without deleting
+/// them, so the reaper still destroys the machines and objects before the
+/// rows go.
+#[tokio::test]
+async fn a_user_deleted_in_the_dashboard_is_deleted_as_an_account() {
+    let db = need_db!();
+    // The test's daemon does not answer `shutdown`.
+    let app = start(db, None, |t| t.shutdown_wait = Duration::from_millis(200)).await;
+    let (user, token) = app.user();
+    let (other, other_token) = app.user();
+    put_secret(
+        &app,
+        &token,
+        "API_KEY",
+        &format!("val-{}", Uuid::new_v4().simple()),
+    )
+    .await;
+    let running = app.thread_with_repo(&token).await;
+    let cold = app.thread(&token).await;
+    let others = app.thread(&other_token).await;
+    let (mut daemon, _) = app.running_daemon(&token, running).await;
+    let generation = app.core.store.thread(running).await.unwrap().unwrap().generation;
+    let mut socket = ClientConn::open(&app, &token).await;
+    app.objects
+        .insert(&format!("capsules/{user}/{cold}/blobs/b1"), "y");
+    app.objects.insert(&format!("artifacts/{user}/{running}/a1"), "x");
+    let before = rows_of(&app, other).await;
+
+    sqlx::query("DELETE FROM auth.users WHERE id = $1")
+        .bind(user)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+
+    // At once: the deletion is recorded, and every thread is kept,
+    // `deleting`, with a new generation and its `thread.state` event.
+    assert_eq!(
+        completed(&app, user).await,
+        Some(None),
+        "the deletion is recorded"
+    );
+    for thread in [running, cold] {
+        let t = app
+            .core
+            .store
+            .thread(thread)
+            .await
+            .unwrap()
+            .expect("the thread is kept for the reaper");
+        assert_eq!(t.state, "deleting");
+        let (seq, kind, data): (i64, String, Value) = sqlx::query_as(
+            "SELECT seq, type, data FROM events WHERE thread_id = $1 ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(thread)
+        .fetch_one(&app.db.pool)
+        .await
+        .unwrap();
+        assert_eq!(seq, t.last_seq);
+        assert_eq!(kind, "thread.state");
+        assert_eq!(data, json!({ "state": "deleting", "reason": "deleted" }));
+    }
+    let moved = app.core.store.thread(running).await.unwrap().unwrap();
+    assert!(
+        moved.generation > generation,
+        "no daemon token of the old generation is accepted"
+    );
+    // The user's token is refused from now on, and their socket closed.
+    let (s, body) = app.get(&token, "/v1/me").await;
+    assert_eq!(s, 409, "{body}");
+
+    tick_until_done(&app, user).await;
+    assert_eq!(socket.closed().await, close::ACCOUNT_DELETING);
+    let _ = daemon.closed().await;
+    assert_eq!(rows_of(&app, user).await, vec![], "no row of theirs");
+    for thread in [running, cold] {
+        assert!(app.core.store.thread(thread).await.unwrap().is_none());
+    }
+    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE user_id = $1")
+        .bind(user)
+        .fetch_one(&app.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(events, 0);
+    assert!(app.objects.keys().iter().all(|k| !k.contains(&user.to_string())));
+    let live = app.provider.with(|s| s.live.len());
+    assert_eq!(live, 0, "no machine");
+    // The other user was not touched.
+    assert_eq!(rows_of(&app, other).await, before);
+    assert_eq!(app.state(others).await, "cold");
+    assert_eq!(app.get(&other_token, "/v1/me").await.0, 200);
 }
 
 /// Every step stopped short (the service went away, or a step failed) is
@@ -590,7 +684,7 @@ async fn over_the_limit_is_429_with_retry_after_and_admitted_after_that_long() {
     // Not limited this way: the health check and the cron routes.
     for _ in 0..5 {
         assert_eq!(app.get(&token, "/healthz").await.0, 200);
-        assert_eq!(app.cron("tick", Some(CRON_SECRET)).await.0, 200);
+        assert_eq!(app.cron("tick", Some(CRON_SECRET)).await.0, 202);
     }
     tokio::time::sleep(Duration::from_secs(wait)).await;
     assert_eq!(app.get(&token, "/v1/me").await.0, 200);

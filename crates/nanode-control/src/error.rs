@@ -44,6 +44,12 @@ impl ApiError {
         Self::new(ErrorCode::Unauthorized, "Missing, invalid or expired token.")
     }
 
+    /// 403 `not_allowed`: a valid token for a user the operator does not
+    /// let use the service.
+    pub fn not_allowed() -> Self {
+        Self::new(ErrorCode::NotAllowed, "This account may not use this service.")
+    }
+
     /// 409 `thread_deleting`.
     pub fn thread_deleting() -> Self {
         Self::new(ErrorCode::ThreadDeleting, "The thread is being deleted.")

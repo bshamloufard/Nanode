@@ -89,6 +89,9 @@ pub struct AuthConfig {
     pub audience: String,
     /// Legacy shared secret for HS256 projects (`SUPABASE_JWT_SECRET`).
     pub legacy_hs256_secret: Option<Secret>,
+    /// Who may use the service (`NANODE_ALLOWED_USERS`, required). A token
+    /// that verifies but names no one here is refused.
+    pub allowed_users: crate::auth::AllowedUsers,
 }
 
 /// Supabase Auth's admin API, used only to delete the sign-in user of an
@@ -228,8 +231,9 @@ pub struct Config {
     /// (`NANODE_TICK_INTERVAL_SECS`).
     pub tick_interval: Duration,
     /// The most sandboxes that may run at once across all users
-    /// (`NANODE_MAX_SANDBOXES`); 0 is no limit. For an account whose
-    /// provider pool is small.
+    /// (`NANODE_MAX_SANDBOXES`, default [`DEFAULT_MAX_SANDBOXES`]); 0 is no
+    /// limit. At the limit a thread waits for a slot (data-model.md, Thread
+    /// lifecycle).
     pub max_sandboxes: u32,
     /// A JSON file that overrides the built-in sandbox and storage rates
     /// (`NANODE_RATES_FILE`).
@@ -252,6 +256,12 @@ pub struct Config {
 }
 
 const DEFAULT_MODEL: &str = "claude-opus-5-5";
+
+/// `NANODE_MAX_SANDBOXES` when unset: a cap, so that a service nobody
+/// sized still cannot run an unbounded number of machines. The same as
+/// the largest `max_active_threads` a user may set by default, so one user
+/// at their own limit fits.
+pub const DEFAULT_MAX_SANDBOXES: u32 = 20;
 
 /// The `anthropic-beta` values the pinned harness sends
 /// (`docs/research/pi.md`).
@@ -438,6 +448,15 @@ impl Config {
                 jwks_url,
                 audience: opt("SUPABASE_JWT_AUDIENCE").unwrap_or_else(|| "authenticated".to_owned()),
                 legacy_hs256_secret: opt("SUPABASE_JWT_SECRET").map(Secret::new),
+                allowed_users: crate::auth::AllowedUsers::parse(&req("NANODE_ALLOWED_USERS")?).map_err(
+                    |why| match why {
+                        None => ConfigError::Missing("NANODE_ALLOWED_USERS"),
+                        Some(why) => ConfigError::Invalid {
+                            name: "NANODE_ALLOWED_USERS",
+                            why,
+                        },
+                    },
+                )?,
             },
             anthropic: AnthropicConfig {
                 base_url: url(
@@ -477,7 +496,8 @@ impl Config {
             max_active_threads_limit: u32::try_from(number("NANODE_MAX_ACTIVE_THREADS_LIMIT", 20)?)
                 .unwrap_or(20),
             tick_interval: Duration::from_secs(number("NANODE_TICK_INTERVAL_SECS", 10)?.max(1)),
-            max_sandboxes: u32::try_from(number("NANODE_MAX_SANDBOXES", 0)?).unwrap_or(u32::MAX),
+            max_sandboxes: u32::try_from(number("NANODE_MAX_SANDBOXES", DEFAULT_MAX_SANDBOXES.into())?)
+                .unwrap_or(u32::MAX),
             rates_path: opt("NANODE_RATES_FILE").map(Into::into),
             apns,
             secrets_keys: crate::secrets::KeyRing::from_settings(
@@ -506,6 +526,7 @@ impl Config {
                     "GITHUB_API_URL" => "http://127.0.0.1:1",
                     "GITHUB_GIT_URL" => "http://127.0.0.1:1",
                     "NANODE_ENV" => "test",
+                    "NANODE_ALLOWED_USERS" => "*",
                     _ => return None,
                 }
                 .to_owned(),
@@ -583,6 +604,7 @@ mod tests {
                 "NANODE_APP_LINK_URL" => Some(value.to_owned()),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
                 "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
                 _ => None,
             }
@@ -631,6 +653,55 @@ mod tests {
         assert!(c.token_signer().is_ok());
     }
 
+    /// H1: unset, the service caps its machines; 0 still says "no cap".
+    #[test]
+    fn the_machines_are_capped_unless_told_otherwise() {
+        let with = |cap: Option<&'static str>| {
+            move |name: &str| match name {
+                "NANODE_MAX_SANDBOXES" => cap.map(str::to_owned),
+                "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
+                "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                _ => None,
+            }
+        };
+        assert_eq!(Config::from_lookup(with(None)).unwrap().max_sandboxes, 20);
+        assert_eq!(Config::from_lookup(with(Some("0"))).unwrap().max_sandboxes, 0);
+        assert_eq!(Config::from_lookup(with(Some("3"))).unwrap().max_sandboxes, 3);
+    }
+
+    /// H1: the service does not start without the list.
+    #[test]
+    fn the_allowed_users_are_required() {
+        let with = |list: Option<&'static str>| {
+            move |name: &str| match name {
+                "NANODE_ALLOWED_USERS" => list.map(str::to_owned),
+                "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                _ => None,
+            }
+        };
+        for missing in [None, Some(""), Some(" , ")] {
+            assert_eq!(
+                Config::from_lookup(with(missing)).unwrap_err(),
+                ConfigError::Missing("NANODE_ALLOWED_USERS")
+            );
+        }
+        assert!(matches!(
+            Config::from_lookup(with(Some("*, a@example.test"))),
+            Err(ConfigError::Invalid {
+                name: "NANODE_ALLOWED_USERS",
+                ..
+            })
+        ));
+        assert_eq!(
+            Config::from_lookup(with(Some("*"))).unwrap().auth.allowed_users,
+            crate::auth::AllowedUsers::Anyone
+        );
+    }
+
     #[test]
     fn debug_shows_no_secret() {
         let shown = format!("{:?}", Config::for_tests());
@@ -649,6 +720,7 @@ mod tests {
             "DAEMON_TOKEN_SIGNING_KEY" => Some("short".to_owned()),
             "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
             "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+            "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
             _ => None,
         };
         assert!(matches!(
@@ -668,6 +740,7 @@ mod tests {
                 "PORT" => Some("0".to_owned()),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
                 "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
                 _ => None,
             }
@@ -725,6 +798,7 @@ mod tests {
                 "CRON_SHARED_SECRET" => secret.clone(),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
                 "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
                 _ => None,
             }
@@ -758,6 +832,7 @@ mod tests {
             "NANODE_SANDBOX_PROVIDER" => Some("local".to_owned()),
             "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
             "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+            "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
             "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
             _ => None,
         };
@@ -780,6 +855,7 @@ mod tests {
                 "APNS_TOPICS" => topics.map(str::to_owned),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
                 "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
                 _ => None,
             }
@@ -818,6 +894,7 @@ mod tests {
                 "PUBLIC_BASE_URL" => Some("http://127.0.0.1:1".to_owned()),
                 "SUPABASE_URL" => Some("http://127.0.0.1:2/".to_owned()),
                 "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
                 _ => None,
             }
@@ -851,6 +928,7 @@ mod tests {
                 "NANODE_LOCAL_AGENT_USER" => agent_user.map(str::to_owned),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
                 "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
                 _ => None,
             }

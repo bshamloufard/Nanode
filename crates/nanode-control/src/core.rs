@@ -45,7 +45,9 @@ pub struct Tunables {
     pub client_queue: usize,
     /// How often coalesced deltas are forwarded (about 50 ms).
     pub delta_flush_interval: Duration,
-    /// Fresh proxy and git tokens are sent this long after the last ones.
+    /// Fresh proxy and git tokens are sent this long after the last ones:
+    /// when a third of their 15 minutes is left (daemon-protocol.md), so
+    /// 10 minutes.
     pub token_refresh_interval: Duration,
     /// How long `turn.completed` waits for model calls in flight (5 s).
     pub usage_wait: Duration,
@@ -150,6 +152,12 @@ pub struct Tunables {
     /// The most addresses with a bucket of their own; past it, new
     /// addresses share one (`rate::Buckets::admit`) (100 000).
     pub address_buckets_max: usize,
+    /// How long after the start the service's own timer runs the first
+    /// sweep (data-model.md, The reaper: shortly after start) (1 minute).
+    pub sweep_first_after: Duration,
+    /// How often the service's own timer runs the sweep after that
+    /// (hourly).
+    pub sweep_interval: Duration,
 }
 
 impl Default for Tunables {
@@ -166,7 +174,7 @@ impl Default for Tunables {
             daemon_ping_interval: Duration::from_secs(15),
             client_queue: 4096,
             delta_flush_interval: Duration::from_millis(50),
-            token_refresh_interval: Duration::from_secs(45 * 60),
+            token_refresh_interval: Duration::from_secs(10 * 60),
             usage_wait: Duration::from_secs(5),
             turn_idle_limit: Duration::from_secs(15 * 60),
             abort_grace: Duration::from_secs(60),
@@ -210,6 +218,8 @@ impl Default for Tunables {
             address_requests_per_sec: 5,
             address_request_burst: 50,
             address_buckets_max: 100_000,
+            sweep_first_after: Duration::from_secs(60),
+            sweep_interval: Duration::from_secs(60 * 60),
         }
     }
 }
@@ -284,6 +294,8 @@ pub struct CoreInner {
     timer: tokio::sync::Notify,
     /// Queue starts asked for and not yet run, coalesced.
     pub(crate) promotions: crate::lifecycle::Promotions,
+    /// Held while a sweep runs: one at a time in this process.
+    pub(crate) sweeping: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::ops::Deref for Core {
@@ -353,6 +365,7 @@ impl Core {
             started_at: chrono::Utc::now(),
             timer: tokio::sync::Notify::new(),
             promotions: crate::lifecycle::Promotions::default(),
+            sweeping: Arc::default(),
         }))
     }
 

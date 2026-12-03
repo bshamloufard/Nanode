@@ -61,6 +61,12 @@ async fn run(core: Core, socket: WebSocket, token: Option<Secret>, device: Optio
     };
     let user = match user {
         Ok(user) => user,
+        // Before `ensure_user`: nothing is stored for them.
+        Err(crate::auth::AuthError::NotAllowed) => {
+            tracing::info!("client socket refused: user not allowed");
+            close_now(socket, close::NOT_ALLOWED, "not allowed").await;
+            return;
+        }
         Err(e) => {
             tracing::info!(error = %e, "client socket refused");
             close_now(socket, close::UNAUTHORIZED, "unauthorized").await;
@@ -358,6 +364,7 @@ impl Conn {
                         expires_at: user.expires_at,
                     }));
                 }
+                Err(crate::auth::AuthError::NotAllowed) => return Err(close::NOT_ALLOWED),
                 _ => return Err(close::UNAUTHORIZED),
             },
             ClientOp::Ping(p) => self.sink.send(&ServerMsg::Pong(p)),

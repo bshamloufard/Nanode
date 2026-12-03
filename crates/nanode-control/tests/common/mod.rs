@@ -89,6 +89,12 @@ pub struct TestDb {
 
 impl TestDb {
     pub async fn new() -> Option<Self> {
+        Self::new_after("").await
+    }
+
+    /// [`TestDb::new`], running `prelude` in the fresh database after the
+    /// local auth schema (so its roles exist) and before the migrations.
+    pub async fn new_after(prelude: &str) -> Option<Self> {
         let admin_url = std::env::var("NANODE_TEST_DATABASE_URL").ok()?;
         let name = format!("nanode_t_{}", Uuid::new_v4().simple());
         let admin = PgPoolOptions::new()
@@ -110,6 +116,12 @@ impl TestDb {
             .expect("connect to test database");
         let store = Store::new(pool.clone());
         store.apply_local_auth().await.expect("local auth schema");
+        if !prelude.is_empty() {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(prelude.to_owned()))
+                .execute(&pool)
+                .await
+                .expect("prelude");
+        }
         store.migrate().await.expect("migrations");
         Some(Self {
             pool,
@@ -240,6 +252,22 @@ impl Jwks {
 
     pub fn token(&self, user: Uuid) -> String {
         self.token_for(user, 3600)
+    }
+
+    /// An access token for `user`, valid for an hour, with `extra` claims
+    /// added (`email`, `is_anonymous`).
+    pub fn token_with(&self, user: Uuid, extra: Value) -> String {
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = Some(self.kid.clone());
+        let now = Utc::now().timestamp();
+        let mut claims = json!({
+            "sub": user.to_string(), "exp": now + 3600, "iat": now,
+            "iss": self.issuer, "aud": "authenticated", "role": "authenticated",
+        });
+        if let (Some(c), Some(extra)) = (claims.as_object_mut(), extra.as_object()) {
+            c.extend(extra.clone());
+        }
+        jsonwebtoken::encode(&header, &claims, &self.key).expect("sign")
     }
 }
 
@@ -1011,6 +1039,9 @@ pub fn fast_tunables() -> Tunables {
         user_request_burst: 100_000,
         address_requests_per_sec: 100_000,
         address_request_burst: 100_000,
+        // Like the reaper's timer (`tick_interval`), the sweep's runs only
+        // where a test sets it.
+        sweep_first_after: Duration::from_secs(3600),
         ..Tunables::default()
     }
 }
