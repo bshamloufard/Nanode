@@ -1,0 +1,12 @@
+/target
+**/node_modules
+**/dist
+.env
+.env.*
+!.env.example
+*.pem
+*.p8
+*.key
+.DS_Store
+/.nanode-dev
+/tmp
