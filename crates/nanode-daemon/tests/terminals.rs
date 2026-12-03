@@ -1,17 +1,17 @@
 //! Terminals and the shared shell (`docs/specs/p6-terminals.md`): the real
 //! `nanoded` against the in-test control plane, and, for the shared shell,
 //! the real Pi (skipped with a message when `harness/node_modules` is
-//! absent). Run as root, a terminal's shell runs as `nobody`; the tests
-//! through Pi run the agent as the test's own user, as the other Pi tests
-//! do.
+//! absent). Run as root, the agent, and so every shell, runs as `nobody`
+//! (skipped with a message when there is none): no shell here runs as
+//! root.
 
 mod common;
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::{Cp, ROOT_AGENT, Reply, Sandbox, Setup, unique};
+use common::{Cp, Reply, Sandbox, Setup, unique};
 use nanode_proto::MessageMode;
 use nanode_proto::daemon::{ControlCall, DaemonEvent, HarnessStatus, Shutdown, TermDetach, TermResize};
 use nix::sys::signal::{Signal, kill};
@@ -19,11 +19,19 @@ use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
+/// Pi and the agent user's settings, or a skip.
 macro_rules! pi_or_skip {
     ($name:expr) => {
-        match common::pi($name) {
-            Some(pi) => pi,
-            None => return,
+        match (common::pi($name), agent_user()) {
+            (Some(pi), Some(env)) => (pi, env),
+            (Some(_), None) => {
+                eprintln!(
+                    "SKIPPED {}: the tests run as root and there is no user nobody",
+                    $name
+                );
+                return;
+            }
+            (None, _) => return,
         }
     };
 }
@@ -299,6 +307,24 @@ async fn a_reconnect_keeps_the_terminal_and_its_scrollback() {
     assert!(events_of(cp, "terminal.closed").is_empty());
 }
 
+/// The number a shell loop keeps writing to `path` with `echo $i >`; 0
+/// before the first. The file is empty for a moment while it is
+/// rewritten, so that is read again.
+fn count_in(path: &Path) -> u64 {
+    for _ in 0..1000 {
+        match std::fs::read_to_string(path) {
+            Err(_) => return 0,
+            Ok(text) => {
+                if let Ok(n) = text.trim().parse() {
+                    return n;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("{} never held a number", path.display());
+}
+
 /// The daemon's resident memory, in KiB.
 fn rss_kib(pid: i32) -> u64 {
     std::fs::read_to_string(format!("/proc/{pid}/status"))
@@ -330,12 +356,7 @@ async fn a_slow_reader_bounds_what_the_daemon_holds_and_reading_resumes() {
             count.display()
         ),
     );
-    let read_count = || {
-        std::fs::read_to_string(&count)
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0)
-    };
+    let read_count = || count_in(&count);
     cp.wait("the loop to print", |_| (read_count() > 100).then_some(()))
         .await;
     let baseline = rss_kib(m.daemon.pid);
@@ -509,8 +530,9 @@ async fn a_restarted_daemon_ends_what_the_last_ones_terminals_left() {
         (running("sleep 4170011").is_empty() && running("sleep 4170012").is_empty()).then_some(())
     })
     .await;
-    let status = m.cp.wait_status(|_| true).await;
-    assert!(status.terminals.is_empty(), "no terminal survives a restart");
+    // No terminal survives a restart: the first daemon's statuses all
+    // listed one.
+    m.cp.wait_status(|s| s.terminals.is_empty()).await;
     let next = m.cp.term_open(None, 80, 24).await.expect("term.open");
     assert_eq!(
         next.terminal_id, "u2",
@@ -552,8 +574,8 @@ async fn agent_runs(cp: &Cp, seq: i64, text: &str) -> Value {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_agents_command_runs_in_the_agent_terminal_where_the_user_sees_it() {
-    let pi = pi_or_skip!("the_agents_command_runs_in_the_agent_terminal_where_the_user_sees_it");
-    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
+    let (pi, env) = pi_or_skip!("the_agents_command_runs_in_the_agent_terminal_where_the_user_sees_it");
+    let s = Setup::start(pi, false, &env).await;
     let attach = s.cp.term_open(Some("agent"), 120, 40).await.expect("agent");
     assert!(attach.created);
     let opened = s.cp.wait_event("terminal.opened", |_| true).await;
@@ -625,8 +647,8 @@ async fn the_agents_command_runs_in_the_agent_terminal_where_the_user_sees_it() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_shell_is_kept_between_commands_and_shared_with_the_user() {
-    let pi = pi_or_skip!("the_shell_is_kept_between_commands_and_shared_with_the_user");
-    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
+    let (pi, env) = pi_or_skip!("the_shell_is_kept_between_commands_and_shared_with_the_user");
+    let s = Setup::start(pi, false, &env).await;
     let dir = s.sb.tmp.path().join("elsewhere");
     std::fs::create_dir(&dir).expect("dir");
     let item = agent_runs(
@@ -655,8 +677,8 @@ async fn the_shell_is_kept_between_commands_and_shared_with_the_user() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn abort_and_the_timeout_stop_a_command_and_the_shell_carries_on() {
-    let pi = pi_or_skip!("abort_and_the_timeout_stop_a_command_and_the_shell_carries_on");
-    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
+    let (pi, env) = pi_or_skip!("abort_and_the_timeout_stop_a_command_and_the_shell_carries_on");
+    let s = Setup::start(pi, false, &env).await;
     s.cp.input(1, MessageMode::Queue, "BASH:sleep 4170021; echo not-reached");
     let turn =
         s.cp.wait_event("turn.started", |_| true)
@@ -705,8 +727,9 @@ async fn abort_and_the_timeout_stop_a_command_and_the_shell_carries_on() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_busy_terminal_fails_the_command_and_a_dead_shell_is_replaced() {
-    let pi = pi_or_skip!("a_busy_terminal_fails_the_command_and_a_dead_shell_is_replaced");
-    let s = Setup::start(pi, false, &[ROOT_AGENT, ("NANODE_TEST_TERM_BUSY_MS", "1500")]).await;
+    let (pi, mut env) = pi_or_skip!("a_busy_terminal_fails_the_command_and_a_dead_shell_is_replaced");
+    env.push(("NANODE_TEST_TERM_BUSY_MS", "1500"));
+    let s = Setup::start(pi, false, &env).await;
     let attach = s.cp.term_open(Some("agent"), 80, 24).await.expect("agent");
     // The user runs a program in the agent's terminal.
     type_line(&s.cp, attach.number, "sleep 4170031");
@@ -744,4 +767,153 @@ async fn a_busy_terminal_fails_the_command_and_a_dead_shell_is_replaced() {
     assert!(text.starts_with("alive-5\n"), "{text}");
     assert!(text.contains("shell was started again"), "{text}");
     assert_eq!(events_of(&s.cp, "terminal.opened").len(), 2);
+}
+
+// ---- The local provider -----------------------------------------------------
+
+/// Kills, when dropped, every process that names `root` in its environment
+/// and the machines' groups and sessions, so a failing test leaves nothing
+/// running.
+struct KillMachines(PathBuf);
+
+impl Drop for KillMachines {
+    fn drop(&mut self) {
+        let needle = self.0.to_string_lossy().into_owned();
+        for (pid, ..) in common::processes() {
+            let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+            if String::from_utf8_lossy(&environ).contains(&needle) {
+                let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+            }
+        }
+        for entry in std::fs::read_dir(&self.0).into_iter().flatten().flatten() {
+            let Ok(bytes) = std::fs::read(entry.path().join("meta.json")) else {
+                continue;
+            };
+            let Ok(meta) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            if let Some(pgid) = meta["pgid"].as_i64().and_then(|p| i32::try_from(p).ok()) {
+                let _ = nix::sys::signal::killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+            }
+            let sids: Vec<i32> = meta["sessions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s["sid"].as_i64().and_then(|p| i32::try_from(p).ok()))
+                .collect();
+            common::kill_sessions(&sids);
+        }
+    }
+}
+
+/// The state letters of the processes whose command line holds `needle`.
+fn states(needle: &str) -> Vec<char> {
+    running(needle)
+        .into_iter()
+        .filter_map(|pid| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            stat[stat.rfind(')')? + 2..].chars().next()
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_local_provider_freezes_resumes_and_ends_a_terminals_child() {
+    use nanode_sandbox::local::{LocalConfig, LocalProvider, SIZE};
+    use nanode_sandbox::{BootFile, PauseKind, ResumeOutcome, SandboxProvider, SandboxSpec};
+    let name = "the_local_provider_freezes_resumes_and_ends_a_terminals_child";
+    let user = if nix::unistd::Uid::effective().is_root() {
+        match nix::unistd::User::from_name("nobody") {
+            Ok(Some(user)) => Some(user),
+            _ => {
+                eprintln!("SKIPPED {name}: the tests run as root and there is no user nobody");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let tmp = tempfile::tempdir().expect("temporary directory");
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).expect("mode");
+    let root = tmp.path().join("machines");
+    let _guard = KillMachines(root.clone());
+    let shared = tmp.path().join("shared");
+    std::fs::create_dir(&shared).expect("shared");
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).expect("mode");
+    let git_root = tmp.path().join("git");
+    std::fs::create_dir(&git_root).expect("git");
+    let cp = Cp::start(&git_root).await;
+
+    let mut config = LocalConfig::new(&root, env!("CARGO_BIN_EXE_nanoded"));
+    config.agent_user = user.as_ref().map(|u| u.name.clone());
+    config.daemon_env = vec![("NANODE_PI_BIN".to_owned(), "/nonexistent/pi".to_owned())];
+    let provider = LocalProvider::new(config);
+    let thread = cp.thread_id();
+    let key = nanode_sandbox::sandbox_key(thread, 1);
+    let spec = SandboxSpec {
+        labels: nanode_sandbox::standard_labels(thread, 1, &key, "test"),
+        key,
+        image: "local".to_owned(),
+        size: SIZE.to_owned(),
+        region: None,
+    };
+    let machine = provider.create(&spec).await.expect("create");
+    // With no harness there is no set-up to give the workspace to the
+    // agent: given here, with a way to it.
+    if let Some(user) = &user {
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o711)).expect("mode");
+        let workspace = root.join(&machine.id).join("workspace");
+        std::os::unix::fs::chown(&workspace, Some(user.uid.as_raw()), Some(user.gid.as_raw()))
+            .expect("chown");
+    }
+    let boot = BootFile {
+        control_url: url::Url::parse(&cp.url()).expect("url"),
+        boot_token: "tok-boot-1".to_owned(),
+        thread_id: thread,
+    };
+    provider
+        .start_daemon(&machine, &boot)
+        .await
+        .expect("start_daemon");
+    cp.wait_status(|s| s.harness == HarnessStatus::Unavailable).await;
+
+    // A terminal, and a child of its shell that counts.
+    let t = cp.term_open(None, 80, 24).await.expect("term.open");
+    let count = shared.join("count");
+    type_line(
+        &cp,
+        t.number,
+        &format!(
+            "sh -c 'i=0; while :; do i=$((i+1)); echo $i > {}; sleep 0.05; done' &",
+            count.display()
+        ),
+    );
+    let read_count = || count_in(&count);
+    cp.wait("the child to count", |_| (read_count() > 3).then_some(()))
+        .await;
+
+    assert_eq!(provider.pause(&machine).await.expect("pause"), PauseKind::Memory);
+    // The child's command line names this test's own file.
+    let child = count.display().to_string();
+    let paused = states(&child);
+    assert!(
+        !paused.is_empty() && paused.iter().all(|s| *s == 'T'),
+        "{paused:?}"
+    );
+    let frozen = read_count();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(read_count(), frozen, "the child counted while paused");
+
+    assert_eq!(
+        provider.resume(&machine, &boot).await.expect("resume"),
+        ResumeOutcome::Memory
+    );
+    cp.wait("the child to count again", |_| {
+        (read_count() > frozen + 3).then_some(())
+    })
+    .await;
+
+    provider.destroy(&machine).await.expect("destroy");
+    assert!(running(&child).is_empty(), "the child is left");
+    assert!(!root.join(&machine.id).exists());
 }
