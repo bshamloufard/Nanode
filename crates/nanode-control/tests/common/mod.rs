@@ -1775,6 +1775,15 @@ impl CapturedLog {
         let bytes = self.0.lock().unwrap();
         String::from_utf8_lossy(&bytes).contains(needle)
     }
+
+    /// How many logged lines hold every one of `needles`.
+    pub fn lines_with(&self, needles: &[&str]) -> usize {
+        let bytes = self.0.lock().unwrap();
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter(|l| needles.iter().all(|n| l.contains(n)))
+            .count()
+    }
 }
 
 struct LogWriter(Arc<Mutex<Vec<u8>>>);

@@ -114,8 +114,9 @@ pub struct Tunables {
     pub desktop_timeout: Duration,
     /// Live-view requests one user may make a minute (6).
     pub live_view_requests_per_minute: usize,
-    /// How long `term.open` waits for the thread to be `active` with its
-    /// daemon connected (90 seconds).
+    /// The one limit on a `term.open`, from the request to the daemon's
+    /// answer: waking the thread, its daemon connecting, and the answer
+    /// (90 seconds).
     pub terminal_open_wait: Duration,
     /// How long `fs.read` and `git.diff` are waited for (10 seconds).
     pub workspace_timeout: Duration,
@@ -398,6 +399,8 @@ impl Core {
     pub fn publish(&self, thread_id: Uuid, committed: &Committed) {
         self.hub.publish(thread_id, &committed.events);
         if let Some(thread) = &committed.thread {
+            // A terminal opening may be waiting for this thread.
+            self.terminals.thread_changed();
             // A live view lives only while the thread is `active`.
             if thread.state() != nanode_proto::common::ThreadState::Active {
                 self.revoke_live_views(thread_id, "thread not active");
