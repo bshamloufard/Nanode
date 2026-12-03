@@ -57,6 +57,17 @@ async fn request_timeout(
     }
 }
 
+/// Start the reaper timer again on any request (it stops when the service
+/// is idle).
+async fn poke_timer(
+    State(core): State<Core>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    core.poke();
+    next.run(req).await
+}
+
 /// What [`build`] takes besides the configuration. Every field has a
 /// default that builds the production service from `Config`.
 #[derive(Default)]
@@ -173,6 +184,16 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         Some(p) => p,
         None => configured_provider(&config)?,
     };
+    let sizes = &provider.provider.capabilities().sizes;
+    if !sizes.iter().any(|s| s.name == config.sandbox_size) {
+        let known: Vec<&str> = sizes.iter().map(|s| s.name.as_str()).collect();
+        anyhow::bail!(
+            "NANODE_SANDBOX_SIZE is {:?}, which the {} provider does not have; it has: {}",
+            config.sandbox_size,
+            provider.name,
+            known.join(", ")
+        );
+    }
     let github: Arc<dyn GitHubApi> = match deps.github {
         Some(g) => g,
         None => Arc::new(
@@ -236,7 +257,8 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
             http,
         }))
         .fallback(crate::api::not_found)
-        .method_not_allowed_fallback(crate::api::not_found);
+        .method_not_allowed_fallback(crate::api::not_found)
+        .layer(axum::middleware::from_fn_with_state(core.clone(), poke_timer));
     let background = core.spawn_background();
     Ok(Service {
         router,

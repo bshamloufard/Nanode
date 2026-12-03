@@ -5,7 +5,7 @@
 //! replaces the older (4409). Events are taken one at a time, in `n` order,
 //! and acknowledged after they commit; requests run beside them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,9 +17,9 @@ use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use nanode_proto::common::{ApprovalKind, ArtifactKind, ErrorInfo, ThreadState, is_valid_opaque_id};
 use nanode_proto::daemon::{
-    Abort, ApprovalRequestResult, ApprovalResolution, ArtifactLinkResult, ControlToDaemon, DaemonCall,
-    DaemonConfig, DaemonEvent, DaemonRequest, DaemonToControl, EventAck, HarnessStatus, Hello, Input,
-    InputKind, PrOpenResult, Response, Status, Tokens, Welcome, close,
+    Abort, ApprovalRequestResult, ApprovalResolution, ArtifactLinkResult, ControlRequest, ControlToDaemon,
+    DaemonCall, DaemonConfig, DaemonEvent, DaemonRequest, DaemonToControl, EventAck, HarnessStatus, Hello,
+    Input, InputKind, PrOpenResult, Response, RestoreDone, StartKind, Status, Tokens, Welcome, close,
 };
 use nanode_proto::events::{DaemonEventVerdict, check_daemon_event};
 use nanode_proto::events::{PushDefaultBranchDetails, TriggerReceived, TriggerSource};
@@ -28,6 +28,7 @@ use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use crate::capsule::{CapsuleError, CapsuleThread};
 use crate::core::Core;
 use crate::hub::{DaemonCmd, DaemonLink, next_id};
 use crate::seams::{GitHubError, NewPullRequest, RepoName};
@@ -233,6 +234,11 @@ async fn run(core: Core, mut socket: WebSocket, token: Option<Secret>) {
         last_activity: None,
         last_mark: None,
         active: thread.state() == ThreadState::Active,
+        hold: false,
+        restoring: false,
+        harness_running: false,
+        pending: HashMap::new(),
+        next_request: 0,
     };
     if let Some(old) = core.hub.register_daemon(
         thread.id,
@@ -292,6 +298,17 @@ struct Session {
     last_activity: Option<chrono::DateTime<Utc>>,
     last_mark: Option<i64>,
     active: bool,
+    /// Inputs are held back: the thread is pausing, or a restore is under
+    /// way.
+    hold: bool,
+    /// The `welcome` carried a restore (or one is pending), and
+    /// `restore.done` has not come.
+    restoring: bool,
+    /// The last `status` said the harness runs.
+    harness_running: bool,
+    /// Control-plane requests waiting for their `res`.
+    pending: HashMap<u64, tokio::sync::oneshot::Sender<Response>>,
+    next_request: u64,
 }
 
 type Sink = futures_util::stream::SplitSink<WebSocket, Message>;
@@ -336,14 +353,10 @@ impl Session {
     ) -> Result<(), Close> {
         let welcome = self.welcome(hello).await?;
         send(sink, &ControlToDaemon::Welcome(welcome)).await?;
-        // Every input above the daemon's mark, once per connection.
-        for event in self
-            .core
-            .store
-            .inputs_after(self.thread_id, hello.last_input_seq)
-            .await?
-        {
-            self.send_input(sink, &event).await?;
+        // Every input above the daemon's mark, once per connection; after a
+        // restore, above the restored mark.
+        if !self.hold {
+            self.send_inputs(sink).await?;
         }
         self.after_welcome().await?;
 
@@ -441,6 +454,8 @@ impl Session {
         if thread.generation != self.generation || !thread.state().admits_daemon() {
             return Err(Close(close::STALE_GENERATION, "stale generation"));
         }
+        let restore = self.restore_for(&thread, hello).await?;
+        self.hold = self.restoring || thread.state() == ThreadState::Pausing;
         self.acked = thread.acked_event_n;
         let closed_turn_id = match hello.turn_id {
             Some(turn)
@@ -495,9 +510,136 @@ impl Session {
                 git_user: core.tunables.git_user.clone(),
                 git_proxy_url: core.config.git_proxy_url(),
             },
-            // Seat (phase 3): the capsule to restore.
-            restore: None,
+            restore,
         })
+    }
+
+    /// The capsule to restore, when the thread is `waking` with a restore
+    /// pending. A daemon process reconnecting in the middle of it
+    /// (`start: resumed`) carries on with the restore it has; a fresh or
+    /// restarted one gets the plan.
+    async fn restore_for(
+        &mut self,
+        thread: &ThreadRow,
+        hello: &Hello,
+    ) -> Result<Option<nanode_proto::daemon::Restore>, Close> {
+        let Some(n) = thread.restore_n.filter(|_| thread.state() == ThreadState::Waking) else {
+            return Ok(None);
+        };
+        self.restoring = true;
+        if hello.start == StartKind::Resumed {
+            return Ok(None);
+        }
+        let ct = CapsuleThread {
+            thread_id: self.thread_id,
+            user_id: self.user_id,
+        };
+        match self.core.capsules.restore_plan(ct, Some(n)).await {
+            Ok(plan) => {
+                self.core
+                    .store
+                    .set_restore_fallback(self.thread_id, self.generation, plan.fallback_n)
+                    .await?;
+                Ok(Some(plan.restore))
+            }
+            Err(CapsuleError::NoCapsule) => {
+                tracing::warn!(thread_id = %self.thread_id, n, "no capsule to restore; starting fresh");
+                self.core
+                    .store
+                    .drop_restore(self.thread_id, self.generation)
+                    .await?;
+                self.restoring = false;
+                Ok(None)
+            }
+            Err(e) => {
+                tracing::warn!(thread_id = %self.thread_id, error = %e, "restore plan unavailable");
+                Err(Close(1011, "restore plan unavailable"))
+            }
+        }
+    }
+
+    /// Send every input above what this connection sent (the daemon's mark
+    /// to begin with).
+    async fn send_inputs(&mut self, sink: &mut Sink) -> Result<(), Close> {
+        for event in self
+            .core
+            .store
+            .inputs_after(self.thread_id, self.last_input_sent)
+            .await?
+        {
+            self.send_input(sink, &event).await?;
+        }
+        Ok(())
+    }
+
+    /// Stop holding inputs back: send them, and make the thread `active`
+    /// if the harness runs.
+    async fn release(&mut self, sink: &mut Sink) -> Result<(), Close> {
+        self.hold = false;
+        self.active = false;
+        self.send_inputs(sink).await?;
+        if self.harness_running {
+            self.activate().await?;
+        }
+        Ok(())
+    }
+
+    /// `waking -> active` for this connection's generation. A thread woken
+    /// to write a capsule starts pausing at once.
+    async fn activate(&mut self) -> Result<(), Close> {
+        let core = self.core.clone();
+        let (thread_id, generation) = (self.thread_id, self.generation);
+        let activated = core
+            .commit(thread_id, move |store| async move {
+                let c = store.activate(thread_id, generation).await?;
+                Ok((c.clone(), c.unwrap_or_default()))
+            })
+            .await?;
+        self.active = true;
+        if let Some(c) = activated {
+            tracing::info!(%thread_id, "thread active");
+            if c.thread.and_then(|t| t.woken_for).as_deref() == Some("capsule_stale") {
+                core.pause_soon(thread_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// `restore.done`: on success the thread's mark is the restored one and
+    /// the held inputs above it go out; on failure the machine is replaced
+    /// by one restoring the older capsule, or the thread fails.
+    async fn on_restore_done(&mut self, sink: &mut Sink, done: RestoreDone) -> Result<(), Close> {
+        if !self.restoring {
+            tracing::debug!(thread_id = %self.thread_id, "restore.done with no restore pending");
+            return Ok(());
+        }
+        let core = self.core.clone();
+        let (thread_id, generation) = (self.thread_id, self.generation);
+        if !done.ok {
+            tracing::warn!(%thread_id, n = done.capsule_n, code = ?done.error.as_ref().map(|e| e.code.as_str()), "restore failed");
+            self.restoring = false;
+            tokio::spawn(async move {
+                if let Err(e) = core.restore_failed(thread_id, generation).await {
+                    tracing::warn!(%thread_id, error = %e, "handling a failed restore failed");
+                }
+            });
+            return Ok(());
+        }
+        let mark = done.last_input_seq;
+        let restored = core
+            .commit(thread_id, move |store| async move {
+                let c = store.restore_done(thread_id, generation, &done).await?;
+                Ok((c.is_some(), c.unwrap_or_default()))
+            })
+            .await?;
+        if !restored {
+            return Err(Close(close::STALE_GENERATION, "stale generation"));
+        }
+        tracing::info!(%thread_id, mark, "capsule restored");
+        self.restoring = false;
+        self.last_input_sent = mark;
+        self.last_mark = Some(mark);
+        self.release(sink).await
     }
 
     /// Open items for repair deltas, and the recovery trigger once per
@@ -556,7 +698,20 @@ impl Session {
 
     async fn on_cmd(&mut self, sink: &mut Sink, cmd: DaemonCmd) -> Result<(), Close> {
         match cmd {
+            DaemonCmd::Input(_) if self.hold => Ok(()),
             DaemonCmd::Input(event) => self.send_input(sink, &event).await,
+            DaemonCmd::HoldInputs => {
+                self.hold = true;
+                Ok(())
+            }
+            DaemonCmd::ReleaseInputs if self.restoring => Ok(()),
+            DaemonCmd::ReleaseInputs => self.release(sink).await,
+            DaemonCmd::Request { call, reply } => {
+                self.next_request += 1;
+                let id = self.next_request;
+                self.pending.insert(id, reply);
+                send(sink, &ControlToDaemon::Req(ControlRequest { id, call })).await
+            }
             DaemonCmd::Abort(abort) => send(sink, &ControlToDaemon::Abort(abort)).await,
             DaemonCmd::Approval(r) => send(sink, &ControlToDaemon::ApprovalResolved(r)).await,
             DaemonCmd::Tokens(t) => send(sink, &ControlToDaemon::Token(t)).await,
@@ -612,17 +767,17 @@ impl Session {
                 self.touch_activity().await
             }
             DaemonToControl::Status(status) => self.on_status(status).await,
-            DaemonToControl::RestoreDone(_) => {
-                // Seat (phase 3): restores. None is asked for in phase 1.
-                Ok(())
-            }
+            DaemonToControl::RestoreDone(done) => self.on_restore_done(sink, done).await,
             DaemonToControl::Req(req) => {
                 self.on_request(req, res_tx.clone());
                 Ok(())
             }
-            DaemonToControl::Res(_) => {
-                // Seat (phase 2/3): answers to control-plane requests
-                // (terminals, capsules). None are made in phase 1.
+            DaemonToControl::Res(res) => {
+                // Answers to the control plane's own requests; one nobody
+                // waits for any more is dropped.
+                if let Some(reply) = self.pending.remove(&res.id) {
+                    let _ = reply.send(res);
+                }
                 Ok(())
             }
             DaemonToControl::Unknown { tag, .. } => {
@@ -658,7 +813,8 @@ impl Session {
                 self.welcome_abort = false;
             }
         }
-        if self.last_mark != Some(status.last_input_seq) {
+        // During a restore the daemon's mark is not yet the restored one.
+        if !self.restoring && self.last_mark != Some(status.last_input_seq) {
             core.store
                 .set_delivered_input_seq(self.thread_id, self.generation, status.last_input_seq)
                 .await?;
@@ -674,15 +830,9 @@ impl Session {
             core.store.sandbox_seen(self.thread_id, self.generation).await?;
         }
         self.last_activity = Some(status.last_activity_at);
-        if !self.active && status.harness == HarnessStatus::Running {
-            let (thread_id, generation) = (self.thread_id, self.generation);
-            core.commit(thread_id, move |store| async move {
-                let c = store.activate(thread_id, generation).await?;
-                Ok(((), c.unwrap_or_default()))
-            })
-            .await?;
-            self.active = true;
-            tracing::info!(%thread_id, "thread active");
+        self.harness_running = status.harness == HarnessStatus::Running;
+        if !self.active && self.harness_running && !self.restoring && !self.hold {
+            self.activate().await?;
         }
         Ok(())
     }
@@ -942,7 +1092,9 @@ impl RequestCtx {
             DaemonCall::ArtifactLink(a) => self.artifact_link(&req.key, a).await,
             DaemonCall::ApprovalRequest(a) => self.approval_request(&req.key, a).await,
             DaemonCall::ApprovalCancel(a) => self.approval_cancel(&req.key, a.approval_id).await,
-            // Seat (phase 3): capsules and stored artifacts; secrets.
+            DaemonCall::CapsuleBegin(b) => self.capsule_begin(&req.key, b).await,
+            DaemonCall::CapsuleCommit(c) => self.capsule_commit(&req.key, c).await,
+            // Seat (phases 5, 6): stored artifacts; secrets.
             _ => {
                 return Response::failure(
                     id,
@@ -1176,6 +1328,71 @@ impl RequestCtx {
             debug_assert!(serde_json::from_value::<ApprovalRequestResult>(r.clone()).is_ok());
         }
         Ok(stored)
+    }
+
+    fn capsule_thread(&self) -> CapsuleThread {
+        CapsuleThread {
+            thread_id: self.thread_id,
+            user_id: self.user_id,
+        }
+    }
+
+    /// Store a success for the key.
+    async fn store_ok<T: serde::Serialize>(
+        &self,
+        key: &str,
+        method: &str,
+        result: &T,
+    ) -> StoreResult<StoredResponse> {
+        let result = serde_json::to_value(result).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        self.core
+            .store
+            .store_request(
+                self.thread_id,
+                key,
+                method,
+                StoredResponse::Ok { result: Some(result) },
+            )
+            .await
+    }
+
+    /// A capsule service failure: a refusal is stored for the key; storage
+    /// or database trouble (`unavailable`) is not, so a resend tries again.
+    async fn capsule_failure(&self, key: &str, method: &str, e: CapsuleError) -> StoreResult<StoredResponse> {
+        let code = ErrorCode::from(e.code());
+        match e {
+            CapsuleError::Storage(_) | CapsuleError::Store(_) => {
+                tracing::warn!(thread_id = %self.thread_id, %method, error = %e, "capsule service unavailable");
+                Ok(StoredResponse::Err {
+                    error: ErrorInfo::new(code, "Capsule storage is unavailable; try again later."),
+                })
+            }
+            other => self.refuse(key, method, code, other.to_string()).await,
+        }
+    }
+
+    async fn capsule_begin(
+        &self,
+        key: &str,
+        b: nanode_proto::daemon::CapsuleBegin,
+    ) -> StoreResult<StoredResponse> {
+        const METHOD: &str = "capsule.begin";
+        match self.core.capsules.begin(self.capsule_thread(), b).await {
+            Ok(result) => self.store_ok(key, METHOD, &result).await,
+            Err(e) => self.capsule_failure(key, METHOD, e).await,
+        }
+    }
+
+    async fn capsule_commit(
+        &self,
+        key: &str,
+        c: nanode_proto::daemon::CapsuleCommit,
+    ) -> StoreResult<StoredResponse> {
+        const METHOD: &str = "capsule.commit";
+        match crate::capsule::commit_and_publish(&self.core, self.capsule_thread(), c).await {
+            Ok(result) => self.store_ok(key, METHOD, &result).await,
+            Err(e) => self.capsule_failure(key, METHOD, e).await,
+        }
     }
 
     async fn approval_cancel(&self, key: &str, approval_id: Uuid) -> StoreResult<StoredResponse> {

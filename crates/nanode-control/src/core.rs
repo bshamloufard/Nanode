@@ -69,6 +69,22 @@ pub struct Tunables {
     pub git_user: GitUser,
     /// Capsule sizes and lifetimes.
     pub capsule: crate::capsule::CapsuleLimits,
+    /// How long a thread may stay `pausing` (10 minutes).
+    pub pausing_deadline: Duration,
+    /// How long a thread may stay `archiving` (30 minutes). Also how long
+    /// one pass of a deletion has before the reaper takes it on again.
+    pub archiving_deadline: Duration,
+    /// How long `capsule.write` may take (300 s).
+    pub capsule_write_timeout: Duration,
+    /// How long `shutdown` is waited for before a deleted thread's machine
+    /// is destroyed anyway.
+    pub shutdown_wait: Duration,
+    /// The least `idle_to_warm_secs` a user may set (60).
+    pub min_idle_to_warm_secs: u64,
+    /// The least `warm_to_cold_secs` a user may set (3600).
+    pub min_warm_to_cold_secs: u64,
+    /// How long a daemon request's stored answer is kept (24 hours).
+    pub daemon_request_ttl: Duration,
 }
 
 impl Default for Tunables {
@@ -98,6 +114,13 @@ impl Default for Tunables {
                 email: "agent@nanode.invalid".to_owned(),
             },
             capsule: crate::capsule::CapsuleLimits::default(),
+            pausing_deadline: Duration::from_secs(600),
+            archiving_deadline: Duration::from_secs(1800),
+            capsule_write_timeout: Duration::from_secs(nanode_proto::daemon::CAPSULE_WRITE_TIMEOUT_SECS),
+            shutdown_wait: Duration::from_secs(10),
+            min_idle_to_warm_secs: 60,
+            min_warm_to_cold_secs: 3600,
+            daemon_request_ttl: Duration::from_secs(24 * 60 * 60),
         }
     }
 }
@@ -155,6 +178,8 @@ pub struct CoreInner {
     /// a turn's silence from no earlier than this, so daemons get the full
     /// interval to reconnect after a restart.
     pub started_at: chrono::DateTime<chrono::Utc>,
+    /// Wakes the in-process reaper timer after it stopped for lack of work.
+    timer: tokio::sync::Notify,
 }
 
 impl std::ops::Deref for Core {
@@ -210,7 +235,19 @@ impl Core {
             seen_users: Mutex::new(std::collections::HashSet::new()),
             shutdown: tokio_util::sync::CancellationToken::new(),
             started_at: chrono::Utc::now(),
+            timer: tokio::sync::Notify::new(),
         }))
+    }
+
+    /// Start the in-process reaper timer again if it stopped (any request
+    /// or socket does this).
+    pub fn poke(&self) {
+        self.timer.notify_one();
+    }
+
+    /// Wait for [`Core::poke`].
+    pub(crate) async fn poked(&self) {
+        self.timer.notified().await;
     }
 
     fn thread_lock(&self, thread_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {

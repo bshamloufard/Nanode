@@ -1,12 +1,12 @@
-//! The HTTP API of phase 1 (client-protocol.md, HTTP API). Routes of later
-//! phases answer 404 `not_found` until they are written: deleting threads,
-//! artifacts, files, diff, desktop, account usage, devices, secrets,
-//! GitHub, and the cron endpoints (`/internal/cron/tick`, `…/sweep`).
+//! The HTTP API (client-protocol.md, HTTP API) and the reaper's cron
+//! endpoints (data-model.md, The reaper). Routes of later phases answer 404
+//! `not_found` until they are written: artifacts, files, diff, desktop,
+//! account usage, devices, secrets, GitHub.
 
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{FromRequest, FromRequestParts, Request, State};
-use axum::http::StatusCode;
 use axum::http::request::Parts;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -19,6 +19,7 @@ use nanode_proto::client::{
 use nanode_proto::common::{ThreadState, ThreadStateReason};
 use nanode_proto::text::cut_to_chars;
 use serde::de::DeserializeOwned;
+use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use crate::core::Core;
@@ -101,7 +102,10 @@ pub fn router() -> Router<Core> {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/threads", post(create_thread).get(list_threads))
-        .route("/v1/threads/{id}", get(get_thread).patch(patch_thread))
+        .route(
+            "/v1/threads/{id}",
+            get(get_thread).patch(patch_thread).delete(delete_thread),
+        )
         .route("/v1/threads/{id}/read", put(mark_read))
         .route("/v1/threads/{id}/events", get(events))
         .route("/v1/threads/{id}/messages", post(send_message))
@@ -111,10 +115,12 @@ pub fn router() -> Router<Core> {
         .route("/v1/me", get(me))
         .route("/v1/me/settings", axum::routing::patch(patch_settings))
         .route("/v1/models", get(models))
+        .route("/internal/cron/tick", post(cron_tick))
+        .route("/internal/cron/sweep", post(cron_sweep))
 }
 
 /// 404 `not_found` for any route not served, and for a method a route does
-/// not serve (later phases add `DELETE /v1/threads/{id}`).
+/// not serve.
 pub async fn not_found() -> ApiError {
     ApiError::route_not_found()
 }
@@ -279,6 +285,59 @@ async fn get_thread(State(core): State<Core>, User(user): User, P(id): P<Uuid>) 
     Ok(Json(visible_thread(&core, user, id).await?.to_api()))
 }
 
+/// `DELETE /v1/threads/{id}`: 202 once the thread is `deleting` (also when
+/// it already was); the reaper carries the deletion on. 404 once it is gone.
+async fn delete_thread(State(core): State<Core>, User(user): User, P(id): P<Uuid>) -> ApiResult<StatusCode> {
+    let thread = core
+        .store
+        .user_thread(user, id)
+        .await?
+        .ok_or_else(ApiError::thread_not_found)?;
+    if thread.state() != ThreadState::Deleting {
+        core.delete_thread(id).await?;
+    }
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// Whether two byte strings are equal, in time that does not depend on
+/// where they differ: their SHA-256 digests are compared whole.
+fn same_secret(given: &[u8], expected: &[u8]) -> bool {
+    let (a, b) = (Sha256::digest(given), Sha256::digest(expected));
+    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// The cron endpoints take `Authorization: Bearer <CRON_SHARED_SECRET>`.
+/// With no secret configured they refuse everything.
+fn cron_authorized(core: &Core, headers: &HeaderMap) -> ApiResult<()> {
+    let expected = core
+        .config
+        .cron_shared_secret
+        .as_ref()
+        .ok_or_else(ApiError::unauthorized)?;
+    let given = crate::auth::bearer(headers).ok_or_else(ApiError::unauthorized)?;
+    if same_secret(given.as_bytes(), expected.expose().as_bytes()) {
+        Ok(())
+    } else {
+        Err(ApiError::unauthorized())
+    }
+}
+
+/// `POST /internal/cron/tick`: one reaper pass.
+async fn cron_tick(State(core): State<Core>, headers: HeaderMap) -> ApiResult<Json<serde_json::Value>> {
+    cron_authorized(&core, &headers)?;
+    let due = core.tick().await?;
+    Ok(Json(serde_json::json!({ "due": due.due, "busy": due.busy })))
+}
+
+/// `POST /internal/cron/sweep`: the hourly sweep.
+async fn cron_sweep(
+    State(core): State<Core>,
+    headers: HeaderMap,
+) -> ApiResult<Json<crate::lifecycle::SweepReport>> {
+    cron_authorized(&core, &headers)?;
+    Ok(Json(core.sweep().await?))
+}
+
 async fn patch_thread(
     State(core): State<Core>,
     User(user): User,
@@ -334,6 +393,11 @@ impl RawEventsQuery {
         }
     }
 }
+
+/// The largest `idle_to_warm_secs` (client-protocol.md, settings).
+const MAX_IDLE_TO_WARM_SECS: u64 = 86_400;
+/// The largest `warm_to_cold_secs`.
+const MAX_WARM_TO_COLD_SECS: u64 = 2_592_000;
 
 /// The settings patch fields the protocol types as unsigned. A negative or
 /// too large integer there is `setting_out_of_range`, not a parse failure.
@@ -439,8 +503,29 @@ async fn patch_settings(
     Body(raw): Body<serde_json::Value>,
 ) -> ApiResult<Json<Settings>> {
     let patch = settings_patch(raw)?;
-    patch
-        .check_ranges(&limits(&core))
+    // The two intervals' lower bounds are tunables (tests shorten them); the
+    // rest is the contract's.
+    let within = |v: Option<u64>, lo: u64, hi: u64| v.is_none_or(|v| v >= lo && v <= hi);
+    let t = &core.tunables;
+    let mut rest = patch.clone();
+    rest.idle_to_warm_secs = None;
+    rest.warm_to_cold_secs = None;
+    let intervals_ok = within(
+        patch.idle_to_warm_secs,
+        t.min_idle_to_warm_secs,
+        MAX_IDLE_TO_WARM_SECS,
+    ) && within(
+        patch.warm_to_cold_secs,
+        t.min_warm_to_cold_secs,
+        MAX_WARM_TO_COLD_SECS,
+    );
+    if !intervals_ok {
+        return Err(ApiError::new(
+            ErrorCode::SettingOutOfRange,
+            "A setting is out of its range.",
+        ));
+    }
+    rest.check_ranges(&limits(&core))
         .map_err(|code| ApiError::new(code, "A setting is out of its range."))?;
     if let Some(model) = &patch.default_model
         && !core.config.anthropic.allowed_models.contains(model)

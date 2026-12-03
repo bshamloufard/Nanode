@@ -45,7 +45,10 @@ pub async fn writable_thread(core: &Core, user_id: Uuid, thread_id: Uuid) -> Api
 
 /// Wake the thread in the background if it is asleep and has inputs waiting.
 pub fn wake_if_asleep(core: &Core, thread: &ThreadRow, reason: ThreadStateReason) {
-    if matches!(thread.state(), ThreadState::Cold | ThreadState::Failed) {
+    if matches!(
+        thread.state(),
+        ThreadState::Cold | ThreadState::Warm | ThreadState::Failed
+    ) {
         core.wake_soon(thread.id, reason);
     }
 }
