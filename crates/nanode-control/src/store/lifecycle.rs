@@ -459,16 +459,6 @@ impl Store {
         Ok(Some(committed))
     }
 
-    /// The daemon completed a turn: resolve any approval of it still pending
-    /// as `cancelled` by `daemon` (the run that asked has ended).
-    pub async fn cancel_turn_approvals(&self, thread_id: Uuid, turn_id: Uuid) -> StoreResult<Committed> {
-        let mut tx = self.pool.begin().await?;
-        let mut committed = Committed::none();
-        cancel_turn(&mut tx, thread_id, turn_id, &ResolvedBy::Daemon, &mut committed).await?;
-        tx.commit().await?;
-        Ok(committed)
-    }
-
     /// Record a new daemon boot: `daemon_boot_id` and `acked_event_n = 0`.
     pub async fn set_daemon_boot(&self, thread_id: Uuid, boot_id: Uuid) -> StoreResult<()> {
         sqlx::query(

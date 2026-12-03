@@ -225,9 +225,24 @@ impl Store {
         }
         match append(&mut tx, thread_id, &event).await? {
             Some((stored, thread)) => {
-                tx.commit().await?;
                 let mut committed = Committed::none();
                 committed.push(stored, thread);
+                // A turn's pending approvals end with it, in the same
+                // transaction, so a resend never finds the turn closed and
+                // its approvals still open.
+                if event.event_type == "turn.completed"
+                    && let Some(turn) = event.turn_id
+                {
+                    super::approvals::cancel_turn(
+                        &mut tx,
+                        thread_id,
+                        turn,
+                        &nanode_proto::common::ResolvedBy::Daemon,
+                        &mut committed,
+                    )
+                    .await?;
+                }
+                tx.commit().await?;
                 Ok(DaemonAppend::Appended(committed))
             }
             None => {

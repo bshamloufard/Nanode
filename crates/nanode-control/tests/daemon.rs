@@ -625,6 +625,84 @@ async fn the_abort_clock_starts_when_the_abort_reaches_the_daemon() {
 }
 
 #[tokio::test]
+async fn turn_completed_and_the_cancel_of_its_approvals_commit_together() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, w) = app.running_daemon(&token, thread).await;
+    let input = app
+        .core
+        .store
+        .thread(thread)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_input_seq;
+    let turn = Uuid::new_v4();
+    d.event(turn_started(1, turn, &[input])).await.unwrap();
+    d.send_raw(
+        &json!({ "t": "req", "id": 1, "key": "ap-1", "method": "approval.request",
+            "params": { "kind": "other", "summary": "May I?", "details": {} } })
+        .to_string(),
+    )
+    .await;
+    d.until(|m| match m {
+        ControlToDaemon::Res(r) if r.id == 1 => Some(()),
+        _ => None,
+    })
+    .await;
+    let boot_id = app
+        .core
+        .store
+        .thread(thread)
+        .await
+        .unwrap()
+        .unwrap()
+        .daemon_boot_id
+        .unwrap();
+
+    // Resolving an approval fails while `fail_once` has a row.
+    for sql in [
+        "CREATE TABLE fail_once (x int)",
+        "CREATE FUNCTION fail_approval_update() RETURNS trigger AS $$
+         BEGIN IF EXISTS (SELECT 1 FROM fail_once) THEN RAISE EXCEPTION 'injected'; END IF;
+         RETURN NEW; END $$ LANGUAGE plpgsql",
+        "CREATE TRIGGER fail_approval BEFORE UPDATE ON approvals
+         FOR EACH ROW EXECUTE FUNCTION fail_approval_update()",
+        "INSERT INTO fail_once VALUES (1)",
+    ] {
+        sqlx::query(sql).execute(&app.db.pool).await.unwrap();
+    }
+    d.send(&turn_completed(2, turn)).await;
+    assert_eq!(d.closed().await, 1011);
+    sqlx::query("DELETE FROM fail_once")
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+
+    // The daemon resends; the turn ends and its approval is cancelled.
+    let mut d = DaemonConn::connect(&app, Some(w.session_token.expose()))
+        .await
+        .unwrap();
+    d.hello(hello(boot_id, input, 2, Some(turn))).await;
+    d.event(turn_completed(2, turn)).await.unwrap();
+    let decision: Option<String> = sqlx::query_scalar("SELECT decision FROM approvals WHERE thread_id = $1")
+        .bind(thread)
+        .fetch_one(&app.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(decision.as_deref(), Some("cancelled"));
+    let completed: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE thread_id = $1 AND type = 'turn.completed'")
+            .bind(thread)
+            .fetch_one(&app.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(completed, 1);
+}
+
+#[tokio::test]
 async fn pr_open_with_one_key_opens_one_pull_request() {
     let db = need_db!();
     let app = TestApp::start(db).await;

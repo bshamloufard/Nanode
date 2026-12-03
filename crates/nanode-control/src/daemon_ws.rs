@@ -748,15 +748,9 @@ impl Session {
                     .append_daemon(thread_id, NewEvent::daemon(boot_id, event), closed)
                     .await?;
                 match appended {
-                    DaemonAppend::Appended(mut committed) => {
-                        let seq = committed.events.last().map(|e| e.seq);
-                        if completes && let Some(turn) = turn_id {
-                            let more = store.cancel_turn_approvals(thread_id, turn).await?;
-                            committed.events.extend(more.events);
-                            if more.thread.is_some() {
-                                committed.thread = more.thread;
-                            }
-                        }
+                    DaemonAppend::Appended(committed) => {
+                        // The event itself; approvals it cancelled follow it.
+                        let seq = committed.events.first().map(|e| e.seq);
                         Ok((Verdict::Ack(seq), committed))
                     }
                     DaemonAppend::Resent(seq) => Ok((Verdict::Ack(seq), Committed::none())),
