@@ -1672,6 +1672,37 @@ async fn a_trigger_waits_in_the_queue_like_a_message() {
     gh.fake.shutdown().await;
 }
 
+#[tokio::test]
+async fn unlinking_waits_for_a_link_being_written() {
+    let db = need_db!();
+    let gh = Gh::start(db).await;
+    let octo = gh.octo("octo");
+    let (_, token) = gh.app.user();
+    let user = gh.app.user_of(&token).await;
+    gh.link(&token, &octo).await;
+
+    // A link being written holds the user's link lock to its commit.
+    let mut writer = gh.app.db.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(26472, hashtext($1::text))")
+        .bind(user)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let unlink = tokio::spawn({
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = gh.app.url("/v1/github/link");
+        let token = token.clone();
+        async move { http.delete(url).bearer_auth(token).send().await.unwrap().status() }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!unlink.is_finished(), "the unlink did not wait for the lock");
+    assert!(gh.app.core.store.github_link(user).await.unwrap().is_some());
+    writer.commit().await.unwrap();
+    assert_eq!(unlink.await.unwrap(), 204);
+    assert!(gh.app.core.store.github_link(user).await.unwrap().is_none());
+    gh.fake.shutdown().await;
+}
+
 // ---- Deleting the user ----------------------------------------------------
 
 #[tokio::test]

@@ -6,7 +6,8 @@
 //!
 //! Rows are written only by the linking flow, all of a user's at once
 //! ([`Store::finish_github_link`]), and removed by the user, by the user's
-//! deletion, and by GitHub's installation webhooks.
+//! deletion, and by GitHub's installation webhooks. Writing and removing a
+//! user's link take the same lock ([`lock_link`]).
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -313,8 +314,11 @@ impl Store {
 
     /// Forget the user's GitHub account and repositories, and the watches
     /// of the user's threads (`DELETE /v1/github/link`).
+    /// Waits for a link being written for the user, so the unlink comes
+    /// after it rather than between its statements.
     pub async fn delete_github_link(&self, user_id: Uuid) -> StoreResult<()> {
         let mut tx = self.pool.begin().await?;
+        lock_link(&mut tx, user_id).await?;
         sqlx::query("DELETE FROM github_installations WHERE user_id = $1")
             .bind(user_id)
             .execute(&mut *tx)
