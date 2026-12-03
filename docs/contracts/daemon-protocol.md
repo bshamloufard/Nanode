@@ -177,6 +177,11 @@ The control plane considers a sandbox's daemon lost when its socket has been
 closed for 60 seconds while the thread is `active`. It then closes any open
 turn (see events.md, guarantee 5) and re-drives the thread through `waking`.
 
+When a turn was closed this way, the control plane appends one
+`trigger.received` with source `recovery` once the daemon is back, telling
+the agent its last run was interrupted and to check the workspace before
+continuing. It does so at most once per interrupted turn.
+
 A daemon that cannot reach the control plane keeps the harness running and
 buffers up to 10,000 durable events or 64 MiB, whichever comes first. Past
 that it aborts the turn; an agent that cannot report is not allowed to keep

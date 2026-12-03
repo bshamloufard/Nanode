@@ -15,3 +15,6 @@ decision always overrides. Newest last.
 | [0007](0007-default-model.md) | The in-app agent defaults to `claude-opus-5-5`, configurable | Provisional |
 | [0008](0008-licence.md) | MIT licence | Provisional |
 | [0009](0009-lifecycle-engine.md) | Lifecycle is compare-and-swap rows in Postgres, driven by cron and an in-process tick | Provisional |
+| [0010](0010-pi-pin-and-model-compat.md) | Pi pinned at 1.7.0; one thinking-parameter compatibility step in the proxy | Provisional |
+| [0011](0011-daytona-v0-and-desktop.md) | Target Daytona v0; the daemon runs the desktop, the provider signs the URL | Provisional |
+| [0012](0012-hosting-notes.md) | Hosting facts that shape the control plane | Provisional |

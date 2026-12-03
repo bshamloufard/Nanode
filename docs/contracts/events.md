@@ -34,7 +34,7 @@ harness's own protocol.
 | Type | `data` | Written by |
 |---|---|---|
 | `message.user` | `message_id`, `client_msg_id`, `text`, `mode` (`prompt`, `steer`, `follow_up`) | Control plane, when it accepts a message |
-| `trigger.received` | `trigger_id`, `source` (`github_ci`, `schedule`, `webhook`), `text` (the prompt the agent will see), `summary`, `ref` (free-form object: repository, branch, run URL) | Control plane, when a webhook or schedule wakes a thread |
+| `trigger.received` | `trigger_id`, `source` (`github_ci`, `schedule`, `webhook`, `recovery`), `text` (the prompt the agent will see), `summary`, `ref` (free-form object: repository, branch, run URL) | Control plane, when a webhook or schedule wakes a thread |
 | `turn.started` | `trigger` (`user`, `trigger`), `input_seqs` (the `seq` of each input this turn consumes at start) | Daemon |
 | `turn.completed` | `status` (`completed`, `aborted`, `failed`), `error` (optional `{code, message}`), `usage` (see below), `duration_ms` | Daemon |
 | `item.started` | `item` (see Items) | Daemon |
@@ -153,7 +153,10 @@ fail loudly instead of weakening it.
     inputs in `seq` order and resends any the daemon has not acknowledged.
     The daemon ignores an input whose `seq` is not greater than the last one
     it accepted, and stores that high-water mark in the capsule, so a
-    restored thread does not replay old inputs.
+    restored thread does not replay old inputs. An input is never lost. It
+    reaches the harness exactly once, with one exception: if the daemon
+    process dies after the harness took an input and before the daemon
+    recorded it, the input is delivered a second time.
 
 **Durability**
 
