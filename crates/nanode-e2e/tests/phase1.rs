@@ -241,6 +241,29 @@ async fn walk(sys: &System) -> Uuid {
     );
     assert_eq!(pulls[0].head_sha, head);
 
+    // The control plane's own record of the push GitHub accepted, which
+    // the agent can neither write nor stop (L1); the refused push to main
+    // has none.
+    let pushed = sys
+        .wait_stored_event(thread, TURN_LIMIT, "git.pushed", |e| e.event_type == "git.pushed")
+        .await;
+    assert_eq!(
+        pushed.data,
+        serde_json::json!({
+            "repo": format!("{REPO_OWNER}/{REPO_NAME}"),
+            "ref": format!("refs/heads/{branch}"),
+            "old_sha": "0".repeat(40),
+            "new_sha": head,
+        })
+    );
+    let pushes = sys
+        .stored_events(thread)
+        .await
+        .iter()
+        .filter(|e| e.event_type == "git.pushed")
+        .count();
+    assert_eq!(pushes, 1);
+
     // The push straight to main: refused by the git proxy, main unchanged.
     let refused = items
         .iter()

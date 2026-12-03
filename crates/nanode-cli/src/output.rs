@@ -283,6 +283,22 @@ pub fn describe(event: &Event, parsed: Option<&EventData>) -> String {
             a.decision.as_str(),
             a.by.as_str()
         ),
+        Some(EventData::GitPushed(p)) => {
+            let short = |sha: &str| sha.chars().take(7).collect::<String>();
+            let zero = |sha: &str| sha.bytes().all(|b| b == b'0');
+            let what = if zero(&p.old_sha) {
+                format!("created at {}", short(&p.new_sha))
+            } else if zero(&p.new_sha) {
+                format!("deleted (was {})", short(&p.old_sha))
+            } else {
+                format!("{}..{}", short(&p.old_sha), short(&p.new_sha))
+            };
+            let approval = p
+                .approval_id
+                .map(|id| format!(" (approval {id})"))
+                .unwrap_or_default();
+            format!("pushed to {}: {} {what}{approval}", p.repo, p.git_ref)
+        }
         Some(EventData::ArtifactCreated(a)) => format!(
             "{}: {}{}",
             a.kind.as_str().replace('_', " "),
@@ -358,6 +374,45 @@ mod tests {
             "archived": false, "waiting_for_slot": waiting, "usage": usage(0, 0)
         }))
         .unwrap()
+    }
+
+    /// L1: a push the control plane saw GitHub accept, with its commits
+    /// and the approval that let it through.
+    #[test]
+    fn a_push_is_shown_with_its_commits_and_approval() {
+        let shown = |data: Value| {
+            let event: Event = serde_json::from_value(json!({
+                "thread_id": "0193a3c2-1f6e-7a4b-9c1d-2e3f4a5b6c7d", "seq": 7,
+                "ts": "2026-12-03T01:02:03.123Z", "type": "git.pushed", "data": data
+            }))
+            .unwrap();
+            describe(&event, event.parse().ok().as_ref())
+        };
+        let (old, new, zero) = (
+            "4b3a2918f7e6d5c4b3a2918f7e6d5c4b3a2918f7",
+            "9f2c1e0b7a6d5c4b3a2918f7e6d5c4b3a2918f7e",
+            "0".repeat(40),
+        );
+        assert_eq!(
+            shown(
+                json!({ "repo": "acme/web", "ref": "refs/heads/main", "old_sha": old, "new_sha": new,
+                          "approval_id": "0193a6c5-0f00-7a1b-9c2d-4e5f6a7b8c01" })
+            ),
+            "pushed to acme/web: refs/heads/main 4b3a291..9f2c1e0 \
+             (approval 0193a6c5-0f00-7a1b-9c2d-4e5f6a7b8c01)"
+        );
+        assert_eq!(
+            shown(
+                json!({ "repo": "acme/web", "ref": "refs/heads/nanode/x", "old_sha": zero, "new_sha": new })
+            ),
+            "pushed to acme/web: refs/heads/nanode/x created at 9f2c1e0"
+        );
+        assert_eq!(
+            shown(
+                json!({ "repo": "acme/web", "ref": "refs/heads/nanode/x", "old_sha": old, "new_sha": zero })
+            ),
+            "pushed to acme/web: refs/heads/nanode/x deleted (was 4b3a291)"
+        );
     }
 
     #[test]

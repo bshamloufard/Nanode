@@ -35,6 +35,7 @@ pub(crate) struct MemBackend {
 /// The details of an approved `push_default_branch` approval.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MemApproval {
+    pub id: Uuid,
     pub repo: String,
     pub git_ref: String,
     pub old_sha: String,
@@ -128,9 +129,13 @@ impl ProxyBackend for MemBackend {
         Ok(())
     }
 
-    async fn push_approved(&self, thread_id: Uuid, update: &RefUpdate<'_>) -> Result<bool, GateError> {
+    async fn push_approved(
+        &self,
+        thread_id: Uuid,
+        update: &RefUpdate<'_>,
+    ) -> Result<Option<Uuid>, GateError> {
         if thread_id != self.grant.thread_id {
-            return Ok(false);
+            return Ok(None);
         }
         let mut approvals = self.approvals.lock().unwrap();
         let found = approvals.iter().position(|a| {
@@ -140,7 +145,7 @@ impl ProxyBackend for MemBackend {
                 && a.new_sha == update.new_sha
         });
         // Used once, as in the store.
-        Ok(found.map(|i| approvals.remove(i)).is_some())
+        Ok(found.map(|i| approvals.remove(i).id))
     }
 }
 

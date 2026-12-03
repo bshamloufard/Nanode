@@ -132,7 +132,8 @@ pub trait ProxyBackend: Send + Sync {
     async fn repo_access(&self, user_id: Uuid, repo: &RepoName) -> Result<RepoAccess, GateError>;
 
     /// GitHub accepted a push of the thread's: record the branches it
-    /// updated as the thread's watches (webhooks.md, Watches).
+    /// updated as the thread's watches (webhooks.md, Watches), and each as
+    /// a `git.pushed` event (events.md).
     /// `answered_at` is when GitHub's answer was read; a watch moves only
     /// in that order.
     async fn pushed(
@@ -146,9 +147,10 @@ pub trait ProxyBackend: Send + Sync {
     /// Use an approved, unused `push_default_branch` approval of the thread
     /// whose details are exactly this update's repository (`owner/name`),
     /// ref, old commit and new commit: mark it used, in the same statement
-    /// that finds it, and return true. An approval authorises one push
+    /// that finds it, and return its id. An approval authorises one push
     /// (daemon-protocol.md, Git).
-    async fn push_approved(&self, thread_id: Uuid, update: &RefUpdate<'_>) -> Result<bool, GateError>;
+    async fn push_approved(&self, thread_id: Uuid, update: &RefUpdate<'_>)
+    -> Result<Option<Uuid>, GateError>;
 }
 
 /// The answer to "may this user use this repository now".
@@ -173,6 +175,13 @@ pub struct PushedBranch {
     pub branch: String,
     /// The commit it now points at; `None` when the push deleted it.
     pub head_sha: Option<String>,
+    /// The commit the push's command named before, as pushed (forty zeros
+    /// for a new branch).
+    pub old_sha: String,
+    /// The commit after, as pushed (forty zeros when deleted).
+    pub new_sha: String,
+    /// The `push_default_branch` approval the proxy used for this update.
+    pub approval_id: Option<Uuid>,
 }
 
 /// One ref update of a push, as the push states it.
