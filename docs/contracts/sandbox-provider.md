@@ -207,10 +207,32 @@ daemon, the file and every program belong to the user running the provider.
   isolation class creates the strongest one and reports it in
   `capabilities()`. The control plane refuses to start with a provider whose
   isolation is `Process` unless `NANODE_ALLOW_INSECURE_LOCAL_PROVIDER=1`.
-- **Network policy.** Where the provider allows it, the adapter blocks cloud
-  metadata addresses (`169.254.0.0/16`, `fd00:ec2::/32`) at create. Where it
-  does not, `capabilities().blocks_metadata` is false and the daemon applies
-  a firewall rule at boot as a second-best measure.
+- **Network policy.** Nothing in a machine may reach a cloud metadata
+  service, which hands out the host account's credentials. Where the
+  provider allows it, the adapter blocks those addresses at create. Where
+  it does not, `capabilities().blocks_metadata` is false and the adapter
+  starts the daemon with `NANODE_FIREWALL=metadata`: the daemon then adds
+  rules, before anything of the agent runs, that refuse every outgoing
+  packet to these addresses for every user, root included, and reads them
+  back. If it cannot (no tool, no permission, a setting it does not
+  know), it does not start the agent, and the thread gets a
+  `harness_unavailable` notice that says why. A second-best measure: an
+  agent the owner has given root can remove the rules. The addresses, not
+  whole ranges, so link-local services a machine needs keep working:
+
+  | Address | Whose |
+  |---|---|
+  | `169.254.169.254` | AWS, Google Cloud, Azure, DigitalOcean, Oracle, OpenStack |
+  | `169.254.170.2`, `169.254.170.23` | AWS container and pod credentials |
+  | `100.100.100.200` | Alibaba Cloud |
+  | `fd00:ec2::254`, `fd00:ec2::23` | AWS over IPv6 |
+  | `fd20:ce::254` | Google Cloud over IPv6 |
+  | `fd00:c1::a9fe:a9fe` | Oracle over IPv6 |
+
+  Azure's `168.63.129.16` is left open: it is that platform's resolver
+  and DHCP server, and its credentials are served at `169.254.169.254`.
+  The local provider never asks for the rules: its machines are processes
+  on the operator's own computer.
 - **The image decides the isolation class** on vendors where that is how it
   works. The adapter checks at startup that the configured template yields
   the isolation it reports, and refuses to start otherwise.
@@ -228,8 +250,12 @@ daemon, the file and every program belong to the user running the provider.
 `resume` sends `SIGCONT`, so the daemon, the harness and everything they
 started stop and continue together. `exec` runs the program in the
 machine's directory, as the user running the provider whatever `spec.user`
-says. `expose_port` returns a `http://127.0.0.1` URL and
-`revoke_port` does nothing. A fault mode, set in the provider's
+says. `expose_port` starts a small proxy on a loopback port of its own
+and returns `http://127.0.0.1:<proxy port>/<token>/`: only requests whose
+path starts with the random token are passed on, to that one port of the
+machine and nowhere else, without cookies or credentials. `revoke_port`
+and the expiry close the proxy and cut its open connections. Each
+exposure has its own port, so two are two browser origins. A fault mode, set in the provider's
 configuration (`lose_paused`), kills and removes a machine when it is
 paused, so `get` and `resume` report `NotFound`: the warm-is-lost path can
 be tested without a vendor.
