@@ -204,6 +204,43 @@ async fn http_api_basics() {
 }
 
 #[tokio::test]
+async fn a_repository_needs_an_installation_linked_to_the_user() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, owner) = app.user();
+    let (_, other) = app.user();
+    // A's organisation has the App installed, and A has linked it.
+    app.github.install("a-org/private", Some(7));
+    app.link(&owner, 7).await;
+    let create = |token: &str, repo: &str| {
+        let (o, n) = repo.split_once('/').unwrap();
+        let body = json!({ "id": Uuid::new_v4(), "repo": { "provider": "github", "owner": o, "name": n } });
+        let token = token.to_owned();
+        let app = &app;
+        async move { app.post(&token, "/v1/threads", body).await }
+    };
+    let (code, body) = create(&owner, "a-org/private").await;
+    assert_eq!(code, 201, "{body}");
+    // B, any other user, is refused A's repository.
+    let (code, body) = create(&other, "a-org/private").await;
+    assert_eq!(
+        (code, body["error"]["code"].as_str()),
+        (400, Some("repo_not_accessible")),
+        "{body}"
+    );
+    // Installed but linked to nobody; not installed at all.
+    let (code, body) = create(&other, "b-org/web").await;
+    assert_eq!(body["error"]["code"], "repo_not_accessible", "{code} {body}");
+    app.github.install("c-org/web", None);
+    let (code, body) = create(&owner, "c-org/web").await;
+    assert_eq!(body["error"]["code"], "repo_not_accessible", "{code} {body}");
+    // B links an installation of their own: still not A's.
+    app.link(&other, 8).await;
+    let (code, body) = create(&other, "a-org/private").await;
+    assert_eq!(body["error"]["code"], "repo_not_accessible", "{code} {body}");
+}
+
+#[tokio::test]
 async fn messages_are_idempotent_by_client_msg_id() {
     let db = need_db!();
     let app = TestApp::start(db).await;

@@ -26,10 +26,13 @@ use super::pktline::pkt;
 use super::{GitProxyState, router};
 use crate::config::Config;
 use crate::model_proxy::test_support::{MemBackend, client, serve};
-use crate::seams::{GitHubApi, GitHubError, NewPullRequest, PullRequest, RepoName};
+use crate::seams::{GitHubApi, GitHubError, InstallationToken, NewPullRequest, PullRequest, RepoName};
 use crate::tokens::{TokenKind, TokenSigner};
 
 const ZERO: &str = "0000000000000000000000000000000000000000";
+
+/// The installation the fake GitHub reports for every repository.
+const INSTALLATION: u64 = 41;
 
 /// A request the stand-in for GitHub received.
 #[derive(Debug, Clone)]
@@ -48,8 +51,8 @@ struct FakeGitHub {
 
 #[async_trait]
 impl GitHubApi for FakeGitHub {
-    async fn accessible(&self, _repo: &RepoName) -> Result<bool, GitHubError> {
-        Ok(true)
+    async fn installation(&self, _repo: &RepoName) -> Result<Option<u64>, GitHubError> {
+        Ok(Some(INSTALLATION))
     }
 
     async fn default_branch(&self, _repo: &RepoName) -> Result<String, GitHubError> {
@@ -59,11 +62,14 @@ impl GitHubApi for FakeGitHub {
         Ok(self.branch.lock().unwrap().clone())
     }
 
-    async fn git_token(&self, _repo: &RepoName) -> Result<String, GitHubError> {
+    async fn git_token(&self, _repo: &RepoName) -> Result<InstallationToken, GitHubError> {
         if self.fail.load(Ordering::SeqCst) {
             return Err(GitHubError::Upstream { status: Some(500) });
         }
-        Ok(self.token.clone())
+        Ok(InstallationToken {
+            token: self.token.clone(),
+            installation_id: INSTALLATION,
+        })
     }
 
     async fn open_pull_request(
@@ -705,6 +711,39 @@ async fn only_the_threads_repository_is_reachable() {
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
 
     assert_eq!(h.seen().len(), before, "a refused request reached GitHub");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repository_whose_installation_is_not_the_users_is_refused() {
+    let h = Harness::new().await;
+    let work = h.clone_work("work").await;
+    let before = h.seen().len();
+    // The link is removed after the thread was made: every route stops.
+    h.backend.linked.lock().unwrap().clear();
+    for (method, path) in [
+        ("GET", "acme/web.git/info/refs?service=git-upload-pack"),
+        ("GET", "acme/web.git/info/refs?service=git-receive-pack"),
+        ("POST", "acme/web.git/git-upload-pack"),
+        ("POST", "acme/web.git/git-receive-pack"),
+    ] {
+        let req = if method == "GET" {
+            client().get(h.url(path))
+        } else {
+            client().post(h.url(path)).body("0000")
+        };
+        let r = req.header("authorization", h.basic()).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        assert_eq!(error_code(r).await, "repo_not_accessible", "{method} {path}");
+    }
+    h.commit(&work, "change.txt", "change\n").await;
+    let out = h.git(&work, &["push", "origin", "HEAD:refs/heads/side"]).await;
+    assert!(!out.status.success());
+    assert_eq!(h.seen().len(), before, "a refused request reached GitHub");
+    // Another installation linked to the user does not help.
+    h.backend.linked.lock().unwrap().push(INSTALLATION + 1);
+    let out = h.git(&work, &["fetch", "origin"]).await;
+    assert!(!out.status.success());
+    assert_eq!(h.seen().len(), before);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

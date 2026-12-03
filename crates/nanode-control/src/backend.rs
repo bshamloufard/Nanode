@@ -95,6 +95,14 @@ impl ProxyBackend for StoreBackend {
         Ok(())
     }
 
+    async fn installation_linked(&self, user_id: Uuid, installation_id: u64) -> Result<bool, GateError> {
+        self.core
+            .store
+            .installation_linked(user_id, installation_id)
+            .await
+            .map_err(unavailable)
+    }
+
     async fn push_approved(
         &self,
         thread_id: Uuid,

@@ -968,6 +968,38 @@ impl RequestCtx {
             owner: repo.owner.clone(),
             name: repo.name.clone(),
         };
+        // Checked again on every use, so a link removed after the thread was
+        // made stops working (data-model.md, github_installations).
+        let linked = match self.core.github.installation(&name).await {
+            Ok(Some(installation)) => {
+                self.core
+                    .store
+                    .installation_linked(self.user_id, installation)
+                    .await?
+            }
+            Ok(None) | Err(GitHubError::NotAccessible) => false,
+            Err(e) => {
+                tracing::warn!(thread_id = %self.thread_id, error = %e, "pr.open: installation lookup failed");
+                return self
+                    .refuse(
+                        key,
+                        METHOD,
+                        ErrorCode::GithubError,
+                        "GitHub did not answer as expected.",
+                    )
+                    .await;
+            }
+        };
+        if !linked {
+            return self
+                .refuse(
+                    key,
+                    METHOD,
+                    ErrorCode::RepoNotAccessible,
+                    "The repository is not in any of the user's GitHub App installations.",
+                )
+                .await;
+        }
         let pr = NewPullRequest {
             head: p.head,
             base: p.base,

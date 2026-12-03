@@ -19,6 +19,8 @@ pub(crate) struct MemBackend {
     pub running: AtomicBool,
     pub over_budget: AtomicBool,
     pub calls: Mutex<Vec<ModelCall>>,
+    /// Installations linked to the thread's user.
+    pub linked: Mutex<Vec<u64>>,
     /// Approved `push_default_branch` approvals: (repo, ref, new sha).
     pub approvals: Mutex<Vec<(String, String, String)>>,
 }
@@ -39,6 +41,7 @@ impl MemBackend {
             running: AtomicBool::new(true),
             over_budget: AtomicBool::new(false),
             calls: Mutex::new(Vec::new()),
+            linked: Mutex::new(vec![41]),
             approvals: Mutex::new(Vec::new()),
         }
     }
@@ -73,6 +76,10 @@ impl ProxyBackend for MemBackend {
     async fn record_model_call(&self, call: ModelCall) -> Result<(), GateError> {
         self.calls.lock().unwrap().push(call);
         Ok(())
+    }
+
+    async fn installation_linked(&self, user_id: Uuid, installation_id: u64) -> Result<bool, GateError> {
+        Ok(user_id == self.grant.user_id && self.linked.lock().unwrap().contains(&installation_id))
     }
 
     async fn push_approved(

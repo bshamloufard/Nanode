@@ -515,6 +515,26 @@ async fn pr_open_with_one_key_opens_one_pull_request() {
         })
         .await;
     assert_eq!(refused.error.unwrap().code.as_str(), "repo_not_attached");
+
+    // A link removed after the thread was made stops pr.open.
+    sqlx::query("DELETE FROM github_installations")
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    d.send_raw(
+        &json!({ "t": "req", "id": 6, "key": "pr-3", "method": "pr.open",
+            "params": { "repo": "acme/web", "head": "nanode/other", "base": "main", "title": "t", "body": "" } })
+        .to_string(),
+    )
+    .await;
+    let refused = d
+        .until(|m| match m {
+            ControlToDaemon::Res(r) if r.id == 6 => Some(r.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(refused.error.unwrap().code.as_str(), "repo_not_accessible");
+    assert_eq!(app.github.open_calls(), 1);
 }
 
 #[tokio::test]

@@ -188,10 +188,16 @@ async fn create_thread(
                 owner: repo.owner.clone(),
                 name: repo.name.clone(),
             };
-            match core.github.accessible(&name).await {
-                Ok(true) => {}
-                Ok(false) => return Err(github_failure(&GitHubError::NotAccessible)),
-                Err(e) => return Err(github_failure(&e)),
+            // The App being installed on the repository is not enough: the
+            // installation must be linked to this user (data-model.md).
+            let installation = core
+                .github
+                .installation(&name)
+                .await
+                .map_err(|e| github_failure(&e))?
+                .ok_or_else(|| github_failure(&GitHubError::NotAccessible))?;
+            if !core.store.installation_linked(user, installation).await? {
+                return Err(github_failure(&GitHubError::NotAccessible));
             }
             if repo.base_branch.is_none() {
                 repo.base_branch = Some(

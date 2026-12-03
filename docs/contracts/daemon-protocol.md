@@ -121,7 +121,10 @@ For every request the proxy:
    credential helper.
 2. Checks the thread is `waking`, `active` or `pausing` (else 403
    `thread_not_running`) and that `{owner}/{repo}` is the thread's
-   repository, compared case-insensitively (else 404 `repo_not_attached`).
+   repository, compared case-insensitively (else 404 `repo_not_attached`),
+   and that the GitHub App installation GitHub reports for it is linked to
+   the thread's user (data-model.md, `github_installations`; else 403
+   `repo_not_accessible`). `pr.open` checks the same link.
 3. For `git-receive-pack`, reads the ref-update commands at the head of the
    request body (`<old-sha> <new-sha> <ref>` pkt-lines up to the first flush).
    Only branches can be pushed: an update of any ref outside `refs/heads/`
@@ -442,6 +445,7 @@ Per-thread limits. Defaults are configuration of the control plane.
 | `artifact_not_found` | `res` to `artifact.commit` | No such artifact, or its bytes were not uploaded |
 | `approval_not_found` | `res` to `approval.cancel` | No such approval in this thread |
 | `repo_not_attached` | `res` to `pr.open`; git proxy 404 | The repository is not the thread's |
+| `repo_not_accessible` | `res` to `pr.open`; git proxy 403 | The repository's GitHub App installation is not linked to the thread's user |
 | `github_error` | `res` to `pr.open`; git proxy 502 | GitHub did not answer as expected |
 | `terminal_not_found` | `res` from the daemon | No terminal with that number or id |
 | `path_not_found` | `res` to `fs.read` | No such path |
