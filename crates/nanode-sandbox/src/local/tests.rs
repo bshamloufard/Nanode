@@ -70,9 +70,10 @@ impl Fixture {
     }
 
     fn pgid(&self, sandbox: &SandboxRef) -> i32 {
-        let meta: Meta =
-            serde_json::from_slice(&std::fs::read(self.machine_dir(sandbox).join("meta.json")).expect("meta"))
-                .expect("meta.json");
+        let meta: Meta = serde_json::from_slice(
+            &std::fs::read(self.machine_dir(sandbox).join("meta.json")).expect("meta"),
+        )
+        .expect("meta.json");
         meta.pgid.expect("a running machine has a process group")
     }
 
@@ -145,7 +146,12 @@ async fn concurrent_creates_with_one_key_make_one_machine() {
         let spec = spec.clone();
         set.spawn(async move { provider.create(&spec).await });
     }
-    let refs: Vec<SandboxRef> = set.join_all().await.into_iter().map(|r| r.expect("create")).collect();
+    let refs: Vec<SandboxRef> = set
+        .join_all()
+        .await
+        .into_iter()
+        .map(|r| r.expect("create"))
+        .collect();
     assert!(refs.iter().all(|r| *r == refs[0]));
 
     let machines: Vec<String> = std::fs::read_dir(fx.root())
@@ -155,10 +161,15 @@ async fn concurrent_creates_with_one_key_make_one_machine() {
         .filter(|n| !n.starts_with('.'))
         .collect();
     assert_eq!(machines, vec![spec.key.clone()]);
-    let staging = std::fs::read_dir(fx.root().join(".creating")).expect("staging").count();
+    let staging = std::fs::read_dir(fx.root().join(".creating"))
+        .expect("staging")
+        .count();
     assert_eq!(staging, 0, "losing creates clean up after themselves");
 
-    assert_eq!(fx.provider.get(&refs[0]).await.expect("get").state, SandboxState::Running);
+    assert_eq!(
+        fx.provider.get(&refs[0]).await.expect("get").state,
+        SandboxState::Running
+    );
     let by_key = BTreeMap::from([(crate::LABEL_KEY.to_owned(), spec.key.clone())]);
     assert_eq!(fx.provider.list(&by_key).await.expect("list").len(), 1);
     // Exactly one process group was started.
@@ -173,24 +184,46 @@ async fn pause_stops_every_process_and_resume_continues_them() {
     fx.counter_grows(&m, 0).await;
 
     assert_eq!(fx.provider.pause(&m).await.expect("pause"), PauseKind::Memory);
-    assert_eq!(fx.provider.get(&m).await.expect("get").state, SandboxState::Paused);
+    assert_eq!(
+        fx.provider.get(&m).await.expect("get").state,
+        SandboxState::Paused
+    );
     let pgid = fx.pgid(&m);
-    assert!(group_stopped(pgid).await, "pause returns once every process is stopped");
+    assert!(
+        group_stopped(pgid).await,
+        "pause returns once every process is stopped"
+    );
     let frozen = fx.counter_len(&m);
 
     // `exec` never resumes a machine.
-    let err = fx.provider.exec(&m, &exec_spec(&["true"])).await.expect_err("exec on paused");
+    let err = fx
+        .provider
+        .exec(&m, &exec_spec(&["true"]))
+        .await
+        .expect_err("exec on paused");
     assert!(matches!(err, ProviderError::Fatal { .. }), "{err:?}");
-    assert_eq!(fx.provider.get(&m).await.expect("get").state, SandboxState::Paused);
+    assert_eq!(
+        fx.provider.get(&m).await.expect("get").state,
+        SandboxState::Paused
+    );
     // Pausing twice is fine.
-    assert_eq!(fx.provider.pause(&m).await.expect("pause again"), PauseKind::Memory);
+    assert_eq!(
+        fx.provider.pause(&m).await.expect("pause again"),
+        PauseKind::Memory
+    );
     assert_eq!(fx.counter_len(&m), frozen, "nothing ran while paused");
 
     let outcome = fx.provider.resume(&m, &boot()).await.expect("resume");
     assert_eq!(outcome, ResumeOutcome::Memory, "the stand-in daemon survived");
-    assert_eq!(fx.provider.get(&m).await.expect("get").state, SandboxState::Running);
+    assert_eq!(
+        fx.provider.get(&m).await.expect("get").state,
+        SandboxState::Running
+    );
     fx.counter_grows(&m, frozen).await;
-    assert!(fx.machine_dir(&m).join("run/nanode/boot.json").exists(), "a fresh boot file");
+    assert!(
+        fx.machine_dir(&m).join("run/nanode/boot.json").exists(),
+        "a fresh boot file"
+    );
 }
 
 #[tokio::test]
@@ -204,7 +237,10 @@ async fn exec_on_a_paused_machine_fails_and_leaves_it_paused() {
         .await
         .expect_err("exec on paused");
     assert!(matches!(err, ProviderError::Fatal { .. }), "{err:?}");
-    assert_eq!(fx.provider.get(&m).await.expect("get").state, SandboxState::Paused);
+    assert_eq!(
+        fx.provider.get(&m).await.expect("get").state,
+        SandboxState::Paused
+    );
     assert!(group_stopped(fx.pgid(&m)).await);
     assert!(!fx.machine_dir(&m).join("workspace/ran.txt").exists());
 }
@@ -217,7 +253,10 @@ async fn exec_runs_in_the_workspace_with_a_scrubbed_environment() {
 
     let out = fx.provider.exec(&m, &exec_spec(&["pwd"])).await.expect("pwd");
     assert_eq!(out.exit_code, 0);
-    assert_eq!(String::from_utf8_lossy(&out.output).trim(), dir.join("workspace").to_string_lossy());
+    assert_eq!(
+        String::from_utf8_lossy(&out.output).trim(),
+        dir.join("workspace").to_string_lossy()
+    );
 
     let out = fx.provider.exec(&m, &exec_spec(&["env"])).await.expect("env");
     let env = String::from_utf8_lossy(&out.output);
@@ -252,7 +291,11 @@ async fn exec_runs_in_the_workspace_with_a_scrubbed_environment() {
     assert!(out.truncated);
     assert_eq!(out.output.len(), EXEC_OUTPUT_CAP);
 
-    let err = fx.provider.exec(&m, &exec_spec(&[])).await.expect_err("empty argv");
+    let err = fx
+        .provider
+        .exec(&m, &exec_spec(&[]))
+        .await
+        .expect_err("empty argv");
     assert!(matches!(err, ProviderError::Fatal { .. }));
 }
 
@@ -293,11 +336,17 @@ async fn start_daemon_twice_runs_one_daemon() {
     let m = fx.create().await;
     fx.provider.start_daemon(&m, &boot()).await.expect("start_daemon");
     fx.counter_grows(&m, 0).await;
-    fx.provider.start_daemon(&m, &boot()).await.expect("start_daemon again");
+    fx.provider
+        .start_daemon(&m, &boot())
+        .await
+        .expect("start_daemon again");
     // The stand-in became `flock -n <lock> sh -c …`.
     assert_eq!(members_running(fx.pgid(&m), "nanoded.lock"), 1);
     let boot_file = fx.machine_dir(&m).join("run/nanode/boot.json");
-    let mode = std::fs::metadata(&boot_file).expect("boot file").permissions().mode();
+    let mode = std::fs::metadata(&boot_file)
+        .expect("boot file")
+        .permissions()
+        .mode();
     assert_eq!(mode & 0o777, 0o600);
 }
 
@@ -309,7 +358,10 @@ async fn lose_paused_loses_the_machine() {
     let pgid = fx.pgid(&m);
     fx.provider.pause(&m).await.expect("pause");
     assert_eq!(fx.provider.get(&m).await, Err(ProviderError::NotFound));
-    assert_eq!(fx.provider.resume(&m, &boot()).await, Err(ProviderError::NotFound));
+    assert_eq!(
+        fx.provider.resume(&m, &boot()).await,
+        Err(ProviderError::NotFound)
+    );
     assert!(!fx.machine_dir(&m).exists());
     assert!(!group_alive(pgid).await);
 }
@@ -325,8 +377,14 @@ async fn a_second_provider_over_the_same_root_sees_the_same_machines() {
     assert_eq!(all[0].sandbox, m);
 
     other.pause(&m).await.expect("pause through the second value");
-    assert_eq!(fx.provider.get(&m).await.expect("get").state, SandboxState::Paused);
-    fx.provider.resume(&m, &boot()).await.expect("resume through the first");
+    assert_eq!(
+        fx.provider.get(&m).await.expect("get").state,
+        SandboxState::Paused
+    );
+    fx.provider
+        .resume(&m, &boot())
+        .await
+        .expect("resume through the first");
     assert_eq!(other.get(&m).await.expect("get").state, SandboxState::Running);
     other.destroy(&m).await.expect("destroy");
     assert_eq!(fx.provider.get(&m).await, Err(ProviderError::NotFound));
@@ -346,7 +404,10 @@ async fn destroy_leaves_no_process_behind() {
     assert!(group_alive(pgid).await);
 
     fx.provider.destroy(&m).await.expect("destroy");
-    assert!(proc_group_members(pgid).is_empty(), "no process is left in the group");
+    assert!(
+        proc_group_members(pgid).is_empty(),
+        "no process is left in the group"
+    );
     assert!(!fx.machine_dir(&m).exists());
     assert_eq!(fx.provider.get(&m).await, Err(ProviderError::NotFound));
     fx.provider.destroy(&m).await.expect("destroy is idempotent");
@@ -363,16 +424,28 @@ async fn force_stop_then_resume_restarts_the_daemon() {
 
     fx.provider.force_stop(&m).await.expect("force_stop");
     assert!(!group_alive(pgid).await);
-    assert_eq!(fx.provider.get(&m).await.expect("get").state, SandboxState::Stopped);
+    assert_eq!(
+        fx.provider.get(&m).await.expect("get").state,
+        SandboxState::Stopped
+    );
     assert!(fx.provider.exec(&m, &exec_spec(&["true"])).await.is_err());
     assert!(fx.provider.timers_off(&m).await.expect("timers"));
 
     let before = fx.counter_len(&m);
-    assert_eq!(fx.provider.resume(&m, &boot()).await.expect("resume"), ResumeOutcome::Restarted);
-    assert_eq!(fx.provider.get(&m).await.expect("get").state, SandboxState::Running);
+    assert_eq!(
+        fx.provider.resume(&m, &boot()).await.expect("resume"),
+        ResumeOutcome::Restarted
+    );
+    assert_eq!(
+        fx.provider.get(&m).await.expect("get").state,
+        SandboxState::Running
+    );
     fx.counter_grows(&m, before).await;
     // A machine that is already running only gets its boot file.
-    assert_eq!(fx.provider.resume(&m, &boot()).await.expect("resume"), ResumeOutcome::Memory);
+    assert_eq!(
+        fx.provider.resume(&m, &boot()).await.expect("resume"),
+        ResumeOutcome::Memory
+    );
 }
 
 #[tokio::test]
@@ -382,7 +455,10 @@ async fn a_group_that_dies_by_itself_is_a_stopped_machine() {
     let pgid = fx.pgid(&m);
     killpg(Pid::from_raw(pgid), Signal::SIGKILL).expect("kill");
     assert!(wait_until(DEADLINE, || async { !group_alive(pgid).await }).await);
-    assert_eq!(fx.provider.get(&m).await.expect("get").state, SandboxState::Stopped);
+    assert_eq!(
+        fx.provider.get(&m).await.expect("get").state,
+        SandboxState::Stopped
+    );
     // Create with the same key returns the machine as it is.
     let spec = SandboxSpec {
         key: m.id.clone(),
@@ -396,16 +472,28 @@ async fn bad_names_and_foreign_refs_are_refused() {
     let fx = Fixture::new();
     let mut spec = fx.spec();
     spec.key = "../escape".to_owned();
-    assert!(matches!(fx.provider.create(&spec).await, Err(ProviderError::Fatal { .. })));
+    assert!(matches!(
+        fx.provider.create(&spec).await,
+        Err(ProviderError::Fatal { .. })
+    ));
     let foreign = SandboxRef {
         provider: "daytona".to_owned(),
         id: "x".to_owned(),
     };
-    assert!(matches!(fx.provider.get(&foreign).await, Err(ProviderError::Fatal { .. })));
+    assert!(matches!(
+        fx.provider.get(&foreign).await,
+        Err(ProviderError::Fatal { .. })
+    ));
     let missing = LocalProvider::sandbox_ref("nanode-missing");
     assert_eq!(fx.provider.get(&missing).await, Err(ProviderError::NotFound));
-    assert_eq!(fx.provider.resume(&missing, &boot()).await, Err(ProviderError::NotFound));
-    fx.provider.destroy(&missing).await.expect("destroying nothing succeeds");
+    assert_eq!(
+        fx.provider.resume(&missing, &boot()).await,
+        Err(ProviderError::NotFound)
+    );
+    fx.provider
+        .destroy(&missing)
+        .await
+        .expect("destroying nothing succeeds");
 }
 
 #[test]

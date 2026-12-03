@@ -324,7 +324,10 @@ impl SandboxProvider for LocalProvider {
     async fn create(&self, spec: &SandboxSpec) -> Result<SandboxRef, ProviderError> {
         validate_name(&spec.key)?;
         if !self.capabilities.sizes.iter().any(|s| s.name == spec.size) {
-            return Err(ProviderError::fatal(format!("unknown size class {:?}", spec.size)));
+            return Err(ProviderError::fatal(format!(
+                "unknown size class {:?}",
+                spec.size
+            )));
         }
         let root = &self.config.root;
         let staging = root.join(".creating").join(uuid::Uuid::new_v4().to_string());
@@ -350,12 +353,22 @@ impl SandboxProvider for LocalProvider {
             Ok(()) => {
                 let machine = Machine::new(target);
                 let pgid = self.start_group(&machine).await?;
-                machine.write_meta(&Meta { pgid: Some(pgid), ..meta }).await?;
+                machine
+                    .write_meta(&Meta {
+                        pgid: Some(pgid),
+                        ..meta
+                    })
+                    .await?;
                 drop(lock);
                 tracing::info!(machine = %spec.key, pgid, "machine created");
                 Ok(Self::sandbox_ref(&spec.key))
             }
-            Err(e) if matches!(e.kind(), io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists) => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists
+                ) =>
+            {
                 drop(lock);
                 let _ = tokio::fs::remove_dir_all(&staging).await;
                 let machine = Machine::new(target);
@@ -582,7 +595,9 @@ impl SandboxProvider for LocalProvider {
         let ttl = chrono::Duration::from_std(ttl).unwrap_or(chrono::Duration::MAX);
         Ok(ExposedPort {
             url,
-            expires_at: Utc::now().checked_add_signed(ttl).unwrap_or(DateTime::<Utc>::MAX_UTC),
+            expires_at: Utc::now()
+                .checked_add_signed(ttl)
+                .unwrap_or(DateTime::<Utc>::MAX_UTC),
             handle: port.to_string(),
         })
     }
@@ -747,8 +762,8 @@ impl Machine {
     /// Writes the boot file with mode 0600, atomically, so the daemon never
     /// reads half of it.
     async fn write_boot_file(&self, boot: &BootFile) -> Result<(), ProviderError> {
-        let bytes =
-            serde_json::to_vec(boot).map_err(|e| ProviderError::fatal(format!("encoding the boot file: {e}")))?;
+        let bytes = serde_json::to_vec(boot)
+            .map_err(|e| ProviderError::fatal(format!("encoding the boot file: {e}")))?;
         write_atomically(&self.boot_file(), &bytes).await
     }
 }
@@ -944,7 +959,9 @@ fn validate_name(name: &str) -> Result<(), ProviderError> {
     if ok {
         Ok(())
     } else {
-        Err(ProviderError::fatal(format!("{name:?} is not a valid local machine name")))
+        Err(ProviderError::fatal(format!(
+            "{name:?} is not a valid local machine name"
+        )))
     }
 }
 
