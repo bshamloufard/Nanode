@@ -21,7 +21,8 @@ row-level security and is the only writer.
 Deleting a user deletes their rows in every table, except `usage_ledger`,
 which keeps the rows, so spend is kept, and sets their `user_id` to null.
 The `user_id` of `user_settings`, `devices`, `user_secrets`,
-`github_installations` and `usage_ledger` is a foreign key to `auth.users`.
+`github_links`, `github_installations`, `github_installation_repos`,
+`github_link_attempts` and `usage_ledger` is a foreign key to `auth.users`.
 `threads.user_id` is not: a trigger checks it names a user when a thread is
 made, and a trigger on `auth.users` deletes a user's threads. Tables whose
 rows belong to a thread (`events`, `client_messages`, `artifacts`,
@@ -49,10 +50,13 @@ append) and so locked the user's row.
 | `approvals` | approval request | `id`, `thread_id`, `user_id`, `turn_id`, `item_id`, `kind`, `summary`, `details`, `decision` (empty while pending), `resolved_by`, `requested_seq`, `expires_at`, `resolved_at`, `used_at` (when an approved `push_default_branch` authorised its one push) |
 | `usage_ledger` | metered amount | `id`, `user_id` (cleared when the user is deleted), `thread_id` (cleared when the thread is deleted), `turn_id`, `kind` (`model`, `sandbox`, `storage`), quantity fields, `cost_usd_micros`, `ts` (for a sandbox row, the start of its span), `sandbox_id`, `span_from`, `span_bytes`, `estimated` (a model call cut short, charged by estimate), `meta` |
 | `devices` | client device | `(user_id, device_id)` primary key, `apns_token` (unique across all rows, empty when none), `environment`, `bundle_id`, `updated_at`, `disabled_at` |
-| `user_secrets` | user secret | `(user_id, name)`, `ciphertext`, `nonce`, `key_version` |
-| `github_installations` | GitHub App installation linked to a user | `installation_id`, `user_id`, `account_login`. A thread may use a repository only when the installation GitHub reports for it has a row here for the thread's user; that the App is installed on the repository is not enough. Rows are written by the linking flow (phase 6), which proves the user controls the installation. |
-| `thread_watches` | branch a thread cares about | `thread_id`, `repo_full_name`, `branch`, `pr_number`, `head_sha` |
-| `webhook_deliveries` | webhook received | `(source, delivery_id)` primary key, `received_at`. Makes webhooks idempotent. |
+| `user_secrets` | user secret | `(user_id, name)` primary key, `ciphertext`, `nonce`, `key_version`, `updated_at`. The value is encrypted with AES-256-GCM under the key `key_version` names, with a nonce made for each write and the user id and name as associated data, so a row copied to another user or name does not decrypt. |
+| `github_links` | user who linked a GitHub account | `user_id` primary key, `github_user_id`, `github_login`, `linked_at`. One GitHub account per user. |
+| `github_installations` | GitHub App installation a user reaches | `(installation_id, user_id)` primary key, `account_login`. Several users may reach one installation. |
+| `github_installation_repos` | repository a user may use | `(user_id, installation_id, repo_id)` primary key, `full_name` (looked up without regard to case). A thread may use a repository only when it has a row here for the thread's user, the installation GitHub reports for the repository is that row's, and GitHub says the linked account can still push to it (client-protocol.md, Linking GitHub). That the App is installed on the repository is not enough. Rows are written only by the linking flow, all of a user's at once. |
+| `github_link_attempts` | linking started | `state_hash` primary key (SHA-256 of the `state` in the URL), `user_id`, `account_label` (what the page calls the Nanode account), `expires_at`, `used_at`; and once GitHub has answered: `confirm_hash` (SHA-256 of the value the page's button posts), `github_user_id`, `github_login`, `found` (json: the installations and repositories read). Neither `state` nor the button's value is stored. Rows are deleted by the sweep an hour after `expires_at`. |
+| `thread_watches` | branch a thread cares about | `(thread_id, repo_full_name, branch)` primary key, `pr_number`, `head_sha`, `ci_failures` (CI triggers in a row with no user message between), `updated_at`. At most 20 per thread (webhooks.md, Watches). |
+| `webhook_deliveries` | webhook received | `(source, delivery_id)` primary key, `event`, `received_at`, `work` (json: what is left to do after the answer, empty when nothing), `processed_at`. Makes webhooks idempotent. The scheduler takes up rows with `work` and no `processed_at` that are over a minute old. Rows are deleted by the sweep after 7 days. The body of a delivery is not stored. |
 
 Notes on `threads`:
 

@@ -353,6 +353,7 @@ connection at a time; a second waits for the first to be answered.
 | `abort` | `reason` (`user`, `max_turn`, `no_events`), `through_input_seq` | Stop the open turn. `through_input_seq` is the thread's newest input when the abort was asked for. |
 | `approval.resolved` | `approval_id`, `decision` (`approved`, `denied`, `cancelled`) | Answer to an earlier `approval.request` |
 | `token` | `proxy_token`, `git_token` | Fresh tokens, sent before the old ones expire |
+| `secrets.changed` | none | The user's secrets changed: ask `secrets.list` again (see [Secrets](#secrets)) |
 | `req` | `id`, `method`, `params` | A request to the daemon (table below) |
 | `res` | `id`, `ok`, `result?`, `error?` | The answer to a daemon request |
 
@@ -361,10 +362,10 @@ connection at a time; a second waits for the first to be answered.
 | `method` | `params` | `result` |
 |---|---|---|
 | `capsule.write` | `reason` (`pause`, `manual`, `repair`) | `capsule_n`, `skipped` (true when nothing changed; `capsule_n` is then the current one). With `repair` the daemon never skips: the stored capsule is known to be bad or incomplete, so it runs `capsule.begin`, uploads what storage lacks and commits, even when nothing changed. |
-| `term.open` | `terminal_id?`, `cols`, `rows` | `terminal_id`, `number`, `cols`, `rows`, `created` |
+| `term.open` | `terminal_id?`, `cols`, `rows` | `terminal_id`, `number`, `cols`, `rows`, `created`. See [Terminals](#terminals). |
 | `term.resize` | `number`, `cols`, `rows` | none |
-| `term.detach` | `number` | none |
-| `fs.read` | `path`, `max_bytes?` | a directory listing or file contents, as in the client protocol |
+| `term.detach` | `number` | none. Detaching a number already detached does nothing. |
+| `fs.read` | `path` (relative to the workspace; empty for the workspace itself), `max_bytes?` (default 256 KiB, at most 1 MiB) | a directory listing or file contents, as in the client protocol. See [Files and diffs](#files-and-diffs). |
 | `git.diff` | none | per-repository diffs against base, as in the client protocol |
 | `desktop.start` | `width?`, `height?` | `display` (the X display as a string, such as `:1`), `web_port` (the bridge's port on the machine's loopback), `web_path` (`/`, a random segment made for this start, `/`: the bridge serves a noVNC page at `{web_path}vnc.html` and RFB over WebSocket at `{web_path}websockify` and refuses every other path. It is a credential and is never logged) |
 | `desktop.stop` | none | none. Ends every process of the desktop and of the agent's screen tools (browser, recorder), and waits until they are gone. Control goes back to the agent. |
@@ -433,6 +434,63 @@ screen tools asks for it. What the control plane can rely on:
   fails or is refused, or 10 minutes have passed.
 - **Exit.** The desktop and the screen tools never outlive the daemon: a
   daemon that starts ends whatever an earlier one left.
+
+### Terminals
+
+A terminal is a shell in a pseudo-terminal, run as the agent user in the
+workspace, with the user's secrets in its environment. It belongs to the
+daemon and outlives every attach.
+
+- **Ids.** `agent` is the terminal the agent's shell commands run in
+  (harness-pi.md, "The shared shell"); the daemon makes it at the agent's
+  first command, or when it is first opened. User terminals are `u1`,
+  `u2`, …, made by `term.open` without `terminal_id`; a machine has at
+  most 8 of them (`terminal_limit`). An id is not used twice in a
+  machine's life.
+- **Attaches.** Every `term.open` answers a new `number`, never reused on
+  a connection. Output goes out as one binary frame per read to every
+  attached number; an input frame is written to the terminal of its
+  number. A frame for a number that is not attached is dropped. All
+  attaches end when the connection does; the terminals stay.
+- **Scrollback.** The daemon keeps each terminal's last 256 KiB of output
+  in memory and sends it, as output frames, to a new attach before
+  anything else. It is never written to disk and never leaves the machine
+  except to an attach.
+- **Size.** `term.resize` sets the terminal's size; the last attach to
+  resize wins. `cols` is 2 to 500 and `rows` 1 to 200.
+- **End.** A terminal ends when its shell exits or at `shutdown`. The
+  daemon appends `terminal.closed`, with the exit code when the shell
+  exited by itself, and stops sending for its numbers. `terminal.opened`
+  is appended when a terminal is made. `status.terminals` lists the
+  terminals that exist.
+- **Activity.** Output sent to at least one attach, and input from one,
+  move `last_activity_at`. A terminal nobody is attached to does not, and
+  neither does one that is attached and silent.
+- **Slow readers.** The daemon never holds more than 1 MiB of unsent
+  terminal output for the connection: past that it stops reading the
+  terminals (their programs block on a full pseudo-terminal, as they would
+  on any slow screen) until the connection drains.
+
+The control plane relays frames between a client channel and a daemon
+number without reading them, and detaches at the daemon every attach of a
+client socket that closes.
+
+### Files and diffs
+
+`fs.read` and `git.diff` are carried out as the agent user, never as root.
+`fs.read` resolves `path` inside the workspace and refuses one that leaves
+it, by `..` or through a symbolic link, with `path_not_found` (the same
+answer as for a path that does not exist, so nothing outside the workspace
+can be probed). A symbolic link is listed as an entry of kind `symlink`
+and is not followed in a listing. A listing holds at most 2,000 entries,
+sorted by name (`truncated` when there were more). A file's `bytes` is its
+whole size; `text` holds up to `max_bytes` of it when the file is valid
+UTF-8, cut at a character; `truncated` says whether it was cut.
+
+`git.diff` answers, for each git repository in the workspace (the ones the
+capsule records), the difference between its working tree, untracked files
+included, and the thread's base commit for it, cut to 1 MiB with
+`truncated`.
 
 ## Inputs and turns
 
@@ -526,12 +584,33 @@ seconds.
 
 ## Secrets
 
-The daemon asks for the user's secrets with `secrets.list` and puts them in
-the harness's environment. Before anything leaves the sandbox it replaces
-each exact secret value of at least 8 characters, and each of its own
-tokens, with `[redacted:<name>]` in events, in deltas, and in the capsule's
-copy of the harness session log. This is best effort: a value that was
-encoded, split across deltas or printed in part passes through.
+The daemon asks for the user's secrets with `secrets.list` after `welcome`
+and before it starts the harness, and puts them in the environment of the
+harness and of every terminal. If the control plane cannot answer, the
+harness starts without secrets and a `notice` says so. A name the machine
+sets itself (`PATH`, `HOME`, `USER`, `SHELL`, `TERM`, anything starting
+`NANODE_`, `PI_` or `LD_`) is never taken from a secret; the control plane
+refuses to store one, and the daemon leaves out any it is sent all the
+same.
+
+On `secrets.changed` the daemon asks again. Terminals opened afterwards
+and the harness at its next start get the new values; nothing running is
+restarted. The list of values to scrub is updated at once, and values
+that were removed or replaced stay on it for the life of the daemon.
+
+Before anything leaves the sandbox the daemon replaces each exact secret
+value of at least 8 characters, and each of its own tokens, with
+`[redacted:<name>]` in events, in deltas, and in the capsule's copy of the
+harness session log. This is best effort: a value that was encoded, split
+across deltas or printed in part passes through. Terminal bytes are not
+scrubbed.
+
+A secret's value is held in the daemon's memory and in the environment of
+the processes it starts. The daemon writes it to no file: not to
+`state.json`, a log, a capsule, or a terminal's scrollback on disk.
+
+`secrets.list` is the one request whose result the control plane does not
+store under its `key`: a repeat is answered afresh.
 
 ## Quotas
 
@@ -564,6 +643,7 @@ Per-thread limits. Defaults are configuration of the control plane.
 | `repo_not_accessible` | `res` to `pr.open`; git proxy 403 | The repository's GitHub App installation is not linked to the thread's user |
 | `github_error` | `res` to `pr.open`; git proxy 502 | GitHub did not answer as expected |
 | `terminal_not_found` | `res` from the daemon | No terminal with that number or id |
+| `terminal_limit` | `res` to `term.open` | The machine already has 8 user terminals |
 | `path_not_found` | `res` to `fs.read` | No such path |
 | `desktop_unavailable` | `res` to `desktop.*` | The machine has no desktop (a program it needs is missing); or `desktop.control` asked to give the user control while no desktop runs |
 | `harness_unavailable` | `res` from the daemon | The harness is not running: three crashes in five minutes, no harness or no usable agent user in the machine, or the metadata firewall the daemon was asked for (`NANODE_FIREWALL`, sandbox-provider.md) is not in place |

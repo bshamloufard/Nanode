@@ -218,7 +218,8 @@ Nanode's one extension (`extensions/`, TypeScript) is a thin layer over a
 Unix socket the daemon serves at `$NANODE_HOME/run/daemon.sock`. Logic lives
 in the daemon, in Rust; the extension declares tools and forwards. The
 socket speaks JSON lines, one request and one answer per connection, with
-four methods in phase 1 (phase 5 adds the screen tools' methods, below):
+four methods in phase 1 (phase 5 adds the screen tools' methods and phase 6
+`bash.run`, both below):
 `git.credential`, `pr.open`, `approval.request`
 and `bash.check` (the question the `tool_call` hook below asks: would this
 command push to the default branch without an approval). The daemon writes
@@ -233,6 +234,47 @@ the socket's path to `pi-agent/nanode.json`, where the extension reads it.
 | `browser_*` | 5 | Chrome DevTools Protocol against a visible Chromium, acting on elements by reference |
 | `screen_*` | 5 | Screenshot, mouse and keyboard: the pixel fallback |
 | `record_screen` | 5 | Records the display to H.264 MP4 and publishes it as a video artifact |
+
+### The shared shell
+
+From phase 6 the extension replaces Pi's `bash` tool with one of the same
+name and parameters that runs the command in the daemon's `agent` terminal
+(daemon-protocol.md, Terminals). The user, attached to that terminal, sees
+the command and its output as they happen and can type into the same
+shell. To the model the tool behaves as Pi's own does (the output, the
+exit status, the cut of long output, the timeout, the abort), with one
+difference its description states: the shell is kept between commands, so
+a `cd` or an `export` lasts.
+
+The socket method is `bash.run`, the one method that answers with more
+than one line:
+
+```json
+→ { "method": "bash.run", "params": { "command": "npm test", "timeout_secs": 120 } }
+← { "delta": "…" }                       any number of these, as output arrives
+← { "ok": true, "result": { "exit_code": 0, "output": "…", "truncated": false,
+                            "total_bytes": 1234, "timed_out": false } }
+```
+
+Closing the connection before the last line aborts the command. `output`
+holds at most the last 64 KiB. Rules the daemon keeps:
+
+- It knows where a command's output starts and ends and its exit status
+  from marks the shell itself emits around each command, carrying a random
+  value made for that terminal, not from reading the screen. The marks
+  never reach the tool's result, and reach the user's screen only as
+  escape sequences a terminal does not show.
+- One command at a time. A second `bash.run` waits for the first.
+- If the terminal is busy with something the agent did not start (the
+  user is running a program in it), the command waits up to 10 seconds
+  for the prompt and then fails, saying the user is using the terminal.
+- On a timeout or an abort the daemon interrupts the command (as Ctrl-C
+  would), and after 2 seconds kills what is left of it. If the shell does
+  not come back to its prompt, the terminal is ended and the next command
+  starts a new one; the result says the shell's state was lost.
+- If the `agent` terminal's shell has exited, the next command starts a
+  new one.
+- The phase 1 `tool_call` hook (`bash.check`) still runs first.
 
 ### Screen tools on the socket
 

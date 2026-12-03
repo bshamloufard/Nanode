@@ -15,6 +15,7 @@ Rust types and their tests win and the document is fixed.
 | Sandbox provider | Control plane and a sandbox vendor | [sandbox-provider.md](sandbox-provider.md) |
 | Capsule | Daemon, object storage and any future VM | [capsule.md](capsule.md) |
 | Data model and lifecycle | Control plane and Postgres | [data-model.md](data-model.md) |
+| Webhooks | GitHub and the control plane | [webhooks.md](webhooks.md) |
 
 ## Conventions shared by every contract
 
