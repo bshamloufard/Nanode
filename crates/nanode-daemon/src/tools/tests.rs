@@ -989,31 +989,39 @@ async fn a_click_at_screenshot_coordinates_lands_and_the_user_holds_control() {
     let site = web_server().await;
     rig.ok("browser.open", json!({ "url": format!("http://{site}/block") }))
         .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
 
-    let shot = rig.ok("screen.screenshot", json!({})).await;
-    let said = shot["text"].as_str().unwrap();
-    assert!(said.contains("1280×720") && said.contains("1.500"), "{said}");
-    let (png, w, h) = png_of(&shot);
-    assert_eq!((w, h), (1280, 720));
+    // The red block's middle, found in the screenshot. The page is painted
+    // some time after the browser opens, and on a busy computer later than
+    // any fixed wait: screenshots are taken until the block is in one.
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("shot.png");
-    std::fs::write(&file, &png).unwrap();
-    let pixels = rgb(&file, None).await;
-    assert_eq!(pixels.len(), (w * h * 3) as usize);
-    // The red block's middle, found in the screenshot.
-    let red: Vec<(u32, u32)> = (0..h)
-        .flat_map(|y| (0..w).map(move |x| (x, y)))
-        .filter(|(x, y)| {
-            let i = ((y * w + x) * 3) as usize;
-            pixels[i] > 200 && pixels[i + 1] < 60 && pixels[i + 2] < 60
-        })
-        .collect();
-    assert!(
-        red.len() > 1000,
-        "the red block is not in the screenshot ({} pixels)",
-        red.len()
-    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let red: Vec<(u32, u32)> = loop {
+        let shot = rig.ok("screen.screenshot", json!({})).await;
+        let said = shot["text"].as_str().unwrap();
+        assert!(said.contains("1280×720") && said.contains("1.500"), "{said}");
+        let (png, w, h) = png_of(&shot);
+        assert_eq!((w, h), (1280, 720));
+        std::fs::write(&file, &png).unwrap();
+        let pixels = rgb(&file, None).await;
+        assert_eq!(pixels.len(), (w * h * 3) as usize);
+        let red: Vec<(u32, u32)> = (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .filter(|(x, y)| {
+                let i = ((y * w + x) * 3) as usize;
+                pixels[i] > 200 && pixels[i + 1] < 60 && pixels[i + 2] < 60
+            })
+            .collect();
+        if red.len() > 1000 {
+            break red;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the red block is not in the screenshot ({} pixels)",
+            red.len()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
     let cx = red.iter().map(|p| f64::from(p.0)).sum::<f64>() / red.len() as f64;
     let cy = red.iter().map(|p| f64::from(p.1)).sum::<f64>() / red.len() as f64;
 

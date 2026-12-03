@@ -101,6 +101,7 @@ jobs:
       # A test that lacks something it needs prints a SKIPPED line and
       # passes. Here nothing may be lacking.
       - name: No test skipped itself
+        if: ${{ !cancelled() }}
         run: |
           grep -aE 'SKIPPED|^skipped: ' "$RUNNER_TEMP/scripts.log" "$RUNNER_TEMP/test.log" > "$RUNNER_TEMP/skipped.log" || true
           if [ -s "$RUNNER_TEMP/skipped.log" ]; then
