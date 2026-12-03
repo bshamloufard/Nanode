@@ -779,10 +779,13 @@ impl Core {
                 // A write in progress is finished first; the harness is
                 // stopped on the way out, and starts no new work meanwhile.
                 self.shutdown_requested = true;
+                // The answer is queued before the stop: the connection
+                // sends what is queued once it sees the stop, then closes.
+                self.send(DaemonToControl::Res(Response::done(req.id)));
                 if !self.capsules.is_running() {
                     let _ = self.stop.send(true);
                 }
-                Response::done(req.id)
+                return;
             }
             ControlCall::CapsuleWrite(w) => {
                 tracing::info!(reason = ?w.reason, "capsule.write");
@@ -3019,5 +3022,85 @@ mod tests {
         );
         assert_eq!(capabilities(true, false), [Capability::Desktop]);
         assert_eq!(capabilities(false, true), []);
+    }
+
+    /// The connection sends what is queued once it sees the stop, and then
+    /// closes: the answer to `shutdown` must be queued by then. Checked as
+    /// the connection does it, from another thread, many times over.
+    #[test]
+    fn the_answer_to_shutdown_is_queued_before_the_stop() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let dir = tempfile::tempdir().expect("tmp");
+        let settings = Settings {
+            home: dir.path().join("home"),
+            workspace: dir.path().join("workspace"),
+            pi_bin: dir.path().join("no-pi"),
+            extension_dir: dir.path().join("no-extension"),
+            agent_user: None,
+            allow_root_agent: true,
+            exe: dir.path().join("no-nanoded"),
+            chromium_bin: None,
+            test: Default::default(),
+        };
+        let (stop, mut stopped) = watch::channel(false);
+        let (target, _target) = watch::channel(Target::default());
+        let forwarder = "127.0.0.1:9".parse().expect("address");
+        let (core, _task) = {
+            let _rt = rt.enter();
+            start(
+                settings,
+                Resolution::Same,
+                Uuid::new_v4(),
+                stop,
+                target,
+                forwarder,
+            )
+        };
+        let welcome: Welcome = serde_json::from_value(json!({
+            "protocol": 1,
+            "thread_id": Uuid::new_v4(),
+            "session_token": "fake-session-token",
+            "proxy_token": "fake-proxy-token",
+            "git_token": "fake-git-token",
+            "acked_event_n": 0,
+            "resolved_approvals": [],
+            "config": {
+                "model": "fake-model",
+                "git_user": {"name": "Fake", "email": "fake@example.invalid"},
+                "git_proxy_url": "http://127.0.0.1:9/git"
+            }
+        }))
+        .expect("welcome");
+        let (link, mut out) = mpsc::unbounded_channel();
+        core.send(Msg::Connected {
+            welcome: Box::new(welcome),
+            link,
+            control_url: Url::parse("ws://127.0.0.1:9/").expect("url"),
+            opened_with: "fake-daemon-token".to_owned(),
+        })
+        .expect("core");
+        for id in 1..=300 {
+            stopped.borrow_and_update();
+            core.send(Msg::Control(Box::new(ControlToDaemon::Req(ControlRequest {
+                id,
+                call: ControlCall::Shutdown(nanode_proto::daemon::Shutdown {
+                    reason: "test".to_owned(),
+                }),
+            }))))
+            .expect("core");
+            while !stopped.has_changed().expect("stop") {
+                std::hint::spin_loop();
+            }
+            let mut answered = false;
+            while let Ok(msg) = out.try_recv() {
+                answered |= matches!(msg, DaemonToControl::Res(res) if res.id == id);
+            }
+            assert!(answered, "shutdown {id}: the stop came before its answer");
+        }
+        rt.shutdown_background();
     }
 }
