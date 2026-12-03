@@ -267,6 +267,33 @@ async fn marking_a_deleting_thread_read_answers_thread_deleting() {
 }
 
 #[tokio::test]
+async fn a_new_thread_with_a_used_client_msg_id_is_refused() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let message = json!({ "client_msg_id": "c-1", "text": "first" });
+    let (status, body) = app
+        .post(
+            &token,
+            "/v1/threads",
+            json!({ "id": Uuid::new_v4(), "message": message }),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let second = Uuid::new_v4();
+    let (status, body) = app
+        .post(&token, "/v1/threads", json!({ "id": second, "message": message }))
+        .await;
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (400, Some("invalid_request")),
+        "{body}"
+    );
+    let (status, _) = app.get(&token, &format!("/v1/threads/{second}")).await;
+    assert_eq!(status, 404, "no empty thread is left behind");
+}
+
+#[tokio::test]
 async fn a_settings_patch_keeps_following_the_server_default_model() {
     let db = need_db!();
     let app = TestApp::start(db).await;

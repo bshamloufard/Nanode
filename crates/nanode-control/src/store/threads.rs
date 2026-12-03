@@ -35,6 +35,9 @@ pub enum CreateOutcome {
     Existing(ThreadRow),
     /// Another user holds the id.
     Taken,
+    /// The message's `client_msg_id` already names a message of another
+    /// thread. Nothing was created.
+    MessageIdUsed,
 }
 
 /// What sending a message did.
@@ -176,14 +179,10 @@ impl Store {
                 .await?
                 .is_none()
         {
-            // The client reused a client_msg_id of another thread. The
-            // thread is still created; the message is the earlier one.
+            // The client reused a client_msg_id of another thread. A thread
+            // without the message it was created for would look empty.
             tx.rollback().await?;
-            return Box::pin(self.create_thread(&NewThread {
-                message: None,
-                ..new.clone()
-            }))
-            .await;
+            return Ok(CreateOutcome::MessageIdUsed);
         }
         tx.commit().await?;
         Ok(CreateOutcome::Created(committed))

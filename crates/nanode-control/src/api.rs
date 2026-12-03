@@ -246,6 +246,9 @@ async fn create_thread(
             ErrorCode::ThreadIdTaken,
             "Another thread already has this id.",
         )),
+        CreateOutcome::MessageIdUsed => Err(ApiError::invalid(
+            "message.client_msg_id is already used by a message of another thread.",
+        )),
     }
 }
 
