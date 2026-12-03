@@ -229,9 +229,12 @@ fn browser_dirs(dir: &std::path::Path, group: Option<i32>) -> Vec<std::path::Pat
     dirs
 }
 
-/// Checks the browser left none of `dirs` behind.
+/// Checks the browser left none of `dirs` behind, a link included.
 fn assert_gone(dirs: &[std::path::PathBuf]) {
-    let left: Vec<&std::path::PathBuf> = dirs.iter().filter(|d| d.exists()).collect();
+    let left: Vec<&std::path::PathBuf> = dirs
+        .iter()
+        .filter(|d| std::fs::symlink_metadata(d).is_ok())
+        .collect();
     assert!(left.is_empty(), "the browser left {left:?}");
 }
 

@@ -56,17 +56,64 @@ const AGENT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 /// Runs the browser with its stdin as fd 3 and its stdout as fd 4, where
 /// `--remote-debugging-pipe` reads and writes. A shell does it because
 /// mapping descriptors in the child directly needs `unsafe`. It first
-/// empties `TMPDIR`, as the agent user, of what a killed browser left.
-const PIPE_SHIM: &str = r#"rm -rf -- "$TMPDIR" && mkdir -m 700 -- "$TMPDIR" || exit 1
+/// empties the browser's temporary directory (`$NANODE_BROWSER_TMP`, in the
+/// agent's home), as the agent user, of what a killed browser left; when
+/// `TMPDIR` is another path, it makes it a link to that directory.
+const PIPE_SHIM: &str = r#"d=$NANODE_BROWSER_TMP
+unset NANODE_BROWSER_TMP
+rm -rf -- "$d" && mkdir -m 700 -- "$d" || exit 1
+if [ "$TMPDIR" != "$d" ]; then
+  rm -f -- "$TMPDIR"
+  ln -s -- "$d" "$TMPDIR" 2>/dev/null
+  [ "$(readlink -- "$TMPDIR")" = "$d" ] && [ "$(stat -c %u -- "$TMPDIR")" = "$(id -u)" ] ||
+    { echo "cannot link $TMPDIR to $d" >&2; exit 1; }
+fi
 exec "$0" "$@" 3<&0 4>&1 0</dev/null 1>/dev/null"#;
 
 /// The profile directory, under the agent's home. The browser creates it;
 /// the daemon never reads it.
 const PROFILE_DIR: &str = ".nanode-browser";
 
-/// The browser's `TMPDIR`, under the agent's home: Chromium makes a
-/// directory there for its profile's socket, which a killed browser leaves.
+/// The browser's temporary directory, under the agent's home: Chromium
+/// makes a directory there for its profile's socket, which a killed browser
+/// leaves.
 const TMP_DIR: &str = ".nanode-browser-tmp";
+
+/// The longest `TMPDIR` the browser is given: its socket,
+/// `TMPDIR/org.chromium.Chromium.XXXXXX/SingletonSocket` (45 bytes more),
+/// must fit in a Unix socket's 107, with a margin for other builds' names.
+const MAX_TMPDIR: usize = 107 - 45 - 7;
+
+/// Where a short `TMPDIR` is linked to [`TMP_DIR`] when the home is too
+/// deep for the socket: `/tmp/nanode-b-` and a hash of the home.
+const LINK_PREFIX: &str = "/tmp/nanode-b-";
+
+/// The browser's real temporary directory under `home`, and the `TMPDIR`
+/// it is given: the same path when the socket fits under it, else a short
+/// link in `/tmp` named after the home.
+fn temp_dirs(home: &Path) -> (PathBuf, PathBuf) {
+    let real = home.join(TMP_DIR);
+    if real.as_os_str().len() <= MAX_TMPDIR {
+        return (real.clone(), real);
+    }
+    (real, temp_link(home))
+}
+
+/// The short link for `home`'s browser.
+fn temp_link(home: &Path) -> PathBuf {
+    use sha2::Digest as _;
+    let hash = sha2::Sha256::digest(home.as_os_str().as_encoded_bytes());
+    PathBuf::from(format!("{LINK_PREFIX}{}", hex::encode(&hash[..6])))
+}
+
+/// Removes the link [`temp_link`] names, and nothing else: whatever is at
+/// that path, the call never follows it, and leaves anything but a link.
+fn remove_temp_link(home: &Path) {
+    let link = temp_link(home);
+    if std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) {
+        let _ = std::fs::remove_file(&link);
+    }
+}
 
 /// The longest outline returned by `browser_snapshot`.
 pub const MAX_OUTLINE: usize = 24 * 1024;
@@ -128,6 +175,8 @@ struct Running {
     pgid: Option<i32>,
     /// Where `pgid` is recorded.
     pid_file: PathBuf,
+    /// The agent's home, which names the browser's temporary link.
+    home: PathBuf,
     cdp: Cdp,
     /// The flat session with the page.
     session: String,
@@ -163,6 +212,7 @@ impl Browser {
         if crate::harness::end_recorded_group(&config.pid_file) {
             tracing::warn!("ended the browser a previous daemon left running");
         }
+        remove_temp_link(&config.home);
         Self {
             config,
             state: tokio::sync::Mutex::new(State {
@@ -617,13 +667,17 @@ impl Browser {
             args.push("--no-sandbox".into());
         }
         args.push("about:blank".into());
+        let (tmp_real, tmp_dir) = temp_dirs(&config.home);
+        // Anyone's link there goes; the shim makes the agent's own.
+        remove_temp_link(&config.home);
         let mut cmd = config.runner.command("/bin/sh", &config.cwd);
         cmd.arg("-c")
             .arg(PIPE_SHIM)
             .arg(bin)
             .args(&args)
             .env("HOME", &config.home)
-            .env("TMPDIR", config.home.join(TMP_DIR))
+            .env("NANODE_BROWSER_TMP", &tmp_real)
+            .env("TMPDIR", &tmp_dir)
             .env("DISPLAY", &screen.display)
             .env("PATH", AGENT_PATH)
             .env("LANG", "C.UTF-8")
@@ -653,6 +707,7 @@ impl Browser {
             child,
             pgid,
             pid_file: config.pid_file.clone(),
+            home: config.home.clone(),
             cdp,
             session: String::new(),
             page: String::new(),
@@ -698,6 +753,7 @@ impl State {
         {
             if let Some(gone) = self.running.take() {
                 gone.watcher.abort();
+                remove_temp_link(&gone.home);
             }
             self.forget_references();
         }
@@ -819,6 +875,7 @@ impl Running {
             crate::tools::forget_group(&self.pid_file, pgid);
         }
         let _ = self.child.kill().await;
+        remove_temp_link(&self.home);
     }
 }
 
@@ -1294,5 +1351,55 @@ mod url_tests {
         ] {
             assert!(allowed_url(refused).is_err(), "{refused} was opened");
         }
+    }
+}
+
+#[cfg(test)]
+mod temp_tests {
+    use super::*;
+
+    #[test]
+    fn a_home_too_deep_for_the_socket_gets_a_short_link() {
+        let short = Path::new("/home/agent");
+        assert_eq!(temp_dirs(short), (short.join(TMP_DIR), short.join(TMP_DIR)));
+        let deep = Path::new(
+            "/tmp/ne-abcdef/sb/nanode-00000000-0000-0000-0000-000000000000-1/var/lib/nanode/agent-home",
+        );
+        let (real, tmpdir) = temp_dirs(deep);
+        assert_eq!(real, deep.join(TMP_DIR));
+        assert!(
+            tmpdir.to_string_lossy().starts_with(LINK_PREFIX),
+            "{}",
+            tmpdir.display()
+        );
+        assert!(tmpdir.as_os_str().len() <= MAX_TMPDIR, "{}", tmpdir.display());
+        // Each home has its own.
+        assert_ne!(tmpdir, temp_link(&deep.join("other")));
+    }
+
+    #[test]
+    fn only_a_link_is_removed_and_never_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let link = temp_link(&home);
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"kept").unwrap();
+
+        // A link goes; what it names stays.
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        remove_temp_link(&home);
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"kept");
+
+        // Anything else put there is left alone.
+        std::fs::create_dir(&link).unwrap();
+        std::fs::write(link.join("inside"), b"kept").unwrap();
+        remove_temp_link(&home);
+        assert_eq!(std::fs::read(link.join("inside")).unwrap(), b"kept");
+        std::fs::remove_dir_all(&link).unwrap();
+        std::fs::write(&link, b"kept").unwrap();
+        remove_temp_link(&home);
+        assert_eq!(std::fs::read(&link).unwrap(), b"kept");
+        std::fs::remove_file(&link).unwrap();
     }
 }
