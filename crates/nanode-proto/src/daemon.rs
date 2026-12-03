@@ -265,8 +265,10 @@ pub struct Abort {
     pub through_input_seq: i64,
 }
 
-/// `event` from the daemon: a durable event before it has a `seq`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// `event` from the daemon: a durable event before it has a `seq`. `data`
+/// may be of a type this build does not know, so `Debug` prints its size,
+/// not its content.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonEvent {
     /// Counter per `boot_id`, from 1.
     pub n: i64,
@@ -282,6 +284,18 @@ pub struct DaemonEvent {
     /// Type-specific object; `{}` when absent.
     #[serde(default = "empty_object", deserialize_with = "object_or_empty")]
     pub data: Value,
+}
+
+impl std::fmt::Debug for DaemonEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonEvent")
+            .field("n", &self.n)
+            .field("ts", &self.ts)
+            .field("type", &self.event_type)
+            .field("turn_id", &self.turn_id)
+            .field("data_bytes", &crate::macros::json_len(&self.data))
+            .finish()
+    }
 }
 
 impl DaemonEvent {
@@ -413,8 +427,8 @@ pub struct Tokens {
 /// does not give its type; this crate uses an unsigned integer.
 pub type RequestId = u64;
 
-/// `req` from the daemon.
-#[derive(Clone, Debug, PartialEq)]
+/// `req` from the daemon. `Debug` prints the method, never the params.
+#[derive(Clone, PartialEq)]
 pub struct DaemonRequest {
     /// Pairs the `res` on this connection.
     pub id: RequestId,
@@ -425,13 +439,42 @@ pub struct DaemonRequest {
     pub call: DaemonCall,
 }
 
-/// `req` from the control plane.
-#[derive(Clone, Debug, PartialEq)]
+/// `req` from the control plane. `Debug` prints the method, never the
+/// params.
+#[derive(Clone, PartialEq)]
 pub struct ControlRequest {
     /// Pairs the `res` on this connection.
     pub id: RequestId,
     /// The method and its params.
     pub call: ControlCall,
+}
+
+/// The size of a call's params as written; 0 when they cannot be written.
+fn params_len<E>(parts: Result<(String, Value), E>) -> usize {
+    parts
+        .map(|(_, params)| crate::macros::json_len(&params))
+        .unwrap_or(0)
+}
+
+impl std::fmt::Debug for DaemonRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonRequest")
+            .field("id", &self.id)
+            .field("key", &self.key)
+            .field("method", &self.call.tag())
+            .field("params_bytes", &params_len(self.call.to_parts()))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ControlRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlRequest")
+            .field("id", &self.id)
+            .field("method", &self.call.tag())
+            .field("params_bytes", &params_len(self.call.to_parts()))
+            .finish()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -492,8 +535,10 @@ impl<'de> Deserialize<'de> for ControlRequest {
 }
 
 /// `res`, either way. A method whose result is "none" answers `ok: true`
-/// with no `result`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// with no `result`. `Debug` prints the size of `result`, never its content
+/// (`secrets.list` answers with the user's secrets, `capsule.begin` with
+/// signed URLs), and the error's code.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Response {
     /// The `id` of the `req`.
     pub id: RequestId,
@@ -505,6 +550,17 @@ pub struct Response {
     /// Why it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorInfo>,
+}
+
+impl std::fmt::Debug for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Response")
+            .field("id", &self.id)
+            .field("ok", &self.ok)
+            .field("result_bytes", &self.result.as_ref().map(crate::macros::json_len))
+            .field("error_code", &self.error.as_ref().map(|e| e.code.as_str()))
+            .finish()
+    }
 }
 
 impl Response {
@@ -1052,6 +1108,83 @@ mod tests {
         let stored = ev.into_event(Uuid::nil(), 9, commit);
         assert_eq!(stored.ts, commit);
         assert_eq!(stored.seq, 9);
+    }
+
+    #[test]
+    fn envelopes_never_print_params_results_or_payloads() {
+        let secret = "sk-ant-fake-user-secret-value";
+        let url = "https://blobs.example/put?X-Signature=nanode-dummy-sig";
+        let secrets = Response::success(
+            7,
+            &SecretsListResult {
+                secrets: vec![SecretValue {
+                    name: "API_KEY".into(),
+                    value: Secret::new(secret),
+                }],
+            },
+        )
+        .unwrap();
+        let begin = Response::success(
+            8,
+            &CapsuleBeginResult {
+                missing: vec![MissingBlob {
+                    sha256: serde_json::from_value(json!("ab".repeat(32))).unwrap(),
+                    put_url: Secret::new(url),
+                }],
+            },
+        )
+        .unwrap();
+        let unknown_req: ControlToDaemon = serde_json::from_value(
+            json!({"t": "req", "id": 9, "method": "vault.read", "params": {"token": secret}}),
+        )
+        .unwrap();
+        let known_req = DaemonToControl::Req(DaemonRequest {
+            id: 10,
+            key: "k-10".into(),
+            call: DaemonCall::ArtifactLink(ArtifactLink {
+                kind: ArtifactKind::from("link"),
+                title: "t".into(),
+                url: url.into(),
+            }),
+        });
+        let unknown_msg: DaemonToControl =
+            serde_json::from_value(json!({"t": "telemetry", "blob": secret})).unwrap();
+        let event = DaemonEvent {
+            n: 1,
+            ts: crate::time::parse_ts("2026-12-03T01:00:00.000Z").unwrap(),
+            event_type: "future.event".into(),
+            turn_id: None,
+            data: json!({"text": secret}),
+        };
+        let printed = [
+            format!("{secrets:?}"),
+            format!("{begin:?}"),
+            format!("{:?}", ControlToDaemon::Res(secrets.clone())),
+            format!("{:?}", DaemonToControl::Res(begin.clone())),
+            format!("{unknown_req:?}"),
+            format!("{known_req:?}"),
+            format!("{unknown_msg:?}"),
+            format!("{event:?}"),
+            format!("{:?}", event.clone().into_event(Uuid::nil(), 1, event.ts)),
+        ];
+        for p in &printed {
+            assert!(!p.contains("sk-ant-fake"), "{p}");
+            assert!(!p.contains("blobs.example") && !p.contains("nanode-dummy"), "{p}");
+        }
+        // What is printed is enough to follow a conversation.
+        assert!(
+            printed[0].contains("id: 7") && printed[0].contains("ok: true"),
+            "{}",
+            printed[0]
+        );
+        assert!(printed[4].contains("vault.read"), "{}", printed[4]);
+        assert!(
+            printed[5].contains("artifact.link") && printed[5].contains("k-10"),
+            "{}",
+            printed[5]
+        );
+        assert!(printed[6].contains("telemetry"), "{}", printed[6]);
+        assert!(printed[7].contains("future.event"), "{}", printed[7]);
     }
 
     #[test]

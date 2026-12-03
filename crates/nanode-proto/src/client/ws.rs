@@ -335,6 +335,22 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn unknown_payloads_are_not_printed() {
+        let op: ClientOp =
+            serde_json::from_value(json!({"op": "future.op", "token": "sk-ant-fake-in-unknown"})).unwrap();
+        let msg: ServerMsg =
+            serde_json::from_value(json!({"op": "future.msg", "url": "https://x.example/?sig=nanode-dummy"}))
+                .unwrap();
+        for printed in [format!("{op:?}"), format!("{msg:?}")] {
+            assert!(printed.contains("future."), "{printed}");
+            assert!(
+                !printed.contains("sk-ant-fake") && !printed.contains("nanode-dummy"),
+                "{printed}"
+            );
+        }
+    }
+
+    #[test]
     fn unknown_op_round_trips() {
         let raw = json!({"op": "typing", "thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01", "on": true});
         let op: ClientOp = serde_json::from_value(raw.clone()).unwrap();
