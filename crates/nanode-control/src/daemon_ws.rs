@@ -22,7 +22,7 @@ use nanode_proto::daemon::{
     InputKind, PrOpenResult, Response, Status, Tokens, Welcome, close,
 };
 use nanode_proto::events::{DaemonEventVerdict, check_daemon_event};
-use nanode_proto::events::{TriggerReceived, TriggerSource};
+use nanode_proto::events::{PushDefaultBranchDetails, TriggerReceived, TriggerSource};
 use nanode_proto::{ErrorCode, Event, EventData, PROTOCOL_VERSION, Secret};
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
@@ -907,21 +907,10 @@ fn internal(id: u64) -> Response {
     Response::failure(id, ErrorInfo::new(ErrorCode::Internal, "Try again."))
 }
 
-/// `details` of a `push_default_branch` approval, as events.md has it. The
-/// shared type in `nanode_proto` lacks `old_sha`, so the check is here.
-#[derive(serde::Deserialize)]
-struct PushDetails {
-    repo: String,
-    #[serde(rename = "ref")]
-    git_ref: String,
-    old_sha: String,
-    new_sha: String,
-}
-
 /// Whether `details` are `{repo, ref, old_sha, new_sha}` for a branch, with
 /// both commits written as hex.
 fn push_details_valid(details: &serde_json::Map<String, Value>) -> bool {
-    let Ok(d) = serde_json::from_value::<PushDetails>(Value::Object(details.clone())) else {
+    let Ok(d) = PushDefaultBranchDetails::from_details(details) else {
         return false;
     };
     let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());

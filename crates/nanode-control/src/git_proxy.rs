@@ -53,7 +53,7 @@ mod pktline;
 mod tests;
 
 use head::{HeadError, HeadReader};
-use pktline::{PktError, REF_NOT_ALLOWED, Refusal, rejection};
+use pktline::{PktError, Refusal, rejection};
 
 /// The username git presents with the git token.
 pub const USERNAME: &str = "x-nanode";
@@ -495,7 +495,7 @@ async fn refuse_push(body: BodyDataStream, head: &head::Head, refusal: Refusal<'
             ),
             Refusal::RefNotAllowed => error(
                 StatusCode::FORBIDDEN,
-                REF_NOT_ALLOWED,
+                codes::REF_NOT_ALLOWED,
                 "Only branches can be pushed.",
             ),
         };

@@ -250,9 +250,6 @@ pub(super) enum Refusal<'a> {
     RefNotAllowed,
 }
 
-/// The code of [`Refusal::RefNotAllowed`] (daemon-protocol.md, Git, step 3).
-pub(super) const REF_NOT_ALLOWED: &str = "ref_not_allowed";
-
 impl Refusal<'_> {
     /// The `ng` line for `refname`, without the pkt-line length prefix.
     pub(super) fn status_line(self, refname: &str) -> String {
@@ -260,7 +257,10 @@ impl Refusal<'_> {
             Self::ApprovalRequired(branch) => {
                 nanode_proto::codes::approval_required_status_line(refname, branch)
             }
-            Self::RefNotAllowed => format!("ng {refname} {REF_NOT_ALLOWED}: only branches can be pushed"),
+            Self::RefNotAllowed => format!(
+                "ng {refname} {}: only branches can be pushed",
+                nanode_proto::codes::REF_NOT_ALLOWED
+            ),
         }
     }
 }

@@ -147,7 +147,10 @@ For every request the proxy:
    body, and answers with a `report-status` that rejects every update as
    `ng <ref> approval_required: pushing to <branch> needs approval
    (push_default_branch)`. Git prints this as a rejected push. A push
-   without the `report-status` capability is answered 403 instead.
+   without the `report-status` capability is answered 403 instead. These
+   checks (branches only, the old commit, single use) are enforced here; the
+   daemon's push hook only warns early, and cannot see a tag created and
+   pushed in one command.
 4. Adds a GitHub installation token scoped to that one repository and
    streams the request to `https://github.com/{owner}/{repo}.git/…` and the
    answer back, unchanged.
