@@ -440,3 +440,87 @@ async fn sigterm_exits_cleanly_and_closes_the_connection() {
     assert!(status.success(), "{status:?}");
     assert!(wait_until(|| e.cp.open_connections() == 0).await);
 }
+
+/// One request on the daemon's local socket, as the extension sends it.
+async fn local_call(socket: &std::path::Path, method: &str, params: serde_json::Value) -> serde_json::Value {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::UnixStream::connect(socket).await.expect("connect");
+    let request = serde_json::json!({"method": method, "params": params});
+    stream
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .expect("write");
+    let mut line = String::new();
+    tokio::io::BufReader::new(stream)
+        .read_line(&mut line)
+        .await
+        .expect("read");
+    serde_json::from_str(&line).expect("json")
+}
+
+/// The names of a process's children.
+fn children_of(pid: i32) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir("/proc").expect("proc").flatten() {
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
+            continue;
+        };
+        let ppid = stat[close + 1..].split_whitespace().nth(1);
+        if ppid == Some(pid.to_string().as_str()) {
+            out.push(stat[open + 1..close].to_owned());
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn the_screen_tools_answer_on_the_socket_and_start_nothing_unasked() {
+    let mut e = Env::new().await;
+    e.write_boot("nanode-dummy-boot-1");
+    let d = e.spawn(&[("NANODE_CHROMIUM_BIN", "/nonexistent/chromium")]);
+    let hello = e.cp.wait_for_hello(0, DEADLINE).await.expect("hello");
+    assert!(e.cp.wait_for_status(hello.conn, DEADLINE).await);
+    let socket = e.home.join("run/daemon.sock");
+
+    let snapshot = local_call(&socket, "browser.snapshot", serde_json::json!({})).await;
+    assert_eq!(snapshot["ok"], false);
+    assert_eq!(snapshot["error"]["code"], "browser_unavailable");
+    let stop = local_call(&socket, "record.stop", serde_json::json!({})).await;
+    assert_eq!(stop["error"]["code"], "invalid_request");
+    let refused = local_call(
+        &socket,
+        "browser.open",
+        serde_json::json!({"url": "file:///etc/passwd"}),
+    )
+    .await;
+    assert_eq!(refused["error"]["code"], "invalid_request");
+    // The setting survives the daemon's re-exec, and a missing browser is
+    // said before any desktop is started for it.
+    let missing = local_call(
+        &socket,
+        "browser.open",
+        serde_json::json!({"url": "http://127.0.0.1:9/"}),
+    )
+    .await;
+    assert_eq!(missing["error"]["code"], "browser_unavailable");
+    assert!(
+        missing["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("/nonexistent/chromium")),
+        "{missing}"
+    );
+    let unknown = local_call(&socket, "screen.nothing", serde_json::json!({})).await;
+    assert_eq!(unknown["error"]["code"], "unknown_method");
+
+    // Nothing was started for any of it.
+    let children = children_of(d.pid);
+    assert!(
+        children.iter().all(|c| !["chrom", "ffmpeg", "Xvfb", "xdotool"]
+            .iter()
+            .any(|p| c.contains(p))),
+        "{children:?}"
+    );
+}
