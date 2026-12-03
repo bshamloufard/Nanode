@@ -19,6 +19,7 @@ anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
+nanode-proto = { path = "../nanode-proto" }
 nix.workspace = true
 rand.workspace = true
 rustls.workspace = true
@@ -32,6 +33,7 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 nanode-fakes = { path = "../nanode-fakes" }
 nanode-provider-check = { path = "../nanode-provider-check" }
 nanode-sandbox = { path = "../nanode-sandbox" }

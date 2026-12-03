@@ -20,8 +20,9 @@ use crate::macros::null_default;
 /// A durable event as it is stored and forwarded (events.md, Envelope).
 ///
 /// `data` is kept as JSON so that an event of a type this build does not know
-/// passes through unchanged. [`Event::parse`] gives the typed view.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// passes through unchanged. [`Event::parse`] gives the typed view. For the
+/// same reason `Debug` prints the size of `data`, not its content.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     /// The thread the event belongs to.
     pub thread_id: Uuid,
@@ -40,6 +41,19 @@ pub struct Event {
     /// reads as `{}`.
     #[serde(default = "empty_object", deserialize_with = "object_or_empty")]
     pub data: Value,
+}
+
+impl std::fmt::Debug for Event {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Event")
+            .field("thread_id", &self.thread_id)
+            .field("seq", &self.seq)
+            .field("ts", &self.ts)
+            .field("type", &self.event_type)
+            .field("turn_id", &self.turn_id)
+            .field("data_bytes", &crate::macros::json_len(&self.data))
+            .finish()
+    }
 }
 
 impl Event {

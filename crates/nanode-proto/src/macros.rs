@@ -107,7 +107,7 @@ macro_rules! tagged_union {
         }
     ) => {
         $(#[$meta])*
-        #[derive(Clone, Debug, PartialEq)]
+        #[derive(Clone, PartialEq)]
         // Messages are built, sent and dropped; boxing the large payloads
         // would only make matching on them clumsier.
         #[allow(clippy::large_enum_variant)]
@@ -120,6 +120,23 @@ macro_rules! tagged_union {
                 /// The payload as read.
                 payload: ::serde_json::Value,
             },
+        }
+
+        // Hand-written: an unknown payload is opaque, so it may hold
+        // anything (a token, a signed URL, a secret); only its size is
+        // printed. Known payloads print through their own `Debug`, which
+        // redacts every `Secret`.
+        impl ::core::fmt::Debug for $name {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                match self {
+                    $( Self::$variant(payload) => f.debug_tuple(stringify!($variant)).field(payload).finish(), )+
+                    Self::Unknown { tag, payload } => f
+                        .debug_struct("Unknown")
+                        .field("tag", tag)
+                        .field("payload_bytes", &$crate::macros::json_len(payload))
+                        .finish(),
+                }
+            }
         }
 
         impl $name {
@@ -210,6 +227,12 @@ macro_rules! internally_tagged {
             }
         }
     };
+}
+
+/// The size of a JSON value as written, for `Debug` impls that must not
+/// print the value itself.
+pub(crate) fn json_len(value: &serde_json::Value) -> usize {
+    serde_json::to_vec(value).map(|v| v.len()).unwrap_or(0)
 }
 
 /// A known tag with no payload fields may arrive as `null` or absent; its

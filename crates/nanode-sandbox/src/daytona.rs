@@ -35,9 +35,9 @@ use wire::{
 };
 
 use crate::{
-    BOOT_FILE_PATH, BootFile, Capabilities, EXEC_OUTPUT_CAP, ExecOutput, ExecSpec, ExposedPort, Isolation,
-    LiveViewKind, PauseKind, ProviderCheckHooks, ProviderError, ResumeOutcome, SandboxInfo, SandboxProvider,
-    SandboxRef, SandboxSpec,
+    BOOT_FILE_PATH, BootFile, Capabilities, EXEC_OUTPUT_CAP, EXEC_TIMEOUT_EXIT_CODE, ExecOutput, ExecSpec,
+    ExposedPort, Isolation, LiveViewKind, PauseKind, ProviderCheckHooks, ProviderError, ResumeOutcome,
+    SandboxInfo, SandboxProvider, SandboxRef, SandboxSpec,
 };
 
 /// The provider name in every [`SandboxRef`] this adapter makes.
@@ -48,6 +48,12 @@ pub const DAEMON_SESSION: &str = "nanode";
 
 /// Daytona's longest signed preview URL.
 const MAX_PREVIEW_SECS: u64 = 86_400;
+
+/// Most pages `list` reads (200 sandboxes each).
+const MAX_LIST_PAGES: usize = 500;
+
+/// Longest list cursor taken; the seen ones are kept to spot a loop.
+const MAX_LIST_CURSOR: usize = 4096;
 
 /// Builds the adapter from the environment (see [`DaytonaConfig::from_env`]).
 /// The value is both a [`SandboxProvider`] and its [`ProviderCheckHooks`].
@@ -74,12 +80,16 @@ impl std::fmt::Debug for DaytonaProvider {
 /// One step of a lifecycle loop that posted an action.
 enum Posted {
     /// Daytona accepted it; this is the sandbox it answered with.
-    Accepted(WireSandbox),
+    Accepted(Box<WireSandbox>),
     /// Try again after a wait (409, rate limit, 5xx, timeout), with
     /// Daytona's hint.
     Wait(Option<Duration>),
-    /// 400: the state moved under us; read it again.
+    /// 400, and the state has moved since: read it again.
     Reread,
+    /// 400 (not a quota), with Daytona's message: the state moved under
+    /// us, or Daytona will not do it. Only `sort_posted` answers this;
+    /// `post_action` turns it into `Reread` or `Fatal`.
+    Refused(String),
 }
 
 impl DaytonaProvider {
@@ -215,6 +225,16 @@ impl DaytonaProvider {
             .ok_or_else(|| ProviderError::fatal("Daytona sent no toolboxProxyUrl"))?;
         let base =
             Url::parse(base).map_err(|_| ProviderError::fatal("Daytona sent an invalid toolboxProxyUrl"))?;
+        // Every toolbox request carries the API key: it goes nowhere but
+        // the API's host or Daytona's own domain.
+        if !self.config.toolbox_allowed(&base) {
+            return Err(ProviderError::fatal(format!(
+                "Daytona sent a toolboxProxyUrl on {}://{}, outside the allowed hosts; nothing was sent there \
+                 (see DAYTONA_TOOLBOX_HOST_SUFFIX)",
+                base.scheme(),
+                base.host_str().unwrap_or("")
+            )));
+        }
         let mut all = vec![sb.id.as_str()];
         all.extend_from_slice(segments);
         join(&base, &all)
@@ -232,11 +252,7 @@ impl DaytonaProvider {
 
     /// One `GET /sandbox/{id}`.
     async fn fetch(&self, id: &str, deadline: Instant) -> Result<WireSandbox, Failure> {
-        let url = self.api(&["sandbox", id]).map_err(|e| Failure {
-            status: Some(reqwest::StatusCode::BAD_REQUEST),
-            retry_after: None,
-            message: e.to_string(),
-        })?;
+        let url = self.api(&["sandbox", id]).map_err(local_failure)?;
         self.http
             .send_json(self.http.request(Method::GET, url), deadline)
             .await
@@ -262,7 +278,10 @@ impl DaytonaProvider {
     /// deadline, or fails `Transient` when that is not possible.
     async fn nap(&self, deadline: Instant, hint: Option<Duration>) -> Result<(), ProviderError> {
         let wait = hint.unwrap_or_else(|| jittered(self.config.poll_interval));
-        if Instant::now() + wait > deadline && hint.is_some() {
+        // `checked_add`: a hint is clamped already, but an overflowing
+        // `Instant + Duration` would panic, so it is never assumed.
+        let past_deadline = Instant::now().checked_add(wait).is_none_or(|t| t > deadline);
+        if past_deadline && hint.is_some() {
             // Daytona asked for more time than is left: hand the hint up.
             return Err(ProviderError::Transient { retry_after: hint });
         }
@@ -273,21 +292,54 @@ impl DaytonaProvider {
         }
     }
 
-    /// `POST /sandbox/{id}/{action}`, sorted into what the loop does next.
-    async fn post_action(&self, id: &str, action: &str, deadline: Instant) -> Result<Posted, ProviderError> {
+    /// `POST /sandbox/{id}/{action}` on a sandbox last seen in state
+    /// `before`, sorted into what the loop does next.
+    ///
+    /// Daytona answers 400 both when the state moved under us (the action
+    /// no longer applies) and when it will not do the action at all. The
+    /// sandbox is read once more to tell them apart: if it is still in
+    /// `before`, nothing is moving, so posting again would loop until the
+    /// deadline; that is `Fatal`, with Daytona's message.
+    async fn post_action(
+        &self,
+        id: &str,
+        action: &str,
+        before: &str,
+        deadline: Instant,
+    ) -> Result<Posted, ProviderError> {
         let url = self.api(&["sandbox", id, action])?;
         tracing::info!(sandbox = id, action, "daytona lifecycle call");
-        self.sort_posted(
+        let posted = self.sort_posted(
             self.http
                 .send_json(self.http.request(Method::POST, url), deadline)
                 .await,
-        )
+        )?;
+        let Posted::Refused(message) = posted else {
+            return Ok(posted);
+        };
+        match self.read(id, deadline).await? {
+            Some(sb) if sb.state() == before && !is_transitional(before) => {
+                tracing::warn!(
+                    sandbox = id,
+                    action,
+                    state = before,
+                    "daytona refused a lifecycle call"
+                );
+                Err(ProviderError::fatal(format!(
+                    "Daytona refused to {action} the sandbox in state {before}: {message}"
+                )))
+            }
+            // Moved (or gone): the loop reads it again and carries on.
+            _ => Ok(Posted::Reread),
+        }
     }
 
     fn sort_posted(&self, result: Result<WireSandbox, Failure>) -> Result<Posted, ProviderError> {
         match result {
-            Ok(sb) => Ok(Posted::Accepted(sb)),
-            Err(f) if f.code() == Some(400) && !http::is_quota_message(&f.message) => Ok(Posted::Reread),
+            Ok(sb) => Ok(Posted::Accepted(Box::new(sb))),
+            Err(f) if f.code() == Some(400) && !http::is_quota_message(&f.message) => {
+                Ok(Posted::Refused(f.message))
+            }
             Err(f) => match f.to_error() {
                 ProviderError::Transient { retry_after } => Ok(Posted::Wait(retry_after)),
                 other => Err(other),
@@ -306,11 +358,11 @@ impl DaytonaProvider {
                 "started" => return Ok(sb),
                 "error" | "build_failed" => return Err(sandbox_error(&sb)),
                 "destroying" => return Err(ProviderError::NotFound),
-                "stopped" | "paused" | "archived" if !asked_start => {
-                    match self.post_action(id, "start", deadline).await? {
+                state @ ("stopped" | "paused" | "archived") if !asked_start => {
+                    match self.post_action(id, "start", state, deadline).await? {
                         Posted::Accepted(_) => asked_start = true,
                         Posted::Wait(h) => hint = h,
-                        Posted::Reread => {}
+                        Posted::Reread | Posted::Refused(_) => {}
                     }
                 }
                 _ => {}
@@ -319,9 +371,31 @@ impl DaytonaProvider {
         }
     }
 
-    /// The command line that starts the daemon.
-    fn daemon_command(&self) -> Result<String, ProviderError> {
-        quote_argv(&[self.config.daemon_path.as_str(), "--boot-file", BOOT_FILE_PATH])
+    /// The command line that starts the daemon, as root: the session runs
+    /// as the sandbox's user, so through `sudo -n` unless that is root.
+    /// The argv is fixed; nothing in it comes from a caller.
+    fn daemon_command(&self, sb: &WireSandbox) -> Result<String, ProviderError> {
+        let user = sb.user.as_deref().unwrap_or(&self.config.agent_user);
+        let mut argv = Vec::with_capacity(5);
+        if user != "root" {
+            argv.extend(["sudo", "-n"]);
+        }
+        argv.extend([self.config.daemon_path.as_str(), "--boot-file", BOOT_FILE_PATH]);
+        quote_argv(&argv)
+    }
+
+    /// The contract's error for a failed toolbox call. A toolbox 404 says
+    /// that a file, folder or session is missing, or that the sandbox is:
+    /// only the second is `NotFound`, so the sandbox is read to tell.
+    async fn toolbox_error(&self, sb: &WireSandbox, f: Failure, deadline: Instant) -> ProviderError {
+        if f.code() != Some(404) {
+            return f.to_error();
+        }
+        match self.read(&sb.id, deadline).await {
+            Ok(None) => ProviderError::NotFound,
+            Ok(Some(_)) => ProviderError::fatal(format!("the toolbox answered 404: {}", f.message)),
+            Err(e) => e,
+        }
     }
 
     /// Writes the boot file, then starts the daemon in the `nanode` session
@@ -334,7 +408,7 @@ impl DaytonaProvider {
         deadline: Instant,
     ) -> Result<bool, ProviderError> {
         self.write_boot_file(sb, boot, deadline).await?;
-        let command = self.daemon_command()?;
+        let command = self.daemon_command(sb)?;
         let session_url = self.toolbox(sb, &["process", "session", DAEMON_SESSION])?;
         match self
             .http
@@ -362,7 +436,7 @@ impl DaytonaProvider {
                     Ok(_) => {}
                     // Made meanwhile by a concurrent call.
                     Err(f) if f.code() == Some(409) => {}
-                    Err(f) => return Err(f.to_error()),
+                    Err(f) => return Err(self.toolbox_error(sb, f, deadline).await),
                 }
             }
             Err(f) => return Err(f.to_error()),
@@ -372,31 +446,37 @@ impl DaytonaProvider {
             command: &command,
             run_async: true,
         };
-        self.http
+        if let Err(f) = self
+            .http
             .send(self.http.request(Method::POST, url).json(&body), deadline)
             .await
-            .map_err(|f| f.to_error())?;
+        {
+            return Err(self.toolbox_error(sb, f, deadline).await);
+        }
         tracing::info!(sandbox = %sb.id, "daemon started");
         Ok(true)
     }
 
-    /// Writes [`BOOT_FILE_PATH`], mode 0600, owned by the agent user.
+    /// Writes [`BOOT_FILE_PATH`], mode 0600, owned by root, in a directory
+    /// of mode 0700 owned by root (the contract's `/run/nanode`).
     ///
-    /// The toolbox's upload has no mode parameter, so the file is created
-    /// with the toolbox's default mode and then narrowed with
-    /// `POST /files/permissions`. Its directory is first narrowed to 0700
-    /// and the agent user, so the file is never readable by another
-    /// unprivileged user, even in that window.
+    /// The toolbox's upload has no mode parameter and cannot replace a file
+    /// in one step, so the file is uploaded under a temporary name in the
+    /// same directory, narrowed there with `POST /files/permissions`, and
+    /// only then moved onto the boot file's name with `POST /files/move`.
+    /// The daemon never reads a half-written or wider file, and the
+    /// directory is narrowed first so no unprivileged user can read the
+    /// temporary one either. The move refuses an existing destination
+    /// (409), so an old boot file is deleted just before it.
     async fn write_boot_file(
         &self,
         sb: &WireSandbox,
         boot: &BootFile,
         deadline: Instant,
     ) -> Result<(), ProviderError> {
-        let dir = BOOT_FILE_PATH
+        let (dir, _) = BOOT_FILE_PATH
             .rsplit_once('/')
-            .map(|(d, _)| d)
-            .filter(|d| !d.is_empty())
+            .filter(|(d, _)| !d.is_empty())
             .ok_or_else(|| ProviderError::fatal("boot file path has no directory"))?;
         match self.set_permissions(sb, dir, "0700", deadline).await {
             Ok(()) => {}
@@ -405,36 +485,93 @@ impl DaytonaProvider {
                 url.query_pairs_mut()
                     .append_pair("path", dir)
                     .append_pair("mode", "0700");
-                self.http
+                if let Err(f) = self
+                    .http
                     .send(self.http.request(Method::POST, url), deadline)
                     .await
-                    .map_err(|f| f.to_error())?;
-                self.set_permissions(sb, dir, "0700", deadline)
-                    .await
-                    .map_err(|f| f.to_error())?;
+                {
+                    return Err(self.toolbox_error(sb, f, deadline).await);
+                }
+                if let Err(f) = self.set_permissions(sb, dir, "0700", deadline).await {
+                    return Err(self.toolbox_error(sb, f, deadline).await);
+                }
             }
             Err(f) => return Err(f.to_error()),
         }
+        let temp = format!("{dir}/.boot.json.{}", uuid::Uuid::new_v4().simple());
+        let written = self.place_boot_file(sb, boot, &temp, deadline).await;
+        if written.is_err() {
+            // Best effort: a leftover holds a token only root can read.
+            let _ = self.delete_file(sb, &temp, deadline).await;
+        }
+        written?;
+        tracing::info!(sandbox = %sb.id, "boot file written");
+        Ok(())
+    }
+
+    /// Uploads the boot file as `temp`, narrows it, and moves it into place.
+    async fn place_boot_file(
+        &self,
+        sb: &WireSandbox,
+        boot: &BootFile,
+        temp: &str,
+        deadline: Instant,
+    ) -> Result<(), ProviderError> {
         let json =
             serde_json::to_vec(boot).map_err(|_| ProviderError::fatal("cannot serialise the boot file"))?;
         let mut url = self.toolbox(sb, &["files", "upload-v2"])?;
-        url.query_pairs_mut().append_pair("path", BOOT_FILE_PATH);
+        url.query_pairs_mut().append_pair("path", temp);
         let part = reqwest::multipart::Part::bytes(json)
             .file_name("boot.json")
             .mime_str("application/octet-stream")
             .map_err(|_| ProviderError::fatal("cannot build the upload"))?;
         let form = reqwest::multipart::Form::new().part("file", part);
-        self.http
+        if let Err(f) = self
+            .http
             .send(self.http.request(Method::POST, url).multipart(form), deadline)
             .await
-            .map_err(|f| f.to_error())?;
-        self.set_permissions(sb, BOOT_FILE_PATH, "0600", deadline)
-            .await
-            .map_err(|f| f.to_error())?;
-        tracing::info!(sandbox = %sb.id, "boot file written");
-        Ok(())
+        {
+            return Err(self.toolbox_error(sb, f, deadline).await);
+        }
+        if let Err(f) = self.set_permissions(sb, temp, "0600", deadline).await {
+            return Err(self.toolbox_error(sb, f, deadline).await);
+        }
+        // Delete, then move; a concurrent write can slip a file in
+        // between, so the pair is tried a few times.
+        for _ in 0..3 {
+            match self.delete_file(sb, BOOT_FILE_PATH, deadline).await {
+                Ok(()) => {}
+                Err(f) if f.code() == Some(404) => {}
+                Err(f) => return Err(self.toolbox_error(sb, f, deadline).await),
+            }
+            let mut url = self.toolbox(sb, &["files", "move"])?;
+            url.query_pairs_mut()
+                .append_pair("source", temp)
+                .append_pair("destination", BOOT_FILE_PATH);
+            match self
+                .http
+                .send(self.http.request(Method::POST, url), deadline)
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(f) if f.code() == Some(409) => continue,
+                Err(f) => return Err(self.toolbox_error(sb, f, deadline).await),
+            }
+        }
+        Err(ProviderError::transient())
     }
 
+    /// `DELETE /files?path=`.
+    async fn delete_file(&self, sb: &WireSandbox, path: &str, deadline: Instant) -> Result<(), Failure> {
+        let mut url = self.toolbox(sb, &["files"]).map_err(local_failure)?;
+        url.query_pairs_mut().append_pair("path", path);
+        self.http
+            .send(self.http.request(Method::DELETE, url), deadline)
+            .await
+            .map(|_| ())
+    }
+
+    /// `POST /files/permissions`: `mode`, owner and group root.
     async fn set_permissions(
         &self,
         sb: &WireSandbox,
@@ -447,7 +584,8 @@ impl DaytonaProvider {
             .map_err(local_failure)?;
         url.query_pairs_mut()
             .append_pair("path", path)
-            .append_pair("owner", &self.config.agent_user)
+            .append_pair("owner", "root")
+            .append_pair("group", "root")
             .append_pair("mode", mode);
         self.http
             .send(self.http.request(Method::POST, url), deadline)
@@ -483,11 +621,7 @@ impl DaytonaProvider {
 }
 
 fn local_failure(e: ProviderError) -> Failure {
-    Failure {
-        status: Some(reqwest::StatusCode::BAD_REQUEST),
-        retry_after: None,
-        message: e.to_string(),
-    }
+    Failure::local_fatal(e.to_string())
 }
 
 fn sandbox_error(sb: &WireSandbox) -> ProviderError {
@@ -613,10 +747,10 @@ impl SandboxProvider for DaytonaProvider {
                     tracing::warn!(sandbox = id, "daytona rolled the pause back");
                     return Err(ProviderError::transient());
                 }
-                "started" => match self.post_action(id, "pause", deadline).await? {
+                "started" => match self.post_action(id, "pause", "started", deadline).await? {
                     Posted::Accepted(sb) => accepted = sb.state() != "started",
                     Posted::Wait(h) => hint = h,
-                    Posted::Reread => {}
+                    Posted::Reread | Posted::Refused(_) => {}
                 },
                 "error" | "build_failed" => return Err(sandbox_error(&sb)),
                 "destroying" => return Err(ProviderError::NotFound),
@@ -638,8 +772,8 @@ impl SandboxProvider for DaytonaProvider {
                 state @ ("paused" | "stopped" | "archived") => {
                     memory_lost |= state != "paused";
                     // The toolbox does not answer while paused: start first.
-                    match self.post_action(id, "start", deadline).await? {
-                        Posted::Accepted(_) | Posted::Reread => {}
+                    match self.post_action(id, "start", state, deadline).await? {
+                        Posted::Accepted(_) | Posted::Reread | Posted::Refused(_) => {}
                         Posted::Wait(h) => hint = h,
                     }
                 }
@@ -680,6 +814,11 @@ impl SandboxProvider for DaytonaProvider {
                     Ok(Posted::Reread) => {
                         return Err(ProviderError::fatal("Daytona refused to delete the sandbox"));
                     }
+                    Ok(Posted::Refused(message)) => {
+                        return Err(ProviderError::fatal(format!(
+                            "Daytona refused to delete the sandbox: {message}"
+                        )));
+                    }
                     Err(ProviderError::NotFound) => return Ok(()),
                     Err(e) => return Err(e),
                 }
@@ -694,8 +833,17 @@ impl SandboxProvider for DaytonaProvider {
         let mut cursor: Option<String> = None;
         let mut seen_cursors = BTreeSet::new();
         let mut out = Vec::new();
-        loop {
-            let deadline = Instant::now() + self.config.deadlines.request;
+        // The whole walk, however many pages, ends by the lifecycle deadline
+        // and after at most MAX_LIST_PAGES pages: an answer that keeps
+        // handing out new cursors cannot keep the caller forever.
+        let overall = Instant::now() + self.config.deadlines.lifecycle;
+        for _ in 0..MAX_LIST_PAGES {
+            let now = Instant::now();
+            if now >= overall {
+                tracing::warn!("daytona list ran past its deadline");
+                return Err(ProviderError::transient());
+            }
+            let deadline = (now + self.config.deadlines.request).min(overall);
             let mut url = self.api(&["sandbox"])?;
             {
                 let mut q = url.query_pairs_mut();
@@ -728,6 +876,9 @@ impl SandboxProvider for DaytonaProvider {
             }
             match page.next_cursor.filter(|c| !c.is_empty()) {
                 None => return Ok(out),
+                Some(c) if c.len() > MAX_LIST_CURSOR => {
+                    return Err(ProviderError::fatal("Daytona sent an oversized list cursor"));
+                }
                 Some(c) => {
                     if !seen_cursors.insert(c.clone()) {
                         return Err(ProviderError::fatal("Daytona repeated a list cursor"));
@@ -736,6 +887,9 @@ impl SandboxProvider for DaytonaProvider {
                 }
             }
         }
+        Err(ProviderError::fatal(format!(
+            "Daytona's list ran past {MAX_LIST_PAGES} pages"
+        )))
     }
 
     async fn exec(&self, sandbox: &SandboxRef, spec: &ExecSpec) -> Result<ExecOutput, ProviderError> {
@@ -757,29 +911,43 @@ impl SandboxProvider for DaytonaProvider {
             timeout: timeout_secs,
         };
         let deadline = Instant::now() + http_timeout;
-        let raw = match self
+        // The JSON-escaped output can be longer than the output; the slack
+        // covers the envelope. Past it, the body is cut, not buffered.
+        let body = match self
             .http
-            .send_with_timeout(
+            .send_limited(
                 self.http.request(Method::POST, url).json(&body),
                 deadline,
                 http_timeout,
+                EXEC_OUTPUT_CAP + http::EXEC_BODY_SLACK,
+                true,
             )
             .await
         {
-            Ok(raw) => raw,
+            Ok(body) => body,
+            // The toolbox killed the program at its timeout: the contract's
+            // 124, as `timeout(1)` reports it. Its output is not sent.
             Err(f) if f.code() == Some(408) => {
-                return Err(ProviderError::fatal(format!(
-                    "command timed out after {timeout_secs}s"
-                )));
+                tracing::info!(sandbox = id, timeout_secs, "exec timed out");
+                return Ok(ExecOutput {
+                    exit_code: EXEC_TIMEOUT_EXIT_CODE,
+                    output: Vec::new(),
+                    truncated: false,
+                });
             }
-            Err(f) => return Err(f.to_error()),
+            Err(f) => return Err(self.toolbox_error(&sb, f, deadline).await),
         };
-        let resp: ExecuteResponse = http::parse_json(&raw).map_err(|f| f.to_error())?;
-        let mut output = resp.result.into_bytes();
-        let truncated = output.len() > EXEC_OUTPUT_CAP;
+        let (exit_code, mut output, mut truncated) = if body.truncated {
+            let (exit_code, output) = http::parse_cut_exec(&body.bytes, &body.tail);
+            (exit_code, output, true)
+        } else {
+            let resp: ExecuteResponse = http::parse_json(&body.bytes).map_err(|f| f.to_error())?;
+            (resp.exit_code, resp.result.into_bytes(), false)
+        };
+        truncated |= output.len() > EXEC_OUTPUT_CAP;
         output.truncate(EXEC_OUTPUT_CAP);
         Ok(ExecOutput {
-            exit_code: resp.exit_code.unwrap_or(-1),
+            exit_code: exit_code.unwrap_or(-1),
             output,
             truncated,
         })
@@ -871,10 +1039,12 @@ impl ProviderCheckHooks for DaytonaProvider {
             let sb = self.read(id, deadline).await?.ok_or(ProviderError::NotFound)?;
             match sb.state() {
                 "stopped" | "archived" => return Ok(()),
-                "started" | "paused" => match self.post_action(id, "stop", deadline).await? {
-                    Posted::Accepted(_) | Posted::Reread => {}
-                    Posted::Wait(h) => hint = h,
-                },
+                state @ ("started" | "paused") => {
+                    match self.post_action(id, "stop", state, deadline).await? {
+                        Posted::Accepted(_) | Posted::Reread | Posted::Refused(_) => {}
+                        Posted::Wait(h) => hint = h,
+                    }
+                }
                 "error" | "build_failed" => return Err(sandbox_error(&sb)),
                 "destroying" => return Err(ProviderError::NotFound),
                 _ => {}
@@ -914,6 +1084,121 @@ mod tests {
         assert!(!c.blocks_metadata);
         assert_eq!(c.sizes.len(), 3);
         assert!(!format!("{p:?}").contains("nanode-dummy-key"));
+    }
+
+    /// A list endpoint that hands out a new cursor on every page, after
+    /// `delay`. Returns its API URL and the count of pages served.
+    async fn endless_list(delay: Duration) -> (Url, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let served = Arc::new(AtomicUsize::new(0));
+        let counter = served.clone();
+        let app = axum::Router::new().route(
+            "/api/sandbox",
+            axum::routing::get(move || {
+                let counter = counter.clone();
+                async move {
+                    tokio::time::sleep(delay).await;
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({ "items": [], "nextCursor": format!("c{n}") }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (Url::parse(&format!("http://{addr}/api")).unwrap(), served)
+    }
+
+    fn provider_at(api: Url, lifecycle: Duration) -> DaytonaProvider {
+        let mut config = DaytonaConfig::new(api, "nanode-dummy-key");
+        config.deadlines.lifecycle = lifecycle;
+        config.deadlines.request = Duration::from_secs(5);
+        DaytonaProvider::new(config).unwrap()
+    }
+
+    /// An answer that never stops paging used to keep `list` forever.
+    #[tokio::test]
+    async fn list_stops_at_its_deadline_and_its_page_cap() {
+        let (api, _) = endless_list(Duration::from_millis(50)).await;
+        let p = provider_at(api, Duration::from_secs(1));
+        let started = Instant::now();
+        let r = tokio::time::timeout(Duration::from_secs(30), p.list(&BTreeMap::new()))
+            .await
+            .expect("list must end by its deadline");
+        assert!(matches!(r, Err(ProviderError::Transient { .. })), "{r:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let (api, served) = endless_list(Duration::ZERO).await;
+        let p = provider_at(api, Duration::from_secs(60));
+        let r = tokio::time::timeout(Duration::from_secs(30), p.list(&BTreeMap::new()))
+            .await
+            .expect("list must end at its page cap");
+        assert!(matches!(r, Err(ProviderError::Fatal { .. })), "{r:?}");
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), MAX_LIST_PAGES);
+    }
+
+    /// A sandbox whose `toolboxProxyUrl` names another host: the key must
+    /// not be sent there.
+    #[tokio::test]
+    async fn a_foreign_toolbox_url_is_refused_before_anything_is_sent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let foreign = axum::Router::new().fallback(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { "{}" }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let foreign_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, foreign).await });
+
+        let api = axum::Router::new().route(
+            "/api/sandbox/{id}",
+            axum::routing::get(
+                move |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                    axum::Json(serde_json::json!({
+                        "id": id,
+                        "state": "started",
+                        // Another name for this machine, but not the API's host.
+                        "toolboxProxyUrl": format!("http://localhost:{foreign_port}/toolbox"),
+                    }))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, api).await });
+
+        let p = provider_at(
+            Url::parse(&format!("http://{addr}/api")).unwrap(),
+            Duration::from_secs(5),
+        );
+        let sb = SandboxRef {
+            provider: PROVIDER.into(),
+            id: "sb-1".into(),
+        };
+        let spec = ExecSpec {
+            argv: vec!["true".into()],
+            user: None,
+            timeout: Duration::from_secs(5),
+        };
+        match p.exec(&sb, &spec).await {
+            Err(ProviderError::Fatal { message }) => {
+                assert!(message.contains("toolboxProxyUrl"), "{message}");
+                assert!(!message.contains("nanode-dummy-key"), "{message}");
+            }
+            other => panic!("expected Fatal, got {other:?}"),
+        }
+        assert!(p.start_daemon(&sb, &test_boot()).await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "the foreign host was called");
+    }
+
+    fn test_boot() -> BootFile {
+        BootFile {
+            control_url: Url::parse("http://127.0.0.1:9/").unwrap(),
+            boot_token: "nanode-dummy-boot".into(),
+            thread_id: uuid::Uuid::nil(),
+        }
     }
 
     #[test]

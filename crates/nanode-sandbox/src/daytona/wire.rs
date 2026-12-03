@@ -25,6 +25,9 @@ pub struct WireSandbox {
     pub error_reason: Option<String>,
     #[serde(default)]
     pub toolbox_proxy_url: Option<String>,
+    /// The OS user the toolbox runs sessions as.
+    #[serde(default)]
+    pub user: Option<String>,
     #[serde(default)]
     pub created_at: Option<String>,
     #[serde(default)]

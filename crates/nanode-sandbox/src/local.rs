@@ -25,11 +25,19 @@
 //! `<dir>/.lock` first, so concurrent calls from any number of provider
 //! values (in one process or several) are serialised per machine.
 //!
+//! A process group id is remembered across calls, so before the provider
+//! signals or trusts one it checks that the group is still the one it
+//! started: an id above 1, not the provider's own group, and a leader whose
+//! `/proc/<pgid>/stat` names that group and carries the start time recorded
+//! in `meta.json` at create. A group that fails the check is treated as
+//! dead and is never signalled, so a reused id cannot make the provider
+//! signal someone else's processes.
+//!
 //! Known limits: a process that leaves the machine's process group (for
-//! example with `setsid`) escapes `pause` and `destroy`; and a process group
-//! id is remembered across calls, so if the group dies and the kernel reuses
-//! its id before the provider next looks, the provider would signal the new
-//! group. Both are acceptable for a development provider only.
+//! example with `setsid`) escapes `pause` and `destroy`; and if something
+//! outside the provider kills the placeholder leader, the rest of the group
+//! can no longer be told from a stranger, so it is treated as dead and left
+//! running. Both are acceptable for a development provider only.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -75,9 +83,7 @@ const SETTLE_DEADLINE: Duration = Duration::from_secs(20);
 /// How long `create` waits for a concurrent `create` of the same key.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-/// Exit code `exec` reports when it killed the program at its timeout, as
-/// `timeout(1)` does.
-pub const EXEC_TIMEOUT_EXIT_CODE: i32 = 124;
+pub use crate::EXEC_TIMEOUT_EXIT_CODE;
 
 /// Configuration of the local provider.
 #[derive(Debug, Clone)]
@@ -177,8 +183,8 @@ impl LocalProvider {
     }
 
     /// Starts the placeholder process that leads a new process group and
-    /// returns the group id.
-    async fn start_group(&self, machine: &Machine) -> Result<i32, ProviderError> {
+    /// returns the group id with its leader's start time, for [`Meta`].
+    async fn start_group(&self, machine: &Machine) -> Result<(i32, Option<u64>), ProviderError> {
         let mut cmd = Command::new("sleep");
         cmd.arg("2147483647")
             .current_dir(machine.workspace())
@@ -195,11 +201,14 @@ impl LocalProvider {
             .id()
             .and_then(|id| i32::try_from(id).ok())
             .ok_or_else(|| ProviderError::fatal("the machine's first process exited at once"))?;
+        // Read while the handle is held: the process is ours (alive or a
+        // zombie not yet reaped), so its id cannot have been reused.
+        let start = leader_start_time(pgid).await;
         // Dropping the handle leaves the process running; tokio reaps it
         // when it exits.
         drop(child);
         tracing::debug!(machine = %machine.name(), pgid, "machine process group started");
-        Ok(pgid)
+        Ok((pgid, start))
     }
 
     async fn spawn_daemon(&self, machine: &Machine, pgid: i32) -> Result<(), ProviderError> {
@@ -346,16 +355,18 @@ impl SandboxProvider for LocalProvider {
             state: StoredState::Running,
             created_at: Utc::now(),
             pgid: None,
+            pgid_start: None,
         };
         staged.write_meta(&meta).await?;
 
         match tokio::fs::rename(&staging, &target).await {
             Ok(()) => {
                 let machine = Machine::new(target);
-                let pgid = self.start_group(&machine).await?;
+                let (pgid, pgid_start) = self.start_group(&machine).await?;
                 machine
                     .write_meta(&Meta {
                         pgid: Some(pgid),
+                        pgid_start,
                         ..meta
                     })
                     .await?;
@@ -379,10 +390,21 @@ impl SandboxProvider for LocalProvider {
                 if meta.state == StoredState::Running && meta.pgid.is_none() {
                     // The winner died between the rename and starting the
                     // group: finish its work.
-                    meta.pgid = Some(self.start_group(&machine).await?);
+                    let (pgid, start) = self.start_group(&machine).await?;
+                    meta.pgid = Some(pgid);
+                    meta.pgid_start = start;
                     machine.write_meta(&meta).await?;
                 }
-                Ok(Self::sandbox_ref(&spec.key))
+                // The key names a machine made earlier. Only a running one
+                // is the machine this create asked for; any other is
+                // reported, not silently handed back (the caller resumes it).
+                match derive_state(&meta).await {
+                    SandboxState::Running => Ok(Self::sandbox_ref(&spec.key)),
+                    state => Err(ProviderError::fatal(format!(
+                        "key {} belongs to a machine in state {state:?}; resume it instead",
+                        spec.key
+                    ))),
+                }
             }
             Err(e) => {
                 drop(lock);
@@ -396,8 +418,8 @@ impl SandboxProvider for LocalProvider {
         let machine = self.machine(sandbox)?;
         let _lock = machine.lock().await?;
         let meta = machine.read_meta().await?;
-        let pgid = match (meta.state, meta.pgid) {
-            (StoredState::Running, Some(pgid)) if group_alive(pgid).await => pgid,
+        let pgid = match (meta.state, live_group(&meta).await) {
+            (StoredState::Running, Some(pgid)) => pgid,
             _ => {
                 return Err(ProviderError::fatal(format!(
                     "machine is not running (state {:?})",
@@ -431,7 +453,7 @@ impl SandboxProvider for LocalProvider {
 
         if self.config.lose_paused {
             tracing::warn!(machine = %machine.name(), "fault mode lose_paused: losing the machine");
-            if let Some(pgid) = meta.pgid {
+            if let Some(pgid) = our_group(&meta).await {
                 kill_group(pgid).await?;
             }
             remove_machine_dir(&machine).await?;
@@ -439,16 +461,17 @@ impl SandboxProvider for LocalProvider {
             return Ok(PauseKind::Memory);
         }
 
-        let Some(pgid) = meta.pgid.filter(|_| meta.state != StoredState::Stopped) else {
+        if meta.state == StoredState::Stopped || meta.pgid.is_none() {
             // Already stopped: only the disk survives, and nothing runs.
             return Ok(PauseKind::Disk);
-        };
-        if !group_alive(pgid).await {
+        }
+        let Some(pgid) = live_group(&meta).await else {
             meta.state = StoredState::Stopped;
             meta.pgid = None;
+            meta.pgid_start = None;
             machine.write_meta(&meta).await?;
             return Ok(PauseKind::Disk);
-        }
+        };
         if meta.state != StoredState::Paused {
             meta.state = StoredState::Paused;
             machine.write_meta(&meta).await?;
@@ -472,11 +495,11 @@ impl SandboxProvider for LocalProvider {
         // wakes up and needs a boot token finds it.
         machine.write_boot_file(boot).await?;
 
-        let live_group = match meta.pgid {
-            Some(pgid) if meta.state != StoredState::Stopped && group_alive(pgid).await => Some(pgid),
-            _ => None,
+        let live = match meta.state {
+            StoredState::Stopped => None,
+            _ => live_group(&meta).await,
         };
-        let outcome = match live_group {
+        let outcome = match live {
             Some(pgid) => {
                 if meta.state == StoredState::Paused {
                     signal_group(pgid, Signal::SIGCONT)?;
@@ -491,9 +514,10 @@ impl SandboxProvider for LocalProvider {
                 }
             }
             None => {
-                let pgid = self.start_group(&machine).await?;
+                let (pgid, start) = self.start_group(&machine).await?;
                 meta.state = StoredState::Running;
                 meta.pgid = Some(pgid);
+                meta.pgid_start = start;
                 machine.write_meta(&meta).await?;
                 self.spawn_daemon(&machine, pgid).await?;
                 ResumeOutcome::Restarted
@@ -511,8 +535,12 @@ impl SandboxProvider for LocalProvider {
             Err(e) => return Err(e),
         };
         match machine.read_meta().await {
-            Ok(Meta { pgid: Some(pgid), .. }) => kill_group(pgid).await?,
-            Ok(_) | Err(ProviderError::NotFound) => {}
+            Ok(meta) => {
+                if let Some(pgid) = our_group(&meta).await {
+                    kill_group(pgid).await?;
+                }
+            }
+            Err(ProviderError::NotFound) => {}
             Err(e) => return Err(e),
         }
         remove_machine_dir(&machine).await?;
@@ -570,8 +598,8 @@ impl SandboxProvider for LocalProvider {
         let machine = self.machine(sandbox)?;
         let lock = machine.lock().await?;
         let meta = machine.read_meta().await?;
-        let pgid = match (meta.state, meta.pgid) {
-            (StoredState::Running, Some(pgid)) if group_alive(pgid).await => pgid,
+        let pgid = match (meta.state, live_group(&meta).await) {
+            (StoredState::Running, Some(pgid)) => pgid,
             _ => {
                 return Err(ProviderError::fatal(format!(
                     "machine is not running (state {:?})",
@@ -622,11 +650,12 @@ impl ProviderCheckHooks for LocalProvider {
         let machine = self.machine(sandbox)?;
         let _lock = machine.lock().await?;
         let mut meta = machine.read_meta().await?;
-        if let Some(pgid) = meta.pgid {
+        if let Some(pgid) = our_group(&meta).await {
             kill_group(pgid).await?;
         }
         meta.state = StoredState::Stopped;
         meta.pgid = None;
+        meta.pgid_start = None;
         machine.write_meta(&meta).await?;
         tracing::info!(machine = %machine.name(), "machine force-stopped");
         Ok(())
@@ -642,6 +671,12 @@ struct Meta {
     created_at: DateTime<Utc>,
     /// The machine's process group; `None` while stopped.
     pgid: Option<i32>,
+    /// The start time of the group's leader, in clock ticks since boot
+    /// (field 22 of `/proc/<pid>/stat`), to tell the group from a later one
+    /// with the same id. Absent in machines made before it was recorded;
+    /// their group is then not trusted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pgid_start: Option<u64>,
 }
 
 /// The state the provider last put a machine in. What `get` reports also
@@ -655,16 +690,72 @@ enum StoredState {
 }
 
 async fn derive_state(meta: &Meta) -> SandboxState {
-    let alive = match meta.pgid {
-        Some(pgid) => group_alive(pgid).await,
-        None => false,
-    };
+    let alive = live_group(meta).await.is_some();
     match (meta.state, alive) {
         (StoredState::Running, true) => SandboxState::Running,
         (StoredState::Paused, true) => SandboxState::Paused,
         // A group that died without the provider stopping it is a machine
         // that stopped by itself: the disk is kept, memory is lost.
         _ => SandboxState::Stopped,
+    }
+}
+
+/// The machine's process group, if it is still the one the provider
+/// started (see the module doc). Only such a group is ever signalled.
+async fn our_group(meta: &Meta) -> Option<i32> {
+    let pgid = meta.pgid?;
+    let start = meta.pgid_start;
+    tokio::task::spawn_blocking(move || is_our_group(pgid, start))
+        .await
+        .unwrap_or(false)
+        .then_some(pgid)
+}
+
+/// [`our_group`], when a process of it is alive.
+async fn live_group(meta: &Meta) -> Option<i32> {
+    let pgid = our_group(meta).await?;
+    group_alive(pgid).await.then_some(pgid)
+}
+
+/// Whether `pgid` may be signalled at all: not init's, not a whole-system
+/// id, and not the group of this very process.
+fn signallable(pgid: i32) -> bool {
+    pgid > 1 && pgid != nix::unistd::getpgrp().as_raw()
+}
+
+#[cfg(target_os = "linux")]
+fn is_our_group(pgid: i32, start: Option<u64>) -> bool {
+    if !signallable(pgid) {
+        return false;
+    }
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pgid}/stat")) else {
+        // The leader is gone (see the module doc's known limits).
+        return false;
+    };
+    matches!(parse_stat(&stat), Some((_, pgrp)) if pgrp == pgid)
+        && start.is_some()
+        && parse_start_time(&stat) == start
+}
+
+/// Without `/proc` the leader's start time cannot be read.
+#[cfg(not(target_os = "linux"))]
+fn is_our_group(pgid: i32, _start: Option<u64>) -> bool {
+    signallable(pgid)
+}
+
+/// The start time of process `pid`, from `/proc`.
+async fn leader_start_time(pid: i32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = tokio::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .await
+            .ok()?;
+        parse_start_time(&stat)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
     }
 }
 
@@ -844,6 +935,11 @@ async fn remove_machine_dir(machine: &Machine) -> Result<(), ProviderError> {
 
 /// Sends `signal` to the group. A group that is already gone is not an error.
 fn signal_group(pgid: i32, signal: Signal) -> Result<(), ProviderError> {
+    if !signallable(pgid) {
+        return Err(ProviderError::fatal(format!(
+            "refusing to signal process group {pgid}"
+        )));
+    }
     match killpg(Pid::from_raw(pgid), signal) {
         Ok(()) | Err(Errno::ESRCH) => Ok(()),
         Err(errno) => Err(ProviderError::fatal(format!("signalling the machine: {errno}"))),
@@ -935,6 +1031,14 @@ fn parse_stat(stat: &str) -> Option<(char, i32)> {
     let _ppid = fields.next()?;
     let pgrp = fields.next()?.parse().ok()?;
     Some((state, pgrp))
+}
+
+/// Field 22 (`starttime`) of a `/proc/<pid>/stat` line.
+#[cfg(target_os = "linux")]
+fn parse_start_time(stat: &str) -> Option<u64> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    // Fields 3.. follow the name; field 22 is the 20th of them.
+    rest.split_whitespace().nth(19)?.parse().ok()
 }
 
 /// Without `/proc`, a group is alive while it can be signalled, and its

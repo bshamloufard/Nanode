@@ -32,7 +32,7 @@ use axum::Router;
 use axum::extract::{Request, State};
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::{any, get, post, put};
+use axum::routing::{any, delete, get, post, put};
 use tokio::sync::watch;
 use url::Url;
 
@@ -287,6 +287,11 @@ impl FakeDaytona {
         self.shared.world().faults.push(fault);
     }
 
+    /// Drops every scripted failure not yet used up.
+    pub fn clear_faults(&self) {
+        self.shared.world().faults.clear();
+    }
+
     /// Fails the next `times` requests with `status`.
     pub fn fail_next(&self, times: u32, status: u16) {
         self.fail(Fault::status(status, times));
@@ -477,6 +482,8 @@ fn router(shared: Arc<Shared>) -> Router {
             "/toolbox/{sid}/process/session/{session}/command/{cmd}/logs",
             get(toolbox::command_logs),
         )
+        .route("/toolbox/{sid}/files", delete(toolbox::delete_file))
+        .route("/toolbox/{sid}/files/move", post(toolbox::move_file))
         .route("/toolbox/{sid}/files/upload-v2", post(toolbox::upload))
         .route("/toolbox/{sid}/files/download", get(toolbox::download))
         .route("/toolbox/{sid}/files/info", get(toolbox::info))

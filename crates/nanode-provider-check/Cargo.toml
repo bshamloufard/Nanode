@@ -19,6 +19,7 @@ anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
+nanode-proto = { path = "../nanode-proto" }
 nanode-sandbox = { path = "../nanode-sandbox" }
 reqwest.workspace = true
 serde.workspace = true

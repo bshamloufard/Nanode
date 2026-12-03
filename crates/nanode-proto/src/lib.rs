@@ -16,8 +16,14 @@
 //!   `Unknown(String)` variant that keeps it.
 //! - An optional field with no value is omitted on write; `null` reads as
 //!   absent. Required arrays are written even when empty.
-//! - Tokens, secret values and signed URLs are [`Secret`]s, whose `Debug`
-//!   prints `[redacted]`.
+//! - Tokens, secret values and signed URLs in typed fields are [`Secret`]s,
+//!   whose `Debug` prints `[redacted]`. Values kept as untyped JSON can hold
+//!   them too, so `Debug` never prints those: the request and response
+//!   envelopes (`req`, `res`) print method, id, `ok` and sizes but not
+//!   `params` or `result`; the `Unknown` variant of every tagged message
+//!   prints its tag and payload size; events print their type and the size
+//!   of `data`. Other typed payloads with free-form JSON fields (for
+//!   example a tool call's `input`) still print them.
 //! - Money is `i64` micro-dollars; `seq` and `n` are `i64`; timestamps are
 //!   `DateTime<Utc>` written with millisecond precision and `Z`; offsets count
 //!   `char`s.

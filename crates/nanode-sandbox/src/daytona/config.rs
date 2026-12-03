@@ -54,7 +54,9 @@ pub struct DaytonaConfig {
     /// `{name: {vcpus, memory_mib, disk_gib}}`).
     pub sizes: Vec<SizeClass>,
     /// The sandbox's OS user (`DAYTONA_AGENT_USER`): sent as `user` at
-    /// create, owner of the boot file, and the user the daemon runs as.
+    /// create, so the toolbox runs commands as it. The boot file is owned by
+    /// root and the daemon runs as root (through `sudo -n` when this is not
+    /// root); an `exec` with a user runs as that user.
     pub agent_user: String,
     /// Where the daemon binary is inside the image (`DAYTONA_DAEMON_PATH`).
     pub daemon_path: String,
@@ -68,7 +70,16 @@ pub struct DaytonaConfig {
     /// The organisation's resource pool (`DAYTONA_POOL`, JSON
     /// `{vcpus, memory_mib, disk_gib}`); tier 1 by default.
     pub pool: Option<ResourcePool>,
+    /// The domain a sandbox's `toolboxProxyUrl` must be in when its host
+    /// is not the API's own (`DAYTONA_TOOLBOX_HOST_SUFFIX`). Unset: the
+    /// last two labels of the API host, or, for an IP address or
+    /// `localhost`, no other host at all. See [`DaytonaConfig::toolbox_allowed`].
+    pub toolbox_host_suffix: Option<String>,
 }
+
+/// The longest deadline the configuration takes, so that adding one to
+/// `Instant::now()` can never overflow.
+pub const MAX_DEADLINE: Duration = Duration::from_secs(86_400);
 
 impl std::fmt::Debug for DaytonaConfig {
     // The key is a credential and must not reach a log through `{:?}`.
@@ -84,6 +95,7 @@ impl std::fmt::Debug for DaytonaConfig {
             .field("daemon_path", &self.daemon_path)
             .field("deadlines", &self.deadlines)
             .field("poll_interval", &self.poll_interval)
+            .field("toolbox_host_suffix", &self.toolbox_host_suffix)
             .finish_non_exhaustive()
     }
 }
@@ -180,7 +192,50 @@ impl DaytonaConfig {
             poll_interval: Duration::from_millis(1000),
             rates: default_rates(),
             pool: Some(default_pool()),
+            toolbox_host_suffix: None,
         }
+    }
+
+    /// Whether a sandbox's `toolboxProxyUrl` may be sent the API key: the
+    /// same scheme as the API, no user name or password, and a host that is
+    /// the API's own or inside the toolbox domain (the configured suffix,
+    /// else the API host's last two labels; none for an IP address or
+    /// `localhost`). Suffixes match at a label boundary only.
+    pub fn toolbox_allowed(&self, toolbox: &Url) -> bool {
+        if toolbox.scheme() != self.api_url.scheme()
+            || !toolbox.username().is_empty()
+            || toolbox.password().is_some()
+        {
+            return false;
+        }
+        let (Some(api_host), Some(host)) = (self.api_url.host(), toolbox.host()) else {
+            return false;
+        };
+        if host == api_host {
+            return true;
+        }
+        let url::Host::Domain(host) = host else {
+            return false;
+        };
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let suffix = match &self.toolbox_host_suffix {
+            Some(s) => s.trim_matches('.').to_ascii_lowercase(),
+            None => match api_host {
+                url::Host::Domain(d) => {
+                    let d = d.trim_end_matches('.').to_ascii_lowercase();
+                    if d == "localhost" {
+                        return false;
+                    }
+                    let labels: Vec<&str> = d.rsplit('.').take(2).collect();
+                    if labels.len() < 2 {
+                        return false;
+                    }
+                    format!("{}.{}", labels[1], labels[0])
+                }
+                _ => return false,
+            },
+        };
+        !suffix.is_empty() && (host == suffix || host.ends_with(&format!(".{suffix}")))
     }
 
     /// Reads the configuration from the process environment.
@@ -245,13 +300,34 @@ impl DaytonaConfig {
         if let Some(path) = get("DAYTONA_DAEMON_PATH") {
             config.daemon_path = path;
         }
+        if let Some(suffix) = get("DAYTONA_TOOLBOX_HOST_SUFFIX") {
+            let s = suffix.trim_matches('.');
+            // At least two labels: a bare TLD would let any domain in.
+            if !s.contains('.')
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+            {
+                return Err(ProviderError::fatal(
+                    "DAYTONA_TOOLBOX_HOST_SUFFIX must be a domain of at least two labels, like daytona.io",
+                ));
+            }
+            config.toolbox_host_suffix = Some(s.to_ascii_lowercase());
+        }
         let secs = |name: &str, default: Duration| -> Result<Duration, ProviderError> {
             match get(name) {
                 None => Ok(default),
                 Some(v) => v
                     .parse::<u64>()
+                    .ok()
                     .map(Duration::from_secs)
-                    .map_err(|_| ProviderError::fatal(format!("{name} must be a whole number of seconds"))),
+                    .filter(|d| *d <= MAX_DEADLINE)
+                    .ok_or_else(|| {
+                        ProviderError::fatal(format!(
+                            "{name} must be a whole number of seconds, at most {}",
+                            MAX_DEADLINE.as_secs()
+                        ))
+                    }),
             }
         };
         let d = Deadlines::default();
@@ -311,6 +387,61 @@ mod tests {
         assert_eq!(c.snapshot_for("default", "medium"), Some("daytona-vm-medium"));
         assert_eq!(c.daemon_path, DAEMON_PATH);
         assert!(!format!("{c:?}").contains("nanode-dummy-key"));
+    }
+
+    fn allowed(api: &str, suffix: Option<&str>, toolbox: &str) -> bool {
+        let mut c = DaytonaConfig::new(Url::parse(api).unwrap(), "nanode-dummy-key");
+        c.toolbox_host_suffix = suffix.map(str::to_owned);
+        c.toolbox_allowed(&Url::parse(toolbox).unwrap())
+    }
+
+    #[test]
+    fn the_toolbox_url_is_pinned_to_the_apis_host_or_domain() {
+        let api = "https://app.daytona.io/api";
+        assert!(allowed(api, None, "https://app.daytona.io/toolbox"));
+        assert!(allowed(api, None, "https://proxy.app.daytona.io/toolbox"));
+        assert!(allowed(api, None, "https://us.proxy.daytona.io/toolbox"));
+        assert!(allowed(api, None, "https://daytona.io/toolbox"));
+        // Another scheme, another domain, a look-alike, credentials.
+        assert!(!allowed(api, None, "http://proxy.app.daytona.io/toolbox"));
+        assert!(!allowed(api, None, "https://evil.example/toolbox"));
+        assert!(!allowed(api, None, "https://evildaytona.io/toolbox"));
+        assert!(!allowed(api, None, "https://daytona.io.evil.example/toolbox"));
+        assert!(!allowed(api, None, "https://u:p@proxy.daytona.io/toolbox"));
+        assert!(!allowed(api, None, "https://10.0.0.1/toolbox"));
+        // A configured suffix replaces the default.
+        let suffix = Some("proxy.example.com");
+        assert!(allowed(api, suffix, "https://eu.proxy.example.com/t"));
+        assert!(allowed(api, suffix, "https://app.daytona.io/t"));
+        assert!(!allowed(api, suffix, "https://proxy.daytona.io/t"));
+        // An IP address or localhost API allows its exact host only.
+        let local = "http://127.0.0.1:3000/api";
+        assert!(allowed(local, None, "http://127.0.0.1:4000/toolbox"));
+        assert!(!allowed(local, None, "http://localhost:3000/toolbox"));
+        assert!(!allowed(local, None, "http://127.0.0.2:3000/toolbox"));
+        assert!(allowed("http://localhost:3000/api", None, "http://localhost:9/t"));
+        assert!(!allowed(
+            "http://localhost:3000/api",
+            None,
+            "http://a.localhost:9/t"
+        ));
+    }
+
+    #[test]
+    fn a_toolbox_suffix_and_deadlines_are_checked() {
+        let base = [("DAYTONA_API_KEY", "nanode-dummy-key")];
+        let with = |extra: (&str, &str)| {
+            let mut vars = base.to_vec();
+            vars.push(extra);
+            DaytonaConfig::from_lookup(lookup(&vars))
+        };
+        let c = with(("DAYTONA_TOOLBOX_HOST_SUFFIX", ".Proxy.Example.com")).unwrap();
+        assert_eq!(c.toolbox_host_suffix.as_deref(), Some("proxy.example.com"));
+        assert!(with(("DAYTONA_TOOLBOX_HOST_SUFFIX", "com")).is_err());
+        assert!(with(("DAYTONA_TOOLBOX_HOST_SUFFIX", "a.com/x")).is_err());
+        // A deadline that would overflow `Instant + Duration` is refused.
+        assert!(with(("DAYTONA_LIFECYCLE_TIMEOUT_SECS", "18446744073709551615")).is_err());
+        assert!(with(("DAYTONA_LIFECYCLE_TIMEOUT_SECS", "600")).is_ok());
     }
 
     #[test]

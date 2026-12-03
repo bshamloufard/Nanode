@@ -1,9 +1,11 @@
 //! The provider check's own tiny control plane: the daemon side of the
-//! WebSocket at `/v1/daemon/ws`, and nothing else. It records every `hello`,
-//! answers it with a `welcome` carrying an opaque session token, and
-//! accepts any bearer token unless told otherwise. Tests of the daemon use
-//! it too, which is why it can refuse tokens and close connections with a
-//! chosen code.
+//! WebSocket at `/v1/daemon/ws`, and nothing else. It reads every frame with
+//! `nanode-proto`'s types, as the real control plane will, and closes a
+//! connection whose frame does not parse with 4400. It records every
+//! `hello`, answers it with a `welcome` carrying an opaque session token,
+//! mints the boot tokens the check hands out, and accepts any bearer token
+//! unless told otherwise. Tests of the daemon use it too, which is why it
+//! can refuse tokens and close connections with a chosen code.
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -18,7 +20,10 @@ use axum::http::HeaderMap;
 use axum::http::header::AUTHORIZATION;
 use axum::response::Response;
 use axum::routing::get;
-use serde_json::json;
+use nanode_proto::Secret;
+use nanode_proto::daemon::{
+    ControlToDaemon, DaemonConfig, DaemonToControl, GitUser, Welcome, close as codes,
+};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -26,7 +31,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 /// Close code for a refused token (daemon-protocol.md, Handshake).
-pub const CLOSE_UNAUTHORIZED: u16 = 4401;
+pub const CLOSE_UNAUTHORIZED: u16 = codes::UNAUTHORIZED;
 
 /// One `hello` the control plane received.
 #[derive(Debug, Clone)]
@@ -42,9 +47,14 @@ pub struct Hello {
     pub bearer: String,
     /// The session token sent back in `welcome`.
     pub session_token: String,
+    /// The session token of the last `welcome` sent before this `hello`
+    /// arrived, on any connection; `None` before the first.
+    pub previous_session_token: Option<String>,
+    /// Whether `bearer` is a boot token this control plane minted.
+    pub minted_boot_token: bool,
     /// When it arrived.
     pub at: Instant,
-    /// The whole message.
+    /// The whole message, as read.
     pub message: serde_json::Value,
 }
 
@@ -57,6 +67,8 @@ pub struct ControlPlane {
 
 struct Shared {
     thread_id: Uuid,
+    /// `http://<listen address>`, the base of `welcome`'s git proxy URL.
+    base: String,
     next_conn: AtomicU64,
     log: Mutex<Log>,
     /// Bumped on every change to `log`, so waiters can wake.
@@ -74,6 +86,12 @@ struct Log {
     statuses: HashMap<u64, u32>,
     /// Connections refused for their token.
     refused: u32,
+    /// Boot tokens handed out by [`ControlPlane::mint_boot_token`].
+    minted: HashSet<String>,
+    /// The session token of the last `welcome` sent.
+    last_session_token: Option<String>,
+    /// Frames that broke the protocol; each connection was closed with 4400.
+    violations: Vec<String>,
 }
 
 impl ControlPlane {
@@ -82,6 +100,7 @@ impl ControlPlane {
         let addr = listener.local_addr()?;
         let shared = Arc::new(Shared {
             thread_id,
+            base: format!("http://{addr}"),
             next_conn: AtomicU64::new(1),
             log: Mutex::new(Log::default()),
             changed: watch::channel(0).0,
@@ -119,9 +138,25 @@ impl ControlPlane {
         lock(&self.shared.log).statuses.get(&conn).copied().unwrap_or(0)
     }
 
+    /// Every frame that did not parse as the daemon protocol, in order.
+    pub fn violations(&self) -> Vec<String> {
+        lock(&self.shared.log).violations.clone()
+    }
+
     /// How many connections are open.
     pub fn open_connections(&self) -> usize {
         lock(&self.shared.open).len()
+    }
+
+    /// A new boot token for a boot file. A `hello` whose connection presents
+    /// it is marked [`Hello::minted_boot_token`].
+    pub fn mint_boot_token(&self) -> String {
+        let token = format!("nanode-dummy-boot-{}", Uuid::new_v4());
+        let minted = token.clone();
+        self.shared.record(move |log| {
+            log.minted.insert(minted);
+        });
+        token
     }
 
     /// Accept only these tokens from now on (`None`: any). Refused
@@ -219,41 +254,49 @@ async fn serve_daemon(shared: Arc<Shared>, mut socket: WebSocket, bearer: String
         tokio::select! {
             msg = socket.recv() => match msg {
                 Some(Ok(Message::Text(text))) => {
-                    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-                        tracing::warn!(conn, "a frame that is not JSON");
-                        continue;
+                    let (value, msg) = match parse(&text) {
+                        Ok(parsed) => parsed,
+                        Err(e) => {
+                            // serde_json's message names a position, never content.
+                            tracing::warn!(conn, error = %e, "a frame that breaks the protocol; closing with 4400");
+                            shared.record(|log| log.violations.push(format!("connection {conn}: {e}")));
+                            let _ = socket.send(close(codes::PROTOCOL_VIOLATION, "protocol violation")).await;
+                            break;
+                        }
                     };
-                    match value.get("t").and_then(|t| t.as_str()) {
-                        Some("hello") => {
+                    match msg {
+                        DaemonToControl::Hello(hello) => {
                             let session_token = format!("nanode-dummy-session-{}", Uuid::new_v4());
-                            let welcome = json!({
-                                "t": "welcome",
-                                "protocol": 1,
-                                "thread_id": shared.thread_id,
-                                "session_token": session_token,
-                                "proxy_token": format!("nanode-dummy-proxy-{}", Uuid::new_v4()),
-                                "git_token": format!("nanode-dummy-git-{}", Uuid::new_v4()),
-                                "acked_event_n": 0,
-                                "resolved_approvals": [],
-                                "config": {},
-                            });
-                            let hello = Hello {
-                                conn,
-                                boot_id: str_field(&value, "boot_id"),
-                                start: str_field(&value, "start"),
-                                bearer: bearer.clone(),
-                                session_token,
-                                at: Instant::now(),
-                                message: value,
+                            let text = match serde_json::to_string(&welcome(&shared, &session_token)) {
+                                Ok(text) => text,
+                                Err(e) => {
+                                    tracing::error!(error = %e, "cannot encode welcome");
+                                    break;
+                                }
                             };
                             tracing::info!(conn, boot_id = %hello.boot_id, start = %hello.start, "hello");
-                            shared.record(|log| log.hellos.push(hello));
-                            if socket.send(Message::Text(welcome.to_string().into())).await.is_err() {
+                            shared.record(|log| {
+                                let seen = Hello {
+                                    conn,
+                                    boot_id: hello.boot_id.to_string(),
+                                    start: hello.start.to_string(),
+                                    bearer: bearer.clone(),
+                                    session_token: session_token.clone(),
+                                    previous_session_token: log.last_session_token.replace(session_token),
+                                    minted_boot_token: log.minted.contains(&bearer),
+                                    at: Instant::now(),
+                                    message: value,
+                                };
+                                log.hellos.push(seen);
+                            });
+                            if socket.send(Message::Text(text.into())).await.is_err() {
                                 break;
                             }
                         }
-                        Some("status") => shared.record(|log| *log.statuses.entry(conn).or_default() += 1),
-                        other => tracing::debug!(conn, t = ?other, "message ignored"),
+                        DaemonToControl::Status(_) => {
+                            shared.record(|log| *log.statuses.entry(conn).or_default() += 1);
+                        }
+                        other => tracing::debug!(conn, t = other.tag(), "message ignored"),
                     }
                 }
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
@@ -270,17 +313,42 @@ async fn serve_daemon(shared: Arc<Shared>, mut socket: WebSocket, bearer: String
     shared.record(|_| {});
 }
 
+/// A text frame as JSON and as the daemon protocol.
+fn parse(text: &str) -> Result<(serde_json::Value, DaemonToControl), serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_str(text)?;
+    let msg = serde_json::from_value(value.clone())?;
+    Ok((value, msg))
+}
+
+/// A `welcome` with the fields version 1 requires and nothing more.
+fn welcome(shared: &Shared, session_token: &str) -> ControlToDaemon {
+    ControlToDaemon::Welcome(Welcome {
+        protocol: 1,
+        thread_id: shared.thread_id,
+        session_token: Secret::new(session_token),
+        proxy_token: Secret::new(format!("nanode-dummy-proxy-{}", Uuid::new_v4())),
+        git_token: Secret::new(format!("nanode-dummy-git-{}", Uuid::new_v4())),
+        acked_event_n: 0,
+        closed_turn_id: None,
+        resolved_approvals: Vec::new(),
+        abort: None,
+        config: DaemonConfig {
+            model: "none".to_owned(),
+            repo: None,
+            limits: serde_json::Map::new(),
+            git_user: GitUser {
+                name: "Nanode provider check".to_owned(),
+                email: "check@nanode.invalid".to_owned(),
+            },
+            git_proxy_url: format!("{}/v1/git/github/", shared.base),
+        },
+        restore: None,
+    })
+}
+
 fn close(code: u16, reason: &'static str) -> Message {
     Message::Close(Some(CloseFrame {
         code,
         reason: reason.into(),
     }))
-}
-
-fn str_field(value: &serde_json::Value, name: &str) -> String {
-    value
-        .get(name)
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_owned()
 }

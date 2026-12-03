@@ -286,8 +286,9 @@ pub struct RepoRef {
     pub owner: String,
     /// The repository name.
     pub name: String,
-    /// The branch work starts from. Optional when creating a thread; the
-    /// contract does not say whether it is always filled in afterwards.
+    /// The branch work starts from. Optional when creating a thread: when a
+    /// client omits it, the control plane fills in the repository's default
+    /// branch, so it is present on what the control plane sends back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_branch: Option<String>,
 }
