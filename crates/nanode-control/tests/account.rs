@@ -901,8 +901,19 @@ async fn a_listing_that_keeps_naming_an_undeletable_object_ends_the_pass() {
     );
     // Once the store stops naming it, the deletion completes.
     *odd.ghost.lock().unwrap() = None;
-    assert_eq!(carry(&app.core, user).await.unwrap(), Carried::Done);
+    // (A pass the reaper's timer started may have got there first.)
+    let last = carry(&app.core, user).await.unwrap();
+    assert!(matches!(last, Carried::Done | Carried::NotDeleting), "{last:?}");
+    wait_done(&app, user).await;
     assert_eq!(rows_of(&app, user).await, vec![]);
+}
+
+/// Stop at the objects any pass the reaper's timer starts for `user` (one
+/// is stored that cannot be deleted), so that a test's own calls are the
+/// only steps that touch the user's rows.
+fn hold_passes_at_the_objects(app: &TestApp, user: Uuid) {
+    app.objects.insert(&format!("capsules/{user}/held"), "x");
+    app.objects.fail_deletes(true);
 }
 
 /// Rows a request from another device writes once step 2 has run, as
@@ -982,6 +993,7 @@ async fn rows_written_while_the_deletion_ran_do_not_outlive_it() {
     let app = start(db, None, |_| {}).await;
     let (user, token) = app.user();
     assert_eq!(app.get(&token, "/v1/me").await.0, 200);
+    hold_passes_at_the_objects(&app, user);
     let store = &app.core.store;
     store
         .start_account_deletion(user, &[], Duration::from_secs(60))
@@ -1006,6 +1018,7 @@ async fn a_link_being_written_cannot_land_after_the_last_step() {
     let app = start(db, None, |_| {}).await;
     let (user, token) = app.user();
     assert_eq!(app.get(&token, "/v1/me").await.0, 200);
+    hold_passes_at_the_objects(&app, user);
     let store = app.core.store.clone();
     store
         .start_account_deletion(user, &[], Duration::from_secs(60))
@@ -1099,6 +1112,9 @@ async fn the_auth_op_is_refused_while_the_account_is_being_deleted() {
     let app = start(db, None, |_| {}).await;
     let (user, token) = app.user();
     let mut socket = ClientConn::open(&app, &token).await;
+    // Let the tick the opening started find nothing, so no pass of the
+    // deletion below closes the socket before the `auth` op does.
+    tokio::time::sleep(Duration::from_millis(200)).await;
     // A socket the request's closing missed.
     deletion_requested(&app, user, 0).await;
     socket
