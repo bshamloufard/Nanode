@@ -101,7 +101,12 @@ The harness never holds a token. It calls a forwarder the daemon serves on
 - refuses with 403 any request that carries an `Origin` header, so a web
   page open in the sandbox's browser cannot use it;
 - adds the current proxy token, and `x-nanode-turn: <turn_id>` while a turn
-  is open, which the control plane's usage ledger records;
+  is open, which the control plane's usage ledger records. A call that
+  arrives while a turn is about to open (the daemon has handed the harness
+  a prompt and not yet read the harness's start of the run) waits up to 2
+  seconds for that turn, so the turn's first call is tagged too; any other
+  call is sent at once. A call carries the turn open when it is sent, even
+  if the turn closes while it runs;
 - on a 401 from the proxy waits up to 60 seconds for a fresh proxy token and
   retries once, and passes the 401 on only if that fails too.
 
