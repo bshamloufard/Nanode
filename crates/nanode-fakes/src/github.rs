@@ -61,7 +61,7 @@ mod git;
 mod rest;
 mod users;
 
-pub use ci::{CiJob, CiScript, DeliveryInfo, RunInfo, signature_256};
+pub use ci::{CiJob, CiScript, DeliveryInfo, RunInfo, RunOrigin, signature_256};
 pub use users::{SESSION_COOKIE, UserInfo};
 
 use std::collections::BTreeMap;

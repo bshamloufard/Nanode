@@ -11,7 +11,9 @@ use common::{DaemonConn, TestApp, WAIT};
 use nanode_control::config::GitHubAppConfig;
 use nanode_control::seams::PushedBranch;
 use nanode_control::store::{CiRun, DeliveryAction, Recorded};
-use nanode_fakes::github::{AppInfo, CiJob, CiScript, FakeGitHub, FakeGitHubConfig, UserInfo, signature_256};
+use nanode_fakes::github::{
+    AppInfo, CiJob, CiScript, FakeGitHub, FakeGitHubConfig, RunOrigin, UserInfo, signature_256,
+};
 use nanode_proto::Secret;
 use nanode_proto::daemon::ControlToDaemon;
 use reqwest::header::HeaderMap;
@@ -1182,6 +1184,59 @@ async fn a_failing_run_on_the_watched_head_triggers_the_thread() {
         .unwrap();
     gh.settled().await;
     assert_eq!(gh.ci_events(thread).await.len(), 5);
+    gh.fake.shutdown().await;
+}
+
+/// Review finding S1: a run counts only on the repository's own branch and
+/// only when a push or a pull request started it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forks_pull_request_and_a_run_started_by_hand_wake_nothing() {
+    let db = need_db!();
+    let gh = Gh::start(db).await;
+    let octo = gh.octo("octo");
+    let (_, token) = gh.app.user();
+    gh.link(&token, &octo).await;
+    let thread = gh.thread_on_web(&token).await;
+    let head = gh
+        .fake
+        .commit("acme", "web", "nanode/fix", &[("a.txt", "a\n")], "A")
+        .unwrap();
+    gh.watch(thread, "nanode/fix", Some(&head)).await;
+
+    // A stranger's fork with a branch of the same name at the same commit,
+    // and a run started by hand on the thread's own branch.
+    for origin in [
+        RunOrigin::ForkPullRequest {
+            owner: "stranger".to_owned(),
+        },
+        RunOrigin::Dispatch,
+    ] {
+        gh.fake
+            .script_ci("acme", "web", "nanode/fix", CiScript::fails("test", b"boom\n"))
+            .unwrap();
+        let run = gh
+            .fake
+            .run_ci_as("acme", "web", "nanode/fix", &head, origin)
+            .await
+            .unwrap();
+        assert_eq!(gh.fake.deliveries().last().unwrap().status(), Some(200));
+        assert_eq!(run.head_sha, head);
+    }
+    gh.settled().await;
+    assert!(gh.ci_events(thread).await.is_empty());
+    assert_eq!(gh.watches(thread).await[0].4, 0, "not counted either");
+
+    // The same failure from a pull request of the repository's own branch
+    // counts.
+    gh.fake
+        .script_ci("acme", "web", "nanode/fix", CiScript::fails("test", b"boom\n"))
+        .unwrap();
+    gh.fake
+        .run_ci_as("acme", "web", "nanode/fix", &head, RunOrigin::PullRequest)
+        .await
+        .unwrap();
+    gh.settled().await;
+    assert_eq!(gh.ci_events(thread).await.len(), 1);
     gh.fake.shutdown().await;
 }
 

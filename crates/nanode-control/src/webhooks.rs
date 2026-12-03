@@ -176,8 +176,17 @@ pub fn action(event: &str, p: &Value) -> DeliveryAction {
     parsed.unwrap_or(DeliveryAction::Ignore)
 }
 
+/// The run and its conclusion, when it counts: it ran on the repository's
+/// own branch (`head_repository.id` is `repository.id`, so not a fork's
+/// pull request) and a push or a pull request started it (not a run
+/// started by hand or by a schedule). Decision 0019, rule 8.
 fn ci_run(p: &Value) -> Option<(CiRun, &str)> {
     let run = p.get("workflow_run")?;
+    let own_branch = i64_at(run, &["head_repository", "id"])? == i64_at(p, &["repository", "id"])?;
+    let event = str_at(run, &["event"])?;
+    if !own_branch || !matches!(event, "push" | "pull_request") {
+        return None;
+    }
     Some((
         CiRun {
             installation_id: i64_at(p, &["installation", "id"])?,
@@ -270,10 +279,11 @@ mod tests {
         let run = json!({
             "action": "completed",
             "installation": {"id": 7},
-            "repository": {"full_name": "acme/web"},
+            "repository": {"id": 55, "full_name": "acme/web"},
             "workflow_run": {
                 "id": 123, "run_attempt": 2, "name": "test", "head_branch": "nanode/x",
-                "head_sha": "abc", "conclusion": "failure",
+                "head_sha": "abc", "conclusion": "failure", "event": "push",
+                "head_repository": {"id": 55, "full_name": "acme/web"},
                 "html_url": "https://github.com/acme/web/actions/runs/123"
             }
         });
@@ -281,6 +291,47 @@ mod tests {
             panic!("not a failure")
         };
         assert_eq!((r.run_id, r.run_attempt, r.installation_id), (123, 2, 7));
+        let mut pull = run.clone();
+        pull["workflow_run"]["event"] = json!("pull_request");
+        assert!(matches!(
+            action("workflow_run", &pull),
+            DeliveryAction::CiFailed(_)
+        ));
+        // A fork's pull request with the same branch and commit, a run
+        // started by hand or by a schedule, or a run with the fields
+        // missing: nothing.
+        let mut fork = pull.clone();
+        fork["workflow_run"]["head_repository"] = json!({"id": 56, "full_name": "stranger/web"});
+        assert_eq!(action("workflow_run", &fork), DeliveryAction::Ignore);
+        for event in [
+            "workflow_dispatch",
+            "schedule",
+            "pull_request_target",
+            "repository_dispatch",
+        ] {
+            let mut other = run.clone();
+            other["workflow_run"]["event"] = json!(event);
+            assert_eq!(action("workflow_run", &other), DeliveryAction::Ignore, "{event}");
+        }
+        for path in [
+            &["repository", "id"][..],
+            &["workflow_run", "head_repository"],
+            &["workflow_run", "event"],
+        ] {
+            let mut missing = run.clone();
+            let (last, parent) = path.split_last().unwrap();
+            parent
+                .iter()
+                .fold(&mut missing, |v, k| &mut v[*k])
+                .as_object_mut()
+                .unwrap()
+                .remove(*last);
+            assert_eq!(
+                action("workflow_run", &missing),
+                DeliveryAction::Ignore,
+                "{path:?}"
+            );
+        }
         let mut passed = run.clone();
         passed["workflow_run"]["conclusion"] = json!("success");
         assert!(matches!(
