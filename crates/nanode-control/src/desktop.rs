@@ -133,11 +133,11 @@ impl LiveViews {
     /// `watch` began: then it is handed back, to be revoked. Otherwise the
     /// views it pushes out are handed back: the thread keeps at most
     /// [`LIVE_VIEWS_PER_THREAD`], the newest.
-    fn remember(&self, watch: &Watching, thread_id: Uuid, held: Held) -> Result<Vec<Held>, Held> {
+    fn remember(&self, watch: &Watching, thread_id: Uuid, held: Held) -> Result<Vec<Held>, Box<Held>> {
         let now = Utc::now();
         let mut views = self.lock();
         if views.asking.get(&watch.id).is_none_or(|(_, revoked)| *revoked) {
-            return Err(held);
+            return Err(Box::new(held));
         }
         let list = views.held.entry(thread_id).or_default();
         list.retain(|h| h.exposed.expires_at > now);
@@ -597,7 +597,7 @@ async fn expose_and_remember(core: &Core, e: Exposing) -> ApiResult<(LiveView, S
         .await
         .map(|t| t.is_some_and(|t| t.state() == ThreadState::Active && t.generation == generation));
     if let Err(held) = remembered {
-        core.revoke_held(id, held, "desktop stopped").await;
+        core.revoke_held(id, *held, "desktop stopped").await;
         return Err(match still {
             Ok(true) => unavailable_desktop("The desktop stopped while its live view was made; ask again."),
             Ok(false) => not_active(),
