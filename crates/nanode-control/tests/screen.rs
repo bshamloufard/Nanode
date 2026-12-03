@@ -690,8 +690,21 @@ async fn a_recount_owed_is_done_by_a_later_sweep() {
 
 // ---- Live view and control -----------------------------------------------------
 
-/// Answer the next `desktop.start` with a web port.
+/// The bridge's path the stand-in daemon answers (`desktop.start`'s
+/// `web_path`).
+const WEB_PATH: &str = "/web-0123456789abcdef/";
+
+/// Answer the next `desktop.start` with a web port and [`WEB_PATH`].
 async fn answer_start(d: &mut DaemonConn, web_port: u16) {
+    answer_start_with(
+        d,
+        json!({ "display": ":1", "web_port": web_port, "web_path": WEB_PATH }),
+    )
+    .await;
+}
+
+/// Answer the next `desktop.start` with `result`.
+async fn answer_start_with(d: &mut DaemonConn, result: Value) {
     let id = d
         .until(|m| match m {
             ControlToDaemon::Req(r) if matches!(r.call, ControlCall::DesktopStart(_)) => Some(r.id),
@@ -701,7 +714,7 @@ async fn answer_start(d: &mut DaemonConn, web_port: u16) {
     d.send(&DaemonToControl::Res(Response {
         id,
         ok: true,
-        result: Some(json!({ "display": ":1", "web_port": web_port })),
+        result: Some(result),
         error: None,
     }))
     .await;
@@ -767,7 +780,8 @@ async fn a_live_view_starts_the_desktop_once_signs_a_url_and_is_revoked_when_it_
     assert_eq!(body["kind"], "novnc_page");
     assert_eq!(
         body["url"],
-        "http://127.0.0.1:9/tok-1/vnc.html?autoconnect=true&reconnect=false&path=tok-1%2Fwebsockify"
+        "http://127.0.0.1:9/tok-1/web-0123456789abcdef/vnc.html?autoconnect=true&reconnect=false\
+         &path=tok-1%2Fweb-0123456789abcdef%2Fwebsockify"
     );
     let expires: DateTime<Utc> = body["expires_at"].as_str().unwrap().parse().unwrap();
     assert!(expires > asked + chrono::Duration::minutes(14));
@@ -793,6 +807,14 @@ async fn a_live_view_starts_the_desktop_once_signs_a_url_and_is_revoked_when_it_
     .await
     .unwrap();
     assert_eq!(mentions, 0, "the URL is stored nowhere");
+    let path_mentions: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM events WHERE data::text LIKE '%web-0123456789abcdef%')
+              + (SELECT count(*) FROM daemon_requests WHERE result::text LIKE '%web-0123456789abcdef%')",
+    )
+    .fetch_one(&app.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(path_mentions, 0, "the bridge's path is stored nowhere");
 
     // The desktop runs, then stops: the URL is revoked.
     d.send(&desktop_status(true, ControlHolder::Agent, 0)).await;
@@ -923,6 +945,38 @@ async fn live_view_refusals() {
         (status, body["error"]["code"].clone()),
         (409, json!("desktop_unavailable"))
     );
+
+    // A web path that is not one segment of the safe alphabet: `internal`,
+    // and nothing is exposed.
+    for bad in [
+        "/short/",
+        "/web-0123456789abcdef",
+        "/web-0123456789abcdef/x/",
+        "/web-0123456789abc.ef/",
+    ] {
+        let asked = {
+            let (http, url, token) = (app.http.clone(), app.url(&live_view_path(thread)), token.clone());
+            tokio::spawn(async move {
+                let r = http.post(url).bearer_auth(token).send().await.expect("request");
+                (
+                    r.status().as_u16(),
+                    r.json::<Value>().await.unwrap_or(Value::Null),
+                )
+            })
+        };
+        answer_start_with(
+            &mut d,
+            json!({ "display": ":1", "web_port": 6080, "web_path": bad }),
+        )
+        .await;
+        let (status, body) = asked.await.unwrap();
+        assert_eq!(
+            (status, body["error"]["code"].clone()),
+            (500, json!("internal")),
+            "{bad}"
+        );
+    }
+    assert!(app.provider.with(|s| s.exposed.is_empty()));
 
     // The provider cannot expose the port.
     app.provider.with(|s| s.expose_unsupported = true);

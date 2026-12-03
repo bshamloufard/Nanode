@@ -28,7 +28,7 @@ use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use nanode_proto::client::{DesktopControl, LiveView, LiveViewKind as ClientKind};
 use nanode_proto::common::{ControlHolder, ThreadState};
-use nanode_proto::daemon::{ControlCall, DesktopControlParams, DesktopStart, DesktopStartResult, Response};
+use nanode_proto::daemon::{ControlCall, DesktopControlParams, DesktopStart, Response};
 use nanode_proto::{ErrorCode, Secret};
 use nanode_sandbox::{ExposedPort, LiveViewKind, ProviderError, SandboxRef};
 use url::Url;
@@ -167,16 +167,58 @@ fn daemon_refused(answer: &Response) -> ApiError {
     }
 }
 
-/// The URL the client opens, from the exposed port's URL. For a noVNC page:
-/// its `vnc.html`, told to connect at once to the bridge's `websockify`
-/// under the same path. For RFB over WebSocket: the bridge's `websockify`,
-/// over `ws` or `wss`. The exposed URL's query is kept.
-fn client_url(kind: LiveViewKind, exposed: &Url) -> Option<(Url, ClientKind)> {
-    let mut base = exposed.clone();
-    if !base.path().ends_with('/') {
-        let path = format!("{}/", base.path());
-        base.set_path(&path);
+/// The path the desktop's bridge serves under (`desktop.start`'s
+/// `web_path`): `/`, or `/` and one random segment and `/`. It is a
+/// credential, like the URL it becomes part of: never logged, and redacted
+/// in `Debug`.
+#[derive(Clone)]
+struct WebPath(Secret);
+
+impl std::fmt::Debug for WebPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WebPath(<redacted>)")
     }
+}
+
+impl WebPath {
+    /// The path a daemon answered: empty (a daemon that has none) is `/`;
+    /// otherwise exactly `/`, 16 to 128 characters of `[A-Za-z0-9_-]`, `/`.
+    fn parse(raw: &str) -> Option<Self> {
+        if raw.is_empty() || raw == "/" {
+            return Some(Self(Secret::new("/")));
+        }
+        let segment = raw.strip_prefix('/')?.strip_suffix('/')?;
+        let ok = (16..=128).contains(&segment.len())
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+        ok.then(|| Self(Secret::new(raw)))
+    }
+
+    /// The path, starting and ending with `/`.
+    fn as_str(&self) -> &str {
+        self.0.expose()
+    }
+}
+
+/// What the client's URL is built from in `desktop.start`'s answer, read
+/// into a type of its own so the path is never held in one that prints it.
+#[derive(serde::Deserialize)]
+struct Started {
+    web_port: u16,
+    #[serde(default)]
+    web_path: Option<Secret>,
+}
+
+/// The URL the client opens, from the exposed port's URL and the bridge's
+/// path. For a noVNC page: `{exposed}{web_path}vnc.html`, told to connect
+/// at once to the bridge's `websockify` under the same path. For RFB over
+/// WebSocket: `{exposed}{web_path}websockify`, over `ws` or `wss`. The
+/// exposed URL's query (a provider's token) is kept.
+fn client_url(kind: LiveViewKind, exposed: &Url, web_path: &WebPath) -> Option<(Url, ClientKind)> {
+    let mut base = exposed.clone();
+    let path = format!("{}{}", base.path().trim_end_matches('/'), web_path.as_str());
+    base.set_path(&path);
     let query = base.query().map(str::to_owned);
     match kind {
         LiveViewKind::NoVncPage => {
@@ -228,7 +270,7 @@ async fn live_view(State(core): State<Core>, User(user): User, P(id): P<Uuid>) -
     if !answer.ok {
         return Err(daemon_refused(&answer));
     }
-    let started: DesktopStartResult = answer
+    let started: Started = answer
         .result
         .clone()
         .and_then(|r| serde_json::from_value(r).ok())
@@ -236,6 +278,12 @@ async fn live_view(State(core): State<Core>, User(user): User, P(id): P<Uuid>) -
             tracing::warn!(thread_id = %id, "desktop.start answered without a web port");
             no_answer()
         })?;
+    // A path that is not one segment of the safe alphabet is the daemon's
+    // fault; the value is a credential and is not logged.
+    let web_path = WebPath::parse(started.web_path.as_ref().map_or("", Secret::expose)).ok_or_else(|| {
+        tracing::warn!(thread_id = %id, "desktop.start answered a malformed web path");
+        ApiError::internal()
+    })?;
 
     let row = core
         .store
@@ -266,7 +314,7 @@ async fn live_view(State(core): State<Core>, User(user): User, P(id): P<Uuid>) -
             }
         })?;
     let handle = exposed.handle.clone();
-    let built = client_url(kind, &exposed.url);
+    let built = client_url(kind, &exposed.url, &web_path);
     let latest = Utc::now() + chrono::Duration::from_std(LIVE_VIEW_MAX_TTL).unwrap_or_default();
     let expires_at: DateTime<Utc> = exposed.expires_at.min(latest);
     core.live_views.remember(
@@ -329,17 +377,34 @@ async fn control(
 mod tests {
     use super::*;
 
+    const SEG: &str = "Ab3-_def0123456789";
+
+    fn path() -> WebPath {
+        WebPath::parse(&format!("/{SEG}/")).expect("a valid path")
+    }
+
     #[test]
     fn a_novnc_page_connects_to_the_bridge_under_the_same_path() {
         let exposed = Url::parse("http://127.0.0.1:4100/tok-1/").expect("url");
-        let (url, kind) = client_url(LiveViewKind::NoVncPage, &exposed).expect("url");
+        let (url, kind) = client_url(LiveViewKind::NoVncPage, &exposed, &path()).expect("url");
         assert_eq!(kind, ClientKind::NovncPage);
         assert_eq!(
             url.as_str(),
-            "http://127.0.0.1:4100/tok-1/vnc.html?autoconnect=true&reconnect=false&path=tok-1%2Fwebsockify"
+            format!(
+                "http://127.0.0.1:4100/tok-1/{SEG}/vnc.html?autoconnect=true&reconnect=false&path=tok-1%2F{SEG}%2Fwebsockify"
+            )
         );
         let exposed = Url::parse("https://6080-sb.example.test/?tkn=tok-2").expect("url");
-        let (url, _) = client_url(LiveViewKind::NoVncPage, &exposed).expect("url");
+        let (url, _) = client_url(LiveViewKind::NoVncPage, &exposed, &path()).expect("url");
+        assert_eq!(
+            url.as_str(),
+            format!(
+                "https://6080-sb.example.test/{SEG}/vnc.html?tkn=tok-2&autoconnect=true&reconnect=false&path={SEG}%2Fwebsockify"
+            )
+        );
+        // A daemon without a path: the bridge's root.
+        let root = WebPath::parse("").expect("empty is the root");
+        let (url, _) = client_url(LiveViewKind::NoVncPage, &exposed, &root).expect("url");
         assert_eq!(
             url.as_str(),
             "https://6080-sb.example.test/vnc.html?tkn=tok-2&autoconnect=true&reconnect=false&path=websockify"
@@ -348,12 +413,41 @@ mod tests {
 
     #[test]
     fn a_vnc_websocket_is_the_bridge_over_ws() {
-        let exposed = Url::parse("https://6080-sb.example.test/p").expect("url");
-        let (url, kind) = client_url(LiveViewKind::VncWebSocket, &exposed).expect("url");
+        let exposed = Url::parse("https://6080-sb.example.test/p?tkn=tok-2").expect("url");
+        let (url, kind) = client_url(LiveViewKind::VncWebSocket, &exposed, &path()).expect("url");
         assert_eq!(kind, ClientKind::VncWebsocket);
-        assert_eq!(url.as_str(), "wss://6080-sb.example.test/p/websockify");
+        assert_eq!(
+            url.as_str(),
+            format!("wss://6080-sb.example.test/p/{SEG}/websockify?tkn=tok-2")
+        );
         let exposed = Url::parse("http://127.0.0.1:4100/tok-1/").expect("url");
-        let (url, _) = client_url(LiveViewKind::VncWebSocket, &exposed).expect("url");
-        assert_eq!(url.as_str(), "ws://127.0.0.1:4100/tok-1/websockify");
+        let (url, _) = client_url(LiveViewKind::VncWebSocket, &exposed, &path()).expect("url");
+        assert_eq!(
+            url.as_str(),
+            format!("ws://127.0.0.1:4100/tok-1/{SEG}/websockify")
+        );
+    }
+
+    #[test]
+    fn a_web_path_is_one_segment_of_a_safe_alphabet() {
+        assert!(WebPath::parse("/").is_some());
+        assert!(WebPath::parse("").is_some());
+        assert!(WebPath::parse(&format!("/{}/", "a".repeat(16))).is_some());
+        assert!(WebPath::parse(&format!("/{}/", "a".repeat(128))).is_some());
+        for bad in [
+            format!("/{}/", "a".repeat(15)),
+            format!("/{}/", "a".repeat(129)),
+            format!("{SEG}/"),
+            format!("/{SEG}"),
+            format!("/{SEG}/x/"),
+            format!("/{SEG}/.."),
+            "/aaaaaaaaaaaaaaa.b/".to_owned(),
+            "/aaaaaaaaaaaaaaa%2F/".to_owned(),
+            "/aaaaaaaaaaaaaaaa?x=1/".to_owned(),
+            "//".to_owned(),
+        ] {
+            assert!(WebPath::parse(&bad).is_none(), "{bad}");
+        }
+        assert!(!format!("{:?}", path()).contains(SEG), "the path is redacted");
     }
 }
