@@ -242,6 +242,27 @@ async fn close_4401_falls_back_to_a_new_boot_file() {
 }
 
 #[tokio::test]
+async fn close_4409_on_the_connection_in_use_reconnects() {
+    let mut e = Env::new().await;
+    e.write_boot("nanode-dummy-boot-1");
+    let mut d = e.spawn(&[]);
+    let first = e.cp.wait_for_hello(0, DEADLINE).await.expect("hello");
+    assert!(e.cp.wait_for_status(first.conn, DEADLINE).await);
+
+    // The daemon holds one connection at a time, so a 4409 always closes
+    // the one in use: it reconnects as after any other drop.
+    e.cp.close_all(4409);
+    let second =
+        e.cp.wait_for_hello(1, DEADLINE)
+            .await
+            .expect("the daemon reconnects after 4409");
+    assert_eq!(second.bearer, first.session_token);
+    assert_eq!(second.boot_id, first.boot_id);
+    assert_eq!(second.start, "resumed");
+    assert!(d.running());
+}
+
+#[tokio::test]
 async fn close_4410_makes_the_daemon_exit() {
     let mut e = Env::new().await;
     e.write_boot("nanode-dummy-boot-1");

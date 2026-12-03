@@ -24,7 +24,7 @@ use crate::proto::{Hello, Start, Status, Tag, Welcome};
 pub mod close {
     /// Token missing, invalid or expired: read the boot file again.
     pub const UNAUTHORIZED: u16 = 4401;
-    /// A newer connection replaced this one: stop using it.
+    /// A newer connection replaced this one: drop it and reconnect.
     pub const REPLACED: u16 = 4409;
     /// The sandbox's generation is no longer current: exit.
     pub const GONE: u16 = 4410;
@@ -161,12 +161,12 @@ impl Daemon {
                     return Exit::Gone;
                 }
                 Ended::Closed(Some(close::REPLACED)) => {
-                    // The contract's rule: stop using this connection. A newer
-                    // one holds the thread, so this daemon does not fight it.
-                    tracing::warn!("closed with 4409: replaced by a newer connection; no longer connecting");
-                    let mut shutdown = self.shutdown.clone();
-                    let _ = shutdown.wait_for(|stop| *stop).await;
-                    return Exit::Signalled;
+                    // The daemon holds one connection at a time, so a 4409
+                    // always closes the one in use (never one it had already
+                    // given up on): it reconnects with backoff like after
+                    // any other drop. Stopping here would keep the
+                    // single-instance lock with nothing left to restart it.
+                    tracing::info!("closed with 4409: replaced by a newer connection; reconnecting");
                 }
                 Ended::Closed(Some(close::UNAUTHORIZED)) => {
                     tracing::warn!(
