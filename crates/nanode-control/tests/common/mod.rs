@@ -222,11 +222,17 @@ impl Jwks {
 
     /// An access token for `user`, valid for `ttl_secs`.
     pub fn token_for(&self, user: Uuid, ttl_secs: i64) -> String {
+        self.token_issued(user, Utc::now().timestamp(), ttl_secs)
+    }
+
+    /// An access token for `user` issued at `iat` (Unix seconds), valid
+    /// for `ttl_secs` from now.
+    pub fn token_issued(&self, user: Uuid, iat: i64, ttl_secs: i64) -> String {
         let mut header = Header::new(Algorithm::ES256);
         header.kid = Some(self.kid.clone());
         let now = Utc::now().timestamp();
         let claims = json!({
-            "sub": user.to_string(), "exp": now + ttl_secs, "iat": now,
+            "sub": user.to_string(), "exp": now + ttl_secs, "iat": iat,
             "iss": self.issuer, "aud": "authenticated", "role": "authenticated",
         });
         jsonwebtoken::encode(&header, &claims, &self.key).expect("sign")
@@ -999,6 +1005,12 @@ pub fn fast_tunables() -> Tunables {
         create_auth_users: true,
         capacity_backoff: Duration::from_millis(50),
         capacity_backoff_max: Duration::from_millis(400),
+        // Tests make requests far faster than a person; the limit's own
+        // tests set it low.
+        user_requests_per_sec: 100_000,
+        user_request_burst: 100_000,
+        address_requests_per_sec: 100_000,
+        address_request_burst: 100_000,
         ..Tunables::default()
     }
 }
