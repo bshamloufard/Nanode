@@ -80,7 +80,7 @@ impl std::fmt::Debug for DaytonaProvider {
 /// One step of a lifecycle loop that posted an action.
 enum Posted {
     /// Daytona accepted it; this is the sandbox it answered with.
-    Accepted(WireSandbox),
+    Accepted(Box<WireSandbox>),
     /// Try again after a wait (409, rate limit, 5xx, timeout), with
     /// Daytona's hint.
     Wait(Option<Duration>),
@@ -336,7 +336,7 @@ impl DaytonaProvider {
 
     fn sort_posted(&self, result: Result<WireSandbox, Failure>) -> Result<Posted, ProviderError> {
         match result {
-            Ok(sb) => Ok(Posted::Accepted(sb)),
+            Ok(sb) => Ok(Posted::Accepted(Box::new(sb))),
             Err(f) if f.code() == Some(400) && !http::is_quota_message(&f.message) => {
                 Ok(Posted::Refused(f.message))
             }
