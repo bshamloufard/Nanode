@@ -729,7 +729,8 @@ impl Core {
     /// `provider.pause`, close the daemon (1001), and `warm`. A failed or
     /// timed-out capsule sets `capsule_stale` and the pause goes on. A
     /// provider that cannot pause goes on to archiving. An input that came
-    /// meanwhile wins: back to `waking` on the running machine.
+    /// meanwhile, or a failed `provider.pause`, sends the thread back to
+    /// `waking` on the running machine.
     async fn drive_pause(&self, thread_id: Uuid, reason: ThreadStateReason) -> StoreResult<()> {
         let Some(thread) = self.store.thread(thread_id).await? else {
             return Ok(());
@@ -755,7 +756,9 @@ impl Core {
                 .await?
                 .is_some_and(|t| t.has_pending_inputs())
             {
-                return self.pause_lost_to_input(thread_id, generation).await;
+                return self
+                    .back_from_pausing(thread_id, generation, ThreadStateReason::PendingInput, None)
+                    .await;
             }
             if let Some(row) = &row {
                 let sandbox = SandboxRef {
@@ -788,9 +791,17 @@ impl Core {
                         self.store.sandbox_destroyed(row.id).await?;
                     }
                     Err(e) => {
-                        // The reaper drives it again past the deadline.
-                        tracing::warn!(%thread_id, error = %e, "provider pause failed");
-                        return Ok(());
+                        // Not parked in `pausing`: the machine still runs,
+                        // so the thread runs again and pauses once idle.
+                        tracing::warn!(%thread_id, error = %e, "provider pause failed; running again");
+                        return self
+                            .back_from_pausing(
+                                thread_id,
+                                generation,
+                                ThreadStateReason::Error,
+                                Some("The machine could not be paused.".to_owned()),
+                            )
+                            .await;
                     }
                 }
             }
@@ -804,14 +815,21 @@ impl Core {
         Ok(())
     }
 
-    /// An input arrived while pausing, before the machine was paused: back
-    /// to `waking`, and the daemon (still running) gets its inputs and makes
-    /// the thread `active` again.
-    async fn pause_lost_to_input(&self, thread_id: Uuid, generation: i64) -> StoreResult<()> {
-        let m = Move::new(&["pausing"], ThreadState::Waking, ThreadStateReason::PendingInput)
-            .deadline(self.tunables.waking_deadline);
+    /// The pause stops before the machine was paused (an input arrived, or
+    /// the provider could not pause it): back to `waking`, and the daemon
+    /// (still running) gets its inputs and makes the thread `active` again.
+    async fn back_from_pausing(
+        &self,
+        thread_id: Uuid,
+        generation: i64,
+        reason: ThreadStateReason,
+        detail: Option<String>,
+    ) -> StoreResult<()> {
+        let mut m =
+            Move::new(&["pausing"], ThreadState::Waking, reason).deadline(self.tunables.waking_deadline);
+        m.detail = detail;
         if self.move_thread(thread_id, Some(generation), m).await? {
-            tracing::info!(%thread_id, "an input won over the pause");
+            tracing::info!(%thread_id, "the pause gave way; running again");
             // A daemon that is away gets its inputs when it reconnects; one
             // that never does is re-driven past the waking deadline.
             self.hub.to_daemon(thread_id, DaemonCmd::ReleaseInputs);
@@ -897,8 +915,9 @@ impl Core {
     /// every blob of the thread's current capsule was read back and matched
     /// is the machine destroyed and the thread `cold`. Otherwise (no
     /// capsule, a bad blob) `capsule_stale` is set, nothing is destroyed,
-    /// and the thread goes back to `warm`. A storage failure leaves it
-    /// `archiving` for the reaper to try again.
+    /// and the thread goes back to `warm`. So does a storage failure,
+    /// without `capsule_stale`; a later aging tries again. An incomplete
+    /// capsule goes back to `warm` and waits for a later one.
     async fn drive_archive(&self, thread_id: Uuid) -> StoreResult<()> {
         for _ in 0..3 {
             let Some(thread) = self.store.thread(thread_id).await? else {
@@ -915,19 +934,14 @@ impl Core {
             let verified = match self.capsules.verify_latest(ct).await {
                 Ok(v) => v,
                 Err(e) => {
+                    // Not parked in `archiving`, where a message would wait
+                    // for the deadline: back to `warm`, nothing destroyed,
+                    // archived on a later try. An input waiting wakes it.
                     tracing::warn!(%thread_id, error = %e, "verifying the capsule failed; trying later");
-                    // An input waiting does not wait for storage: back to
-                    // `warm`, nothing destroyed, and the input wakes it.
-                    if self
-                        .store
-                        .thread(thread_id)
-                        .await?
-                        .is_some_and(|t| t.state() == ThreadState::Archiving && t.has_pending_inputs())
-                    {
-                        let m = Move::new(&["archiving"], ThreadState::Warm, ThreadStateReason::PendingInput);
-                        if self.move_thread(thread_id, Some(thread.generation), m).await? {
-                            self.no_stranded(thread_id).await?;
-                        }
+                    let m = Move::new(&["archiving"], ThreadState::Warm, ThreadStateReason::Error)
+                        .detail("Storage could not be read; archiving later.");
+                    if self.move_thread(thread_id, Some(thread.generation), m).await? {
+                        self.no_stranded(thread_id).await?;
                     }
                     return Ok(());
                 }

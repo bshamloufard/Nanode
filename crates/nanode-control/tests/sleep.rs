@@ -823,26 +823,28 @@ async fn a_message_while_archiving_wins_and_is_delivered_once() {
 #[tokio::test]
 async fn a_message_while_storage_is_down_resumes_instead_of_waiting() {
     let db = need_db!();
-    let app = TestApp::start_with(db, |t| {
-        sleepy(t);
-        t.archiving_deadline = Duration::from_millis(300);
-    })
-    .await;
+    let app = start(db).await;
     let (_, token) = app.user();
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     pause(&app, &mut d, thread, true, mark).await;
 
-    // Archiving stalls on storage, and a message comes.
+    // Archiving cannot reach storage: back to `warm` at once, nothing
+    // destroyed, rather than `archiving` until its deadline.
     app.capsules.with(|s| s.verify_fails = true);
     app.intervals(&token, 0, 0).await;
     app.core.tick().await.unwrap();
-    app.wait_state(thread, "archiving").await;
-    let seq = app.message(&token, thread, "m-storage", "wait").await;
+    eventually("archiving gives way", || async {
+        app.states(thread)
+            .await
+            .windows(2)
+            .any(|w| w == ["archiving", "warm"])
+    })
+    .await;
+    app.intervals(&token, 0, 3600).await;
 
-    // The next try goes back to `warm` and the paused machine is resumed.
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    app.core.tick().await.unwrap();
+    // A message that comes after the error resumes the paused machine.
+    let seq = app.message(&token, thread, "m-storage", "wait").await;
     let boot = app.provider.boot(2).await;
     let mut d = DaemonConn::connect(&app, Some(&boot.boot_token))
         .await
@@ -855,6 +857,35 @@ async fn a_message_while_storage_is_down_resumes_instead_of_waiting() {
     app.wait_state(thread, "active").await;
     assert!(app.provider.with(|s| s.destroyed.is_empty()));
     assert_eq!(app.provider.with(|s| s.resumed.clone()), ["m-1"]);
+}
+
+/// A provider that cannot pause right now does not park the thread in
+/// `pausing`: it is running again, and a message that comes after the
+/// error is delivered at once.
+#[tokio::test]
+async fn a_failed_provider_pause_leaves_the_thread_running() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+    app.provider.with(|s| s.pause_fails = true);
+    app.intervals(&token, 3600, 3600).await;
+    backdate_use(&app, thread).await;
+    app.core.tick().await.unwrap();
+    assert_eq!(d.write_capsule(thread, true, mark).await, Some(1));
+    eventually("the thread runs again", || async {
+        app.states(thread)
+            .await
+            .windows(2)
+            .any(|w| w[0] == "pausing" && w[1] != "warm")
+    })
+    .await;
+    app.wait_state(thread, "active").await;
+    assert!(app.provider.with(|s| s.paused.is_empty()));
+
+    let seq = app.message(&token, thread, "m-after", "after").await;
+    assert_eq!(next_input(&mut d).await, seq);
 }
 
 #[tokio::test]

@@ -236,7 +236,11 @@ slot frees, the thread that has waited longest wakes.
   any it missed.
 - **A message while pausing or archiving wins.** The thread goes back to
   `waking` once the in-flight step finishes; a paused VM is resumed, a
-  destroyed one is restored.
+  destroyed one is restored. Neither state waits out its deadline on a
+  failure: when the provider cannot pause the VM the thread goes back to
+  `waking` on the running VM (and pauses once idle again), and when storage
+  cannot be read to verify the capsule the thread goes back to `warm`,
+  nothing destroyed, and is archived on a later try.
 - **Activity resets the idle clock** (`last_used_at`): a user input, the
   end of a turn, terminal traffic, or a live-view request. A turn in
   progress blocks pausing entirely; with no turn open, nothing the daemon
