@@ -21,8 +21,14 @@ with an in-memory implementation of it.
    - Authenticate: `Authorization: Bearer <proxy token>` (or `x-api-key`
      carrying it), verified with `TokenSigner`, then
      `ProxyBackend::authorize`. Failures are 401 `proxy_unauthorized` and
-     403 `thread_not_running`, in Anthropic's error body shape so the
-     harness reports them sensibly, with Nanode's code in it.
+     403 `thread_not_running`. Every error the proxy itself makes has
+     the body daemon-protocol.md gives under Codes: Anthropic's envelope
+     with Nanode's code in it,
+     `{"type":"error","error":{"type":"<anthropic type>","message":"…","code":"<nanode code>"}}`,
+     so the harness reports it sensibly (`authentication_error` for 401,
+     `permission_error` for 403, `invalid_request_error` for 400 and 413,
+     `billing_error` for 402, `api_error` otherwise). Add this body to
+     `nanode-proto` as a type with a fixture; it is not there yet.
    - Check the budget (`ProxyBackend`; 402 `budget_exceeded`).
    - Parse the body as JSON only as far as needed: `model` must be in
      `ANTHROPIC_ALLOWED_MODELS` and is the thread's model (else 400);
@@ -117,6 +123,7 @@ and `cargo test -p nanode-control` pass.
 ## Must not
 
 - Touch any other module of `nanode-control`, or `crates/nanode-daemon`,
-  `crates/nanode-fakes`, `extensions/`.
+  `crates/nanode-fakes`, `extensions/`. In `crates/nanode-proto`, only the
+  error-body type named above and its fixture.
 - Log a key, a token, a request or response body, or a full upstream URL
   with credentials.

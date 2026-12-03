@@ -20,6 +20,18 @@ its private message types with `nanode-proto`.
    `/workspace`), `NANODE_PI_BIN` (default
    `/opt/nanode/pi/node_modules/.bin/pi`), `NANODE_EXTENSION_DIR` (default
    `/opt/nanode/extensions/nanode`). The local provider passes these.
+   **Users.** In a real sandbox the daemon runs as root and everything it
+   starts for the agent (Pi, git, later terminals) runs as the
+   unprivileged agent user: `NANODE_AGENT_USER`, or failing that
+   `SUDO_USER` when it is not root. With neither set, or when the daemon
+   is not root (the local provider, tests), children run as the daemon's
+   own user. When it does switch users: the workspace, Pi's home and
+   session directory and the private git configuration belong to the
+   agent user; `state.json`, the session-token file and the control-URL
+   file stay root-only; the child gets that user's uid, gid and
+   supplementary groups and nothing of root's (`unsafe` is forbidden in
+   this workspace: use `std::os::unix::process::CommandExt` and, if
+   groups cannot be set safely, start the child through `setpriv`).
 2. **After `welcome`** (phase 1 has no restore): write the agent's git
    configuration (identity from `config.git_user`, the `insteadOf` rules
    and the credential helper of daemon-protocol.md, Git; in a private
@@ -52,7 +64,9 @@ its private message types with `nanode-proto`.
 7. **Control messages**: `input`, `abort` (with `through_input_seq`),
    `approval.resolved`, `token`, and the `shutdown` request. Other
    control-plane requests answer `unknown_method` until their phase.
-8. **Local socket** `$NANODE_HOME/run/daemon.sock` (mode 0600), JSON lines,
+8. **Local socket** `$NANODE_HOME/run/daemon.sock`, mode 0600 and owned by
+   the user the agent's processes run as (so the agent user when the
+   daemon is root; the directory stays traversable), JSON lines,
    one request and one response per connection: `git.credential` (answers
    only for the git proxy's host), `pr.open`, `approval.request` (waits for
    the decision), and `nanoded git-credential <get|store|erase>` as the
@@ -108,6 +122,10 @@ absent, and run them with it present.
   key is the only "key" Pi ever has.
 - `state.json` survives `SIGKILL` of the daemon between any two events
   without losing the input mark.
+- User switching, in a test that runs only when the test process is root
+  and a user `nobody` exists (and says so when it skips): Pi's process
+  and a `bash` tool run as that user, cannot read the session-token file,
+  and can reach the socket.
 
 `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`
 and `cargo test -p nanode-daemon` pass; the extension type-checks.
