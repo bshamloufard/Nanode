@@ -59,7 +59,7 @@ append) and so locked the user's row.
 | `github_links` | user who linked a GitHub account | `user_id` primary key, `github_user_id`, `github_login`, `linked_at`. One GitHub account per user. |
 | `github_installations` | GitHub App installation a user reaches | `(installation_id, user_id)` primary key, `account_login`. Several users may reach one installation. |
 | `github_installation_repos` | repository a user may use | `(user_id, installation_id, repo_id)` primary key, `full_name` (looked up without regard to case). A thread may use a repository only when it has a row here for the thread's user, the installation GitHub reports for the repository is that row's, and GitHub says the linked account can still push to it (client-protocol.md, Linking GitHub). That the App is installed on the repository is not enough. Rows are written only by the linking flow, all of a user's at once. |
-| `account_deletions` | account being deleted, or deleted lately | `user_id` primary key (no foreign key: the row must outlive the user's other rows and may outlive the sign-in user), `requested_at`, `completed_at` (null until the last step is done). The sweep deletes a row 24 hours after `completed_at`, which is longer than any token issued before it lives. |
+| `account_deletions` | account being deleted, or deleted lately | `user_id` primary key (no foreign key: the row must outlive the user's other rows and may outlive the sign-in user), `requested_at`, `completed_at` (null until the last step is done). The sweep deletes a row 7 days after `completed_at`: an access token issued before then must be dead by the time the row goes, and 7 days is the longest life Supabase lets a project give its access tokens. |
 | `github_link_attempts` | linking started | `state_hash` primary key (SHA-256 of the `state` in the URL), `user_id`, `expires_at`, `used_at`; and once GitHub has answered: `code_hash` (SHA-256 of the link code the page shows), `github_user_id`, `github_login`, `found` (json: the installations and repositories read). Neither `state` nor the link code is stored. Rows are deleted by the sweep an hour after `expires_at`. |
 | `thread_watches` | branch a thread cares about | `(thread_id, repo_full_name, branch)` primary key (`repo_full_name` spelled as the linked repository is in `github_installation_repos`), `pr_number`, `head_sha`, `head_at` (when GitHub answered the push that set `head_sha`: a watch only moves forward in that order), `ci_failures` (CI failures since the user's last message), `updated_at`. At most 20 per thread (webhooks.md, Watches). |
 | `webhook_deliveries` | webhook received | `(source, delivery_id)` primary key, `event`, `received_at`, `work` (json: what is left to do after the answer, empty when nothing), `processed_at`. Makes webhooks idempotent. The scheduler takes up rows with `work` and no `processed_at` that are over a minute old. Rows are deleted by the sweep after 7 days. The body of a delivery is not stored. |
@@ -377,13 +377,27 @@ concurrently:
 3. When the service holds the sign-in provider's admin key, delete the
    sign-in user through its admin API; a user who is already gone counts
    as done.
-4. Set `completed_at`.
+4. In one transaction, under the user's lock: delete once more every row
+   the request's first step and step 2 delete (a write from another
+   device can have raced them), and set `completed_at`. Nothing the user
+   wrote while the deletion ran outlives it.
 
 The order matters. Secrets and the GitHub link go first, so that a
 machine that will not be destroyed cannot keep them usable. The sign-in
 user goes last, because its deletion fires the trigger on `auth.users`
-that removes the user's threads. A step that fails is tried again by the
-next tick; nothing is skipped.
+that removes the user's threads.
+
+The tick does not wait for this work. It starts a pass for each account
+in the background, one pass per user at a time in a process, so a slow
+store or sign-in provider holds up neither the rest of the tick nor
+another user's deletion. A pass that fails is tried again no sooner than
+a minute later, then at doubling intervals up to an hour; nothing is
+skipped, and a restart of the service starts from a minute again. An
+account that is waiting for its next try does not count as work the
+service must stay awake for. Deleting the objects ends a pass when a
+page of the listing deleted nothing new (the next pass lists again), so
+a store that keeps listing an object it will not delete cannot hold a
+pass for ever.
 
 ### The reaper
 

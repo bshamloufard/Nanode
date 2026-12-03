@@ -247,7 +247,12 @@ daemon, the file and every program belong to the user running the provider.
   runs as root (`NANODE_ALLOW_ROOT_AGENT=1`) no rule can hold against it:
   the daemon adds none and says so in an `agent_runs_as_root` warning
   notice. The local provider never sets it. The same ports are never
-  shown in a live view.
+  shown in a live view. Two limits of the rule: it names ports, not
+  addresses, so the agent cannot reach those ports on any other host
+  either (an SSH server on 22222, say); and it closes the agent's own
+  connections to those ports, not another route to the same services
+  that the provider may offer from outside the machine. The daemon reads
+  its rules again while it runs and stops the agent when they are gone.
 - **The image decides the isolation class** on vendors where that is how it
   works. The adapter checks at startup that the configured template yields
   the isolation it reports, and refuses to start otherwise.

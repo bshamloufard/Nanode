@@ -268,7 +268,8 @@ middle:
 1. At once, in one step: the user's secrets, GitHub link and devices are
    deleted, and every thread starts being deleted. From that moment every
    other request with the user's token is 409 `account_deleting`, their
-   WebSockets are closed with 4403, no trigger wakes their threads, and a
+   WebSockets are closed with 4403 (also when the caller hung up before
+   the answer), no trigger wakes their threads, and a
    machine of theirs that is still running gets no secret and no git
    credential.
 2. Every thread is deleted as `DELETE /v1/threads/{id}` deletes one: its
@@ -445,7 +446,7 @@ gets `error` with `thread_not_found`.
 | `term.open` | `thread_id`, `terminal_id?`, `cols`, `rows`, `req_id` | `term.attached`, or `error` | With `terminal_id`: attaches again on a new channel. Without: creates another terminal each time. |
 | `term.resize` | `channel`, `cols`, `rows` | none | Sets the size |
 | `term.detach` | `channel` | none | No effect on a channel already detached |
-| `auth` | `token` | `auth.ok`, or close 4401 | Sent whenever the client refreshes its session |
+| `auth` | `token` | `auth.ok`, or close 4401; close 4403 when the user may not use the service or the account is being deleted | Sent whenever the client refreshes its session |
 | `ping` | `t?` (any JSON value) | `pong` with the same `t`, echoed as sent | |
 
 A socket is `background` until its first `presence`. The client sends
