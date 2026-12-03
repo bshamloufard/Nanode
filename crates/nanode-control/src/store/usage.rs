@@ -57,6 +57,18 @@ impl LedgerTotals {
     }
 }
 
+/// A thread as the budget check reads it ([`Store::budget_state`]).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct BudgetState {
+    /// Model and sandbox cost so far.
+    pub spent: i64,
+    /// The thread budget whose notice was posted last (`thread:<limit>`).
+    pub thread_notice: Option<String>,
+    /// The monthly budget whose notice was posted last
+    /// (`month:<yyyy-mm>:<limit>`).
+    pub month_notice: Option<String>,
+}
+
 /// Sums of a thread's (or the deleted threads') `model` and `sandbox` rows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, sqlx::FromRow)]
 struct LedgerSums {
@@ -206,24 +218,32 @@ pub(super) async fn record_storage(
 impl Store {
     /// Write one model call to the ledger and the thread's totals in one
     /// transaction. Returns the thread after the commit (`None` if it is gone;
-    /// the ledger row is then kept without a thread).
+    /// the ledger row is then kept without a thread). The thread must still
+    /// be the call's user's: a thread deleted and made again under the same
+    /// id is not charged. A user who no longer exists (being deleted) gets
+    /// no row, as the sandbox meter does.
     pub async fn record_model_call(&self, call: &ModelCall) -> StoreResult<Option<ThreadRow>> {
         let mut tx = self.pool.begin().await?;
-        lock_owner(&mut tx, call.user_id).await?;
+        if !lock_owner(&mut tx, call.user_id).await? {
+            tracing::warn!(thread_id = %call.thread_id, "model call not recorded: its user is gone");
+            return Ok(None);
+        }
         let meta = serde_json::json!({
             "model": call.model,
             "status": call.status,
             "provider_request_id": call.provider_request_id,
             "started_at": nanode_proto::time::format_ts(&call.started_at),
         });
-        let thread_exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM threads WHERE id = $1)")
-            .bind(call.thread_id)
-            .fetch_one(&mut *tx)
-            .await?;
+        let thread_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM threads WHERE id = $1 AND user_id = $2)")
+                .bind(call.thread_id)
+                .bind(call.user_id)
+                .fetch_one(&mut *tx)
+                .await?;
         sqlx::query(
             "INSERT INTO usage_ledger (user_id, thread_id, turn_id, kind, input_tokens, output_tokens,
-               cache_read_tokens, cache_write_tokens, cost_usd_micros, ts, meta)
-             VALUES ($1, $2, $3, 'model', $4, $5, $6, $7, $8, $9, $10)",
+               cache_read_tokens, cache_write_tokens, cost_usd_micros, ts, meta, estimated)
+             VALUES ($1, $2, $3, 'model', $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(call.user_id)
         .bind(thread_exists.then_some(call.thread_id))
@@ -235,6 +255,7 @@ impl Store {
         .bind(call.cost_usd_micros)
         .bind(call.finished_at)
         .bind(meta)
+        .bind(call.estimated)
         .execute(&mut *tx)
         .await?;
         let sql = format!(
@@ -246,7 +267,7 @@ impl Store {
                model_calls = model_calls + 1,
                model_cost_usd_micros = model_cost_usd_micros + $6,
                rev = rev + 1
-             WHERE id = $1
+             WHERE id = $1 AND user_id = $7
              RETURNING {THREAD_COLS}"
         );
         let thread = sqlx::query_as(sqlx::AssertSqlSafe(sql))
@@ -256,6 +277,7 @@ impl Store {
             .bind(call.usage.cache_read_tokens)
             .bind(call.usage.cache_write_tokens)
             .bind(call.cost_usd_micros)
+            .bind(call.user_id)
             .fetch_optional(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -426,25 +448,46 @@ impl Store {
         })
     }
 
-    /// Post the `budget_exceeded` notice for budget `period` (for example
-    /// `thread:5000000` or `month:2026-12:5000000`) unless the thread
-    /// already posted it for that period.
+    /// What the budget check needs of a thread of `user_id`, read without a
+    /// lock: its spend and the budget notices it has posted. `None` when
+    /// the thread is gone or not the user's.
+    pub async fn budget_state(&self, thread_id: Uuid, user_id: Uuid) -> StoreResult<Option<BudgetState>> {
+        Ok(sqlx::query_as(
+            "SELECT model_cost_usd_micros + sandbox_cost_usd_micros AS spent,
+                    budget_notice AS thread_notice, budget_notice_month AS month_notice
+             FROM threads WHERE id = $1 AND user_id = $2",
+        )
+        .bind(thread_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Post the `budget_exceeded` notice for a budget `period` (for example
+    /// `thread:5000000`, or `month:2026-12:5000000` with `month` set)
+    /// unless the thread already posted it. The thread budget's notice and
+    /// the month's are remembered apart.
     pub async fn post_budget_notice(
         &self,
         thread_id: Uuid,
+        month: bool,
         period: &str,
         message: &str,
     ) -> StoreResult<Committed> {
         let mut tx = self.pool.begin().await?;
-        let marked = sqlx::query(
+        let sql = if month {
+            "UPDATE threads SET budget_notice_month = $2
+             WHERE id = $1 AND state <> 'deleting' AND budget_notice_month IS DISTINCT FROM $2"
+        } else {
             "UPDATE threads SET budget_notice = $2
-             WHERE id = $1 AND state <> 'deleting' AND budget_notice IS DISTINCT FROM $2",
-        )
-        .bind(thread_id)
-        .bind(period)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+             WHERE id = $1 AND state <> 'deleting' AND budget_notice IS DISTINCT FROM $2"
+        };
+        let marked = sqlx::query(sql)
+            .bind(thread_id)
+            .bind(period)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
         let mut committed = Committed::none();
         if marked == 1 {
             let notice = NewEvent::control(

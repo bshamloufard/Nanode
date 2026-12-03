@@ -5,6 +5,16 @@
 //! so each overwrites what came before), or from a JSON body at the end.
 //! [`Meter`] owns one call's ledger row and writes it exactly once, when the
 //! answer ends, fails, or is dropped because the client went away.
+//!
+//! A successful answer cut short before the provider's final usage (the
+//! client went away, the idle deadline, a network error) is charged an
+//! estimate, and its row is marked estimated: output is the larger of the
+//! count already reported and one token per [`BYTES_PER_TOKEN`] bytes of
+//! content seen (text, thinking, tool input; the whole body for a JSON
+//! answer), at most the request's `max_tokens`; input, when the provider
+//! reported none, is one token per [`BYTES_PER_TOKEN`] bytes of the request
+//! body. The provider bills what it generated before the connection closed,
+//! so the estimate leans high rather than low.
 
 use std::sync::Arc;
 
@@ -19,7 +29,10 @@ use crate::seams::{InFlightGuard, ModelCall, ProxyBackend};
 /// pass through unread: usage is never in them.
 const MAX_LINE: usize = 1 << 20;
 /// Largest non-streamed body kept for reading its usage.
-const MAX_JSON_BODY: usize = 16 << 20;
+pub(super) const MAX_JSON_BODY: usize = 16 << 20;
+/// Bytes of content per token in an estimate. Text averages nearer four
+/// bytes a token; three charges a cut-short call a little more, not less.
+pub(super) const BYTES_PER_TOKEN: u64 = 3;
 
 /// The parts of a provider `usage` object that are priced. Absent fields
 /// leave the running value as it was.
@@ -54,6 +67,33 @@ struct SseData {
     message: Option<MessageHead>,
     #[serde(default)]
     usage: Option<UsageJson>,
+    /// `content_block_delta`'s delta.
+    #[serde(default)]
+    delta: Option<ContentJson>,
+    /// `content_block_start`'s block.
+    #[serde(default)]
+    content_block: Option<ContentJson>,
+}
+
+/// The generated content a delta or a starting block carries.
+#[derive(Deserialize)]
+struct ContentJson {
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    thinking: Option<String>,
+    #[serde(default)]
+    partial_json: Option<String>,
+}
+
+impl ContentJson {
+    fn bytes(&self) -> u64 {
+        [&self.text, &self.thinking, &self.partial_json]
+            .into_iter()
+            .flatten()
+            .map(|s| s.len() as u64)
+            .sum()
+    }
 }
 
 #[derive(Deserialize)]
@@ -158,6 +198,28 @@ pub(super) struct UsageReader {
     skipping_line: bool,
     json: Vec<u8>,
     json_too_large: bool,
+    /// `message_start` with usage was seen (or a whole JSON message).
+    saw_start: bool,
+    /// The provider's final counts were seen: a `message_delta` with usage,
+    /// or a whole JSON message.
+    saw_final: bool,
+    /// The provider ended the stream with an `error` event.
+    saw_error: bool,
+    /// Bytes of generated content seen (SSE), or of the body (JSON). Lines
+    /// too long to parse count whole.
+    content_bytes: u64,
+}
+
+/// What a call is charged, and whether part of it is an estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Charged {
+    pub usage: MeteredUsage,
+    pub estimated: bool,
+}
+
+/// `bytes` as tokens for an estimate, rounded up.
+fn tokens_of(bytes: u64) -> i64 {
+    i64::try_from(bytes.div_ceil(BYTES_PER_TOKEN)).unwrap_or(i64::MAX)
 }
 
 impl UsageReader {
@@ -169,13 +231,23 @@ impl UsageReader {
             skipping_line: false,
             json: Vec::new(),
             json_too_large: false,
+            saw_start: false,
+            saw_final: false,
+            saw_error: false,
+            content_bytes: 0,
         }
+    }
+
+    /// The body kind it reads.
+    pub(super) fn kind(&self) -> BodyKind {
+        self.kind
     }
 
     pub(super) fn observe(&mut self, chunk: &[u8]) {
         match self.kind {
             BodyKind::Sse => self.observe_sse(chunk),
             BodyKind::Json => {
+                self.content_bytes = self.content_bytes.saturating_add(chunk.len() as u64);
                 if self.json.len() + chunk.len() > MAX_JSON_BODY {
                     self.json_too_large = true;
                     self.json = Vec::new();
@@ -194,13 +266,18 @@ impl UsageReader {
                 None => (chunk, &[][..], false),
             };
             chunk = rest;
-            if !self.skipping_line {
-                if self.line.len() + part.len() > MAX_LINE {
-                    self.skipping_line = true;
-                    self.line.clear();
-                } else {
-                    self.line.extend_from_slice(part);
-                }
+            if self.skipping_line {
+                self.content_bytes = self.content_bytes.saturating_add(part.len() as u64);
+            } else if self.line.len() + part.len() > MAX_LINE {
+                // Usage is never on such a line; its bytes count toward an
+                // estimate as if they were all content.
+                self.skipping_line = true;
+                self.content_bytes = self
+                    .content_bytes
+                    .saturating_add((self.line.len() + part.len()) as u64);
+                self.line.clear();
+            } else {
+                self.line.extend_from_slice(part);
             }
             if ended {
                 if !self.skipping_line {
@@ -225,15 +302,61 @@ impl UsageReader {
         match event.kind.as_str() {
             "message_start" => {
                 if let Some(u) = event.message.and_then(|m| m.usage) {
+                    self.saw_start = true;
                     self.running.merge(u);
                 }
             }
             "message_delta" => {
                 if let Some(u) = event.usage {
+                    self.saw_final = true;
                     self.running.merge(u);
                 }
             }
+            "content_block_start" => {
+                if let Some(c) = event.content_block {
+                    self.content_bytes = self.content_bytes.saturating_add(c.bytes());
+                }
+            }
+            "content_block_delta" => {
+                if let Some(c) = event.delta {
+                    self.content_bytes = self.content_bytes.saturating_add(c.bytes());
+                }
+            }
+            "error" => self.saw_error = true,
             _ => {}
+        }
+    }
+
+    /// What the call is charged once its answer is over, however it ended:
+    /// the usage the provider reported or, for a successful answer cut
+    /// short, the estimate the module docs describe. `request_bytes` is the
+    /// size of the body sent; `max_tokens` the request's.
+    pub(super) fn charge(&mut self, request_bytes: usize, max_tokens: Option<i64>) -> Charged {
+        let mut usage = self.finish();
+        let cut_short = match self.kind {
+            // A stream the provider ended with an error is a failed call,
+            // charged only what it reported.
+            BodyKind::Sse => !self.saw_final && !self.saw_error,
+            BodyKind::Json => !self.saw_final,
+            BodyKind::None => false,
+        };
+        if !cut_short {
+            return Charged {
+                usage,
+                estimated: false,
+            };
+        }
+        let mut output = tokens_of(self.content_bytes);
+        if let Some(max) = max_tokens {
+            output = output.min(max.max(0));
+        }
+        usage.output_tokens = usage.output_tokens.max(output);
+        if !self.saw_start {
+            usage.input_tokens = usage.input_tokens.max(tokens_of(request_bytes as u64));
+        }
+        Charged {
+            usage,
+            estimated: true,
         }
     }
 
@@ -241,6 +364,9 @@ impl UsageReader {
     pub(super) fn finish(&mut self) -> MeteredUsage {
         if self.kind == BodyKind::Json && !self.json_too_large && !self.json.is_empty() {
             if let Ok(JsonBody { usage: Some(u) }) = serde_json::from_slice::<JsonBody>(&self.json) {
+                // A whole message: its usage is the provider's final count.
+                self.saw_start = true;
+                self.saw_final = true;
                 self.running.merge(u);
             }
             self.json = Vec::new();
@@ -263,6 +389,8 @@ struct Pending {
     turn_id: Option<Uuid>,
     model: String,
     started_at: DateTime<Utc>,
+    request_bytes: usize,
+    max_tokens: Option<i64>,
     status: u16,
     request_id: Option<String>,
     reader: UsageReader,
@@ -278,9 +406,18 @@ pub(super) struct CallInfo {
     pub turn_id: Option<Uuid>,
     pub model: String,
     pub started_at: DateTime<Utc>,
+    /// The size of the body sent to the provider.
+    pub request_bytes: usize,
+    /// The request's `max_tokens`.
+    pub max_tokens: Option<i64>,
 }
 
 impl Meter {
+    /// A meter whose row is already written (or never will be).
+    pub(super) fn done() -> Self {
+        Self { inner: None }
+    }
+
     /// A call that has not been answered yet (status 0 until it is).
     pub(super) fn new(info: CallInfo) -> Self {
         Self {
@@ -293,6 +430,8 @@ impl Meter {
                 turn_id: info.turn_id,
                 model: info.model,
                 started_at: info.started_at,
+                request_bytes: info.request_bytes,
+                max_tokens: info.max_tokens,
                 status: 0,
                 request_id: None,
                 reader: UsageReader::new(BodyKind::None),
@@ -309,6 +448,11 @@ impl Meter {
         }
     }
 
+    /// How the answer carries usage (`None` before it is answered).
+    pub(super) fn kind(&self) -> BodyKind {
+        self.inner.as_ref().map_or(BodyKind::None, |p| p.reader.kind())
+    }
+
     /// A chunk of the answer passed to the client.
     pub(super) fn observe(&mut self, chunk: &[u8]) {
         if let Some(p) = &mut self.inner {
@@ -321,7 +465,14 @@ impl Meter {
         let Some(mut p) = self.inner.take() else {
             return;
         };
-        let usage = p.reader.finish();
+        let Charged { usage, estimated } = p.reader.charge(p.request_bytes, p.max_tokens);
+        if estimated {
+            tracing::info!(
+                thread_id = %p.thread_id,
+                output_tokens = usage.output_tokens,
+                "model call cut short; its usage is estimated"
+            );
+        }
         let call = ModelCall {
             thread_id: p.thread_id,
             user_id: p.user_id,
@@ -333,6 +484,7 @@ impl Meter {
             provider_request_id: p.request_id,
             started_at: p.started_at,
             finished_at: Utc::now(),
+            estimated,
         };
         let backend = p.backend;
         let guard = p.guard;

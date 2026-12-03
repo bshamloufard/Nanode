@@ -44,7 +44,7 @@ pub use requests::{LinkedArtifact, StoredResponse};
 pub use sandboxes::{SandboxRow, SessionCheck};
 pub use settings::SettingsRow;
 pub use threads::{CreateOutcome, MessageOutcome, NewThread};
-pub use usage::LedgerTotals;
+pub use usage::{BudgetState, LedgerTotals};
 
 use crate::config::Config;
 

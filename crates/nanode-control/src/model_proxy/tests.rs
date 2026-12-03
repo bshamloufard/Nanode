@@ -85,6 +85,7 @@ async fn harness_with(limits: Limits, reply: Reply) -> Harness {
         in_flight: in_flight.clone(),
         prices: Arc::new(PriceTable::builtin()),
         http: client(),
+        calls_per_thread: 4,
     };
     let proxy = serve(router_with(state, limits)).await;
     Harness {
@@ -434,6 +435,7 @@ async fn a_model_without_a_price_is_refused() {
         in_flight: InFlight::new(),
         prices: Arc::new(PriceTable::builtin()),
         http: client(),
+        calls_per_thread: 4,
     };
     let proxy = serve(router_with(state, Limits::default())).await;
     let token = h
@@ -650,6 +652,7 @@ async fn a_client_that_hangs_up_is_metered_with_what_was_seen() {
         (calls[0].usage.input_tokens, calls[0].usage.output_tokens),
         (25, 1)
     );
+    assert!(calls[0].estimated, "cut short before the final usage");
     assert_eq!(calls[0].status, 200);
     // The provider's stream was dropped: the upstream request was cancelled.
     for _ in 0..50 {
@@ -695,7 +698,330 @@ async fn an_idle_provider_is_cut_and_metered() {
     let calls = h.recorded().await;
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].usage.input_tokens, 25);
+    assert!(calls[0].estimated);
     drop(tx);
+}
+
+/// A streamed provider fed by the test, and a client that has read up to a
+/// given text and then goes away.
+async fn cut_short(
+    sent: Vec<String>,
+    read_until: &str,
+    max_tokens: u64,
+) -> (Vec<ModelCall>, Arc<AtomicBool>) {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&dropped);
+    let (tx, rx) = mpsc::channel(64);
+    let rx = Arc::new(Mutex::new(Some(rx)));
+    let h = harness(move |_| sse(rx.lock().unwrap().take().unwrap(), Arc::clone(&flag))).await;
+    for s in sent {
+        tx.send(&*Box::leak(s.into_boxed_str())).await.unwrap();
+    }
+    let req = format!(
+        r#"{{"model":"{MODEL}","max_tokens":{max_tokens},"stream":true,"messages":[{{"role":"user","content":"hi"}}]}}"#
+    );
+    let resp = h.post(&req).await;
+    assert_eq!(resp.status(), 200);
+    let mut stream = resp.bytes_stream();
+    let mut seen = String::new();
+    while !seen.contains(read_until) {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("the provider's events arrive")
+            .unwrap()
+            .unwrap();
+        seen.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    drop(stream);
+    let calls = h.recorded().await;
+    // The provider is still holding its stream open; dropping `tx` only
+    // after the row is written shows the row did not wait for it.
+    drop(tx);
+    (calls, dropped)
+}
+
+fn text_delta(text: &str) -> String {
+    format!(
+        "event: content_block_delta\ndata: {}\n\n",
+        serde_json::json!({"type": "content_block_delta", "index": 0,
+                           "delta": {"type": "text_delta", "text": text}})
+    )
+}
+
+const BLOCK_START: &str = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\
+    \"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
+const BLOCK_STOP: &str = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n";
+
+#[tokio::test]
+async fn a_stream_cut_before_its_final_usage_is_charged_for_its_content() {
+    // 300 bytes of text, read in full, and the client goes before the
+    // provider's message_delta: one token per three bytes.
+    let text = "x".repeat(150);
+    let (calls, dropped) = cut_short(
+        vec![
+            SSE_START.to_owned(),
+            BLOCK_START.to_owned(),
+            text_delta(&text),
+            text_delta(&text),
+            BLOCK_STOP.to_owned(),
+        ],
+        "content_block_stop",
+        4096,
+    )
+    .await;
+    assert_eq!(calls.len(), 1);
+    let c = &calls[0];
+    assert!(c.estimated);
+    assert_eq!((c.usage.input_tokens, c.usage.output_tokens), (25, 100));
+    // Cache counts are the provider's, from message_start.
+    assert_eq!(
+        (c.usage.cache_read_tokens, c.usage.cache_write_tokens),
+        (200, 100)
+    );
+    // 25 × 4 + 100 × 20 + 200 × 0.2 + 100 × 5.
+    assert_eq!(c.cost_usd_micros, 100 + 2000 + 40 + 500);
+    for _ in 0..50 {
+        if dropped.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(dropped.load(Ordering::SeqCst), "the provider was left generating");
+}
+
+#[tokio::test]
+async fn an_estimate_is_at_most_max_tokens_and_never_below_what_was_reported() {
+    // 600 bytes would be 200 tokens; the request allowed 50.
+    let text = "y".repeat(600);
+    let (calls, _) = cut_short(
+        vec![SSE_START.to_owned(), BLOCK_START.to_owned(), text_delta(&text)],
+        "yyyy",
+        50,
+    )
+    .await;
+    assert_eq!(calls[0].usage.output_tokens, 50);
+    assert!(calls[0].estimated);
+
+    // A provider that already reported more than the content shows keeps
+    // its count.
+    let start = SSE_START.replace("\"output_tokens\":1", "\"output_tokens\":70");
+    let (calls, _) = cut_short(
+        vec![start, BLOCK_START.to_owned(), text_delta("abc")],
+        "abc",
+        4096,
+    )
+    .await;
+    assert_eq!(calls[0].usage.output_tokens, 70);
+}
+
+#[tokio::test]
+async fn a_stream_with_its_final_usage_is_not_estimated_even_if_cut_after() {
+    let delta = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\
+                 \"usage\":{\"output_tokens\":9}}\n\n";
+    let (calls, _) = cut_short(
+        vec![
+            SSE_START.to_owned(),
+            BLOCK_START.to_owned(),
+            text_delta(&"z".repeat(300)),
+            BLOCK_STOP.to_owned(),
+            delta.to_owned(),
+        ],
+        "message_delta",
+        4096,
+    )
+    .await;
+    assert!(!calls[0].estimated);
+    assert_eq!(calls[0].usage.output_tokens, 9);
+}
+
+#[tokio::test]
+async fn a_stream_the_provider_ends_with_an_error_is_charged_what_it_reported() {
+    let error = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\
+                 \"message\":\"Overloaded\"}}\n\n";
+    let (calls, _) = cut_short(
+        vec![
+            SSE_START.to_owned(),
+            BLOCK_START.to_owned(),
+            text_delta(&"w".repeat(300)),
+            error.to_owned(),
+        ],
+        "overloaded_error",
+        4096,
+    )
+    .await;
+    assert!(!calls[0].estimated);
+    assert_eq!(calls[0].usage.output_tokens, 1);
+}
+
+#[tokio::test]
+async fn a_stream_cut_before_message_start_is_charged_its_input_by_size() {
+    // Headers only, then the client goes: the provider had the request.
+    let (tx, rx) = mpsc::channel::<&'static str>(4);
+    let rx = Arc::new(Mutex::new(Some(rx)));
+    let h = harness(move |_| {
+        sse(
+            rx.lock().unwrap().take().unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        )
+    })
+    .await;
+    let req = body(true);
+    let resp = h.post(&req).await;
+    assert_eq!(resp.status(), 200);
+    drop(resp);
+    let calls = h.recorded().await;
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].estimated);
+    assert_eq!(
+        (calls[0].usage.input_tokens, calls[0].usage.output_tokens),
+        (req.len().div_ceil(3) as i64, 0)
+    );
+    drop(tx);
+}
+
+/// A JSON answer whose body the test releases, in two parts.
+fn held_json(parts: mpsc::Receiver<&'static str>) -> Response {
+    let stream = futures_util::stream::unfold(parts, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|c| (Ok::<_, std::io::Error>(Bytes::from_static(c.as_bytes())), rx))
+    });
+    Response::builder()
+        .header("content-type", "application/json")
+        .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+const JSON_ANSWER: (&str, &str) = (
+    r#"{"id":"msg","type":"message","content":[{"type":"text","text":"a long answer"}],"#,
+    r#""usage":{"input_tokens":1000,"output_tokens":50,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}"#,
+);
+
+#[tokio::test]
+async fn a_json_answer_the_client_leaves_is_read_to_its_end_and_charged_in_full() {
+    let (tx, rx) = mpsc::channel(4);
+    let rx = Arc::new(Mutex::new(Some(rx)));
+    let h = harness(move |_| held_json(rx.lock().unwrap().take().unwrap())).await;
+    tx.send(JSON_ANSWER.0).await.unwrap();
+    let resp = h.post(&body(false)).await;
+    let mut stream = resp.bytes_stream();
+    stream.next().await.unwrap().unwrap();
+    drop(stream);
+    // The client is gone; the rest of the answer still comes.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(h.backend.calls().is_empty(), "metered before the usage came");
+    tx.send(JSON_ANSWER.1).await.unwrap();
+    drop(tx);
+    let calls = h.recorded().await;
+    assert_eq!(calls.len(), 1);
+    assert!(!calls[0].estimated);
+    assert_eq!(
+        (calls[0].usage.input_tokens, calls[0].usage.output_tokens),
+        (1000, 50)
+    );
+}
+
+#[tokio::test]
+async fn a_json_answer_whose_client_left_before_it_came_is_charged_in_full() {
+    // A provider that takes its time before answering at all.
+    let slow = Router::new().fallback(|| async {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        Response::builder()
+            .header("content-type", "application/json")
+            .body(Body::from(format!("{}{}", JSON_ANSWER.0, JSON_ANSWER.1)))
+            .unwrap()
+    });
+    let upstream = serve(slow).await;
+    let h = harness(whole_sse).await;
+    let mut config = Config::for_tests();
+    config.anthropic.base_url = format!("http://{upstream}").parse().unwrap();
+    config.anthropic.allowed_models = vec![MODEL.to_owned()];
+    let in_flight = InFlight::new();
+    let state = ModelProxyState {
+        config: Arc::new(config),
+        signer: h.signer.clone(),
+        backend: h.backend.clone(),
+        in_flight: in_flight.clone(),
+        prices: Arc::new(PriceTable::builtin()),
+        http: client(),
+        calls_per_thread: 4,
+    };
+    let proxy = serve(router_with(state, Limits::default())).await;
+    // The client gives up before the provider has answered.
+    let sent = client()
+        .post(format!("http://{proxy}{PATH}"))
+        .bearer_auth(h.token())
+        .header("content-type", "application/json")
+        .timeout(Duration::from_millis(200))
+        .body(body(false))
+        .send()
+        .await;
+    assert!(sent.is_err(), "the client was meant to give up first");
+    assert!(
+        in_flight.count(h.backend.grant.thread_id) == 1,
+        "the call goes on without its client"
+    );
+    assert!(
+        in_flight
+            .wait_idle(h.backend.grant.thread_id, Duration::from_secs(10))
+            .await
+    );
+    let calls = h.backend.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        (calls[0].usage.input_tokens, calls[0].usage.output_tokens),
+        (1000, 50)
+    );
+    assert!(!calls[0].estimated);
+}
+
+#[tokio::test]
+async fn calls_past_the_cap_are_refused_before_the_backend_and_retryable() {
+    let (tx, rx) = mpsc::channel::<mpsc::Receiver<&'static str>>(8);
+    let rx = Arc::new(Mutex::new(rx));
+    // Every call gets a stream that stays open until the test closes it.
+    let h = harness(move |_| {
+        let chunks = rx.lock().unwrap().try_recv().expect("a stream ready");
+        sse(chunks, Arc::new(AtomicBool::new(false)))
+    })
+    .await;
+    let mut holders = Vec::new();
+    let mut open = Vec::new();
+    for _ in 0..4 {
+        let (ctx, crx) = mpsc::channel(4);
+        ctx.send(SSE_START).await.unwrap();
+        tx.send(crx).await.unwrap();
+        holders.push(ctx);
+        let resp = h.post(&body(true)).await;
+        assert_eq!(resp.status(), 200);
+        open.push(resp);
+    }
+    assert_eq!(h.in_flight.count(h.backend.grant.thread_id), 4);
+    // The fifth is refused without reaching the backend or the provider.
+    h.backend.running.store(false, Ordering::SeqCst);
+    let resp = h.post(&body(true)).await;
+    assert_eq!(resp.headers()["retry-after"], "1");
+    expect_refusal(resp, 429, "api_error", "rate_limited").await;
+    h.backend.running.store(true, Ordering::SeqCst);
+    assert_eq!(h.seen().len(), 4);
+    assert_eq!(h.in_flight.count(h.backend.grant.thread_id), 4);
+
+    // One ends; the next call goes through.
+    drop(holders.remove(0));
+    let first = open.remove(0);
+    first.bytes().await.unwrap();
+    for _ in 0..50 {
+        if h.in_flight.count(h.backend.grant.thread_id) <= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (ctx, crx) = mpsc::channel(4);
+    ctx.send(SSE_START).await.unwrap();
+    tx.send(crx).await.unwrap();
+    let resp = h.post(&body(true)).await;
+    assert_eq!(resp.status(), 200);
+    drop((resp, ctx, holders, open));
 }
 
 #[tokio::test]
@@ -711,6 +1037,7 @@ async fn an_unreachable_provider_is_502_and_recorded() {
         in_flight: h.in_flight.clone(),
         prices: Arc::new(PriceTable::builtin()),
         http: client(),
+        calls_per_thread: 4,
     };
     let proxy = serve(router_with(state, Limits::default())).await;
     let resp = client()

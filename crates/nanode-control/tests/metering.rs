@@ -16,13 +16,17 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use common::{TestApp, TestDb, WAIT};
+use futures_util::StreamExt as _;
 use nanode_control::backend::StoreBackend;
 use nanode_control::capsule::{CapsuleLimits, CapsuleThread, Capsules, service};
-use nanode_control::metering::{RateTable, meter_running};
+use nanode_control::metering::{RateTable, meter_running, meter_running_to};
 use nanode_control::objects::ObjectStore;
 use nanode_control::objects::memory::MemoryStore;
 use nanode_control::seams::{GateError, ModelCall, ModelUsage, ThreadGrant};
 use nanode_control::store::{DueThreads, Store};
+use nanode_control::tokens::TokenKind;
+use nanode_fakes::anthropic::{FakeAnthropic, FakeAnthropicConfig, script};
+use nanode_proto::Secret;
 use nanode_proto::capsule::{MANIFEST_SCHEMA, Manifest, Sha256Hex};
 use nanode_proto::daemon::{BlobSize, CapsuleBegin, CapsuleCommit};
 use serde_json::{Value, json};
@@ -58,6 +62,16 @@ fn t(s: &str) -> DateTime<Utc> {
 
 fn secs(n: i64) -> chrono::Duration {
     chrono::Duration::seconds(n)
+}
+
+/// The periodic write as at `now`, by a database whose clock reads `now`
+/// too.
+async fn meter_at(
+    store: &Store,
+    due: &DueThreads,
+    now: DateTime<Utc>,
+) -> nanode_control::store::StoreResult<Vec<nanode_control::store::ThreadRow>> {
+    meter_running_to(store, due, now, Some(now)).await
 }
 
 fn busy() -> DueThreads {
@@ -132,6 +146,7 @@ fn model_call(thread: Uuid, user: Uuid, cost: i64, at: DateTime<Utc>) -> ModelCa
         provider_request_id: None,
         started_at: at - secs(2),
         finished_at: at,
+        estimated: false,
     }
 }
 
@@ -216,7 +231,7 @@ async fn sandbox_rows_add_up_to_the_time_in_each_state_across_a_restart() {
     let sandbox = machine(&store, thread, 1, t0).await;
 
     // Runs 7 minutes (a periodic row), then 3 more until it pauses.
-    let moved = meter_running(&store, &busy(), t0 + secs(420)).await.unwrap();
+    let moved = meter_at(&store, &busy(), t0 + secs(420)).await.unwrap();
     assert_eq!(moved.len(), 1, "the periodic row moves the thread's totals");
     store.sandbox_paused_at(sandbox, t0 + secs(600)).await.unwrap();
 
@@ -232,7 +247,7 @@ async fn sandbox_rows_add_up_to_the_time_in_each_state_across_a_restart() {
             .is_none()
     );
     assert!(
-        meter_running(&store, &busy(), t0 + secs(420))
+        meter_at(&store, &busy(), t0 + secs(420))
             .await
             .unwrap()
             .is_empty()
@@ -249,7 +264,7 @@ async fn sandbox_rows_add_up_to_the_time_in_each_state_across_a_restart() {
             .unwrap()
             .is_none()
     );
-    meter_running(&store, &busy(), t0 + secs(3000)).await.unwrap();
+    meter_at(&store, &busy(), t0 + secs(3000)).await.unwrap();
     let end = t0 + secs(3120) + chrono::Duration::milliseconds(700);
     store.sandbox_destroyed_at(sandbox, end).await.unwrap();
     assert!(
@@ -294,12 +309,11 @@ async fn a_span_across_the_start_of_a_month_is_split_there() {
             .fetch_all(&db.pool)
             .await
             .unwrap();
+    // Each row is dated by its start, so each lies in its own month.
     assert_eq!(
         ts,
-        vec![(t("2031-04-01T00:00:00Z"), 120), (t("2031-04-01T00:03:00Z"), 180)]
+        vec![(t("2031-03-31T23:58:00Z"), 120), (t("2031-04-01T00:00:00Z"), 180)]
     );
-    // The first row is March's: it ends at the boundary, which `ts < to`
-    // keeps out of April.
     let report = store
         .usage_report(
             sqlx::query_scalar("SELECT user_id FROM threads WHERE id = $1")
@@ -312,10 +326,33 @@ async fn a_span_across_the_start_of_a_month_is_split_there() {
         )
         .await
         .unwrap();
+    assert_eq!(report.total.sandbox_secs, 180, "April holds April's seconds only");
+    let march = store
+        .usage_report(
+            report_user(&db.pool, thread).await,
+            Some(t("2031-03-01T00:00:00Z")),
+            Some(t("2031-04-01T00:00:00Z")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(march.total.sandbox_secs, 120, "and March March's");
+    // The monthly budget agrees with the report.
+    let user = report_user(&db.pool, thread).await;
     assert_eq!(
-        report.total.sandbox_secs, 300,
-        "a row ending at the boundary is in the later range"
+        store
+            .month_spend_at(user, t("2031-04-01T00:05:00Z"))
+            .await
+            .unwrap(),
+        180 * RUNNING
     );
+}
+
+async fn report_user(pool: &PgPool, thread: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT user_id FROM threads WHERE id = $1")
+        .bind(thread)
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -330,10 +367,7 @@ async fn two_ticks_at_once_write_one_row() {
     // Two control planes, a fraction of a second apart.
     let late = t0 + secs(400) + chrono::Duration::milliseconds(300);
     let due = busy();
-    let (x, y) = tokio::join!(
-        meter_running(&a, &due, t0 + secs(400)),
-        meter_running(&b, &due, late)
-    );
+    let (x, y) = tokio::join!(meter_at(&a, &due, t0 + secs(400)), meter_at(&b, &due, late));
     x.unwrap();
     y.unwrap();
     assert_eq!(
@@ -374,7 +408,7 @@ async fn the_periodic_write_makes_no_query_when_nothing_runs() {
     let idle = DueThreads::default();
     for i in 0..5 {
         assert!(
-            meter_running(&counted, &idle, now + secs(i * 600))
+            meter_at(&counted, &idle, now + secs(i * 600))
                 .await
                 .unwrap()
                 .is_empty()
@@ -384,18 +418,18 @@ async fn the_periodic_write_makes_no_query_when_nothing_runs() {
 
     // Busy, but no machine running yet: one query, then none until the
     // meter's own clock says one could be due.
-    meter_running(&counted, &busy(), now).await.unwrap();
+    meter_at(&counted, &busy(), now).await.unwrap();
     let after_first = n();
     assert!(after_first > 0);
-    meter_running(&counted, &busy(), now + secs(60)).await.unwrap();
-    meter_running(&counted, &busy(), now + secs(299)).await.unwrap();
+    meter_at(&counted, &busy(), now + secs(60)).await.unwrap();
+    meter_at(&counted, &busy(), now + secs(299)).await.unwrap();
     assert_eq!(n(), after_first);
 
     // A machine started meanwhile is found at the next look.
     let (_, thread) = user_and_thread(&db.pool).await;
     let plain = Store::new(db.pool.clone()).with_rates(rates());
     let sandbox = machine(&plain, thread, 1, now + secs(10)).await;
-    meter_running(&counted, &busy(), now + secs(300)).await.unwrap();
+    meter_at(&counted, &busy(), now + secs(300)).await.unwrap();
     assert!(n() > after_first);
     assert!(
         sandbox_rows(&db.pool, sandbox).await.is_empty(),
@@ -403,9 +437,9 @@ async fn the_periodic_write_makes_no_query_when_nothing_runs() {
     );
     // Its row comes due at 310 s; nothing is asked before then.
     let before = n();
-    meter_running(&counted, &busy(), now + secs(309)).await.unwrap();
+    meter_at(&counted, &busy(), now + secs(309)).await.unwrap();
     assert_eq!(n(), before);
-    meter_running(&counted, &busy(), now + secs(310)).await.unwrap();
+    meter_at(&counted, &busy(), now + secs(310)).await.unwrap();
     assert_eq!(
         sandbox_rows(&db.pool, sandbox).await,
         vec![("running".to_owned(), 300, 300 * RUNNING)]
@@ -674,7 +708,7 @@ async fn the_usage_endpoints_sum_the_ledger() {
             .await
             .unwrap();
     }
-    // Thread two runs a machine for 50 seconds, ending at x + 20.
+    // Thread two runs a machine for 50 seconds, from x - 30.
     let sandbox = machine(&store, two, 1, x - secs(30)).await;
     store.sandbox_destroyed_at(sandbox, x + secs(20)).await.unwrap();
     store.storage_changed(one, 4096, Some(x)).await.unwrap();
@@ -746,9 +780,10 @@ async fn the_usage_endpoints_sum_the_ledger() {
     assert_eq!(from_x["total"]["model_cost_usd_micros"], json!(14_000));
     assert_eq!(
         from_x["total"]["sandbox_secs"],
-        json!(50),
-        "the machine's row ends at x + 20"
+        json!(0),
+        "the machine's row is dated by its start, x - 30"
     );
+    assert_eq!(before_x["total"]["sandbox_secs"], json!(50));
     let empty = usage("?from=2031-03-03T10:00:00Z&to=2031-03-03T10:00:00Z").await;
     assert_eq!(empty["total"]["model_calls"], json!(0));
     let (status, body) = app
@@ -1095,4 +1130,439 @@ async fn ledger_rows_summed_in_any_order_equal_the_totals() {
             ledger_sums(&db.pool, *thread).await
         );
     }
+}
+
+// ---- Budget notices, each remembered on its own -------------------------------
+
+#[tokio::test]
+async fn thread_and_month_notices_are_each_posted_once() {
+    let db = need_db!();
+    let (app, _rates) = app(db).await;
+    let (pool, store) = (app.db.pool.clone(), app.core.store.clone());
+    let backend = StoreBackend::new(app.core.clone());
+    let (user, token) = app.user();
+    let thread = app.thread(&token).await;
+    let now = t("2031-03-03T10:00:00Z");
+    let check = || {
+        let backend = &backend;
+        async move { backend.check_budget_at(&grant(thread, user), now).await }
+    };
+    store
+        .record_model_call(&model_call(thread, user, 120_000, now))
+        .await
+        .unwrap();
+
+    // The thread's budget is spent: its notice.
+    set_budgets(&app, &token, 50_000, 100_000).await;
+    assert_eq!(check().await, Err(GateError::BudgetExceeded));
+    // The thread's raised; the month's is spent too: its notice.
+    set_budgets(&app, &token, 1_000_000, 100_000).await;
+    assert_eq!(check().await, Err(GateError::BudgetExceeded));
+    assert_eq!(notices(&pool, thread).await.len(), 2);
+    // Back and forth between the two posts nothing more: each budget
+    // remembers its own notice.
+    for _ in 0..2 {
+        set_budgets(&app, &token, 50_000, 100_000).await;
+        assert_eq!(check().await, Err(GateError::BudgetExceeded));
+        set_budgets(&app, &token, 1_000_000, 100_000).await;
+        assert_eq!(check().await, Err(GateError::BudgetExceeded));
+    }
+    assert_eq!(notices(&pool, thread).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_call_refused_after_its_notice_takes_no_lock() {
+    let db = need_db!();
+    let (app, _rates) = app(db).await;
+    let (pool, store) = (app.db.pool.clone(), app.core.store.clone());
+    let backend = StoreBackend::new(app.core.clone());
+    let (user, token) = app.user();
+    let thread = app.thread(&token).await;
+    let now = t("2031-03-03T10:00:00Z");
+    set_budgets(&app, &token, 50_000, 0).await;
+    store
+        .record_model_call(&model_call(thread, user, 60_000, now))
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.check_budget_at(&grant(thread, user), now).await,
+        Err(GateError::BudgetExceeded)
+    );
+
+    // Something else holds the thread's row (and its user's) for a while.
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM auth.users WHERE id = $1 FOR UPDATE")
+        .bind(user)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    sqlx::query("SELECT 1 FROM threads WHERE id = $1 FOR UPDATE")
+        .bind(thread)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    // A storm of refused calls is answered without waiting for it.
+    for _ in 0..20 {
+        let refused = tokio::time::timeout(
+            Duration::from_secs(2),
+            backend.check_budget_at(&grant(thread, user), now),
+        )
+        .await
+        .expect("a refused call waited on a lock");
+        assert_eq!(refused, Err(GateError::BudgetExceeded));
+    }
+    holder.rollback().await.unwrap();
+    assert_eq!(notices(&pool, thread).await.len(), 1);
+}
+
+// ---- Who a ledger row belongs to ---------------------------------------------
+
+#[tokio::test]
+async fn a_model_call_is_never_put_on_another_users_thread() {
+    let db = need_db!();
+    let store = Store::new(db.pool.clone()).with_rates(rates());
+    let (mine, _) = user_and_thread(&db.pool).await;
+    let (_, theirs) = user_and_thread(&db.pool).await;
+    let now = t("2031-03-03T10:00:00Z");
+    let moved = store
+        .record_model_call(&model_call(theirs, mine, 5_000, now))
+        .await
+        .unwrap();
+    assert!(moved.is_none(), "another user's thread is not moved");
+    assert_eq!(totals(&db.pool, theirs).await.0, 0);
+    let row: (Option<Uuid>, Option<Uuid>, i64) = sqlx::query_as(
+        "SELECT user_id, thread_id, cost_usd_micros FROM usage_ledger WHERE kind = 'model' AND user_id = $1",
+    )
+    .bind(mine)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(row, (Some(mine), None, 5_000), "the spend stays the caller's");
+}
+
+#[tokio::test]
+async fn a_user_deleted_while_rows_are_written_loses_no_write_and_fails_none() {
+    let db = need_db!();
+    let store = Store::new(db.pool.clone()).with_rates(rates());
+    let (user, thread) = user_and_thread(&db.pool).await;
+    let now = t("2031-03-03T10:00:00Z");
+
+    // Rows being written for the user while the user is deleted.
+    let mut writes = Vec::new();
+    for i in 0..30 {
+        let store = store.clone();
+        writes.push(tokio::spawn(async move {
+            if i % 3 == 0 {
+                store
+                    .storage_changed(thread, 1000 + i, Some(now + secs(i)))
+                    .await
+                    .map(drop)
+            } else {
+                store
+                    .record_model_call(&model_call(thread, user, 1_000, now + secs(i)))
+                    .await
+                    .map(drop)
+            }
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    sqlx::query("DELETE FROM auth.users WHERE id = $1")
+        .bind(user)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for w in writes {
+        tokio::time::timeout(WAIT, w)
+            .await
+            .expect("a write stuck behind the deletion")
+            .unwrap()
+            .expect("a write failed because its user went");
+    }
+    // A call that ends after the user is gone writes nothing.
+    assert!(
+        store
+            .record_model_call(&model_call(thread, user, 1_000, now + secs(60)))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM usage_ledger WHERE user_id = $1 OR (user_id IS NULL AND ts >= $2)",
+    )
+    .bind(user)
+    .bind(now + secs(60))
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+}
+
+// ---- Whose clock --------------------------------------------------------------
+
+#[tokio::test]
+async fn an_app_clock_ahead_of_the_database_bills_no_time_to_come() {
+    let db = need_db!();
+    let store = Store::new(db.pool.clone()).with_rates(rates());
+    let (_, thread) = user_and_thread(&db.pool).await;
+    let db_now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let sandbox = machine(&store, thread, 1, db_now - secs(400)).await;
+
+    // The control plane's clock reads an hour ahead.
+    let moved = meter_running(&store, &busy(), Utc::now() + secs(3600))
+        .await
+        .unwrap();
+    assert_eq!(moved.len(), 1);
+    let rows = sandbox_rows(&db.pool, sandbox).await;
+    assert_eq!(rows.len(), 1);
+    assert!(
+        (400..420).contains(&rows[0].1),
+        "the row ends at the database's clock: {rows:?}"
+    );
+    // Behind, it is not yet due and writes nothing.
+    assert!(
+        meter_running(&store, &busy(), Utc::now() - secs(3600))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(sandbox_rows(&db.pool, sandbox).await.len(), 1);
+}
+
+// ---- Start-up checks --------------------------------------------------------
+
+#[tokio::test]
+async fn the_service_refuses_to_start_with_an_unpriced_machine() {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(RATES.as_bytes()).unwrap();
+    let mut config = nanode_control::config::Config::for_tests();
+    config.sandbox = nanode_control::config::SandboxProviderConfig::Daytona;
+    config.sandbox_size = "enormous".to_owned();
+    config.rates_path = Some(file.path().to_owned());
+    let Err(refused) = nanode_control::build(config, nanode_control::Deps::default()).await else {
+        panic!("an unpriced size is refused");
+    };
+    let message = format!("{refused:#}");
+    assert!(
+        message.contains("daytona") && message.contains("enormous"),
+        "{message}"
+    );
+}
+
+// ---- The model proxy's meter, end to end -----------------------------------
+
+struct ProxyApp {
+    app: TestApp,
+    fake: FakeAnthropic,
+    _rates: tempfile::NamedTempFile,
+    token: String,
+    thread: Uuid,
+    _daemon: common::DaemonConn,
+}
+
+/// The service in front of the fake model API, with a running thread.
+async fn proxy_app(db: TestDb, calls_per_thread: usize) -> ProxyApp {
+    let fake = FakeAnthropic::start(FakeAnthropicConfig::default())
+        .await
+        .expect("fake model API");
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(RATES.as_bytes()).unwrap();
+    let (path, base, key) = (
+        file.path().to_owned(),
+        fake.base_url().clone(),
+        fake.api_key().to_owned(),
+    );
+    let app = TestApp::start_full(
+        db,
+        |t| {
+            t.shutdown_wait = Duration::from_millis(100);
+            t.model_calls_per_thread = calls_per_thread;
+        },
+        move |c| {
+            c.rates_path = Some(path);
+            c.anthropic.base_url = base;
+            c.anthropic.api_key = Secret::new(key);
+        },
+        None,
+    )
+    .await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (daemon, _) = app.running_daemon(&token, thread).await;
+    ProxyApp {
+        app,
+        fake,
+        _rates: file,
+        token,
+        thread,
+        _daemon: daemon,
+    }
+}
+
+impl ProxyApp {
+    fn proxy_token(&self, row: &nanode_control::store::ThreadRow) -> String {
+        self.app
+            .core
+            .signer
+            .mint(TokenKind::Proxy, row.id, row.user_id, row.generation, Utc::now())
+            .0
+    }
+
+    /// Send one model call through the proxy with `steps` as its script.
+    async fn call(&self, steps: &[&str], stream: bool) -> reqwest::Response {
+        let row = self.app.core.store.thread(self.thread).await.unwrap().unwrap();
+        let body = json!({
+            "model": row.model,
+            "max_tokens": 4096,
+            "stream": stream,
+            "messages": [{"role": "user", "content": script(steps)}],
+        });
+        self.app
+            .http
+            .post(self.app.url(nanode_control::model_proxy::PATH))
+            .bearer_auth(self.proxy_token(&row))
+            .json(&body)
+            .send()
+            .await
+            .expect("proxy answers")
+    }
+
+    async fn idle(&self) {
+        assert!(
+            self.app
+                .core
+                .in_flight
+                .wait_idle(self.thread, Duration::from_secs(10))
+                .await,
+            "a call stayed in flight"
+        );
+    }
+
+    /// `(input, output, estimated, cost)` of the thread's model rows, oldest
+    /// first.
+    async fn model_rows(&self) -> Vec<(i64, i64, bool, i64)> {
+        sqlx::query_as(
+            "SELECT input_tokens, output_tokens, estimated, cost_usd_micros FROM usage_ledger
+             WHERE thread_id = $1 AND kind = 'model' ORDER BY ts",
+        )
+        .bind(self.thread)
+        .fetch_all(&self.app.db.pool)
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_stream_dropped_before_its_final_usage_is_charged_close_to_real() {
+    let db = need_db!();
+    let p = proxy_app(db, 4).await;
+    // 600 bytes of text, then the provider would stall; the client reads
+    // all the text and goes.
+    let text = "z".repeat(600);
+    let resp = p.call(&[&format!("say: {text}\nhang")], true).await;
+    assert_eq!(resp.status(), 200);
+    let mut stream = resp.bytes_stream();
+    let mut seen = String::new();
+    while seen.matches('z').count() < 600 || !seen.contains("content_block_stop") {
+        let chunk = tokio::time::timeout(WAIT, stream.next())
+            .await
+            .expect("the text arrives")
+            .unwrap()
+            .unwrap();
+        seen.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+    assert!(!seen.contains("message_delta"));
+    drop(stream);
+    p.idle().await;
+
+    let rows = p.model_rows().await;
+    assert_eq!(rows.len(), 1);
+    let (input, output, estimated, cost) = rows[0];
+    assert!(estimated);
+    // What the provider would have reported for the whole answer.
+    let real_output = 600 / 4;
+    assert!(
+        output >= real_output && output <= 600 / 3,
+        "estimated {output} for a real {real_output}"
+    );
+    assert!(input > 0 && cost > 0);
+    // The provider's stream was closed: nothing is left generating.
+    for _ in 0..100 {
+        if p.fake.open_streams() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(p.fake.open_streams(), 0, "the provider was left generating");
+}
+
+#[tokio::test]
+async fn an_answer_read_in_full_is_charged_what_the_provider_reports() {
+    let db = need_db!();
+    let p = proxy_app(db, 4).await;
+    let resp = p.call(&["say: hello there"], true).await;
+    assert_eq!(resp.status(), 200);
+    resp.bytes().await.unwrap();
+    let resp = p.call(&["say: hello there"], false).await;
+    assert_eq!(resp.status(), 200);
+    resp.bytes().await.unwrap();
+    p.idle().await;
+    let rows = p.model_rows().await;
+    let recorded = p.fake.message_calls();
+    assert_eq!(rows.len(), 2);
+    for (row, call) in rows.iter().zip(&recorded) {
+        let usage = call.usage.as_ref().expect("final usage");
+        assert!(!row.2);
+        assert_eq!(
+            (row.0, row.1),
+            (usage.input_tokens as i64, usage.output_tokens as i64)
+        );
+    }
+}
+
+#[tokio::test]
+async fn concurrent_calls_at_the_edge_of_a_budget_overrun_by_at_most_the_cap() {
+    let db = need_db!();
+    let p = proxy_app(db, 4).await;
+    // A budget that any one call spends.
+    set_budgets(&p.app, &p.token, 1, 0).await;
+
+    // Fifty calls at once, each slow enough to still be running when the
+    // last arrives.
+    let calls = (0..50).map(|_| async {
+        let resp = p.call(&["slow: 1500\nsay: hello there"], true).await;
+        let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .map(|v| v.to_str().unwrap().to_owned());
+        let body = resp.bytes().await.unwrap();
+        (status, retry_after, body)
+    });
+    let answers = futures_util::future::join_all(calls).await;
+    p.idle().await;
+
+    let ok = answers.iter().filter(|a| a.0 == 200).count();
+    let capped: Vec<_> = answers.iter().filter(|a| a.0 == 429).collect();
+    assert!((1..=4).contains(&ok), "{ok} calls went through");
+    assert_eq!(ok + capped.len(), 50, "every other call was capped");
+    for (_, retry_after, body) in &capped {
+        assert_eq!(retry_after.as_deref(), Some("1"));
+        let body: Value = serde_json::from_slice(body).unwrap();
+        // The harness retries this type; it is not a billing error.
+        assert_eq!(body["error"]["type"], "api_error", "{body}");
+        assert_eq!(body["error"]["code"], "rate_limited", "{body}");
+    }
+    assert_eq!(p.fake.message_calls().len(), ok, "the provider saw only those");
+    assert_eq!(p.model_rows().await.len(), ok);
+
+    // The budget is spent now: the next call is refused, with one notice.
+    for _ in 0..3 {
+        let resp = p.call(&["say: more"], true).await;
+        assert_eq!(resp.status(), 402);
+    }
+    assert_eq!(notices(&p.app.db.pool, p.thread).await.len(), 1);
+    assert_eq!(p.fake.message_calls().len(), ok);
 }

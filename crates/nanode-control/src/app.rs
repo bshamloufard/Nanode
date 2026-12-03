@@ -141,6 +141,15 @@ fn local_config(local: &crate::config::LocalSandboxConfig) -> nanode_sandbox::lo
     cfg
 }
 
+/// The name of the provider `Config::sandbox` names, as the rate table and
+/// the `sandboxes` rows know it.
+pub fn configured_provider_name(config: &Config) -> &'static str {
+    match &config.sandbox {
+        SandboxProviderConfig::Local(_) => "local",
+        SandboxProviderConfig::Daytona => "daytona",
+    }
+}
+
 /// The provider `Config::sandbox` names.
 pub fn configured_provider(config: &Config) -> anyhow::Result<ProviderHandle> {
     match &config.sandbox {
@@ -171,14 +180,21 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         Some(http) => http,
         None => http_client()?,
     };
+    let rates =
+        crate::metering::RateTable::load(config.rates_path.as_deref()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if deps.provider.is_none() {
+        // A configured machine with no rate would run free of charge. (A
+        // provider handed in through `Deps` is a test's own and not checked.)
+        rates
+            .check_priced(configured_provider_name(&config), &config.sandbox_size)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
     let pool = match deps.pool {
         Some(pool) => pool,
         None => crate::store::connect(&config)
             .await
             .context("connecting to Postgres")?,
     };
-    let rates =
-        crate::metering::RateTable::load(config.rates_path.as_deref()).map_err(|e| anyhow::anyhow!("{e}"))?;
     let store = Store::new(pool).with_rates(rates);
     if deps.local_auth_schema {
         store
@@ -214,6 +230,7 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         .map_err(|e| anyhow::anyhow!("token signing keys: {e}"))?;
     let in_flight = InFlight::new();
     let tunables = deps.tunables.unwrap_or_default();
+    let calls_per_thread = tunables.model_calls_per_thread;
     let capsules = match deps.capsules {
         Some(c) => c,
         None => {
@@ -262,6 +279,7 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
             in_flight,
             prices: Arc::new(prices),
             http: http.clone(),
+            calls_per_thread,
         }))
         .merge(crate::git_proxy::router(GitProxyState {
             config: config.clone(),
