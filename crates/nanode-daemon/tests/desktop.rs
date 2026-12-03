@@ -306,6 +306,18 @@ async fn until(what: &str, mut f: impl FnMut() -> bool) {
     }
 }
 
+/// A viewer, once the desktop takes one again after a restart.
+async fn reconnect(web_port: u16) -> Viewer {
+    for _ in 0..100 {
+        let attempt = tokio::spawn(async move { Viewer::connect(web_port).await });
+        if let Ok(Ok((viewer, _))) = tokio::time::timeout(Duration::from_secs(5), attempt).await {
+            return viewer;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no viewer could connect after the restart");
+}
+
 #[tokio::test]
 async fn the_desktop_starts_once_on_loopback_as_the_agent_and_stops_clean() {
     skip_without_programs!("the_desktop_starts_once_on_loopback_as_the_agent_and_stops_clean");
@@ -398,20 +410,7 @@ async fn the_desktop_starts_once_on_loopback_as_the_agent_and_stops_clean() {
         members(pgid).iter().any(|m| m.2 == "x11vnc" && m.0 != vnc_pid)
     })
     .await;
-    let mut back = None;
-    for _ in 0..100 {
-        if let Ok(Ok((v, _))) = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::spawn(async move { Viewer::connect(started.web_port).await }),
-        )
-        .await
-        {
-            back = Some(v);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let mut back = back.expect("a viewer connects after the restart");
+    let mut back = reconnect(started.web_port).await;
     assert!(back.alive().await);
     drop(back);
     drop(viewer);
@@ -537,4 +536,48 @@ async fn a_pause_or_a_shutdown_leaves_no_desktop() {
     assert!(members(pgid).is_empty(), "{:?}", members(pgid));
     assert!(on_display(&started.display).is_empty());
     daemon.kill().await;
+}
+
+/// The display server's end takes the whole set down and back up on the
+/// same display and web port; a daemon killed outright leaves no desktop.
+#[tokio::test]
+async fn the_desktop_outlives_its_display_server_but_not_its_daemon() {
+    skip_without_programs!("the_desktop_outlives_its_display_server_but_not_its_daemon");
+    let (cp, mut sb, mut daemon) = start().await;
+    let started = desktop_start(&cp, None).await;
+    let pgid = group(&sb).expect("group");
+    kill(Pid::from_raw(pgid), Signal::SIGKILL).expect("kill Xvfb");
+    until("a new group", || group(&sb).is_some_and(|g| g != pgid)).await;
+    let pgid = group(&sb).expect("group");
+    until("the whole set to be back", || members(pgid).len() >= 4).await;
+    let mut viewer = reconnect(started.web_port).await;
+    assert!(viewer.alive().await);
+    let out = as_agent("xdpyinfo", &started.display)
+        .output()
+        .await
+        .expect("xdpyinfo");
+    assert!(
+        out.status.success(),
+        "the display did not come back on {}",
+        started.display
+    );
+    assert_eq!(states(&cp).len(), 1, "a restart is not a change of state");
+    drop(viewer);
+
+    daemon.kill().await;
+    if agent_uid().is_some() {
+        // The agent user's switch gives every part a parent-death signal.
+        until("the desktop to end with its daemon", || {
+            members(pgid).is_empty()
+        })
+        .await;
+    } else {
+        // Without the switch, the next daemon ends what the last one left.
+        let _next = sb.spawn(&[common::ROOT_AGENT]);
+        until("the next daemon to end the desktop", || {
+            members(pgid).is_empty()
+        })
+        .await;
+    }
+    assert!(on_display(&started.display).is_empty());
 }
