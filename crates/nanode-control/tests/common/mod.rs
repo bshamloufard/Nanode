@@ -1020,6 +1020,27 @@ impl TestApp {
         configure: impl FnOnce(&mut Config),
         pool: Option<PgPool>,
     ) -> Self {
+        Self::start_inner(db, tune, configure, pool, true).await
+    }
+
+    /// With the real GitHub client, which `configure` points at a fake
+    /// GitHub (`github_api_url`, `github_git_url`, `github_app`).
+    /// [`TestApp::github`] is then not used by the control plane.
+    pub async fn start_real_github(
+        db: TestDb,
+        tune: impl FnOnce(&mut Tunables),
+        configure: impl FnOnce(&mut Config),
+    ) -> Self {
+        Self::start_inner(db, tune, configure, None, false).await
+    }
+
+    async fn start_inner(
+        db: TestDb,
+        tune: impl FnOnce(&mut Tunables),
+        configure: impl FnOnce(&mut Config),
+        pool: Option<PgPool>,
+        mem_github: bool,
+    ) -> Self {
         let jwks = Jwks::start().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -1036,9 +1057,12 @@ impl TestApp {
         let objects = Arc::new(MemoryStore::new());
         let mut tunables = fast_tunables();
         tune(&mut tunables);
+        // Like the service's own client: no redirects, and a User-Agent
+        // (GitHub, and the fake, refuse REST calls without one).
         let http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            .user_agent("nanode-control-tests")
             .build()
             .expect("client");
         let service = nanode_control::build(
@@ -1049,7 +1073,7 @@ impl TestApp {
                     name: "stub".to_owned(),
                     provider: provider.clone(),
                 }),
-                github: Some(github.clone()),
+                github: mem_github.then(|| github.clone() as Arc<dyn GitHubApi>),
                 http: Some(http.clone()),
                 tunables: Some(tunables),
                 capsules: Some(capsules.clone()),
