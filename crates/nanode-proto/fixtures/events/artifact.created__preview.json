@@ -1,0 +1,13 @@
+{
+  "thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01",
+  "seq": 82,
+  "ts": "2026-12-02T23:52:00.000Z",
+  "type": "artifact.created",
+  "data": {
+    "artifact_id": "0193a6c6-3c00-7e4f-a1b2-c3d4e5f6a7bd",
+    "kind": "preview",
+    "title": "Staging preview",
+    "url": "https://acme-web-git-nanode-fix-flaky-login.example.app",
+    "stored": false
+  }
+}

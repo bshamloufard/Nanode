@@ -1,0 +1,7 @@
+{
+  "thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01",
+  "seq": 103,
+  "ts": "2026-12-03T00:55:00.011Z",
+  "type": "notice",
+  "data": { "level": "warning", "code": "input_refused", "message": "The harness refused the message: Agent is compacting." }
+}

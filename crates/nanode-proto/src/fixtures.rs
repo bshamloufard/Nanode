@@ -21,7 +21,7 @@ use crate::client::*;
 use crate::common::Usage;
 use crate::coverage;
 use crate::daemon::{ControlToDaemon, DaemonToControl, METHODS_WITH_RESULT, Response, check_result};
-use crate::events::{Event, EventData};
+use crate::events::{Event, EventData, ItemDetail};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures");
 
@@ -85,6 +85,27 @@ fn check_event_data(event_type: &str, data: &Value) -> Result<EventData, String>
 
 fn check_event(event: &Event) -> Result<EventData, String> {
     check_event_data(&event.event_type, &event.data)
+}
+
+/// Fixtures are test vectors, so their numbers must be consistent: a tool
+/// output's `total_bytes` is its text's length unless the text was cut.
+fn check_tool_output(typed: &EventData) -> Result<(), String> {
+    let (EventData::ItemStarted(e) | EventData::ItemCompleted(e)) = typed else {
+        return Ok(());
+    };
+    let ItemDetail::ToolCall(call) = &e.item.detail else {
+        return Ok(());
+    };
+    let Some(out) = &call.output else {
+        return Ok(());
+    };
+    let len = out.text.len() as u64;
+    let consistent = if out.truncated { out.total_bytes > len } else { out.total_bytes == len };
+    if consistent {
+        Ok(())
+    } else {
+        Err(format!("output text is {len} bytes, total_bytes {} (truncated {})", out.total_bytes, out.truncated))
+    }
 }
 
 /// `stem` split into its tag and variant: `res__fs.read__file` gives
@@ -200,6 +221,7 @@ fn check(rel: &str, json: &Value) -> Result<(), String> {
             let event: Event = roundtrip(json)?;
             expect_tag(&event.event_type, stem)?;
             let typed = check_event(&event)?;
+            check_tool_output(&typed)?;
             expect_unknown(matches!(typed, EventData::Unknown { .. }), stem)
         }
         "client/ws/client" => {
@@ -238,7 +260,7 @@ fn check(rel: &str, json: &Value) -> Result<(), String> {
             expect_tag(msg.tag(), stem)?;
             match &msg {
                 DaemonToControl::Event(e) => {
-                    check_event_data(&e.event_type, &e.data)?;
+                    check_tool_output(&check_event_data(&e.event_type, &e.data)?)?;
                 }
                 DaemonToControl::Req(req) if req.call.tag() != parts(stem)[1] => {
                     return Err(format!("file name and method differ: {}", req.call.tag()));

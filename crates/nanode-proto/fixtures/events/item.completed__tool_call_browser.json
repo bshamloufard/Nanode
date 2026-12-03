@@ -1,0 +1,20 @@
+{
+  "thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01",
+  "seq": 30,
+  "ts": "2026-12-02T22:12:00.120Z",
+  "type": "item.completed",
+  "turn_id": "0193a6c4-1a00-7d2e-8b11-3c4d5e6f7a01",
+  "data": {
+    "item": {
+      "id": "toolu_01Lr4b7",
+      "kind": "tool_call",
+      "title": "Click “Sign in”",
+      "tool": "browser_click",
+      "channel": "browser",
+      "input": { "ref": "e12", "element": "Sign in button" },
+      "status": "ok",
+      "output": { "text": "Clicked button \"Sign in\". Page is now http://localhost:3000/dashboard", "truncated": false, "total_bytes": 69 },
+      "duration_ms": 640
+    }
+  }
+}
