@@ -20,13 +20,18 @@ row-level security and is the only writer.
 
 Deleting a user deletes their rows in every table, except `usage_ledger`,
 which keeps the rows, so spend is kept, and sets their `user_id` to null.
-The `user_id` of `user_settings`, `threads`, `devices`, `user_secrets`,
+The `user_id` of `user_settings`, `devices`, `user_secrets`,
 `github_installations` and `usage_ledger` is a foreign key to `auth.users`.
-Tables whose rows belong to a thread (`events`, `client_messages`,
-`artifacts`, `approvals` and the rest) are removed with the thread and carry
-no key to `auth.users` of their own: a transaction that holds a thread's row
-must never then need its user's row, or it can deadlock with the user's
-deletion, which takes them in the other order.
+`threads.user_id` is not: a trigger checks it names a user when a thread is
+made, and a trigger on `auth.users` deletes a user's threads. Tables whose
+rows belong to a thread (`events`, `client_messages`, `artifacts`,
+`approvals` and the rest) are removed with the thread and carry no key to
+`auth.users` of their own. The rule behind both: a transaction that holds a
+thread's row must never then need its user's row, or it can deadlock with
+the user's deletion, which takes them in the other order. A foreign key on
+`threads` broke it, because Postgres checks the key again on a second
+update of the same row in one transaction (a state move, then an event
+append) and so locked the user's row.
 
 | Table | One row per | Key columns |
 |---|---|---|
