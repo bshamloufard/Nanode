@@ -200,8 +200,8 @@ In addition to the earlier lists:
 | Lifecycle fixes | 340,729 |
 | Money fixes | 191,752 |
 | Push fixes | 292,333 |
-| Daemon fix | 193,432 |
-| **Total** | **2,204,842** |
+| Daemon fix | 196,890 |
+| **Total** | **2,208,300** |
 
 Phase 0 used 2,899,600, phase 1 used 1,989,543 and phase 3 used 1,975,358.
 The orchestrator's own tokens are not counted in any of these figures.
