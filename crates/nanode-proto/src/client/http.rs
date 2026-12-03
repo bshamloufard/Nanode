@@ -710,6 +710,14 @@ pub struct InstallUrl {
     pub expires_at: DateTime<Utc>,
 }
 
+/// `POST /v1/github/link`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubLink {
+    /// The link code the linking page showed. Works once, for the user who
+    /// asked for the install URL, for ten minutes.
+    pub code: Secret,
+}
+
 /// `GET /healthz`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Health {

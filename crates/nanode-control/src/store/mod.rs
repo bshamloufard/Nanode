@@ -43,7 +43,7 @@ pub use capsules::{CapsuleRecord, CapsuleRecorded, CapsuleThreadRow, CapsuleTx};
 pub use devices::PushDevice;
 pub use events::{DaemonAppend, NewEvent, Origin};
 pub use installations::{
-    FoundInstallation, FoundLink, FoundRepo, GitHubLink, LinkAttempt, LinkedInstallation, LinkedRepo,
+    FoundInstallation, FoundLink, FoundRepo, GitHubLink, LinkedInstallation, LinkedRepo,
 };
 pub use lifecycle::{
     ANY_STATE, CapacityTimes, CapacityWait, DueThreads, Move, PauseRule, RestoreFailed, ResumeRetry, WaitWhy,

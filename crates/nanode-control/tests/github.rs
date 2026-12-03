@@ -88,6 +88,14 @@ impl Gh {
     }
 
     async fn start_with(db: common::TestDb, tune: impl FnOnce(&mut nanode_control::Tunables)) -> Self {
+        Self::start_configured(db, tune, |_| {}).await
+    }
+
+    async fn start_configured(
+        db: common::TestDb,
+        tune: impl FnOnce(&mut nanode_control::Tunables),
+        configure: impl FnOnce(&mut nanode_control::config::Config),
+    ) -> Self {
         let fake = FakeGitHub::start(FakeGitHubConfig::default())
             .await
             .expect("fake starts");
@@ -123,6 +131,7 @@ impl Gh {
                 c.github_git_url = git;
                 c.github_app = Some(app_cfg);
                 c.github_client_secret = Some(Secret::new(client_secret));
+                configure(c);
             },
         )
         .await;
@@ -190,26 +199,21 @@ impl Gh {
         self.page(self.browser.get(url)).await
     }
 
-    async fn confirm(&self, value: &str) -> Page {
-        let body = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("confirm", value)
-            .finish();
-        self.page(
-            self.browser
-                .post(self.app.url("/v1/github/callback/confirm"))
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(body),
-        )
-        .await
+    /// `POST /v1/github/link` with a link code, as the signed-in client.
+    async fn post_link(&self, token: &str, code: &str) -> (u16, Value) {
+        self.app
+            .post(token, "/v1/github/link", json!({ "code": code }))
+            .await
     }
 
-    /// The whole flow, confirmed.
+    /// The whole flow: the browser reaches the page, the client sends its
+    /// code.
     async fn link(&self, token: &str, user: &UserInfo) {
         let (_, to) = self.start_link(token, user).await;
         let page = self.callback(&to).await;
         assert_eq!(page.status, 200, "{}", page.body);
-        let done = self.confirm(&page.confirm_value()).await;
-        assert_eq!(done.status, 200, "{}", done.body);
+        let (s, body) = self.post_link(token, &page.link_code()).await;
+        assert_eq!(s, 204, "{body}");
     }
 
     async fn new_thread(&self, token: &str, owner: &str, name: &str) -> (u16, Value) {
@@ -377,14 +381,22 @@ impl Page {
         );
     }
 
-    fn confirm_value(&self) -> String {
-        let at = self
-            .body
-            .find("name=\"confirm\" value=\"")
-            .expect("a confirm form")
-            + 22;
+    /// The link code: the text of the element `id="link-code"`.
+    fn link_code(&self) -> String {
+        const AT: &str = "id=\"link-code\">";
+        let at = self.body.find(AT).expect("a link code") + AT.len();
         let rest = &self.body[at..];
-        rest[..rest.find('"').unwrap()].to_owned()
+        rest[..rest.find('<').unwrap()].to_owned()
+    }
+
+    /// Nothing on the page can finish the link: no form, no button.
+    fn assert_no_form(&self) {
+        let body = self.body.to_ascii_lowercase();
+        assert!(
+            !body.contains("<form") && !body.contains("<button"),
+            "{}",
+            self.body
+        );
     }
 
     fn is_failure(&self) -> bool {
@@ -419,7 +431,7 @@ async fn linked_repos(app: &TestApp, user: Uuid) -> Vec<String> {
 // ---- Linking --------------------------------------------------------------
 
 #[tokio::test]
-async fn linking_links_exactly_the_pushable_repositories_once_confirmed() {
+async fn linking_links_exactly_the_pushable_repositories_once_the_client_sends_the_code() {
     let db = need_db!();
     let logs = Logs::global();
     let gh = Gh::start(db).await;
@@ -444,14 +456,24 @@ async fn linking_links_exactly_the_pushable_repositories_once_confirmed() {
     assert!(page.body.contains("acme/web"));
     assert!(!page.body.contains("acme/api"), "read-only is left out");
     assert!(!page.body.contains("other/site"));
-    // Nothing is linked before the confirm.
+    // The page shows a code and the warning, and nothing on it links:
+    // without NANODE_APP_LINK_URL, no form, button or link either.
+    page.assert_no_form();
+    assert!(!page.body.contains("<a "), "{}", page.body);
+    assert!(
+        page.body
+            .contains("only in your own Nanode app or command line, and never give it to anyone"),
+        "{}",
+        page.body
+    );
+    let link_code = page.link_code();
+    assert!(link_code.len() >= 40, "{link_code}");
+    // Nothing is linked before the client sends the code.
     assert!(gh.app.core.store.github_link(user).await.unwrap().is_none());
     assert!(linked_repos(&gh.app, user).await.is_empty());
 
-    let confirm = page.confirm_value();
-    let done = gh.confirm(&confirm).await;
-    assert_eq!(done.status, 200, "{}", done.body);
-    done.assert_safe();
+    let (s, body) = gh.post_link(&token, &link_code).await;
+    assert_eq!(s, 204, "{body}");
     let link = gh
         .app
         .core
@@ -495,10 +517,10 @@ async fn linking_links_exactly_the_pushable_repositories_once_confirmed() {
     let (s, _) = gh.new_thread(&stranger, "acme", "web").await;
     assert_eq!(s, 400);
 
-    // No token, code, state or confirm value was logged.
+    // No token, code, state or link code was logged.
     let text = logs.text();
     assert!(text.contains("github linking: linked"), "the log was captured");
-    let mut secrets = vec![state, code, confirm, gh.info.client_secret.clone()];
+    let mut secrets = vec![state, code, link_code, gh.info.client_secret.clone()];
     secrets.extend(gh.fake.issued_user_tokens());
     secrets.extend(gh.fake.issued_tokens());
     for s in secrets {
@@ -508,7 +530,7 @@ async fn linking_links_exactly_the_pushable_repositories_once_confirmed() {
 }
 
 #[tokio::test]
-async fn refused_callbacks_and_confirms_link_nothing() {
+async fn refused_callbacks_and_link_codes_link_nothing() {
     let db = need_db!();
     let gh = Gh::start(db).await;
     let octo = gh.octo("octo");
@@ -555,25 +577,56 @@ async fn refused_callbacks_and_confirms_link_nothing() {
             .is_failure()
     );
 
-    // Confirms: unknown, expired, used.
-    assert!(gh.confirm("unknown").await.is_failure());
+    // The old browser route is gone.
+    let r = gh
+        .browser
+        .post(gh.app.url("/v1/github/callback/confirm"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("confirm=x")
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_client_error(), "{}", r.status());
+
+    // Link codes: unknown, expired, used; each the same 400.
+    let refused = |(s, body): (u16, Value)| {
+        assert_eq!(s, 400, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_request", "{body}");
+        body["error"]["message"].as_str().unwrap().to_owned()
+    };
+    let unknown = refused(gh.post_link(&token, "unknown").await);
+    refused(gh.post_link(&token, "").await);
+    let (s, _) = gh
+        .app
+        .post(&token, "/v1/github/link", json!({ "code": "a".repeat(10_000) }))
+        .await;
+    assert_eq!(s, 400);
     let (_, to) = gh.start_link(&token, &octo).await;
-    let value = gh.callback(&to).await.confirm_value();
+    let expired = gh.callback(&to).await.link_code();
     sqlx::query("UPDATE github_link_attempts SET expires_at = now() - interval '1 second'")
         .execute(&gh.app.db.pool)
         .await
         .unwrap();
-    assert!(gh.confirm(&value).await.is_failure());
+    assert_eq!(refused(gh.post_link(&token, &expired).await), unknown);
     assert!(gh.app.core.store.github_link(user).await.unwrap().is_none());
+    // Without a token, 401.
+    let r = gh
+        .browser
+        .post(gh.app.url("/v1/github/link"))
+        .json(&json!({ "code": expired }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
 
-    // Two confirms at once link once.
+    // Two posts at once link once; the code is then used.
     let (_, to) = gh.start_link(&token, &octo).await;
-    let value = gh.callback(&to).await.confirm_value();
-    let (a, b) = tokio::join!(gh.confirm(&value), gh.confirm(&value));
-    let mut statuses = [a.status, b.status];
+    let value = gh.callback(&to).await.link_code();
+    let (a, b) = tokio::join!(gh.post_link(&token, &value), gh.post_link(&token, &value));
+    let mut statuses = [a.0, b.0];
     statuses.sort_unstable();
-    assert_eq!(statuses, [200, 400]);
-    assert!(gh.confirm(&value).await.is_failure(), "used");
+    assert_eq!(statuses, [204, 400]);
+    assert_eq!(refused(gh.post_link(&token, &value).await), unknown, "used");
     assert_eq!(linked_repos(&gh.app, user).await, ["acme/web"]);
     let links: i64 = sqlx::query_scalar("SELECT count(*) FROM github_links WHERE user_id = $1")
         .bind(user)
@@ -581,6 +634,78 @@ async fn refused_callbacks_and_confirms_link_nothing() {
         .await
         .unwrap();
     assert_eq!(links, 1);
+    gh.fake.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_link_sent_to_someone_else_gives_a_code_their_client_cannot_use() {
+    let db = need_db!();
+    let gh = Gh::start(db).await;
+    // The attacker asks for the install URL as themselves and sends it to
+    // the victim, who opens it signed in to GitHub as themselves.
+    let (_, attacker) = gh.app.user();
+    let attacker_id = gh.app.user_of(&attacker).await;
+    let (_, victim) = gh.app.user();
+    let victim_id = gh.app.user_of(&victim).await;
+    let victims_github = gh.octo("octo");
+    let (_, to) = gh.start_link(&attacker, &victims_github).await;
+    let page = gh.callback(&to).await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    // Clicking anything on the page links nothing: there is nothing to click.
+    page.assert_no_form();
+    let code = page.link_code();
+    for user in [attacker_id, victim_id] {
+        assert!(gh.app.core.store.github_link(user).await.unwrap().is_none());
+    }
+
+    // The victim's own client is refused exactly as for an unknown code.
+    let (s, body) = gh.post_link(&victim, &code).await;
+    assert_eq!(
+        (s, body["error"]["code"].as_str()),
+        (400, Some("invalid_request"))
+    );
+    let (_, unknown) = gh.post_link(&victim, "unknown").await;
+    assert_eq!(body["error"]["message"], unknown["error"]["message"]);
+    for user in [attacker_id, victim_id] {
+        assert!(gh.app.core.store.github_link(user).await.unwrap().is_none());
+        assert!(linked_repos(&gh.app, user).await.is_empty());
+    }
+    // That try did not use the code up: it still works, once, for the user
+    // whose install URL it was (who, in this story, never sees the page).
+    let (s, body) = gh.post_link(&attacker, &code).await;
+    assert_eq!(s, 204, "{body}");
+    assert_eq!(gh.post_link(&attacker, &code).await.0, 400);
+    assert!(gh.app.core.store.github_link(victim_id).await.unwrap().is_none());
+    gh.fake.shutdown().await;
+}
+
+#[tokio::test]
+async fn with_an_app_link_url_the_page_links_to_the_app_with_the_code() {
+    let db = need_db!();
+    let gh = Gh::start_configured(
+        db,
+        |_| {},
+        |c| c.app_link_url = Some("nanode-app://link?from=web".parse().unwrap()),
+    )
+    .await;
+    let octo = gh.octo("octo");
+    let (_, token) = gh.app.user();
+    let (_, to) = gh.start_link(&token, &octo).await;
+    let page = gh.callback(&to).await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    page.assert_safe();
+    page.assert_no_form();
+    let code = page.link_code();
+    assert!(
+        page.body
+            .contains(&format!("href=\"nanode-app://link?from=web&amp;code={code}\"")),
+        "{}",
+        page.body
+    );
+    // Opening it links nothing by itself; the app sends the code.
+    let user = gh.app.user_of(&token).await;
+    assert!(gh.app.core.store.github_link(user).await.unwrap().is_none());
+    assert_eq!(gh.post_link(&token, &code).await.0, 204);
     gh.fake.shutdown().await;
 }
 
@@ -605,7 +730,7 @@ async fn linking_again_replaces_the_set_and_hostile_names_are_escaped() {
     gh.fake
         .create_repo("acme", "x\"><img src=y>", "main", &[("a", "b")])
         .unwrap();
-    let evil = gh.fake.create_user("<b>evil</b>&\"'");
+    let evil = gh.fake.create_user("<b>evil</b>&\"'\u{202e}\u{200b}\u{2028}x");
     gh.fake.set_role("acme", "api", evil.id, Some("admin")).unwrap();
     gh.fake
         .set_role("acme", "x\"><img src=y>", evil.id, Some("admin"))
@@ -615,12 +740,15 @@ async fn linking_again_replaces_the_set_and_hostile_names_are_escaped() {
     assert_eq!(page.status, 200, "{}", page.body);
     page.assert_safe();
     assert!(!page.body.contains("<b>evil"), "the login is escaped");
-    assert!(page.body.contains("&lt;b&gt;evil&lt;/b&gt;&amp;"));
+    // Format characters and line separators are dropped.
+    assert!(
+        page.body.contains("&lt;b&gt;evil&lt;/b&gt;&amp;&quot;&#39;x"),
+        "{}",
+        page.body
+    );
     assert!(!page.body.contains("<img"), "{}", page.body);
-    let done = gh.confirm(&page.confirm_value()).await;
-    assert_eq!(done.status, 200);
-    done.assert_safe();
-    assert!(!done.body.contains("<b>evil"));
+    let (s, body) = gh.post_link(&token, &page.link_code()).await;
+    assert_eq!(s, 204, "{body}");
 
     let link = gh.app.core.store.github_link(user).await.unwrap().unwrap();
     assert_eq!(link.github_user_id, i64::try_from(evil.id).unwrap());

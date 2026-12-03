@@ -3,8 +3,9 @@
 --
 -- A user may use a repository only through a row of
 -- github_installation_repos, written by the linking flow after the user
--- signed in to GitHub and confirmed. Every row of the user's link goes with
--- the user (auth.users) or with the user's next link, which replaces it.
+-- signed in to GitHub and their signed-in client sent the page's link code.
+-- Every row of the user's link goes with the user (auth.users) or with the
+-- user's next link, which replaces it.
 
 create table public.github_links (
   user_id uuid primary key references auth.users (id) on delete cascade,
@@ -33,15 +34,14 @@ create index github_installation_repos_name
 create index github_installation_repos_installation
   on public.github_installation_repos (installation_id, repo_id);
 
--- Neither the state in the URL nor the value the page's button posts is
--- stored: only their SHA-256.
+-- Neither the state in the URL nor the link code the page shows is stored:
+-- only their SHA-256.
 create table public.github_link_attempts (
   state_hash bytea primary key,
   user_id uuid not null references auth.users (id) on delete cascade,
-  account_label text not null,
   expires_at timestamptz not null,
   used_at timestamptz,
-  confirm_hash bytea unique,
+  code_hash bytea unique,
   github_user_id bigint,
   github_login text,
   found jsonb
