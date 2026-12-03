@@ -335,3 +335,8 @@ against `thread_budget_usd_micros` and the user's month against
 `monthly_budget_usd_micros`, where 0 means no budget. Over budget, the proxy
 answers 402 with code `budget_exceeded`, the turn fails with that code, and
 the thread posts a `notice` (`budget_exceeded`).
+
+The check reads what the ledger holds when the call starts, so two calls
+racing at the edge of a budget may both go through, and spend can end a
+little past the budget. A thread posts the notice once per budget period:
+once per thread budget amount, and once per month and monthly amount.
