@@ -49,50 +49,103 @@ struct Held {
     exposed: ExposedPort,
 }
 
+/// What [`LiveViews`] guards.
+#[derive(Default)]
+struct Views {
+    held: HashMap<Uuid, Vec<Held>>,
+    /// Live-view requests in flight, by request: their thread, and whether
+    /// the thread's live views were revoked since the request began.
+    asking: HashMap<u64, (Uuid, bool)>,
+    next_ask: u64,
+}
+
 /// The live views handed out and not yet revoked, by thread. In memory:
 /// a restart forgets them, and they then end at their expiry.
+///
+/// A request watches its thread from before it asks for the desktop until
+/// it remembers the exposed port: a revocation in between (the desktop
+/// stopped, the thread left `active`) is one the request missed, and
+/// [`LiveViews::remember`] refuses the port so that it is revoked too.
 #[derive(Default)]
 pub struct LiveViews {
-    inner: Mutex<HashMap<Uuid, Vec<Held>>>,
+    inner: Mutex<Views>,
+}
+
+/// One live-view request watching its thread; dropping it ends the watch.
+struct Watching {
+    core: Core,
+    id: u64,
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        self.core.live_views.lock().asking.remove(&self.id);
+    }
 }
 
 impl LiveViews {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, Vec<Held>>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Views> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn remember(&self, thread_id: Uuid, held: Held) {
+    /// Hold `held` for the thread, unless its live views were revoked since
+    /// `watch` began: then it is handed back, to be revoked.
+    fn remember(&self, watch: &Watching, thread_id: Uuid, held: Held) -> Result<(), Held> {
         let now = Utc::now();
-        let mut map = self.lock();
-        let list = map.entry(thread_id).or_default();
+        let mut views = self.lock();
+        if views.asking.get(&watch.id).is_none_or(|(_, revoked)| *revoked) {
+            return Err(held);
+        }
+        let list = views.held.entry(thread_id).or_default();
         list.retain(|h| h.exposed.expires_at > now);
         list.push(held);
+        Ok(())
     }
 
+    /// Every live view of the thread, forgotten; requests in flight for it
+    /// will not remember theirs.
     fn take(&self, thread_id: Uuid) -> Vec<Held> {
-        self.lock().remove(&thread_id).unwrap_or_default()
+        let mut views = self.lock();
+        for (thread, revoked) in views.asking.values_mut() {
+            if *thread == thread_id {
+                *revoked = true;
+            }
+        }
+        views.held.remove(&thread_id).unwrap_or_default()
     }
 
     fn take_one(&self, thread_id: Uuid, handle: &str) -> Option<Held> {
-        let mut map = self.lock();
-        let list = map.get_mut(&thread_id)?;
+        let mut views = self.lock();
+        let list = views.held.get_mut(&thread_id)?;
         let i = list.iter().position(|h| h.exposed.handle == handle)?;
         let held = list.swap_remove(i);
         if list.is_empty() {
-            map.remove(&thread_id);
+            views.held.remove(&thread_id);
         }
         Some(held)
     }
 
     /// How many are held for the thread (for tests).
     pub fn count(&self, thread_id: Uuid) -> usize {
-        self.lock().get(&thread_id).map_or(0, Vec::len)
+        self.lock().held.get(&thread_id).map_or(0, Vec::len)
     }
 }
 
 impl Core {
+    /// Watch the thread for revocations while a live view is being made.
+    fn watch_live_views(&self, thread_id: Uuid) -> Watching {
+        let mut views = self.live_views.lock();
+        views.next_ask += 1;
+        let id = views.next_ask;
+        views.asking.insert(id, (thread_id, false));
+        Watching {
+            core: self.clone(),
+            id,
+        }
+    }
+
     /// Revoke every live view of the thread, in the background.
     pub fn revoke_live_views(&self, thread_id: Uuid, why: &'static str) {
         let held = self.live_views.take(thread_id);
@@ -258,6 +311,9 @@ async fn live_view(State(core): State<Core>, User(user): User, P(id): P<Uuid>) -
     };
     let generation = thread.generation;
     core.store.touch_used(user, id).await?;
+    // From here on, a stop of the desktop or the thread revokes what this
+    // request is about to expose.
+    let watch = core.watch_live_views(id);
 
     let call = ControlCall::DesktopStart(DesktopStart {
         width: None,
@@ -284,6 +340,12 @@ async fn live_view(State(core): State<Core>, User(user): User, P(id): P<Uuid>) -
         tracing::warn!(thread_id = %id, "desktop.start answered a malformed web path");
         ApiError::internal()
     })?;
+    // The daemon names the port; the provider says which ports it will not
+    // expose (the system's, and its own agents').
+    if !provider.capabilities().may_expose(started.web_port) {
+        tracing::warn!(thread_id = %id, port = started.web_port, "desktop.start answered a port the provider does not expose");
+        return Err(ApiError::internal());
+    }
 
     let row = core
         .store
@@ -317,7 +379,8 @@ async fn live_view(State(core): State<Core>, User(user): User, P(id): P<Uuid>) -
     let built = client_url(kind, &exposed.url, &web_path);
     let latest = Utc::now() + chrono::Duration::from_std(LIVE_VIEW_MAX_TTL).unwrap_or_default();
     let expires_at: DateTime<Utc> = exposed.expires_at.min(latest);
-    core.live_views.remember(
+    let remembered = core.live_views.remember(
+        &watch,
         id,
         Held {
             generation,
@@ -325,14 +388,24 @@ async fn live_view(State(core): State<Core>, User(user): User, P(id): P<Uuid>) -
             exposed,
         },
     );
+    drop(watch);
     // Remembered first, checked after: a thread that left `active` (or
     // moved to another machine) since revoked what was remembered then,
-    // and this one is revoked here.
+    // and this one is revoked here. So is one whose desktop stopped since
+    // it was asked for (the daemon's status or `desktop.state` said so).
     let still = core
         .store
         .thread(id)
         .await?
         .is_some_and(|t| t.state() == ThreadState::Active && t.generation == generation);
+    if let Err(held) = remembered {
+        core.revoke_held(id, held, "desktop stopped").await;
+        return Err(if still {
+            unavailable_desktop("The desktop stopped while its live view was made; ask again.")
+        } else {
+            not_active()
+        });
+    }
     let Some((url, client_kind)) = built.filter(|_| still) else {
         if let Some(held) = core.live_views.take_one(id, &handle) {
             core.revoke_held(id, held, "not active").await;

@@ -978,6 +978,29 @@ async fn live_view_refusals() {
     }
     assert!(app.provider.with(|s| s.exposed.is_empty()));
 
+    // A system port, or one the provider reserves for its own agents:
+    // `internal`, and the provider is not asked.
+    for port in [22, 80, 1023, 2280] {
+        let asked = {
+            let (http, url, token) = (app.http.clone(), app.url(&live_view_path(thread)), token.clone());
+            tokio::spawn(async move {
+                let r = http.post(url).bearer_auth(token).send().await.expect("request");
+                (
+                    r.status().as_u16(),
+                    r.json::<Value>().await.unwrap_or(Value::Null),
+                )
+            })
+        };
+        answer_start(&mut d, port).await;
+        let (status, body) = asked.await.unwrap();
+        assert_eq!(
+            (status, body["error"]["code"].clone()),
+            (500, json!("internal")),
+            "port {port}"
+        );
+    }
+    assert_eq!(app.provider.with(|s| s.expose_calls), 0);
+
     // The provider cannot expose the port.
     app.provider.with(|s| s.expose_unsupported = true);
     let (status, body) = live_view(&app, &token, thread, &mut d).await;
@@ -986,6 +1009,78 @@ async fn live_view_refusals() {
         (409, json!("desktop_unavailable"))
     );
     assert!(app.provider.with(|s| s.exposed.is_empty()));
+}
+
+/// Ask for a live view in the background; the daemon's side is the
+/// caller's.
+fn ask_live_view(app: &TestApp, token: &str, thread: Uuid) -> tokio::task::JoinHandle<(u16, Value)> {
+    let (http, url, token) = (
+        app.http.clone(),
+        app.url(&live_view_path(thread)),
+        token.to_owned(),
+    );
+    tokio::spawn(async move {
+        let r = http.post(url).bearer_auth(token).send().await.expect("request");
+        let status = r.status().as_u16();
+        (status, r.json::<Value>().await.unwrap_or(Value::Null))
+    })
+}
+
+#[tokio::test]
+async fn a_desktop_that_stops_while_its_live_view_is_made_has_it_revoked() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+
+    for (n, how) in ["status", "desktop.state"].into_iter().enumerate() {
+        // The daemon starts the desktop; while the provider exposes its
+        // port, the desktop stops.
+        let gate = app.provider.expose_gate.lock().await;
+        let asked = ask_live_view(&app, &token, thread);
+        answer_start(&mut d, 6080).await;
+        let calls = n as u32 + 1;
+        eventually("the port is being exposed", || async {
+            app.provider.with(|s| s.expose_calls) == calls
+        })
+        .await;
+        if how == "status" {
+            d.send(&desktop_status(true, ControlHolder::Agent, 0)).await;
+            d.send(&desktop_status(false, ControlHolder::Agent, 0)).await;
+            // A later status shows the first two were taken in.
+            d.send(&desktop_status(false, ControlHolder::Agent, 0)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        } else {
+            d.event(ev(
+                n as i64,
+                "desktop.state",
+                None,
+                json!({ "running": false, "control": "agent", "reason": "failed: exited" }),
+            ))
+            .await
+            .expect("appended");
+        }
+        drop(gate);
+
+        let (status, body) = asked.await.unwrap();
+        assert_eq!(
+            (status, body["error"]["code"].clone()),
+            (409, json!("desktop_unavailable")),
+            "{how}: {body}"
+        );
+        let handle = format!("h-{calls}");
+        eventually("the exposed port is revoked", || async {
+            revoked(&app).contains(&handle)
+        })
+        .await;
+        assert_eq!(app.core.live_views.count(thread), 0, "{how}");
+    }
+
+    // A desktop that keeps running: the live view is made.
+    let (status, body) = live_view(&app, &token, thread, &mut d).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(app.core.live_views.count(thread), 1);
 }
 
 #[tokio::test]

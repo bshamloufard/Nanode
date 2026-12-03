@@ -291,6 +291,8 @@ pub struct StubState {
     pub destroy_calls: u32,
     /// Ports exposed: machine, port, handle, in order.
     pub exposed: Vec<(String, u16, String)>,
+    /// `expose_port` calls begun (they wait for `expose_gate`).
+    pub expose_calls: u32,
     /// Handles revoked, in order.
     pub revoked: Vec<String>,
     /// `expose_port` answers `Unsupported` while set.
@@ -327,6 +329,9 @@ pub struct StubProvider {
     /// `destroy` waits for this before acting: a test holds it to make a
     /// destroy slow.
     pub destroy_gate: tokio::sync::Mutex<()>,
+    /// `expose_port` waits for this before acting: a test holds it to make
+    /// an exposure slow.
+    pub expose_gate: tokio::sync::Mutex<()>,
 }
 
 impl StubProvider {
@@ -347,11 +352,13 @@ impl StubProvider {
                 pool: None,
                 rates: Rates::default(),
                 max_run: None,
+                reserved_ports: vec![2280],
             },
             state: Mutex::new(StubState::default()),
             booted: Notify::new(),
             create_gate: tokio::sync::Mutex::new(()),
             destroy_gate: tokio::sync::Mutex::new(()),
+            expose_gate: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -527,6 +534,8 @@ impl SandboxProvider for StubProvider {
         port: u16,
         ttl: Duration,
     ) -> Result<ExposedPort, ProviderError> {
+        self.with(|s| s.expose_calls += 1);
+        let _held = self.expose_gate.lock().await;
         let mut s = self.state.lock().unwrap();
         if s.expose_unsupported {
             return Err(ProviderError::Unsupported);

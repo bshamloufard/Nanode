@@ -639,6 +639,23 @@ async fn expose_port_reaches_a_server_and_revoke_port_stops_it_fake_only() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_vendors_own_ports_and_system_ports_are_not_exposed_fake_only() {
+    let env = Env::new().await;
+    let sb = env.create().await;
+    let caps = env.p.capabilities();
+    for port in [0, 80, 1023, 2280, 22222, 33333] {
+        assert!(!caps.may_expose(port), "port {port} may be exposed");
+        let refused = env.p.expose_port(&sb, port, Duration::from_secs(60)).await;
+        assert!(
+            matches!(refused, Err(ProviderError::Fatal { .. })),
+            "port {port} was exposed"
+        );
+    }
+    assert!(caps.may_expose(6080));
+    env.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn setters_answering_201_are_accepted_fake_only() {
     let env = Env::with(|f| f.setter_status = 201, |_| {}).await;
     let sb = env.create().await;

@@ -1097,6 +1097,23 @@ async fn a_wrong_token_is_refused_before_anything_is_forwarded() {
 }
 
 #[tokio::test]
+async fn a_system_port_is_not_exposed() {
+    let fx = Fixture::new();
+    let sb = fx.create().await;
+    assert!(!fx.provider.capabilities().may_expose(1023));
+    assert!(fx.provider.capabilities().may_expose(1024));
+    for port in [0, 22, 80, 443, 1023] {
+        let refused = fx.provider.expose_port(&sb, port, DEADLINE).await;
+        assert!(
+            matches!(refused, Err(ProviderError::Fatal { .. })),
+            "port {port} was exposed"
+        );
+    }
+    assert_eq!(fx.provider.proxies.open_count(), 0, "no proxy was started");
+    fx.provider.destroy(&sb).await.expect("destroy");
+}
+
+#[tokio::test]
 async fn an_exposed_port_stops_answering_at_its_expiry() {
     let fx = Fixture::new();
     let sb = fx.create().await;

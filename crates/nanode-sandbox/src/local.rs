@@ -241,6 +241,9 @@ impl LocalProvider {
             pool: None,
             rates: Rates::default(),
             max_run: None,
+            // Only the system's ports: a local machine is a process on
+            // this host, for development.
+            reserved_ports: Vec::new(),
         };
         Self {
             config,
@@ -767,6 +770,7 @@ impl SandboxProvider for LocalProvider {
         port: u16,
         ttl: Duration,
     ) -> Result<ExposedPort, ProviderError> {
+        self.capabilities.check_exposable(port)?;
         let machine = self.machine(sandbox)?;
         machine.read_meta().await?;
         let exposed = self
