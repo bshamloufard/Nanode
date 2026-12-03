@@ -690,6 +690,45 @@ async fn a_pause_or_a_shutdown_leaves_no_desktop() {
     daemon.kill().await;
 }
 
+/// `(shmid, creator pid)` of every System V shared memory segment.
+fn shared_memory() -> Vec<(i64, i32)> {
+    let table = std::fs::read_to_string("/proc/sysvipc/shm").expect("/proc/sysvipc/shm");
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            Some((fields.get(1)?.parse().ok()?, fields.get(4)?.parse().ok()?))
+        })
+        .collect()
+}
+
+/// A pause kills the desktop outright, so nothing of it may hold what only
+/// a clean exit gives back: no shared memory segment made by any of its
+/// processes outlives it (the host has 4096 in all, and each is memory).
+#[tokio::test]
+async fn a_paused_desktop_leaves_no_shared_memory() {
+    skip_without_programs!("a_paused_desktop_leaves_no_shared_memory");
+    let (cp, sb, mut daemon) = start().await;
+    let started = desktop_start(&cp, None).await;
+    let pgid = group(&sb).expect("group");
+    // A viewer, so the VNC server reads the screen.
+    let (viewer, _) = Viewer::connect(started.web_port).await;
+    let pids: Vec<i32> = members(pgid).into_iter().map(|(pid, _, _)| pid).collect();
+    assert!(!pids.is_empty());
+    cp.capsule_write_for(CapsuleWriteReason::Pause);
+    cp.wait_event("desktop.state", |e| e.data["running"] == false)
+        .await;
+    until("the desktop to end", || members(pgid).is_empty()).await;
+    let left: Vec<(i64, i32)> = shared_memory()
+        .into_iter()
+        .filter(|(_, creator)| pids.contains(creator))
+        .collect();
+    assert_eq!(left, Vec::new(), "segments of the desktop's processes");
+    drop(viewer);
+    daemon.kill().await;
+}
+
 /// The provider may freeze the machine the moment `capsule.write` for a
 /// pause is answered, and the desktop does not live in the machine's
 /// process group: by then the desktop must be gone and its stop reported,
