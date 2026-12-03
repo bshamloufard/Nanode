@@ -672,3 +672,16 @@ fn cron_with_an_http_address_says_the_jobs_need_https() {
     let report = check(&env(&with(&[secret])));
     assert_eq!(line(&report, Feature::Cron), "cron (optional): ok");
 }
+
+/// Newcomer (11): a value that is not a URL is said in words, not in the
+/// URL parser's.
+#[test]
+fn a_url_without_a_scheme_is_said_plainly() {
+    let report = check(&env(&with(&[("PUBLIC_BASE_URL", "nanode.example.test")])));
+    assert_eq!(
+        line(&report, Feature::Service),
+        "service (required): invalid PUBLIC_BASE_URL: not a URL: it needs to start with https:// or http://."
+    );
+    let report = check(&env(&with(&[("SUPABASE_JWKS_URL", "jwks.example.test")])));
+    assert!(!report.render().contains("relative URL"), "{}", report.render());
+}

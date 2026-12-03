@@ -295,7 +295,7 @@ impl Config {
         let url = |name: &'static str, value: String| {
             Url::parse(value.trim_end_matches('/')).map_err(|e| ConfigError::Invalid {
                 name,
-                why: e.to_string(),
+                why: url_problem(e, "https:// or http://"),
             })
         };
         let number = |name: &'static str, default: u64| match opt(name) {
@@ -569,6 +569,17 @@ pub fn daytona_config(
     Ok(config)
 }
 
+/// What is wrong with a value the URL parser refused, in words a person
+/// reads. The parser calls a value with no scheme a "relative URL without a
+/// base"; `start` says what a URL here starts with. Its other messages
+/// ("invalid port number", "empty host") are plain already.
+fn url_problem(e: url::ParseError, start: &str) -> String {
+    match e {
+        url::ParseError::RelativeUrlWithoutBase => format!("not a URL: it needs to start with {start}"),
+        other => other.to_string(),
+    }
+}
+
 /// A URL as text without its trailing slash.
 fn trimmed(url: &Url) -> &str {
     url.as_str().trim_end_matches('/')
@@ -601,7 +612,8 @@ fn app_link_url(value: &str) -> Result<Url, ConfigError> {
         name: "NANODE_APP_LINK_URL",
         why: why.to_owned(),
     };
-    let url = Url::parse(value.trim()).map_err(|e| invalid(&e.to_string()))?;
+    let url = Url::parse(value.trim())
+        .map_err(|e| invalid(&url_problem(e, "a scheme, such as https:// or nanode://")))?;
     // The scheme is lower-cased by the parser.
     if matches!(url.scheme(), "javascript" | "data" | "vbscript" | "file" | "blob") {
         return Err(invalid(
@@ -737,6 +749,29 @@ mod tests {
         let config = daytona_config(with(Some(r#"{"default": {"medium": "nanode-vm-1"}}"#))).expect("config");
         assert_eq!(config.snapshot_for("default", "medium"), Some("nanode-vm-1"));
         assert_eq!(config.snapshot_for("default", "small"), None);
+    }
+
+    /// Newcomer (11): the URL parser's words are not passed through.
+    #[test]
+    fn a_value_that_is_not_a_url_is_said_plainly() {
+        let with = |link: &'static str| {
+            move |name: &str| match name {
+                "NANODE_APP_LINK_URL" => Some(link.to_owned()),
+                "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
+                "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                _ => None,
+            }
+        };
+        let err = Config::from_lookup(with("app.example.test/link")).unwrap_err();
+        assert_eq!(
+            err,
+            ConfigError::Invalid {
+                name: "NANODE_APP_LINK_URL",
+                why: "not a URL: it needs to start with a scheme, such as https:// or nanode://".to_owned(),
+            }
+        );
     }
 
     #[test]
