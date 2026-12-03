@@ -89,6 +89,12 @@ pub struct TestDb {
 
 impl TestDb {
     pub async fn new() -> Option<Self> {
+        Self::new_after("").await
+    }
+
+    /// [`TestDb::new`], running `prelude` in the fresh database after the
+    /// local auth schema (so its roles exist) and before the migrations.
+    pub async fn new_after(prelude: &str) -> Option<Self> {
         let admin_url = std::env::var("NANODE_TEST_DATABASE_URL").ok()?;
         let name = format!("nanode_t_{}", Uuid::new_v4().simple());
         let admin = PgPoolOptions::new()
@@ -110,6 +116,12 @@ impl TestDb {
             .expect("connect to test database");
         let store = Store::new(pool.clone());
         store.apply_local_auth().await.expect("local auth schema");
+        if !prelude.is_empty() {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(prelude.to_owned()))
+                .execute(&pool)
+                .await
+                .expect("prelude");
+        }
         store.migrate().await.expect("migrations");
         Some(Self {
             pool,
