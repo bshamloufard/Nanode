@@ -20,7 +20,9 @@ use crate::capsule::Manifest;
 use crate::client::*;
 use crate::common::Usage;
 use crate::coverage;
-use crate::daemon::{ControlToDaemon, DaemonToControl, METHODS_WITH_RESULT, Response, check_result};
+use crate::daemon::{
+    ControlToDaemon, DaemonToControl, METHODS_WITH_RESULT, ModelProxyError, Response, check_result,
+};
 use crate::events::{Event, EventData, ItemDetail};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures");
@@ -259,6 +261,23 @@ fn check(rel: &str, json: &Value) -> Result<(), String> {
             let body: ErrorResponse = roundtrip(json)?;
             if body.error.code.as_str() != parts(stem)[0] || !body.error.code.is_known() {
                 return Err(format!("file name and known code differ: {}", body.error.code));
+            }
+            Ok(())
+        }
+        "daemon/model_proxy_errors" => {
+            let body: ModelProxyError = roundtrip(json)?;
+            if body.kind != "error" {
+                return Err(format!("type must be `error`, is `{}`", body.kind));
+            }
+            if body.error.code.as_str() != parts(stem)[0] || !body.error.code.is_known() {
+                return Err(format!("file name and known code differ: {}", body.error.code));
+            }
+            let provider_types = [400, 401, 402, 403, 500].map(ModelProxyError::provider_error_type);
+            if !provider_types.contains(&body.error.error_type.as_str()) {
+                return Err(format!(
+                    "unexpected provider error type `{}`",
+                    body.error.error_type
+                ));
             }
             Ok(())
         }
