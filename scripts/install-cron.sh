@@ -16,9 +16,13 @@
 #                       net and vault (the postgres role)
 #   PUBLIC_BASE_URL     the control plane's public address
 #   CRON_SHARED_SECRET  32 bytes or more (not needed with --remove)
-# Needs psql. The secret goes to psql on its standard input, never on its
-# command line. The database URL is passed as psql's argument, so other
-# users of this computer could see it in the process list while it runs.
+# Needs psql 16 or newer. The secret goes to psql on its standard input,
+# never on its command line, and from psql to the server as a bind
+# parameter (\bind), never inside a statement's text, so it is not in
+# pg_stat_activity or in the server's log of a failed statement. An older
+# psql has no \bind: the script stops rather than send the secret as text.
+# The database URL is passed as psql's argument, so other users of this
+# computer could see it in the process list while it runs.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,11 +34,15 @@ remove=0
 case "${1:-}" in
   "") ;;
   --remove) remove=1 ;;
-  -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
+  -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
   *) fail "unknown argument $1 (use --remove, or nothing)" ;;
 esac
 
 command -v psql >/dev/null || fail "psql is needed (the PostgreSQL client)"
+psql_version="$(psql --version 2>/dev/null | head -1)"
+psql_major="$(printf '%s' "$psql_version" | sed -n 's/^psql (PostgreSQL) \([0-9][0-9]*\).*/\1/p')"
+[ -n "$psql_major" ] && [ "$psql_major" -ge 16 ] \
+  || fail "psql 16 or newer is needed, to send the secret as a bind parameter (this one says: ${psql_version:-nothing}). Nothing was changed."
 [ -n "${DATABASE_URL:-}" ] || fail "DATABASE_URL is not set"
 
 # psql reads no ~/.psqlrc (-X), so nothing turns on echoing of the input.

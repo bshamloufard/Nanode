@@ -106,10 +106,15 @@ create function net.http_post(url text, body jsonb default '{}', params jsonb de
   insert into net.calls values (url, body, headers, timeout_milliseconds); select 1::bigint $$;
 create schema vault;
 create table vault.secrets (id uuid primary key default gen_random_uuid(), name text unique, secret text not null, description text);
+-- The text of each statement that stored a value, as the server received
+-- it: what pg_stat_activity.query shows and the log would hold.
+create table vault.statements (query text not null);
 create function vault.create_secret(new_secret text, new_name text default null, new_description text default '')
   returns uuid language sql as $$
+  insert into vault.statements values (current_query());
   insert into vault.secrets (secret, name, description) values (new_secret, new_name, new_description) returning id $$;
 create function vault.update_secret(secret_id uuid, new_secret text default null) returns void language sql as $$
+  insert into vault.statements values (current_query());
   update vault.secrets set secret = coalesce(new_secret, secret) where id = secret_id $$;
 create view vault.decrypted_secrets as select id, name, secret as decrypted_secret from vault.secrets;
 "#;
@@ -189,6 +194,17 @@ fn install_cron_schedules_the_routes_with_the_secret_in_vault() {
         db.query("select string_agg(name || '=' || decrypted_secret, ', ' order by name) from vault.decrypted_secrets"),
         format!("nanode_cron_secret={SECRET_B}, nanode_cron_url=http://127.0.0.1:9")
     );
+    // The values reached the server as bind parameters: no statement that
+    // stored one (two creates, then two updates) held it in its text.
+    assert_eq!(db.query("select count(*) from vault.statements"), "4");
+    assert_eq!(
+        db.query(
+            "select count(*) from vault.statements where query like '%nanode-dummy%' or query like '%127.0.0.1%'"
+        ),
+        "0",
+        "{}",
+        db.query("select string_agg(query, ' | ') from vault.statements")
+    );
     // The jobs' text holds neither the secret nor the address.
     assert_eq!(
         db.query(
@@ -220,4 +236,36 @@ fn install_cron_schedules_the_routes_with_the_secret_in_vault() {
     }
     assert_eq!(db.query("select count(*) from cron.job"), "0");
     assert_eq!(db.query("select count(*) from vault.secrets"), "0");
+}
+
+/// A psql without `\bind` (before 16) could send the values only inside
+/// the statement text: the script says so and stops before it connects.
+#[test]
+fn install_cron_refuses_a_psql_without_bind() {
+    let dir = std::env::temp_dir().join(format!("nanode-cron-psql-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir(&dir).expect("temp dir");
+    let stub = dir.join("psql");
+    std::fs::write(
+        &stub,
+        "#!/bin/sh\n[ \"$1\" = --version ] && { echo 'psql (PostgreSQL) 15.8'; exit 0; }\n\
+         echo 'psql was asked to connect' >&2; exit 3\n",
+    )
+    .expect("stub");
+    std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("chmod");
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default());
+    let out = Command::new("bash")
+        .arg(script())
+        .env_clear()
+        .env("PATH", path)
+        .env("DATABASE_URL", "postgres://nobody@127.0.0.1:9/none")
+        .env("PUBLIC_BASE_URL", "https://nanode.example.com")
+        .env("CRON_SHARED_SECRET", SECRET_B)
+        .output()
+        .expect("bash");
+    let _ = std::fs::remove_dir_all(&dir);
+    let said = text(&out);
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("psql 16 or newer"), "{said}");
+    assert!(said.contains("15.8"), "{said}");
+    assert!(!said.contains("asked to connect"), "{said}");
 }
