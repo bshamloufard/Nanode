@@ -54,12 +54,18 @@ const AGENT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 /// Runs the browser with its stdin as fd 3 and its stdout as fd 4, where
 /// `--remote-debugging-pipe` reads and writes. A shell does it because
-/// mapping descriptors in the child directly needs `unsafe`.
-const PIPE_SHIM: &str = r#"exec "$0" "$@" 3<&0 4>&1 0</dev/null 1>/dev/null"#;
+/// mapping descriptors in the child directly needs `unsafe`. It first
+/// empties `TMPDIR`, as the agent user, of what a killed browser left.
+const PIPE_SHIM: &str = r#"rm -rf -- "$TMPDIR" && mkdir -m 700 -- "$TMPDIR" || exit 1
+exec "$0" "$@" 3<&0 4>&1 0</dev/null 1>/dev/null"#;
 
 /// The profile directory, under the agent's home. The browser creates it;
 /// the daemon never reads it.
 const PROFILE_DIR: &str = ".nanode-browser";
+
+/// The browser's `TMPDIR`, under the agent's home: Chromium makes a
+/// directory there for its profile's socket, which a killed browser leaves.
+const TMP_DIR: &str = ".nanode-browser-tmp";
 
 /// The longest outline returned by `browser_snapshot`.
 pub const MAX_OUTLINE: usize = 24 * 1024;
@@ -589,6 +595,7 @@ impl Browser {
             .arg(bin)
             .args(&args)
             .env("HOME", &config.home)
+            .env("TMPDIR", config.home.join(TMP_DIR))
             .env("DISPLAY", &screen.display)
             .env("PATH", AGENT_PATH)
             .env("LANG", "C.UTF-8")

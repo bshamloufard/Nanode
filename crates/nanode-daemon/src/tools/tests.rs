@@ -727,6 +727,40 @@ async fn the_browser_acts_by_reference_and_refuses_what_it_should() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_killed_browser_leaves_nothing_in_tmp() {
+    let bin = need_programs!();
+    let display = display(1024, 700).await;
+    let rig = rig(bin, &display, None, crate::record::MAX_DURATION).await;
+    let site = web_server().await;
+    // Chromium links its profile's socket into a directory it makes under
+    // `TMPDIR`; a killed browser cannot remove that directory.
+    let socket = rig.home.join(".nanode-browser/SingletonSocket");
+    let mut dirs = Vec::new();
+    for _ in 0..2 {
+        rig.ok("browser.open", json!({ "url": format!("http://{site}/") }))
+            .await;
+        let target = std::fs::read_link(&socket).expect("SingletonSocket");
+        let dir = target.parent().expect("a directory").to_owned();
+        assert!(dir.starts_with(&rig.home), "{}", dir.display());
+        assert!(dir.exists());
+        dirs.push(dir);
+        let pgid = rig.tools.processes().await.0.expect("the browser runs");
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pgid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        eventually("the browser to end", Duration::from_secs(10), || {
+            group_members(pgid).is_empty()
+        })
+        .await;
+    }
+    // The next start removed what the killed browser left.
+    assert_ne!(dirs[0], dirs[1]);
+    assert!(!dirs[0].exists(), "{} is left", dirs[0].display());
+    rig.ok("browser.close", json!({})).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_click_at_screenshot_coordinates_lands_and_the_user_holds_control() {
     let bin = need_programs!();
     // Larger than the screenshot cap, so coordinates are scaled.
@@ -1080,6 +1114,13 @@ async fn the_browser_and_the_recorder_run_as_the_agent_user() {
     let home = rig.home.clone();
     let profile = std::fs::metadata(home.join(".nanode-browser")).expect("profile");
     assert_eq!(std::os::unix::fs::MetadataExt::uid(&profile), user.uid);
+    // Its temporary files are in that home too, not in /tmp.
+    let socket = std::fs::read_link(home.join(".nanode-browser/SingletonSocket")).expect("socket");
+    assert!(
+        socket.starts_with(home.join(".nanode-browser-tmp")),
+        "{}",
+        socket.display()
+    );
     tokio::time::sleep(Duration::from_secs(1)).await;
     let stopped = rig.ok("record.stop", json!({})).await;
     assert!(stopped["artifact_id"].is_string(), "{stopped}");
