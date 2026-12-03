@@ -64,18 +64,25 @@ impl Store {
     /// Create the user's settings row if there is none. With
     /// `create_auth_user` it first creates the `auth.users` row, which only a
     /// plain Postgres without Supabase Auth needs (tests, local runs).
-    pub async fn ensure_user(&self, user_id: Uuid, create_auth_user: bool) -> StoreResult<()> {
+    /// `false` when there is no `auth.users` row for the user (the sign-in
+    /// user was deleted, with their account).
+    pub async fn ensure_user(&self, user_id: Uuid, create_auth_user: bool) -> StoreResult<bool> {
         if create_auth_user {
             sqlx::query("INSERT INTO auth.users (id) VALUES ($1) ON CONFLICT (id) DO NOTHING")
                 .bind(user_id)
                 .execute(&self.pool)
                 .await?;
         }
-        sqlx::query("INSERT INTO user_settings (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING")
-            .bind(user_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let inserted =
+            sqlx::query("INSERT INTO user_settings (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING")
+                .bind(user_id)
+                .execute(&self.pool)
+                .await;
+        match inserted {
+            Ok(_) => Ok(true),
+            Err(sqlx::Error::Database(e)) if e.is_foreign_key_violation() => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// The user's settings row.

@@ -47,7 +47,7 @@ pub enum WakeBegin {
     /// Already `waking`, `active` or `pausing`.
     Awake,
     /// `archiving` or `deleting` (the step in flight wakes it when it ends),
-    /// or gone.
+    /// gone, or its user's account is being deleted.
     NotNow,
 }
 
@@ -164,7 +164,8 @@ pub enum ResumeRetry {
 /// What the reaper's first query found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DueThreads {
-    /// Threads some step of the tick may act on now.
+    /// Threads some step of the tick may act on now, and accounts being
+    /// deleted.
     pub due: i64,
     /// Threads `waking`, `active`, `pausing`, `archiving` or `deleting`.
     pub busy: i64,
@@ -251,7 +252,7 @@ fn state_event(
     )
 }
 
-async fn lock_user(conn: &mut PgConnection, user_id: Uuid) -> StoreResult<()> {
+pub(super) async fn lock_user(conn: &mut PgConnection, user_id: Uuid) -> StoreResult<()> {
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(user_lock_key(user_id))
         .execute(&mut *conn)
@@ -511,7 +512,7 @@ async fn new_generation(
 
 /// Make `m` (compare-and-swap) and append `thread.state`. `false` when the
 /// thread was not in one of `m.from`.
-async fn cas_state(
+pub(super) async fn cas_state(
     conn: &mut PgConnection,
     thread_id: Uuid,
     m: &Move<'_>,
@@ -714,6 +715,10 @@ impl Store {
         };
         let mut tx = self.pool.begin().await?;
         lock_user(&mut tx, user_id).await?;
+        // Nothing of a user whose account is being deleted wakes.
+        if super::accounts::account_deleting_in(&mut tx, user_id).await? {
+            return Ok(WakeBegin::NotNow);
+        }
         if max_sandboxes > 0 {
             lock_all_slots(&mut tx).await?;
         }
@@ -1472,7 +1477,8 @@ impl Store {
                    OR (t.state IN ('warm', 'cold') AND t.last_input_seq > t.delivered_input_seq)
                    OR ({FAILED_WAKES})
                    OR (t.state = 'warm' AND {WARM_DUE} AND {WARM_DUE_AT} < now())
-                   OR t.waiting_for_slot_at IS NOT NULL),
+                   OR t.waiting_for_slot_at IS NOT NULL)
+                      + (SELECT count(*) FROM account_deletions WHERE completed_at IS NULL),
                     count(*) FILTER (WHERE
                       t.state IN ('waking', 'active', 'pausing', 'archiving', 'deleting')),
                     min({WARM_DUE_AT}) FILTER (WHERE t.state = 'warm' AND {WARM_DUE})

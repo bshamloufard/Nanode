@@ -135,6 +135,10 @@ impl Api {
                     .as_str()
                     .unwrap_or("The control plane refused the request.")
                     .to_owned();
+                // The account is being deleted: signed out from now on.
+                if code == nanode_proto::codes::ACCOUNT_DELETING {
+                    let _ = self.sessions.lock().await.logout().await;
+                }
                 return Err(ApiError::Server {
                     status: status.as_u16(),
                     code,
@@ -356,6 +360,14 @@ impl Api {
         self.call(Method::POST, "/v1/github/link", &[], Some(&GithubLink { code }))
             .await
             .map(|_| ())
+    }
+
+    /// `DELETE /v1/me`: 202 once the account's deletion has begun. The
+    /// token must be fresh (403 `recent_sign_in_required` otherwise).
+    pub async fn delete_me(&self) -> Result<StatusCode, ApiError> {
+        self.call::<Value>(Method::DELETE, "/v1/me", &[], None)
+            .await
+            .map(|(status, _)| status)
     }
 
     /// `DELETE /v1/github/link`: 204 whether or not anything was linked.

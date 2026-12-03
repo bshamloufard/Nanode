@@ -158,6 +158,17 @@ impl ProxyBackend for StoreBackend {
         if !thread.state().admits_daemon() {
             return Err(GateError::ThreadNotRunning);
         }
+        // The model and git proxies serve nothing of an account being
+        // deleted.
+        if self
+            .core
+            .store
+            .account_deleting(thread.user_id)
+            .await
+            .map_err(unavailable)?
+        {
+            return Err(GateError::ThreadNotRunning);
+        }
         Ok(ThreadGrant {
             thread_id: thread.id,
             user_id: thread.user_id,

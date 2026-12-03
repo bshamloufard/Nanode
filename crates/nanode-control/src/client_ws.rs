@@ -71,9 +71,29 @@ async fn run(core: Core, socket: WebSocket, token: Option<Secret>, device: Optio
         close_now(socket, close::BAD_REQUEST, "device_id missing or malformed").await;
         return;
     };
-    if core.ensure_user(user.user_id).await.is_err() {
-        close_now(socket, 1011, "unavailable").await;
-        return;
+    // Before `ensure_user`, which would make a new settings row for a user
+    // whose rows are being deleted.
+    match core.store.account_deletion(user.user_id).await {
+        Ok(d) if !d.refuses(user.issued_at) => {}
+        Ok(_) => {
+            close_now(socket, close::ACCOUNT_DELETING, "account deleting").await;
+            return;
+        }
+        Err(_) => {
+            close_now(socket, 1011, "unavailable").await;
+            return;
+        }
+    }
+    match core.ensure_user(user.user_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            close_now(socket, close::UNAUTHORIZED, "unauthorized").await;
+            return;
+        }
+        Err(_) => {
+            close_now(socket, 1011, "unavailable").await;
+            return;
+        }
     }
     if core.hub.user_socket_count(user.user_id) >= MAX_SOCKETS_PER_USER {
         close_now(socket, close::TOO_MANY_CONNECTIONS, "too many connections").await;
@@ -90,6 +110,11 @@ async fn run(core: Core, socket: WebSocket, token: Option<Secret>, device: Optio
     }));
     if let Some(old) = core.hub.register_socket(device_id, &sink) {
         old.close(close::REPLACED);
+    }
+    // A deletion that began after the check above closed the sockets
+    // registered then; this one is closed here.
+    if !matches!(core.store.account_deletion(user.user_id).await, Ok(d) if !d.refuses(user.issued_at)) {
+        sink.close(close::ACCOUNT_DELETING);
     }
     core.terminals.socket_opened(&sink);
     let (ws_tx, ws_rx) = socket.split();
@@ -160,6 +185,7 @@ async fn write_loop(
         close::REPLACED => "replaced",
         MESSAGE_TOO_BIG => "frame too large",
         close::SERVER_RESTART => "server restarting",
+        close::ACCOUNT_DELETING => "account deleting",
         _ => "",
     };
     let _ = ws
@@ -250,6 +276,25 @@ impl Conn {
             }
         };
         let core = self.core.clone();
+        // Each JSON message draws from the user's request limit; one over
+        // it is answered and not done.
+        let limit = crate::rate::user_limit(&core.tunables);
+        if core
+            .requests
+            .users
+            .admit(self.user_id, limit, std::time::Instant::now())
+            .is_err()
+        {
+            let reference = match &op {
+                ClientOp::SendMessage(m) => Some(m.client_msg_id.clone()),
+                ClientOp::Abort(r) => Some(r.thread_id.to_string()),
+                ClientOp::Approve(a) => Some(a.approval_id.to_string()),
+                _ => None,
+            };
+            let e = ApiError::new(ErrorCode::RateLimited, "Too many requests; slow down.");
+            self.sink.send(&error_msg(&e, reference));
+            return Ok(());
+        }
         match op {
             ClientOp::Presence(p) => {
                 // Held in the hub, where the push sender reads it. A socket

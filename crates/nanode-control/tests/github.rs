@@ -1701,6 +1701,50 @@ async fn an_archived_thread_is_not_woken_by_ci() {
     gh.fake.shutdown().await;
 }
 
+/// A failing run on a watched branch of a user whose account is being
+/// deleted wakes nothing and writes nothing. The request deletes the
+/// GitHub link at once; here a link written beside the request (or before
+/// the tick's second pass) is still there, so only the deletion stops it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_thread_of_an_account_being_deleted_is_not_woken_by_ci() {
+    let db = need_db!();
+    let gh = Gh::start(db).await;
+    let octo = gh.octo("octo");
+    let (user, token) = gh.app.user();
+    gh.link(&token, &octo).await;
+    let thread = gh.thread_on_web(&token).await;
+    let head = gh
+        .fake
+        .commit("acme", "web", "nanode/fix", &[("a.txt", "a\n")], "A")
+        .unwrap();
+    gh.watch(thread, "nanode/fix", Some(&head)).await;
+    // The deletion's tick cannot delete the thread (and its events with
+    // it), so what the webhook wrote stays to be seen.
+    gh.app.capsules.with(|s| s.delete_all_fails = true);
+    sqlx::query("INSERT INTO account_deletions (user_id) VALUES ($1)")
+        .bind(user)
+        .execute(&gh.app.db.pool)
+        .await
+        .unwrap();
+    gh.fake
+        .script_ci("acme", "web", "nanode/fix", CiScript::fails("test", b"boom\n"))
+        .unwrap();
+    gh.fake
+        .run_ci_at("acme", "web", "nanode/fix", &head)
+        .await
+        .unwrap();
+    gh.settled().await;
+    assert!(gh.ci_events(thread).await.is_empty(), "nothing written");
+    // The deletion's own tick may have moved it to `deleting`; it never woke.
+    let state = gh.app.core.store.thread(thread).await.unwrap().map(|t| t.state);
+    assert!(
+        matches!(state.as_deref(), Some("cold" | "deleting")),
+        "not woken: {state:?}"
+    );
+    assert_eq!(gh.app.provider.total_creates(), 0, "no machine");
+    gh.fake.shutdown().await;
+}
+
 /// Review finding S1: a run counts only on the repository's own branch and
 /// only when a push or a pull request started it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

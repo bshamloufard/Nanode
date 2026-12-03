@@ -10,6 +10,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use nanode_control::config::{
     ApnsConfig, Config, GitHubAppConfig, LocalSandboxConfig, S3Config, SandboxProviderConfig,
+    SignInAdminConfig,
 };
 use nanode_control::{Core, Deps, Tunables};
 use nanode_fakes::anthropic::{FakeAnthropic, FakeAnthropicConfig};
@@ -84,6 +85,9 @@ pub struct Options {
     /// The user the daemons run the agent as. Needs the tests to run as
     /// root, and the user to exist; the system is skipped otherwise.
     pub agent_user: Option<String>,
+    /// Give the control plane the fake Supabase Auth's secret key, so
+    /// deleting an account deletes the sign-in user too.
+    pub delete_sign_in: bool,
 }
 
 impl Default for Options {
@@ -98,6 +102,7 @@ impl Default for Options {
             tick_interval: None,
             sign_in: true,
             agent_user: None,
+            delete_sign_in: false,
         }
     }
 }
@@ -527,6 +532,12 @@ impl System {
         config.cron_shared_secret = Some(Secret::new(cron_secret.clone()));
         if let Some(tick) = options.tick_interval {
             config.tick_interval = tick;
+        }
+        if options.delete_sign_in {
+            config.sign_in_admin = Some(SignInAdminConfig {
+                auth_url: auth.issuer().parse().context("auth URL")?,
+                secret_key: Secret::new(auth.secret_key().to_owned()),
+            });
         }
         // The local provider has one size class; the default names another.
         config.sandbox_size = nanode_sandbox::local::SIZE.to_owned();

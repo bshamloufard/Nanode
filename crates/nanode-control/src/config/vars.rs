@@ -228,6 +228,7 @@ pub const VARS: &[Var] = &[
         .stand_in(DUMMY_KEY),
     var("NANODE_MAX_ACTIVE_THREADS_LIMIT", F::Service, Optional),
     var("NANODE_TICK_INTERVAL_SECS", F::Service, Optional),
+    var("NANODE_TRUSTED_PROXY_HOPS", F::Service, Optional),
     // Database
     var("DATABASE_URL", F::Database, Required)
         .secret()
@@ -240,6 +241,7 @@ pub const VARS: &[Var] = &[
     var("SUPABASE_JWKS_URL", F::SignIn, Optional),
     var("SUPABASE_JWT_AUDIENCE", F::SignIn, Optional),
     var("SUPABASE_JWT_SECRET", F::SignIn, Optional).secret(),
+    var("SUPABASE_SECRET_KEY", F::SignIn, Optional).secret(),
     // Model
     var("ANTHROPIC_BASE_URL", F::Model, Optional),
     var("ANTHROPIC_API_KEY", F::Model, Required)

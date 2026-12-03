@@ -1373,7 +1373,7 @@ impl Core {
         Ok(moved)
     }
 
-    fn delete_soon(&self, thread_id: Uuid) {
+    pub(crate) fn delete_soon(&self, thread_id: Uuid) {
         let core = self.clone();
         tokio::spawn(async move {
             if let Err(e) = core.carry_delete(thread_id).await {
@@ -1428,6 +1428,11 @@ impl Core {
         if let Some((rev, user_id)) = self.store.delete_thread_row(thread_id).await? {
             tracing::info!(%thread_id, "thread deleted");
             self.hub.thread_deleted(thread_id, user_id, rev);
+            // The account's deletion goes on once its last thread is gone,
+            // without waiting for the reaper.
+            if self.store.account_deleting(user_id).await? {
+                crate::account::carry_soon(self, user_id);
+            }
         }
         Ok(())
     }
@@ -1517,6 +1522,8 @@ impl Core {
         // 8. The queue, for every user with a free slot: starts that a lost
         //    task missed, and threads whose provider backoff has passed.
         self.promote(None).await?;
+        // 9. Accounts being deleted.
+        crate::account::tick(self).await?;
         self.prune_locks();
         Ok(due)
     }
@@ -1723,6 +1730,7 @@ impl Core {
             .await?;
         // GitHub: old webhook deliveries and linking attempts.
         crate::webhooks::sweep(self).await;
+        crate::account::sweep(self).await;
         if report.machines_destroyed > 0 || report.rows_cleared > 0 {
             // Each may have held a slot.
             self.promote(None).await?;

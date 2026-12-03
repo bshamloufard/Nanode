@@ -454,6 +454,7 @@ fn markers_that_read() -> Vec<(String, String)> {
                 "5".to_owned()
             }
             "DATABASE_IDLE_TIMEOUT_SECS" | "NANODE_TICK_INTERVAL_SECS" => "30".to_owned(),
+            "NANODE_TRUSTED_PROXY_HOPS" => "2".to_owned(),
             "DAYTONA_REQUEST_TIMEOUT_SECS"
             | "DAYTONA_CREATE_TIMEOUT_SECS"
             | "DAYTONA_LIFECYCLE_TIMEOUT_SECS" => "60".to_owned(),

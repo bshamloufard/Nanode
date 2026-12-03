@@ -9,6 +9,7 @@
 //! thread row as it is after the commit, in a [`Committed`], so the caller
 //! can fan them out ([`crate::core::Core::commit`]).
 
+mod accounts;
 mod approvals;
 mod artifacts;
 mod capsules;

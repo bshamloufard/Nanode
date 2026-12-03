@@ -147,6 +147,10 @@ impl Term {
             match code {
                 close::REPLACED => bail!("replaced by a newer connection (4409)"),
                 close::BAD_REQUEST => bail!("the control plane refused the connection request (4400)"),
+                close::ACCOUNT_DELETING => {
+                    let _ = self.api.sessions().lock().await.logout().await;
+                    bail!("the account is being deleted (4403); signed out")
+                }
                 close::UNAUTHORIZED => {
                     unauthorized_in_a_row += 1;
                     if unauthorized_in_a_row > 2 {

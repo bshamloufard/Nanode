@@ -11,6 +11,7 @@
 //! | `GET /auth/v1/user` | `apikey`, `Authorization: Bearer <jwt>` | the user, for a token that verifies and whose session lives |
 //! | `POST /auth/v1/logout?scope=global\|local\|others` | `apikey`, bearer | ends sessions; 204 |
 //! | `POST /auth/v1/admin/users` | the secret key | creates a user |
+//! | `DELETE /auth/v1/admin/users/{id}` | the secret key | deletes the user and ends their sessions; `{}`, or 404 `user_not_found` |
 //!
 //! Keys: one ES256 key is made at start and signs access tokens. Every
 //! key, API key and the legacy HS256 secret is generated at start unless
@@ -466,6 +467,19 @@ impl FakeSupabaseAuth {
             })
     }
 
+    /// The user with this id.
+    pub fn user_by_id(&self, id: &str) -> Option<User> {
+        self.shared
+            .world()
+            .users
+            .iter()
+            .find(|u| u.id == id)
+            .map(|u| User {
+                id: u.id.clone(),
+                email: u.email.clone(),
+            })
+    }
+
     /// Mints a token directly. Panics on a `signed_by` kid that is not listed.
     pub fn mint(&self, spec: &TokenSpec) -> String {
         let w = self.shared.world();
@@ -853,6 +867,9 @@ fn route(
         ("GET", "/auth/v1/user") => get_user(s, headers),
         ("POST", "/auth/v1/logout") => logout(s, uri, headers),
         ("POST", "/auth/v1/admin/users") => admin_create_user(s, headers, body, key),
+        ("DELETE", p) if p.starts_with("/auth/v1/admin/users/") => {
+            admin_delete_user(s, headers, &p["/auth/v1/admin/users/".len()..], key)
+        }
         _ => Answer::auth_error(404, "not_found", "Not Found"),
     }
 }
@@ -1100,10 +1117,39 @@ fn logout(s: &Shared, uri: &Uri, headers: &HeaderMap) -> Answer {
     }
 }
 
-fn admin_create_user(s: &Shared, headers: &HeaderMap, body: &Bytes, key: ApiKeyUsed) -> Answer {
-    // A user's own bearer token, or the publishable key alone, is not an admin.
+/// The secret key, and no bearer token but the secret key itself. A user's
+/// own bearer token, or the publishable key alone, is not an admin.
+fn is_admin(s: &Shared, headers: &HeaderMap, key: ApiKeyUsed) -> bool {
     let bearer = header_str(headers, "authorization").and_then(|h| h.strip_prefix("Bearer "));
-    if key != ApiKeyUsed::Secret || bearer.is_some_and(|b| b != s.secret) {
+    key == ApiKeyUsed::Secret && bearer.is_none_or(|b| b == s.secret)
+}
+
+/// `DELETE /auth/v1/admin/users/{id}`: the user goes, and their sessions
+/// end. A hard delete (the fake has no soft one); a body is ignored.
+fn admin_delete_user(s: &Shared, headers: &HeaderMap, id: &str, key: ApiKeyUsed) -> Answer {
+    if !is_admin(s, headers, key) {
+        return Answer::auth_error(403, "not_admin", "User not allowed");
+    }
+    let Ok(id) = uuid::Uuid::parse_str(id) else {
+        return Answer::auth_error(404, "validation_failed", "user_id must be an UUID");
+    };
+    let id = id.to_string();
+    let mut w = s.world();
+    let before = w.users.len();
+    w.users.retain(|u| u.id != id);
+    if w.users.len() == before {
+        return Answer::auth_error(404, "user_not_found", "User not found");
+    }
+    for (uid, alive) in w.sessions.values_mut() {
+        if *uid == id {
+            *alive = false;
+        }
+    }
+    Answer::json(200, json!({}))
+}
+
+fn admin_create_user(s: &Shared, headers: &HeaderMap, body: &Bytes, key: ApiKeyUsed) -> Answer {
+    if !is_admin(s, headers, key) {
         return Answer::auth_error(403, "not_admin", "User not allowed");
     }
     let params = match parse_json(body) {
