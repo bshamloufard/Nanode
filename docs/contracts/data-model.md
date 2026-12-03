@@ -383,8 +383,12 @@ concurrently:
    as done.
 4. In one transaction, under the user's lock: delete once more every row
    the request's first step and step 2 delete (a write from another
-   device can have raced them), and set `completed_at`. Nothing the user
-   wrote while the deletion ran outlives it.
+   device can have raced them), and set `completed_at`. What the user
+   wrote while the deletion ran does not outlive it, with one exception:
+   a single write of a secret, a device or a setting that is in flight
+   at that very instant is not ordered against this step and can
+   survive. With the admin key it goes with the sign-in user; without
+   it, it stays in the empty account.
 
 The order matters. Secrets and the GitHub link go first, so that a
 machine that will not be destroyed cannot keep them usable. The sign-in
@@ -398,7 +402,9 @@ in the background, one pass per user at a time in a process, so a slow
 store or sign-in provider holds up neither the rest of the tick nor
 another user's deletion. A pass that fails is tried again no sooner than
 a minute later, then at doubling intervals up to an hour; nothing is
-skipped, and a restart of the service starts from a minute again. An
+skipped, and a restart of the service starts from a minute again. A
+pass asked for while one runs for the same user runs once more after
+it, unless that one failed. An
 account that is waiting for its next try does not count as work the
 service must stay awake for. Deleting the objects ends a pass when a
 page of the listing deleted nothing new (the next pass lists again), so
