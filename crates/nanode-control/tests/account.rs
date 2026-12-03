@@ -19,6 +19,7 @@ use nanode_control::objects::memory::MemoryStore;
 use nanode_control::objects::{ByteStream, ListPage, ObjectError, ObjectInfo, ObjectStore};
 use nanode_control::seams::{GateError, ProxyBackend};
 use nanode_control::secrets::{KEY_BYTES, KeyRing};
+use nanode_control::store::{FoundInstallation, FoundLink, FoundRepo};
 use nanode_control::tokens::{Claims, TokenKind};
 use nanode_proto::Empty;
 use nanode_proto::Secret;
@@ -902,6 +903,158 @@ async fn a_listing_that_keeps_naming_an_undeletable_object_ends_the_pass() {
     *odd.ghost.lock().unwrap() = None;
     assert_eq!(carry(&app.core, user).await.unwrap(), Carried::Done);
     assert_eq!(rows_of(&app, user).await, vec![]);
+}
+
+/// Rows a request from another device writes once step 2 has run, as
+/// one that passed its check before the deletion began would.
+async fn write_late_rows(app: &TestApp, user: Uuid) {
+    let store = &app.core.store;
+    assert!(store.ensure_user(user, false).await.unwrap(), "settings");
+    sqlx::query(
+        "INSERT INTO user_secrets (user_id, name, ciphertext, nonce, key_version)
+         VALUES ($1, 'LATE', decode(repeat('00', 17), 'hex'), decode(repeat('00', 12), 'hex'), 1)",
+    )
+    .bind(user)
+    .execute(&app.db.pool)
+    .await
+    .unwrap();
+    let device = Uuid::new_v4();
+    let apns = "cd".repeat(32);
+    assert!(
+        store
+            .put_device(
+                user,
+                device,
+                &apns,
+                "sandbox",
+                nanode_fakes::apns::DEFAULT_TOPIC,
+                10
+            )
+            .await
+            .unwrap()
+    );
+    store
+        .replace_github_link(
+            user,
+            &FoundLink {
+                github_user_id: 4242,
+                github_login: "late-login".to_owned(),
+                installations: vec![FoundInstallation {
+                    installation_id: 4243,
+                    account: "late-org".to_owned(),
+                    repos: vec![FoundRepo {
+                        id: 4244,
+                        full_name: "late-org/late".to_owned(),
+                    }],
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .start_link_attempt(
+            &Uuid::new_v4().into_bytes(),
+            user,
+            Utc::now() + chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap();
+    let rows = rows_of(app, user).await;
+    for table in [
+        "user_settings",
+        "user_secrets",
+        "devices",
+        "github_links",
+        "github_installations",
+        "github_installation_repos",
+        "github_link_attempts",
+    ] {
+        assert!(rows.iter().any(|(t, _)| *t == table), "{table}: {rows:?}");
+    }
+}
+
+/// A2: without the admin key nothing cascades, so the last step deletes
+/// again, under the user's lock, what a request that raced the deletion
+/// wrote after step 2.
+#[tokio::test]
+async fn rows_written_while_the_deletion_ran_do_not_outlive_it() {
+    let db = need_db!();
+    let app = start(db, None, |_| {}).await;
+    let (user, token) = app.user();
+    assert_eq!(app.get(&token, "/v1/me").await.0, 200);
+    let store = &app.core.store;
+    store
+        .start_account_deletion(user, &[], Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(store.delete_user_rows(user).await.unwrap(), "step 2");
+    assert_eq!(rows_of(&app, user).await, vec![]);
+
+    write_late_rows(&app, user).await;
+    assert!(store.complete_account_deletion(user).await.unwrap());
+    assert_eq!(rows_of(&app, user).await, vec![], "nothing outlives it");
+    assert!(matches!(completed(&app, user).await, Some(Some(_))));
+}
+
+/// A2: a GitHub link being written when the last step runs lands before
+/// it (and is deleted) rather than after it. Here a transaction does what
+/// the link code's use does: it takes the attempt's row, then the link's
+/// lock, then writes the link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_being_written_cannot_land_after_the_last_step() {
+    let db = need_db!();
+    let app = start(db, None, |_| {}).await;
+    let (user, token) = app.user();
+    assert_eq!(app.get(&token, "/v1/me").await.0, 200);
+    let store = app.core.store.clone();
+    store
+        .start_account_deletion(user, &[], Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(store.delete_user_rows(user).await.unwrap(), "step 2");
+    let state = Uuid::new_v4().into_bytes();
+    let code = Uuid::new_v4().into_bytes();
+    store
+        .start_link_attempt(&state, user, Utc::now() + chrono::Duration::minutes(10))
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE github_link_attempts SET code_hash = $2, github_user_id = 4242,
+           github_login = 'late-login', found = '[]' WHERE state_hash = $1",
+    )
+    .bind(&state[..])
+    .bind(&code[..])
+    .execute(&app.db.pool)
+    .await
+    .unwrap();
+
+    let mut linking = app.db.pool.begin().await.unwrap();
+    sqlx::query("UPDATE github_link_attempts SET code_hash = NULL WHERE code_hash = $1 AND user_id = $2")
+        .bind(&code[..])
+        .bind(user)
+        .execute(&mut *linking)
+        .await
+        .unwrap();
+    // `lock_link`'s key, as `store/installations.rs` takes it.
+    sqlx::query("SELECT pg_advisory_xact_lock(26472, hashtext($1::text))")
+        .bind(user)
+        .execute(&mut *linking)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO github_links (user_id, github_user_id, github_login) VALUES ($1, 4242, 'late-login')",
+    )
+    .bind(user)
+    .execute(&mut *linking)
+    .await
+    .unwrap();
+
+    let last = tokio::spawn(async move { store.complete_account_deletion(user).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!last.is_finished(), "the last step waits for the link");
+    linking.commit().await.unwrap();
+    assert!(last.await.unwrap().unwrap());
+    assert_eq!(rows_of(&app, user).await, vec![], "the link did not outlive it");
 }
 
 // ---- The request limit ---------------------------------------------------------

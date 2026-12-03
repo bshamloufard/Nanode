@@ -106,8 +106,9 @@ pub(crate) async fn delete_unlinked_watches(
 }
 
 /// Hold, until the transaction ends, the lock under which a user's link is
-/// written or removed, so those run one at a time.
-async fn lock_link(conn: &mut PgConnection, user_id: Uuid) -> StoreResult<()> {
+/// written or removed, so those run one at a time. An account deletion's
+/// last step takes it too (`store/accounts.rs`).
+pub(super) async fn lock_link(conn: &mut PgConnection, user_id: Uuid) -> StoreResult<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(26472, hashtext($1::text))")
         .bind(user_id)
         .execute(&mut *conn)

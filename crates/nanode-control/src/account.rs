@@ -293,9 +293,12 @@ pub async fn carry(core: &Core, user: Uuid) -> StoreResult<Carried> {
     if !delete_sign_in(core, user).await? {
         return Ok(Carried::SignInLeft);
     }
-    // 4. Done.
+    // 4. What was written meanwhile, then done.
     if core.store.complete_account_deletion(user).await? {
         tracing::info!(user_id = %user, "account deleted");
+    } else if core.store.account_deleting(user).await? {
+        // A thread appeared; the next pass deletes it.
+        return Ok(Carried::ThreadsLeft);
     }
     core.forget_user(user);
     Ok(Carried::Done)
