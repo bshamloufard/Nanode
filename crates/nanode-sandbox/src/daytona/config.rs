@@ -191,11 +191,16 @@ impl DaytonaConfig {
     /// Reads the configuration through `lookup`, so tests need not touch
     /// the process environment.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ProviderError> {
-        let get = |name: &str| lookup(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        let get = |name: &str| {
+            lookup(name)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
         let api_url = get("DAYTONA_API_URL").unwrap_or_else(|| DEFAULT_API_URL.to_owned());
         let api_url = Url::parse(&api_url)
             .map_err(|e| ProviderError::fatal(format!("DAYTONA_API_URL is not a URL: {e}")))?;
-        let api_key = get("DAYTONA_API_KEY").ok_or_else(|| ProviderError::fatal("DAYTONA_API_KEY is not set"))?;
+        let api_key =
+            get("DAYTONA_API_KEY").ok_or_else(|| ProviderError::fatal("DAYTONA_API_KEY is not set"))?;
         let mut config = Self::new(api_url, api_key);
         config.organization_id = get("DAYTONA_ORGANIZATION_ID");
         config.target = get("DAYTONA_TARGET");
@@ -224,7 +229,9 @@ impl DaytonaConfig {
         }
         if let Some(json) = get("DAYTONA_POOL") {
             let p: PoolJson = serde_json::from_str(&json).map_err(|e| {
-                ProviderError::fatal(format!("DAYTONA_POOL must be {{vcpus, memory_mib, disk_gib}}: {e}"))
+                ProviderError::fatal(format!(
+                    "DAYTONA_POOL must be {{vcpus, memory_mib, disk_gib}}: {e}"
+                ))
             })?;
             config.pool = Some(ResourcePool {
                 vcpus: p.vcpus,
@@ -292,7 +299,8 @@ mod tests {
     use super::*;
 
     fn lookup(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        let map: BTreeMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let map: BTreeMap<String, String> =
+            vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         move |k| map.get(k).cloned()
     }
 
@@ -316,7 +324,10 @@ mod tests {
             ("DAYTONA_API_KEY", "nanode-dummy-key"),
             ("DAYTONA_API_URL", "http://127.0.0.1:9/api"),
             ("DAYTONA_SNAPSHOTS", r#"{"nanode":{"m":"nanode-vm-v3"}}"#),
-            ("DAYTONA_SIZES", r#"{"m":{"vcpus":2,"memory_mib":4096,"disk_gib":8}}"#),
+            (
+                "DAYTONA_SIZES",
+                r#"{"m":{"vcpus":2,"memory_mib":4096,"disk_gib":8}}"#,
+            ),
             ("DAYTONA_POLL_INTERVAL_MS", "50"),
             ("DAYTONA_TARGET", "eu"),
         ]))

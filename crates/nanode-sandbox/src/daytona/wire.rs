@@ -56,8 +56,8 @@ impl WireSandbox {
 /// reports as `NotFound`.
 pub fn map_state(state: &str, recoverable: bool) -> Option<SandboxState> {
     Some(match state {
-        "creating" | "pulling_snapshot" | "pending_build" | "building_snapshot" | "starting" | "restoring"
-        | "resuming" => SandboxState::Starting,
+        "creating" | "pulling_snapshot" | "pending_build" | "building_snapshot" | "starting"
+        | "restoring" | "resuming" => SandboxState::Starting,
         "started" | "resizing" | "snapshotting" | "forking" => SandboxState::Running,
         "pausing" => SandboxState::Pausing,
         "paused" => SandboxState::Paused,

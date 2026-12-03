@@ -110,7 +110,11 @@ mod tests {
             .arg(&line)
             .output()
             .expect("sh runs");
-        assert!(out.status.success(), "sh failed: {:?}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "sh failed: {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let got: Vec<String> = out
             .stdout
             .split(|b| *b == 0)

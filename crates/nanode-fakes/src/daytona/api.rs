@@ -28,7 +28,9 @@ fn not_found(path: &str, id: &str) -> Response {
 }
 
 fn query_pairs(raw: Option<&str>) -> Vec<(String, String)> {
-    url::form_urlencoded::parse(raw.unwrap_or("").as_bytes()).into_owned().collect()
+    url::form_urlencoded::parse(raw.unwrap_or("").as_bytes())
+        .into_owned()
+        .collect()
 }
 
 fn first<'a>(q: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -118,10 +120,18 @@ pub async fn create(State(s): St, uri: Uri, body: Bytes) -> Response {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .ok_or("Guess: the fake requires a snapshot")?;
-        let user = body.get("user").and_then(Value::as_str).unwrap_or("daytona").to_owned();
+        let user = body
+            .get("user")
+            .and_then(Value::as_str)
+            .unwrap_or("daytona")
+            .to_owned();
         let labels = string_map(&body, "labels")?;
         let env = string_map(&body, "env")?;
-        let target = body.get("target").and_then(Value::as_str).unwrap_or("us").to_owned();
+        let target = body
+            .get("target")
+            .and_then(Value::as_str)
+            .unwrap_or("us")
+            .to_owned();
         let public = body.get("public").and_then(Value::as_bool).unwrap_or(false);
         for k in ["cpu", "memory", "disk", "gpu"] {
             if body.get(k).is_some_and(|v| !v.is_null()) {
@@ -130,16 +140,23 @@ pub async fn create(State(s): St, uri: Uri, body: Bytes) -> Response {
         }
         let nets = ["networkBlockAll", "networkAllowList", "domainAllowList"]
             .iter()
-            .filter(|k| body.get(**k).is_some_and(|v| !v.is_null() && v != &Value::Bool(false)))
+            .filter(|k| {
+                body.get(**k)
+                    .is_some_and(|v| !v.is_null() && v != &Value::Bool(false))
+            })
             .count();
         if nets > 1 {
-            return Err("networkBlockAll, networkAllowList and domainAllowList are mutually exclusive".into());
+            return Err(
+                "networkBlockAll, networkAllowList and domainAllowList are mutually exclusive".into(),
+            );
         }
         let stop = int_field(&body, "autoStopInterval")?;
         let pause = int_field(&body, "autoPauseInterval")?;
         let archive = int_field(&body, "autoArchiveInterval")?;
         let delete = int_field(&body, "autoDeleteInterval")?;
-        Ok((name, snapshot, user, labels, env, target, public, stop, pause, archive, delete))
+        Ok((
+            name, snapshot, user, labels, env, target, public, stop, pause, archive, delete,
+        ))
     })();
     let (name, snapshot, user, labels, env, target, public, stop, pause, archive, delete) = match parsed {
         Ok(p) => p,
@@ -162,7 +179,11 @@ pub async fn create(State(s): St, uri: Uri, body: Bytes) -> Response {
             return api_error(400, path, &format!("Snapshot {snapshot} is {}", snap.state));
         }
         if pause.unwrap_or(0) > 0 && stop.unwrap_or(0) > 0 {
-            return api_error(400, path, "At most one of autoStopInterval and autoPauseInterval may be non-zero");
+            return api_error(
+                400,
+                path,
+                "At most one of autoStopInterval and autoPauseInterval may be non-zero",
+            );
         }
         if pause.unwrap_or(0) > 0 && !class_can_pause(&snap.class) {
             return api_error(400, path, "Auto-pause is not supported for this sandbox class");
@@ -251,7 +272,11 @@ fn insert_created(s: &Shared, path: &str, c: Created) -> Result<Response, Respon
     let mut w = s.world();
     // Guess: Daytona answers a duplicate name with 409; the code is unconfirmed.
     if w.resolve(&name).is_some() {
-        return Err(api_error(409, path, &format!("Sandbox with name {name} already exists")));
+        return Err(api_error(
+            409,
+            path,
+            &format!("Sandbox with name {name} already exists"),
+        ));
     }
     let (anchor, pgid) = procs::spawn_anchor(&dir)
         .map_err(|e| api_error(500, path, &format!("cannot start sandbox processes: {e}")))?;
@@ -259,7 +284,10 @@ fn insert_created(s: &Shared, path: &str, c: Created) -> Result<Response, Respon
     // Daytona's defaults when an interval is not given.
     let (auto_stop, auto_pause) = match (stop, pause) {
         (None, None) if pausable => (0, 60),
-        (s, p) => (s.unwrap_or(if p.unwrap_or(0) > 0 { 0 } else { 15 }), p.unwrap_or(0)),
+        (s, p) => (
+            s.unwrap_or(if p.unwrap_or(0) > 0 { 0 } else { 15 }),
+            p.unwrap_or(0),
+        ),
     };
     let error_reason = w.error_next_create.take();
     w.next_seq += 1;
@@ -369,7 +397,11 @@ pub async fn list(State(s): St, uri: Uri, RawQuery(raw): RawQuery) -> Response {
     let more = matching.len() > limit;
     matching.truncate(limit);
     let next = more
-        .then(|| matching.last().map(|sb| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sb.seq.to_string())))
+        .then(|| {
+            matching
+                .last()
+                .map(|sb| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sb.seq.to_string()))
+        })
         .flatten();
     let items: Vec<Value> = matching.iter().map(|sb| sb.json(&s.base)).collect();
     Json(json!({ "items": items, "nextCursor": next })).into_response()
@@ -380,8 +412,12 @@ pub async fn delete(State(s): St, uri: Uri, Path(id): Path<String>) -> Response 
     let (resp, dir) = {
         let mut w = s.world();
         w.count("delete");
-        let Some(key) = w.resolve(&id) else { return not_found(path, &id) };
-        let Some(sb) = w.sandboxes.get_mut(&key) else { return not_found(path, &id) };
+        let Some(key) = w.resolve(&id) else {
+            return not_found(path, &id);
+        };
+        let Some(sb) = w.sandboxes.get_mut(&key) else {
+            return not_found(path, &id);
+        };
         if sb.is_transitional() {
             return api_error(409, path, BUSY);
         }
@@ -403,8 +439,12 @@ pub async fn start(State(s): St, uri: Uri, Path(id): Path<String>) -> Response {
     let path = uri.path();
     let mut w = s.world();
     w.count("start");
-    let Some(key) = w.resolve(&id) else { return not_found(path, &id) };
-    let Some(sb) = w.sandboxes.get_mut(&key) else { return not_found(path, &id) };
+    let Some(key) = w.resolve(&id) else {
+        return not_found(path, &id);
+    };
+    let Some(sb) = w.sandboxes.get_mut(&key) else {
+        return not_found(path, &id);
+    };
     if sb.is_transitional() {
         return api_error(409, path, BUSY);
     }
@@ -438,8 +478,12 @@ pub async fn stop(State(s): St, uri: Uri, Path(id): Path<String>) -> Response {
     let path = uri.path();
     let mut w = s.world();
     w.count("stop");
-    let Some(key) = w.resolve(&id) else { return not_found(path, &id) };
-    let Some(sb) = w.sandboxes.get_mut(&key) else { return not_found(path, &id) };
+    let Some(key) = w.resolve(&id) else {
+        return not_found(path, &id);
+    };
+    let Some(sb) = w.sandboxes.get_mut(&key) else {
+        return not_found(path, &id);
+    };
     if sb.is_transitional() {
         return api_error(409, path, BUSY);
     }
@@ -462,8 +506,12 @@ pub async fn pause(State(s): St, uri: Uri, Path(id): Path<String>) -> Response {
     let mut w = s.world();
     w.count("pause");
     let rollback = w.rollback_next_pause;
-    let Some(key) = w.resolve(&id) else { return not_found(path, &id) };
-    let Some(sb) = w.sandboxes.get_mut(&key) else { return not_found(path, &id) };
+    let Some(key) = w.resolve(&id) else {
+        return not_found(path, &id);
+    };
+    let Some(sb) = w.sandboxes.get_mut(&key) else {
+        return not_found(path, &id);
+    };
     // Guess: the class check comes before the state check.
     if !class_can_pause(&sb.class) {
         return api_error(422, path, "Pausing is not supported for this sandbox");
@@ -502,8 +550,12 @@ pub async fn labels(State(s): St, uri: Uri, Path(id): Path<String>, body: Bytes)
         Err(m) => return api_error(400, path, &m),
     };
     let mut w = s.world();
-    let Some(key) = w.resolve(&id) else { return not_found(path, &id) };
-    let Some(sb) = w.sandboxes.get_mut(&key) else { return not_found(path, &id) };
+    let Some(key) = w.resolve(&id) else {
+        return not_found(path, &id);
+    };
+    let Some(sb) = w.sandboxes.get_mut(&key) else {
+        return not_found(path, &id);
+    };
     sb.labels = labels.clone();
     sb.touch();
     Json(json!({ "labels": labels })).into_response()
@@ -522,8 +574,12 @@ fn set_timer(s: &Shared, path: &str, id: &str, minutes: &str, which: Timer) -> R
         return api_error(400, path, "interval must be a number");
     };
     let mut w = s.world();
-    let Some(key) = w.resolve(id) else { return not_found(path, id) };
-    let Some(sb) = w.sandboxes.get_mut(&key) else { return not_found(path, id) };
+    let Some(key) = w.resolve(id) else {
+        return not_found(path, id);
+    };
+    let Some(sb) = w.sandboxes.get_mut(&key) else {
+        return not_found(path, id);
+    };
     match which {
         Timer::Stop => sb.auto_stop = minutes,
         Timer::Pause => {
@@ -559,7 +615,9 @@ pub async fn autodelete(State(s): St, uri: Uri, Path((id, m)): Path<(String, Str
 
 pub async fn last_activity(State(s): St, uri: Uri, Path(id): Path<String>) -> Response {
     let mut w = s.world();
-    let Some(key) = w.resolve(&id) else { return not_found(uri.path(), &id) };
+    let Some(key) = w.resolve(&id) else {
+        return not_found(uri.path(), &id);
+    };
     if let Some(sb) = w.sandboxes.get_mut(&key) {
         sb.last_activity = Utc::now();
     }
@@ -613,7 +671,9 @@ pub async fn signed_preview_url(
         Some(_) => return api_error(400, path, "expiresInSeconds must be between 1 and 86400"),
     };
     let mut w = s.world();
-    let Some(sid) = w.resolve(&id) else { return not_found(path, &id) };
+    let Some(sid) = w.resolve(&id) else {
+        return not_found(path, &id);
+    };
     let token = uuid::Uuid::new_v4().simple().to_string();
     w.previews.insert(
         token.clone(),
@@ -637,14 +697,18 @@ pub async fn expire_signed_preview_url(
 ) -> Response {
     let path = uri.path();
     let mut w = s.world();
-    let Some(sid) = w.resolve(&id) else { return not_found(path, &id) };
+    let Some(sid) = w.resolve(&id) else {
+        return not_found(path, &id);
+    };
     let port = parse_port(&port);
     match w.previews.get_mut(&token) {
         Some(p) if p.sandbox_id == sid && Some(p.port) == port => p.revoked = true,
         // Guess: an unknown token is 404.
         _ => return api_error(404, path, "Signed preview URL not found"),
     }
-    StatusCode::from_u16(s.cfg.setter_status).unwrap_or(StatusCode::OK).into_response()
+    StatusCode::from_u16(s.cfg.setter_status)
+        .unwrap_or(StatusCode::OK)
+        .into_response()
 }
 
 pub async fn snapshot(State(s): St, uri: Uri, Path(id): Path<String>) -> Response {

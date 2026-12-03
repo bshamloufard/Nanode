@@ -173,7 +173,9 @@ pub struct FakeDaytona {
 
 impl std::fmt::Debug for FakeDaytona {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FakeDaytona").field("base", &self.shared.base.as_str()).finish_non_exhaustive()
+        f.debug_struct("FakeDaytona")
+            .field("base", &self.shared.base.as_str())
+            .finish_non_exhaustive()
     }
 }
 
@@ -188,9 +190,11 @@ impl FakeDaytona {
                 (None, r.clone())
             }
             None => {
-                let t = tokio::task::spawn_blocking(|| tempfile::Builder::new().prefix("fake-daytona-").tempdir())
-                    .await
-                    .map_err(std::io::Error::other)??;
+                let t = tokio::task::spawn_blocking(|| {
+                    tempfile::Builder::new().prefix("fake-daytona-").tempdir()
+                })
+                .await
+                .map_err(std::io::Error::other)??;
                 let p = t.path().to_path_buf();
                 (Some(t), p)
             }
@@ -296,7 +300,9 @@ impl FakeDaytona {
     /// Loses a sandbox: its processes die and it answers 404 from now on.
     pub fn lose(&self, id_or_name: &str) -> bool {
         let mut w = self.shared.world();
-        let Some(id) = w.resolve(id_or_name) else { return false };
+        let Some(id) = w.resolve(id_or_name) else {
+            return false;
+        };
         if let Some(mut sb) = w.sandboxes.remove(&id) {
             sb.kill_processes();
         }
@@ -330,8 +336,12 @@ impl FakeDaytona {
     /// effect on its processes.
     pub fn force_state(&self, id_or_name: &str, state: &str, recoverable: bool) -> bool {
         let mut w = self.shared.world();
-        let Some(id) = w.resolve(id_or_name) else { return false };
-        let Some(sb) = w.sandboxes.get_mut(&id) else { return false };
+        let Some(id) = w.resolve(id_or_name) else {
+            return false;
+        };
+        let Some(sb) = w.sandboxes.get_mut(&id) else {
+            return false;
+        };
         sb.transition = None;
         sb.state = state.to_owned();
         sb.recoverable = recoverable;
@@ -370,7 +380,15 @@ impl FakeDaytona {
             sessions: sb
                 .sessions
                 .iter()
-                .map(|(k, s)| (k.clone(), s.commands.iter().map(|c| (c.command.clone(), c.exit_code)).collect()))
+                .map(|(k, s)| {
+                    (
+                        k.clone(),
+                        s.commands
+                            .iter()
+                            .map(|c| (c.command.clone(), c.exit_code))
+                            .collect(),
+                    )
+                })
                 .collect(),
         })
     }
@@ -424,8 +442,14 @@ fn router(shared: Arc<Shared>) -> Router {
         .route("/api/sandbox/{id}/autodelete/{minutes}", post(api::autodelete))
         .route("/api/sandbox/{id}/last-activity", post(api::last_activity))
         .route("/api/sandbox/{id}/toolbox-proxy-url", get(api::toolbox_proxy_url))
-        .route("/api/sandbox/{id}/ports/{port}/preview-url", get(api::preview_url))
-        .route("/api/sandbox/{id}/ports/{port}/signed-preview-url", get(api::signed_preview_url))
+        .route(
+            "/api/sandbox/{id}/ports/{port}/preview-url",
+            get(api::preview_url),
+        )
+        .route(
+            "/api/sandbox/{id}/ports/{port}/signed-preview-url",
+            get(api::signed_preview_url),
+        )
         .route(
             "/api/sandbox/{id}/ports/{port}/signed-preview-url/{token}/expire",
             post(api::expire_signed_preview_url),
@@ -433,14 +457,26 @@ fn router(shared: Arc<Shared>) -> Router {
         .route("/api/snapshots/{id}", get(api::snapshot))
         .route("/api/snapshots/{id}/activate", post(api::activate_snapshot))
         .route("/toolbox/{sid}/process/execute", post(toolbox::execute))
-        .route("/toolbox/{sid}/process/session", get(toolbox::list_sessions).post(toolbox::create_session))
+        .route(
+            "/toolbox/{sid}/process/session",
+            get(toolbox::list_sessions).post(toolbox::create_session),
+        )
         .route(
             "/toolbox/{sid}/process/session/{session}",
             get(toolbox::get_session).delete(toolbox::delete_session),
         )
-        .route("/toolbox/{sid}/process/session/{session}/exec", post(toolbox::session_exec))
-        .route("/toolbox/{sid}/process/session/{session}/command/{cmd}", get(toolbox::get_command))
-        .route("/toolbox/{sid}/process/session/{session}/command/{cmd}/logs", get(toolbox::command_logs))
+        .route(
+            "/toolbox/{sid}/process/session/{session}/exec",
+            post(toolbox::session_exec),
+        )
+        .route(
+            "/toolbox/{sid}/process/session/{session}/command/{cmd}",
+            get(toolbox::get_command),
+        )
+        .route(
+            "/toolbox/{sid}/process/session/{session}/command/{cmd}/logs",
+            get(toolbox::command_logs),
+        )
         .route("/toolbox/{sid}/files/upload-v2", post(toolbox::upload))
         .route("/toolbox/{sid}/files/download", get(toolbox::download))
         .route("/toolbox/{sid}/files/info", get(toolbox::info))
@@ -451,6 +487,7 @@ fn router(shared: Arc<Shared>) -> Router {
     // Signed preview URLs carry their own credential: no bearer, no faults.
     let preview = Router::new()
         .route("/preview/{key}", any(preview::proxy_root))
+        .route("/preview/{key}/", any(preview::proxy_root))
         .route("/preview/{key}/{*rest}", any(preview::proxy));
     api.merge(preview)
         .fallback(|req: Request| async move { api_error(404, req.uri().path(), "Cannot find route") })

@@ -66,7 +66,10 @@ pub fn serve_listener(router: axum::Router, listener: TcpListener) -> std::io::R
         let shutdown = async move {
             let _ = rx.wait_for(|stop| *stop).await;
         };
-        if let Err(e) = axum::serve(listener, router).with_graceful_shutdown(shutdown).await {
+        if let Err(e) = axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown)
+            .await
+        {
             tracing::warn!(error = %e, "fake server stopped with an error");
         }
     });

@@ -167,7 +167,10 @@ impl Launch {
             ("USER".to_owned(), user.to_owned()),
             ("LOGNAME".to_owned(), user.to_owned()),
             ("LANG".to_owned(), "C.UTF-8".to_owned()),
-            ("NANODE_HOME".to_owned(), nanode_home(dir).to_string_lossy().into_owned()),
+            (
+                "NANODE_HOME".to_owned(),
+                nanode_home(dir).to_string_lossy().into_owned(),
+            ),
             (
                 "FAKE_DAYTONA_HOME_ROOT".to_owned(),
                 dir.join("home").to_string_lossy().into_owned(),
@@ -180,11 +183,17 @@ impl Launch {
     /// Spawns `sh -c command` in the sandbox's process group, with stdout
     /// and stderr going to the given files (which may be the same).
     pub fn spawn(&self, command: &str, stdout: &Path, stderr: &Path) -> std::io::Result<Child> {
-        let out = std::fs::OpenOptions::new().create(true).append(true).open(stdout)?;
+        let out = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(stdout)?;
         let err = if stderr == stdout {
             out.try_clone()?
         } else {
-            std::fs::OpenOptions::new().create(true).append(true).open(stderr)?
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(stderr)?
         };
         Command::new("sh")
             .arg("-c")
@@ -223,7 +232,10 @@ pub fn spawn_anchor(dir: &Path) -> std::io::Result<(Child, i32)> {
 /// An exit status as Daytona reports it: the code, or 128 + the signal.
 pub fn exit_code(status: std::process::ExitStatus) -> i32 {
     use std::os::unix::process::ExitStatusExt;
-    status.code().or_else(|| status.signal().map(|s| 128 + s)).unwrap_or(-1)
+    status
+        .code()
+        .or_else(|| status.signal().map(|s| 128 + s))
+        .unwrap_or(-1)
 }
 
 #[cfg(test)]
@@ -236,23 +248,45 @@ mod tests {
         let prefixes = vec!["/run/nanode".to_owned(), "/home".to_owned()];
         let daemon = Some(("/opt/nanode/bin/nanoded", Path::new("/build/nanoded")));
         assert_eq!(
-            map_command("/opt/nanode/bin/nanoded --boot-file /run/nanode/boot.json", dir, daemon, &prefixes),
+            map_command(
+                "/opt/nanode/bin/nanoded --boot-file /run/nanode/boot.json",
+                dir,
+                daemon,
+                &prefixes
+            ),
             "/build/nanoded --boot-file /tmp/sb/run/nanode/boot.json"
         );
         assert_eq!(
-            map_command("cat '/run/nanode/boot.json' x=/home/daytona", dir, daemon, &prefixes),
+            map_command(
+                "cat '/run/nanode/boot.json' x=/home/daytona",
+                dir,
+                daemon,
+                &prefixes
+            ),
             "cat '/tmp/sb/run/nanode/boot.json' x=/tmp/sb/home/daytona"
         );
         // Not whole paths: left alone.
-        assert_eq!(map_command("/run/nanodex /homes a/run/nanode", dir, daemon, &prefixes), "/run/nanodex /homes a/run/nanode");
-        assert_eq!(map_command("echo é /home", dir, None, &prefixes), "echo é /tmp/sb/home");
+        assert_eq!(
+            map_command("/run/nanodex /homes a/run/nanode", dir, daemon, &prefixes),
+            "/run/nanodex /homes a/run/nanode"
+        );
+        assert_eq!(
+            map_command("echo é /home", dir, None, &prefixes),
+            "echo é /tmp/sb/home"
+        );
     }
 
     #[test]
     fn file_paths_stay_inside() {
         let dir = Path::new("/tmp/sb");
-        assert_eq!(map_file_path(dir, "u", "/run/nanode/boot.json").unwrap(), dir.join("run/nanode/boot.json"));
-        assert_eq!(map_file_path(dir, "u", "a.txt").unwrap(), dir.join("home/u/a.txt"));
+        assert_eq!(
+            map_file_path(dir, "u", "/run/nanode/boot.json").unwrap(),
+            dir.join("run/nanode/boot.json")
+        );
+        assert_eq!(
+            map_file_path(dir, "u", "a.txt").unwrap(),
+            dir.join("home/u/a.txt")
+        );
         assert!(map_file_path(dir, "u", "/../etc/passwd").is_none());
         assert!(map_file_path(dir, "u", "").is_none());
     }

@@ -64,7 +64,14 @@ async fn forward(State(s): St, key: String, rest: String, req: Request) -> Respo
         Ok(b) => b,
         Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "body too large").into_response(),
     };
-    let resp = match s.proxy.request(method, &url).headers(headers).body(body).send().await {
+    let resp = match s
+        .proxy
+        .request(method, &url)
+        .headers(headers)
+        .body(body)
+        .send()
+        .await
+    {
         Ok(r) => r,
         Err(_) => return (StatusCode::BAD_GATEWAY, "nothing answers on that port").into_response(),
     };

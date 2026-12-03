@@ -180,7 +180,11 @@ impl Http {
                 });
             }
             Err(e) => {
-                tracing::debug!(timeout = e.is_timeout(), connect = e.is_connect(), "daytona request failed");
+                tracing::debug!(
+                    timeout = e.is_timeout(),
+                    connect = e.is_connect(),
+                    "daytona request failed"
+                );
                 return Err(Failure::local_transient(if e.is_timeout() {
                     "request timed out"
                 } else {
@@ -207,7 +211,11 @@ impl Http {
     }
 
     /// As `send`, parsing a JSON body.
-    pub async fn send_json<T: DeserializeOwned>(&self, rb: RequestBuilder, deadline: Instant) -> Result<T, Failure> {
+    pub async fn send_json<T: DeserializeOwned>(
+        &self,
+        rb: RequestBuilder,
+        deadline: Instant,
+    ) -> Result<T, Failure> {
         let body = self.send(rb, deadline).await?;
         parse_json(&body)
     }
@@ -254,23 +262,55 @@ mod tests {
             classify(409, "Sandbox state change in progress", ra),
             ProviderError::Transient { retry_after: None }
         );
-        assert_eq!(classify(429, "Rate limit exceeded", ra), ProviderError::Transient { retry_after: ra });
-        assert_eq!(classify(500, "x", None), ProviderError::Transient { retry_after: None });
-        assert_eq!(classify(502, "x", None), ProviderError::Transient { retry_after: None });
-        assert_eq!(classify(503, "x", ra), ProviderError::Transient { retry_after: ra });
-        assert_eq!(classify(404, "Sandbox not found", None), ProviderError::NotFound);
-        assert_eq!(classify(422, "Pausing is not supported", None), ProviderError::Unsupported);
         assert_eq!(
-            classify(400, "Total CPU limit exceeded. Maximum allowed: 10.\nUpgrade", None),
+            classify(429, "Rate limit exceeded", ra),
+            ProviderError::Transient { retry_after: ra }
+        );
+        assert_eq!(
+            classify(500, "x", None),
+            ProviderError::Transient { retry_after: None }
+        );
+        assert_eq!(
+            classify(502, "x", None),
+            ProviderError::Transient { retry_after: None }
+        );
+        assert_eq!(
+            classify(503, "x", ra),
+            ProviderError::Transient { retry_after: ra }
+        );
+        assert_eq!(classify(404, "Sandbox not found", None), ProviderError::NotFound);
+        assert_eq!(
+            classify(422, "Pausing is not supported", None),
+            ProviderError::Unsupported
+        );
+        assert_eq!(
+            classify(
+                400,
+                "Total CPU limit exceeded. Maximum allowed: 10.\nUpgrade",
+                None
+            ),
             ProviderError::Capacity
         );
-        assert_eq!(classify(400, "Total disk limit exceeded. Maximum allowed: 30GiB.", None), ProviderError::Capacity);
+        assert_eq!(
+            classify(400, "Total disk limit exceeded. Maximum allowed: 30GiB.", None),
+            ProviderError::Capacity
+        );
         assert!(matches!(
-            classify(400, "CPU request 8 exceeds maximum allowed per sandbox (4).", None),
+            classify(
+                400,
+                "CPU request 8 exceeds maximum allowed per sandbox (4).",
+                None
+            ),
             ProviderError::Fatal { .. }
         ));
-        assert!(matches!(classify(400, "Sandbox must be in started state", None), ProviderError::Fatal { .. }));
-        assert!(matches!(classify(401, "Unauthorized", None), ProviderError::Fatal { .. }));
+        assert!(matches!(
+            classify(400, "Sandbox must be in started state", None),
+            ProviderError::Fatal { .. }
+        ));
+        assert!(matches!(
+            classify(401, "Unauthorized", None),
+            ProviderError::Fatal { .. }
+        ));
         assert!(Failure::local_transient("x").to_error() == ProviderError::Transient { retry_after: None });
         assert!(is_inactive_snapshot_message("Snapshot nanode-old is inactive"));
         assert!(!is_inactive_snapshot_message("Snapshot nanode-old not found"));
@@ -279,9 +319,18 @@ mod tests {
     #[test]
     fn retry_after_takes_the_longest_header() {
         let mut h = HeaderMap::new();
-        h.insert(HeaderName::from_static("retry-after-sandbox-lifecycle"), HeaderValue::from_static("7"));
-        h.insert(HeaderName::from_static("retry-after-authenticated"), HeaderValue::from_static("2"));
-        h.insert(HeaderName::from_static("x-ratelimit-reset-authenticated"), HeaderValue::from_static("99"));
+        h.insert(
+            HeaderName::from_static("retry-after-sandbox-lifecycle"),
+            HeaderValue::from_static("7"),
+        );
+        h.insert(
+            HeaderName::from_static("retry-after-authenticated"),
+            HeaderValue::from_static("2"),
+        );
+        h.insert(
+            HeaderName::from_static("x-ratelimit-reset-authenticated"),
+            HeaderValue::from_static("99"),
+        );
         assert_eq!(retry_after(&h), Some(Duration::from_secs(7)));
         assert_eq!(retry_after(&HeaderMap::new()), None);
     }
@@ -297,7 +346,10 @@ mod tests {
     fn jitter_stays_within_bounds() {
         for _ in 0..100 {
             let j = jittered(Duration::from_millis(1000));
-            assert!(j >= Duration::from_millis(800) && j < Duration::from_millis(1201), "{j:?}");
+            assert!(
+                j >= Duration::from_millis(800) && j < Duration::from_millis(1201),
+                "{j:?}"
+            );
         }
     }
 }

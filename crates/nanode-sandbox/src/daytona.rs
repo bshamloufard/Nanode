@@ -65,7 +65,9 @@ pub struct DaytonaProvider {
 
 impl std::fmt::Debug for DaytonaProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DaytonaProvider").field("config", &self.config).finish_non_exhaustive()
+        f.debug_struct("DaytonaProvider")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
     }
 }
 
@@ -85,7 +87,9 @@ impl DaytonaProvider {
     pub fn new(config: DaytonaConfig) -> Result<Self, ProviderError> {
         config.validate()?;
         if config.api_url.cannot_be_a_base() {
-            return Err(ProviderError::fatal("DAYTONA_API_URL cannot be used as a base URL"));
+            return Err(ProviderError::fatal(
+                "DAYTONA_API_URL cannot be used as a base URL",
+            ));
         }
         let http = Http::new(
             config.api_key.clone(),
@@ -139,7 +143,11 @@ impl DaytonaProvider {
     async fn verify_snapshot(&self, image: &str, size: &str, name: &str) -> Result<(), ProviderError> {
         let deadline = Instant::now() + self.config.deadlines.request;
         let url = self.api(&["snapshots", name])?;
-        let snap: WireSnapshot = match self.http.send_json(self.http.request(Method::GET, url), deadline).await {
+        let snap: WireSnapshot = match self
+            .http
+            .send_json(self.http.request(Method::GET, url), deadline)
+            .await
+        {
             Ok(s) => s,
             Err(f) if matches!(f.code(), Some(404)) => {
                 return Err(ProviderError::fatal(format!("snapshot {name:?} does not exist")));
@@ -166,7 +174,12 @@ impl DaytonaProvider {
                 || snap.mem.is_some_and(|m| (m * 1024.0) as u32 != class.memory_mib)
                 || snap.disk.is_some_and(|d| d as u32 != class.disk_gib);
             if differs {
-                tracing::warn!(snapshot = name, image, size, "snapshot resources differ from the size class");
+                tracing::warn!(
+                    snapshot = name,
+                    image,
+                    size,
+                    "snapshot resources differ from the size class"
+                );
             }
         }
         tracing::info!(snapshot = name, image, size, "daytona snapshot verified");
@@ -176,7 +189,11 @@ impl DaytonaProvider {
     async fn activate_snapshot(&self, name: &str, deadline: Instant) -> Result<(), ProviderError> {
         tracing::info!(snapshot = name, "activating inactive daytona snapshot");
         let url = self.api(&["snapshots", name, "activate"])?;
-        match self.http.send(self.http.request(Method::POST, url), deadline).await {
+        match self
+            .http
+            .send(self.http.request(Method::POST, url), deadline)
+            .await
+        {
             Ok(_) => Ok(()),
             // Activated meanwhile by someone else.
             Err(f) if f.code() == Some(400) && f.message.to_ascii_lowercase().contains("already") => Ok(()),
@@ -220,7 +237,9 @@ impl DaytonaProvider {
             retry_after: None,
             message: e.to_string(),
         })?;
-        self.http.send_json(self.http.request(Method::GET, url), deadline).await
+        self.http
+            .send_json(self.http.request(Method::GET, url), deadline)
+            .await
     }
 
     /// Reads the sandbox, waiting through transient failures until the
@@ -258,7 +277,11 @@ impl DaytonaProvider {
     async fn post_action(&self, id: &str, action: &str, deadline: Instant) -> Result<Posted, ProviderError> {
         let url = self.api(&["sandbox", id, action])?;
         tracing::info!(sandbox = id, action, "daytona lifecycle call");
-        self.sort_posted(self.http.send_json(self.http.request(Method::POST, url), deadline).await)
+        self.sort_posted(
+            self.http
+                .send_json(self.http.request(Method::POST, url), deadline)
+                .await,
+        )
     }
 
     fn sort_posted(&self, result: Result<WireSandbox, Failure>) -> Result<Posted, ProviderError> {
@@ -283,11 +306,13 @@ impl DaytonaProvider {
                 "started" => return Ok(sb),
                 "error" | "build_failed" => return Err(sandbox_error(&sb)),
                 "destroying" => return Err(ProviderError::NotFound),
-                "stopped" | "paused" | "archived" if !asked_start => match self.post_action(id, "start", deadline).await? {
-                    Posted::Accepted(_) => asked_start = true,
-                    Posted::Wait(h) => hint = h,
-                    Posted::Reread => {}
-                },
+                "stopped" | "paused" | "archived" if !asked_start => {
+                    match self.post_action(id, "start", deadline).await? {
+                        Posted::Accepted(_) => asked_start = true,
+                        Posted::Wait(h) => hint = h,
+                        Posted::Reread => {}
+                    }
+                }
                 _ => {}
             }
             self.nap(deadline, hint).await?;
@@ -302,7 +327,12 @@ impl DaytonaProvider {
     /// Writes the boot file, then starts the daemon in the `nanode` session
     /// unless a daemon command there is still running. Returns whether it
     /// started one.
-    async fn ensure_daemon(&self, sb: &WireSandbox, boot: &BootFile, deadline: Instant) -> Result<bool, ProviderError> {
+    async fn ensure_daemon(
+        &self,
+        sb: &WireSandbox,
+        boot: &BootFile,
+        deadline: Instant,
+    ) -> Result<bool, ProviderError> {
         self.write_boot_file(sb, boot, deadline).await?;
         let command = self.daemon_command()?;
         let session_url = self.toolbox(sb, &["process", "session", DAEMON_SESSION])?;
@@ -312,11 +342,10 @@ impl DaytonaProvider {
             .await
         {
             Ok(session) => {
-                let alive = session
-                    .commands
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|c| c.command.contains(self.config.daemon_path.as_str()) && c.exit_code.is_none());
+                let alive =
+                    session.commands.unwrap_or_default().iter().any(|c| {
+                        c.command.contains(self.config.daemon_path.as_str()) && c.exit_code.is_none()
+                    });
                 if alive {
                     tracing::info!(sandbox = %sb.id, "daemon already running; boot file refreshed");
                     return Ok(false);
@@ -325,7 +354,11 @@ impl DaytonaProvider {
             Err(f) if f.code() == Some(404) => {
                 let url = self.toolbox(sb, &["process", "session"])?;
                 let body = serde_json::json!({ "sessionId": DAEMON_SESSION });
-                match self.http.send(self.http.request(Method::POST, url).json(&body), deadline).await {
+                match self
+                    .http
+                    .send(self.http.request(Method::POST, url).json(&body), deadline)
+                    .await
+                {
                     Ok(_) => {}
                     // Made meanwhile by a concurrent call.
                     Err(f) if f.code() == Some(409) => {}
@@ -354,7 +387,12 @@ impl DaytonaProvider {
     /// `POST /files/permissions`. Its directory is first narrowed to 0700
     /// and the agent user, so the file is never readable by another
     /// unprivileged user, even in that window.
-    async fn write_boot_file(&self, sb: &WireSandbox, boot: &BootFile, deadline: Instant) -> Result<(), ProviderError> {
+    async fn write_boot_file(
+        &self,
+        sb: &WireSandbox,
+        boot: &BootFile,
+        deadline: Instant,
+    ) -> Result<(), ProviderError> {
         let dir = BOOT_FILE_PATH
             .rsplit_once('/')
             .map(|(d, _)| d)
@@ -364,12 +402,16 @@ impl DaytonaProvider {
             Ok(()) => {}
             Err(f) if f.code() == Some(404) => {
                 let mut url = self.toolbox(sb, &["files", "folder"])?;
-                url.query_pairs_mut().append_pair("path", dir).append_pair("mode", "0700");
+                url.query_pairs_mut()
+                    .append_pair("path", dir)
+                    .append_pair("mode", "0700");
                 self.http
                     .send(self.http.request(Method::POST, url), deadline)
                     .await
                     .map_err(|f| f.to_error())?;
-                self.set_permissions(sb, dir, "0700", deadline).await.map_err(|f| f.to_error())?;
+                self.set_permissions(sb, dir, "0700", deadline)
+                    .await
+                    .map_err(|f| f.to_error())?;
             }
             Err(f) => return Err(f.to_error()),
         }
@@ -393,13 +435,24 @@ impl DaytonaProvider {
         Ok(())
     }
 
-    async fn set_permissions(&self, sb: &WireSandbox, path: &str, mode: &str, deadline: Instant) -> Result<(), Failure> {
-        let mut url = self.toolbox(sb, &["files", "permissions"]).map_err(local_failure)?;
+    async fn set_permissions(
+        &self,
+        sb: &WireSandbox,
+        path: &str,
+        mode: &str,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        let mut url = self
+            .toolbox(sb, &["files", "permissions"])
+            .map_err(local_failure)?;
         url.query_pairs_mut()
             .append_pair("path", path)
             .append_pair("owner", &self.config.agent_user)
             .append_pair("mode", mode);
-        self.http.send(self.http.request(Method::POST, url), deadline).await.map(|_| ())
+        self.http
+            .send(self.http.request(Method::POST, url), deadline)
+            .await
+            .map(|_| ())
     }
 
     /// The sandbox, which must be `started`: nothing here resumes one.
@@ -616,9 +669,11 @@ impl SandboxProvider for DaytonaProvider {
             if !is_transitional(sb.state()) {
                 let url = self.api(&["sandbox", id])?;
                 tracing::info!(sandbox = id, "daytona delete");
-                match self
-                    .sort_posted(self.http.send_json(self.http.request(Method::DELETE, url), deadline).await)
-                {
+                match self.sort_posted(
+                    self.http
+                        .send_json(self.http.request(Method::DELETE, url), deadline)
+                        .await,
+                ) {
                     Ok(Posted::Accepted(_)) => {}
                     Ok(Posted::Wait(h)) => hint = h,
                     // A sandbox with fork children cannot be deleted.
@@ -704,12 +759,18 @@ impl SandboxProvider for DaytonaProvider {
         let deadline = Instant::now() + http_timeout;
         let raw = match self
             .http
-            .send_with_timeout(self.http.request(Method::POST, url).json(&body), deadline, http_timeout)
+            .send_with_timeout(
+                self.http.request(Method::POST, url).json(&body),
+                deadline,
+                http_timeout,
+            )
             .await
         {
             Ok(raw) => raw,
             Err(f) if f.code() == Some(408) => {
-                return Err(ProviderError::fatal(format!("command timed out after {timeout_secs}s")));
+                return Err(ProviderError::fatal(format!(
+                    "command timed out after {timeout_secs}s"
+                )));
             }
             Err(f) => return Err(f.to_error()),
         };
@@ -724,24 +785,33 @@ impl SandboxProvider for DaytonaProvider {
         })
     }
 
-    async fn expose_port(&self, sandbox: &SandboxRef, port: u16, ttl: Duration) -> Result<ExposedPort, ProviderError> {
+    async fn expose_port(
+        &self,
+        sandbox: &SandboxRef,
+        port: u16,
+        ttl: Duration,
+    ) -> Result<ExposedPort, ProviderError> {
         let id = Self::check_ref(sandbox)?;
         // Rounded down so the URL never outlives the ttl.
         let secs = ttl.as_secs().min(MAX_PREVIEW_SECS);
         if secs == 0 {
-            return Err(ProviderError::fatal("an exposed port must live at least one second"));
+            return Err(ProviderError::fatal(
+                "an exposed port must live at least one second",
+            ));
         }
         let issued = Utc::now();
         let deadline = Instant::now() + self.config.deadlines.request;
         let port_s = port.to_string();
         let mut url = self.api(&["sandbox", id, "ports", &port_s, "signed-preview-url"])?;
-        url.query_pairs_mut().append_pair("expiresInSeconds", &secs.to_string());
+        url.query_pairs_mut()
+            .append_pair("expiresInSeconds", &secs.to_string());
         let preview: SignedPreview = self
             .http
             .send_json(self.http.request(Method::GET, url), deadline)
             .await
             .map_err(|f| f.to_error())?;
-        let url = Url::parse(&preview.url).map_err(|_| ProviderError::fatal("Daytona sent an invalid preview URL"))?;
+        let url = Url::parse(&preview.url)
+            .map_err(|_| ProviderError::fatal("Daytona sent an invalid preview URL"))?;
         let expires_at = issued + chrono::Duration::seconds(secs as i64);
         Ok(ExposedPort {
             url,
@@ -758,8 +828,20 @@ impl SandboxProvider for DaytonaProvider {
             .filter(|(p, t)| p.parse::<u16>().is_ok() && !t.is_empty())
             .ok_or_else(|| ProviderError::fatal("not a Daytona exposed-port handle"))?;
         let deadline = Instant::now() + self.config.deadlines.request;
-        let url = self.api(&["sandbox", id, "ports", port, "signed-preview-url", token, "expire"])?;
-        match self.http.send(self.http.request(Method::POST, url), deadline).await {
+        let url = self.api(&[
+            "sandbox",
+            id,
+            "ports",
+            port,
+            "signed-preview-url",
+            token,
+            "expire",
+        ])?;
+        match self
+            .http
+            .send(self.http.request(Method::POST, url), deadline)
+            .await
+        {
             Ok(_) => Ok(()),
             Err(f) => match f.to_error() {
                 // Gone already: the URL cannot answer either way.
@@ -810,7 +892,10 @@ mod tests {
     fn ids_cannot_escape_their_path_segment() {
         let base = Url::parse("https://app.daytona.io/api").unwrap();
         let url = join(&base, &["sandbox", "../snapshots/x?y=1#z"]).unwrap();
-        assert_eq!(url.as_str(), "https://app.daytona.io/api/sandbox/..%2Fsnapshots%2Fx%3Fy=1%23z");
+        assert_eq!(
+            url.as_str(),
+            "https://app.daytona.io/api/sandbox/..%2Fsnapshots%2Fx%3Fy=1%23z"
+        );
         let url = join(&Url::parse("http://h/toolbox/").unwrap(), &["id", "files"]).unwrap();
         assert_eq!(url.as_str(), "http://h/toolbox/id/files");
     }

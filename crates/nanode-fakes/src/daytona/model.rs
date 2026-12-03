@@ -316,7 +316,10 @@ impl World {
         if self.sandboxes.contains_key(id_or_name) {
             return Some(id_or_name.to_owned());
         }
-        self.sandboxes.values().find(|s| s.name == id_or_name).map(|s| s.id.clone())
+        self.sandboxes
+            .values()
+            .find(|s| s.name == id_or_name)
+            .map(|s| s.id.clone())
     }
 
     pub fn snapshot(&self, id_or_name: &str) -> Option<&Snapshot> {

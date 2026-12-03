@@ -31,7 +31,9 @@ struct Running {
 }
 
 fn query(raw: Option<&str>) -> BTreeMap<String, String> {
-    url::form_urlencoded::parse(raw.unwrap_or("").as_bytes()).into_owned().collect()
+    url::form_urlencoded::parse(raw.unwrap_or("").as_bytes())
+        .into_owned()
+        .collect()
 }
 
 fn running(s: &Shared, sid: &str, path: &str, method: &str) -> Result<Running, Response> {
@@ -54,7 +56,12 @@ fn running(s: &Shared, sid: &str, path: &str, method: &str) -> Result<Running, R
             user: sb.user.clone(),
             pgid,
         }),
-        _ => Err(toolbox_error(502, path, method, "sandbox has no machine behind it")),
+        _ => Err(toolbox_error(
+            502,
+            path,
+            method,
+            "sandbox has no machine behind it",
+        )),
     }
 }
 
@@ -70,7 +77,11 @@ impl Running {
     }
 
     fn map_command(&self, s: &Shared, command: &str) -> String {
-        let daemon = s.cfg.daemon_bin.as_deref().map(|b| (s.cfg.daemon_path.as_str(), b));
+        let daemon = s
+            .cfg
+            .daemon_bin
+            .as_deref()
+            .map(|b| (s.cfg.daemon_path.as_str(), b));
         procs::map_command(command, &self.dir, daemon, &s.cfg.mapped_prefixes)
     }
 
@@ -202,19 +213,28 @@ pub async fn get_session(State(s): St, uri: Uri, Path((sid, session)): Path<(Str
     }
 }
 
-pub async fn delete_session(State(s): St, uri: Uri, Path((sid, session)): Path<(String, String)>) -> Response {
+pub async fn delete_session(
+    State(s): St,
+    uri: Uri,
+    Path((sid, session)): Path<(String, String)>,
+) -> Response {
     let path = uri.path();
     let rb = match running(&s, &sid, path, "DELETE") {
         Ok(r) => r,
         Err(e) => return e,
     };
     let mut w = s.world();
-    let Some(sess) = w.sandboxes.get_mut(&rb.id).and_then(|sb| sb.sessions.remove(&session)) else {
+    let Some(sess) = w
+        .sandboxes
+        .get_mut(&rb.id)
+        .and_then(|sb| sb.sessions.remove(&session))
+    else {
         return toolbox_error(404, path, "DELETE", "session not found");
     };
     for c in sess.commands.iter().filter(|c| c.exit_code.is_none()) {
         if let Some(pid) = c.pid.and_then(|p| i32::try_from(p).ok()) {
-            let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGKILL);
+            let _ =
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGKILL);
         }
     }
     StatusCode::NO_CONTENT.into_response()
@@ -269,7 +289,11 @@ pub async fn session_exec(
     let mut child = {
         let mut w = s.world();
         w.count("session_exec");
-        let Some(sess) = w.sandboxes.get_mut(&rb.id).and_then(|sb| sb.sessions.get_mut(&session)) else {
+        let Some(sess) = w
+            .sandboxes
+            .get_mut(&rb.id)
+            .and_then(|sb| sb.sessions.get_mut(&session))
+        else {
             return toolbox_error(404, path, "POST", "session not found");
         };
         let child = match launch.spawn(&command, &stdout, &stderr) {
@@ -338,7 +362,9 @@ pub async fn get_command(
         Err(e) => return e,
     };
     match find_command(&s, &rb, &session, &cmd) {
-        Some((command, exit, _, _)) => Json(json!({ "id": cmd, "command": command, "exitCode": exit })).into_response(),
+        Some((command, exit, _, _)) => {
+            Json(json!({ "id": cmd, "command": command, "exitCode": exit })).into_response()
+        }
         None => toolbox_error(404, path, "GET", "command not found"),
     }
 }
@@ -361,7 +387,12 @@ pub async fn command_logs(
     Json(json!({ "output": format!("{out}{err}"), "stdout": out, "stderr": err })).into_response()
 }
 
-fn file_path(rb: &Running, q: &BTreeMap<String, String>, path: &str, method: &str) -> Result<(String, PathBuf), Response> {
+fn file_path(
+    rb: &Running,
+    q: &BTreeMap<String, String>,
+    path: &str,
+    method: &str,
+) -> Result<(String, PathBuf), Response> {
     let Some(p) = q.get("path") else {
         return Err(toolbox_error(400, path, method, "path is required"));
     };
@@ -371,7 +402,12 @@ fn file_path(rb: &Running, q: &BTreeMap<String, String>, path: &str, method: &st
     }
 }
 
-pub async fn upload(State(s): St, Path(sid): Path<String>, RawQuery(raw): RawQuery, req: Request) -> Response {
+pub async fn upload(
+    State(s): St,
+    Path(sid): Path<String>,
+    RawQuery(raw): RawQuery,
+    req: Request,
+) -> Response {
     let path = req.uri().path().to_owned();
     let rb = match running(&s, &sid, &path, "POST") {
         Ok(r) => r,
@@ -415,12 +451,20 @@ pub async fn upload(State(s): St, Path(sid): Path<String>, RawQuery(raw): RawQue
     if let Some(parent) = host.parent()
         && let Err(e) = tokio::fs::create_dir_all(parent).await
     {
-        return toolbox_error(400, &path, "POST", &format!("cannot create parent directory: {e}"));
+        return toolbox_error(
+            400,
+            &path,
+            "POST",
+            &format!("cannot create parent directory: {e}"),
+        );
     }
     if let Err(e) = tokio::fs::write(&host, &data).await {
         return toolbox_error(400, &path, "POST", &format!("cannot write file: {e}"));
     }
-    let name = host.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = host
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     Json(json!({ "name": name, "path": shown, "type": "file" })).into_response()
 }
 
@@ -455,7 +499,9 @@ pub async fn info(State(s): St, uri: Uri, Path(sid): Path<String>, RawQuery(raw)
     };
     let owner = {
         let w = s.world();
-        w.sandboxes.get(&rb.id).and_then(|sb| sb.owners.get(&host).cloned())
+        w.sandboxes
+            .get(&rb.id)
+            .and_then(|sb| sb.owners.get(&host).cloned())
     }
     .unwrap_or_else(|| rb.user.clone());
     let perm = meta.permissions().mode() & 0o7777;
@@ -470,7 +516,9 @@ pub async fn info(State(s): St, uri: Uri, Path(sid): Path<String>, RawQuery(raw)
 }
 
 fn parse_mode(m: &str) -> Option<u32> {
-    u32::from_str_radix(m.trim_start_matches("0o"), 8).ok().filter(|m| *m <= 0o7777)
+    u32::from_str_radix(m.trim_start_matches("0o"), 8)
+        .ok()
+        .filter(|m| *m <= 0o7777)
 }
 
 pub async fn folder(State(s): St, uri: Uri, Path(sid): Path<String>, RawQuery(raw): RawQuery) -> Response {
@@ -496,7 +544,12 @@ pub async fn folder(State(s): St, uri: Uri, Path(sid): Path<String>, RawQuery(ra
     StatusCode::CREATED.into_response()
 }
 
-pub async fn permissions(State(s): St, uri: Uri, Path(sid): Path<String>, RawQuery(raw): RawQuery) -> Response {
+pub async fn permissions(
+    State(s): St,
+    uri: Uri,
+    Path(sid): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
     let path = uri.path();
     let rb = match running(&s, &sid, path, "POST") {
         Ok(r) => r,
