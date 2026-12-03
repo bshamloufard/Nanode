@@ -6,6 +6,11 @@
 //! `{"ok": true, "result": {...}}` or
 //! `{"ok": false, "error": {"code": "...", "message": "..."}}`.
 //!
+//! `bash.run` (`command`, `timeout_secs?`) is the one method answered with
+//! more than one line, by the terminals (`term/agent.rs`): `{"delta": "…"}`
+//! lines, then the response. Closing the connection before the last line
+//! aborts the command.
+//!
 //! Methods (answered by the daemon's core):
 //!
 //! | `method` | `params` | `result` |
@@ -27,6 +32,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::term::{self, Terminals};
 use crate::users::Runner;
 
 /// The longest request line accepted.
@@ -56,7 +62,12 @@ pub fn path(home: &Path) -> PathBuf {
 
 /// Starts serving the socket: mode 0600, owned by the user the agent's
 /// processes run as.
-pub fn serve(home: &Path, runner: &Runner, to_core: mpsc::UnboundedSender<Incoming>) -> anyhow::Result<()> {
+pub fn serve(
+    home: &Path,
+    runner: &Runner,
+    to_core: mpsc::UnboundedSender<Incoming>,
+    terms: Terminals,
+) -> anyhow::Result<()> {
     let path = path(home);
     match std::fs::remove_file(&path) {
         Ok(()) => {}
@@ -71,8 +82,9 @@ pub fn serve(home: &Path, runner: &Runner, to_core: mpsc::UnboundedSender<Incomi
             match listener.accept().await {
                 Ok((stream, _)) => {
                     let to_core = to_core.clone();
+                    let terms = terms.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = serve_one(stream, to_core).await {
+                        if let Err(e) = serve_one(stream, to_core, terms).await {
                             tracing::debug!(error = %e, "a local socket connection failed");
                         }
                     });
@@ -87,13 +99,19 @@ pub fn serve(home: &Path, runner: &Runner, to_core: mpsc::UnboundedSender<Incomi
     Ok(())
 }
 
-async fn serve_one(stream: UnixStream, to_core: mpsc::UnboundedSender<Incoming>) -> std::io::Result<()> {
+async fn serve_one(
+    stream: UnixStream,
+    to_core: mpsc::UnboundedSender<Incoming>,
+    terms: Terminals,
+) -> std::io::Result<()> {
     let (read, mut write) = stream.into_split();
     let mut line = String::new();
-    BufReader::new(read.take(MAX_REQUEST))
-        .read_line(&mut line)
-        .await?;
+    let mut read = BufReader::new(read.take(MAX_REQUEST));
+    read.read_line(&mut line).await?;
     let reply = match serde_json::from_str::<LocalRequest>(line.trim()) {
+        Ok(request) if request.method == term::BASH_RUN => {
+            return term::serve_bash_run(&terms, request.params, read, write).await;
+        }
         Ok(request) => {
             let (tx, rx) = oneshot::channel();
             if to_core.send(Incoming { request, reply: tx }).is_err() {

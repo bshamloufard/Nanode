@@ -36,9 +36,10 @@ pub struct Settings {
     pub test: TestLimits,
 }
 
-/// `NANODE_TEST_OUTBOX_MAX_EVENTS` and `NANODE_TEST_OFFLINE_ABORT_MS`: for
-/// tests only, so that a full outbox and the offline abort can be reached
-/// in seconds. Unset in every real sandbox.
+/// `NANODE_TEST_OUTBOX_MAX_EVENTS`, `NANODE_TEST_OFFLINE_ABORT_MS`,
+/// `NANODE_TEST_STATUS_MS` and `NANODE_TEST_TERM_BUSY_MS`: for tests only,
+/// so that a full outbox, the offline abort, the next `status` and a busy
+/// `agent` terminal can be reached in seconds. Unset in every real sandbox.
 #[derive(Clone, Debug, Default)]
 pub struct TestLimits {
     /// The most events the outbox holds (10,000 otherwise).
@@ -46,6 +47,11 @@ pub struct TestLimits {
     /// How long without the control plane before the run is aborted (90
     /// seconds otherwise).
     pub offline_abort_ms: Option<u64>,
+    /// How often `status` is sent at least (30 seconds otherwise).
+    pub status_ms: Option<u64>,
+    /// How long the agent's command waits for a program the user runs in
+    /// the `agent` terminal (10 seconds otherwise).
+    pub term_busy_ms: Option<u64>,
 }
 
 impl Settings {

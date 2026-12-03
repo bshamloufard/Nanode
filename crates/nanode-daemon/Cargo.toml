@@ -26,6 +26,7 @@ hex.workspace = true
 http.workspace = true
 nanode-proto = { path = "../nanode-proto" }
 nix = { workspace = true, features = ["user"] }
+pty-process.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 rustls.workspace = true

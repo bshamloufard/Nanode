@@ -3,11 +3,11 @@
 //! `status`), and the reading of incoming frames.
 
 use chrono::{DateTime, Utc};
-use nanode_proto::DesktopInfo;
 use nanode_proto::daemon::{
     Capability, ControlToDaemon, DaemonToControl, HarnessInfo, HarnessStatus, Hello, StartKind, Status,
     Welcome,
 };
+use nanode_proto::{DesktopInfo, TerminalInfo};
 use uuid::Uuid;
 
 /// Protocol version spoken here.
@@ -55,12 +55,13 @@ pub fn status(
     harness: HarnessStatus,
     dirty: bool,
     desktop: DesktopInfo,
+    terminals: Vec<TerminalInfo>,
 ) -> DaemonToControl {
     DaemonToControl::Status(Status {
         turn_id,
         last_input_seq,
         last_activity_at,
-        terminals: Vec::new(),
+        terminals,
         desktop,
         dirty,
         harness,
@@ -124,6 +125,13 @@ mod tests {
                 HarnessStatus::Running,
                 true,
                 desktop(true, ControlHolder::User),
+                vec![TerminalInfo {
+                    terminal_id: "u1".into(),
+                    title: "Terminal 1".into(),
+                    owner: nanode_proto::TerminalOwner::User,
+                    cols: 80,
+                    rows: 24,
+                }],
             ),
         ] {
             let text = serde_json::to_string(&msg).expect("json");
@@ -147,9 +155,11 @@ mod tests {
             HarnessStatus::Unavailable,
             false,
             desktop(false, ControlHolder::Agent),
+            Vec::new(),
         ))
         .expect("json");
         assert_eq!(v["dirty"], false);
+        assert_eq!(v["terminals"], serde_json::json!([]));
         assert_eq!(v["harness"], "unavailable");
         assert_eq!(
             v["desktop"],

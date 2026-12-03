@@ -105,7 +105,19 @@ enum Internal {
         request: (u64, u64),
         repair: bool,
     },
+    /// Phase 6 (terminals): a terminal opened or closed.
+    Terminal(crate::term::Report),
 }
+
+/// What the last `status` said, to send one on every change.
+type StatusState = (
+    Option<Uuid>,
+    i64,
+    HarnessStatus,
+    bool,
+    nanode_proto::DesktopInfo,
+    Vec<nanode_proto::TerminalInfo>,
+);
 
 /// A restore's result, with what of its manifest the core takes over.
 struct RestoreOutcome {
@@ -162,7 +174,9 @@ const GIT_USERNAME: &str = "x-nanode";
 /// The title Nanode's extension gives its approval dialogs.
 const APPROVAL_TITLE: &str = "nanode-approval";
 
-/// Starts the core. Returns where the connection sends its messages.
+/// Starts the core. Returns where the connection sends its messages, and
+/// the terminals, whose requests and frames the connection hands them
+/// directly.
 pub fn start(
     settings: Settings,
     users: Resolution,
@@ -171,7 +185,11 @@ pub fn start(
     stop: watch::Sender<bool>,
     target: watch::Sender<Target>,
     forwarder: std::net::SocketAddr,
-) -> (mpsc::UnboundedSender<Msg>, tokio::task::JoinHandle<()>) {
+) -> (
+    mpsc::UnboundedSender<Msg>,
+    tokio::task::JoinHandle<()>,
+    crate::term::Terminals,
+) {
     let (tx, rx) = mpsc::unbounded_channel();
     let (pi_tx, pi_rx) = mpsc::channel(PI_OUTPUT_QUEUE);
     let (local_tx, local_rx) = mpsc::unbounded_channel();
@@ -206,6 +224,32 @@ pub fn start(
     if let Some(ms) = settings.test.offline_abort_ms {
         timing.offline_abort = Duration::from_millis(ms);
     }
+    // ---- Phase 6: terminals -------------------------------------------
+    // Seat (phase 6, secrets): the user's secrets for new terminals. The
+    // secrets piece replaces this with its environment function.
+    let secrets: crate::term::EnvFn = std::sync::Arc::new(Vec::new);
+    let terms = crate::term::Terminals::new(
+        runner.clone(),
+        &settings.home,
+        settings.workspace.clone(),
+        secrets,
+        settings
+            .test
+            .term_busy_ms
+            .map_or(crate::term::BUSY_WAIT, Duration::from_millis),
+    );
+    let reports = internal_tx.clone();
+    terms.report_to(move |report| {
+        let _ = reports.send(Internal::Terminal(report));
+    });
+    if fatal {
+        // A shell would run as root, or past a firewall that is missing.
+        terms.refuse("the agent's processes cannot run safely on this machine; see the notice".to_owned());
+    }
+    if let Some(ms) = settings.test.status_ms {
+        timing.status = Duration::from_millis(ms);
+    }
+    // ---- end of phase 6 ------------------------------------------------
     let outbox = Outbox::with_limits(
         settings
             .test
@@ -240,6 +284,7 @@ pub fn start(
             open_run(target.subscribe()),
         ),
         desktop,
+        terms: terms.clone(),
         settings,
         runner,
         boot_id,
@@ -315,11 +360,18 @@ pub fn start(
         let message = format!("{message}; the harness is not started");
         core.notice(NoticeLevel::Error, codes::HARNESS_UNAVAILABLE, &message);
     }
-    if let Err(e) = socket::serve(&core.settings.home, &core.runner, core.local_tx.clone()) {
+    // Terminals start with the harness's directory and environment.
+    core.terms.set_base(core.launch().cwd, core.terminal_env());
+    if let Err(e) = socket::serve(
+        &core.settings.home,
+        &core.runner,
+        core.local_tx.clone(),
+        core.terms.clone(),
+    ) {
         tracing::error!(error = format!("{e:#}"), "cannot serve the local socket");
     }
     let handle = tokio::spawn(core.run(rx, pi_rx, local_rx, internal_rx, capsule_rx));
-    (tx, handle)
+    (tx, handle, terms)
 }
 
 /// An input the daemon holds and has not handed to Pi.
@@ -457,6 +509,8 @@ struct Core {
     desktop: crate::desktop::Desktop,
     /// The browser, pixel and recording tools (`tools.rs`).
     tools: crate::tools::Tools,
+    /// The terminals (phase 6; `term.rs`).
+    terms: crate::term::Terminals,
     boot_id: Uuid,
     timing: Timing,
     harness_version: String,
@@ -482,7 +536,7 @@ struct Core {
     outbox: Outbox,
     mark: InputMark,
     last_activity: chrono::DateTime<Utc>,
-    last_status: Option<(Option<Uuid>, i64, HarnessStatus, bool, nanode_proto::DesktopInfo)>,
+    last_status: Option<StatusState>,
     last_status_at: Instant,
 
     harness: HarnessStatus,
@@ -933,6 +987,7 @@ impl Core {
             self.harness.clone(),
             self.dirty(),
             self.desktop.info(),
+            self.terms.list(),
         );
         let due = self.last_status_at.elapsed() >= self.timing.status;
         if !force && !due && self.last_status.as_ref() == Some(&now_state) {
@@ -942,9 +997,15 @@ impl Core {
             // A tool call is executing: its silence is not inactivity.
             self.last_activity = Utc::now();
         }
+        // Output sent to a terminal's attach, and input from one, count.
+        if let Some(at) = self.terms.last_activity()
+            && at > self.last_activity
+        {
+            self.last_activity = at;
+        }
         self.last_status = Some(now_state.clone());
         self.last_status_at = Instant::now();
-        let (turn, mark, harness, dirty, desktop) = now_state;
+        let (turn, mark, harness, dirty, desktop, terminals) = now_state;
         self.send(messages::status(
             turn,
             mark,
@@ -952,6 +1013,7 @@ impl Core {
             harness,
             dirty,
             desktop,
+            terminals,
         ));
     }
 
@@ -1253,6 +1315,14 @@ impl Core {
         if let Some(term) = var("TERM") {
             env.push(("TERM".to_owned(), term));
         }
+        env
+    }
+
+    /// Phase 6: a terminal's environment, the harness's without Pi's own
+    /// variables (the secrets are added by the terminals).
+    fn terminal_env(&self) -> Vec<(String, String)> {
+        let mut env = self.launch().env;
+        env.retain(|(name, _)| !name.starts_with("PI_"));
         env
     }
 
@@ -2270,6 +2340,7 @@ impl Core {
         match internal {
             Internal::SetupDone { cwd, restored } => {
                 tracing::info!(cwd = %cwd.display(), "set-up done");
+                self.terms.set_base(cwd.clone(), self.terminal_env());
                 self.cwd = Some(cwd);
                 self.setup_done = true;
                 match restored {
@@ -2303,6 +2374,14 @@ impl Core {
             } => {
                 let key = self.new_key("tool");
                 self.add_request_until(key, *call, Purpose::Tool(reply), deadline);
+            }
+            Internal::Terminal(report) => {
+                // `status` follows from the run loop, which sees the change.
+                let data = match report {
+                    crate::term::Report::Opened(info) => EventData::TerminalOpened(info),
+                    crate::term::Report::Closed(closed) => EventData::TerminalClosed(closed),
+                };
+                self.emit(None, data);
             }
             Internal::Desktop(state) => {
                 tracing::info!(running = state.running, control = %state.control, reason = %state.reason, "desktop");
@@ -2688,16 +2767,18 @@ impl Core {
         // Nothing starts it again on the way out.
         self.desktop.hold();
         self.desktop.stop("shutdown").await;
+        // After the harness, so no command starts one again.
+        self.terms.shutdown().await;
     }
 }
 
-/// `hello.capabilities`: `desktop` when the desktop can run, and `record`
-/// when a recording can be made of it.
+/// `hello.capabilities`: `terminals` always, `desktop` when the desktop
+/// can run, and `record` when a recording can be made of it.
 fn capabilities(desktop: bool, record: bool) -> Vec<Capability> {
     match (desktop, record) {
-        (true, true) => vec![Capability::Desktop, Capability::Record],
-        (true, false) => vec![Capability::Desktop],
-        (false, _) => Vec::new(),
+        (true, true) => vec![Capability::Terminals, Capability::Desktop, Capability::Record],
+        (true, false) => vec![Capability::Terminals, Capability::Desktop],
+        (false, _) => vec![Capability::Terminals],
     }
 }
 
@@ -3117,10 +3198,13 @@ mod tests {
     fn hello_says_record_when_the_recorder_can_run() {
         assert_eq!(
             capabilities(true, true),
-            [Capability::Desktop, Capability::Record]
+            [Capability::Terminals, Capability::Desktop, Capability::Record]
         );
-        assert_eq!(capabilities(true, false), [Capability::Desktop]);
-        assert_eq!(capabilities(false, true), []);
+        assert_eq!(
+            capabilities(true, false),
+            [Capability::Terminals, Capability::Desktop]
+        );
+        assert_eq!(capabilities(false, true), [Capability::Terminals]);
     }
 
     /// The connection sends what is queued once it sees the stop, and then
@@ -3149,7 +3233,7 @@ mod tests {
         let (stop, mut stopped) = watch::channel(false);
         let (target, _target) = watch::channel(Target::default());
         let forwarder = "127.0.0.1:9".parse().expect("address");
-        let (core, _task) = {
+        let (core, _task, _terms) = {
             let _rt = rt.enter();
             start(
                 settings,
