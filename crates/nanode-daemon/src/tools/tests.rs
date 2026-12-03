@@ -119,6 +119,12 @@ const FORM_PAGE: &str = r#"<!doctype html>
 const SECOND_PAGE: &str = r#"<!doctype html>
 <html><head><title>Second</title></head><body><h1>Second page</h1></body></html>"#;
 
+/// Links and scripts that open new tabs.
+const TAB_PAGE: &str = r#"<!doctype html>
+<html><head><title>Tab test</title></head><body>
+<a href="/second?tab" target="_blank">Elsewhere</a>
+</body></html>"#;
+
 /// A red block the pixel test finds in a screenshot and clicks.
 const BLOCK_PAGE: &str = r#"<!doctype html>
 <html><head><title>Block</title><style>
@@ -146,6 +152,7 @@ async fn web_server() -> SocketAddr {
     let app = axum::Router::new()
         .route("/", page(FORM_PAGE))
         .route("/second", page(SECOND_PAGE))
+        .route("/tab", page(TAB_PAGE))
         .route("/block", page(BLOCK_PAGE))
         .route("/moving", page(MOVING_PAGE));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -728,6 +735,34 @@ async fn the_browser_acts_by_reference_and_refuses_what_it_should() {
     assert_eq!(after.code.as_str(), "stale_reference");
     let fifth = rig.text("browser.snapshot", json!({})).await;
     assert!(fifth.contains("Second page"), "{fifth}");
+
+    // A new tab or popup is closed, and the answer says where it was going.
+    rig.ok("browser.open", json!({ "url": format!("http://{site}/tab") }))
+        .await;
+    let tabs = rig.text("browser.snapshot", json!({})).await;
+    let elsewhere = reference(&tabs, "link \"Elsewhere\"");
+    let clicked = rig.text("browser.click", json!({ "ref": elsewhere })).await;
+    assert!(
+        clicked.contains("new tab") && clicked.contains(&format!("\"http://{site}/second?tab\"")),
+        "{clicked}"
+    );
+    assert_eq!(rig.tools.inner.browser.page_count().await, 1);
+    let popped = rig
+        .text(
+            "browser.eval",
+            json!({ "expression": "window.open('/second?popup', 'popup', 'width=300,height=200'); 1" }),
+        )
+        .await;
+    assert!(
+        popped.contains("new tab") && popped.contains(&format!("\"http://{site}/second?popup\"")),
+        "{popped}"
+    );
+    assert_eq!(rig.tools.inner.browser.page_count().await, 1);
+    let still = rig.text("browser.snapshot", json!({})).await;
+    assert!(
+        still.contains("Tab test") && !still.contains("new tab"),
+        "{still}"
+    );
 
     let shot = rig.ok("browser.screenshot", json!({})).await;
     let (_, w, h) = png_of(&shot);

@@ -10,10 +10,11 @@
 //! to take a new snapshot. A navigation makes every reference stale.
 //!
 //! What a page says is returned to the agent as data. The daemon acts on
-//! nothing in it; the only thing it does by itself is close the page's
+//! nothing in it; the only things it does by itself are close the page's
 //! dialogs (`alert`, `confirm`, `prompt` are dismissed, `beforeunload` is
-//! accepted), which would otherwise block every later command, and say so in
-//! the next answer.
+//! accepted), which would otherwise block every later command, and close
+//! any tab or popup but the agent's page, which the agent cannot see; the
+//! next answer says so, with the address the tab was opening.
 
 pub mod cdp;
 pub mod keys;
@@ -179,6 +180,26 @@ impl Browser {
         state.live().and_then(|r| r.pgid)
     }
 
+    /// How many pages (tabs and popups) the browser has.
+    #[cfg(test)]
+    pub async fn page_count(&self) -> usize {
+        let mut state = self.state.lock().await;
+        let Some(running) = state.live() else {
+            return 0;
+        };
+        let targets = running
+            .cdp
+            .call(None, "Target.getTargets", json!({}))
+            .await
+            .unwrap_or_default();
+        targets["targetInfos"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| t["type"] == "page")
+            .count()
+    }
+
     /// Refuses `browser_open` before the desktop is started for it when no
     /// browser is running and none is installed.
     pub async fn check_installed(&self) -> Result<(), ErrorInfo> {
@@ -255,6 +276,7 @@ impl Browser {
         {
             text.push_str("The page had not finished loading after 20 s. ");
         }
+        close_new_tabs(running).await;
         let (now, title) = page_location(running).await;
         text.push_str(&format!(
             "Opened {} (title {}). Take a browser_snapshot to see its elements.",
@@ -279,6 +301,7 @@ impl Browser {
             .cloned()
             .unwrap_or_default();
         let (url, title) = page_location(running).await;
+        close_new_tabs(running).await;
         let notes = running.take_notes();
         let first = state.next_ref;
         let out = outline::outline(&nodes, first, MAX_OUTLINE);
@@ -333,6 +356,7 @@ impl Browser {
             );
         }
         let navigated = settle(running, &mut events).await;
+        close_new_tabs(running).await;
         let notes = running.take_notes();
         if navigated {
             state.forget_references();
@@ -413,6 +437,7 @@ impl Browser {
             said.push_str(" Pressed Enter.");
         }
         let navigated = settle(running, &mut events).await;
+        close_new_tabs(running).await;
         let notes = running.take_notes();
         if navigated {
             state.forget_references();
@@ -429,6 +454,7 @@ impl Browser {
         let mut events = running.cdp.subscribe();
         press(running, &press_spec).await?;
         let navigated = settle(running, &mut events).await;
+        close_new_tabs(running).await;
         let notes = running.take_notes();
         let mut text = format!("Pressed {key}.");
         if navigated {
@@ -458,6 +484,7 @@ impl Browser {
             )
             .await
             .map_err(|e| error(code::BROWSER_ERROR, e))?;
+        close_new_tabs(running).await;
         let notes = running.take_notes();
         if let Some(exception) = result.get("exceptionDetails") {
             let what = exception
@@ -531,6 +558,7 @@ impl Browser {
             })?;
         let (w, h) = crate::screen::png_size(&png)
             .ok_or_else(|| error(code::BROWSER_ERROR, "the browser's screenshot is not a PNG"))?;
+        close_new_tabs(running).await;
         Ok((png, w, h, running.take_notes()))
     }
 
@@ -834,6 +862,67 @@ async fn attach_page(running: &mut Running) -> Result<(), String> {
     running.session = session;
     running.page = page;
     Ok(())
+}
+
+/// How long a new tab is given to name the address it is opening.
+const NEW_TAB_WAIT: Duration = Duration::from_millis(1000);
+
+/// Closes every page but the agent's (a link or script that opened a new
+/// tab or a popup), noting each with the address it was opening.
+async fn close_new_tabs(running: &Running) {
+    let others = || async {
+        let targets = running
+            .cdp
+            .call(None, "Target.getTargets", json!({}))
+            .await
+            .unwrap_or_default();
+        targets["targetInfos"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| t["type"] == "page" && t["targetId"].as_str() != Some(running.page.as_str()))
+            .filter_map(|t| {
+                let id = t["targetId"].as_str()?.to_owned();
+                Some((id, t["url"].as_str().unwrap_or("").to_owned()))
+            })
+            .collect::<Vec<_>>()
+    };
+    let unnamed =
+        |tabs: &[(String, String)]| tabs.iter().any(|(_, url)| url.is_empty() || url == "about:blank");
+    let mut tabs = others().await;
+    if tabs.is_empty() {
+        return;
+    }
+    // A tab opened by a script has no address until it starts loading.
+    let deadline = tokio::time::Instant::now() + NEW_TAB_WAIT;
+    while unnamed(&tabs) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tabs = others().await;
+    }
+    for (id, url) in tabs {
+        let _ = running
+            .cdp
+            .call(None, "Target.closeTarget", json!({ "targetId": id }))
+            .await;
+        let note = if url.is_empty() || url == "about:blank" {
+            "the page opened a new tab or window; it was closed.".to_owned()
+        } else {
+            format!(
+                "the page opened a new tab or window at {}; it was closed. Call browser_open with that address to \
+                 see it.",
+                outline::quoted(&url)
+            )
+        };
+        running
+            .notes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(note);
+    }
+    let _ = running
+        .cdp
+        .call(None, "Target.activateTarget", json!({ "targetId": running.page }))
+        .await;
 }
 
 /// Closes the page's dialogs as they open, noting what each said.
