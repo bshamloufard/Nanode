@@ -37,9 +37,17 @@ pub enum ApiError {
     /// The request did not get an answer.
     #[error("cannot reach the control plane: {0}")]
     Transport(String),
-    /// Anything else (no session, a body that does not parse).
+    /// Anything else (no session, a body that does not parse). Its text
+    /// holds the whole chain of causes, so it has no source of its own: a
+    /// source would print the chain a second time.
     #[error("{0:#}")]
-    Other(#[from] anyhow::Error),
+    Other(anyhow::Error),
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        Self::Other(e)
+    }
 }
 
 impl ApiError {
@@ -404,5 +412,33 @@ impl Api {
             .await
             .map_err(|e| ApiError::Transport(e.without_url().to_string()))?;
         Ok((bytes.to_vec(), mime))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Newcomer (11): an error from before the request, such as being
+    /// signed out, is said once where `main` prints it with its causes.
+    #[tokio::test]
+    async fn signed_out_is_said_once() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let url = url::Url::parse("http://127.0.0.1:1").expect("url");
+        let settings = crate::config::Settings::new(
+            url.clone(),
+            url,
+            "nanode-dummy-publishable".to_owned(),
+            dir.path().to_owned(),
+        );
+        let mut sessions =
+            crate::session::Sessions::load(&settings, reqwest::Client::new()).expect("sessions");
+        let error = sessions.access_token().await.unwrap_err();
+        let printed = format!("{:#}", anyhow::Error::from(ApiError::from(error)));
+        assert_eq!(printed, "not signed in: run `nanode login`");
+        // Causes are kept, each once.
+        let error = anyhow::anyhow!("the cause").context("what was being done");
+        let printed = format!("{:#}", anyhow::Error::from(ApiError::from(error)));
+        assert_eq!(printed, "what was being done: the cause");
     }
 }
