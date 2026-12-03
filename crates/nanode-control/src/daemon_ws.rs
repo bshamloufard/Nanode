@@ -5,7 +5,7 @@
 //! replaces the older (4409). Events are taken one at a time, in `n` order,
 //! and acknowledged after they commit; requests run beside them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,8 +23,10 @@ use nanode_proto::daemon::{
     DaemonCall, DaemonConfig, DaemonEvent, DaemonRequest, DaemonToControl, EventAck, HarnessStatus, Hello,
     Input, InputKind, PrOpenResult, Response, RestoreDone, Status, Tokens, Welcome, close,
 };
+use nanode_proto::daemon::{ControlCall, DaemonFrame, TermDetach, TermOpenResult};
 use nanode_proto::events::{DaemonEventVerdict, check_daemon_event};
 use nanode_proto::events::{PushDefaultBranchDetails, TriggerReceived, TriggerSource};
+use nanode_proto::frame::FrameKind;
 use nanode_proto::{ErrorCode, Event, EventData, PROTOCOL_VERSION, Secret};
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
@@ -32,7 +34,7 @@ use uuid::Uuid;
 
 use crate::capsule::{CapsuleError, CapsuleThread};
 use crate::core::Core;
-use crate::hub::{DaemonCmd, DaemonLink, next_id};
+use crate::hub::{ConnId, DaemonCmd, DaemonLink, next_id};
 use crate::seams::{GitHubError, NewPullRequest, RepoName};
 use crate::store::{
     Committed, DaemonAppend, LinkedArtifact, NewApproval, NewEvent, SessionCheck, StoreError, StoreResult,
@@ -219,6 +221,7 @@ async fn run(core: Core, mut socket: WebSocket, token: Option<Secret>) {
     }
     let (tx, rx) = mpsc::unbounded_channel();
     let conn = next_id();
+    let terminal_cmd = tx.clone();
     let mut session = Session {
         core: core.clone(),
         thread_id: thread.id,
@@ -246,6 +249,10 @@ async fn run(core: Core, mut socket: WebSocket, token: Option<Secret>) {
         harness_running: false,
         pending: HashMap::new(),
         next_request: 0,
+        conn,
+        attaching: HashMap::new(),
+        early: VecDeque::new(),
+        early_bytes: 0,
     };
     if let Some(old) = core.hub.register_daemon(
         thread.id,
@@ -257,11 +264,15 @@ async fn run(core: Core, mut socket: WebSocket, token: Option<Secret>) {
     ) {
         let _ = old.tx.send(DaemonCmd::Close(close::REPLACED));
     }
+    let terminal_input =
+        core.terminals
+            .daemon_connected(thread.id, thread.user_id, conn, claims.generation, terminal_cmd);
     tracing::info!(thread_id = %thread.id, generation = claims.generation, "daemon connected");
-    if let Err(Close(code, reason)) = session.serve(socket, &hello, rx).await {
+    if let Err(Close(code, reason)) = session.serve(socket, &hello, rx, terminal_input).await {
         tracing::info!(thread_id = %thread.id, code, reason, "daemon connection closed");
     }
     core.hub.unregister_daemon(thread.id, conn);
+    core.terminals.daemon_gone(thread.id, conn);
     // The 120 seconds of a lost daemon count from now.
     if let Err(e) = core.store.sandbox_seen(thread.id, claims.generation).await {
         tracing::debug!(error = %e, "recording last seen failed");
@@ -320,7 +331,18 @@ struct Session {
     /// Control-plane requests waiting for their `res`.
     pending: HashMap<u64, tokio::sync::oneshot::Sender<Response>>,
     next_request: u64,
+    /// This connection, for the terminal relay.
+    conn: ConnId,
+    /// `term.open` requests waiting for their `res`: the relay's opening
+    /// and who waits.
+    attaching: HashMap<u64, (u64, TermOpenReply)>,
+    /// Output for numbers with no route yet, held while an attach is being
+    /// answered (at most `terminals::EARLY_OUTPUT_BYTES`).
+    early: VecDeque<(u32, bytes::Bytes)>,
+    early_bytes: usize,
 }
+
+type TermOpenReply = tokio::sync::oneshot::Sender<Result<(), ErrorInfo>>;
 
 type Sink = futures_util::stream::SplitSink<WebSocket, Message>;
 
@@ -337,9 +359,12 @@ impl Session {
         socket: WebSocket,
         hello: &Hello,
         mut rx: mpsc::UnboundedReceiver<DaemonCmd>,
+        mut terminal_input: mpsc::Receiver<bytes::Bytes>,
     ) -> Result<(), Close> {
         let (mut sink, mut stream) = socket.split();
-        let result = self.serve_inner(&mut sink, &mut stream, hello, &mut rx).await;
+        let result = self
+            .serve_inner(&mut sink, &mut stream, hello, &mut rx, &mut terminal_input)
+            .await;
         let (code, reason) = match &result {
             Ok(()) => (1000, "bye"),
             Err(Close(code, reason)) => (*code, *reason),
@@ -361,6 +386,7 @@ impl Session {
         stream: &mut futures_util::stream::SplitStream<WebSocket>,
         hello: &Hello,
         rx: &mut mpsc::UnboundedReceiver<DaemonCmd>,
+        terminal_input: &mut mpsc::Receiver<bytes::Bytes>,
     ) -> Result<(), Close> {
         let welcome = self.welcome(hello).await?;
         send(sink, &ControlToDaemon::Welcome(welcome)).await?;
@@ -378,6 +404,8 @@ impl Session {
         let mut refresh =
             tokio::time::interval_at(tokio::time::Instant::now() + refresh_every, refresh_every);
         let mut last_pong = Instant::now();
+        // Closed when a newer connection of the thread took the relay's link.
+        let mut terminal_input_open = true;
         loop {
             tokio::select! {
                 () = self.core.shutdown.cancelled() => return Err(Close(1012, "restarting")),
@@ -385,9 +413,7 @@ impl Session {
                     let Some(Ok(frame)) = frame else { return Err(Close(1006, "gone")) };
                     match frame {
                         Message::Text(text) => self.on_text(sink, text.as_str(), &res_tx).await?,
-                        Message::Binary(_) => {
-                            // Seat (phase 2): terminal output frames.
-                        }
+                        Message::Binary(frame) => self.on_binary(frame),
                         Message::Pong(_) => last_pong = Instant::now(),
                         Message::Ping(_) => {}
                         Message::Close(_) => return Ok(()),
@@ -402,6 +428,13 @@ impl Session {
                         send(sink, &ControlToDaemon::Res(res)).await?;
                     }
                 }
+                frame = terminal_input.recv(), if terminal_input_open => match frame {
+                    Some(frame) => sink
+                        .send(Message::Binary(frame))
+                        .await
+                        .map_err(|_| Close(1006, "send failed"))?,
+                    None => terminal_input_open = false,
+                },
                 _ = ping.tick() => {
                     if last_pong.elapsed() > ping_every * 2 + Duration::from_secs(1) {
                         return Err(Close(1001, "missed pongs"));
@@ -743,6 +776,30 @@ impl Session {
                 self.pending.insert(id, reply);
                 send(sink, &ControlToDaemon::Req(ControlRequest { id, call })).await
             }
+            DaemonCmd::TermOpen { open, ticket, reply } => {
+                if self.attaching.len() >= crate::terminals::MAX_OPENS_IN_FLIGHT {
+                    // A daemon that leaves answers owed: forget those nobody
+                    // waits for any more (should one come, the attach stays
+                    // until the connection ends), and refuse past the cap.
+                    self.attaching.retain(|_, (_, r)| !r.is_closed());
+                    if self.attaching.len() >= crate::terminals::MAX_OPENS_IN_FLIGHT {
+                        let _ = reply.send(Err(ErrorInfo::new(
+                            ErrorCode::Unavailable,
+                            "Too many terminals are being opened.",
+                        )));
+                        return Ok(());
+                    }
+                }
+                self.next_request += 1;
+                let id = self.next_request;
+                self.attaching.insert(id, (ticket, reply));
+                let call = ControlCall::TermOpen(open);
+                send(sink, &ControlToDaemon::Req(ControlRequest { id, call })).await
+            }
+            DaemonCmd::Notify(call) => self.notify(sink, call).await,
+            DaemonCmd::SecretsChanged => {
+                send(sink, &ControlToDaemon::SecretsChanged(nanode_proto::Empty {})).await
+            }
             DaemonCmd::Abort(abort) => send(sink, &ControlToDaemon::Abort(abort)).await,
             DaemonCmd::Approval(r) => send(sink, &ControlToDaemon::ApprovalResolved(r)).await,
             DaemonCmd::Tokens(t) => send(sink, &ControlToDaemon::Token(t)).await,
@@ -804,6 +861,9 @@ impl Session {
                 Ok(())
             }
             DaemonToControl::Res(res) => {
+                if let Some((ticket, reply)) = self.attaching.remove(&res.id) {
+                    return self.on_attach_answer(sink, res, ticket, reply).await;
+                }
                 // Answers to the control plane's own requests; one nobody
                 // waits for any more is dropped.
                 if let Some(reply) = self.pending.remove(&res.id) {
@@ -901,6 +961,10 @@ impl Session {
                 running: d.running,
                 control: d.control.clone(),
             }),
+            _ => None,
+        };
+        let terminal_closed = match &data {
+            EventData::TerminalClosed(t) => Some((t.terminal_id.clone(), t.exit_code)),
             _ => None,
         };
         if completes && let Some(turn) = turn_id {
@@ -1004,6 +1068,12 @@ impl Session {
         match outcome {
             Verdict::Ack(seq) => {
                 self.acked = n;
+                // Its channels end with the exit code.
+                if let Some((terminal_id, exit_code)) = terminal_closed {
+                    self.core
+                        .terminals
+                        .terminal_closed(self.thread_id, self.conn, &terminal_id, exit_code);
+                }
                 // The desktop's state as the event reports it, for
                 // `caught_up`; a stopped desktop's live views are revoked.
                 if let (Some(desktop), Some(_)) = (desktop, seq) {
@@ -1018,6 +1088,132 @@ impl Session {
             Verdict::Reject => Err(Close(close::PROTOCOL_VIOLATION, "event not allowed")),
             Verdict::Gone => Err(Close(close::NOT_RUNNING, "no such thread")),
             Verdict::Stale => Err(Close(close::STALE_GENERATION, "stale generation")),
+        }
+    }
+
+    /// Send a control-plane request whose answer nobody waits for.
+    async fn notify(&mut self, sink: &mut Sink, call: ControlCall) -> Result<(), Close> {
+        self.next_request += 1;
+        let id = self.next_request;
+        send(sink, &ControlToDaemon::Req(ControlRequest { id, call })).await
+    }
+
+    /// A terminal output frame: relayed to its channel without reading
+    /// its bytes. Anything else is dropped.
+    fn on_binary(&mut self, frame: bytes::Bytes) {
+        match crate::terminals::daemon_header(&frame) {
+            Some((kind, number)) if kind == FrameKind::Output as u8 => {
+                self.route_output(number, frame.slice(DaemonFrame::HEADER_LEN..));
+            }
+            _ => self.core.terminals.count_dropped(),
+        }
+    }
+
+    /// Some `term.open` is being answered for someone still waiting.
+    fn awaiting_attach(&self) -> bool {
+        self.attaching.values().any(|(_, reply)| !reply.is_closed())
+    }
+
+    fn route_output(&mut self, number: u32, data: bytes::Bytes) {
+        let relay = &self.core.terminals;
+        match relay.output(self.thread_id, self.conn, number, &data) {
+            crate::terminals::Output::Sent { touch } => {
+                if let Some(user_id) = touch {
+                    let (core, thread_id) = (self.core.clone(), self.thread_id);
+                    tokio::spawn(async move {
+                        if let Err(e) = core.store.touch_used(user_id, thread_id).await {
+                            tracing::debug!(%thread_id, error = %e, "recording terminal use failed");
+                        }
+                    });
+                }
+            }
+            crate::terminals::Output::NoRoute
+                if self.awaiting_attach()
+                    && self.early_bytes + data.len() <= crate::terminals::EARLY_OUTPUT_BYTES =>
+            {
+                // Possibly an attach's scrollback sent before its answer.
+                self.early_bytes += data.len();
+                self.early.push_back((number, data));
+            }
+            crate::terminals::Output::NoRoute => relay.count_dropped(),
+        }
+    }
+
+    /// The daemon's answer to a client's `term.open`: the relay gives the
+    /// attach a channel and queues `term.attached` before any output for
+    /// it; an attach nobody can take is detached at once.
+    async fn on_attach_answer(
+        &mut self,
+        sink: &mut Sink,
+        res: Response,
+        ticket: u64,
+        reply: TermOpenReply,
+    ) -> Result<(), Close> {
+        let outcome = if res.ok {
+            match res.result_as::<TermOpenResult>() {
+                Ok(result) => match self
+                    .core
+                    .terminals
+                    .attached(ticket, self.thread_id, self.conn, &result)
+                {
+                    Ok(_) => {
+                        let held = std::mem::take(&mut self.early);
+                        self.early_bytes = 0;
+                        for (number, data) in held {
+                            if number == result.number {
+                                self.route_output(number, data);
+                            } else {
+                                self.early_bytes += data.len();
+                                self.early.push_back((number, data));
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(orphan) => {
+                        tracing::debug!(thread_id = %self.thread_id, ?orphan, "attach not taken; detaching");
+                        if orphan != crate::terminals::Orphan::NumberInUse {
+                            let call = ControlCall::TermDetach(TermDetach {
+                                number: result.number,
+                            });
+                            self.notify(sink, call).await?;
+                        }
+                        if orphan == crate::terminals::Orphan::StaleConnection {
+                            // As if this connection had ended unanswered: a
+                            // named terminal is asked of the newer one.
+                            drop(reply);
+                            self.drop_early_unless_awaiting();
+                            return Ok(());
+                        }
+                        Err(ErrorInfo::new(
+                            ErrorCode::Unavailable,
+                            "The attach was not taken.",
+                        ))
+                    }
+                },
+                Err(_) => {
+                    tracing::warn!(thread_id = %self.thread_id, "malformed term.open result");
+                    self.core.terminals.give_up(ticket);
+                    Err(ErrorInfo::new(ErrorCode::Unavailable, "Malformed answer."))
+                }
+            }
+        } else {
+            self.core.terminals.give_up(ticket);
+            Err(res
+                .error
+                .unwrap_or_else(|| ErrorInfo::new(ErrorCode::Internal, "No error given.")))
+        };
+        let _ = reply.send(outcome);
+        self.drop_early_unless_awaiting();
+        Ok(())
+    }
+
+    /// Output held for an attach is dropped once no attach is awaited.
+    fn drop_early_unless_awaiting(&mut self) {
+        if !self.awaiting_attach() {
+            for _ in self.early.drain(..) {
+                self.core.terminals.count_dropped();
+            }
+            self.early_bytes = 0;
         }
     }
 
@@ -1157,6 +1353,17 @@ impl RequestCtx {
                 ErrorInfo::new(ErrorCode::InvalidRequest, "key must be 1 to 64 ASCII characters."),
             );
         }
+        // Answered afresh every time and never stored: its result holds
+        // the secrets' values.
+        if matches!(req.call, DaemonCall::SecretsList(_)) {
+            return match crate::secrets::for_daemon(&self.core, self.user_id).await {
+                Ok(list) => Response::success(id, &list).unwrap_or_else(|_| internal(id)),
+                Err(e) => {
+                    tracing::warn!(thread_id = %self.thread_id, error = %e, "secrets.list failed");
+                    internal(id)
+                }
+            };
+        }
         let guard = key_lock(self.thread_id, &req.key);
         guard.acquire().await;
         match self.core.store.stored_request(self.thread_id, &req.key).await {
@@ -1189,7 +1396,6 @@ impl RequestCtx {
             DaemonCall::CapsuleCommit(c) => self.capsule_commit(&req.key, c).await,
             DaemonCall::ArtifactBegin(b) => self.artifact_begin(&req.key, b).await,
             DaemonCall::ArtifactCommit(c) => self.artifact_commit(&req.key, c).await,
-            // Seat (phase 6): secrets.
             _ => {
                 return Response::failure(
                     id,

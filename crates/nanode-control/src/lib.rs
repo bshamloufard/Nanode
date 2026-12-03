@@ -20,6 +20,7 @@ pub mod core;
 pub mod daemon_ws;
 pub mod desktop;
 pub mod error;
+pub mod files;
 pub mod hub;
 pub mod lifecycle;
 pub mod metering;
@@ -27,7 +28,9 @@ pub mod objects;
 pub mod ops;
 pub mod push;
 pub mod seams;
+pub mod secrets;
 pub mod store;
+pub mod terminals;
 pub mod tokens;
 
 // Security-boundary modules (docs/specs/p1-proxies.md).

@@ -1533,3 +1533,154 @@ impl ClientConn {
         }
     }
 }
+
+// ---- Binary frames and the captured log (phase 6) ---------------------------
+
+/// Any frame a socket gave, pings and pongs left out.
+#[derive(Debug)]
+pub enum Frame {
+    Text(String),
+    Binary(Vec<u8>),
+    Closed(u16),
+}
+
+async fn read_frame(ws: &mut Ws) -> Frame {
+    loop {
+        let frame = tokio::time::timeout(WAIT, ws.next())
+            .await
+            .expect("frame in time");
+        match frame {
+            Some(Ok(Message::Text(t))) => return Frame::Text(t.to_string()),
+            Some(Ok(Message::Binary(b))) => return Frame::Binary(b.to_vec()),
+            Some(Ok(Message::Close(frame))) => {
+                return Frame::Closed(frame.map_or(1005, |f| u16::from(f.code)));
+            }
+            Some(Ok(_)) => {}
+            Some(Err(_)) | None => return Frame::Closed(1006),
+        }
+    }
+}
+
+/// The next frame within `dur`, or `None`.
+async fn frame_within(ws: &mut Ws, dur: Duration) -> Option<Frame> {
+    tokio::time::timeout(dur, read_frame(ws)).await.ok()
+}
+
+impl DaemonConn {
+    pub async fn send_binary(&mut self, bytes: Vec<u8>) {
+        self.ws.send(Message::binary(bytes)).await.expect("send");
+    }
+
+    /// The next frame, text or binary.
+    pub async fn frame(&mut self) -> Frame {
+        read_frame(&mut self.ws).await
+    }
+
+    /// The next frame within `dur`, or `None`.
+    pub async fn frame_within(&mut self, dur: Duration) -> Option<Frame> {
+        frame_within(&mut self.ws, dur).await
+    }
+
+    /// Close the connection from the daemon's side.
+    pub async fn close(mut self) {
+        let _ = self.ws.close(None).await;
+    }
+}
+
+impl ClientConn {
+    pub async fn send_binary(&mut self, bytes: Vec<u8>) {
+        self.ws.send(Message::binary(bytes)).await.expect("send");
+    }
+
+    /// Send without failing the test when the server has closed.
+    pub async fn try_send_binary(&mut self, bytes: Vec<u8>) -> bool {
+        self.ws.send(Message::binary(bytes)).await.is_ok()
+    }
+
+    /// The next frame, text or binary.
+    pub async fn frame(&mut self) -> Frame {
+        read_frame(&mut self.ws).await
+    }
+
+    /// The next frame within `dur`, or `None`.
+    pub async fn frame_within(&mut self, dur: Duration) -> Option<Frame> {
+        frame_within(&mut self.ws, dur).await
+    }
+
+    /// Close the socket from the client's side.
+    pub async fn close(mut self) {
+        let _ = self.ws.close(None).await;
+    }
+}
+
+/// Everything the service logged, at every level, in this test binary.
+#[derive(Clone)]
+pub struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+impl CapturedLog {
+    /// Whether `needle` appears anywhere in what was logged.
+    pub fn contains(&self, needle: &str) -> bool {
+        let bytes = self.0.lock().unwrap();
+        String::from_utf8_lossy(&bytes).contains(needle)
+    }
+}
+
+struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Capture the log of this test binary from now on (installed once).
+pub fn capture_log() -> CapturedLog {
+    static LOG: std::sync::OnceLock<CapturedLog> = std::sync::OnceLock::new();
+    LOG.get_or_init(|| {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let writer = buf.clone();
+        // Everything this crate logs; the WebSocket library's own frame
+        // tracing is left out (it is off in any deployment).
+        let filter = tracing_subscriber::EnvFilter::new(
+            "debug,tungstenite=info,tokio_tungstenite=info,nanode_control=trace",
+        );
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(move || LogWriter(writer.clone()))
+            .try_init();
+        CapturedLog(buf)
+    })
+    .clone()
+}
+
+/// Tables in `public` with a row whose text holds `needle`, with how many.
+pub async fn rows_holding(pool: &PgPool, needle: &str) -> Vec<(String, i64)> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables
+         WHERE table_schema = 'public' AND table_type = 'BASE TABLE'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let mut out = Vec::new();
+    for table in tables {
+        // The table names come from the catalogue, not from input.
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM public.\"{table}\" t WHERE t::text LIKE '%' || $1 || '%'"
+        )))
+        .bind(needle)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if count > 0 {
+            out.push((table, count));
+        }
+    }
+    out
+}

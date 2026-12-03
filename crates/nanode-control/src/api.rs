@@ -1,9 +1,9 @@
 //! The HTTP API (client-protocol.md, HTTP API) and the reaper's cron
 //! endpoints (data-model.md, The reaper). The usage routes are in
-//! `metering`, the device routes in `push`, the artifact URL in `artifacts`
-//! and the desktop routes in `desktop` (mounted by `app` with a longer
-//! timeout). Routes of later phases answer 404 `not_found` until they are
-//! written: files, diff, secrets, GitHub.
+//! `metering`, the device routes in `push`, the artifact URL in `artifacts`,
+//! files and diff in `files`, secrets in `secrets`, and the desktop routes
+//! in `desktop` (mounted by `app` with a longer timeout). Routes of later
+//! phases answer 404 `not_found` until they are written: GitHub.
 
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{FromRequest, FromRequestParts, Request, State};
@@ -121,6 +121,8 @@ pub fn router() -> Router<Core> {
         .merge(crate::metering::routes())
         .merge(crate::push::routes())
         .merge(crate::artifacts::routes())
+        .merge(crate::secrets::routes())
+        .merge(crate::files::routes())
 }
 
 /// 404 `not_found` for any route not served, and for a method a route does

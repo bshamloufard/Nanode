@@ -18,6 +18,7 @@ mod installations;
 mod lifecycle;
 mod requests;
 mod sandboxes;
+mod secrets;
 mod settings;
 mod threads;
 mod usage;
@@ -44,6 +45,7 @@ pub use lifecycle::{
 };
 pub use requests::{LinkedArtifact, StoredResponse};
 pub use sandboxes::{SandboxRow, SessionCheck};
+pub use secrets::{PutSecretOutcome, SealedSecret, SecretRow};
 pub use settings::SettingsRow;
 pub use threads::{CreateOutcome, MessageOutcome, NewThread};
 pub use usage::{BudgetState, LedgerTotals};
