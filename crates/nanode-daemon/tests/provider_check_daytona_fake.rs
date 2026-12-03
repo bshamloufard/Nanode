@@ -77,7 +77,13 @@ async fn the_provider_check_passes_through_the_daytona_adapter_fake_only() {
 
     for step in &report.steps {
         match &step.outcome {
-            Outcome::Pass => {}
+            Outcome::Pass => assert_ne!(step.number, 4, "a simulated vendor cannot pass step 4 in full"),
+            // A simulated vendor can neither switch users nor have its own
+            // kernel: step 4 passes in part, naming both.
+            Outcome::Partial(points) => {
+                assert_eq!(step.number, 4, "step {} not checked: {points:?}", step.number);
+                assert_eq!(points.len(), 2, "{points:?}");
+            }
             Outcome::Skip(reason) => {
                 assert!(
                     step.number == 10 && !has_python,
@@ -89,6 +95,9 @@ async fn the_provider_check_passes_through_the_daytona_adapter_fake_only() {
         }
     }
     assert_eq!(report.steps.len(), 13);
+    assert!(report.passed());
+    assert!(!report.fully_checked());
+    assert!(report.verdict().starts_with("PASS with "), "{}", report.verdict());
 
     let first = report.first_hello.clone().expect("step 5's hello");
     let resumed = report.resumed_hello.clone().expect("step 8's hello");

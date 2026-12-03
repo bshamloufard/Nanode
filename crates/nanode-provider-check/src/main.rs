@@ -1,6 +1,7 @@
 //! `nanode-provider-check`: runs the contract's provider check against a
-//! configured provider and prints `PASS`, `FAIL` or `SKIP` per step. Exits
-//! 1 when a step failed, 2 when the check could not start.
+//! configured provider and prints `PASS`, `PART`, `FAIL` or `SKIP` per step,
+//! then `PASS`, `PASS with N points not checked` (listing them) or `FAIL`.
+//! Exits 1 when a step failed, 2 when the check could not start.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -156,15 +157,11 @@ async fn run(args: Args) -> anyhow::Result<bool> {
     println!("provider check: {:?}, control plane on {addr}", args.provider);
     let report = run_check(target, config, listener, |step| println!("{step}")).await;
     println!("timings: {}", report.timings);
-    let passed = report.passed();
-    match (passed, simulated) {
-        (true, true) => println!(
-            "result: PASS against a simulated vendor only (user switching and kernel isolation not checked)"
-        ),
-        (true, false) => println!("result: PASS"),
-        (false, _) => println!("result: FAIL"),
+    if simulated && report.passed() {
+        println!("against a simulated vendor only");
     }
-    Ok(passed)
+    println!("result: {}", report.verdict());
+    Ok(report.passed())
 }
 
 fn local_target(root: PathBuf, daemon_bin: Option<PathBuf>) -> anyhow::Result<CheckTarget> {

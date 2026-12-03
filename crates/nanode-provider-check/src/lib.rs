@@ -6,9 +6,9 @@
 //! The check serves its own control plane ([`control_plane`]) on a listener
 //! it is given; the daemon in the machine dials the separate
 //! `advertise_url`, which for a real vendor must be a public URL that
-//! reaches that listener. Every step ends `Pass`, `Fail` or `Skip`; later
-//! steps still run after a failure where they can, and the machine is always
-//! destroyed at the end.
+//! reaches that listener. Every step ends `Pass`, `Partial` (passed, with
+//! points it could not check), `Fail` or `Skip`; later steps still run after
+//! a failure where they can, and the machine is always destroyed at the end.
 //!
 //! The end-to-end test against the local provider with the real `nanoded`
 //! is in `crates/nanode-daemon/tests/provider_check_local.rs`, where cargo
@@ -117,6 +117,10 @@ impl CheckConfig {
 pub enum Outcome {
     /// It did what the contract says.
     Pass,
+    /// Everything it could check passed, but these points were not checked
+    /// (printed `PART`). Still a pass: [`CheckReport::passed`] holds, and
+    /// [`CheckReport::fully_checked`] does not.
+    Partial(Vec<String>),
     /// It did not; the reason.
     Fail(String),
     /// It could not be checked; the reason.
@@ -176,9 +180,53 @@ pub struct CheckReport {
 }
 
 impl CheckReport {
-    /// True when no step failed.
+    /// True when no step failed. Steps that passed only in part count.
     pub fn passed(&self) -> bool {
         !self.steps.iter().any(|s| matches!(s.outcome, Outcome::Fail(_)))
+    }
+
+    /// True when every step passed in full: none failed, none was skipped,
+    /// and none left a point unchecked.
+    pub fn fully_checked(&self) -> bool {
+        !self.steps.is_empty() && self.steps.iter().all(|s| s.outcome == Outcome::Pass)
+    }
+
+    /// Every point not checked, as `step N: what`: those of `Partial`
+    /// steps and every skipped step.
+    pub fn not_checked(&self) -> Vec<String> {
+        let mut points = Vec::new();
+        for step in &self.steps {
+            match &step.outcome {
+                Outcome::Partial(list) => {
+                    points.extend(list.iter().map(|p| format!("step {}: {p}", step.number)));
+                }
+                Outcome::Skip(reason) => points.push(format!("step {} skipped: {reason}", step.number)),
+                Outcome::Pass | Outcome::Fail(_) => {}
+            }
+        }
+        points
+    }
+
+    /// The last line of a run: `PASS`, `PASS with N points not checked`
+    /// followed by them, or `FAIL`.
+    pub fn verdict(&self) -> String {
+        if !self.passed() {
+            return "FAIL".to_owned();
+        }
+        let points = self.not_checked();
+        if points.is_empty() {
+            return "PASS".to_owned();
+        }
+        let mut line = format!(
+            "PASS with {} point{} not checked:",
+            points.len(),
+            if points.len() == 1 { "" } else { "s" }
+        );
+        for point in points {
+            line.push_str("\n  ");
+            line.push_str(&point);
+        }
+        line
     }
 
     /// The report of step `number`.
@@ -189,8 +237,13 @@ impl CheckReport {
 
 impl fmt::Display for StepReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let partial;
         let (word, reason) = match &self.outcome {
             Outcome::Pass => ("PASS", None),
+            Outcome::Partial(points) => {
+                partial = format!("not checked: {}", points.join("; "));
+                ("PART", Some(&partial))
+            }
             Outcome::Fail(r) => ("FAIL", Some(r)),
             Outcome::Skip(r) => ("SKIP", Some(r)),
         };
@@ -319,10 +372,12 @@ struct Run {
     bg_pid: Option<u32>,
 }
 
-/// What a step function returns: its outcome and what it noted.
+/// What a step function returns: its outcome, what it noted, and what it
+/// could not check.
 struct Step {
     outcome: Outcome,
     notes: Vec<String>,
+    not_checked: Vec<String>,
 }
 
 impl Step {
@@ -330,11 +385,32 @@ impl Step {
         Self {
             outcome: Outcome::Pass,
             notes: Vec::new(),
+            not_checked: Vec::new(),
         }
     }
 
     fn note(&mut self, note: impl Into<String>) {
         self.notes.push(note.into());
+    }
+
+    /// Records a point this step could not check. A step that otherwise
+    /// passes ends `Partial`.
+    fn not_checked(&mut self, point: impl Into<String>) {
+        self.not_checked.push(point.into());
+    }
+
+    /// The outcome with the unchecked points folded in.
+    fn finish(self) -> (Outcome, Vec<String>) {
+        let outcome = match self.outcome {
+            Outcome::Pass if !self.not_checked.is_empty() => Outcome::Partial(self.not_checked),
+            Outcome::Fail(reason) if !self.not_checked.is_empty() => {
+                let mut notes = self.notes;
+                notes.extend(self.not_checked.into_iter().map(|p| format!("not checked: {p}")));
+                return (Outcome::Fail(reason), notes);
+            }
+            other => other,
+        };
+        (outcome, self.notes)
     }
 
     /// Records a failure; the first one is the step's reason, later ones
@@ -351,6 +427,7 @@ impl Step {
         Self {
             outcome: Outcome::Skip(reason.into()),
             notes: Vec::new(),
+            not_checked: Vec::new(),
         }
     }
 }
@@ -410,12 +487,12 @@ impl Run {
         F: for<'a> FnOnce(&'a mut Run) -> BoxFuture<'a, Step>,
     {
         let started = Instant::now();
-        let step = body(self).await;
+        let (outcome, notes) = body(self).await.finish();
         let report = StepReport {
             number,
             title,
-            outcome: step.outcome,
-            notes: step.notes,
+            outcome,
+            notes,
             elapsed: started.elapsed(),
         };
         (self.on_step)(&report);
@@ -441,10 +518,12 @@ impl Run {
         }
     }
 
+    /// A boot file with a boot token the check's control plane minted, so
+    /// that a `hello` presenting it can be recognised.
     fn boot(&self) -> BootFile {
         BootFile {
             control_url: self.config.advertise_url.clone(),
-            boot_token: format!("nanode-dummy-boot-{}", Uuid::new_v4()),
+            boot_token: self.cp.mint_boot_token(),
             thread_id: self.thread_id,
         }
     }
@@ -521,7 +600,9 @@ impl Run {
                     Ok(()) => step.note("the configured image yields VM isolation (adapter's verify)"),
                     Err(e) => step.fail(format!("the configured image does not yield VM isolation: {e}")),
                 },
-                None => step.note("no isolation probe given; step 4's kernel comparison is the only check"),
+                None => step.not_checked(
+                    "the configured image yields VM isolation (no isolation probe given; step 4's kernel comparison is the only check)",
+                ),
             }
         }
         step
@@ -609,15 +690,19 @@ impl Run {
             Err(e) => step.fail(format!("exec failed: {e}")),
         }
         match self.config.agent_user.clone() {
-            None => step.note("no agent user configured; only the default user was checked"),
+            None => step.not_checked("exec as the agent's user (no agent user configured)"),
             Some(agent) => match self.exec(&sandbox, &["id", "-un"], Some(&agent)).await {
                 Ok(out) if out.exit_code == 0 => {
                     let who = String::from_utf8_lossy(&out.output).trim().to_owned();
                     if isolation == Isolation::Process {
-                        step.note(format!("as {agent}: {who} (this provider ignores the user)"));
+                        step.note(format!("as {agent}: {who}"));
+                        step.not_checked(format!(
+                            "exec as {agent} runs as {agent} (process isolation ignores the user)"
+                        ));
                     } else if who != agent && self.config.simulated {
-                        step.note(format!(
-                            "NOT CHECKED: exec as {agent} ran as {who}; a simulated vendor cannot switch users"
+                        step.note(format!("as {agent}: {who}"));
+                        step.not_checked(format!(
+                            "exec as {agent} runs as {agent} (a simulated vendor cannot switch users)"
                         ));
                     } else if who != agent {
                         step.fail(format!("exec as {agent} ran as {who}"));
@@ -634,14 +719,20 @@ impl Run {
             let here = tokio::fs::read_to_string("/proc/sys/kernel/random/boot_id").await;
             match (inside, here) {
                 (Ok(inside), Ok(here)) if inside == here.trim() && self.config.simulated => {
-                    step.note("NOT CHECKED: own kernel; a simulated vendor runs on this computer's kernel");
+                    step.not_checked(
+                        "the machine has its own kernel (a simulated vendor runs on this computer's)",
+                    );
                 }
                 (Ok(inside), Ok(here)) if inside == here.trim() => {
                     step.fail("the machine shares this computer's kernel, yet claims Vm isolation");
                 }
                 (Ok(_), Ok(_)) => step.note("the machine's kernel is its own (boot ids differ)"),
                 (Err(e), _) => step.fail(format!("reading the machine's kernel boot id failed: {e}")),
-                (_, Err(_)) => step.note("this computer has no kernel boot id to compare with"),
+                (_, Err(_)) => {
+                    step.not_checked(
+                        "the machine has its own kernel (this computer has no boot id to compare with)",
+                    );
+                }
             }
         } else {
             step.note(format!(
@@ -657,10 +748,8 @@ impl Run {
         };
         let mut step = Step::new();
         let seen = self.cp.hellos().len();
-        if let Err(e) = self
-            .call(self.provider().start_daemon(&sandbox, &self.boot()))
-            .await
-        {
+        let boot = self.boot();
+        if let Err(e) = self.call(self.provider().start_daemon(&sandbox, &boot)).await {
             step.fail(format!("start_daemon failed: {e}"));
             return step;
         }
@@ -677,6 +766,12 @@ impl Run {
         step.note(format!("hello: boot_id {}, start {}", hello.boot_id, hello.start));
         if hello.start != "fresh" {
             step.fail(format!("the first hello says start {:?}, not fresh", hello.start));
+        }
+        // Tokens are compared, never printed.
+        if hello.minted_boot_token && hello.bearer == boot.boot_token {
+            step.note("the first connection presented the boot token from the boot file");
+        } else {
+            step.fail("the first connection did not present the boot token from the boot file");
         }
         if !self
             .cp
@@ -705,6 +800,34 @@ impl Run {
                 "no second daemon said hello within {} of the second start_daemon",
                 secs(self.config.settle)
             ));
+        }
+
+        // A reconnect presents the session token of the last welcome, not
+        // a boot token.
+        let seen = self.cp.hellos().len();
+        self.cp.close_all(1001);
+        match self.hello(seen).await {
+            None => step.fail(format!(
+                "the daemon did not reconnect within {} after its connection was closed",
+                secs(self.config.hello_timeout)
+            )),
+            Some(again) => {
+                if again.boot_id != hello.boot_id {
+                    step.fail(format!(
+                        "a different daemon reconnected (boot_id {})",
+                        again.boot_id
+                    ));
+                }
+                match again.previous_session_token.as_deref() {
+                    Some(token) if token == again.bearer => {
+                        step.note("the reconnect presented the session token from the last welcome");
+                    }
+                    _ if again.minted_boot_token => {
+                        step.fail("the reconnect presented a boot token, not the session token from the last welcome");
+                    }
+                    _ => step.fail("the reconnect did not present the session token from the last welcome"),
+                }
+            }
         }
         step
     }
@@ -999,7 +1122,7 @@ impl Run {
                 )),
             }
         } else {
-            step.note("this provider cannot revoke a port URL (revoke_port does nothing): not checked");
+            step.not_checked("revoke_port cuts the URL off (this provider cannot revoke a port URL)");
         }
         step
     }
