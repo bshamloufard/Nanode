@@ -103,6 +103,8 @@ pub const REPO_NOT_ATTACHED: &str = "repo_not_attached";
 pub const THREAD_NOT_RUNNING: &str = "thread_not_running";
 /// Git proxy `report-status`. A push to the default branch without a matching approval.
 pub const APPROVAL_REQUIRED: &str = "approval_required";
+/// Git proxy `report-status`, or 403. A push that updates a ref outside `refs/heads/`.
+pub const REF_NOT_ALLOWED: &str = "ref_not_allowed";
 
 /// Every code above, client protocol first.
 pub const ALL: &[&str] = &[
@@ -153,6 +155,7 @@ pub const ALL: &[&str] = &[
     REPO_NOT_ATTACHED,
     THREAD_NOT_RUNNING,
     APPROVAL_REQUIRED,
+    REF_NOT_ALLOWED,
 ];
 
 string_enum! {
@@ -254,6 +257,8 @@ string_enum! {
         ThreadNotRunning => "thread_not_running",
         /// See [`APPROVAL_REQUIRED`].
         ApprovalRequired => "approval_required",
+        /// See [`REF_NOT_ALLOWED`].
+        RefNotAllowed => "ref_not_allowed",
     }
 }
 

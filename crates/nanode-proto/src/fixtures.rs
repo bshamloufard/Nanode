@@ -387,8 +387,10 @@ fn enums() -> Vec<(&'static str, &'static [&'static str])> {
 
 /// Values that appear on no JSON wire, and so cannot have a JSON fixture.
 const NOT_ON_A_JSON_WIRE: &[(&str, &str)] = &[
-    // Only in the git proxy's `report-status` pkt-line (codes::approval_required_status_line).
+    // Only from the git proxy: in a `report-status` pkt-line, or in the 403
+    // body a push without `report-status` gets, which has no fixture set.
     ("ErrorCode", "approval_required"),
+    ("ErrorCode", "ref_not_allowed"),
 ];
 
 #[test]

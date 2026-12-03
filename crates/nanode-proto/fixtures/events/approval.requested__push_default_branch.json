@@ -8,7 +8,7 @@
     "approval_id": "0193a6c5-0f00-7a1b-9c2d-4e5f6a7b8c01",
     "kind": "push_default_branch",
     "summary": "Push 2 commits to main in acme/web",
-    "details": { "repo": "acme/web", "ref": "refs/heads/main", "new_sha": "9c1e2d3f4a5b6c7d8e9f00112233445566778899" },
+    "details": { "repo": "acme/web", "ref": "refs/heads/main", "old_sha": "1a2b3c4", "new_sha": "9c1e2d3f4a5b6c7d8e9f00112233445566778899" },
     "item_id": "toolu_01Rw9g2",
     "expires_at": "2026-12-03T22:18:02.330Z"
   }

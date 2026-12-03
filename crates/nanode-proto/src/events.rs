@@ -446,7 +446,7 @@ pub struct ApprovalRequested {
     pub kind: ApprovalKind,
     /// One line for the UI.
     pub summary: String,
-    /// Kind-specific; `{repo, ref, new_sha}` for `push_default_branch`.
+    /// Kind-specific; `{repo, ref, old_sha, new_sha}` for `push_default_branch`.
     #[serde(default, deserialize_with = "null_default")]
     pub details: Map<String, Value>,
     /// The tool call that asked.
@@ -462,14 +462,17 @@ pub struct ApprovalRequested {
 }
 
 /// `details` of a `push_default_branch` approval. The git proxy lets a push
-/// through only against an approved approval with these same three values.
+/// through only against an approved, unused approval with these same four
+/// values, and marks it used.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushDefaultBranchDetails {
     /// `owner/name`.
     pub repo: String,
-    /// `refs/heads/<branch>`.
+    /// `refs/heads/<branch>`; no other ref can be pushed.
     #[serde(rename = "ref")]
     pub git_ref: String,
+    /// The commit the branch points at before the push.
+    pub old_sha: String,
     /// The commit the push will set the branch to.
     pub new_sha: String,
 }
@@ -485,6 +488,7 @@ impl PushDefaultBranchDetails {
         let mut map = Map::new();
         map.insert("repo".into(), Value::String(self.repo.clone()));
         map.insert("ref".into(), Value::String(self.git_ref.clone()));
+        map.insert("old_sha".into(), Value::String(self.old_sha.clone()));
         map.insert("new_sha".into(), Value::String(self.new_sha.clone()));
         map
     }
@@ -892,6 +896,7 @@ mod tests {
         let d = PushDefaultBranchDetails {
             repo: "acme/web".into(),
             git_ref: "refs/heads/main".into(),
+            old_sha: "1a2b".into(),
             new_sha: "9c1e".into(),
         };
         assert_eq!(
