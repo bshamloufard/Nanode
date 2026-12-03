@@ -30,8 +30,8 @@
 //!
 //! While the user holds the desktop, every method that sends input (the
 //! browser's included, as it acts on the screen the user is using) is
-//! refused with `user_has_control`; screenshots, snapshots and recording
-//! still work.
+//! refused with `user_has_control`, before anything is started for it;
+//! screenshots, snapshots and recording still work.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -189,6 +189,7 @@ impl Tools {
                 Ok(image(said, &shot.png, shot.width, shot.height))
             }
             "screen.click" => {
+                self.agent_holds()?;
                 let screen = self.screen().await?;
                 let (x, y) = point(&screen, params, "x", "y")?;
                 let button = match text("button").unwrap_or("left") {
@@ -211,12 +212,14 @@ impl Tools {
                 Ok(json!({"text": format!("Clicked at ({x}, {y}) on the display.")}))
             }
             "screen.move" => {
+                self.agent_holds()?;
                 let screen = self.screen().await?;
                 let (x, y) = point(&screen, params, "x", "y")?;
                 self.input(Input::Move { x, y }).await?;
                 Ok(json!({"text": format!("Moved the pointer to ({x}, {y}) on the display.")}))
             }
             "screen.drag" => {
+                self.agent_holds()?;
                 let screen = self.screen().await?;
                 let from = point(&screen, params, "from_x", "from_y")?;
                 let to = point(&screen, params, "to_x", "to_y")?;
@@ -229,6 +232,7 @@ impl Tools {
                 Ok(json!({"text": "Dragged."}))
             }
             "screen.type" => {
+                self.agent_holds()?;
                 let typed = required("text")?;
                 if typed.chars().count() > MAX_TYPED {
                     return Err(ErrorInfo::new(
@@ -244,6 +248,7 @@ impl Tools {
                 Ok(json!({"text": format!("Typed {} characters.", typed.chars().count())}))
             }
             "screen.key" => {
+                self.agent_holds()?;
                 let keys = required("keys")?;
                 self.screen().await?;
                 self.input(Input::Key {
@@ -253,6 +258,7 @@ impl Tools {
                 Ok(json!({"text": format!("Pressed {keys}.")}))
             }
             "screen.scroll" => {
+                self.agent_holds()?;
                 let screen = self.screen().await?;
                 let (x, y) = point(&screen, params, "x", "y")?;
                 let steps = |name: &str| {

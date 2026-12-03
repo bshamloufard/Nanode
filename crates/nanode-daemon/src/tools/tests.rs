@@ -422,6 +422,58 @@ fn png_of(answer: &Value) -> (Vec<u8>, u32, u32) {
 
 // ---- The tests ----------------------------------------------------------
 
+/// Tools on a desktop that cannot start: every call that would start it
+/// says `desktop_unavailable`. Needs no program.
+fn tools_without_desktop() -> (Tools, Desktop, tempfile::TempDir) {
+    let root = tempfile::tempdir().expect("tmp");
+    let runner = Runner::new(None);
+    let desktop = Desktop::new(runner.clone(), Path::new("/"));
+    let tools = Tools::with(
+        desktop.clone(),
+        BrowserConfig {
+            bin: Some(PathBuf::from("/nonexistent/chromium")),
+            runner: runner.clone(),
+            home: root.path().join("home"),
+            cwd: PathBuf::from("/"),
+        },
+        RecorderConfig {
+            runner,
+            cwd: PathBuf::from("/"),
+            dir: root.path().join("run/record"),
+            max_duration: crate::record::MAX_DURATION,
+            max_bytes: crate::record::MAX_BYTES,
+            http: crate::capsule::transfer::client(),
+        },
+        Arc::new(|_| oneshot::channel().1),
+    );
+    (tools, desktop, root)
+}
+
+#[tokio::test]
+async fn input_is_refused_to_the_agent_before_any_desktop_starts() {
+    let (tools, desktop, _root) = tools_without_desktop();
+    desktop.set_holder_for_test(ControlHolder::User);
+    for (method, params) in [
+        ("screen.click", json!({ "x": 1, "y": 1 })),
+        ("screen.move", json!({ "x": 1, "y": 1 })),
+        ("screen.drag", json!({ "from_x": 1, "from_y": 1, "to_x": 2, "to_y": 2 })),
+        ("screen.type", json!({ "text": "x" })),
+        ("screen.key", json!({ "keys": "Return" })),
+        ("screen.scroll", json!({ "x": 1, "y": 1, "dy": 1 })),
+        ("browser.open", json!({ "url": "http://127.0.0.1:9/" })),
+    ] {
+        let e = tools.call(method, &params).await.expect_err(method);
+        // Not `desktop_unavailable`: nothing tried to start a desktop.
+        assert_eq!(e.code.as_str(), USER_HAS_CONTROL, "{method}: {}", e.message);
+    }
+    // Reading still tries, and finds no desktop.
+    let e = tools
+        .call("screen.screenshot", &json!({}))
+        .await
+        .expect_err("screenshot");
+    assert_eq!(e.code.as_str(), "desktop_unavailable");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_browser_acts_by_reference_and_refuses_what_it_should() {
     let bin = need_programs!();
