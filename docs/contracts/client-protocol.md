@@ -244,7 +244,9 @@ establishes the first two and a first answer to the third:
 1. The client opens `url` or `authorize_url` from
    `GET /v1/github/install-url` in a browser. Each carries a `state`: a
    random value the control plane made for this user and remembers for
-   ten minutes.
+   ten minutes. Both are pages on GitHub's own site (the control plane
+   builds them, and the address it exchanges `code` at, on the GitHub
+   web address it is configured with, `GITHUB_GIT_URL`).
 2. GitHub sends the browser to `GET /v1/github/callback` with `code` and
    `state` (and `installation_id`, which is ignored: anyone can type one).
    The control plane checks `state`, which works once; exchanges `code`

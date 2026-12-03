@@ -662,8 +662,8 @@ Per-thread limits. Defaults are configuration of the control plane.
 | `artifact_not_found` | `res` to `artifact.commit` | No such artifact in this thread, or its bytes were not uploaded |
 | `approval_not_found` | `res` to `approval.cancel` | No such approval in this thread |
 | `repo_not_attached` | `res` to `pr.open`; git proxy 404 | The repository is not the thread's |
-| `repo_not_accessible` | `res` to `pr.open`; git proxy 403 | The repository's GitHub App installation is not linked to the thread's user |
-| `github_error` | `res` to `pr.open`; git proxy 502 | GitHub did not answer as expected |
+| `repo_not_accessible` | `res` to `pr.open`; git proxy 403 | The repository is not one the thread's user has linked, or GitHub says their linked account can no longer push to it |
+| `github_error` | `res` to `pr.open`; git proxy 502 | GitHub did not answer as expected, to the request itself or to the check that the user may still push |
 | `terminal_not_found` | `res` from the daemon | No terminal with that number or id |
 | `terminal_limit` | `res` to `term.open` | The machine already has 8 user terminals |
 | `path_not_found` | `res` to `fs.read` | No such path |

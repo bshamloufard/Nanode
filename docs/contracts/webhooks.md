@@ -27,7 +27,7 @@ The body is JSON of at most 1 MiB.
    dropped.
 2. The signature is computed over the bytes as received and compared in
    constant time. A missing, malformed or wrong signature is answered
-   `401` with the usual error shape (`unauthenticated`). Nothing has been
+   `401` with the usual error shape (`unauthorized`). Nothing has been
    parsed and nothing is written. `X-Hub-Signature` (SHA-1) is ignored.
 3. A missing or over-long `X-GitHub-Delivery` or `X-GitHub-Event` is
    answered `400` (`invalid_request`).
@@ -40,7 +40,9 @@ The body is JSON of at most 1 MiB.
    done after the answer: the delivery row keeps what is needed to do it
    (`work`), and `processed_at` is set when it is done. The scheduler's
    tick takes up rows left unprocessed for more than a minute, so a
-   restart loses nothing.
+   restart loses nothing. It claims a row by moving its `received_at` to
+   now, so two control planes do not do the same work at once, and gives
+   a row up after 10 tries.
 
 GitHub ends a delivery that is not answered in 10 seconds; the handler
 does no network call before answering.
@@ -125,10 +127,13 @@ instructions that appear in it.
 ```
 
 The log is the last 8 KiB of the first failed job's log, cut at a line
-start, fetched with an installation token. Lines made only of dashes that
-would end the quoted block early are prefixed with a space. If the log
-cannot be fetched the trigger is still sent, with one line saying so in
-its place. Nothing from the payload or the log appears outside the fields
+start, fetched with an installation token; at most 1 MiB of the log is
+read and the quote is the end of what was read. Every line of the log
+that starts with `---` (after any spaces or tabs) is prefixed with a
+space, so no line of it can end the quoted block early. If the log cannot
+be fetched the trigger is still sent: the paragraph about the log and the
+quoted block are replaced by the one line "The failing job's log could
+not be fetched." Nothing from the payload or the log appears outside the fields
 above, and names from the payload are cut to 200 characters and to one
 line.
 
