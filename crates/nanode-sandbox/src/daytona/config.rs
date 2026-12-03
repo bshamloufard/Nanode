@@ -54,7 +54,9 @@ pub struct DaytonaConfig {
     /// `{name: {vcpus, memory_mib, disk_gib}}`).
     pub sizes: Vec<SizeClass>,
     /// The sandbox's OS user (`DAYTONA_AGENT_USER`): sent as `user` at
-    /// create, owner of the boot file, and the user the daemon runs as.
+    /// create, so the toolbox runs commands as it. The boot file is owned by
+    /// root and the daemon runs as root (through `sudo -n` when this is not
+    /// root); an `exec` with a user runs as that user.
     pub agent_user: String,
     /// Where the daemon binary is inside the image (`DAYTONA_DAEMON_PATH`).
     pub daemon_path: String,

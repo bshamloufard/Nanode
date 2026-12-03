@@ -544,6 +544,89 @@ pub async fn folder(State(s): St, uri: Uri, Path(sid): Path<String>, RawQuery(ra
     StatusCode::CREATED.into_response()
 }
 
+/// `POST /files/move?source=&destination=`, as Daytona's daemon answers
+/// it: 404 when the source or the destination's directory is missing, 409
+/// when the destination exists (it never replaces), else a rename.
+pub async fn move_file(State(s): St, uri: Uri, Path(sid): Path<String>, RawQuery(raw): RawQuery) -> Response {
+    let path = uri.path();
+    let rb = match running(&s, &sid, path, "POST") {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let q = query(raw.as_deref());
+    let (Some(source), Some(dest)) = (q.get("source"), q.get("destination")) else {
+        return toolbox_error(400, path, "POST", "source and destination paths are required");
+    };
+    let (Some(source), Some(dest)) = (rb.file(source), rb.file(dest)) else {
+        return toolbox_error(400, path, "POST", "invalid path");
+    };
+    if tokio::fs::symlink_metadata(&source).await.is_err() {
+        return toolbox_error(404, path, "POST", "source not found");
+    }
+    if dest.parent().is_none_or(|p| !p.is_dir()) {
+        return toolbox_error(404, path, "POST", "destination directory not found");
+    }
+    if tokio::fs::symlink_metadata(&dest).await.is_ok() {
+        return toolbox_error(409, path, "POST", "destination already exists");
+    }
+    if let Err(e) = tokio::fs::rename(&source, &dest).await {
+        return toolbox_error(400, path, "POST", &format!("failed to move file: {e}"));
+    }
+    let mut w = s.world();
+    if let Some(sb) = w.sandboxes.get_mut(&rb.id) {
+        match sb.owners.remove(&source) {
+            Some(owner) => sb.owners.insert(dest, owner),
+            None => sb.owners.remove(&dest),
+        };
+    }
+    w.count("files.move");
+    StatusCode::OK.into_response()
+}
+
+/// `DELETE /files?path=&recursive=`: 404 when missing, 400 for a directory
+/// without `recursive=true`, else 204.
+pub async fn delete_file(
+    State(s): St,
+    uri: Uri,
+    Path(sid): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let path = uri.path();
+    let rb = match running(&s, &sid, path, "DELETE") {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let q = query(raw.as_deref());
+    let (_, host) = match file_path(&rb, &q, path, "DELETE") {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let Ok(meta) = tokio::fs::symlink_metadata(&host).await else {
+        return toolbox_error(404, path, "DELETE", "file not found");
+    };
+    let removed = if meta.is_dir() {
+        if q.get("recursive").map(String::as_str) != Some("true") {
+            return toolbox_error(
+                400,
+                path,
+                "DELETE",
+                "cannot delete directory without recursive flag",
+            );
+        }
+        tokio::fs::remove_dir_all(&host).await
+    } else {
+        tokio::fs::remove_file(&host).await
+    };
+    if let Err(e) = removed {
+        return toolbox_error(400, path, "DELETE", &e.to_string());
+    }
+    let mut w = s.world();
+    if let Some(sb) = w.sandboxes.get_mut(&rb.id) {
+        sb.owners.retain(|p, _| !p.starts_with(&host));
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
 pub async fn permissions(
     State(s): St,
     uri: Uri,

@@ -371,9 +371,31 @@ impl DaytonaProvider {
         }
     }
 
-    /// The command line that starts the daemon.
-    fn daemon_command(&self) -> Result<String, ProviderError> {
-        quote_argv(&[self.config.daemon_path.as_str(), "--boot-file", BOOT_FILE_PATH])
+    /// The command line that starts the daemon, as root: the session runs
+    /// as the sandbox's user, so through `sudo -n` unless that is root.
+    /// The argv is fixed; nothing in it comes from a caller.
+    fn daemon_command(&self, sb: &WireSandbox) -> Result<String, ProviderError> {
+        let user = sb.user.as_deref().unwrap_or(&self.config.agent_user);
+        let mut argv = Vec::with_capacity(5);
+        if user != "root" {
+            argv.extend(["sudo", "-n"]);
+        }
+        argv.extend([self.config.daemon_path.as_str(), "--boot-file", BOOT_FILE_PATH]);
+        quote_argv(&argv)
+    }
+
+    /// The contract's error for a failed toolbox call. A toolbox 404 says
+    /// that a file, folder or session is missing, or that the sandbox is:
+    /// only the second is `NotFound`, so the sandbox is read to tell.
+    async fn toolbox_error(&self, sb: &WireSandbox, f: Failure, deadline: Instant) -> ProviderError {
+        if f.code() != Some(404) {
+            return f.to_error();
+        }
+        match self.read(&sb.id, deadline).await {
+            Ok(None) => ProviderError::NotFound,
+            Ok(Some(_)) => ProviderError::fatal(format!("the toolbox answered 404: {}", f.message)),
+            Err(e) => e,
+        }
     }
 
     /// Writes the boot file, then starts the daemon in the `nanode` session
@@ -386,7 +408,7 @@ impl DaytonaProvider {
         deadline: Instant,
     ) -> Result<bool, ProviderError> {
         self.write_boot_file(sb, boot, deadline).await?;
-        let command = self.daemon_command()?;
+        let command = self.daemon_command(sb)?;
         let session_url = self.toolbox(sb, &["process", "session", DAEMON_SESSION])?;
         match self
             .http
@@ -414,7 +436,7 @@ impl DaytonaProvider {
                     Ok(_) => {}
                     // Made meanwhile by a concurrent call.
                     Err(f) if f.code() == Some(409) => {}
-                    Err(f) => return Err(f.to_error()),
+                    Err(f) => return Err(self.toolbox_error(sb, f, deadline).await),
                 }
             }
             Err(f) => return Err(f.to_error()),
@@ -424,31 +446,37 @@ impl DaytonaProvider {
             command: &command,
             run_async: true,
         };
-        self.http
+        if let Err(f) = self
+            .http
             .send(self.http.request(Method::POST, url).json(&body), deadline)
             .await
-            .map_err(|f| f.to_error())?;
+        {
+            return Err(self.toolbox_error(sb, f, deadline).await);
+        }
         tracing::info!(sandbox = %sb.id, "daemon started");
         Ok(true)
     }
 
-    /// Writes [`BOOT_FILE_PATH`], mode 0600, owned by the agent user.
+    /// Writes [`BOOT_FILE_PATH`], mode 0600, owned by root, in a directory
+    /// of mode 0700 owned by root (the contract's `/run/nanode`).
     ///
-    /// The toolbox's upload has no mode parameter, so the file is created
-    /// with the toolbox's default mode and then narrowed with
-    /// `POST /files/permissions`. Its directory is first narrowed to 0700
-    /// and the agent user, so the file is never readable by another
-    /// unprivileged user, even in that window.
+    /// The toolbox's upload has no mode parameter and cannot replace a file
+    /// in one step, so the file is uploaded under a temporary name in the
+    /// same directory, narrowed there with `POST /files/permissions`, and
+    /// only then moved onto the boot file's name with `POST /files/move`.
+    /// The daemon never reads a half-written or wider file, and the
+    /// directory is narrowed first so no unprivileged user can read the
+    /// temporary one either. The move refuses an existing destination
+    /// (409), so an old boot file is deleted just before it.
     async fn write_boot_file(
         &self,
         sb: &WireSandbox,
         boot: &BootFile,
         deadline: Instant,
     ) -> Result<(), ProviderError> {
-        let dir = BOOT_FILE_PATH
+        let (dir, _) = BOOT_FILE_PATH
             .rsplit_once('/')
-            .map(|(d, _)| d)
-            .filter(|d| !d.is_empty())
+            .filter(|(d, _)| !d.is_empty())
             .ok_or_else(|| ProviderError::fatal("boot file path has no directory"))?;
         match self.set_permissions(sb, dir, "0700", deadline).await {
             Ok(()) => {}
@@ -457,36 +485,93 @@ impl DaytonaProvider {
                 url.query_pairs_mut()
                     .append_pair("path", dir)
                     .append_pair("mode", "0700");
-                self.http
+                if let Err(f) = self
+                    .http
                     .send(self.http.request(Method::POST, url), deadline)
                     .await
-                    .map_err(|f| f.to_error())?;
-                self.set_permissions(sb, dir, "0700", deadline)
-                    .await
-                    .map_err(|f| f.to_error())?;
+                {
+                    return Err(self.toolbox_error(sb, f, deadline).await);
+                }
+                if let Err(f) = self.set_permissions(sb, dir, "0700", deadline).await {
+                    return Err(self.toolbox_error(sb, f, deadline).await);
+                }
             }
             Err(f) => return Err(f.to_error()),
         }
+        let temp = format!("{dir}/.boot.json.{}", uuid::Uuid::new_v4().simple());
+        let written = self.place_boot_file(sb, boot, &temp, deadline).await;
+        if written.is_err() {
+            // Best effort: a leftover holds a token only root can read.
+            let _ = self.delete_file(sb, &temp, deadline).await;
+        }
+        written?;
+        tracing::info!(sandbox = %sb.id, "boot file written");
+        Ok(())
+    }
+
+    /// Uploads the boot file as `temp`, narrows it, and moves it into place.
+    async fn place_boot_file(
+        &self,
+        sb: &WireSandbox,
+        boot: &BootFile,
+        temp: &str,
+        deadline: Instant,
+    ) -> Result<(), ProviderError> {
         let json =
             serde_json::to_vec(boot).map_err(|_| ProviderError::fatal("cannot serialise the boot file"))?;
         let mut url = self.toolbox(sb, &["files", "upload-v2"])?;
-        url.query_pairs_mut().append_pair("path", BOOT_FILE_PATH);
+        url.query_pairs_mut().append_pair("path", temp);
         let part = reqwest::multipart::Part::bytes(json)
             .file_name("boot.json")
             .mime_str("application/octet-stream")
             .map_err(|_| ProviderError::fatal("cannot build the upload"))?;
         let form = reqwest::multipart::Form::new().part("file", part);
-        self.http
+        if let Err(f) = self
+            .http
             .send(self.http.request(Method::POST, url).multipart(form), deadline)
             .await
-            .map_err(|f| f.to_error())?;
-        self.set_permissions(sb, BOOT_FILE_PATH, "0600", deadline)
-            .await
-            .map_err(|f| f.to_error())?;
-        tracing::info!(sandbox = %sb.id, "boot file written");
-        Ok(())
+        {
+            return Err(self.toolbox_error(sb, f, deadline).await);
+        }
+        if let Err(f) = self.set_permissions(sb, temp, "0600", deadline).await {
+            return Err(self.toolbox_error(sb, f, deadline).await);
+        }
+        // Delete, then move; a concurrent write can slip a file in
+        // between, so the pair is tried a few times.
+        for _ in 0..3 {
+            match self.delete_file(sb, BOOT_FILE_PATH, deadline).await {
+                Ok(()) => {}
+                Err(f) if f.code() == Some(404) => {}
+                Err(f) => return Err(self.toolbox_error(sb, f, deadline).await),
+            }
+            let mut url = self.toolbox(sb, &["files", "move"])?;
+            url.query_pairs_mut()
+                .append_pair("source", temp)
+                .append_pair("destination", BOOT_FILE_PATH);
+            match self
+                .http
+                .send(self.http.request(Method::POST, url), deadline)
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(f) if f.code() == Some(409) => continue,
+                Err(f) => return Err(self.toolbox_error(sb, f, deadline).await),
+            }
+        }
+        Err(ProviderError::transient())
     }
 
+    /// `DELETE /files?path=`.
+    async fn delete_file(&self, sb: &WireSandbox, path: &str, deadline: Instant) -> Result<(), Failure> {
+        let mut url = self.toolbox(sb, &["files"]).map_err(local_failure)?;
+        url.query_pairs_mut().append_pair("path", path);
+        self.http
+            .send(self.http.request(Method::DELETE, url), deadline)
+            .await
+            .map(|_| ())
+    }
+
+    /// `POST /files/permissions`: `mode`, owner and group root.
     async fn set_permissions(
         &self,
         sb: &WireSandbox,
@@ -499,7 +584,8 @@ impl DaytonaProvider {
             .map_err(local_failure)?;
         url.query_pairs_mut()
             .append_pair("path", path)
-            .append_pair("owner", &self.config.agent_user)
+            .append_pair("owner", "root")
+            .append_pair("group", "root")
             .append_pair("mode", mode);
         self.http
             .send(self.http.request(Method::POST, url), deadline)
@@ -849,7 +935,7 @@ impl SandboxProvider for DaytonaProvider {
                     truncated: false,
                 });
             }
-            Err(f) => return Err(f.to_error()),
+            Err(f) => return Err(self.toolbox_error(&sb, f, deadline).await),
         };
         let (exit_code, mut output, mut truncated) = if body.truncated {
             let (exit_code, output) = http::parse_cut_exec(&body.bytes, &body.tail);

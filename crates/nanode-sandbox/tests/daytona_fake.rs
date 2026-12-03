@@ -394,19 +394,32 @@ async fn start_daemon_is_idempotent_and_writes_a_private_boot_file_fake_only() {
         .mode()
         & 0o777;
     assert_eq!(dir_mode, 0o700);
+    // Root's, in root's 0700 directory (the contract's /run/nanode).
     assert_eq!(
         env.fake.file_owner(&sb.id, BOOT_FILE_PATH).as_deref(),
-        Some(AGENT)
+        Some("root")
     );
-    assert_eq!(env.fake.file_owner(&sb.id, "/run/nanode").as_deref(), Some(AGENT));
+    assert_eq!(
+        env.fake.file_owner(&sb.id, "/run/nanode").as_deref(),
+        Some("root")
+    );
     let written: BootFile = serde_json::from_slice(&std::fs::read(&file).expect("read")).expect("json");
     assert_eq!(written, second, "the second call refreshed the file");
+    // Each write went to a temporary name and was moved into place; none
+    // is left behind.
+    assert_eq!(env.fake.count("files.move"), 2);
+    let names: Vec<String> = std::fs::read_dir(file.parent().expect("dir"))
+        .expect("dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["boot.json"]);
 
-    // The daemon was started with the boot-file path, mapped into the sandbox.
+    // The daemon was started as root, through sudo since the sandbox's
+    // user is not root, with the boot-file path.
     let session = env.fake.sandbox(&sb.id).expect("sandbox").sessions["nanode"].clone();
     assert_eq!(
         session[0].0,
-        "/opt/nanode/bin/nanoded --boot-file /run/nanode/boot.json"
+        "sudo -n /opt/nanode/bin/nanoded --boot-file /run/nanode/boot.json"
     );
 
     // Not on a machine that is not running.
@@ -415,6 +428,44 @@ async fn start_daemon_is_idempotent_and_writes_a_private_boot_file_fake_only() {
         env.p.start_daemon(&sb, &boot()).await,
         Err(ProviderError::Fatal { .. })
     ));
+    env.finish().await;
+}
+
+/// A toolbox 404 names a missing file, folder or session; it used to be
+/// reported as the machine being gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_toolbox_404_is_not_found_only_when_the_sandbox_is_gone_fake_only() {
+    let env = Env::new().await;
+    let sb = env.create().await;
+    // A first 404 on the directory's permissions means "make it", so that
+    // path answers 404 for good.
+    for (path, times) in [
+        ("/files/upload-v2", 1),
+        ("/files/permissions", 1000),
+        ("/files/move", 1),
+        ("/process/execute", 1),
+    ] {
+        env.fake
+            .fail(Fault::status(404, times).path(path).message("file not found"));
+        let r = if path == "/process/execute" {
+            env.p.exec(&sb, &exec(&["true"], None)).await.map(|_| ())
+        } else {
+            env.p.start_daemon(&sb, &boot()).await
+        };
+        env.fake.clear_faults();
+        match r {
+            Err(ProviderError::Fatal { message }) => assert!(message.contains("404"), "{path}: {message}"),
+            other => panic!("{path}: expected Fatal, got {other:?}"),
+        }
+    }
+    // The boot file is still written once nothing fails.
+    env.p.start_daemon(&sb, &boot()).await.expect("start");
+    // Gone for real: the toolbox's 404 is now NotFound.
+    assert!(env.fake.lose(&sb.id));
+    assert_eq!(
+        env.p.exec(&sb, &exec(&["true"], None)).await.err(),
+        Some(ProviderError::NotFound)
+    );
     env.finish().await;
 }
 
