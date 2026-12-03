@@ -19,7 +19,7 @@ use nanode_proto::common::{ApprovalKind, ArtifactKind, ErrorInfo, ThreadState, i
 use nanode_proto::daemon::{
     Abort, ApprovalRequestResult, ApprovalResolution, ArtifactLinkResult, ControlRequest, ControlToDaemon,
     DaemonCall, DaemonConfig, DaemonEvent, DaemonRequest, DaemonToControl, EventAck, HarnessStatus, Hello,
-    Input, InputKind, PrOpenResult, Response, RestoreDone, StartKind, Status, Tokens, Welcome, close,
+    Input, InputKind, PrOpenResult, Response, RestoreDone, Status, Tokens, Welcome, close,
 };
 use nanode_proto::events::{DaemonEventVerdict, check_daemon_event};
 use nanode_proto::events::{PushDefaultBranchDetails, TriggerReceived, TriggerSource};
@@ -456,7 +456,7 @@ impl Session {
         if thread.generation != self.generation || !thread.state().admits_daemon() {
             return Err(Close(close::STALE_GENERATION, "stale generation"));
         }
-        let restore = self.restore_for(&thread, hello).await?;
+        let restore = self.restore_for(&thread).await?;
         self.hold = self.restoring || thread.state() == ThreadState::Pausing;
         self.acked = thread.acked_event_n;
         let closed_turn_id = match hello.turn_id {
@@ -517,21 +517,18 @@ impl Session {
     }
 
     /// The capsule to restore, when the thread is `waking` with a restore
-    /// pending. A daemon process reconnecting in the middle of it
-    /// (`start: resumed`) carries on with the restore it has; a fresh or
-    /// restarted one gets the plan.
+    /// pending. Every welcome on that generation carries it, whatever the
+    /// hello's `start`: a daemon that reconnects in the middle of the
+    /// restore, or after finishing it while the link was down, answers from
+    /// the restore it has (daemon-protocol.md, `welcome`).
     async fn restore_for(
         &mut self,
         thread: &ThreadRow,
-        hello: &Hello,
     ) -> Result<Option<nanode_proto::daemon::Restore>, Close> {
         let Some(n) = thread.restore_n.filter(|_| thread.state() == ThreadState::Waking) else {
             return Ok(None);
         };
         self.restoring = true;
-        if hello.start == StartKind::Resumed {
-            return Ok(None);
-        }
         let ct = CapsuleThread {
             thread_id: self.thread_id,
             user_id: self.user_id,

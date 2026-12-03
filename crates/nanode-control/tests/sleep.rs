@@ -932,3 +932,36 @@ async fn two_reports_of_the_same_lost_daemon_make_one_machine() {
     assert_eq!(app.provider.total_creates(), 2);
     assert_eq!(row(&app, thread).await.generation, seen + 1);
 }
+
+#[tokio::test]
+async fn a_reconnect_during_a_restore_gets_the_restore_again() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+    assert_eq!(pause(&app, &mut d, thread, true, mark).await, Some(1));
+    archive(&app, &token, thread).await;
+    app.message(&token, thread, "m-again", "again").await;
+
+    // The new machine's daemon gets the restore, then its link drops.
+    let boot = app.provider.boot(2).await;
+    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token)).await.unwrap();
+    let boot_id = Uuid::new_v4();
+    let w = d.hello(hello(boot_id, 0, 1, None)).await;
+    assert_eq!(w.restore.expect("a restore").manifest.n, Some(1));
+    drop(d);
+
+    // The same process comes back (`resumed`): the restore is still
+    // pending, so the welcome carries it again, and the daemon can resend
+    // the result it holds.
+    let mut d = DaemonConn::connect(&app, Some(w.session_token.expose()))
+        .await
+        .unwrap();
+    let mut h = hello(boot_id, 0, 1, None);
+    h.start = StartKind::Resumed;
+    let w = d.hello(h).await;
+    assert_eq!(w.restore.expect("the restore again").manifest.n, Some(1));
+    restored(&mut d, 1, mark).await;
+    app.wait_state(thread, "active").await;
+}
