@@ -733,6 +733,68 @@ async fn an_event_after_the_generation_moved_on_is_refused() {
 }
 
 #[tokio::test]
+async fn an_input_keeps_its_first_outcome() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let first = app
+        .core
+        .store
+        .thread(thread)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_input_seq;
+    let turn = Uuid::new_v4();
+    d.event(turn_started(1, turn, &[first])).await.unwrap();
+    let a = app.message(&token, thread, "m-a", "a").await;
+    let b = app.message(&token, thread, "m-b", "b").await;
+    let consumed = |n, seq| ev(n, "input.consumed", Some(turn), json!({ "input_seq": seq }));
+
+    // The first outcome is kept; a repeat is acknowledged without a seq.
+    assert!(d.event(consumed(2, a)).await.is_some());
+    assert_eq!(d.event(consumed(3, a)).await, None);
+    // An input that already started a turn has its outcome too.
+    assert_eq!(d.event(consumed(4, first)).await, None);
+    // A cancel keeps only the inputs that have no outcome yet.
+    let cancelled = ev(
+        5,
+        "input.cancelled",
+        None,
+        json!({ "input_seqs": [a, b], "reason": "user" }),
+    );
+    let seq = d.event(cancelled).await.expect("b is new");
+    let data: serde_json::Value =
+        sqlx::query_scalar("SELECT data FROM events WHERE thread_id = $1 AND seq = $2")
+            .bind(thread)
+            .bind(seq)
+            .fetch_one(&app.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(data["input_seqs"], json!([b]));
+    let fates: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE thread_id = $1 AND type IN ('input.consumed', 'input.cancelled')",
+    )
+    .bind(thread)
+    .fetch_one(&app.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(fates, 2);
+
+    // input.consumed without a turn_id, for an input consumed in a turn
+    // that has since closed, is taken.
+    let c = app.message(&token, thread, "m-c", "c").await;
+    d.event(turn_completed(6, turn)).await.unwrap();
+    assert!(
+        d.event(ev(7, "input.consumed", None, json!({ "input_seq": c })))
+            .await
+            .is_some()
+    );
+}
+
+#[tokio::test]
 async fn pr_open_with_one_key_opens_one_pull_request() {
     let db = need_db!();
     let app = TestApp::start(db).await;

@@ -254,6 +254,25 @@ impl Store {
         }
     }
 
+    /// Which of the inputs `seqs` already have an outcome in the log: an
+    /// `input.consumed` naming them, or an `input.cancelled` or
+    /// `turn.started` listing them.
+    pub async fn inputs_with_outcome(&self, thread_id: Uuid, seqs: &[i64]) -> StoreResult<Vec<i64>> {
+        Ok(sqlx::query_scalar(
+            "SELECT s FROM unnest($2::bigint[]) AS s
+             WHERE EXISTS (
+               SELECT 1 FROM events e
+               WHERE e.thread_id = $1 AND e.seq > s
+                 AND ((e.type = 'input.consumed' AND e.data->>'input_seq' = s::text)
+                   OR (e.type IN ('input.cancelled', 'turn.started')
+                       AND e.data->'input_seqs' @> jsonb_build_array(s))))",
+        )
+        .bind(thread_id)
+        .bind(seqs)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// The `seq` a daemon event became, if it was appended.
     pub async fn seq_of_boot_n(&self, thread_id: Uuid, boot_id: Uuid, n: i64) -> StoreResult<Option<i64>> {
         Ok(
