@@ -137,9 +137,45 @@ async fn refused_when_not_active_or_not_the_callers() {
 }
 
 #[tokio::test]
+async fn a_diff_is_waited_for_as_long_as_the_daemon_may_take() {
+    // The daemon has 60 seconds for `git.diff` (daemon-protocol.md); the
+    // route waits a little longer, and its HTTP limit is longer still.
+    let waited = nanode_control::Tunables::default().diff_timeout;
+    assert!(waited > Duration::from_secs(60), "{waited:?}");
+    assert!(nanode_control::app::DIFF_REQUEST_TIMEOUT > waited);
+    assert!(nanode_control::app::API_REQUEST_TIMEOUT < Duration::from_secs(60));
+
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| {
+        t.workspace_timeout = Duration::from_millis(300);
+        t.diff_timeout = Duration::from_secs(5);
+    })
+    .await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    // A diff answered after the time `fs.read` is allowed still arrives.
+    let call = get_later(&app, &token, &format!("/v1/threads/{thread}/diff"));
+    let (id, _) = next_call(&mut d).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    answer(&mut d, id, json!({ "repos": [] })).await;
+    assert_eq!(call.await.unwrap(), (200, json!({ "repos": [] })));
+    // `fs.read` keeps its own, shorter wait.
+    let call = get_later(&app, &token, &format!("/v1/threads/{thread}/files"));
+    let (id, _) = next_call(&mut d).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    answer(&mut d, id, json!({ "path": "", "entries": [] })).await;
+    assert_eq!(call.await.unwrap().0, 503);
+}
+
+#[tokio::test]
 async fn an_unanswered_request_times_out_cleanly() {
     let db = need_db!();
-    let app = TestApp::start_with(db, |t| t.workspace_timeout = Duration::from_millis(300)).await;
+    let app = TestApp::start_with(db, |t| {
+        t.workspace_timeout = Duration::from_millis(300);
+        t.diff_timeout = Duration::from_millis(300);
+    })
+    .await;
     let (_, token) = app.user();
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;

@@ -118,8 +118,12 @@ pub struct Tunables {
     /// answer: waking the thread, its daemon connecting, and the answer
     /// (90 seconds).
     pub terminal_open_wait: Duration,
-    /// How long `fs.read` and `git.diff` are waited for (10 seconds).
+    /// How long `fs.read` is waited for (10 seconds).
     pub workspace_timeout: Duration,
+    /// How long `git.diff` is waited for: the daemon's 60 seconds and a
+    /// margin (65 seconds). Its route's HTTP limit is
+    /// [`crate::app::DIFF_REQUEST_TIMEOUT`].
+    pub diff_timeout: Duration,
     /// GitHub (phase 6): how long GitHub's yes to "may this user push to
     /// this repository" is kept per user and repository (5 minutes).
     pub github_access_ttl: Duration,
@@ -183,6 +187,7 @@ impl Default for Tunables {
             live_view_requests_per_minute: 6,
             terminal_open_wait: Duration::from_secs(90),
             workspace_timeout: Duration::from_secs(10),
+            diff_timeout: Duration::from_secs(nanode_proto::daemon::REQUEST_TIMEOUT_SECS + 5),
             github_access_ttl: Duration::from_secs(5 * 60),
             github_refusal_ttl: Duration::from_secs(30),
             install_urls_per_minute: 6,

@@ -21,11 +21,16 @@ use crate::api::{P, Q, User};
 use crate::core::Core;
 use crate::error::{ApiError, ApiResult};
 
-/// The files and diff routes.
+/// The files route, for `api::router`.
 pub fn routes() -> Router<Core> {
-    Router::new()
-        .route("/v1/threads/{id}/files", get(files))
-        .route("/v1/threads/{id}/diff", get(diff))
+    Router::new().route("/v1/threads/{id}/files", get(files))
+}
+
+/// The diff route, mounted by `app` with
+/// [`crate::app::DIFF_REQUEST_TIMEOUT`]: `git.diff` may take the daemon 60
+/// seconds, longer than the API's limit.
+pub fn diff_routes() -> Router<Core> {
+    Router::new().route("/v1/threads/{id}/diff", get(diff))
 }
 
 /// The query of `GET …/files`. A missing `path` is the workspace itself.
@@ -45,18 +50,26 @@ async fn files(
         path: params.path,
         max_bytes: None,
     });
-    ask::<FilesResult>(&core, user, id, call).await.map(Json)
+    let wait = core.tunables.workspace_timeout;
+    ask::<FilesResult>(&core, user, id, call, wait).await.map(Json)
 }
 
 async fn diff(State(core): State<Core>, User(user): User, P(id): P<Uuid>) -> ApiResult<Json<Value>> {
-    ask::<DiffResult>(&core, user, id, ControlCall::GitDiff(Empty {}))
+    let wait = core.tunables.diff_timeout;
+    ask::<DiffResult>(&core, user, id, ControlCall::GitDiff(Empty {}), wait)
         .await
         .map(Json)
 }
 
-/// Ask the daemon of the caller's active thread, and answer its result as
-/// it gave it, once it has the shape `T`.
-async fn ask<T: DeserializeOwned>(core: &Core, user: Uuid, id: Uuid, call: ControlCall) -> ApiResult<Value> {
+/// Ask the daemon of the caller's active thread, waiting up to `wait`, and
+/// answer its result as it gave it, once it has the shape `T`.
+async fn ask<T: DeserializeOwned>(
+    core: &Core,
+    user: Uuid,
+    id: Uuid,
+    call: ControlCall,
+    wait: std::time::Duration,
+) -> ApiResult<Value> {
     let thread = crate::api::visible_thread(core, user, id).await?;
     if thread.state() != ThreadState::Active {
         return Err(ApiError::new(
@@ -66,7 +79,7 @@ async fn ask<T: DeserializeOwned>(core: &Core, user: Uuid, id: Uuid, call: Contr
     }
     let method = call.tag().to_owned();
     let answer = core
-        .ask_daemon(id, thread.generation, call, core.tunables.workspace_timeout)
+        .ask_daemon(id, thread.generation, call, wait)
         .await
         .ok_or_else(|| ApiError::new(ErrorCode::Unavailable, "The thread's machine did not answer."))?;
     answer_of::<T>(id, &method, answer)

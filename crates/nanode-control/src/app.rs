@@ -46,6 +46,10 @@ pub const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// `desktop.start`, then the provider's `expose_port`.
 pub const DESKTOP_REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// How long `GET /v1/threads/{id}/diff` may take: the daemon's 60 seconds
+/// for `git.diff` and the route's margin (`Tunables::diff_timeout`).
+pub const DIFF_REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// Answer 503 `unavailable`, in the error shape, when a request takes
 /// longer than `limit`.
 async fn request_timeout(
@@ -285,6 +289,11 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         DESKTOP_REQUEST_TIMEOUT,
         request_timeout,
     ));
+    // `git.diff` may take the daemon 60 seconds.
+    let diff = crate::files::diff_routes().layer(axum::middleware::from_fn_with_state(
+        DIFF_REQUEST_TIMEOUT,
+        request_timeout,
+    ));
     // GitHub linking's browser pages read from GitHub for up to 30 seconds.
     let github_pages = crate::github::link::pages().layer(axum::middleware::from_fn_with_state(
         crate::github::link::CALLBACK_TIMEOUT,
@@ -295,6 +304,7 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         .route("/v1/daemon/ws", get(crate::daemon_ws::upgrade));
     let router = api
         .merge(desktop)
+        .merge(diff)
         .merge(github_pages)
         .merge(sockets)
         .with_state(core.clone())
