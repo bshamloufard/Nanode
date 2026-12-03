@@ -1164,17 +1164,80 @@ async fn a_failing_run_on_the_watched_head_triggers_the_thread() {
     gh.settled().await;
     assert_eq!(gh.ci_events(thread).await.len(), 5);
     assert_eq!(gh.watches(thread).await[0].4, 1);
-    // So does a passing run on the head.
+    // A passing run on the head changes nothing (review finding S2).
     gh.fake
         .run_ci_at("acme", "web", "nanode/fix", &head)
         .await
         .unwrap();
     gh.settled().await;
-    assert_eq!(gh.watches(thread).await[0].4, 0);
+    assert_eq!(gh.watches(thread).await[0].4, 1);
 
     // A user who can no longer push gets nothing.
     gh.fake.set_role("acme", "web", octo.id, Some("triage")).unwrap();
     tokio::time::sleep(ACCESS_TTL + Duration::from_millis(100)).await;
+    gh.fake
+        .script_ci("acme", "web", "nanode/fix", CiScript::fails("test", b"boom\n"))
+        .unwrap();
+    gh.fake
+        .run_ci_at("acme", "web", "nanode/fix", &head)
+        .await
+        .unwrap();
+    gh.settled().await;
+    assert_eq!(gh.ci_events(thread).await.len(), 5);
+    gh.fake.shutdown().await;
+}
+
+/// Review finding S2: a repository whose lint passes while its tests fail
+/// reaches the limit; the fourth failure is one notice and later ones are
+/// silent, until the user sends a message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_passing_run_between_failures_does_not_lift_the_limit() {
+    let db = need_db!();
+    let gh = Gh::start(db).await;
+    let octo = gh.octo("octo");
+    let (_, token) = gh.app.user();
+    gh.link(&token, &octo).await;
+    let thread = gh.thread_on_web(&token).await;
+    for round in 0..6 {
+        // The agent pushes a fix that does not fix it: tests fail, lint
+        // passes.
+        let head = gh
+            .fake
+            .commit(
+                "acme",
+                "web",
+                "nanode/fix",
+                &[("a.txt", &format!("{round}\n"))],
+                "Try",
+            )
+            .unwrap();
+        gh.watch(thread, "nanode/fix", Some(&head)).await;
+        gh.fake
+            .script_ci("acme", "web", "nanode/fix", CiScript::fails("test", b"boom\n"))
+            .unwrap();
+        gh.fake
+            .run_ci_at("acme", "web", "nanode/fix", &head)
+            .await
+            .unwrap();
+        gh.fake
+            .run_ci_at("acme", "web", "nanode/fix", &head)
+            .await
+            .unwrap();
+        gh.settled().await;
+    }
+    let kinds: Vec<String> = gh.ci_events(thread).await.into_iter().map(|(k, _)| k).collect();
+    assert_eq!(
+        kinds,
+        [
+            "trigger.received",
+            "trigger.received",
+            "trigger.received",
+            "notice"
+        ]
+    );
+    // A message from the user starts the count again.
+    gh.app.message(&token, thread, "m-1", "look at CI").await;
+    let head = gh.fake.branch_head("acme", "web", "nanode/fix").unwrap();
     gh.fake
         .script_ci("acme", "web", "nanode/fix", CiScript::fails("test", b"boom\n"))
         .unwrap();

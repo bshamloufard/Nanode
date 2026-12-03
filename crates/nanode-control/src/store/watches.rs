@@ -31,10 +31,11 @@ pub struct WatchKey {
 pub enum CiStep {
     /// A trigger was appended (the count is now 1 to 3).
     Triggered,
-    /// The count passed 3: a notice was appended and nothing wakes.
+    /// The count reached 4: a notice was appended and nothing wakes.
     Noticed,
-    /// Nothing: the branch moved on, the trigger was appended before, or
-    /// the thread is `failed`, being deleted or gone.
+    /// Nothing: the count is past 4 (the notice was given), the branch
+    /// moved on, the trigger was appended before, or the thread is
+    /// `failed`, being deleted or gone.
     Nothing,
 }
 
@@ -120,23 +121,6 @@ pub(crate) async fn watches_for_run(
         .collect())
 }
 
-/// A passing run: the watches it concerns go back to no failures.
-pub(crate) async fn ci_passed(conn: &mut PgConnection, watches: &[WatchKey]) -> StoreResult<()> {
-    for w in watches {
-        sqlx::query(
-            "UPDATE thread_watches SET ci_failures = 0
-             WHERE thread_id = $1 AND repo_full_name = $2 AND branch = $3 AND head_sha = $4",
-        )
-        .bind(w.thread_id)
-        .bind(&w.repo_full_name)
-        .bind(&w.branch)
-        .bind(&w.head_sha)
-        .execute(&mut *conn)
-        .await?;
-    }
-    Ok(())
-}
-
 impl Store {
     /// Record the branches a push through the git proxy updated: one watch
     /// per branch, at the pushed commit; a deleted branch loses its watch.
@@ -209,8 +193,8 @@ impl Store {
 
     /// A failing CI run on one watch, in one transaction: unless the
     /// trigger was appended before or the branch has moved on, add one to
-    /// the watch's failures in a row and append `trigger` (up to three) or
-    /// `notice` (from the fourth on); then take the thread off the
+    /// the watch's failures and append `trigger` (up to three) or `notice`
+    /// (the fourth; later ones append nothing); then take the thread off the
     /// delivery's work. The thread must not be `failed` or being deleted.
     pub async fn apply_ci_failure(
         &self,
@@ -248,12 +232,14 @@ impl Store {
             .bind(&watch.head_sha)
             .fetch_optional(&mut *tx)
             .await?;
-            if let Some(count) = count {
-                let (event, s) = if count <= 3 {
-                    (trigger, CiStep::Triggered)
-                } else {
-                    (notice, CiStep::Noticed)
-                };
+            // Up to 3 a trigger, the fourth one notice, later ones nothing
+            // until the user sends a message.
+            let event = match count {
+                Some(1..=3) => Some((trigger, CiStep::Triggered)),
+                Some(4) => Some((notice, CiStep::Noticed)),
+                _ => None,
+            };
+            if let Some((event, s)) = event {
                 append_into(
                     &mut tx,
                     watch.thread_id,

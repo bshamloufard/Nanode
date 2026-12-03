@@ -166,8 +166,9 @@ pub fn action(event: &str, p: &Value) -> DeliveryAction {
                 _ => None,
             }
         }
+        // A passing run changes nothing: only a message from the user
+        // starts the count of failures again (decision 0019, rule 7).
         ("workflow_run", Some("completed")) => ci_run(p).and_then(|(run, conclusion)| match conclusion {
-            "success" => Some(DeliveryAction::CiPassed(run)),
             "failure" | "timed_out" | "startup_failure" => Some(DeliveryAction::CiFailed(run)),
             _ => None,
         }),
@@ -332,13 +333,15 @@ mod tests {
                 "{path:?}"
             );
         }
-        let mut passed = run.clone();
-        passed["workflow_run"]["conclusion"] = json!("success");
-        assert!(matches!(
-            action("workflow_run", &passed),
-            DeliveryAction::CiPassed(_)
-        ));
-        for c in ["cancelled", "skipped", "neutral", "action_required", "stale"] {
+        // A passing run changes nothing, like the other conclusions.
+        for c in [
+            "success",
+            "cancelled",
+            "skipped",
+            "neutral",
+            "action_required",
+            "stale",
+        ] {
             let mut other = run.clone();
             other["workflow_run"]["conclusion"] = json!(c);
             assert_eq!(action("workflow_run", &other), DeliveryAction::Ignore, "{c}");

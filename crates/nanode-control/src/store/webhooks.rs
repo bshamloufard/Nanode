@@ -76,10 +76,9 @@ pub enum DeliveryAction {
         /// `number`.
         number: i64,
     },
-    /// `workflow_run` `completed` with `success`.
-    CiPassed(CiRun),
     /// `workflow_run` `completed` with `failure`, `timed_out` or
-    /// `startup_failure`.
+    /// `startup_failure`. A passing run is [`DeliveryAction::Ignore`]: it
+    /// changes nothing (webhooks.md, CI runs).
     CiFailed(CiRun),
 }
 
@@ -195,17 +194,6 @@ impl Store {
                 number,
             } => {
                 super::watches::delete_pull_request_watches(&mut tx, repo_full_name, *number).await?;
-            }
-            DeliveryAction::CiPassed(run) => {
-                let watches = super::watches::watches_for_run(
-                    &mut tx,
-                    &run.repo_full_name,
-                    &run.branch,
-                    &run.head_sha,
-                    run.installation_id,
-                )
-                .await?;
-                super::watches::ci_passed(&mut tx, &watches).await?;
             }
             DeliveryAction::CiFailed(run) => {
                 let watches = super::watches::watches_for_run(

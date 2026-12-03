@@ -3,10 +3,11 @@
 //! A failing run's work, after the webhook's answer: for each thread whose
 //! watch the run concerns, ask whether the thread's user may still use the
 //! repository through the run's installation, fetch the first failed job's
-//! log once, and append the trigger (or, from the fourth failure in a row,
-//! the notice) in one transaction that also takes the thread off the
-//! delivery's work. A trigger wakes the thread the way a message does;
-//! the queue, the service-wide limit and the budgets apply as to any input.
+//! log once, and append the trigger (or, for the fourth failure since the
+//! user's last message, the notice; later failures append nothing) in one
+//! transaction that also takes the thread off the delivery's work. A
+//! trigger wakes the thread the way a message does; the queue, the
+//! service-wide limit and the budgets apply as to any input.
 //!
 //! The trigger's text is Nanode's: names from the payload and the API are
 //! cut to one line of at most 200 characters, and the log is quoted between
@@ -152,13 +153,14 @@ pub fn trigger_id(run: &CiRun) -> String {
     format!("github_ci:{}:{}", run.run_id, run.run_attempt)
 }
 
-/// The notice of the fourth failure in a row. Nothing from the payload.
+/// The notice of the fourth failure since the user's last message, given
+/// once. Nothing from the payload.
 pub fn limit_notice() -> Notice {
     Notice {
         level: NoticeLevel::Warning,
         code: ErrorCode::CiTriggerLimit,
-        message: "CI failed a fourth time in a row on a branch this thread pushed. The agent is not woken \
-                  for CI on it again until you send a message."
+        message: "CI failed a fourth time on a branch this thread pushed since your last message. The agent \
+                  is not woken for CI on it again until you send a message."
             .to_owned(),
     }
 }
@@ -274,7 +276,9 @@ async fn one_thread(
                 crate::ops::wake_if_asleep(core, thread, ThreadStateReason::Trigger);
             }
         }
-        CiStep::Noticed => tracing::info!(%thread_id, "ci: fourth failure in a row; notice appended"),
+        CiStep::Noticed => {
+            tracing::info!(%thread_id, "ci: fourth failure since the user's last message; notice appended")
+        }
         CiStep::Nothing => {}
     }
     Ok(())
