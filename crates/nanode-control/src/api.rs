@@ -316,13 +316,58 @@ async fn mark_read(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// [`EventsQuery`] with a signed `limit`, so a negative one is clamped like
+/// a too large one instead of failing to parse.
+#[derive(serde::Deserialize)]
+struct RawEventsQuery {
+    after_seq: Option<i64>,
+    before_seq: Option<i64>,
+    limit: Option<i64>,
+}
+
+impl RawEventsQuery {
+    fn into_query(self) -> EventsQuery {
+        EventsQuery {
+            after_seq: self.after_seq,
+            before_seq: self.before_seq,
+            limit: self.limit.map(|l| u32::try_from(l.max(1)).unwrap_or(u32::MAX)),
+        }
+    }
+}
+
+/// The settings patch fields the protocol types as unsigned. A negative or
+/// too large integer there is `setting_out_of_range`, not a parse failure.
+const UNSIGNED_SETTINGS: [(&str, u64); 4] = [
+    ("idle_to_warm_secs", u64::MAX),
+    ("warm_to_cold_secs", u64::MAX),
+    ("max_active_threads", u32::MAX as u64),
+    ("max_turn_secs", u64::MAX),
+];
+
+fn settings_patch(raw: serde_json::Value) -> ApiResult<SettingsPatch> {
+    for (field, max) in UNSIGNED_SETTINGS {
+        let Some(n) = raw.get(field).and_then(serde_json::Value::as_number) else {
+            continue;
+        };
+        let fits = n.as_u64().is_some_and(|v| v <= max);
+        if !fits && (n.is_i64() || n.is_u64()) {
+            return Err(ApiError::new(
+                ErrorCode::SettingOutOfRange,
+                "A setting is out of its range.",
+            ));
+        }
+    }
+    serde_json::from_value(raw).map_err(|e| ApiError::invalid(e.to_string()))
+}
+
 async fn events(
     State(core): State<Core>,
     User(user): User,
     P(id): P<Uuid>,
-    Q(q): Q<EventsQuery>,
+    Q(q): Q<RawEventsQuery>,
 ) -> ApiResult<Json<EventsPage>> {
     let page = q
+        .into_query()
         .resolve()
         .map_err(|_| ApiError::invalid("Give after_seq or before_seq, not both."))?;
     let thread = visible_thread(&core, user, id).await?;
@@ -391,8 +436,9 @@ async fn me(State(core): State<Core>, User(user): User) -> ApiResult<Json<Me>> {
 async fn patch_settings(
     State(core): State<Core>,
     User(user): User,
-    Body(patch): Body<SettingsPatch>,
+    Body(raw): Body<serde_json::Value>,
 ) -> ApiResult<Json<Settings>> {
+    let patch = settings_patch(raw)?;
     patch
         .check_ranges(&limits(&core))
         .map_err(|code| ApiError::new(code, "A setting is out of its range."))?;

@@ -294,6 +294,54 @@ async fn a_new_thread_with_a_used_client_msg_id_is_refused() {
 }
 
 #[tokio::test]
+async fn negative_numbers_are_out_of_range_not_malformed() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    // A negative page size is clamped like a too large one.
+    let (status, page) = app
+        .get(&token, &format!("/v1/threads/{thread}/events?limit=-5"))
+        .await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["events"].as_array().map(Vec::len), Some(1));
+    for patch in [
+        json!({ "max_turn_secs": -1 }),
+        json!({ "max_active_threads": -1 }),
+        json!({ "max_active_threads": 1u64 << 40 }),
+        json!({ "idle_to_warm_secs": -600 }),
+    ] {
+        let r = app
+            .http
+            .patch(app.url("/v1/me/settings"))
+            .bearer_auth(&token)
+            .json(&patch)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "{patch}");
+        assert_eq!(
+            r.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+            "setting_out_of_range",
+            "{patch}"
+        );
+    }
+    // Not a number at all is still malformed.
+    let r = app
+        .http
+        .patch(app.url("/v1/me/settings"))
+        .bearer_auth(&token)
+        .json(&json!({ "max_turn_secs": "long" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+        "invalid_request"
+    );
+}
+
+#[tokio::test]
 async fn a_settings_patch_keeps_following_the_server_default_model() {
     let db = need_db!();
     let app = TestApp::start(db).await;
