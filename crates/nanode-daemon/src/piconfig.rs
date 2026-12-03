@@ -135,7 +135,7 @@ mod tests {
         let files = PiFiles {
             agent_dir: dir.path(),
             forwarder: "127.0.0.1:4321".parse().unwrap(),
-            model: "claude-opus-5-5",
+            model: "nanode-test-model",
             socket: Path::new("/var/lib/nanode/run/daemon.sock"),
             notes: Path::new("/var/lib/nanode/notes.md"),
         };
