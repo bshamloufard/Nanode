@@ -104,13 +104,11 @@ enum Command {
     #[command(hide = true)]
     AgentOp,
     /// The desktop's web port: serves noVNC and relays RFB over WebSocket
-    /// to the VNC server, as the agent user. Reads the VNC password from
-    /// standard input; the daemon runs it.
+    /// to the VNC server, as the agent user. Serves on the listening socket
+    /// it gets as standard input; the VNC password and the path come in
+    /// its environment. The daemon runs it.
     #[command(hide = true)]
     DesktopBridge {
-        /// The loopback port to listen on; 0 picks one.
-        #[arg(long)]
-        port: u16,
         /// The VNC server's loopback port.
         #[arg(long)]
         vnc_port: u16,
@@ -126,8 +124,8 @@ fn main() -> ExitCode {
         Some(Command::GitCredential { socket, action }) => return git_credential(socket, action),
         Some(Command::WriteFiles) => return agentfs::write_files_command(),
         Some(Command::AgentOp) => return capsule::agentop::agent_op_command(),
-        Some(Command::DesktopBridge { port, vnc_port, web }) => {
-            return desktop::bridge_command(*port, *vnc_port, web.clone());
+        Some(Command::DesktopBridge { vnc_port, web }) => {
+            return desktop::bridge_command(*vnc_port, web.clone());
         }
         None => {}
     }

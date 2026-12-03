@@ -602,6 +602,9 @@ impl Core {
     fn on_msg(&mut self, msg: Msg) {
         match msg {
             Msg::Hello(reply) => {
+                // Saying hello again, the machine runs: after a pause it
+                // was resumed, so the desktop may start again.
+                self.desktop.release();
                 let _ = reply.send(HelloState {
                     harness_version: self.harness_version.clone(),
                     last_input_seq: self.mark.mark(),
@@ -613,11 +616,10 @@ impl Core {
                         .filter(|a| !matches!(a.waiter, Waiter::Gone))
                         .filter_map(|a| a.approval_id)
                         .collect(),
-                    capabilities: if self.desktop.unavailable().is_none() {
-                        vec![Capability::Desktop]
-                    } else {
-                        Vec::new()
-                    },
+                    capabilities: capabilities(
+                        self.desktop.unavailable().is_none(),
+                        crate::record::can_record(),
+                    ),
                 });
             }
             Msg::Connected {
@@ -745,12 +747,17 @@ impl Core {
                 let tags = self.outbox.ack(ack.n);
                 self.acknowledge(&tags);
             }
-            ControlToDaemon::Input(input) => self.on_input(Waiting {
-                seq: input.seq,
-                kind: input.kind,
-                mode: input.mode,
-                text: input.text,
-            }),
+            ControlToDaemon::Input(input) => {
+                // An input means the thread runs: a pause, if one was on
+                // its way, gave way, and the desktop may start again.
+                self.desktop.release();
+                self.on_input(Waiting {
+                    seq: input.seq,
+                    kind: input.kind,
+                    mode: input.mode,
+                    text: input.text,
+                });
+            }
             ControlToDaemon::Abort(abort) => self.on_abort(&abort),
             ControlToDaemon::ApprovalResolved(resolution) => self.on_resolved(&resolution),
             ControlToDaemon::Token(tokens) => self.set_tokens(&tokens.proxy_token, &tokens.git_token),
@@ -776,10 +783,13 @@ impl Core {
                 // A write in progress is finished first; the harness is
                 // stopped on the way out, and starts no new work meanwhile.
                 self.shutdown_requested = true;
+                // The answer is queued before the stop: the connection
+                // sends what is queued once it sees the stop, then closes.
+                self.send(DaemonToControl::Res(Response::done(req.id)));
                 if !self.capsules.is_running() {
                     let _ = self.stop.send(true);
                 }
-                Response::done(req.id)
+                return;
             }
             ControlCall::CapsuleWrite(w) => {
                 tracing::info!(reason = ?w.reason, "capsule.write");
@@ -790,7 +800,10 @@ impl Core {
                     // write is asked only once nothing of the desktop runs
                     // and its stop is reported.
                     // The browser and a recording end first, briefly, so
-                    // that neither is left half-stopped by the kill.
+                    // that neither is left half-stopped by the kill. From
+                    // here no desktop starts until the machine runs again
+                    // (a hello, an input, or a write that fails).
+                    self.desktop.hold();
                     let tools = self.tools.clone();
                     let desktop = self.desktop.clone();
                     let internal = self.internal_tx.clone();
@@ -835,6 +848,12 @@ impl Core {
         let link = self.link.clone();
         let id = req.id;
         let unavailable = |why: String| ErrorInfo::new(codes::DESKTOP_UNAVAILABLE, why);
+        // `desktop_unavailable` only for what has no desktop to offer; a
+        // desktop that failed (to start, or held for a pause) is `internal`.
+        let failure = move |e: crate::desktop::DesktopError| match e {
+            crate::desktop::DesktopError::Unavailable(_) => unavailable(e.to_string()),
+            _ => ErrorInfo::new(codes::INTERNAL, e.to_string()),
+        };
         tokio::spawn(async move {
             let res = match req.call {
                 ControlCall::DesktopStart(params) => {
@@ -845,13 +864,13 @@ impl Core {
                                 let result = DesktopStartResult {
                                     display: started.screen.display,
                                     web_port: started.web_port,
-                                    web_path: String::new(),
+                                    web_path: started.web_path.expose().to_owned(),
                                 };
                                 Response::success(id, &result).unwrap_or_else(|e| {
                                     Response::failure(id, ErrorInfo::new(codes::INTERNAL, e.to_string()))
                                 })
                             }
-                            Err(e) => Response::failure(id, unavailable(e.to_string())),
+                            Err(e) => Response::failure(id, failure(e)),
                         },
                     }
                 }
@@ -868,7 +887,7 @@ impl Core {
                     Some(why) => Response::failure(id, unavailable(why.to_owned())),
                     None => match desktop.control(params.holder).await {
                         Ok(()) => Response::done(id),
-                        Err(e) => Response::failure(id, ErrorInfo::new(codes::INTERNAL, e.to_string())),
+                        Err(e) => Response::failure(id, failure(e)),
                     },
                 },
                 other => Response::failure(
@@ -2291,7 +2310,12 @@ impl Core {
                     return;
                 }
                 match self.refuse_write(id) {
-                    Some(res) => self.send(DaemonToControl::Res(res)),
+                    Some(res) => {
+                        // No capsule, so the control plane will not pause
+                        // on this answer.
+                        self.desktop.release();
+                        self.send(DaemonToControl::Res(res));
+                    }
                     None => self.ask_write(Some(id), repair),
                 }
             }
@@ -2342,8 +2366,6 @@ impl Core {
         })
     }
 
-    /// Asks for a capsule write; `request` is a `capsule.write` to answer
-    /// when it ends, `repair` one that must not be skipped.
     /// The answer to `capsule.write` request `id` when no capsule can be
     /// written now.
     fn refuse_write(&self, id: u64) -> Option<Response> {
@@ -2355,6 +2377,8 @@ impl Core {
         })
     }
 
+    /// Asks for a capsule write; `request` is a `capsule.write` to answer
+    /// when it ends, `repair` one that must not be skipped.
     fn ask_write(&mut self, request: Option<u64>, repair: bool) {
         self.capsules.ask(request.map(|id| (self.conn_gen, id)), repair);
         self.maybe_write();
@@ -2415,6 +2439,9 @@ impl Core {
             }
             Err(e) => {
                 tracing::warn!(error = %e, "the capsule write failed; the previous capsule stays in force");
+                // A pause waiting on it is not answered with a capsule:
+                // the desktop is no longer held for it.
+                self.desktop.release();
                 Err(ErrorInfo::new(
                     codes::INTERNAL,
                     format!(
@@ -2649,7 +2676,19 @@ impl Core {
         {
             tracing::warn!("the screen tools did not stop in time");
         }
+        // Nothing starts it again on the way out.
+        self.desktop.hold();
         self.desktop.stop("shutdown").await;
+    }
+}
+
+/// `hello.capabilities`: `desktop` when the desktop can run, and `record`
+/// when a recording can be made of it.
+fn capabilities(desktop: bool, record: bool) -> Vec<Capability> {
+    match (desktop, record) {
+        (true, true) => vec![Capability::Desktop, Capability::Record],
+        (true, false) => vec![Capability::Desktop],
+        (false, _) => Vec::new(),
     }
 }
 
@@ -3063,5 +3102,95 @@ mod tests {
     fn a_leading_slash_gets_a_space() {
         assert_eq!(prompt_text("/hello"), " /hello");
         assert_eq!(prompt_text("hello /x"), "hello /x");
+    }
+
+    #[test]
+    fn hello_says_record_when_the_recorder_can_run() {
+        assert_eq!(
+            capabilities(true, true),
+            [Capability::Desktop, Capability::Record]
+        );
+        assert_eq!(capabilities(true, false), [Capability::Desktop]);
+        assert_eq!(capabilities(false, true), []);
+    }
+
+    /// The connection sends what is queued once it sees the stop, and then
+    /// closes: the answer to `shutdown` must be queued by then. Checked as
+    /// the connection does it, from another thread, many times over.
+    #[test]
+    fn the_answer_to_shutdown_is_queued_before_the_stop() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let dir = tempfile::tempdir().expect("tmp");
+        let settings = Settings {
+            home: dir.path().join("home"),
+            workspace: dir.path().join("workspace"),
+            pi_bin: dir.path().join("no-pi"),
+            extension_dir: dir.path().join("no-extension"),
+            agent_user: None,
+            allow_root_agent: true,
+            exe: dir.path().join("no-nanoded"),
+            chromium_bin: None,
+            test: Default::default(),
+        };
+        let (stop, mut stopped) = watch::channel(false);
+        let (target, _target) = watch::channel(Target::default());
+        let forwarder = "127.0.0.1:9".parse().expect("address");
+        let (core, _task) = {
+            let _rt = rt.enter();
+            start(
+                settings,
+                Resolution::Same,
+                Uuid::new_v4(),
+                stop,
+                target,
+                forwarder,
+            )
+        };
+        let welcome: Welcome = serde_json::from_value(json!({
+            "protocol": 1,
+            "thread_id": Uuid::new_v4(),
+            "session_token": "fake-session-token",
+            "proxy_token": "fake-proxy-token",
+            "git_token": "fake-git-token",
+            "acked_event_n": 0,
+            "resolved_approvals": [],
+            "config": {
+                "model": "fake-model",
+                "git_user": {"name": "Fake", "email": "fake@example.invalid"},
+                "git_proxy_url": "http://127.0.0.1:9/git"
+            }
+        }))
+        .expect("welcome");
+        let (link, mut out) = mpsc::unbounded_channel();
+        core.send(Msg::Connected {
+            welcome: Box::new(welcome),
+            link,
+            control_url: Url::parse("ws://127.0.0.1:9/").expect("url"),
+            opened_with: "fake-daemon-token".to_owned(),
+        })
+        .expect("core");
+        for id in 1..=300 {
+            stopped.borrow_and_update();
+            core.send(Msg::Control(Box::new(ControlToDaemon::Req(ControlRequest {
+                id,
+                call: ControlCall::Shutdown(nanode_proto::daemon::Shutdown {
+                    reason: "test".to_owned(),
+                }),
+            }))))
+            .expect("core");
+            while !stopped.has_changed().expect("stop") {
+                std::hint::spin_loop();
+            }
+            let mut answered = false;
+            while let Ok(msg) = out.try_recv() {
+                answered |= matches!(msg, DaemonToControl::Res(res) if res.id == id);
+            }
+            assert!(answered, "shutdown {id}: the stop came before its answer");
+        }
+        rt.shutdown_background();
     }
 }

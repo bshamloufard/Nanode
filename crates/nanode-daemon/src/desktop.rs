@@ -22,16 +22,30 @@
 //! live view), or a tool through [`Desktop::ensure`]. Then, as the agent
 //! user and in one process group ([`session`]): Xvfb, openbox, x11vnc on
 //! loopback with a password new for each start, and `nanoded
-//! desktop-bridge` on loopback serving noVNC and RFB over WebSocket
-//! ([`bridge`]). All of it ends on `desktop.stop`, on a pause (`capsule.write`
-//! with reason `pause` or `repair`), when the daemon exits, and, through the
+//! desktop-bridge` on a loopback port the daemon binds, serving noVNC and
+//! RFB over WebSocket under a path new for each start ([`bridge`]). All of
+//! it ends on `desktop.stop`, on a pause (`capsule.write` with reason
+//! `pause` or `repair`), when the daemon exits, and, through the
 //! parent-death signal of the agent user's switch, when the daemon dies.
+//! The group is recorded as soon as its leader starts, so a daemon started
+//! after one that was killed ends what it left.
+//!
+//! # A pause
+//!
+//! The machine may be frozen the moment the pause's `capsule.write` is
+//! answered, and the desktop runs outside the machine's process group. So
+//! the daemon first [holds](Desktop::hold) the desktop (no start until the
+//! machine runs again), kills it, waits until it is gone, and only then
+//! writes the capsule. A start in progress when the kill comes ends at
+//! once.
 //!
 //! # Control
 //!
 //! One holder at a time. While it is the agent, x11vnc is view-only: a
 //! viewer watches but its keys and pointer are dropped. While it is the
-//! user, x11vnc takes them and [`Desktop::input`] is refused.
+//! user, x11vnc takes them and [`Desktop::input`] is refused. The user can
+//! take control only of a running desktop, and control returns to the
+//! agent whenever the desktop stops.
 
 mod bridge;
 mod rfb;
@@ -41,12 +55,14 @@ mod setup;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use nanode_proto::events::DesktopState;
-use nanode_proto::{ControlHolder, DesktopInfo};
+use nanode_proto::{ControlHolder, DesktopInfo, Secret};
+use tokio::sync::watch;
 
 pub use bridge::command as bridge_command;
-pub use setup::Setup;
+pub use setup::{Setup, find_program};
 
 use crate::users::Runner;
 use session::Session;
@@ -57,6 +73,15 @@ pub const DEFAULT_SIZE: (u32, u32) = (1280, 800);
 /// The smallest and largest screens `desktop.start` accepts.
 pub const MIN_SIZE: (u32, u32) = (320, 240);
 pub const MAX_SIZE: (u32, u32) = (3840, 2160);
+
+/// The longest a [`Desktop::hold`] lasts without a [`Desktop::release`]:
+/// the control plane's own limit on a pause. By then the machine was
+/// paused and runs again, or the pause gave way without a word to the
+/// daemon.
+pub const PAUSE_HOLD: Duration = Duration::from_secs(600);
+
+/// Why a start is refused while the desktop is held.
+const PAUSING: &str = "the machine is pausing; the desktop can start again once it runs";
 
 /// A running desktop.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,19 +98,25 @@ pub struct Screen {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Started {
     pub screen: Screen,
-    /// The bridge's loopback port: noVNC at `/vnc.html`, RFB at `/websockify`.
+    /// The bridge's loopback port.
     pub web_port: u16,
+    /// `/`, a random segment, `/`: noVNC at `{web_path}vnc.html`, RFB at
+    /// `{web_path}websockify`. A credential: `Debug` does not show it.
+    pub web_path: Secret,
 }
 
 /// Why a desktop call failed.
 #[derive(Debug)]
 pub enum DesktopError {
-    /// A program the desktop needs is missing, or it could not start.
-    /// Daemon code `desktop_unavailable`.
+    /// This daemon has no desktop set up (a program it needs is missing),
+    /// or what was asked needs a running desktop and none runs. Daemon
+    /// code `desktop_unavailable`.
     Unavailable(String),
     /// The user holds the mouse and keyboard; the agent's input is refused.
     UserHasControl,
-    /// The input could not be sent.
+    /// The desktop could not do what was asked: it failed to start, it is
+    /// held for a pause, or the input could not be sent. Daemon code
+    /// `internal`.
     Failed(String),
 }
 
@@ -96,7 +127,7 @@ impl std::fmt::Display for DesktopError {
             Self::UserHasControl => {
                 f.write_str("the user has control of the desktop; wait until it is handed back")
             }
-            Self::Failed(why) => write!(f, "input failed: {why}"),
+            Self::Failed(why) => f.write_str(why),
         }
     }
 }
@@ -168,6 +199,23 @@ struct State {
     /// Counts starts, so that a session that gave up after a newer one
     /// started changes nothing.
     generation: u64,
+    /// The last generation that gave up, also before its start returned.
+    gave_up: u64,
+    /// The stop of a start in progress, set by [`Desktop::kill_now`] and
+    /// [`Desktop::stop`].
+    starting: Option<Arc<watch::Sender<bool>>>,
+    /// No desktop starts before this: the machine is about to pause.
+    held_until: Option<Instant>,
+}
+
+impl State {
+    fn held(&self) -> bool {
+        self.held_until.is_some_and(|until| Instant::now() < until)
+    }
+
+    fn running(&self) -> bool {
+        self.session.is_some() || self.attached.is_some()
+    }
 }
 
 impl Desktop {
@@ -211,6 +259,9 @@ impl Desktop {
                     attached: None,
                     session: None,
                     generation: 0,
+                    gave_up: 0,
+                    starting: None,
+                    held_until: None,
                 }),
                 ops: tokio::sync::Mutex::new(()),
                 reporter: Mutex::new(None),
@@ -236,7 +287,7 @@ impl Desktop {
     pub fn info(&self) -> DesktopInfo {
         let state = self.state();
         DesktopInfo {
-            running: state.session.is_some() || state.attached.is_some(),
+            running: state.running(),
             control: state.holder.clone(),
         }
     }
@@ -249,8 +300,11 @@ impl Desktop {
 
     /// Start the desktop if it is not running and return its screen.
     /// Repeating it starts nothing more. `size` is used only by the call
-    /// that starts it.
+    /// that starts it. Refused while the desktop is held for a pause.
     pub async fn ensure(&self, size: Option<(u32, u32)>) -> Result<Screen, DesktopError> {
+        if self.state().held() {
+            return Err(DesktopError::Failed(PAUSING.to_owned()));
+        }
         if let Some(screen) = self.screen() {
             return Ok(screen);
         }
@@ -258,17 +312,18 @@ impl Desktop {
     }
 
     /// `desktop.start`: starts the desktop, or answers the running one.
-    /// `size` is clamped to [`MIN_SIZE`]..=[`MAX_SIZE`].
+    /// `size` is clamped to [`MIN_SIZE`]..=[`MAX_SIZE`]. Refused while the
+    /// desktop is held for a pause.
     pub async fn start(&self, size: Option<(u32, u32)>) -> Result<Started, DesktopError> {
         let setup = self.inner.setup.clone().map_err(DesktopError::Unavailable)?;
         let _ops = self.inner.ops.lock().await;
-        let (holder, generation) = {
+        let (holder, generation, stop) = {
             let mut state = self.state();
+            if state.held() {
+                return Err(DesktopError::Failed(PAUSING.to_owned()));
+            }
             if let Some(session) = &state.session {
-                return Ok(Started {
-                    screen: session.screen().clone(),
-                    web_port: session.web_port(),
-                });
+                return Ok(started(session));
             }
             if state.attached.is_some() {
                 return Err(DesktopError::Unavailable(
@@ -276,7 +331,9 @@ impl Desktop {
                 ));
             }
             state.generation += 1;
-            (state.holder.clone(), state.generation)
+            let stop = Arc::new(watch::channel(false).0);
+            state.starting = Some(Arc::clone(&stop));
+            (state.holder.clone(), state.generation, stop)
         };
         let (w, h) = size.unwrap_or(DEFAULT_SIZE);
         let size = (w.clamp(MIN_SIZE.0, MAX_SIZE.0), h.clamp(MIN_SIZE.1, MAX_SIZE.1));
@@ -286,59 +343,99 @@ impl Desktop {
                 Desktop { inner }.gave_up(generation, &reason);
             }
         });
-        let session = Session::start(self.inner.runner.clone(), setup, size, holder.clone(), on_end)
-            .await
-            .map_err(|e| DesktopError::Unavailable(format!("it could not start: {e}")))?;
-        let started = Started {
-            screen: session.screen().clone(),
-            web_port: session.web_port(),
-        };
-        self.state().session = Some(session);
-        self.write_env(Some(&started.screen.display));
-        self.report(true, holder, "started");
-        Ok(started)
+        let result = Session::start(self.inner.runner.clone(), setup, size, holder, on_end, stop).await;
+        let mut state = self.state();
+        state.starting = None;
+        let session =
+            result.map_err(|e| DesktopError::Failed(format!("the desktop could not start: {e}")))?;
+        if state.gave_up == generation {
+            return Err(DesktopError::Failed(
+                "the desktop could not start: it ended as soon as it started".to_owned(),
+            ));
+        }
+        // Stored even when a kill came after the start returned: the
+        // session is ending, and a stop then waits until it has.
+        let answer = started(&session);
+        state.session = Some(session);
+        self.write_env(Some(&answer.screen.display));
+        self.report(&state, "started");
+        Ok(answer)
     }
 
     /// `desktop.stop`, a pause or the daemon's exit: ends every process of
-    /// the desktop and waits until they are gone. Control returns to the
-    /// agent. Nothing happens, and nothing is reported, when it is not
-    /// running.
+    /// the desktop (a start in progress included) and waits until they are
+    /// gone. Control returns to the agent in every case; a change is
+    /// reported, and nothing when nothing ran and nothing changed.
     pub async fn stop(&self, reason: &str) {
+        self.end_start();
         let _ops = self.inner.ops.lock().await;
-        let Some(session) = self.state().session.take() else {
-            return;
-        };
-        session.stop().await;
-        self.state().holder = ControlHolder::Agent;
-        self.write_env(None);
-        self.report(false, ControlHolder::Agent, reason);
+        let session = self.state().session.take();
+        if let Some(session) = &session {
+            session.stop().await;
+        }
+        let mut state = self.state();
+        let handed_back = state.holder != ControlHolder::Agent;
+        state.holder = ControlHolder::Agent;
+        if session.is_some() {
+            self.write_env(None);
+        }
+        if session.is_some() || handed_back {
+            self.report(&state, reason);
+        }
     }
 
     /// Sends `SIGKILL` to every process of the desktop at once, without
-    /// waiting; [`Desktop::stop`] then finishes. For a pause, after which
-    /// the machine may be frozen at any moment.
+    /// waiting, and ends a start in progress; [`Desktop::stop`] then
+    /// finishes. For a pause, after which the machine may be frozen at any
+    /// moment.
     pub fn kill_now(&self) {
-        if let Some(session) = &self.state().session {
+        let state = self.state();
+        if let Some(stop) = &state.starting {
+            stop.send_replace(true);
+        }
+        if let Some(session) = &state.session {
             session.kill_now();
         }
     }
 
+    /// No desktop starts, through `desktop.start` or a tool, until
+    /// [`Desktop::release`] (or for [`PAUSE_HOLD`] at most): the machine
+    /// is about to pause. A running desktop is not touched.
+    pub fn hold(&self) {
+        self.state().held_until = Some(Instant::now() + PAUSE_HOLD);
+    }
+
+    /// The machine runs again (or will not pause): the desktop may start.
+    pub fn release(&self) {
+        self.state().held_until = None;
+    }
+
     /// `desktop.control`: who holds the mouse and keyboard. Returns once
-    /// the VNC server follows it. Repeating it changes nothing.
+    /// the VNC server follows it. Repeating it changes nothing. The user
+    /// can take control only of a running desktop
+    /// ([`DesktopError::Unavailable`] otherwise); handing it to the agent
+    /// always succeeds.
     pub async fn control(&self, holder: ControlHolder) -> Result<(), DesktopError> {
         let _ops = self.inner.ops.lock().await;
-        let (session, running) = {
+        let session = {
             let mut state = self.state();
+            if holder == ControlHolder::User && !state.running() {
+                return Err(DesktopError::Unavailable(
+                    "the desktop is not running; start it before taking control".to_owned(),
+                ));
+            }
             if state.holder == holder {
                 return Ok(());
             }
             state.holder = holder.clone();
-            (state.session.clone(), state.session.is_some())
+            state.session.clone()
         };
         if let Some(session) = session {
-            session.set_holder(holder.clone()).await;
+            session.set_holder(holder).await;
         }
-        self.report(running, holder, "control");
+        // Read again: the desktop may have given up meanwhile.
+        let state = self.state();
+        self.report(&state, "control");
         Ok(())
     }
 
@@ -383,13 +480,14 @@ impl Desktop {
         let out = cmd
             .output()
             .await
-            .map_err(|e| DesktopError::Failed(format!("xdotool: {e}")))?;
+            .map_err(|e| DesktopError::Failed(format!("input failed: xdotool: {e}")))?;
         if out.status.success() {
             Ok(())
         } else {
-            Err(DesktopError::Failed(
-                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-            ))
+            Err(DesktopError::Failed(format!(
+                "input failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )))
         }
     }
 
@@ -398,22 +496,34 @@ impl Desktop {
         current_screen(&self.state())
     }
 
+    /// Ends a start in progress at once.
+    fn end_start(&self) {
+        if let Some(stop) = &self.state().starting {
+            stop.send_replace(true);
+        }
+    }
+
     /// A session gave up (a part kept exiting): unless a newer one runs,
     /// the desktop is stopped.
     fn gave_up(&self, generation: u64, reason: &str) {
-        {
-            let mut state = self.state();
-            if state.generation != generation || state.session.is_none() {
-                return;
-            }
-            state.session = None;
-            state.holder = ControlHolder::Agent;
+        let mut state = self.state();
+        if state.generation != generation {
+            return;
         }
+        state.gave_up = generation;
+        if state.session.is_none() {
+            return;
+        }
+        state.session = None;
+        state.holder = ControlHolder::Agent;
         self.write_env(None);
-        self.report(false, ControlHolder::Agent, &format!("failed: {reason}"));
+        self.report(&state, &format!("failed: {reason}"));
     }
 
-    fn report(&self, running: bool, control: ControlHolder, reason: &str) {
+    /// Reports `state` as it is. Called with the state locked, so that the
+    /// reports come in the order of the changes and the last one says what
+    /// is true.
+    fn report(&self, state: &State, reason: &str) {
         let reporter = self
             .inner
             .reporter
@@ -421,8 +531,8 @@ impl Desktop {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(report) = reporter.as_ref() {
             report(DesktopState {
-                running,
-                control,
+                running: state.running(),
+                control: state.holder.clone(),
                 reason: reason.to_owned(),
             });
         }
@@ -431,12 +541,8 @@ impl Desktop {
     /// Writes the agent's environment file: `DISPLAY` for `display`, or
     /// nothing.
     fn write_env(&self, display: Option<&str>) {
-        let Some(path) = self.env_file() else {
-            return;
-        };
-        let text = display.map_or_else(String::new, env_text);
-        if let Err(e) = crate::files::write_atomic(&path, text.as_bytes(), 0o644) {
-            tracing::warn!(error = %e, path = %path.display(), "cannot write the desktop's environment file");
+        if let Some(path) = self.env_file() {
+            write_env_file(&path, display);
         }
     }
 
@@ -448,12 +554,30 @@ impl Desktop {
     }
 }
 
+/// What `desktop.start` answers for a running session.
+fn started(session: &Session) -> Started {
+    Started {
+        screen: session.screen(),
+        web_port: session.web_port(),
+        web_path: session.web_path().clone(),
+    }
+}
+
 fn current_screen(state: &State) -> Option<Screen> {
     state
         .session
         .as_ref()
-        .map(|s| s.screen().clone())
+        .map(Session::screen)
         .or_else(|| state.attached.clone())
+}
+
+/// Writes the agent's environment file at `path`: `DISPLAY` for
+/// `display`, or nothing.
+fn write_env_file(path: &Path, display: Option<&str>) {
+    let text = display.map_or_else(String::new, env_text);
+    if let Err(e) = crate::files::write_atomic(path, text.as_bytes(), 0o644) {
+        tracing::warn!(error = %e, path = %path.display(), "cannot write the desktop's environment file");
+    }
 }
 
 /// The environment file's text while the desktop runs on `display`.
@@ -535,94 +659,4 @@ fn xdotool_args(input: &Input) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_click_moves_then_clicks() {
-        let args = xdotool_args(&Input::Click {
-            x: 10,
-            y: 20,
-            button: Button::Right,
-            count: 2,
-        });
-        assert_eq!(args, ["mousemove", "10", "20", "click", "--repeat", "2", "3"]);
-    }
-
-    #[test]
-    fn text_that_starts_with_a_dash_is_text() {
-        let args = xdotool_args(&Input::Type {
-            text: "--help".into(),
-        });
-        assert_eq!(args.last().unwrap(), "--help");
-        assert!(args.contains(&"--".to_owned()));
-    }
-
-    #[test]
-    fn sizes_are_checked() {
-        assert_eq!(check_size(None, None), Ok(None));
-        assert_eq!(check_size(Some(1024), Some(768)), Ok(Some((1024, 768))));
-        assert!(check_size(Some(1024), None).is_err());
-        assert!(check_size(Some(10), Some(768)).is_err());
-        assert!(check_size(Some(1024), Some(100_000)).is_err());
-    }
-
-    #[test]
-    fn the_environment_file_exports_the_display() {
-        assert_eq!(env_text(":3"), "export DISPLAY=:3\n");
-    }
-
-    #[tokio::test]
-    async fn input_is_refused_while_the_user_has_control() {
-        let screen = Screen {
-            display: ":99".into(),
-            width: 10,
-            height: 10,
-        };
-        let desktop = Desktop::attached(Runner::new(None), Path::new("/"), screen);
-        desktop.set_holder_for_test(ControlHolder::User);
-        let refused = desktop.input(Input::Move { x: 1, y: 1 }).await;
-        assert!(matches!(refused, Err(DesktopError::UserHasControl)));
-    }
-
-    #[tokio::test]
-    async fn a_desktop_that_is_not_running_takes_no_input() {
-        let desktop = Desktop::new(Runner::new(None), Path::new("/"));
-        assert!(matches!(
-            desktop.input(Input::Move { x: 1, y: 1 }).await,
-            Err(DesktopError::Unavailable(_))
-        ));
-        assert!(matches!(
-            desktop.ensure(None).await,
-            Err(DesktopError::Unavailable(_))
-        ));
-        assert!(desktop.unavailable().is_some());
-        assert!(!desktop.info().running);
-    }
-
-    /// Control changes are reported, and repeating one changes nothing.
-    #[tokio::test]
-    async fn changes_of_hands_are_reported_once() {
-        let desktop = Desktop::new(Runner::new(None), Path::new("/"));
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&seen);
-        desktop.report_to(move |s| sink.lock().unwrap().push(s));
-        desktop.control(ControlHolder::User).await.expect("control");
-        desktop.control(ControlHolder::User).await.expect("control");
-        assert_eq!(desktop.holder(), ControlHolder::User);
-        assert!(matches!(
-            desktop.input(Input::Move { x: 1, y: 1 }).await,
-            Err(DesktopError::UserHasControl)
-        ));
-        desktop.control(ControlHolder::Agent).await.expect("control");
-        let seen = seen.lock().unwrap().clone();
-        assert_eq!(
-            seen.iter()
-                .map(|s| (s.running, s.control.clone()))
-                .collect::<Vec<_>>(),
-            [(false, ControlHolder::User), (false, ControlHolder::Agent)]
-        );
-        // Stopping a desktop that is not running reports nothing.
-        desktop.stop("stopped").await;
-    }
-}
+mod tests;

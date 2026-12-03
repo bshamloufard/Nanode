@@ -142,6 +142,12 @@ struct Active {
     pid: Option<u32>,
 }
 
+/// Whether a recording can be made on this machine: `ffmpeg` is installed
+/// (`hello` lists `record` when this and the desktop are).
+pub fn can_record() -> bool {
+    crate::desktop::find_program("ffmpeg").is_some()
+}
+
 /// The recorder: at most one recording at a time.
 pub struct Recorder {
     config: RecorderConfig,
