@@ -10,6 +10,7 @@
 
 pub mod api;
 pub mod app;
+pub mod artifacts;
 pub mod auth;
 pub mod backend;
 pub mod capsule;
@@ -17,6 +18,7 @@ pub mod client_ws;
 pub mod config;
 pub mod core;
 pub mod daemon_ws;
+pub mod desktop;
 pub mod error;
 pub mod hub;
 pub mod lifecycle;

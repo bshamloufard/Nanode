@@ -15,7 +15,9 @@ use axum::http::HeaderMap;
 use axum::response::Response as HttpResponse;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
-use nanode_proto::common::{ApprovalKind, ArtifactKind, ErrorInfo, ThreadState, is_valid_opaque_id};
+use nanode_proto::common::{
+    ApprovalKind, ArtifactKind, DesktopInfo, ErrorInfo, ThreadState, is_valid_opaque_id,
+};
 use nanode_proto::daemon::{
     Abort, ApprovalRequestResult, ApprovalResolution, ArtifactLinkResult, ControlRequest, ControlToDaemon,
     DaemonCall, DaemonConfig, DaemonEvent, DaemonRequest, DaemonToControl, EventAck, HarnessStatus, Hello,
@@ -849,8 +851,12 @@ impl Session {
                 .await?;
             self.last_mark = Some(status.last_input_seq);
         }
-        core.hub
+        let before = core
+            .hub
             .set_machine(self.thread_id, status.terminals.clone(), status.desktop.clone());
+        if before.running && !status.desktop.running {
+            core.revoke_live_views(self.thread_id, "desktop stopped");
+        }
         if self.last_activity.is_some_and(|t| t != status.last_activity_at) {
             self.last_seen_write = None;
             self.touch_activity().await?;
@@ -890,6 +896,13 @@ impl Session {
         let thread_id = self.thread_id;
         let turn_id = event.turn_id;
         let completes = matches!(data, EventData::TurnCompleted(_));
+        let desktop = match &data {
+            EventData::DesktopState(d) => Some(DesktopInfo {
+                running: d.running,
+                control: d.control.clone(),
+            }),
+            _ => None,
+        };
         if completes && let Some(turn) = turn_id {
             // Usage comes from the ledger, once the turn's model calls are in.
             let waited = core
@@ -991,6 +1004,15 @@ impl Session {
         match outcome {
             Verdict::Ack(seq) => {
                 self.acked = n;
+                // The desktop's state as the event reports it, for
+                // `caught_up`; a stopped desktop's live views are revoked.
+                if let (Some(desktop), Some(_)) = (desktop, seq) {
+                    let stopped = !desktop.running;
+                    self.core.hub.set_desktop(self.thread_id, desktop);
+                    if stopped {
+                        self.core.revoke_live_views(self.thread_id, "desktop stopped");
+                    }
+                }
                 send(sink, &ControlToDaemon::EventAck(EventAck { n, seq })).await
             }
             Verdict::Reject => Err(Close(close::PROTOCOL_VIOLATION, "event not allowed")),
@@ -1141,6 +1163,13 @@ impl RequestCtx {
             Ok(Some(stored)) => {
                 return match &req.call {
                     DaemonCall::CapsuleBegin(b) => self.begin_again(id, b, stored),
+                    DaemonCall::ArtifactBegin(_) => match self.with_put_url(stored).await {
+                        Ok(answer) => stored_to_response(id, answer),
+                        Err(e) => {
+                            tracing::warn!(thread_id = %self.thread_id, error = %e, "artifact.begin: answering a resend failed");
+                            internal(id)
+                        }
+                    },
                     _ => stored_to_response(id, stored),
                 };
             }
@@ -1158,7 +1187,9 @@ impl RequestCtx {
             DaemonCall::ApprovalCancel(a) => self.approval_cancel(&req.key, a.approval_id).await,
             DaemonCall::CapsuleBegin(b) => self.capsule_begin(&req.key, b).await,
             DaemonCall::CapsuleCommit(c) => self.capsule_commit(&req.key, c).await,
-            // Seat (phases 5, 6): stored artifacts; secrets.
+            DaemonCall::ArtifactBegin(b) => self.artifact_begin(&req.key, b).await,
+            DaemonCall::ArtifactCommit(c) => self.artifact_commit(&req.key, c).await,
+            // Seat (phase 6): secrets.
             _ => {
                 return Response::failure(
                     id,
@@ -1513,6 +1544,190 @@ impl RequestCtx {
             Ok(result) => self.store_ok(key, METHOD, &result).await,
             Err(e) => self.capsule_failure(key, METHOD, e).await,
         }
+    }
+
+    /// Whether the thread runs at this connection's generation, as far as a
+    /// read outside any lock can tell. The store checks again under the
+    /// thread's lock before anything is recorded.
+    async fn runs_here(&self) -> StoreResult<bool> {
+        Ok(self.core.store.thread(self.thread_id).await?.is_some_and(|t| {
+            t.generation == self.generation
+                && matches!(
+                    t.state(),
+                    ThreadState::Active | ThreadState::Pausing | ThreadState::Waking
+                )
+        }))
+    }
+
+    async fn artifact_begin(
+        &self,
+        key: &str,
+        b: nanode_proto::daemon::ArtifactBegin,
+    ) -> StoreResult<StoredResponse> {
+        const METHOD: &str = "artifact.begin";
+        let limits = &self.core.tunables.artifacts;
+        let new = match crate::artifacts::check_begin(limits, b) {
+            Ok(new) => new,
+            Err((code, message)) => return self.refuse(key, METHOD, code, message).await,
+        };
+        let stored = self
+            .core
+            .store
+            .begin_artifact(
+                self.thread_id,
+                self.generation,
+                key,
+                &new,
+                limits.thread_max_bytes,
+            )
+            .await?;
+        self.with_put_url(stored).await
+    }
+
+    /// The answer to `artifact.begin` from what is stored for its key: an
+    /// upload URL is a credential, so the stored answer keeps the id only
+    /// and each answer is signed afresh, at the size begin recorded, while
+    /// the artifact waits for its commit and the thread runs at this
+    /// connection's generation.
+    async fn with_put_url(&self, stored: StoredResponse) -> StoreResult<StoredResponse> {
+        let StoredResponse::Ok { result: Some(result) } = &stored else {
+            return Ok(stored);
+        };
+        let artifact_id = result
+            .get("artifact_id")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| StoreError::Corrupt("artifact.begin answer without an id".into()))?;
+        let fail = |code, message: &str| StoredResponse::Err {
+            error: ErrorInfo::new(code, message),
+        };
+        let row = self
+            .core
+            .store
+            .thread_artifact(self.thread_id, artifact_id)
+            .await?
+            .filter(|r| r.stored && r.pending);
+        let Some(row) = row else {
+            return Ok(fail(
+                ErrorCode::InvalidRequest,
+                "The artifact no longer waits for its bytes.",
+            ));
+        };
+        if !self.runs_here().await? {
+            return Ok(fail(
+                ErrorCode::ThreadNotRunning,
+                "The thread is not running at this connection's generation.",
+            ));
+        }
+        match crate::artifacts::sign_put(&self.core, &row) {
+            Ok(put_url) => {
+                let result =
+                    serde_json::to_value(nanode_proto::daemon::ArtifactBeginResult { artifact_id, put_url })
+                        .map_err(|e| StoreError::Corrupt(e.to_string()))?;
+                Ok(StoredResponse::Ok { result: Some(result) })
+            }
+            Err(e) => {
+                tracing::warn!(thread_id = %self.thread_id, error = %e, "artifact.begin: signing the upload failed");
+                Ok(fail(
+                    ErrorCode::Unavailable,
+                    "Storage is unavailable; try again later.",
+                ))
+            }
+        }
+    }
+
+    async fn artifact_commit(
+        &self,
+        key: &str,
+        c: nanode_proto::daemon::ArtifactCommit,
+    ) -> StoreResult<StoredResponse> {
+        const METHOD: &str = "artifact.commit";
+        let row = self
+            .core
+            .store
+            .thread_artifact(self.thread_id, c.artifact_id)
+            .await?
+            .filter(|r| r.stored);
+        let Some(row) = row else {
+            return self
+                .refuse(
+                    key,
+                    METHOD,
+                    ErrorCode::ArtifactNotFound,
+                    "No such artifact in this thread.",
+                )
+                .await;
+        };
+        if !row.pending {
+            return self
+                .refuse(
+                    key,
+                    METHOD,
+                    ErrorCode::InvalidRequest,
+                    "The artifact is already committed.",
+                )
+                .await;
+        }
+        if !self.runs_here().await? {
+            return self
+                .refuse(
+                    key,
+                    METHOD,
+                    ErrorCode::ThreadNotRunning,
+                    "The thread is not running at this connection's generation.",
+                )
+                .await;
+        }
+        // Storage first, outside any transaction; the row is checked again
+        // under the thread's lock.
+        let object_key = row.key();
+        let found = match self.core.objects.head(&object_key).await {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::warn!(thread_id = %self.thread_id, error = %e, "artifact.commit: storage unavailable");
+                return Ok(StoredResponse::Err {
+                    error: ErrorInfo::new(ErrorCode::Unavailable, "Storage is unavailable; try again later."),
+                });
+            }
+        };
+        let begun = row.bytes.and_then(|b| u64::try_from(b).ok());
+        match found {
+            None => {
+                return self
+                    .refuse(
+                        key,
+                        METHOD,
+                        ErrorCode::ArtifactNotFound,
+                        "The artifact's bytes were not uploaded.",
+                    )
+                    .await;
+            }
+            Some(info) if Some(info.bytes) != begun => {
+                // Not what begin signed for: it goes, and the artifact
+                // waits for a correct upload until the sweep drops it.
+                if let Err(e) = self.core.objects.delete(&object_key).await {
+                    tracing::warn!(thread_id = %self.thread_id, error = %e, "artifact.commit: deleting a mis-sized upload failed");
+                }
+                return self
+                    .refuse(
+                        key,
+                        METHOD,
+                        ErrorCode::ArtifactNotFound,
+                        "The uploaded bytes are not the size begun.",
+                    )
+                    .await;
+            }
+            Some(_) => {}
+        }
+        let (thread_id, generation, key) = (self.thread_id, self.generation, key.to_owned());
+        let (artifact_id, video_ttl) = (c.artifact_id, self.core.tunables.artifacts.video_ttl);
+        self.core
+            .commit(thread_id, move |store| async move {
+                store
+                    .commit_artifact(thread_id, generation, &key, artifact_id, video_ttl)
+                    .await
+            })
+            .await
     }
 
     async fn approval_cancel(&self, key: &str, approval_id: Uuid) -> StoreResult<StoredResponse> {

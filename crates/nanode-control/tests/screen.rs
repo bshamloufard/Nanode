@@ -1,0 +1,773 @@
+//! Phase 5 in the control plane: stored artifacts (`artifact.begin`,
+//! `artifact.commit`, the download URL, expiry and deletion), the live view
+//! and the desktop's control, against real Postgres, the in-memory bucket,
+//! the stub provider and an in-test daemon.
+
+mod common;
+
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use common::*;
+use nanode_control::Tunables;
+use nanode_proto::client::{ClientOp, ServerMsg, Subscribe};
+use nanode_proto::common::{ArtifactKind, ControlHolder, DesktopInfo};
+use nanode_proto::daemon::{
+    ArtifactBegin, ArtifactCommit, ArtifactLink, ControlCall, ControlToDaemon, DaemonCall, DaemonRequest,
+    DaemonToControl, Response, Status,
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+/// The engine's own code for "going away".
+const GOING_AWAY: u16 = 1001;
+
+fn tune(t: &mut Tunables) {
+    t.min_idle_to_warm_secs = 0;
+    t.min_warm_to_cold_secs = 0;
+    t.capsule_write_timeout = Duration::from_secs(1);
+    t.shutdown_wait = Duration::from_millis(200);
+    t.artifacts.max_bytes = 1000;
+    t.artifacts.thread_max_bytes = 1500;
+}
+
+async fn start(db: TestDb) -> TestApp {
+    TestApp::start_with(db, tune).await
+}
+
+/// Wait until `check` holds.
+async fn eventually<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let ok = tokio::time::timeout(WAIT, async {
+        loop {
+            if check().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(ok.is_ok(), "never happened: {what}");
+}
+
+async fn row(app: &TestApp, thread: Uuid) -> nanode_control::store::ThreadRow {
+    app.core.store.thread(thread).await.unwrap().expect("thread row")
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(100);
+
+/// A daemon request under `key`; waits for its answer.
+async fn req(d: &mut DaemonConn, key: &str, call: DaemonCall) -> Response {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    d.send(&DaemonToControl::Req(DaemonRequest {
+        id,
+        key: key.to_owned(),
+        call,
+    }))
+    .await;
+    d.until(|m| match m {
+        ControlToDaemon::Res(r) if r.id == id => Some(r.clone()),
+        _ => None,
+    })
+    .await
+}
+
+fn begin(kind: ArtifactKind, bytes: u64) -> DaemonCall {
+    DaemonCall::ArtifactBegin(ArtifactBegin {
+        kind,
+        title: "Demo".to_owned(),
+        mime: "video/mp4".to_owned(),
+        bytes,
+        duration_ms: Some(1500),
+    })
+}
+
+fn video(bytes: u64) -> DaemonCall {
+    begin(ArtifactKind::Video, bytes)
+}
+
+fn commit(artifact_id: Uuid) -> DaemonCall {
+    DaemonCall::ArtifactCommit(ArtifactCommit { artifact_id })
+}
+
+#[track_caller]
+fn code(r: &Response) -> String {
+    assert!(!r.ok, "expected a refusal");
+    r.error.as_ref().expect("an error").code.to_string()
+}
+
+/// The artifact id and the object key of a successful begin.
+#[track_caller]
+fn begun(r: &Response) -> (Uuid, String) {
+    assert!(r.ok, "artifact.begin refused: {:?}", r.error);
+    let result = r.result.as_ref().expect("a result");
+    let id = Uuid::parse_str(result["artifact_id"].as_str().expect("artifact_id")).expect("uuid");
+    let url = result["put_url"].as_str().expect("put_url");
+    let key = url
+        .strip_prefix("memory://PUT/")
+        .and_then(|k| k.split('?').next())
+        .expect("a memory upload URL");
+    (id, key.to_owned())
+}
+
+/// Begin, upload and commit a video of `bytes` bytes.
+async fn stored_video(app: &TestApp, d: &mut DaemonConn, bytes: u64) -> (Uuid, String) {
+    let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let (id, key) = begun(&req(d, &format!("art-{n}-begin"), video(bytes)).await);
+    app.objects.insert(&key, vec![7u8; bytes as usize]);
+    let r = req(d, &format!("art-{n}-commit"), commit(id)).await;
+    assert!(r.ok, "artifact.commit refused: {:?}", r.error);
+    (id, key)
+}
+
+async fn stored_bytes(app: &TestApp, thread: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT stored_bytes FROM threads WHERE id = $1")
+        .bind(thread)
+        .fetch_one(&app.db.pool)
+        .await
+        .unwrap()
+}
+
+async fn created_events(app: &TestApp, thread: Uuid) -> Vec<Value> {
+    sqlx::query_scalar(
+        "SELECT data FROM events WHERE thread_id = $1 AND type = 'artifact.created' ORDER BY seq",
+    )
+    .bind(thread)
+    .fetch_all(&app.db.pool)
+    .await
+    .unwrap()
+}
+
+fn url_path(thread: Uuid, artifact: Uuid) -> String {
+    format!("/v1/threads/{thread}/artifacts/{artifact}/url")
+}
+
+// ---- Artifacts ----------------------------------------------------------------
+
+#[tokio::test]
+async fn a_video_is_begun_uploaded_and_committed() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (user, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+
+    let first = req(&mut d, "cap-7-begin", video(700)).await;
+    let (id, key) = begun(&first);
+    assert_eq!(key, format!("artifacts/{user}/{thread}/{id}"));
+    let put_url = first.result.as_ref().unwrap()["put_url"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(put_url.contains("bytes=700"), "the size is signed in");
+    let stored: String =
+        sqlx::query_scalar("SELECT result::text FROM daemon_requests WHERE thread_id = $1 AND key = $2")
+            .bind(thread)
+            .bind("cap-7-begin")
+            .fetch_one(&app.db.pool)
+            .await
+            .unwrap();
+    assert!(
+        !stored.contains("memory://") && !stored.contains("put_url"),
+        "{stored}"
+    );
+
+    // A resend is answered with the same artifact and a fresh URL.
+    let again = req(&mut d, "cap-7-begin", video(700)).await;
+    assert_eq!(begun(&again), (id, key.clone()));
+    assert!(created_events(&app, thread).await.is_empty());
+
+    app.objects.insert(&key, vec![7u8; 700]);
+    let done = req(&mut d, "cap-7-commit", commit(id)).await;
+    assert!(done.ok, "{:?}", done.error);
+    assert_eq!(done.result, None);
+
+    let events = created_events(&app, thread).await;
+    assert_eq!(events.len(), 1);
+    let e = &events[0];
+    assert_eq!(e["artifact_id"], id.to_string());
+    assert_eq!(e["kind"], "video");
+    assert_eq!(e["title"], "Demo");
+    assert_eq!(e["mime"], "video/mp4");
+    assert_eq!(e["bytes"], 700);
+    assert_eq!(e["duration_ms"], 1500);
+    assert_eq!(e["stored"], true);
+    assert!(e.get("url").is_none(), "{e}");
+    assert!(
+        !e.to_string().contains("artifacts/"),
+        "no storage path in the event: {e}"
+    );
+    let expires: DateTime<Utc> = e["expires_at"].as_str().unwrap().parse().unwrap();
+    let thirty = Utc::now() + chrono::Duration::days(30);
+    assert!((expires - thirty).num_minutes().abs() < 5, "{expires}");
+    assert_eq!(stored_bytes(&app, thread).await, 700);
+    let (storage_key, url): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT storage_key, url FROM artifacts WHERE id = $1")
+            .bind(id)
+            .fetch_one(&app.db.pool)
+            .await
+            .unwrap();
+    assert_eq!((storage_key, url), (None, None), "nothing of storage in the row");
+
+    // A resend of the commit is answered from the stored answer; a second
+    // commit under another key is refused; neither appends.
+    assert!(req(&mut d, "cap-7-commit", commit(id)).await.ok);
+    assert_eq!(
+        code(&req(&mut d, "cap-7-commit-2", commit(id)).await),
+        "invalid_request"
+    );
+    // And a resend of the begin no longer signs an upload.
+    assert_eq!(
+        code(&req(&mut d, "cap-7-begin", video(700)).await),
+        "invalid_request"
+    );
+    assert_eq!(created_events(&app, thread).await.len(), 1);
+
+    let (status, body) = app.get(&token, &url_path(thread, id)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["url"], format!("memory://GET/{key}?expires_in=300"));
+    let until: DateTime<Utc> = body["expires_at"].as_str().unwrap().parse().unwrap();
+    assert!(until > Utc::now() && until <= Utc::now() + chrono::Duration::minutes(5));
+}
+
+#[tokio::test]
+async fn begin_and_commit_refusals() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+
+    // Over the artifact cap, and kinds that are not stored.
+    assert_eq!(code(&req(&mut d, "b-1", video(1001)).await), "quota_exceeded");
+    assert_eq!(
+        code(&req(&mut d, "b-2", begin(ArtifactKind::PullRequest, 1)).await),
+        "invalid_request"
+    );
+    // A refusal is stored for its key.
+    assert_eq!(code(&req(&mut d, "b-1", video(10)).await), "quota_exceeded");
+
+    // Over the thread's cap, pending artifacts counted.
+    let (big, big_key) = begun(&req(&mut d, "b-3", video(800)).await);
+    assert_eq!(code(&req(&mut d, "b-4", video(800)).await), "quota_exceeded");
+    let (small, small_key) = begun(&req(&mut d, "b-5", video(700)).await);
+
+    // No bytes uploaded, then the wrong size.
+    assert_eq!(code(&req(&mut d, "c-1", commit(big)).await), "artifact_not_found");
+    app.objects.insert(&big_key, vec![1u8; 799]);
+    assert_eq!(code(&req(&mut d, "c-2", commit(big)).await), "artifact_not_found");
+    assert!(
+        app.objects.object(&big_key).is_none(),
+        "the mis-sized upload is gone"
+    );
+    // The artifact still waits for a correct upload.
+    app.objects.insert(&big_key, vec![1u8; 800]);
+    assert!(req(&mut d, "c-3", commit(big)).await.ok);
+    assert_eq!(code(&req(&mut d, "c-4", commit(big)).await), "invalid_request");
+
+    // An unknown id, and another thread's.
+    assert_eq!(
+        code(&req(&mut d, "c-5", commit(Uuid::now_v7())).await),
+        "artifact_not_found"
+    );
+    let other = app.thread(&token).await;
+    let (mut d2, _) = app.running_daemon(&token, other).await;
+    let (theirs, theirs_key) = begun(&req(&mut d2, "b-1", video(10)).await);
+    app.objects.insert(&theirs_key, vec![1u8; 10]);
+    assert_eq!(
+        code(&req(&mut d, "c-6", commit(theirs)).await),
+        "artifact_not_found"
+    );
+    assert!(created_events(&app, other).await.is_empty());
+    assert!(req(&mut d2, "c-1", commit(theirs)).await.ok, "its own daemon can");
+
+    // A connection whose generation is no longer the thread's.
+    app.objects.insert(&small_key, vec![1u8; 700]);
+    sqlx::query("UPDATE threads SET generation = generation + 1 WHERE id = $1")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(code(&req(&mut d, "b-6", video(1)).await), "thread_not_running");
+    assert_eq!(
+        code(&req(&mut d, "c-7", commit(small)).await),
+        "thread_not_running"
+    );
+    assert_eq!(created_events(&app, thread).await.len(), 1);
+    assert_eq!(stored_bytes(&app, thread).await, 800);
+}
+
+#[tokio::test]
+async fn the_url_is_for_the_owner_of_a_stored_artifact_until_it_expires() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    let (_, stranger) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let (id, _) = stored_video(&app, &mut d, 100).await;
+    let (pending, _) = begun(&req(&mut d, "p-1", video(5)).await);
+    let linked = req(
+        &mut d,
+        "l-1",
+        DaemonCall::ArtifactLink(ArtifactLink {
+            kind: ArtifactKind::Preview,
+            title: "Preview".to_owned(),
+            url: "https://example.com/app".to_owned(),
+        }),
+    )
+    .await;
+    let linked = Uuid::parse_str(linked.result.unwrap()["artifact_id"].as_str().unwrap()).unwrap();
+
+    assert_eq!(app.get(&token, &url_path(thread, id)).await.0, 200);
+    let not_found = |(status, body): (u16, Value)| {
+        assert_eq!(status, 404, "{body}");
+        assert_eq!(body["error"]["code"], "artifact_not_found", "{body}");
+    };
+    not_found(app.get(&stranger, &url_path(thread, id)).await);
+    not_found(app.get(&token, &url_path(thread, Uuid::now_v7())).await);
+    not_found(app.get(&token, &url_path(thread, pending)).await);
+    not_found(app.get(&token, &url_path(thread, linked)).await);
+    not_found(app.get(&token, &url_path(Uuid::now_v7(), id)).await);
+
+    sqlx::query("UPDATE artifacts SET expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(id)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    not_found(app.get(&token, &url_path(thread, id)).await);
+}
+
+#[tokio::test]
+async fn the_sweep_deletes_expired_bytes_once_and_drops_abandoned_uploads() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let (old, old_key) = stored_video(&app, &mut d, 700).await;
+    let (shot, shot_key) = begun(&req(&mut d, "s-1", begin(ArtifactKind::Screenshot, 100)).await);
+    app.objects.insert(&shot_key, vec![2u8; 100]);
+    assert!(req(&mut d, "s-2", commit(shot)).await.ok);
+    assert_eq!(stored_bytes(&app, thread).await, 800);
+    let screenshot = &created_events(&app, thread).await[1];
+    assert!(
+        screenshot.get("expires_at").is_none(),
+        "only videos expire: {screenshot}"
+    );
+
+    sqlx::query("UPDATE artifacts SET expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(old)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    let report = app.core.sweep().await.unwrap();
+    assert_eq!(report.artifacts_expired, 1);
+    assert!(
+        app.objects.object(&old_key).is_none(),
+        "the expired bytes are gone"
+    );
+    assert!(app.objects.object(&shot_key).is_some());
+    let deleted: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT bytes_deleted_at FROM artifacts WHERE id = $1")
+            .bind(old)
+            .fetch_one(&app.db.pool)
+            .await
+            .unwrap();
+    assert!(deleted.is_some(), "the row says so");
+    assert_eq!(stored_bytes(&app, thread).await, 100);
+    let deletes = app.objects.deletes().len();
+    let report = app.core.sweep().await.unwrap();
+    assert_eq!(report.artifacts_expired, 0);
+    assert_eq!(app.objects.deletes().len(), deletes, "nothing deleted twice");
+
+    // Begun and uploaded, never committed: dropped after `pending_ttl`.
+    let (lost, lost_key) = begun(&req(&mut d, "a-1", video(10)).await);
+    app.objects.insert(&lost_key, vec![3u8; 10]);
+    assert_eq!(app.core.sweep().await.unwrap().artifacts_abandoned, 0);
+    sqlx::query("UPDATE artifacts SET created_at = now() - interval '2 hours' WHERE id = $1")
+        .bind(lost)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(app.core.sweep().await.unwrap().artifacts_abandoned, 1);
+    assert!(app.objects.object(&lost_key).is_none());
+    assert_eq!(
+        code(&req(&mut d, "a-2", commit(lost)).await),
+        "artifact_not_found"
+    );
+    let orphans: i64 = sqlx::query_scalar("SELECT count(*) FROM capsule_orphans")
+        .fetch_one(&app.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(orphans, 0, "every noted object was deleted");
+}
+
+#[tokio::test]
+async fn deleting_a_thread_leaves_no_artifact_object() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (user, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    stored_video(&app, &mut d, 300).await;
+    let (_, pending_key) = begun(&req(&mut d, "p-1", video(10)).await);
+    app.objects.insert(&pending_key, vec![1u8; 10]);
+    let elsewhere = format!("artifacts/{user}/{}/{}", Uuid::new_v4(), Uuid::new_v4());
+    app.objects.insert(&elsewhere, vec![1u8; 3]);
+
+    let (status, body) = app.delete(&token, &format!("/v1/threads/{thread}")).await;
+    assert_eq!(status, 202, "{body}");
+    eventually("the thread is gone", || async {
+        app.core.store.thread(thread).await.unwrap().is_none()
+    })
+    .await;
+    let prefix = format!("artifacts/{user}/{thread}/");
+    let left: Vec<String> = app
+        .objects
+        .keys()
+        .into_iter()
+        .filter(|k| k.starts_with(&prefix))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(
+        app.objects.object(&elsewhere).is_some(),
+        "another thread's object stays"
+    );
+}
+
+// ---- Live view and control -----------------------------------------------------
+
+/// Answer the next `desktop.start` with a web port.
+async fn answer_start(d: &mut DaemonConn, web_port: u16) {
+    let id = d
+        .until(|m| match m {
+            ControlToDaemon::Req(r) if matches!(r.call, ControlCall::DesktopStart(_)) => Some(r.id),
+            _ => None,
+        })
+        .await;
+    d.send(&DaemonToControl::Res(Response {
+        id,
+        ok: true,
+        result: Some(json!({ "display": ":1", "web_port": web_port })),
+        error: None,
+    }))
+    .await;
+}
+
+fn live_view_path(thread: Uuid) -> String {
+    format!("/v1/threads/{thread}/desktop/live-view")
+}
+
+/// Ask for a live view while the daemon answers `desktop.start`.
+async fn live_view(app: &TestApp, token: &str, thread: Uuid, d: &mut DaemonConn) -> (u16, Value) {
+    let asked = {
+        let (http, url, token) = (
+            app.http.clone(),
+            app.url(&live_view_path(thread)),
+            token.to_owned(),
+        );
+        tokio::spawn(async move {
+            let r = http.post(url).bearer_auth(token).send().await.expect("request");
+            let status = r.status().as_u16();
+            (status, r.json::<Value>().await.unwrap_or(Value::Null))
+        })
+    };
+    answer_start(d, 6080).await;
+    asked.await.unwrap()
+}
+
+fn desktop_status(running: bool, control: ControlHolder, mark: i64) -> DaemonToControl {
+    let mut s: Status = status(None, mark);
+    s.desktop = DesktopInfo { running, control };
+    DaemonToControl::Status(s)
+}
+
+fn revoked(app: &TestApp) -> Vec<String> {
+    app.provider.with(|s| s.revoked.clone())
+}
+
+async fn next_input(d: &mut DaemonConn) -> i64 {
+    d.until(|m| match m {
+        ControlToDaemon::Input(i) => Some(i.seq),
+        _ => None,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_live_view_starts_the_desktop_once_signs_a_url_and_is_revoked_when_it_stops() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    sqlx::query("UPDATE threads SET last_used_at = now() - interval '1 hour' WHERE id = $1")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    let used = row(&app, thread).await.last_used_at;
+
+    let asked = Utc::now();
+    let (status, body) = live_view(&app, &token, thread, &mut d).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["kind"], "novnc_page");
+    assert_eq!(
+        body["url"],
+        "http://127.0.0.1:9/tok-1/vnc.html?autoconnect=true&reconnect=false&path=tok-1%2Fwebsockify"
+    );
+    let expires: DateTime<Utc> = body["expires_at"].as_str().unwrap().parse().unwrap();
+    assert!(expires > asked + chrono::Duration::minutes(14));
+    assert!(expires <= Utc::now() + chrono::Duration::hours(1));
+    assert_eq!(
+        app.provider.with(|s| s.exposed.clone()),
+        [("m-1".to_owned(), 6080, "h-1".to_owned())]
+    );
+    let more = d.drain(Duration::from_millis(300)).await;
+    assert!(
+        !more.iter().any(|m| matches!(m, ControlToDaemon::Req(_))),
+        "desktop.start was asked once: {more:?}"
+    );
+    assert!(
+        row(&app, thread).await.last_used_at > used,
+        "a live-view request is a use"
+    );
+    let mentions: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM events WHERE data::text LIKE '%tok-1%')
+              + (SELECT count(*) FROM daemon_requests WHERE result::text LIKE '%tok-1%')",
+    )
+    .fetch_one(&app.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(mentions, 0, "the URL is stored nowhere");
+
+    // The desktop runs, then stops: the URL is revoked.
+    d.send(&desktop_status(true, ControlHolder::Agent, 0)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(revoked(&app).is_empty());
+    d.send(&desktop_status(false, ControlHolder::Agent, 0)).await;
+    eventually("revoked on stop", || async { revoked(&app) == ["h-1"] }).await;
+    assert_eq!(app.core.live_views.count(thread), 0);
+
+    // A `desktop.state` event saying it stopped does the same.
+    let (status, _) = live_view(&app, &token, thread, &mut d).await;
+    assert_eq!(status, 200);
+    d.event(ev(
+        1,
+        "desktop.state",
+        None,
+        json!({ "running": false, "control": "agent", "reason": "stopped" }),
+    ))
+    .await
+    .expect("appended");
+    eventually("revoked on desktop.state", || async {
+        revoked(&app) == ["h-1", "h-2"]
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn live_views_are_revoked_on_pause_and_on_delete_and_keep_nothing_awake() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 60, 3600).await;
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let mark = next_input(&mut d).await;
+    d.send(&desktop_status(false, ControlHolder::Agent, mark)).await;
+    eventually("the input is delivered", || async {
+        row(&app, thread).await.delivered_input_seq == mark
+    })
+    .await;
+
+    let (status, _) = live_view(&app, &token, thread, &mut d).await;
+    assert_eq!(status, 200);
+    // A running desktop, watched, with the user's last request an hour ago:
+    // the thread pauses all the same.
+    d.send(&desktop_status(true, ControlHolder::Agent, mark)).await;
+    sqlx::query(
+        "UPDATE threads SET last_used_at = now() - interval '1 hour',
+                            state_since = now() - interval '1 hour' WHERE id = $1",
+    )
+    .bind(thread)
+    .execute(&app.db.pool)
+    .await
+    .unwrap();
+    for _ in 0..3 {
+        d.send(&desktop_status(true, ControlHolder::Agent, mark)).await;
+    }
+    app.core.tick().await.unwrap();
+    app.wait_state(thread, "pausing").await;
+    eventually("revoked on pause", || async { revoked(&app) == ["h-1"] }).await;
+    let n = d.write_capsule(thread, true, mark).await;
+    assert_eq!(n, Some(1));
+    assert_eq!(d.closed().await, GOING_AWAY);
+    app.wait_state(thread, "warm").await;
+    let (status, body) = app.post(&token, &live_view_path(thread), json!({})).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["code"], "thread_not_active");
+
+    // Deleting an active thread revokes its live view too.
+    let other = app.thread(&token).await;
+    let (mut d2, _) = app.running_daemon(&token, other).await;
+    let (status, _) = live_view(&app, &token, other, &mut d2).await;
+    assert_eq!(status, 200);
+    let (status, _) = app.delete(&token, &format!("/v1/threads/{other}")).await;
+    assert_eq!(status, 202);
+    eventually("revoked on delete", || async { revoked(&app) == ["h-1", "h-2"] }).await;
+}
+
+#[tokio::test]
+async fn live_view_refusals() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    let (_, stranger) = app.user();
+    let thread = app.thread(&token).await;
+
+    let (status, body) = app.post(&token, &live_view_path(thread), json!({})).await;
+    assert_eq!(
+        (status, body["error"]["code"].clone()),
+        (409, json!("thread_not_active"))
+    );
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let (status, body) = app.post(&stranger, &live_view_path(thread), json!({})).await;
+    assert_eq!(
+        (status, body["error"]["code"].clone()),
+        (404, json!("thread_not_found"))
+    );
+
+    // The daemon cannot start a desktop.
+    let asked = {
+        let (http, url, token) = (app.http.clone(), app.url(&live_view_path(thread)), token.clone());
+        tokio::spawn(async move {
+            let r = http.post(url).bearer_auth(token).send().await.expect("request");
+            (
+                r.status().as_u16(),
+                r.json::<Value>().await.unwrap_or(Value::Null),
+            )
+        })
+    };
+    let id = d
+        .until(|m| match m {
+            ControlToDaemon::Req(r) if matches!(r.call, ControlCall::DesktopStart(_)) => Some(r.id),
+            _ => None,
+        })
+        .await;
+    d.send(&DaemonToControl::Res(Response {
+        id,
+        ok: false,
+        result: None,
+        error: Some(nanode_proto::common::ErrorInfo::new(
+            nanode_proto::codes::DESKTOP_UNAVAILABLE,
+            "no display here",
+        )),
+    }))
+    .await;
+    let (status, body) = asked.await.unwrap();
+    assert_eq!(
+        (status, body["error"]["code"].clone()),
+        (409, json!("desktop_unavailable"))
+    );
+
+    // The provider cannot expose the port.
+    app.provider.with(|s| s.expose_unsupported = true);
+    let (status, body) = live_view(&app, &token, thread, &mut d).await;
+    assert_eq!(
+        (status, body["error"]["code"].clone()),
+        (409, json!("desktop_unavailable"))
+    );
+    assert!(app.provider.with(|s| s.exposed.is_empty()));
+}
+
+#[tokio::test]
+async fn control_reaches_the_daemon_and_the_state_reaches_clients() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let mut c = ClientConn::open(&app, &token).await;
+    c.send(&ClientOp::Subscribe(Subscribe {
+        thread_id: thread,
+        after_seq: Some(0),
+    }))
+    .await;
+    c.until(|m| matches!(m, ServerMsg::CaughtUp(_)).then_some(()))
+        .await;
+
+    let path = format!("/v1/threads/{thread}/desktop/control");
+    let asked = {
+        let (http, url, token) = (app.http.clone(), app.url(&path), token.clone());
+        tokio::spawn(async move {
+            let r = http
+                .post(url)
+                .bearer_auth(token)
+                .json(&json!({ "holder": "user" }))
+                .send()
+                .await
+                .expect("request");
+            r.status().as_u16()
+        })
+    };
+    let (id, holder) = d
+        .until(|m| match m {
+            ControlToDaemon::Req(r) => match &r.call {
+                ControlCall::DesktopControl(p) => Some((r.id, p.holder.clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .await;
+    assert_eq!(holder, ControlHolder::User);
+    d.send(&DaemonToControl::Res(Response::done(id))).await;
+    assert_eq!(asked.await.unwrap(), 204);
+
+    // The daemon reports the change; subscribers see it, and a late one
+    // catches up with it.
+    let seq = d
+        .event(ev(
+            1,
+            "desktop.state",
+            None,
+            json!({ "running": true, "control": "user", "reason": "user took control" }),
+        ))
+        .await
+        .expect("appended");
+    let got = c
+        .until(|m| match m {
+            ServerMsg::Event(e) if e.event.seq == seq => Some(e.event.event_type.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(got, "desktop.state");
+    let mut late = ClientConn::open(&app, &token).await;
+    late.send(&ClientOp::Subscribe(Subscribe {
+        thread_id: thread,
+        after_seq: None,
+    }))
+    .await;
+    let desktop = late
+        .until(|m| match m {
+            ServerMsg::CaughtUp(cu) => Some(cu.desktop.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(
+        desktop,
+        DesktopInfo {
+            running: true,
+            control: ControlHolder::User,
+        }
+    );
+
+    let (status, _) = app.post(&token, &path, json!({ "holder": "nobody" })).await;
+    assert_eq!(status, 400);
+}

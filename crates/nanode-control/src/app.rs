@@ -42,6 +42,10 @@ use crate::store::Store;
 /// the model proxy, whose streams run for minutes.
 pub const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a desktop request may take: the daemon's 60 seconds for
+/// `desktop.start`, then the provider's `expose_port`.
+pub const DESKTOP_REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// Answer 503 `unavailable`, in the error shape, when a request takes
 /// longer than `limit`.
 async fn request_timeout(
@@ -234,16 +238,15 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
     let in_flight = InFlight::new();
     let tunables = deps.tunables.unwrap_or_default();
     let calls_per_thread = tunables.model_calls_per_thread;
+    let objects = match deps.objects {
+        Some(o) => o,
+        None => {
+            crate::objects::from_config(&config, &http).map_err(|e| anyhow::anyhow!("object storage: {e}"))?
+        }
+    };
     let capsules = match deps.capsules {
         Some(c) => c,
-        None => {
-            let objects = match deps.objects {
-                Some(o) => o,
-                None => crate::objects::from_config(&config, &http)
-                    .map_err(|e| anyhow::anyhow!("object storage: {e}"))?,
-            };
-            crate::capsule::service(store.clone(), objects, tunables.capsule.clone())
-        }
+        None => crate::capsule::service(store.clone(), objects.clone(), tunables.capsule.clone()),
     };
     let push = match deps.push {
         Some(p) => p,
@@ -258,6 +261,7 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         provider,
         github: github.clone(),
         capsules,
+        objects,
         push,
         in_flight: in_flight.clone(),
     });
@@ -269,10 +273,17 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         API_REQUEST_TIMEOUT,
         request_timeout,
     ));
+    // The desktop routes wait for the daemon's `desktop.start`, which may
+    // take the daemon protocol's 60 seconds.
+    let desktop = crate::desktop::routes().layer(axum::middleware::from_fn_with_state(
+        DESKTOP_REQUEST_TIMEOUT,
+        request_timeout,
+    ));
     let sockets = Router::new()
         .route("/v1/ws", get(crate::client_ws::upgrade))
         .route("/v1/daemon/ws", get(crate::daemon_ws::upgrade));
     let router = api
+        .merge(desktop)
         .merge(sockets)
         .with_state(core.clone())
         .merge(crate::model_proxy::router(ModelProxyState {

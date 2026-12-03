@@ -1815,20 +1815,17 @@ impl Store {
             .await?)
     }
 
-    /// Delete `daemon_requests` rows older than `ttl` and artifacts past
-    /// `expires_at`. Returns how many rows went.
+    /// Delete `daemon_requests` rows older than `ttl`. Returns how many rows
+    /// went. (Artifacts past `expires_at` keep their rows; the sweep
+    /// deletes their bytes: [`Store::expire_artifacts`].)
     pub async fn delete_expired(&self, ttl: Duration) -> StoreResult<u64> {
-        let requests =
+        Ok(
             sqlx::query("DELETE FROM daemon_requests WHERE created_at < now() - make_interval(secs => $1)")
                 .bind(secs(ttl))
                 .execute(&self.pool)
                 .await?
-                .rows_affected();
-        let artifacts = sqlx::query("DELETE FROM artifacts WHERE expires_at < now()")
-            .execute(&self.pool)
-            .await?
-            .rows_affected();
-        Ok(requests + artifacts)
+                .rows_affected(),
+        )
     }
 }
 

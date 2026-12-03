@@ -24,6 +24,7 @@ use nanode_control::capsule::{
     CapsuleError, CapsuleThread, Capsules, CommitOutcome, RestorePlan, VerifyOutcome,
 };
 use nanode_control::config::Config;
+use nanode_control::objects::memory::MemoryStore;
 use nanode_control::seams::{
     GitHubApi, GitHubError, InstallationToken, NewPullRequest, PullRequest, RepoName,
 };
@@ -43,8 +44,9 @@ use nanode_proto::daemon::{
     Welcome,
 };
 use nanode_sandbox::{
-    BootFile, Capabilities, ExecOutput, ExecSpec, ExposedPort, Isolation, PauseKind, ProviderError, Rates,
-    ResumeOutcome, SandboxInfo, SandboxProvider, SandboxRef, SandboxSpec, SandboxState, SizeClass,
+    BootFile, Capabilities, ExecOutput, ExecSpec, ExposedPort, Isolation, LiveViewKind, PauseKind,
+    ProviderError, Rates, ResumeOutcome, SandboxInfo, SandboxProvider, SandboxRef, SandboxSpec, SandboxState,
+    SizeClass,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -287,6 +289,12 @@ pub struct StubState {
     pub destroy_fails: bool,
     /// `destroy` calls, whatever they answered.
     pub destroy_calls: u32,
+    /// Ports exposed: machine, port, handle, in order.
+    pub exposed: Vec<(String, u16, String)>,
+    /// Handles revoked, in order.
+    pub revoked: Vec<String>,
+    /// `expose_port` answers `Unsupported` while set.
+    pub expose_unsupported: bool,
 }
 
 impl StubState {
@@ -327,7 +335,7 @@ impl StubProvider {
             caps: Capabilities {
                 pause: Some(PauseKind::Memory),
                 isolation: Isolation::Process,
-                live_view_kind: None,
+                live_view_kind: Some(LiveViewKind::NoVncPage),
                 blocks_metadata: false,
                 sizes: vec![SizeClass {
                     name: "medium".to_owned(),
@@ -512,16 +520,29 @@ impl SandboxProvider for StubProvider {
         Err(ProviderError::Unsupported)
     }
 
+    /// A URL that answers nothing, with a token per call (`tok-N`).
     async fn expose_port(
         &self,
-        _sandbox: &SandboxRef,
-        _port: u16,
-        _ttl: Duration,
+        sandbox: &SandboxRef,
+        port: u16,
+        ttl: Duration,
     ) -> Result<ExposedPort, ProviderError> {
-        Err(ProviderError::Unsupported)
+        let mut s = self.state.lock().unwrap();
+        if s.expose_unsupported {
+            return Err(ProviderError::Unsupported);
+        }
+        let n = s.exposed.len() + 1;
+        let handle = format!("h-{n}");
+        s.exposed.push((sandbox.id.clone(), port, handle.clone()));
+        Ok(ExposedPort {
+            url: Url::parse(&format!("http://127.0.0.1:9/tok-{n}/")).expect("url"),
+            expires_at: Utc::now() + chrono::Duration::from_std(ttl).expect("ttl"),
+            handle,
+        })
     }
 
-    async fn revoke_port(&self, _sandbox: &SandboxRef, _exposed: &ExposedPort) -> Result<(), ProviderError> {
+    async fn revoke_port(&self, _sandbox: &SandboxRef, exposed: &ExposedPort) -> Result<(), ProviderError> {
+        self.with(|s| s.revoked.push(exposed.handle.clone()));
         Ok(())
     }
 }
@@ -849,6 +870,8 @@ pub struct TestApp {
     pub provider: Arc<StubProvider>,
     pub github: Arc<MemGitHub>,
     pub capsules: Arc<ScriptedCapsules>,
+    /// The bucket stored artifacts go to.
+    pub objects: Arc<MemoryStore>,
     pub http: reqwest::Client,
 }
 
@@ -899,6 +922,7 @@ impl TestApp {
         let provider = StubProvider::new();
         let github = Arc::new(MemGitHub::default());
         let capsules = ScriptedCapsules::new(db.pool.clone());
+        let objects = Arc::new(MemoryStore::new());
         let mut tunables = fast_tunables();
         tune(&mut tunables);
         let http = reqwest::Client::builder()
@@ -918,6 +942,7 @@ impl TestApp {
                 http: Some(http.clone()),
                 tunables: Some(tunables),
                 capsules: Some(capsules.clone()),
+                objects: Some(objects.clone()),
                 ..Deps::default()
             },
         )
@@ -935,6 +960,7 @@ impl TestApp {
             provider,
             github,
             capsules,
+            objects,
             http,
         }
     }

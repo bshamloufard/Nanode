@@ -768,3 +768,371 @@ fn most_running_counts_each_machine_once() {
     assert_eq!(most_running(&log), 2);
     assert_eq!(most_running(&[]), 0);
 }
+
+// ---- expose_port: the token-checked proxy ----
+
+/// What the machine's web server saw: each request's path and whether it
+/// carried a cookie, an authorization or a referrer.
+#[derive(Default)]
+struct Seen {
+    requests: Mutex<Vec<(String, bool)>>,
+}
+
+impl Seen {
+    fn count(&self) -> usize {
+        self.requests.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+fn note(seen: &Seen, uri: &axum::http::Uri, headers: &axum::http::HeaderMap) {
+    let private = headers.contains_key("cookie")
+        || headers.contains_key("authorization")
+        || headers.contains_key("referer");
+    seen.requests
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((uri.to_string(), private));
+}
+
+/// A stand-in for the desktop's web port: `/hello` answers text and tries
+/// to set a cookie, `/go` redirects to `/hello`, `/websockify` echoes
+/// WebSocket messages.
+async fn web_port(seen: Arc<Seen>) -> u16 {
+    use axum::extract::ws::{Message, WebSocketUpgrade};
+    use axum::http::{HeaderMap, Uri};
+    use axum::response::IntoResponse;
+
+    let app = axum::Router::new()
+        .route(
+            "/hello",
+            axum::routing::get({
+                let seen = seen.clone();
+                move |uri: Uri, headers: HeaderMap| async move {
+                    note(&seen, &uri, &headers);
+                    ([("set-cookie", "s=1")], "hi").into_response()
+                }
+            }),
+        )
+        .route(
+            "/go",
+            axum::routing::get({
+                let seen = seen.clone();
+                move |uri: Uri, headers: HeaderMap| async move {
+                    note(&seen, &uri, &headers);
+                    axum::response::Redirect::temporary("/hello")
+                }
+            }),
+        )
+        .route(
+            "/websockify",
+            axum::routing::get({
+                let seen = seen.clone();
+                move |uri: Uri, headers: HeaderMap, ws: WebSocketUpgrade| async move {
+                    note(&seen, &uri, &headers);
+                    ws.on_upgrade(|mut socket| async move {
+                        while let Some(Ok(msg)) = socket.recv().await {
+                            if let Message::Text(_) | Message::Binary(_) = msg
+                                && socket.send(msg).await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                    })
+                }
+            }),
+        )
+        .fallback({
+            let seen = seen.clone();
+            move |uri: Uri, headers: HeaderMap| async move {
+                note(&seen, &uri, &headers);
+                axum::http::StatusCode::IM_A_TEAPOT
+            }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    port
+}
+
+fn http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("client")
+}
+
+fn ws_url(exposed: &ExposedPort, path: &str) -> String {
+    let mut url = exposed.url.join(path).expect("join");
+    url.set_scheme("ws").expect("ws scheme");
+    url.to_string()
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn echo(ws: &mut Ws, text: &str) -> Option<String> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    ws.send(Message::text(text)).await.ok()?;
+    match tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
+        Ok(Some(Ok(Message::Text(t)))) => Some(t.to_string()),
+        _ => None,
+    }
+}
+
+/// Whether the URL still answers anything other than 404.
+async fn answers(url: &str) -> bool {
+    matches!(http().get(url).send().await, Ok(r) if r.status() != reqwest::StatusCode::NOT_FOUND)
+}
+
+/// Waits until an open WebSocket is closed by the other side.
+async fn closed(ws: &mut Ws) -> bool {
+    use futures_util::StreamExt;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.next().await {
+                None | Some(Err(_)) | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) => return,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await
+    .is_ok()
+}
+
+#[tokio::test]
+async fn an_exposed_port_carries_http_and_a_websocket() {
+    let fx = Fixture::new();
+    let sb = fx.create().await;
+    let seen = Arc::new(Seen::default());
+    let port = web_port(seen.clone()).await;
+    let exposed = fx
+        .provider
+        .expose_port(&sb, port, DEADLINE)
+        .await
+        .expect("expose");
+
+    assert_eq!(exposed.url.host_str(), Some("127.0.0.1"));
+    assert_ne!(
+        exposed.url.port(),
+        Some(port),
+        "the proxy listens on a port of its own"
+    );
+    let token = exposed.url.path().trim_matches('/').to_owned();
+    assert!(token.len() >= 64, "a long random token");
+    assert!(!exposed.handle.contains(&token), "the handle is not the token");
+    assert!(!format!("{exposed:?}").contains(&token));
+
+    let resp = http()
+        .get(exposed.url.join("hello?x=1").expect("join"))
+        .header("cookie", "control=1")
+        .header("authorization", "Bearer tok-1")
+        .header("referer", exposed.url.as_str())
+        .send()
+        .await
+        .expect("get");
+    assert_eq!(resp.status(), 200);
+    assert!(
+        resp.headers().get("set-cookie").is_none(),
+        "the machine cannot set cookies"
+    );
+    assert_eq!(
+        resp.headers().get("referrer-policy").expect("policy"),
+        "no-referrer"
+    );
+    assert_eq!(resp.text().await.expect("body"), "hi");
+
+    let resp = http()
+        .get(exposed.url.join("go").expect("join"))
+        .send()
+        .await
+        .expect("get");
+    assert_eq!(resp.status(), 307);
+    assert_eq!(
+        resp.headers()
+            .get("location")
+            .expect("location")
+            .to_str()
+            .expect("text"),
+        format!("/{token}/hello"),
+        "a redirect within the port keeps the token"
+    );
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url(&exposed, "websockify"))
+        .await
+        .expect("websocket through the proxy");
+    assert_eq!(echo(&mut ws, "ping").await.as_deref(), Some("ping"));
+    assert_eq!(echo(&mut ws, "again").await.as_deref(), Some("again"));
+
+    let requests = seen.requests.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(
+        requests,
+        vec![
+            ("/hello?x=1".to_owned(), false),
+            ("/go".to_owned(), false),
+            ("/websockify".to_owned(), false)
+        ],
+        "the token is not passed on, nor cookies, credentials or the referrer"
+    );
+    fx.provider.destroy(&sb).await.expect("destroy");
+}
+
+#[tokio::test]
+async fn a_wrong_token_is_refused_before_anything_is_forwarded() {
+    let fx = Fixture::new();
+    let sb = fx.create().await;
+    let seen = Arc::new(Seen::default());
+    let port = web_port(seen.clone()).await;
+    let exposed = fx
+        .provider
+        .expose_port(&sb, port, DEADLINE)
+        .await
+        .expect("expose");
+    let token = exposed.url.path().trim_matches('/').to_owned();
+    let proxy_port = exposed.url.port().expect("port");
+    let base = format!("http://127.0.0.1:{proxy_port}");
+    let mut wrong = token.clone().into_bytes();
+    wrong[10] = if wrong[10] == b'a' { b'b' } else { b'a' };
+    let wrong = String::from_utf8(wrong).expect("text");
+
+    for path in [
+        "/".to_owned(),
+        "/hello".to_owned(),
+        "/websockify".to_owned(),
+        format!("/{wrong}/hello"),
+        format!("/{}/hello", &token[..token.len() - 1]),
+        format!("/{token}x/hello"),
+        format!("/x/{token}/hello"),
+        format!("/hello?{token}"),
+    ] {
+        let resp = http().get(format!("{base}{path}")).send().await.expect("get");
+        assert_eq!(resp.status(), 404, "{path} must be refused");
+    }
+    // An absolute URI cannot pick another host either.
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
+        .await
+        .expect("connect");
+    stream
+        .write_all(b"GET http://127.0.0.1:9/hello HTTP/1.1\r\nhost: 127.0.0.1:9\r\nconnection: close\r\n\r\n")
+        .await
+        .expect("write");
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.expect("read");
+    assert!(answer.starts_with("HTTP/1.1 404"), "{answer}");
+
+    let refused =
+        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{proxy_port}/{wrong}/websockify")).await;
+    assert!(refused.is_err(), "a WebSocket with a wrong token is refused");
+    assert_eq!(seen.count(), 0, "nothing reached the machine's port");
+
+    // The right token, to a port where nothing listens: a 502, not a hang.
+    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let dead_port = dead.local_addr().expect("addr").port();
+    drop(dead);
+    let nothing = fx
+        .provider
+        .expose_port(&sb, dead_port, DEADLINE)
+        .await
+        .expect("expose");
+    let resp = http().get(nothing.url.clone()).send().await.expect("get");
+    assert_eq!(resp.status(), 502);
+    fx.provider.destroy(&sb).await.expect("destroy");
+}
+
+#[tokio::test]
+async fn an_exposed_port_stops_answering_at_its_expiry() {
+    let fx = Fixture::new();
+    let sb = fx.create().await;
+    let port = web_port(Arc::new(Seen::default())).await;
+    let ttl = Duration::from_secs(2);
+    let before = Utc::now();
+    let exposed = fx.provider.expose_port(&sb, port, ttl).await.expect("expose");
+    assert!(exposed.expires_at >= before + chrono::Duration::seconds(2));
+    assert!(exposed.expires_at <= Utc::now() + chrono::Duration::seconds(2));
+
+    let hello = exposed.url.join("hello").expect("join").to_string();
+    assert!(answers(&hello).await);
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url(&exposed, "websockify"))
+        .await
+        .expect("websocket");
+    assert_eq!(echo(&mut ws, "ping").await.as_deref(), Some("ping"));
+
+    tokio::time::sleep(ttl + Duration::from_millis(300)).await;
+    assert!(!answers(&hello).await, "the URL still answers after its expiry");
+    assert!(closed(&mut ws).await, "an open WebSocket outlived the expiry");
+    assert_eq!(fx.provider.proxies.open_count(), 0);
+    fx.provider.destroy(&sb).await.expect("destroy");
+}
+
+#[tokio::test]
+async fn revoking_cuts_the_url_and_open_websockets() {
+    let fx = Fixture::new();
+    let sb = fx.create().await;
+    let other = fx.create().await;
+    let port = web_port(Arc::new(Seen::default())).await;
+    let exposed = fx
+        .provider
+        .expose_port(&sb, port, DEADLINE)
+        .await
+        .expect("expose");
+    let kept = fx
+        .provider
+        .expose_port(&sb, port, DEADLINE)
+        .await
+        .expect("expose");
+    let hello = exposed.url.join("hello").expect("join").to_string();
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url(&exposed, "websockify"))
+        .await
+        .expect("websocket");
+    assert_eq!(echo(&mut ws, "ping").await.as_deref(), Some("ping"));
+
+    // Another machine's ref does not revoke it.
+    fx.provider.revoke_port(&other, &exposed).await.expect("revoke");
+    assert!(answers(&hello).await);
+
+    fx.provider.revoke_port(&sb, &exposed).await.expect("revoke");
+    assert!(!answers(&hello).await, "the URL still answers after revoke_port");
+    assert!(closed(&mut ws).await, "an open WebSocket outlived the revocation");
+    fx.provider
+        .revoke_port(&sb, &exposed)
+        .await
+        .expect("revoking twice is fine");
+    assert!(
+        answers(kept.url.join("hello").expect("join").as_str()).await,
+        "the other URL still answers"
+    );
+
+    fx.provider.destroy(&sb).await.expect("destroy");
+    fx.provider.destroy(&other).await.expect("destroy");
+}
+
+#[tokio::test]
+async fn pause_and_destroy_revoke_a_machines_urls() {
+    let fx = Fixture::new();
+    let sb = fx.create().await;
+    let port = web_port(Arc::new(Seen::default())).await;
+
+    let exposed = fx
+        .provider
+        .expose_port(&sb, port, DEADLINE)
+        .await
+        .expect("expose");
+    let hello = exposed.url.join("hello").expect("join").to_string();
+    assert!(answers(&hello).await);
+    fx.provider.pause(&sb).await.expect("pause");
+    assert!(!answers(&hello).await, "a paused machine's URL still answers");
+    fx.provider.resume(&sb, &boot()).await.expect("resume");
+    assert!(!answers(&hello).await, "resume does not bring a URL back");
+
+    let exposed = fx
+        .provider
+        .expose_port(&sb, port, DEADLINE)
+        .await
+        .expect("expose");
+    let hello = exposed.url.join("hello").expect("join").to_string();
+    assert!(answers(&hello).await);
+    fx.provider.destroy(&sb).await.expect("destroy");
+    assert!(!answers(&hello).await, "a destroyed machine's URL still answers");
+    assert_eq!(fx.provider.proxies.open_count(), 0);
+}

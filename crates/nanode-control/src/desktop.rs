@@ -1,0 +1,359 @@
+//! The desktop endpoints (client-protocol.md, "Live view" and the desktop
+//! endpoints): a live view of the thread's desktop through the sandbox
+//! provider's signed URL, and who holds its keyboard and mouse.
+//!
+//! The control plane never carries pixels: it asks the daemon to start the
+//! desktop (`desktop.start`), asks the provider to expose the desktop's web
+//! port (`expose_port`), and hands the URL to the client. The URL is a
+//! credential: it is never stored, put in an event or logged. The provider's
+//! handles are remembered here, in memory, until the URL is revoked:
+//! when the desktop stops (the daemon's status or a `desktop.state` event
+//! says so) and when the thread leaves `active` ([`Core::publish`]).
+//!
+//! The idle clock (decision 0017, rule 4: only inputs keep a machine
+//! running): a live-view or control request is a user's request, and moves
+//! `last_used_at` once, as data-model.md lists for a live-view request.
+//! Nothing that happens through the URL afterwards does, and neither does a
+//! running desktop; a user who only watches gets the thread's idle time
+//! from their last request, then the thread pauses and the URL is revoked.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::routing::post;
+use axum::{Json, Router};
+use chrono::{DateTime, Utc};
+use nanode_proto::client::{DesktopControl, LiveView, LiveViewKind as ClientKind};
+use nanode_proto::common::{ControlHolder, ThreadState};
+use nanode_proto::daemon::{ControlCall, DesktopControlParams, DesktopStart, DesktopStartResult, Response};
+use nanode_proto::{ErrorCode, Secret};
+use nanode_sandbox::{ExposedPort, LiveViewKind, ProviderError, SandboxRef};
+use url::Url;
+use uuid::Uuid;
+
+use crate::api::{Body, P, User};
+use crate::core::Core;
+use crate::error::{ApiError, ApiResult};
+use crate::ops::writable_thread;
+
+/// The longest a live-view URL may live (client-protocol.md: one hour).
+pub const LIVE_VIEW_MAX_TTL: Duration = Duration::from_secs(60 * 60);
+
+/// One exposed port, held until it is revoked or expires.
+struct Held {
+    generation: i64,
+    sandbox: SandboxRef,
+    exposed: ExposedPort,
+}
+
+/// The live views handed out and not yet revoked, by thread. In memory:
+/// a restart forgets them, and they then end at their expiry.
+#[derive(Default)]
+pub struct LiveViews {
+    inner: Mutex<HashMap<Uuid, Vec<Held>>>,
+}
+
+impl LiveViews {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, Vec<Held>>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn remember(&self, thread_id: Uuid, held: Held) {
+        let now = Utc::now();
+        let mut map = self.lock();
+        let list = map.entry(thread_id).or_default();
+        list.retain(|h| h.exposed.expires_at > now);
+        list.push(held);
+    }
+
+    fn take(&self, thread_id: Uuid) -> Vec<Held> {
+        self.lock().remove(&thread_id).unwrap_or_default()
+    }
+
+    fn take_one(&self, thread_id: Uuid, handle: &str) -> Option<Held> {
+        let mut map = self.lock();
+        let list = map.get_mut(&thread_id)?;
+        let i = list.iter().position(|h| h.exposed.handle == handle)?;
+        let held = list.swap_remove(i);
+        if list.is_empty() {
+            map.remove(&thread_id);
+        }
+        Some(held)
+    }
+
+    /// How many are held for the thread (for tests).
+    pub fn count(&self, thread_id: Uuid) -> usize {
+        self.lock().get(&thread_id).map_or(0, Vec::len)
+    }
+}
+
+impl Core {
+    /// Revoke every live view of the thread, in the background.
+    pub fn revoke_live_views(&self, thread_id: Uuid, why: &'static str) {
+        let held = self.live_views.take(thread_id);
+        if held.is_empty() {
+            return;
+        }
+        let core = self.clone();
+        tokio::spawn(async move {
+            for h in held {
+                core.revoke_held(thread_id, h, why).await;
+            }
+        });
+    }
+
+    async fn revoke_held(&self, thread_id: Uuid, held: Held, why: &'static str) {
+        if held.exposed.expires_at <= Utc::now() {
+            return;
+        }
+        let provider = self.provider.provider.clone();
+        let result = self
+            .with_retries(|| {
+                let (provider, sandbox, exposed) =
+                    (provider.clone(), held.sandbox.clone(), held.exposed.clone());
+                async move { provider.revoke_port(&sandbox, &exposed).await }
+            })
+            .await;
+        match result {
+            Ok(()) | Err(ProviderError::NotFound) => {
+                tracing::info!(%thread_id, generation = held.generation, why, "live view revoked");
+            }
+            Err(e) => {
+                tracing::warn!(%thread_id, generation = held.generation, error = %e, "revoking a live view failed; it ends at its expiry");
+            }
+        }
+    }
+}
+
+/// The desktop routes. They wait for the daemon's `desktop.start` (up to
+/// the daemon protocol's 60 seconds), so `app` mounts them outside the API's
+/// shorter timeout.
+pub fn routes() -> Router<Core> {
+    Router::new()
+        .route("/v1/threads/{id}/desktop/live-view", post(live_view))
+        .route("/v1/threads/{id}/desktop/control", post(control))
+}
+
+fn not_active() -> ApiError {
+    ApiError::new(ErrorCode::ThreadNotActive, "The thread is not active.")
+}
+
+fn unavailable_desktop(message: &str) -> ApiError {
+    ApiError::new(ErrorCode::DesktopUnavailable, message)
+}
+
+fn no_answer() -> ApiError {
+    ApiError::new(
+        ErrorCode::Unavailable,
+        "The thread's machine did not answer; retry later.",
+    )
+}
+
+/// The daemon's refusal as the client's error: `desktop_unavailable` as
+/// is, anything else as `unavailable`.
+fn daemon_refused(answer: &Response) -> ApiError {
+    match &answer.error {
+        Some(e) if e.code == ErrorCode::DesktopUnavailable => unavailable_desktop(&e.message),
+        Some(e) => {
+            tracing::info!(code = %e.code, "the daemon refused a desktop request");
+            no_answer()
+        }
+        None => no_answer(),
+    }
+}
+
+/// The URL the client opens, from the exposed port's URL. For a noVNC page:
+/// its `vnc.html`, told to connect at once to the bridge's `websockify`
+/// under the same path. For RFB over WebSocket: the bridge's `websockify`,
+/// over `ws` or `wss`. The exposed URL's query is kept.
+fn client_url(kind: LiveViewKind, exposed: &Url) -> Option<(Url, ClientKind)> {
+    let mut base = exposed.clone();
+    if !base.path().ends_with('/') {
+        let path = format!("{}/", base.path());
+        base.set_path(&path);
+    }
+    let query = base.query().map(str::to_owned);
+    match kind {
+        LiveViewKind::NoVncPage => {
+            let mut url = base.join("vnc.html").ok()?;
+            url.set_query(query.as_deref());
+            let path = format!("{}websockify", base.path().trim_start_matches('/'));
+            url.query_pairs_mut()
+                .append_pair("autoconnect", "true")
+                .append_pair("reconnect", "false")
+                .append_pair("path", &path);
+            Some((url, ClientKind::NovncPage))
+        }
+        LiveViewKind::VncWebSocket => {
+            let mut url = base.join("websockify").ok()?;
+            url.set_query(query.as_deref());
+            let scheme = match url.scheme() {
+                "https" | "wss" => "wss",
+                _ => "ws",
+            };
+            url.set_scheme(scheme).ok()?;
+            Some((url, ClientKind::VncWebsocket))
+        }
+    }
+}
+
+/// `POST /v1/threads/{id}/desktop/live-view`.
+async fn live_view(State(core): State<Core>, User(user): User, P(id): P<Uuid>) -> ApiResult<Json<LiveView>> {
+    let thread = writable_thread(&core, user, id).await?;
+    if thread.state() != ThreadState::Active {
+        return Err(not_active());
+    }
+    let provider = core.provider.provider.clone();
+    let Some(kind) = provider.capabilities().live_view_kind else {
+        return Err(unavailable_desktop(
+            "This sandbox provider cannot show a desktop.",
+        ));
+    };
+    let generation = thread.generation;
+    core.store.touch_used(user, id).await?;
+
+    let call = ControlCall::DesktopStart(DesktopStart {
+        width: None,
+        height: None,
+    });
+    let answer = core
+        .ask_daemon(id, generation, call, core.tunables.desktop_timeout)
+        .await
+        .ok_or_else(no_answer)?;
+    if !answer.ok {
+        return Err(daemon_refused(&answer));
+    }
+    let started: DesktopStartResult = answer
+        .result
+        .clone()
+        .and_then(|r| serde_json::from_value(r).ok())
+        .ok_or_else(|| {
+            tracing::warn!(thread_id = %id, "desktop.start answered without a web port");
+            no_answer()
+        })?;
+
+    let row = core
+        .store
+        .sandbox(id, generation)
+        .await?
+        .filter(|r| !r.provider_ref.is_empty())
+        .ok_or_else(not_active)?;
+    let sandbox = SandboxRef {
+        provider: row.provider.clone(),
+        id: row.provider_ref.clone(),
+    };
+    let ttl = core.tunables.live_view_ttl.min(LIVE_VIEW_MAX_TTL);
+    let exposed = core
+        .with_retries(|| {
+            let (provider, sandbox) = (provider.clone(), sandbox.clone());
+            async move { provider.expose_port(&sandbox, started.web_port, ttl).await }
+        })
+        .await
+        .map_err(|e| match e {
+            ProviderError::Unsupported => unavailable_desktop("This sandbox provider cannot show a desktop."),
+            ProviderError::NotFound => not_active(),
+            other => {
+                tracing::warn!(thread_id = %id, error = %other, "exposing the desktop's port failed");
+                ApiError::new(
+                    ErrorCode::Unavailable,
+                    "The sandbox provider did not answer; retry later.",
+                )
+            }
+        })?;
+    let handle = exposed.handle.clone();
+    let built = client_url(kind, &exposed.url);
+    let latest = Utc::now() + chrono::Duration::from_std(LIVE_VIEW_MAX_TTL).unwrap_or_default();
+    let expires_at: DateTime<Utc> = exposed.expires_at.min(latest);
+    core.live_views.remember(
+        id,
+        Held {
+            generation,
+            sandbox,
+            exposed,
+        },
+    );
+    // Remembered first, checked after: a thread that left `active` (or
+    // moved to another machine) since revoked what was remembered then,
+    // and this one is revoked here.
+    let still = core
+        .store
+        .thread(id)
+        .await?
+        .is_some_and(|t| t.state() == ThreadState::Active && t.generation == generation);
+    let Some((url, client_kind)) = built.filter(|_| still) else {
+        if let Some(held) = core.live_views.take_one(id, &handle) {
+            core.revoke_held(id, held, "not active").await;
+        }
+        return Err(if still { ApiError::internal() } else { not_active() });
+    };
+    Ok(Json(LiveView {
+        url: Secret::new(url.to_string()),
+        kind: client_kind,
+        expires_at,
+    }))
+}
+
+/// `POST /v1/threads/{id}/desktop/control`: forwards `desktop.control`;
+/// the daemon reports the new holder in `desktop.state`.
+async fn control(
+    State(core): State<Core>,
+    User(user): User,
+    P(id): P<Uuid>,
+    Body(body): Body<DesktopControl>,
+) -> ApiResult<StatusCode> {
+    if !matches!(body.holder, ControlHolder::User | ControlHolder::Agent) {
+        return Err(ApiError::invalid("holder must be user or agent."));
+    }
+    let thread = writable_thread(&core, user, id).await?;
+    if thread.state() != ThreadState::Active {
+        return Err(not_active());
+    }
+    core.store.touch_used(user, id).await?;
+    let call = ControlCall::DesktopControl(DesktopControlParams { holder: body.holder });
+    let answer = core
+        .ask_daemon(id, thread.generation, call, core.tunables.desktop_timeout)
+        .await
+        .ok_or_else(no_answer)?;
+    if !answer.ok {
+        return Err(daemon_refused(&answer));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_novnc_page_connects_to_the_bridge_under_the_same_path() {
+        let exposed = Url::parse("http://127.0.0.1:4100/tok-1/").expect("url");
+        let (url, kind) = client_url(LiveViewKind::NoVncPage, &exposed).expect("url");
+        assert_eq!(kind, ClientKind::NovncPage);
+        assert_eq!(
+            url.as_str(),
+            "http://127.0.0.1:4100/tok-1/vnc.html?autoconnect=true&reconnect=false&path=tok-1%2Fwebsockify"
+        );
+        let exposed = Url::parse("https://6080-sb.example.test/?tkn=tok-2").expect("url");
+        let (url, _) = client_url(LiveViewKind::NoVncPage, &exposed).expect("url");
+        assert_eq!(
+            url.as_str(),
+            "https://6080-sb.example.test/vnc.html?tkn=tok-2&autoconnect=true&reconnect=false&path=websockify"
+        );
+    }
+
+    #[test]
+    fn a_vnc_websocket_is_the_bridge_over_ws() {
+        let exposed = Url::parse("https://6080-sb.example.test/p").expect("url");
+        let (url, kind) = client_url(LiveViewKind::VncWebSocket, &exposed).expect("url");
+        assert_eq!(kind, ClientKind::VncWebsocket);
+        assert_eq!(url.as_str(), "wss://6080-sb.example.test/p/websockify");
+        let exposed = Url::parse("http://127.0.0.1:4100/tok-1/").expect("url");
+        let (url, _) = client_url(LiveViewKind::VncWebSocket, &exposed).expect("url");
+        assert_eq!(url.as_str(), "ws://127.0.0.1:4100/tok-1/websockify");
+    }
+}

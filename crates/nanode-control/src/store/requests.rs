@@ -39,7 +39,7 @@ impl StoredResponse {
 
 /// Insert the result row and commit, unless another connection stored one
 /// for the same key first: then roll back and return that one.
-async fn finish(
+pub(super) async fn finish(
     store: &Store,
     mut tx: Transaction<'static, Postgres>,
     thread_id: Uuid,

@@ -120,8 +120,12 @@ pub struct SweepReport {
     pub rows_cleared: u64,
     /// Capsule blobs deleted.
     pub blobs_deleted: u64,
-    /// Expired `daemon_requests` and artifact rows deleted.
+    /// Expired `daemon_requests` rows deleted.
     pub rows_expired: u64,
+    /// Stored artifacts past `expires_at` whose bytes were deleted.
+    pub artifacts_expired: u64,
+    /// Artifacts begun and never committed, deleted with their bytes.
+    pub artifacts_abandoned: u64,
 }
 
 impl Core {
@@ -603,7 +607,7 @@ impl Core {
 
     /// Call the provider, retrying `Transient` with exponential backoff
     /// (at least what the vendor asked for).
-    async fn with_retries<T, F, Fut>(&self, mut call: F) -> Result<T, ProviderError>
+    pub(crate) async fn with_retries<T, F, Fut>(&self, mut call: F) -> Result<T, ProviderError>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T, ProviderError>>,
@@ -971,7 +975,7 @@ impl Core {
     /// Send a control-plane request to the thread's daemon and wait up to
     /// `timeout` for the answer. `None` when no daemon of `generation` is
     /// connected, it went away, or it did not answer in time.
-    async fn ask_daemon(
+    pub(crate) async fn ask_daemon(
         &self,
         thread_id: Uuid,
         generation: i64,
@@ -1405,7 +1409,12 @@ impl Core {
             return Ok(());
         }
         self.slot_freed(thread.user_id);
-        // 2. Objects in storage. Seat (phase 5): artifacts with bytes.
+        // 2. Objects in storage: artifacts, then capsules (whose deletion
+        //    writes the storage meter's last row for the thread).
+        if let Err(e) = crate::artifacts::delete_all(self, thread.user_id, thread_id).await {
+            tracing::warn!(%thread_id, error = %e, "deleting the thread's artifacts failed; trying later");
+            return Ok(());
+        }
         let ct = CapsuleThread {
             thread_id,
             user_id: thread.user_id,
@@ -1700,6 +1709,9 @@ impl Core {
             Ok(n) => report.blobs_deleted = n,
             Err(e) => tracing::warn!(error = %e, "sweep: deleting unreferenced blobs failed"),
         }
+        let artifacts = crate::artifacts::sweep(self).await;
+        report.artifacts_expired = artifacts.expired;
+        report.artifacts_abandoned = artifacts.abandoned;
         report.rows_expired = self
             .store
             .delete_expired(self.tunables.daemon_request_ttl)
