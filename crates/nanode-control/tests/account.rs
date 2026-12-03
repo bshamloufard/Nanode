@@ -1151,6 +1151,47 @@ async fn the_auth_op_is_refused_while_the_account_is_being_deleted() {
     assert_eq!(socket.closed().await, close::ACCOUNT_DELETING);
 }
 
+/// A daemon that reconnects while its account is being deleted is
+/// refused, though its thread has not moved yet.
+#[tokio::test]
+async fn a_daemon_that_reconnects_while_its_account_is_being_deleted_is_refused() {
+    let db = need_db!();
+    let app = start(db, None, |_| {}).await;
+    let (user, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (daemon, welcome) = app.running_daemon(&token, thread).await;
+    drop(daemon);
+    deletion_requested(&app, user, 0).await;
+    assert_eq!(app.state(thread).await, "active", "not moved yet");
+    let refused = DaemonConn::connect(&app, Some(welcome.session_token.expose())).await;
+    assert_eq!(refused.err(), Some(nanode_proto::daemon::close::NOT_RUNNING));
+}
+
+/// A client socket whose first check passed before the deletion began,
+/// and which registers after the deletion closed the user's sockets, is
+/// closed by the check after it registers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_socket_that_registers_while_the_deletion_starts_is_closed() {
+    let db = need_db!();
+    let app = start(db, None, |_| {}).await;
+    let (user, token) = app.user();
+    // The socket's first sight of the user writes the sign-in user's
+    // stand-in row; holding that write keeps the socket between its first
+    // check and its registration.
+    let mut holding = app.db.pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO auth.users (id) VALUES ($1)")
+        .bind(user)
+        .execute(&mut *holding)
+        .await
+        .unwrap();
+    let mut socket = ClientConn::connect(&app, Some(&token), Some(Uuid::new_v4())).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(app.delete(&token, "/v1/me").await.0, 202);
+    wait_done(&app, user).await;
+    holding.commit().await.unwrap();
+    assert_eq!(socket.closed().await, close::ACCOUNT_DELETING);
+}
+
 // ---- The request limit ---------------------------------------------------------
 
 #[tokio::test]
