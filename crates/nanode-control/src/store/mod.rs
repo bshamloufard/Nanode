@@ -10,6 +10,7 @@
 //! can fan them out ([`crate::core::Core::commit`]).
 
 mod approvals;
+mod artifacts;
 mod capsules;
 mod devices;
 mod events;
@@ -33,6 +34,7 @@ use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
 pub use approvals::{ApprovalRow, DecideOutcome, NewApproval};
+pub use artifacts::{ArtifactRow, NewStoredArtifact};
 pub use capsules::{CapsuleRecord, CapsuleRecorded, CapsuleThreadRow, CapsuleTx};
 pub use devices::PushDevice;
 pub use events::{DaemonAppend, NewEvent, Origin};

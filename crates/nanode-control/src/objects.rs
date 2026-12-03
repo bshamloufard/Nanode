@@ -111,6 +111,17 @@ pub fn thread_prefix(user_id: uuid::Uuid, thread_id: uuid::Uuid) -> String {
     format!("capsules/{user_id}/{thread_id}/")
 }
 
+/// The key of a stored artifact's bytes.
+pub fn artifact_key(user_id: uuid::Uuid, thread_id: uuid::Uuid, artifact_id: uuid::Uuid) -> String {
+    format!("{}{artifact_id}", artifact_prefix(user_id, thread_id))
+}
+
+/// The prefix every artifact object of a thread is under, with its
+/// trailing slash.
+pub fn artifact_prefix(user_id: uuid::Uuid, thread_id: uuid::Uuid) -> String {
+    format!("artifacts/{user_id}/{thread_id}/")
+}
+
 /// A store for a service with no bucket configured: every call fails with
 /// [`ObjectError::NotConfigured`].
 pub fn unconfigured() -> Arc<dyn ObjectStore> {

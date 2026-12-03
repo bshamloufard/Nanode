@@ -143,10 +143,13 @@ pub(super) async fn lock_thread_owner(conn: &mut PgConnection, thread_id: Uuid) 
 }
 
 /// The bytes the thread holds in storage: every capsule blob a commit
-/// recorded a size for. (Manifests are small and not counted.)
-pub(super) async fn capsule_bytes(conn: &mut PgConnection, thread_id: Uuid) -> StoreResult<i64> {
+/// recorded a size for, and every committed artifact whose bytes are not
+/// deleted. (Manifests are small and not counted.)
+pub(super) async fn held_bytes(conn: &mut PgConnection, thread_id: Uuid) -> StoreResult<i64> {
     Ok(sqlx::query_scalar(
-        "SELECT COALESCE(sum(bytes), 0)::bigint FROM capsule_blobs WHERE thread_id = $1 AND bytes IS NOT NULL",
+        "SELECT ((SELECT COALESCE(sum(bytes), 0) FROM capsule_blobs WHERE thread_id = $1 AND bytes IS NOT NULL)
+               + (SELECT COALESCE(sum(bytes), 0) FROM artifacts
+                  WHERE thread_id = $1 AND stored AND NOT pending AND bytes_deleted_at IS NULL))::bigint",
     )
     .bind(thread_id)
     .fetch_one(&mut *conn)
