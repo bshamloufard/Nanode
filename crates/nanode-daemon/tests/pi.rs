@@ -245,6 +245,47 @@ async fn abort_cancels_queued_inputs_ends_the_turn_aborted_and_cancels_late_inpu
     s.cp.wait_status(|st| st.last_input_seq == 4).await;
 }
 
+/// An input that arrives while an abort is on its way is prompted only
+/// after Pi answers the abort, and Pi answers it only once the aborted run
+/// has settled (Pi 1.7.0: the RPC `abort` awaits `session.abort()`, which
+/// waits for idle; `agent_settled` comes before the response). So it starts
+/// a turn of its own and is neither swallowed by nor aborted with the old
+/// run.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_input_sent_with_an_abort_runs_in_a_turn_of_its_own() {
+    let pi = pi_or_skip!("an_input_sent_with_an_abort_runs_in_a_turn_of_its_own");
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
+    s.cp.input(1, MessageMode::Queue, "BASH:sleep 30");
+    let first =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    s.cp.wait_event("item.started", |e| item(e)["tool"] == "bash")
+        .await;
+    s.cp.abort(1);
+    s.cp.input(2, MessageMode::Queue, "say hello");
+    let done = completed(&s.cp, first).await;
+    assert_eq!(done.data["status"], "aborted");
+    let next =
+        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([2]))
+            .await;
+    let done = completed(&s.cp, next.turn_id.expect("turn")).await;
+    assert_eq!(done.data["status"], "completed");
+    let message =
+        s.cp.wait_event("item.completed", |e| {
+            e.turn_id == next.turn_id && item(e)["kind"] == "agent_message"
+        })
+        .await;
+    assert_eq!(item(&message)["text"], "Hello there.");
+    assert!(
+        s.cp.events()
+            .iter()
+            .all(|e| !(e.event_type == "input.cancelled" && e.data["input_seqs"] == json!([2]))),
+        "input 2 was cancelled"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_approval_is_asked_for_and_its_decision_reaches_the_tool() {
     let pi = pi_or_skip!("an_approval_is_asked_for_and_its_decision_reaches_the_tool");
