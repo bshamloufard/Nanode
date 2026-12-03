@@ -491,3 +491,28 @@ async fn job_control_notices_are_not_in_a_commands_output() {
     assert_eq!(run(&terms, "jobs -p | wc -l", None).await.output, "2\n");
     terms.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_output_and_an_escape_cut_short_leave_the_end_mark_whole() {
+    let Some((_dir, terms)) =
+        agent_terminals("binary_output_and_an_escape_cut_short_leave_the_end_mark_whole")
+    else {
+        return;
+    };
+    // Bytes that are not UTF-8, a NUL, and output that ends inside an
+    // escape sequence, just before the shell's own marks.
+    let r = run(
+        &terms,
+        "printf 'a\\377\\376b\\000c\\n'; printf 'x\\033('; (exit 5)",
+        None,
+    )
+    .await;
+    assert_eq!(r.exit_code, 5, "{r:?}");
+    assert!(r.output.starts_with("a\u{fffd}\u{fffd}b"), "{r:?}");
+    assert!(r.output.contains("c\nx"), "{r:?}");
+    let r = run(&terms, "head -c 3000 /dev/urandom; echo; echo done", Some(20.0)).await;
+    assert!(!r.timed_out && r.exit_code == 0, "{r:?}");
+    assert!(r.output.ends_with("done\n"), "{r:?}");
+    assert_eq!(run(&terms, "echo next", None).await.output, "next\n");
+    terms.shutdown().await;
+}
