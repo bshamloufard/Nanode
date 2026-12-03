@@ -1,16 +1,21 @@
-//! The two browser pages of linking (client-protocol.md, Linking GitHub):
-//! no script, no outside resource, every value escaped, not frameable,
-//! not cached, and no detail when something went wrong.
+//! The browser pages of linking (client-protocol.md, Linking GitHub): no
+//! script, no outside resource, every value escaped, not frameable, not
+//! cached, and no detail when something went wrong. Nothing on them can
+//! finish a link: the link code page has no form or button.
 
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use url::Url;
 
 use crate::store::FoundInstallation;
+use crate::text::is_hidden;
 
-/// Most repositories named on the confirmation page; the rest are counted.
+/// Most repositories named on the link code page; the rest are counted.
 pub const MAX_NAMED: usize = 50;
 
-/// HTML-escape `s` for text and attribute values.
+/// HTML-escape `s` for text and attribute values. A control character
+/// becomes a space; a format character (such as a direction override) and
+/// a line or paragraph separator are dropped.
 pub fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -21,10 +26,19 @@ pub fn escape(s: &str) -> String {
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&#39;"),
             c if c.is_control() => out.push(' '),
+            c if is_hidden(c) => {}
             c => out.push(c),
         }
     }
     out
+}
+
+/// The address that opens the app with the link code: `app` with
+/// `code=<code>` added to its query.
+pub fn app_link(app: &Url, code: &str) -> String {
+    let mut url = app.clone();
+    url.query_pairs_mut().append_pair("code", code);
+    url.to_string()
 }
 
 fn page(status: StatusCode, title: &str, body: &str) -> Response {
@@ -76,19 +90,14 @@ pub fn too_many() -> Response {
     )
 }
 
-/// The confirmation page: both accounts, the repositories, one button.
-pub fn confirm(
-    account_label: &str,
-    github_login: &str,
-    found: &[FoundInstallation],
-    confirm_value: &str,
-) -> Response {
+/// The link code page: the GitHub account, the repositories, the code and
+/// the warning, and, when the app's address is configured, a plain link
+/// that opens the app with the code.
+pub fn link_code(github_login: &str, found: &[FoundInstallation], code: &str, app: Option<&Url>) -> Response {
     let mut body = format!(
-        "<p>Link the GitHub account <strong>{login}</strong> to the Nanode account \
-         <strong>{label}</strong>?</p>\n<p>Nanode will be able to work on these \
-         repositories for that Nanode account:</p>\n",
+        "<p>You signed in to GitHub as <strong>{login}</strong>. Linking gives \
+         Nanode these repositories:</p>\n",
         login = escape(github_login),
-        label = escape(account_label),
     );
     let total: usize = found.iter().map(|i| i.repos.len()).sum();
     let mut named = 0;
@@ -115,25 +124,21 @@ pub fn confirm(
         body.push_str(&format!("<p>and {} more.</p>\n", total - named));
     }
     body.push_str(&format!(
-        "<p>If you did not start this from your own Nanode app, close this page.</p>\n\
-         <form method=\"post\" action=\"callback/confirm\">\
-         <input type=\"hidden\" name=\"confirm\" value=\"{value}\">\
-         <button type=\"submit\">Link</button></form>",
-        value = escape(confirm_value),
+        "<p>Nothing is linked yet. To finish, enter this link code in the Nanode \
+         app or command line where you started. It works once, for ten minutes.</p>\n\
+         <p><code id=\"link-code\">{code}</code></p>\n\
+         <p><strong>Enter this code only in your own Nanode app or command line, and \
+         never give it to anyone.</strong> If you did not start this yourself, close \
+         this page.</p>\n",
+        code = escape(code),
     ));
+    if let Some(app) = app {
+        body.push_str(&format!(
+            "<p><a id=\"open-app\" href=\"{href}\">Open the Nanode app</a></p>\n",
+            href = escape(&app_link(app, code)),
+        ));
+    }
     page(StatusCode::OK, "Link GitHub to Nanode", &body)
-}
-
-/// The link was written.
-pub fn done(github_login: &str) -> Response {
-    page(
-        StatusCode::OK,
-        "GitHub linked",
-        &format!(
-            "<p>The GitHub account <strong>{}</strong> is linked. You can go back to the Nanode app.</p>",
-            escape(github_login)
-        ),
-    )
 }
 
 #[cfg(test)]
@@ -145,6 +150,26 @@ mod tests {
         assert_eq!(
             escape("<script>\"a\"&'b'\n</script>"),
             "&lt;script&gt;&quot;a&quot;&amp;&#39;b&#39; &lt;/script&gt;"
+        );
+    }
+
+    #[test]
+    fn escape_drops_format_characters_and_separators() {
+        assert_eq!(escape("ab\u{202e}c\u{200b}d\u{2028}e\u{2029}f\u{feff}"), "abcdef");
+    }
+
+    #[test]
+    fn the_app_link_adds_the_code_to_the_query() {
+        let link = |app: &str| app_link(&Url::parse(app).unwrap(), "c-1");
+        assert_eq!(
+            link("https://app.example.test/link"),
+            "https://app.example.test/link?code=c-1"
+        );
+        assert_eq!(link("nanode://link"), "nanode://link?code=c-1");
+        assert_eq!(link("nanode://link?from=web"), "nanode://link?from=web&code=c-1");
+        assert_eq!(
+            link("https://app.example.test/l?a=1#top"),
+            "https://app.example.test/l?a=1&code=c-1#top"
         );
     }
 }

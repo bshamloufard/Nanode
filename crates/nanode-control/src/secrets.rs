@@ -37,6 +37,10 @@ use crate::store::{PutSecretOutcome, SealedSecret, StoreResult};
 /// The most secrets one user may have (client-protocol.md).
 pub const MAX_SECRETS_PER_USER: i64 = 100;
 
+/// The most bytes one user's values may hold together (client-protocol.md):
+/// they travel in a process's environment, which the machine bounds.
+pub const MAX_SECRET_BYTES_PER_USER: i64 = 256 * 1024;
+
 /// The length of a key: AES-256.
 pub const KEY_BYTES: usize = 32;
 
@@ -313,17 +317,36 @@ async fn put_secret(
         tracing::error!(error = %e, "sealing a secret failed");
         ApiError::internal()
     })?;
-    drop(body);
-    match core
+    // The value held is compared with the new one so that writing the same
+    // value again tells no daemon (a value that no key opens differs).
+    let same = |held: &SealedSecret| {
+        ring.open(user, &name, held)
+            .is_ok_and(|v| v.expose() == body.value.expose())
+    };
+    let outcome = core
         .store
-        .put_secret(user, &name, &sealed, MAX_SECRETS_PER_USER)
-        .await?
-    {
-        PutSecretOutcome::Stored => {}
+        .put_secret(
+            user,
+            &name,
+            &sealed,
+            MAX_SECRETS_PER_USER,
+            MAX_SECRET_BYTES_PER_USER,
+            same,
+        )
+        .await?;
+    drop(body);
+    match outcome {
+        PutSecretOutcome::Stored { changed: true } => {}
+        PutSecretOutcome::Stored { changed: false } => return Ok(StatusCode::NO_CONTENT),
         PutSecretOutcome::TooMany => {
             return Err(ApiError::invalid(format!(
                 "A user has at most {MAX_SECRETS_PER_USER} secrets."
             )));
+        }
+        PutSecretOutcome::TooLarge => {
+            return Err(ApiError::invalid(
+                "A user's secret values together hold at most 256 KiB.",
+            ));
         }
     }
     tell_daemons(&core, user).await;
@@ -353,6 +376,46 @@ async fn tell_daemons(core: &Core, user: Uuid) {
             }
         }
         Err(e) => tracing::warn!(error = %e, "telling daemons that secrets changed failed"),
+    }
+}
+
+/// Count the stored secrets that no key of the ring opens, and warn when
+/// there are any: their users' daemons get them no more until the users
+/// set them again (a key version dropped from `SECRETS_ENCRYPTION_KEYS`, or
+/// replaced by another key). Run once at start, in the background; reads
+/// the rows a page at a time.
+pub async fn count_unopenable(core: Core) {
+    const PAGE: i64 = 500;
+    let Some(ring) = core.config.secrets_keys.as_ref() else {
+        return;
+    };
+    let (mut unopenable, mut after) = (0u64, None);
+    loop {
+        let page = match core.store.sealed_secrets_page(after.as_ref(), PAGE).await {
+            Ok(page) => page,
+            Err(e) => {
+                tracing::warn!(error = %e, "secrets: counting the stored secrets that do not open failed");
+                return;
+            }
+        };
+        let full = i64::try_from(page.len()).unwrap_or(i64::MAX) >= PAGE;
+        for (user, row) in &page {
+            if ring.open(*user, &row.name, &row.sealed).is_err() {
+                unopenable += 1;
+            }
+        }
+        if !full {
+            break;
+        }
+        after = page.last().map(|(user, row)| (*user, row.name.clone()));
+    }
+    if unopenable > 0 {
+        tracing::warn!(
+            unopenable,
+            "secrets: {unopenable} stored secrets open with no key in the ring; daemons do not \
+             get them until their users set them again (keep old key versions in \
+             SECRETS_ENCRYPTION_KEYS until then)"
+        );
     }
 }
 

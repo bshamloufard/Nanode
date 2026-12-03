@@ -3,9 +3,12 @@
 //!
 //! Sources (GitHub Docs, read 2026-12-03):
 //! - "Webhook events and payloads": `workflow_run` (`action` `completed`,
-//!   `workflow_run.{id, name, head_branch, head_sha, run_attempt, status,
-//!   conclusion, html_url}`, `workflow`, `repository`, `installation`,
-//!   `sender`); `installation` `deleted`; `installation_repositories`
+//!   `workflow_run.{id, name, event, head_branch, head_sha, run_attempt,
+//!   status, conclusion, html_url, repository, head_repository}`,
+//!   `workflow`, `repository`, `installation`, `sender`). `event` is what
+//!   started the run (`push`, `pull_request`, `workflow_dispatch`, …) and
+//!   `head_repository` the repository the head branch is in: the fork, for
+//!   a fork's pull request; `installation` `deleted`; `installation_repositories`
 //!   `removed` (`repositories_removed[]`); `pull_request` `closed`
 //!   (`number`, `pull_request`, `repository`).
 //! - "Webhook events and payloads", delivery headers: `X-GitHub-Hook-ID`,
@@ -100,6 +103,38 @@ impl CiScript {
     }
 }
 
+/// What started a run, and from which repository: `workflow_run.event`
+/// and `workflow_run.head_repository`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum RunOrigin {
+    /// A push to the repository's own branch (`push`). Runs a push starts
+    /// are these.
+    #[default]
+    Push,
+    /// A pull request from a branch of the repository itself
+    /// (`pull_request`).
+    PullRequest,
+    /// A pull request from a fork owned by `owner` (`pull_request`): the
+    /// head repository is the fork, with its own id, whatever the branch is
+    /// called and whatever commit it holds.
+    ForkPullRequest {
+        /// The fork's owner.
+        owner: String,
+    },
+    /// Started by hand (`workflow_dispatch`).
+    Dispatch,
+}
+
+impl RunOrigin {
+    fn event(&self) -> &'static str {
+        match self {
+            Self::Push => "push",
+            Self::PullRequest | Self::ForkPullRequest { .. } => "pull_request",
+            Self::Dispatch => "workflow_dispatch",
+        }
+    }
+}
+
 /// A run, as the fake made it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunInfo {
@@ -162,6 +197,9 @@ pub(crate) struct RunJob {
 pub(crate) struct Run {
     pub id: u64,
     pub repo_id: u64,
+    pub event: &'static str,
+    /// The fork's id and owner, for a fork's pull request.
+    pub fork: Option<(u64, String)>,
     pub branch: String,
     pub head_sha: String,
     pub attempt: u64,
@@ -241,7 +279,7 @@ impl World {
             "path": ".github/workflows/ci.yml",
             "display_title": run.workflow,
             "run_number": run.id,
-            "event": "push",
+            "event": run.event,
             "status": "completed",
             "conclusion": run.conclusion,
             "workflow_id": run.workflow_id,
@@ -256,6 +294,11 @@ impl World {
             "run_started_at": ts(run.at),
             "head_commit": {"id": run.head_sha},
             "repository": repo.map(|r| super::rest::repo_json(s, self, r)),
+            "head_repository": match (&run.fork, repo) {
+                (Some((id, owner)), Some(r)) => fork_json(*id, owner, &r.name),
+                (None, Some(r)) => super::rest::repo_json(s, self, r),
+                _ => Value::Null,
+            },
         })
     }
 
@@ -382,11 +425,36 @@ fn spawn_sends(s: &Arc<Shared>, guids: Vec<String>) {
     });
 }
 
-/// Starts a run of `branch` at `head_sha` with `script`; records the
-/// `workflow_run` deliveries (not yet sent).
-fn start_run(s: &Shared, w: &mut World, repo_id: u64, branch: &str, head_sha: &str, script: CiScript) -> u64 {
+/// A fork as `workflow_run.head_repository` names it.
+fn fork_json(id: u64, owner: &str, name: &str) -> Value {
+    json!({
+        "id": id,
+        "node_id": format!("R_fake{id}"),
+        "name": name,
+        "full_name": format!("{owner}/{name}"),
+        "private": false,
+        "fork": true,
+        "owner": {"login": owner, "type": "User"},
+    })
+}
+
+/// Starts a run of `branch` at `head_sha` with `script`, started as
+/// `origin` says; records the `workflow_run` deliveries (not yet sent).
+fn start_run(
+    s: &Shared,
+    w: &mut World,
+    repo_id: u64,
+    branch: &str,
+    head_sha: &str,
+    script: CiScript,
+    origin: &RunOrigin,
+) -> u64 {
     let id = w.next();
     let workflow_id = w.next();
+    let fork = match origin {
+        RunOrigin::ForkPullRequest { owner } => Some((w.next(), owner.clone())),
+        _ => None,
+    };
     let now = Utc::now();
     let jobs = script
         .jobs
@@ -402,6 +470,8 @@ fn start_run(s: &Shared, w: &mut World, repo_id: u64, branch: &str, head_sha: &s
     let mut run = Run {
         id,
         repo_id,
+        event: origin.event(),
+        fork,
         branch: branch.to_owned(),
         head_sha: head_sha.to_owned(),
         attempt: 1,
@@ -509,7 +579,7 @@ pub(crate) async fn after_push(s: Arc<Shared>, repo_id: u64, before: BTreeMap<St
                     continue;
                 };
                 let script = w.ci_scripts.remove(pos).script;
-                let id = start_run(&s, &mut w, repo_id, branch, sha, script);
+                let id = start_run(&s, &mut w, repo_id, branch, sha, script, &RunOrigin::Push);
                 if let Some(r) = w.runs.iter().find(|r| r.id == id) {
                     guids.extend(r.deliveries.iter().cloned());
                 }
@@ -596,11 +666,37 @@ pub(crate) fn serve_log(s: &Shared, key: &str, authorized: bool) -> (u16, Vec<u8
         .iter()
         .flat_map(|r| r.jobs.iter())
         .find(|j| j.id == job_id)
-        .and_then(|j| j.log.clone());
+        .and_then(|j| Some((j.log.as_deref()?, j.at)));
     match log {
-        Some(l) => (200, l),
+        Some((l, at)) => (200, timestamped(l, at)),
         None => (404, b"The specified blob does not exist.\n".to_vec()),
     }
+}
+
+/// A scripted log as GitHub serves a job's log: every line starts with the
+/// time it was written, in UTC with seven decimals, and a space
+/// (`2026-12-03T17:04:05.1234567Z make test`). Guess: the fake gives every
+/// line the job's time, a millisecond apart.
+fn timestamped(log: &[u8], at: DateTime<Utc>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(log.len() + log.len() / 2);
+    let lines = log.strip_suffix(b"\n").unwrap_or(log);
+    if log.is_empty() {
+        return out;
+    }
+    for (i, line) in lines.split(|&b| b == b'\n').enumerate() {
+        let t = at + chrono::Duration::milliseconds(i64::try_from(i).unwrap_or(0));
+        out.extend_from_slice(
+            format!(
+                "{}.{:07}Z ",
+                t.format("%Y-%m-%dT%H:%M:%S"),
+                t.timestamp_subsec_nanos() / 100
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    out
 }
 
 /// `pull_request` `closed` deliveries for a pull request just closed.
@@ -670,13 +766,29 @@ impl FakeGitHub {
     }
 
     /// Runs CI on `branch` as of `head_sha` (a stale commit when the
-    /// branch has moved on).
+    /// branch has moved on), as a push to the repository starts it.
     pub async fn run_ci_at(
         &self,
         owner: &str,
         name: &str,
         branch: &str,
         head_sha: &str,
+    ) -> Result<RunInfo, FakeError> {
+        self.run_ci_as(owner, name, branch, head_sha, RunOrigin::Push)
+            .await
+    }
+
+    /// Runs CI on `branch` at `head_sha` as `origin` starts it: for
+    /// example a fork's pull request whose branch has that name and
+    /// commit, or a run started by hand. Waits for its `workflow_run`
+    /// deliveries.
+    pub async fn run_ci_as(
+        &self,
+        owner: &str,
+        name: &str,
+        branch: &str,
+        head_sha: &str,
+        origin: RunOrigin,
     ) -> Result<RunInfo, FakeError> {
         let (id, guids) = {
             let mut w = self.shared.world();
@@ -692,7 +804,7 @@ impl FakeGitHub {
                 Some(pos) => w.ci_scripts.remove(pos).script,
                 None => CiScript::passes(),
             };
-            let id = start_run(&self.shared, &mut w, repo_id, branch, head_sha, script);
+            let id = start_run(&self.shared, &mut w, repo_id, branch, head_sha, script, &origin);
             let guids = w
                 .runs
                 .iter()

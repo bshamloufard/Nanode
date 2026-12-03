@@ -79,10 +79,13 @@ pub const ROWS: RangeInclusive<u16> = 1..=200;
 /// Terminal traffic moves `last_used_at` at most this often per thread.
 const TOUCH_EVERY: Duration = Duration::from_secs(60);
 
-/// How often an opening looks at the thread while it waits.
-const POLL: Duration = Duration::from_millis(100);
+/// How long an opening waits before asking again when the connection it
+/// sent to ended before taking the request.
+const RESEND_AFTER: Duration = Duration::from_millis(100);
 
-/// How often an opening wakes a thread it finds asleep again.
+/// How often an opening wakes a thread it finds asleep again. It also
+/// looks at the thread this often when no notice came, in case one was
+/// missed.
 const REWAKE_EVERY: Duration = Duration::from_secs(5);
 
 /// Where one channel's frames go at the daemon.
@@ -206,6 +209,9 @@ pub enum Output {
 pub struct Relay {
     inner: Arc<Mutex<Inner>>,
     dropped: Arc<AtomicU64>,
+    /// Told when a daemon connects or a thread changes, so that openings
+    /// waiting for a daemon look again (`term.open`).
+    changed: Arc<tokio::sync::Notify>,
 }
 
 impl Relay {
@@ -409,6 +415,12 @@ impl Relay {
         })
     }
 
+    /// A thread changed (its state, its generation): openings waiting for
+    /// a daemon look again. Called by `Core::publish`.
+    pub fn thread_changed(&self) {
+        self.changed.notify_waiters();
+    }
+
     // ---- Daemon connections -------------------------------------------------
 
     /// A daemon connection of `thread_id` was accepted. Attaches through an
@@ -423,19 +435,22 @@ impl Relay {
         cmd: mpsc::UnboundedSender<DaemonCmd>,
     ) -> mpsc::Receiver<Bytes> {
         let (input, rx) = mpsc::channel(INPUT_QUEUE_FRAMES);
-        let mut inner = self.lock();
-        let link = Link {
-            conn,
-            generation,
-            user_id,
-            cmd,
-            input,
-            numbers: HashMap::new(),
-            last_touch: None,
-        };
-        if let Some(old) = inner.links.insert(thread_id, link) {
-            inner.end_link(&old);
+        {
+            let mut inner = self.lock();
+            let link = Link {
+                conn,
+                generation,
+                user_id,
+                cmd,
+                input,
+                numbers: HashMap::new(),
+                last_touch: None,
+            };
+            if let Some(old) = inner.links.insert(thread_id, link) {
+                inner.end_link(&old);
+            }
         }
+        self.changed.notify_waiters();
         rx
     }
 
@@ -680,12 +695,13 @@ async fn open_inner(core: &Core, sink: &ClientSink, user_id: Uuid, op: client::T
         if !sent {
             // The connection ended before it took the request: nothing was
             // asked of the daemon, so ask the next one.
-            tokio::time::sleep(POLL).await;
+            tokio::time::sleep(RESEND_AFTER).await;
             continue;
         }
-        let timeout = Duration::from_secs(nanode_proto::daemon::REQUEST_TIMEOUT_SECS);
+        // The answer is waited for within the same limit as the daemon:
+        // one limit for the whole opening.
         let answered = tokio::select! {
-            r = tokio::time::timeout(timeout, answer) => r,
+            r = tokio::time::timeout_at(deadline, answer) => r,
             () = sink.closed() => return Ok(()),
         };
         match answered {
@@ -715,15 +731,24 @@ async fn open_inner(core: &Core, sink: &ClientSink, user_id: Uuid, op: client::T
 }
 
 /// Wait until the thread is `active` with its daemon connected at its
-/// generation, waking it while it sleeps. `None` at the deadline.
+/// generation, waking it while it sleeps. `None` at the deadline. Looks at
+/// the thread when a daemon connects or a thread changes (the relay's
+/// notice), and every [`REWAKE_EVERY`] in case a notice was missed.
 async fn wait_for_daemon(
     core: &Core,
     user_id: Uuid,
     thread_id: Uuid,
     deadline: tokio::time::Instant,
 ) -> ApiResult<Option<mpsc::UnboundedSender<DaemonCmd>>> {
+    let changed = core.terminals.changed.clone();
     let mut woken: Option<tokio::time::Instant> = None;
     loop {
+        // Listening before looking: a notice given while the thread is
+        // read is not lost.
+        let notified = changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        tracing::trace!(%thread_id, "terminal open: looking at the thread");
         let thread = core
             .store
             .user_thread(user_id, thread_id)
@@ -744,10 +769,14 @@ async fn wait_for_daemon(
             }
             _ => {}
         }
-        if tokio::time::Instant::now() + POLL > deadline {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             return Ok(None);
         }
-        tokio::time::sleep(POLL).await;
+        tokio::select! {
+            () = notified => {}
+            () = tokio::time::sleep_until(deadline.min(now + REWAKE_EVERY)) => {}
+        }
     }
 }
 

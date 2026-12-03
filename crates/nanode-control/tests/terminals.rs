@@ -474,6 +474,53 @@ async fn a_thread_that_cannot_run_is_refused_at_once() {
 }
 
 #[tokio::test]
+async fn the_wait_for_the_daemons_answer_counts_against_the_one_limit() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| t.terminal_open_wait = Duration::from_secs(1)).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let mut c = ClientConn::open(&app, &token).await;
+    let started = std::time::Instant::now();
+    term_open(&mut c, thread, Some("agent"), "r-1").await;
+    // The daemon is asked and never answers.
+    open_req(&mut d).await;
+    let e = error(&mut c).await;
+    assert_eq!(e.code.as_str(), "unavailable");
+    assert_eq!(e.reference.as_deref(), Some("r-1"));
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(900) && took < Duration::from_secs(3),
+        "{took:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_open_waits_on_notices_not_by_asking_the_database_again_and_again() {
+    let log = capture_log();
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| t.terminal_open_wait = Duration::from_millis(1500)).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let mut c = ClientConn::open(&app, &token).await;
+    term_open(&mut c, thread, None, "r-1").await;
+    // The machine is made but its daemon never connects.
+    assert_eq!(error(&mut c).await.code.as_str(), "unavailable");
+    let looks = log.lines_with(&["terminal open: looking at the thread", &thread.to_string()]);
+    // Once at first and once per change of the thread; not every 100 ms.
+    assert!((1..=4).contains(&looks), "{looks} looks");
+    // And a daemon that connects is found at once.
+    term_open(&mut c, thread, None, "r-2").await;
+    let boot = app.provider.boot(1).await;
+    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token)).await.unwrap();
+    d.hello(hello(Uuid::new_v4(), 0, 1, None)).await;
+    d.send(&DaemonToControl::Status(status(None, 0))).await;
+    let (id, _) = open_req(&mut d).await;
+    answer_open(&mut d, id, "t-1", 1).await;
+    assert_eq!(attached(&mut c).await.channel, 1);
+}
+
+#[tokio::test]
 async fn with_no_daemon_after_the_wait_it_is_unavailable() {
     let db = need_db!();
     let app = TestApp::start_with(db, |t| t.terminal_open_wait = Duration::from_secs(1)).await;

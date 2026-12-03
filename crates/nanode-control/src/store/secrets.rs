@@ -40,12 +40,24 @@ pub struct SecretRow {
 /// What [`Store::put_secret`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PutSecretOutcome {
-    /// Written (made or replaced).
-    Stored,
+    /// Made or replaced, or already held. `changed` is false when the name
+    /// already held this value: it was then written again only if it was
+    /// sealed under an older key.
+    Stored {
+        /// Whether the value differs from what the name held before.
+        changed: bool,
+    },
     /// The user already has the most secrets allowed, and this is a new
     /// name.
     TooMany,
+    /// With this value the user's values together would pass the most
+    /// bytes allowed.
+    TooLarge,
 }
+
+/// The bytes of AES-GCM's tag at the end of each ciphertext: a value is
+/// that much shorter than its ciphertext.
+const TAG_BYTES: i64 = 16;
 
 impl Store {
     /// The user's secret names and when each was set, by name.
@@ -68,31 +80,93 @@ impl Store {
         .await?)
     }
 
+    /// Every user's secrets as stored, `limit` at a time, by user and name,
+    /// after `after` (a user and name from the last page).
+    pub async fn sealed_secrets_page(
+        &self,
+        after: Option<&(Uuid, String)>,
+        limit: i64,
+    ) -> StoreResult<Vec<(Uuid, SecretRow)>> {
+        /// User, name, ciphertext, nonce, key version.
+        type Row = (Uuid, String, Vec<u8>, Vec<u8>, i32);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT user_id, name, ciphertext, nonce, key_version FROM user_secrets
+             WHERE $1::uuid IS NULL OR (user_id, name) > ($1, $2)
+             ORDER BY user_id, name LIMIT $3",
+        )
+        .bind(after.map(|a| a.0))
+        .bind(after.map(|a| a.1.as_str()))
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(user, name, ciphertext, nonce, key_version)| {
+                (
+                    user,
+                    SecretRow {
+                        name,
+                        sealed: SealedSecret {
+                            ciphertext,
+                            nonce,
+                            key_version,
+                        },
+                    },
+                )
+            })
+            .collect())
+    }
+
     /// Make or replace a secret. A new name is refused once the user has
-    /// `max` secrets. The user's settings row is locked for the count, so
-    /// two writes at once cannot both take the last place.
+    /// `max` secrets, and any value that would bring the user's values
+    /// together past `max_bytes` (a replaced value no longer counts). The
+    /// user's settings row is locked for the count, so two writes at once
+    /// cannot both take the last place.
+    ///
+    /// `same` says whether the value held under the name is the one being
+    /// written; it is asked under that lock, so a concurrent write cannot
+    /// come between the comparison and the write.
     pub async fn put_secret(
         &self,
         user_id: Uuid,
         name: &str,
         sealed: &SealedSecret,
         max: i64,
+        max_bytes: i64,
+        same: impl FnOnce(&SealedSecret) -> bool,
     ) -> StoreResult<PutSecretOutcome> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT 1 FROM user_settings WHERE user_id = $1 FOR NO KEY UPDATE")
             .bind(user_id)
             .execute(&mut *tx)
             .await?;
-        let (exists, count): (bool, i64) = sqlx::query_as(
-            "SELECT EXISTS (SELECT 1 FROM user_secrets WHERE user_id = $1 AND name = $2),
-                    (SELECT count(*) FROM user_secrets WHERE user_id = $1)",
+        let held: Option<SealedSecret> = sqlx::query_as(
+            "SELECT ciphertext, nonce, key_version FROM user_secrets WHERE user_id = $1 AND name = $2",
         )
         .bind(user_id)
         .bind(name)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let changed = !held.as_ref().is_some_and(same);
+        if !changed && held.as_ref().is_some_and(|h| h.key_version == sealed.key_version) {
+            return Ok(PutSecretOutcome::Stored { changed: false });
+        }
+        let (count, others): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM user_secrets WHERE user_id = $1),
+                    (SELECT coalesce(sum(octet_length(ciphertext) - $3), 0)::bigint
+                     FROM user_secrets WHERE user_id = $1 AND name <> $2)",
+        )
+        .bind(user_id)
+        .bind(name)
+        .bind(TAG_BYTES)
         .fetch_one(&mut *tx)
         .await?;
-        if !exists && count >= max {
+        if held.is_none() && count >= max {
             return Ok(PutSecretOutcome::TooMany);
+        }
+        let size = i64::try_from(sealed.ciphertext.len()).unwrap_or(i64::MAX) - TAG_BYTES;
+        if others.saturating_add(size) > max_bytes {
+            return Ok(PutSecretOutcome::TooLarge);
         }
         sqlx::query(
             "INSERT INTO user_secrets (user_id, name, ciphertext, nonce, key_version, updated_at)
@@ -109,7 +183,7 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(PutSecretOutcome::Stored)
+        Ok(PutSecretOutcome::Stored { changed })
     }
 
     /// Delete a secret. True when one was there.

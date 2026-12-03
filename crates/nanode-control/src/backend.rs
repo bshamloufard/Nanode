@@ -199,10 +199,11 @@ impl ProxyBackend for StoreBackend {
         thread_id: Uuid,
         repo: &RepoName,
         branches: &[PushedBranch],
+        answered_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), GateError> {
         self.core
             .store
-            .record_pushed_branches(thread_id, &repo.full_name(), branches)
+            .record_pushed_branches(thread_id, &repo.full_name(), branches, answered_at)
             .await
             .map_err(unavailable)
     }

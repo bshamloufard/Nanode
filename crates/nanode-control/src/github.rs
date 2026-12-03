@@ -18,8 +18,10 @@
 //!   repository alone with `metadata: read` or `actions: read`, or one for
 //!   the whole installation with `metadata: read` only.
 //! - A job's log: GitHub answers 302 with a short-lived URL ("Download job
-//!   logs for a workflow run"), fetched without any credential, read up to
-//!   a size cap within [`LOG_TIMEOUT`].
+//!   logs for a workflow run"), followed over `https` only (plain `http`
+//!   only when the API is configured so, as the fake is) and fetched
+//!   without any credential. It is read to its end, up to
+//!   [`MAX_LOG_READ`], within [`LOG_TIMEOUT`], and only its tail is kept.
 //!
 //! Tokens are opaque, of any length, and never logged. Failures carry
 //! GitHub's status, never a token or a response body.
@@ -61,6 +63,8 @@ const BRANCH_TTL: Duration = Duration::from_secs(300);
 const MAX_MESSAGE: usize = 500;
 /// How long fetching a job's log may take, redirect included.
 pub const LOG_TIMEOUT: Duration = Duration::from_secs(20);
+/// How much of a job's log is read at most (webhooks.md, CI runs).
+pub const MAX_LOG_READ: usize = 20 * 1024 * 1024;
 /// Most repositories read from one installation.
 pub const MAX_INSTALLATION_REPOS: usize = 5000;
 /// Most jobs read from one run attempt.
@@ -471,19 +475,36 @@ struct JobJson {
     conclusion: Option<String>,
 }
 
-/// Read at most `max` bytes of `resp`'s body.
-async fn read_capped(resp: reqwest::Response, max: usize) -> Result<Vec<u8>, reqwest::Error> {
+/// Read `resp`'s body to its end, or to `max_read` bytes, keeping only its
+/// last `keep` bytes: the memory held is about `keep` and one chunk.
+async fn read_tail(resp: reqwest::Response, max_read: usize, keep: usize) -> Result<Vec<u8>, reqwest::Error> {
     use futures_util::StreamExt as _;
     let mut out = Vec::new();
+    let mut read = 0;
     let mut stream = resp.bytes_stream();
-    while out.len() < max
+    while read < max_read
         && let Some(chunk) = stream.next().await
     {
         let chunk = chunk?;
-        let room = max - out.len();
-        out.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        let chunk = &chunk[..chunk.len().min(max_read - read)];
+        read += chunk.len();
+        out.extend_from_slice(chunk);
+        if out.len() > keep {
+            out.drain(..out.len() - keep);
+        }
     }
     Ok(out)
+}
+
+/// Whether the address GitHub redirects a log download to may be
+/// followed: `https`, or plain `http` only when the API itself is
+/// configured over `http` (the fake GitHub in tests).
+fn log_location_allowed(location: &Url, api: &Url) -> bool {
+    match location.scheme() {
+        "https" => true,
+        "http" => api.scheme() == "http",
+        _ => false,
+    }
 }
 
 #[derive(Deserialize)]
@@ -769,7 +790,7 @@ impl GitHubApi for GitHubClient {
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| Url::parse(v).ok())
-                .filter(|u| matches!(u.scheme(), "https" | "http"))
+                .filter(|u| log_location_allowed(u, &inner.api))
                 .ok_or(GitHubError::Upstream { status: Some(302) })?;
             let log = inner
                 .http
@@ -780,7 +801,7 @@ impl GitHubApi for GitHubClient {
             if !log.status().is_success() {
                 return Err(upstream(log.status()));
             }
-            read_capped(log, max_bytes)
+            read_tail(log, MAX_LOG_READ, max_bytes)
                 .await
                 .map_err(|_| GitHubError::Upstream { status: None })
         };

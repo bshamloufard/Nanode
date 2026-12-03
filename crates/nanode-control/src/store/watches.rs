@@ -1,6 +1,7 @@
 //! `thread_watches`: the branches a thread cares about (webhooks.md,
 //! Watches), and what a CI run on one of them does to the thread.
 
+use chrono::{DateTime, Utc};
 use nanode_proto::EventData;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -31,12 +32,21 @@ pub struct WatchKey {
 pub enum CiStep {
     /// A trigger was appended (the count is now 1 to 3).
     Triggered,
-    /// The count passed 3: a notice was appended and nothing wakes.
+    /// The count reached 4: a notice was appended and nothing wakes.
     Noticed,
-    /// Nothing: the branch moved on, the trigger was appended before, or
-    /// the thread is `failed`, being deleted or gone.
+    /// Nothing: the count is past 4 (the notice was given), the branch
+    /// moved on, the trigger was appended before, or the thread is
+    /// `failed`, being deleted or gone.
     Nothing,
 }
+
+/// The repository `$2` as GitHub spells it in the linked set of thread
+/// `$1`'s user, else as given: a watch is stored under that spelling, so
+/// one repository named in two cases makes one watch.
+const LINKED_NAME: &str = "coalesce(
+    (SELECT r.full_name FROM github_installation_repos r JOIN threads t ON t.user_id = r.user_id
+     WHERE t.id = $1 AND lower(r.full_name) = lower($2) ORDER BY r.installation_id LIMIT 1),
+    $2)";
 
 /// Keep at most [`MAX_WATCHES`] watches on the thread, dropping the least
 /// recently updated.
@@ -82,8 +92,9 @@ pub(crate) async fn delete_pull_request_watches(
 
 /// The watches a run on `head_sha` of `branch` concerns: the thread pushed
 /// exactly that commit, and the thread's user has the repository linked
-/// through `installation_id` (webhooks.md, CI runs). Whether the user may
-/// still push is for the caller to ask GitHub.
+/// through `installation_id` (webhooks.md, CI runs). An archived thread is
+/// left out. Whether the user may still push is for the caller to ask
+/// GitHub.
 pub(crate) async fn watches_for_run(
     conn: &mut PgConnection,
     repo_full_name: &str,
@@ -96,7 +107,7 @@ pub(crate) async fn watches_for_run(
          FROM thread_watches w
          JOIN threads t ON t.id = w.thread_id
          WHERE lower(w.repo_full_name) = lower($1) AND w.branch = $2 AND w.head_sha = $3
-           AND t.state NOT IN ('failed', 'deleting')
+           AND t.state NOT IN ('failed', 'deleting') AND t.archived_at IS NULL
            AND EXISTS (
              SELECT 1 FROM github_installation_repos r
              WHERE r.user_id = t.user_id AND r.installation_id = $4
@@ -120,56 +131,50 @@ pub(crate) async fn watches_for_run(
         .collect())
 }
 
-/// A passing run: the watches it concerns go back to no failures.
-pub(crate) async fn ci_passed(conn: &mut PgConnection, watches: &[WatchKey]) -> StoreResult<()> {
-    for w in watches {
-        sqlx::query(
-            "UPDATE thread_watches SET ci_failures = 0
-             WHERE thread_id = $1 AND repo_full_name = $2 AND branch = $3 AND head_sha = $4",
-        )
-        .bind(w.thread_id)
-        .bind(&w.repo_full_name)
-        .bind(&w.branch)
-        .bind(&w.head_sha)
-        .execute(&mut *conn)
-        .await?;
-    }
-    Ok(())
-}
-
 impl Store {
     /// Record the branches a push through the git proxy updated: one watch
     /// per branch, at the pushed commit; a deleted branch loses its watch.
+    /// `answered_at` is when GitHub answered the push: a watch already set
+    /// by a push answered later is left as it is, so records arriving out
+    /// of order cannot move it back.
     pub async fn record_pushed_branches(
         &self,
         thread_id: Uuid,
         repo_full_name: &str,
         pushed: &[PushedBranch],
+        answered_at: DateTime<Utc>,
     ) -> StoreResult<()> {
         let mut tx = self.pool.begin().await?;
         for p in pushed {
             match &p.head_sha {
                 Some(sha) => {
-                    sqlx::query(
-                        "INSERT INTO thread_watches (thread_id, repo_full_name, branch, head_sha)
-                         SELECT $1, $2, $3, $4 WHERE EXISTS (SELECT 1 FROM threads WHERE id = $1)
+                    let sql = format!(
+                        "INSERT INTO thread_watches (thread_id, repo_full_name, branch, head_sha, head_at)
+                         SELECT $1, {LINKED_NAME}, $3, $4, $5 WHERE EXISTS (SELECT 1 FROM threads WHERE id = $1)
                          ON CONFLICT (thread_id, repo_full_name, branch)
-                         DO UPDATE SET head_sha = excluded.head_sha, updated_at = now()",
-                    )
-                    .bind(thread_id)
-                    .bind(repo_full_name)
-                    .bind(&p.branch)
-                    .bind(sha)
-                    .execute(&mut *tx)
-                    .await?;
+                         DO UPDATE SET head_sha = excluded.head_sha, head_at = excluded.head_at,
+                           updated_at = now()
+                         WHERE thread_watches.head_at IS NULL OR thread_watches.head_at < excluded.head_at"
+                    );
+                    sqlx::query(sqlx::AssertSqlSafe(sql))
+                        .bind(thread_id)
+                        .bind(repo_full_name)
+                        .bind(&p.branch)
+                        .bind(sha)
+                        .bind(answered_at)
+                        .execute(&mut *tx)
+                        .await?;
                 }
                 None => {
                     sqlx::query(
-                        "DELETE FROM thread_watches WHERE thread_id = $1 AND repo_full_name = $2 AND branch = $3",
+                        "DELETE FROM thread_watches
+                         WHERE thread_id = $1 AND lower(repo_full_name) = lower($2) AND branch = $3
+                           AND (head_at IS NULL OR head_at < $4)",
                     )
                     .bind(thread_id)
                     .bind(repo_full_name)
                     .bind(&p.branch)
+                    .bind(answered_at)
                     .execute(&mut *tx)
                     .await?;
                 }
@@ -190,18 +195,19 @@ impl Store {
         number: i64,
     ) -> StoreResult<()> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
+        let sql = format!(
             "INSERT INTO thread_watches (thread_id, repo_full_name, branch, pr_number)
-             SELECT $1, $2, $3, $4 WHERE EXISTS (SELECT 1 FROM threads WHERE id = $1)
+             SELECT $1, {LINKED_NAME}, $3, $4 WHERE EXISTS (SELECT 1 FROM threads WHERE id = $1)
              ON CONFLICT (thread_id, repo_full_name, branch)
-             DO UPDATE SET pr_number = excluded.pr_number, updated_at = now()",
-        )
-        .bind(thread_id)
-        .bind(repo_full_name)
-        .bind(branch)
-        .bind(number)
-        .execute(&mut *tx)
-        .await?;
+             DO UPDATE SET pr_number = excluded.pr_number, updated_at = now()"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(thread_id)
+            .bind(repo_full_name)
+            .bind(branch)
+            .bind(number)
+            .execute(&mut *tx)
+            .await?;
         trim(&mut tx, thread_id).await?;
         tx.commit().await?;
         Ok(())
@@ -209,9 +215,10 @@ impl Store {
 
     /// A failing CI run on one watch, in one transaction: unless the
     /// trigger was appended before or the branch has moved on, add one to
-    /// the watch's failures in a row and append `trigger` (up to three) or
-    /// `notice` (from the fourth on); then take the thread off the
-    /// delivery's work. The thread must not be `failed` or being deleted.
+    /// the watch's failures and append `trigger` (up to three) or `notice`
+    /// (the fourth; later ones append nothing); then take the thread off the
+    /// delivery's work. The thread must not be `failed`, being deleted or
+    /// archived.
     pub async fn apply_ci_failure(
         &self,
         watch: &WatchKey,
@@ -222,11 +229,12 @@ impl Store {
     ) -> StoreResult<(CiStep, Committed)> {
         let mut tx = self.pool.begin().await?;
         let mut committed = Committed::none();
-        let state: Option<String> = sqlx::query_scalar("SELECT state FROM threads WHERE id = $1 FOR UPDATE")
-            .bind(watch.thread_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        let live = state.is_some_and(|s| s != "failed" && s != "deleting");
+        let state: Option<(String, bool)> =
+            sqlx::query_as("SELECT state, archived_at IS NOT NULL FROM threads WHERE id = $1 FOR UPDATE")
+                .bind(watch.thread_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let live = state.is_some_and(|(s, archived)| s != "failed" && s != "deleting" && !archived);
         let seen: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM events WHERE thread_id = $1 AND type = 'trigger.received'
                               AND data->>'trigger_id' = $2)",
@@ -248,12 +256,14 @@ impl Store {
             .bind(&watch.head_sha)
             .fetch_optional(&mut *tx)
             .await?;
-            if let Some(count) = count {
-                let (event, s) = if count <= 3 {
-                    (trigger, CiStep::Triggered)
-                } else {
-                    (notice, CiStep::Noticed)
-                };
+            // Up to 3 a trigger, the fourth one notice, later ones nothing
+            // until the user sends a message.
+            let event = match count {
+                Some(1..=3) => Some((trigger, CiStep::Triggered)),
+                Some(4) => Some((notice, CiStep::Noticed)),
+                _ => None,
+            };
+            if let Some((event, s)) = event {
                 append_into(
                     &mut tx,
                     watch.thread_id,

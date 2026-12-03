@@ -5,8 +5,9 @@
 //! the rest of the check is `crate::github::access`).
 //!
 //! Rows are written only by the linking flow, all of a user's at once
-//! ([`Store::confirm_github_link`]), and removed by the user, by the user's
-//! deletion, and by GitHub's installation webhooks.
+//! ([`Store::finish_github_link`]), and removed by the user, by the user's
+//! deletion, and by GitHub's installation webhooks. Writing and removing a
+//! user's link take the same lock ([`lock_link`]).
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,8 @@ use uuid::Uuid;
 use super::{Store, StoreError, StoreResult};
 
 /// What the linking flow read from GitHub as the user. Kept on the attempt
-/// (`found`, with the account in its own columns) until the user confirms.
+/// (`found`, with the account in its own columns) until the user's client
+/// sends the link code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FoundLink {
     /// GitHub's id of the account that signed in.
@@ -79,15 +81,6 @@ pub struct LinkedInstallation {
     pub repo_ids: Vec<i64>,
 }
 
-/// A started linking attempt, as the callback finds it.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
-pub struct LinkAttempt {
-    /// The user who asked for the install URL.
-    pub user_id: Uuid,
-    /// What the confirmation page calls the Nanode account.
-    pub account_label: String,
-}
-
 /// Delete the watches of the user's threads (every user's, when `user` is
 /// `None`) on repositories the thread's user no longer has in their set,
 /// among `names` (lower-case `owner/name`; every repository when `None`).
@@ -112,14 +105,21 @@ pub(crate) async fn delete_unlinked_watches(
     .rows_affected())
 }
 
-/// Write `found` as the user's whole link, replacing what was there, and
-/// drop the watches of repositories no longer in the set. One user's
-/// replacements run one at a time.
-async fn replace_link(conn: &mut PgConnection, user_id: Uuid, found: &FoundLink) -> StoreResult<()> {
+/// Hold, until the transaction ends, the lock under which a user's link is
+/// written or removed, so those run one at a time.
+async fn lock_link(conn: &mut PgConnection, user_id: Uuid) -> StoreResult<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(26472, hashtext($1::text))")
         .bind(user_id)
         .execute(&mut *conn)
         .await?;
+    Ok(())
+}
+
+/// Write `found` as the user's whole link, replacing what was there, and
+/// drop the watches of repositories no longer in the set. One user's
+/// replacements run one at a time.
+async fn replace_link(conn: &mut PgConnection, user_id: Uuid, found: &FoundLink) -> StoreResult<()> {
+    lock_link(conn, user_id).await?;
     // Removing the installations removes their repositories (foreign key).
     sqlx::query("DELETE FROM github_installations WHERE user_id = $1")
         .bind(user_id)
@@ -217,42 +217,37 @@ impl Store {
         &self,
         state_hash: &[u8],
         user_id: Uuid,
-        account_label: &str,
         expires_at: DateTime<Utc>,
     ) -> StoreResult<()> {
-        sqlx::query(
-            "INSERT INTO github_link_attempts (state_hash, user_id, account_label, expires_at)
-             VALUES ($1, $2, $3, $4)",
-        )
-        .bind(state_hash)
-        .bind(user_id)
-        .bind(account_label)
-        .bind(expires_at)
-        .execute(&self.pool)
-        .await?;
+        sqlx::query("INSERT INTO github_link_attempts (state_hash, user_id, expires_at) VALUES ($1, $2, $3)")
+            .bind(state_hash)
+            .bind(user_id)
+            .bind(expires_at)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
-    /// Use up a `state`: the attempt, if the state is known, unexpired and
-    /// unused. One statement, so two callbacks with the same state cannot
-    /// both have it.
-    pub async fn use_link_state(&self, state_hash: &[u8]) -> StoreResult<Option<LinkAttempt>> {
-        Ok(sqlx::query_as(
+    /// Use up a `state`: the user it was made for, if the state is known,
+    /// unexpired and unused. One statement, so two callbacks with the same
+    /// state cannot both have it.
+    pub async fn use_link_state(&self, state_hash: &[u8]) -> StoreResult<Option<Uuid>> {
+        Ok(sqlx::query_scalar(
             "UPDATE github_link_attempts SET used_at = now()
              WHERE state_hash = $1 AND used_at IS NULL AND expires_at > now()
-             RETURNING user_id, account_label",
+             RETURNING user_id",
         )
         .bind(state_hash)
         .fetch_optional(&self.pool)
         .await?)
     }
 
-    /// Keep what GitHub said on the used attempt, with the value the
-    /// confirmation page posts (as its SHA-256), until `expires_at`.
+    /// Keep what GitHub said on the used attempt, with the link code the
+    /// page shows (as its SHA-256), until `expires_at`.
     pub async fn record_link_found(
         &self,
         state_hash: &[u8],
-        confirm_hash: &[u8],
+        code_hash: &[u8],
         found: &FoundLink,
         expires_at: DateTime<Utc>,
     ) -> StoreResult<bool> {
@@ -260,11 +255,11 @@ impl Store {
             .map_err(|e| StoreError::Corrupt(format!("found installations: {e}")))?;
         let n = sqlx::query(
             "UPDATE github_link_attempts
-             SET confirm_hash = $2, github_user_id = $3, github_login = $4, found = $5, expires_at = $6
+             SET code_hash = $2, github_user_id = $3, github_login = $4, found = $5, expires_at = $6
              WHERE state_hash = $1 AND used_at IS NOT NULL AND found IS NULL",
         )
         .bind(state_hash)
-        .bind(confirm_hash)
+        .bind(code_hash)
         .bind(found.github_user_id)
         .bind(&found.github_login)
         .bind(installations)
@@ -275,22 +270,26 @@ impl Store {
         Ok(n == 1)
     }
 
-    /// Use up a confirmation value and, in the same transaction, replace the
-    /// user's link with what the attempt found. Returns the user, or `None`
-    /// when the value is unknown, expired or already used.
-    pub async fn confirm_github_link(&self, confirm_hash: &[u8]) -> StoreResult<Option<Uuid>> {
-        type Found = (Uuid, Option<i64>, Option<String>, Option<serde_json::Value>);
+    /// Use up a link code sent by `user_id` and, in the same transaction,
+    /// replace that user's link with what the attempt found. `false` when
+    /// the code is unknown, expired, already used, or not from an attempt
+    /// of this user; in that last case the code is left as it was.
+    pub async fn finish_github_link(&self, user_id: Uuid, code_hash: &[u8]) -> StoreResult<bool> {
+        type Found = (Option<i64>, Option<String>, Option<serde_json::Value>);
         let mut tx = self.pool.begin().await?;
+        // The row lock makes a second, concurrent use wait and then find
+        // the code gone.
         let row: Option<Found> = sqlx::query_as(
-            "UPDATE github_link_attempts SET confirm_hash = NULL
-             WHERE confirm_hash = $1 AND expires_at > now() AND found IS NOT NULL
-             RETURNING user_id, github_user_id, github_login, found",
+            "UPDATE github_link_attempts SET code_hash = NULL
+             WHERE code_hash = $1 AND user_id = $2 AND expires_at > now() AND found IS NOT NULL
+             RETURNING github_user_id, github_login, found",
         )
-        .bind(confirm_hash)
+        .bind(code_hash)
+        .bind(user_id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((user_id, Some(github_user_id), Some(github_login), Some(found))) = row else {
-            return Ok(None);
+        let Some((Some(github_user_id), Some(github_login), Some(found))) = row else {
+            return Ok(false);
         };
         let installations: Vec<FoundInstallation> = serde_json::from_value(found)
             .map_err(|e| StoreError::Corrupt(format!("found installations: {e}")))?;
@@ -301,10 +300,10 @@ impl Store {
         };
         replace_link(&mut tx, user_id, &found).await?;
         tx.commit().await?;
-        Ok(Some(user_id))
+        Ok(true)
     }
 
-    /// Write `found` as the user's link, as a confirmed linking does. For
+    /// Write `found` as the user's link, as a finished linking does. For
     /// the linking flow and for tests that link without a browser.
     pub async fn replace_github_link(&self, user_id: Uuid, found: &FoundLink) -> StoreResult<()> {
         let mut tx = self.pool.begin().await?;
@@ -315,8 +314,11 @@ impl Store {
 
     /// Forget the user's GitHub account and repositories, and the watches
     /// of the user's threads (`DELETE /v1/github/link`).
+    /// Waits for a link being written for the user, so the unlink comes
+    /// after it rather than between its statements.
     pub async fn delete_github_link(&self, user_id: Uuid) -> StoreResult<()> {
         let mut tx = self.pool.begin().await?;
+        lock_link(&mut tx, user_id).await?;
         sqlx::query("DELETE FROM github_installations WHERE user_id = $1")
             .bind(user_id)
             .execute(&mut *tx)

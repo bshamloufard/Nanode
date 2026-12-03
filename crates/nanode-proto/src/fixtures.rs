@@ -218,6 +218,7 @@ http_table! {
     "secrets.put.request" => PutSecret,
     "github.repos.response" => GithubRepos,
     "github.install_url.response" => InstallUrl,
+    "github.link.request" => GithubLink,
     "healthz.response" => Health,
     "push.payload" => PushPayload,
 }

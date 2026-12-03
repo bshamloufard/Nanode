@@ -27,10 +27,12 @@ pub mod metering;
 pub mod objects;
 pub mod ops;
 pub mod push;
+pub mod rate;
 pub mod seams;
 pub mod secrets;
 pub mod store;
 pub mod terminals;
+pub mod text;
 pub mod tokens;
 
 // Security-boundary modules (docs/specs/p1-proxies.md).

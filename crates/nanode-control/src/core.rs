@@ -114,14 +114,25 @@ pub struct Tunables {
     pub desktop_timeout: Duration,
     /// Live-view requests one user may make a minute (6).
     pub live_view_requests_per_minute: usize,
-    /// How long `term.open` waits for the thread to be `active` with its
-    /// daemon connected (90 seconds).
+    /// The one limit on a `term.open`, from the request to the daemon's
+    /// answer: waking the thread, its daemon connecting, and the answer
+    /// (90 seconds).
     pub terminal_open_wait: Duration,
-    /// How long `fs.read` and `git.diff` are waited for (10 seconds).
+    /// How long `fs.read` is waited for (10 seconds).
     pub workspace_timeout: Duration,
-    /// GitHub (phase 6): how long GitHub's answer to "may this user push to
+    /// How long `git.diff` is waited for: the daemon's 60 seconds and a
+    /// margin (65 seconds). Its route's HTTP limit is
+    /// [`crate::app::DIFF_REQUEST_TIMEOUT`].
+    pub diff_timeout: Duration,
+    /// GitHub (phase 6): how long GitHub's yes to "may this user push to
     /// this repository" is kept per user and repository (5 minutes).
     pub github_access_ttl: Duration,
+    /// GitHub: how long its no to the same question is kept (30 seconds),
+    /// so that someone given access soon sees it.
+    pub github_refusal_ttl: Duration,
+    /// GitHub: `GET /v1/github/install-url` calls one user may make a
+    /// minute (6).
+    pub install_urls_per_minute: usize,
     /// GitHub: how long `GET /v1/github/repos` is kept per user (1 minute).
     pub github_repos_ttl: Duration,
     /// GitHub: how long a webhook delivery's work may stay undone before
@@ -176,7 +187,10 @@ impl Default for Tunables {
             live_view_requests_per_minute: 6,
             terminal_open_wait: Duration::from_secs(90),
             workspace_timeout: Duration::from_secs(10),
+            diff_timeout: Duration::from_secs(nanode_proto::daemon::REQUEST_TIMEOUT_SECS + 5),
             github_access_ttl: Duration::from_secs(5 * 60),
+            github_refusal_ttl: Duration::from_secs(30),
+            install_urls_per_minute: 6,
             github_repos_ttl: Duration::from_secs(60),
             webhook_work_stale: Duration::from_secs(60),
         }
@@ -390,6 +404,8 @@ impl Core {
     pub fn publish(&self, thread_id: Uuid, committed: &Committed) {
         self.hub.publish(thread_id, &committed.events);
         if let Some(thread) = &committed.thread {
+            // A terminal opening may be waiting for this thread.
+            self.terminals.thread_changed();
             // A live view lives only while the thread is `active`.
             if thread.state() != nanode_proto::common::ThreadState::Active {
                 self.revoke_live_views(thread_id, "thread not active");

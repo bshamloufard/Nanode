@@ -12,9 +12,10 @@
 //!    user"), answers `write` or `admin` and names the GitHub user id that
 //!    was linked, so a login now held by someone else does not pass.
 //!
-//! GitHub's answer to 2 and 3 is kept [`crate::core::Tunables::github_access_ttl`]
-//! per user and repository. A failure to ask is never kept and never a
-//! pass.
+//! GitHub's answer to 2 and 3 is kept per user and repository: a yes for
+//! [`crate::core::Tunables::github_access_ttl`], a no for the shorter
+//! [`crate::core::Tunables::github_refusal_ttl`]. A failure to ask is never
+//! kept and never a pass.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -34,6 +35,8 @@ pub struct GitHubState {
     pub(crate) http: reqwest::Client,
     access: Mutex<HashMap<(Uuid, String), Verdict>>,
     repos: Mutex<HashMap<Uuid, (Instant, GithubRepos)>>,
+    /// Each user's `install-url` calls of the last minute.
+    pub(crate) install_urls: crate::rate::PerMinute,
 }
 
 impl std::fmt::Debug for GitHubState {
@@ -63,6 +66,7 @@ impl GitHubState {
             http,
             access: Mutex::new(HashMap::new()),
             repos: Mutex::new(HashMap::new()),
+            install_urls: crate::rate::PerMinute::default(),
         }
     }
 
@@ -110,11 +114,17 @@ pub async fn repo_access(core: &Core, user_id: Uuid, repo: &RepoName) -> StoreRe
         return Ok(RepoAccess::Refused);
     };
     let key = (user_id, repo.full_name().to_ascii_lowercase());
-    let ttl = core.tunables.github_access_ttl;
+    let ttl = |allowed: bool| {
+        if allowed {
+            core.tunables.github_access_ttl
+        } else {
+            core.tunables.github_refusal_ttl
+        }
+    };
     if let Some(v) = lock(&core.github_state.access).get(&key).copied()
         && v.github_user_id == link.github_user_id
         && v.installation_id == row.installation_id
-        && v.at.elapsed() < ttl
+        && v.at.elapsed() < ttl(v.allowed)
     {
         return Ok(verdict(v.allowed, installation_id));
     }

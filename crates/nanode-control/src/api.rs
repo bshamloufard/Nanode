@@ -192,8 +192,12 @@ async fn create_thread(
     User(user): User,
     Body(create): Body<CreateThread>,
 ) -> ApiResult<Response> {
-    // A repeat of the same id answers with what exists, before any check.
-    if let Some(existing) = core.store.user_thread(user, create.id).await? {
+    // A repeat of the same id answers with what exists, before any check;
+    // another user's id is refused before GitHub is asked anything.
+    if let Some(existing) = core.store.thread(create.id).await? {
+        if existing.user_id != user {
+            return Err(thread_id_taken());
+        }
         return Ok((StatusCode::OK, Json(existing.to_api())).into_response());
     }
     if let Some(m) = &create.message {
@@ -263,14 +267,15 @@ async fn create_thread(
             Ok((StatusCode::CREATED, Json(thread.to_api())).into_response())
         }
         CreateOutcome::Existing(thread) => Ok((StatusCode::OK, Json(thread.to_api())).into_response()),
-        CreateOutcome::Taken => Err(ApiError::new(
-            ErrorCode::ThreadIdTaken,
-            "Another thread already has this id.",
-        )),
+        CreateOutcome::Taken => Err(thread_id_taken()),
         CreateOutcome::MessageIdUsed => Err(ApiError::invalid(
             "message.client_msg_id is already used by a message of another thread.",
         )),
     }
+}
+
+fn thread_id_taken() -> ApiError {
+    ApiError::new(ErrorCode::ThreadIdTaken, "Another thread already has this id.")
 }
 
 async fn list_threads(
