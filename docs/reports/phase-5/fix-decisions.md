@@ -40,7 +40,7 @@ and the join in `core.rs`), **tools** (browser, pixels, recorder),
 | C11 codes the daemon does not know | Fix (`internal`); the contract lists the two others. | control, orchestrator |
 | C12 restarts on fixed ports; every failed start is `desktop_unavailable` | Fix: a restart picks a free port and display again; a start that failed answers `internal`. | desktop |
 | C13 the storage meter around a deletion | Fix. | control |
-| C14 the bridge's `Origin` check behind Daytona's proxy | The `Origin` rule is removed. With S1's path the URL is the credential, as it is on the provider's proxy, and a page that does not have the URL cannot reach the bridge whatever its origin; a rule that depends on which headers a vendor's proxy forwards could lock every viewer out. Step 10 of the provider check opens a WebSocket through the exposed URL, so a real account shows whether the path survives the vendor's proxy. | desktop, control |
+| C14 the bridge's `Origin` check behind Daytona's proxy | The `Origin` rule is removed. With S1's path the URL is the credential, as it is on the provider's proxy, and a page that does not have the URL cannot reach the bridge whatever its origin; a rule that depends on which headers a vendor's proxy forwards could lock every viewer out. Whether the path and the WebSocket survive the vendor's proxy is a real-account check. | desktop |
 | C15 browser gaps | Two fixed (a new tab or popup is reported in the tool's answer and closed; `Shift` with a digit types the shifted character). Iframes and downloads: known gaps. | tools |
 | C16 image and capabilities | `Setup::find` also looks for ffmpeg; the daemon says `record` when the recorder can run. arm64: known gap. | desktop |
 
