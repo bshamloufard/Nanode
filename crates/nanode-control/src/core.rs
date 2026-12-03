@@ -209,6 +209,8 @@ pub struct CoreInner {
     pub started_at: chrono::DateTime<chrono::Utc>,
     /// Wakes the in-process reaper timer after it stopped for lack of work.
     timer: tokio::sync::Notify,
+    /// Queue starts asked for and not yet run, coalesced.
+    pub(crate) promotions: crate::lifecycle::Promotions,
 }
 
 impl std::ops::Deref for Core {
@@ -268,6 +270,7 @@ impl Core {
             shutdown: tokio_util::sync::CancellationToken::new(),
             started_at: chrono::Utc::now(),
             timer: tokio::sync::Notify::new(),
+            promotions: crate::lifecycle::Promotions::default(),
         }))
     }
 

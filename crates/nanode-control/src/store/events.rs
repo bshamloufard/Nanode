@@ -86,7 +86,8 @@ const APPEND_UPDATE: &str = "UPDATE threads SET
       last_seq = last_seq + 1,
       rev = rev + 1,
       last_activity_at = CASE WHEN $2 THEN now() ELSE last_activity_at END,
-      last_used_at = CASE WHEN $3 OR $6 = 'turn.completed' THEN now() ELSE last_used_at END,
+      last_used_at = CASE WHEN $3 OR ($6 = 'turn.completed' AND open_turn_for_input) THEN now()
+                          ELSE last_used_at END,
       woken_for = CASE WHEN $3 THEN NULL ELSE woken_for END,
       last_input_seq = CASE WHEN $3 THEN last_seq + 1 ELSE last_input_seq END,
       acked_event_n = CASE WHEN $4::uuid IS NULL THEN acked_event_n ELSE $5 END,
@@ -97,7 +98,9 @@ const APPEND_UPDATE: &str = "UPDATE threads SET
                              WHEN $6 = 'turn.completed' THEN NULL ELSE turn_started_at END,
       abort_requested_at = CASE WHEN $6 IN ('turn.started', 'turn.completed') THEN NULL
                                 ELSE abort_requested_at END,
-      pending_abort = CASE WHEN $6 IN ('turn.started', 'turn.completed') THEN NULL ELSE pending_abort END
+      pending_abort = CASE WHEN $6 IN ('turn.started', 'turn.completed') THEN NULL ELSE pending_abort END,
+      open_turn_for_input = CASE WHEN $6 IN ('turn.started', 'turn.completed') THEN false
+                                 ELSE open_turn_for_input END
     WHERE id = $1 AND ($4::uuid IS NULL OR (daemon_boot_id = $4 AND acked_event_n = $5 - 1))
     RETURNING ";
 
@@ -171,6 +174,46 @@ pub(crate) async fn append_into(
     Ok(stored)
 }
 
+/// Input `s` of thread `$1` is settled: its fate stands and it is not sent
+/// to a daemon again ([`Store::inputs_settled`]). The one definition of
+/// which inputs are delivered again; an input that is not settled is owed a
+/// turn.
+const SETTLED: &str = "EXISTS (
+       SELECT 1 FROM events e
+       WHERE e.thread_id = $1 AND e.seq > s
+         AND ((e.type = 'input.cancelled' AND e.data->'input_seqs' @> jsonb_build_array(s))
+           OR (e.type = 'input.consumed' AND e.data->>'input_seq' = s::text AND e.turn_id IS NULL)
+           OR (e.turn_id IS NOT NULL
+               AND ((e.type = 'input.consumed' AND e.data->>'input_seq' = s::text)
+                 OR (e.type = 'turn.started' AND e.data->'input_seqs' @> jsonb_build_array(s)))
+               AND EXISTS (
+                 SELECT 1 FROM events c
+                 WHERE c.thread_id = $1 AND c.type = 'turn.completed'
+                   AND c.turn_id = e.turn_id AND c.boot_id IS NOT NULL))))";
+
+/// The thread's inputs owed a turn (not settled), ascending: those among
+/// `seqs` when given, otherwise those above `mark`.
+pub(crate) async fn owed_inputs(
+    conn: &mut PgConnection,
+    thread_id: Uuid,
+    seqs: Option<&[i64]>,
+    mark: i64,
+) -> StoreResult<Vec<i64>> {
+    let sql = format!(
+        "SELECT s FROM (SELECT i.seq AS s FROM events i
+                        WHERE i.thread_id = $1 AND i.type IN ('message.user', 'trigger.received')
+                          AND (i.seq = ANY($2) OR ($2 IS NULL AND i.seq > $3))) inputs
+         WHERE NOT {SETTLED}
+         ORDER BY s"
+    );
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(thread_id)
+        .bind(seqs)
+        .bind(mark)
+        .fetch_all(&mut *conn)
+        .await?)
+}
+
 fn event_from_row(row: &sqlx::postgres::PgRow) -> StoreResult<Event> {
     Ok(Event {
         thread_id: row.try_get("thread_id")?,
@@ -196,11 +239,16 @@ impl Store {
 
     /// Append a daemon event, or recognise a resend. `closed_turn` says the
     /// event names a turn already closed: then only `acked_event_n` moves.
+    /// `serves_input` says the event opens a turn for an input still owed
+    /// one, or takes such an input into the open turn: the open turn then
+    /// serves inputs, and only such a turn moves the idle clock when it
+    /// ends (data-model.md, Rules).
     pub async fn append_daemon(
         &self,
         thread_id: Uuid,
         event: NewEvent,
         closed_turn: bool,
+        serves_input: bool,
     ) -> StoreResult<DaemonAppend> {
         let Origin::Daemon { boot_id, n } = event.origin else {
             return Err(StoreError::Corrupt("daemon append of a control event".into()));
@@ -226,6 +274,12 @@ impl Store {
         }
         match append(&mut tx, thread_id, &event).await? {
             Some((stored, thread)) => {
+                if serves_input && thread.open_turn_id.is_some() {
+                    sqlx::query("UPDATE threads SET open_turn_for_input = true WHERE id = $1")
+                        .bind(thread_id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
                 let mut committed = Committed::none();
                 committed.push(stored, thread);
                 // A turn's pending approvals end with it, in the same
@@ -280,25 +334,24 @@ impl Store {
     /// control plane closed (its daemon was lost) runs again (events.md,
     /// guarantee 12).
     pub async fn inputs_settled(&self, thread_id: Uuid, seqs: &[i64]) -> StoreResult<Vec<i64>> {
-        Ok(sqlx::query_scalar(
-            "SELECT s FROM unnest($2::bigint[]) AS s
-             WHERE EXISTS (
-               SELECT 1 FROM events e
-               WHERE e.thread_id = $1 AND e.seq > s
-                 AND ((e.type = 'input.cancelled' AND e.data->'input_seqs' @> jsonb_build_array(s))
-                   OR (e.type = 'input.consumed' AND e.data->>'input_seq' = s::text AND e.turn_id IS NULL)
-                   OR (e.turn_id IS NOT NULL
-                       AND ((e.type = 'input.consumed' AND e.data->>'input_seq' = s::text)
-                         OR (e.type = 'turn.started' AND e.data->'input_seqs' @> jsonb_build_array(s)))
-                       AND EXISTS (
-                         SELECT 1 FROM events c
-                         WHERE c.thread_id = $1 AND c.type = 'turn.completed'
-                           AND c.turn_id = e.turn_id AND c.boot_id IS NOT NULL))))",
-        )
-        .bind(thread_id)
-        .bind(seqs)
-        .fetch_all(&self.pool)
-        .await?)
+        let sql = format!("SELECT s FROM unnest($2::bigint[]) AS s WHERE {SETTLED}");
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(thread_id)
+            .bind(seqs)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    /// Those of `seqs` that are inputs of the thread still owed a turn: not
+    /// settled ([`Store::inputs_settled`]), so either never answered or to
+    /// be delivered again after a loss or a restore.
+    pub async fn owed_inputs(&self, thread_id: Uuid, seqs: &[i64]) -> StoreResult<Vec<i64>> {
+        owed_inputs(&mut *self.pool.acquire().await?, thread_id, Some(seqs), 0).await
+    }
+
+    /// The thread's inputs above `mark` still owed a turn, ascending.
+    pub async fn owed_inputs_above(&self, thread_id: Uuid, mark: i64) -> StoreResult<Vec<i64>> {
+        owed_inputs(&mut *self.pool.acquire().await?, thread_id, None, mark).await
     }
 
     /// The `seq` a daemon event became, if it was appended.
