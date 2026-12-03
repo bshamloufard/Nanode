@@ -1,7 +1,7 @@
 {
   "t": "req",
   "id": 18,
-  "key": "capsule-0193a6c7-commit",
+  "key": "cap-7-commit",
   "method": "capsule.commit",
   "params": {
     "manifest": {
