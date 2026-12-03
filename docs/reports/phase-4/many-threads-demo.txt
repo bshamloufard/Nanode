@@ -1,0 +1,65 @@
+# Many threads, run by hand through the command-line client.
+# Stack: scripts/dev-up.sh (fake model API, fake sign-in, fake GitHub, fake S3, fake
+# Apple push service; real Postgres, control plane, daemon, Pi 1.7.0 and git; local
+# sandbox provider, where a sandbox is a directory and a process group, priced by a
+# made-up rate so that the usage view has something to show). Fake-only.
+#
+# 1. nanode settings set max_active_threads 2
+#    nanode settings set idle_to_warm_secs 60
+# 2. Three threads started a second and a half apart, each with
+#    nanode run --repo acme/web --title "Thread <name>" '<a prompt whose scripted
+#    agent runs "sleep 12" and then says it is done>'
+# 3. nanode threads, four seconds later: two run, the third waits.
+# 4. Left alone. The first two finish their turns, sit idle for 60 seconds and
+#    pause; that frees a slot and the third starts by itself.
+# 5. nanode threads; nanode usage; nanode usage --thread <the third>
+
+## Step 3: nanode threads, while the first two work
+
+* e2466b70-fe3c-482d-ba70-cf514e2b0099 waiting  Thread three acme/web
+* 62b1df05-3c70-4df1-acf7-2514baa0a1c8 active   Thread two acme/web
+* 36317adb-a553-4769-83a9-e36ee4173a49 active   Thread one acme/web
+
+## Step 4: what the third thread's `nanode run` printed
+## ("thread waking (capacity)" is the queue giving it the freed slot)
+
+thread e2466b70-fe3c-482d-ba70-cf514e2b0099
+[1] thread created: Thread three on acme/web@main (claude-opus-5-5)
+[2] you: Wait a little, then say which thread you are.
+  
+  [[nanode-fake-script
+  1:
+    say: Working for a while.
+    bash: sleep 12 && echo done-three
+  2:
+    say: three is done.
+  ]]
+[3] thread waking (capacity)
+[4] warning agent_runs_as_root: the daemon runs as root and no agent user is configured (NANODE_AGENT_USER or /etc/nanode/agent-user); NANODE_ALLOW_ROOT_AGENT=1, so the agent's processes run as root
+[5] thread active (daemon_connected)
+[6] turn started
+agent: Working for a while.
+  $ sleep 12 && echo done-three
+    done-three
+    [ok (exit 0)]
+agent: three is done.
+[13] turn completed; 2414 in, 21 out tokens, 2 model calls, $0.0163
+
+## Step 5: nanode threads
+
+* e2466b70-fe3c-482d-ba70-cf514e2b0099 active   Thread three acme/web
+* 62b1df05-3c70-4df1-acf7-2514baa0a1c8 warm     Thread two acme/web
+* 36317adb-a553-4769-83a9-e36ee4173a49 warm     Thread one acme/web
+
+## Step 5: nanode usage
+## (the third thread's machine shows 0 s because it is still running: machine time
+## is written when a machine pauses or stops, and every five minutes while it runs)
+
+total: 7240 in, 59 out, 3616 cache read, 3616 cache write tokens in 6 model calls ($0.0489); sandbox 158 s ($0.0158); stored 14236 bytes
+e2466b70-fe3c-482d-ba70-cf514e2b0099 Thread three: 2414 in, 21 out, 1206 cache read, 1206 cache write tokens in 2 model calls ($0.0163); sandbox 0 s ($0.0000); stored 4748 bytes
+62b1df05-3c70-4df1-acf7-2514baa0a1c8 Thread two: 2413 in, 19 out, 1205 cache read, 1205 cache write tokens in 2 model calls ($0.0163); sandbox 78 s ($0.0078); stored 4742 bytes
+36317adb-a553-4769-83a9-e36ee4173a49 Thread one: 2413 in, 19 out, 1205 cache read, 1205 cache write tokens in 2 model calls ($0.0163); sandbox 80 s ($0.0080); stored 4746 bytes
+
+## Step 5: nanode usage --thread e2466b70-fe3c-482d-ba70-cf514e2b0099
+
+2414 in, 21 out, 1206 cache read, 1206 cache write tokens in 2 model calls ($0.0163); sandbox 0 s ($0.0000); stored 4748 bytes
