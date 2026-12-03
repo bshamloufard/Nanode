@@ -686,6 +686,11 @@ async fn start_window_manager(ctx: &Ctx, display: u32, pgid: i32) -> Result<Chil
     }
 }
 
+/// How often x11vnc is asked to find a free port: it looks for one, then
+/// listens on it, and another VNC server on the host can take the port in
+/// between.
+const VNC_TRIES: usize = 3;
+
 /// x11vnc on loopback, on `port` when it is free, else on a free one from
 /// 5900 up. x11vnc exits at once when it cannot listen on the port asked
 /// for (seen with 0.9.16).
@@ -704,7 +709,16 @@ async fn start_vnc(
             }
         }
     }
-    start_vnc_on(ctx, display, pgid, None, view_only).await
+    let mut tries = 1;
+    loop {
+        match start_vnc_on(ctx, display, pgid, None, view_only).await {
+            Err(e) if tries < VNC_TRIES => {
+                tracing::warn!(error = %e, "the VNC server could not start on the port it found free; trying again");
+                tries += 1;
+            }
+            result => return result,
+        }
+    }
 }
 
 /// x11vnc on loopback. It prints `PORT=<port>` once it listens. The port

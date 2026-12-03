@@ -59,6 +59,9 @@ for a in "$@"; do [ "$prev" = "-rfbport" ] && port="$a"; prev="$a"; done
 echo "$*" >> "$D/x11vnc.log"
 echo "$$" > "$D/x11vnc.pid"
 if [ -n "$port" ] && [ -e "$D/vnc-port-taken" ]; then exit 1; fi
+# `autoport-lost`: how many more free ports are taken before it listens.
+lost=$(cat "$D/autoport-lost" 2>/dev/null || echo 0)
+if [ -z "$port" ] && [ "$lost" -gt 0 ]; then echo $((lost - 1)) > "$D/autoport-lost"; exit 1; fi
 [ -z "$port" ] && port=$(cat "$D/next-vnc-port")
 echo "PORT=$port"
 exec sleep 600
@@ -449,6 +452,25 @@ async fn a_restart_takes_what_is_free_and_keeps_the_web_port() {
     let second = f.recorded().expect("group");
     f.desktop.stop("stopped").await;
     gone(second).await;
+}
+
+/// Another desktop on the host can take the port x11vnc found free before
+/// it listens: the start asks again, a few times, before it fails.
+#[tokio::test]
+async fn a_start_asks_again_for_a_free_vnc_port() {
+    let f = Fake::new();
+    f.set("autoport-lost", "2");
+    f.desktop.start(None).await.expect("start");
+    assert_eq!(f.read("x11vnc.log").lines().count(), 3);
+    f.desktop.stop("stopped").await;
+
+    f.set("autoport-lost", "99");
+    assert!(matches!(
+        f.desktop.start(None).await,
+        Err(DesktopError::Failed(_))
+    ));
+    assert_eq!(f.read("x11vnc.log").lines().count(), 6);
+    assert_eq!(f.recorded(), None);
 }
 
 /// A change of hands that waits on the VNC server while the desktop gives
