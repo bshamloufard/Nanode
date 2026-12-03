@@ -302,6 +302,30 @@ async fn begin_and_commit_refusals() {
     assert_eq!(stored_bytes(&app, thread).await, 800);
 }
 
+/// A storage fault is `internal` (the daemon protocol's code for a fault
+/// on the answering side, retried with the same key), and is not stored for
+/// the key: the retry succeeds once storage is back.
+#[tokio::test]
+async fn a_storage_fault_answers_internal() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+
+    app.objects.fail_signing(true);
+    assert_eq!(code(&req(&mut d, "f-1", video(10)).await), "internal");
+    app.objects.fail_signing(false);
+    let (id, key) = begun(&req(&mut d, "f-1", video(10)).await);
+    app.objects.insert(&key, vec![1u8; 10]);
+
+    app.objects.fail_heads(true);
+    assert_eq!(code(&req(&mut d, "f-2", commit(id)).await), "internal");
+    app.objects.fail_heads(false);
+    let done = req(&mut d, "f-2", commit(id)).await;
+    assert!(done.ok, "{:?}", done.error);
+}
+
 #[tokio::test]
 async fn the_url_is_for_the_owner_of_a_stored_artifact_until_it_expires() {
     let db = need_db!();

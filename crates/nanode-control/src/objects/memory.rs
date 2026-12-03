@@ -24,6 +24,8 @@ struct Inner {
     objects: BTreeMap<String, Bytes>,
     fail_puts: bool,
     fail_deletes: bool,
+    fail_heads: bool,
+    fail_signing: bool,
     latency: Duration,
     page_size: usize,
     gets: HashMap<String, u32>,
@@ -63,6 +65,13 @@ impl MemoryStore {
         if !latency.is_zero() {
             tokio::time::sleep(latency).await;
         }
+    }
+
+    fn signing(&self) -> Result<(), ObjectError> {
+        if self.lock().fail_signing {
+            return Err(ObjectError::Other("signing refused by the test".to_owned()));
+        }
+        Ok(())
     }
 
     /// Store an object as an upload would.
@@ -112,6 +121,16 @@ impl MemoryStore {
         self.lock().fail_deletes = fail;
     }
 
+    /// Make every `head` fail with a transient error, or stop doing so.
+    pub fn fail_heads(&self, fail: bool) {
+        self.lock().fail_heads = fail;
+    }
+
+    /// Make every presign fail, or stop doing so.
+    pub fn fail_signing(&self, fail: bool) {
+        self.lock().fail_signing = fail;
+    }
+
     /// Delay every call by `latency`, to widen race windows in tests.
     pub fn set_latency(&self, latency: Duration) {
         self.lock().latency = latency;
@@ -137,7 +156,11 @@ impl MemoryStore {
 impl ObjectStore for MemoryStore {
     async fn head(&self, key: &str) -> Result<Option<ObjectInfo>, ObjectError> {
         self.delay().await;
-        Ok(self.lock().objects.get(key).map(|b| ObjectInfo {
+        let inner = self.lock();
+        if inner.fail_heads {
+            return Err(ObjectError::Transient("head refused by the test".to_owned()));
+        }
+        Ok(inner.objects.get(key).map(|b| ObjectInfo {
             key: key.to_owned(),
             bytes: b.len() as u64,
         }))
@@ -202,10 +225,12 @@ impl ObjectStore for MemoryStore {
     }
 
     fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, ObjectError> {
+        self.signing()?;
         Ok(format!("memory://GET/{key}?expires_in={}", ttl.as_secs()))
     }
 
     fn presign_put(&self, key: &str, bytes: u64, ttl: Duration) -> Result<String, ObjectError> {
+        self.signing()?;
         Ok(format!(
             "memory://PUT/{key}?bytes={bytes}&expires_in={}",
             ttl.as_secs()

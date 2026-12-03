@@ -1628,8 +1628,10 @@ impl RequestCtx {
             }
             Err(e) => {
                 tracing::warn!(thread_id = %self.thread_id, error = %e, "artifact.begin: signing the upload failed");
+                // `internal`: the daemon protocol's code for a fault on this
+                // side, retried with the same key.
                 Ok(fail(
-                    ErrorCode::Unavailable,
+                    ErrorCode::Internal,
                     "Storage is unavailable; try again later.",
                 ))
             }
@@ -1686,7 +1688,7 @@ impl RequestCtx {
             Err(e) => {
                 tracing::warn!(thread_id = %self.thread_id, error = %e, "artifact.commit: storage unavailable");
                 return Ok(StoredResponse::Err {
-                    error: ErrorInfo::new(ErrorCode::Unavailable, "Storage is unavailable; try again later."),
+                    error: ErrorInfo::new(ErrorCode::Internal, "Storage is unavailable; try again later."),
                 });
             }
         };
