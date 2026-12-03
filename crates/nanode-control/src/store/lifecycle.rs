@@ -662,17 +662,6 @@ impl Store {
         Ok(())
     }
 
-    /// Clear `capsule_stale` when capsule `n` is still the latest: the
-    /// daemon said nothing changed since it.
-    pub async fn clear_capsule_stale(&self, thread_id: Uuid, n: i64) -> StoreResult<()> {
-        sqlx::query("UPDATE threads SET capsule_stale = false WHERE id = $1 AND capsule_n = $2")
-            .bind(thread_id)
-            .bind(n)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
     /// Take the re-drive of a thread in `state` past its deadline: the
     /// deadline moves on and the attempt is counted, so a concurrent tick
     /// does not drive it too. The attempts so far, this one included, or

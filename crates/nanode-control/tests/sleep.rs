@@ -22,7 +22,8 @@ use nanode_control::{Deps, ProviderHandle, Tunables};
 use nanode_proto::client::{ServerMsg, ThreadPatch};
 use nanode_proto::common::{ErrorInfo, ThreadState, ThreadStateReason};
 use nanode_proto::daemon::{
-    ControlCall, ControlToDaemon, DaemonToControl, RestoreDone, StartKind, Welcome, close,
+    CapsuleWrite, CapsuleWriteReason, ControlCall, ControlToDaemon, DaemonToControl, Response, RestoreDone,
+    StartKind, Welcome, close,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -294,6 +295,78 @@ async fn a_corrupt_blob_destroys_nothing() {
     assert!(t.capsule_stale);
     assert!(app.provider.with(|s| s.destroyed.is_empty()));
     assert!(app.provider.with(|s| s.live.contains_key("m-1")));
+}
+
+/// Wake the `warm`, stale thread's paused machine (the `n`th boot file) to
+/// write a capsule, and return its daemon and the `capsule.write` asked of
+/// it.
+async fn woken_for_a_capsule(
+    app: &TestApp,
+    token: &str,
+    n: usize,
+    mark: i64,
+) -> (DaemonConn, u64, CapsuleWrite) {
+    app.intervals(token, 0, 0).await;
+    app.core.tick().await.unwrap();
+    let boot = app.provider.boot(n).await;
+    let mut d = DaemonConn::connect(app, Some(&boot.boot_token))
+        .await
+        .expect("daemon accepted");
+    let mut h = hello(Uuid::new_v4(), mark, 1, None);
+    h.start = StartKind::Restarted;
+    d.hello(h).await;
+    d.send(&DaemonToControl::Status(status(None, mark))).await;
+    let (id, write) = d
+        .until(|m| match m {
+            ControlToDaemon::Req(r) => match &r.call {
+                ControlCall::CapsuleWrite(w) => Some((r.id, w.clone())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .await;
+    (d, id, write)
+}
+
+/// A capsule that did not verify is written again with reason `repair`,
+/// and a `skipped` answer does not make it fresh.
+#[tokio::test]
+async fn a_capsule_that_did_not_verify_is_repaired_and_a_skip_keeps_it_stale() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+    assert_eq!(pause(&app, &mut d, thread, true, mark).await, Some(1));
+    app.capsules.with(|s| {
+        s.verify = Some(VerifyOutcome::Bad {
+            capsule_n: 1,
+            sha256: "0".repeat(64),
+            why: "mismatch",
+        });
+    });
+    app.intervals(&token, 0, 0).await;
+    app.core.tick().await.unwrap();
+    eventually("archiving gives up", || async {
+        row(&app, thread).await.state == "warm" && row(&app, thread).await.capsule_stale
+    })
+    .await;
+
+    let (mut d, id, write) = woken_for_a_capsule(&app, &token, 2, mark).await;
+    assert_eq!(write.reason, CapsuleWriteReason::Repair);
+    d.send(&DaemonToControl::Res(Response {
+        id,
+        ok: true,
+        result: Some(json!({ "capsule_n": 1, "skipped": true })),
+        error: None,
+    }))
+    .await;
+    assert_eq!(d.closed().await, GOING_AWAY);
+    app.wait_state(thread, "warm").await;
+    assert!(
+        row(&app, thread).await.capsule_stale,
+        "a skip made a capsule that did not verify fresh"
+    );
 }
 
 #[tokio::test]

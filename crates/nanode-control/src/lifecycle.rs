@@ -771,12 +771,16 @@ impl Core {
         Ok(())
     }
 
-    /// Ask the daemon for a capsule (reason `pause`). `true` when the
+    /// Ask the daemon for a capsule: reason `repair` when the latest one is
+    /// stale (the daemon never skips it), `pause` otherwise. `true` when the
     /// thread's latest capsule is now fresh.
     async fn write_capsule(&self, thread: &ThreadRow) -> StoreResult<bool> {
-        let call = ControlCall::CapsuleWrite(CapsuleWrite {
-            reason: CapsuleWriteReason::Pause,
-        });
+        let reason = if thread.capsule_stale {
+            CapsuleWriteReason::Repair
+        } else {
+            CapsuleWriteReason::Pause
+        };
+        let call = ControlCall::CapsuleWrite(CapsuleWrite { reason });
         let Some(res) = self
             .ask_daemon(
                 thread.id,
@@ -796,10 +800,8 @@ impl Core {
             return Ok(false);
         };
         // A capsule the daemon wrote cleared `capsule_stale` when it was
-        // committed; one it skipped is current if it is still the latest.
-        self.store
-            .clear_capsule_stale(thread.id, written.capsule_n)
-            .await?;
+        // committed. A skip clears nothing: a stale capsule may be one that
+        // did not verify, whatever the daemon's workspace says.
         Ok(self
             .store
             .thread(thread.id)

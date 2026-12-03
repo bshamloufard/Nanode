@@ -78,7 +78,8 @@ Notes on `threads`:
   `restore.done` and each committed manifest). It is used only to decide
   whether the thread has inputs waiting.
 - `capsule_stale` is set when a pause went ahead without a fresh capsule,
-  and cleared by the next committed capsule.
+  or the latest capsule did not verify, and cleared by the next committed
+  capsule. A `skipped` answer to `capsule.write` clears nothing.
 
 Notes on `capsule_blobs`: `capsule.begin` answers from this table, inserting
 a row, with `unreferenced_since` set to now, for each named blob that has
@@ -176,8 +177,9 @@ slot frees, the thread that has waited longest wakes.
   `capsule_stale` set has to be restored, the work since its last capsule
   is lost, and the control plane posts a `notice` (`restored_older_capsule`).
 - **Pausing never waits on a failed capsule.** `pausing` asks the daemon for
-  a capsule (`capsule.write`, reason `pause`). If that fails or times out,
-  the thread pauses anyway with `capsule_stale` set.
+  a capsule (`capsule.write`, reason `pause`, or `repair` when
+  `capsule_stale` is set). If that fails or times out, the thread pauses
+  anyway with `capsule_stale` set.
 - **Archiving destroys nothing unverified.** `archiving` verifies the latest
   capsule's blobs (capsule.md, Verify before destroy) before it destroys the
   sandbox. A thread with `capsule_stale` set is not archived: the reaper
