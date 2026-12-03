@@ -8,9 +8,9 @@
 //!
 //! The rule kept here: a blob row's `unreferenced_since` is null exactly
 //! when a retained manifest refers to the blob. Begin stamps the rows it
-//! names that are not referenced (new ones included), so the sweep, which
-//! deletes rows stamped more than a day ago, never takes a blob a write in
-//! progress is about to use.
+//! creates, which gives a write in progress a day to commit them; it never
+//! moves the stamp of a row that exists, so naming a blob again does not
+//! keep it from the sweep.
 
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
@@ -215,21 +215,37 @@ impl CapsuleTx {
         Ok(rows.into_iter().collect())
     }
 
-    /// `capsule.begin`: a row for every named blob, and a fresh
-    /// `unreferenced_since` on every one no retained manifest refers to, so
-    /// the sweep leaves them a day for the write to finish.
-    pub async fn note_begin(&mut self, digests: &[String]) -> StoreResult<()> {
+    /// `capsule.begin`: a row, stamped now, for every named blob that has
+    /// none, and the claimed size on every row no commit has recorded a
+    /// size for. Returns the bytes claimed and not yet committed across the
+    /// thread, which the caller holds to the capsule cap. An existing row's
+    /// stamp is left alone.
+    pub async fn note_begin(&mut self, claims: &[(String, u64)]) -> StoreResult<u64> {
+        let digests: Vec<&str> = claims.iter().map(|(d, _)| d.as_str()).collect();
+        let sizes: Vec<i64> = claims
+            .iter()
+            .map(|(_, n)| to_i64(*n))
+            .collect::<StoreResult<_>>()?;
         sqlx::query(
-            "INSERT INTO capsule_blobs (thread_id, sha256, unreferenced_since)
-             SELECT $1, d, now() FROM unnest($2::text[]) AS d
-             ON CONFLICT (thread_id, sha256) DO UPDATE SET unreferenced_since = now()
-             WHERE capsule_blobs.unreferenced_since IS NOT NULL",
+            "INSERT INTO capsule_blobs (thread_id, sha256, claimed_bytes, unreferenced_since)
+             SELECT $1, d, b, now() FROM unnest($2::text[], $3::bigint[]) AS t(d, b)
+             ON CONFLICT (thread_id, sha256) DO UPDATE
+               SET claimed_bytes = GREATEST(COALESCE(capsule_blobs.claimed_bytes, 0), EXCLUDED.claimed_bytes)
+             WHERE capsule_blobs.bytes IS NULL",
         )
         .bind(self.thread_id)
-        .bind(digests)
+        .bind(&digests)
+        .bind(&sizes)
         .execute(&mut *self.tx)
         .await?;
-        Ok(())
+        let in_flight: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(sum(claimed_bytes), 0)::bigint FROM capsule_blobs
+             WHERE thread_id = $1 AND bytes IS NULL",
+        )
+        .bind(self.thread_id)
+        .fetch_one(&mut *self.tx)
+        .await?;
+        Ok(u64::try_from(in_flight).unwrap_or(0))
     }
 
     /// A blob the records said was stored is not: forget its size so the

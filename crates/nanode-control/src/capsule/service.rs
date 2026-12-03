@@ -60,6 +60,9 @@ fn digests(manifest: &Manifest) -> Vec<String> {
     set.into_iter().collect()
 }
 
+/// The SHA-256 of no bytes: the one blob that may be 0 bytes long.
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 fn missing_thread() -> CapsuleError {
     CapsuleError::ManifestInvalid("not this thread".into())
 }
@@ -97,12 +100,20 @@ impl Capsules for CapsuleService {
         request: CapsuleBegin,
     ) -> Result<CapsuleBeginResult, CapsuleError> {
         // Digests are checked when the request is read (`Sha256Hex`).
+        if request.blobs.len() > self.limits.begin_max_blobs {
+            return Err(CapsuleError::QuotaExceeded);
+        }
         let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
         let mut order = Vec::new();
         for blob in &request.blobs {
             let digest = blob.sha256.as_str().to_owned();
             if blob.bytes > self.limits.blob_max_bytes {
                 return Err(CapsuleError::BlobTooLarge(digest));
+            }
+            if blob.bytes == 0 && digest != EMPTY_SHA256 {
+                return Err(CapsuleError::ManifestInvalid(format!(
+                    "blob {digest} is named with 0 bytes"
+                )));
             }
             match sizes.get(&digest) {
                 Some(&seen) if seen != blob.bytes => {
@@ -123,12 +134,17 @@ impl Capsules for CapsuleService {
         }
 
         let names: Vec<String> = sizes.keys().cloned().collect();
+        let claims: Vec<(String, u64)> = sizes.iter().map(|(d, b)| (d.clone(), *b)).collect();
         let mut tx = self.store.capsule_tx(thread.thread_id).await?;
         match tx.thread().await? {
             Some(row) if row.user_id == thread.user_id => {}
             _ => return Err(missing_thread()),
         }
-        tx.note_begin(&names).await?;
+        let in_flight = tx.note_begin(&claims).await?;
+        if in_flight > self.limits.capsule_max_bytes {
+            // Dropping the transaction undoes the claims.
+            return Err(CapsuleError::QuotaExceeded);
+        }
         let held = tx.committed_blobs(&names).await?;
         let mut missing = Vec::new();
         for sha in order {

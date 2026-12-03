@@ -447,7 +447,8 @@ Per-thread limits. Defaults are configuration of the control plane.
 | Limit | Default | Exceeded |
 |---|---|---|
 | Artifact size | 512 MiB per artifact, 5 GiB per thread | `artifact.begin` fails with `quota_exceeded` |
-| Capsule size | 512 MiB per blob, 2 GiB per capsule (`total_bytes`) | `capsule.begin` or `capsule.commit` fails with `quota_exceeded` |
+| Capsule size | 512 MiB per blob, 2 GiB per capsule (`total_bytes`). The sizes named in `capsule.begin` calls for blobs no commit has recorded yet count against the 2 GiB too, across the thread | `capsule.begin` or `capsule.commit` fails with `quota_exceeded` (`blob_too_large` for one blob) |
+| Capsule blobs | 2,048 per `capsule.begin`. A blob named with 0 bytes must be the empty one (else `manifest_invalid`) | `capsule.begin` fails with `quota_exceeded` |
 | Event rate | 100 events per second, averaged over 10 seconds | The socket is closed with 4429; the daemon backs off and resends |
 | Request rate | 20 daemon requests per second, averaged over 10 seconds | The request fails with `quota_exceeded` |
 | Delta bytes | 1 MiB per second per connection, averaged over 10 seconds. A delta counts its frame (at least 256 bytes) plus the held text the control plane walked to apply it (a rewind into held text, a trim) | The socket is closed with 4429 |
@@ -461,7 +462,7 @@ Per-thread limits. Defaults are configuration of the control plane.
 | `unknown_method` | `res` either way | A method this side does not serve |
 | `internal` | `res` either way | A fault on the answering side; the request may be retried with the same `key` |
 | `quota_exceeded` | `res` from the control plane | Over a limit in [Quotas](#quotas) |
-| `manifest_invalid` | `res` to `capsule.commit` | Wrong `thread_id`, a malformed blob reference, or an unknown `schema` |
+| `manifest_invalid` | `res` to `capsule.begin`, `capsule.commit` | Wrong `thread_id`, a malformed blob reference, an unknown `schema`, a blob named with two sizes, or a blob other than the empty one named with 0 bytes |
 | `blob_missing` | `res` to `capsule.commit` | A referenced blob is not in storage |
 | `blob_too_large` | `res` to `capsule.begin`, `capsule.commit` | A blob over the per-blob cap |
 | `artifact_not_found` | `res` to `artifact.commit` | No such artifact, or its bytes were not uploaded |

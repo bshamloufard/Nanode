@@ -580,21 +580,21 @@ async fn the_sweep_takes_only_blobs_unreferenced_for_a_day() {
     assert!(fx.mem.object(&fx.key(&b)).is_some());
 
     // A write in progress names a new blob and `b` again, a day after `b`
-    // was last referenced: both are kept.
+    // was last referenced. Naming a blob does not reset its clock (a daemon
+    // could keep junk for ever so): `b` goes, the new blob is kept.
     fx.backdate(&b, 25).await;
     let e = blob("e");
     let begun = fx.caps.begin(fx.thread, begin_of(&[&a, &b, &e])).await.unwrap();
     assert_eq!(begun.missing.len(), 1);
     fx.upload(&[&e]);
-    assert_eq!(fx.caps.sweep_blobs().await.unwrap(), 0);
-    assert!(fx.mem.object(&fx.key(&b)).is_some());
+    assert_eq!(fx.caps.sweep_blobs().await.unwrap(), 1);
+    assert!(fx.mem.object(&fx.key(&b)).is_none());
     assert!(fx.mem.object(&fx.key(&e)).is_some());
 
-    // That write is abandoned; a day later both go, and nothing referenced.
-    fx.backdate(&b, 25).await;
+    // That write is abandoned; a day later its blob goes, and nothing
+    // referenced.
     fx.backdate(&e, 25).await;
-    assert_eq!(fx.caps.sweep_blobs().await.unwrap(), 2);
-    assert!(fx.mem.object(&fx.key(&b)).is_none());
+    assert_eq!(fx.caps.sweep_blobs().await.unwrap(), 1);
     assert!(fx.mem.object(&fx.key(&e)).is_none());
     for x in [&a, &c, &d] {
         assert!(fx.mem.object(&fx.key(x)).is_some());
@@ -669,4 +669,50 @@ async fn delete_all_empties_the_thread_prefix_and_nothing_else() {
     assert!(fx.mem.keys().iter().all(|k| !k.starts_with(&prefix)));
     assert!(fx.mem.object(&other_key).is_some());
     fx.caps.delete_all(fx.thread).await.unwrap();
+}
+
+#[tokio::test]
+async fn begin_refuses_floods_empty_claims_and_too_much_in_flight() {
+    let db = need_db!();
+    let limits = CapsuleLimits {
+        blob_max_bytes: 10,
+        capsule_max_bytes: 16,
+        ..CapsuleLimits::default()
+    };
+    let fx = Fx::new(db, limits).await;
+
+    // More blobs than one capsule can have.
+    let many: Vec<Blob> = (0..2049).map(|i| blob(&format!("{i}"))).collect();
+    let refs: Vec<&Blob> = many.iter().collect();
+    let e = fx.caps.begin(fx.thread, begin_of(&refs)).await.unwrap_err();
+    assert!(matches!(e, CapsuleError::QuotaExceeded), "{e:?}");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM capsule_blobs WHERE thread_id = $1")
+        .bind(fx.thread.thread_id)
+        .fetch_one(&fx.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+
+    // A claim of 0 bytes is a lie unless the blob is the empty one.
+    let mut lie = begin_of(&[&blob("not empty")]);
+    lie.blobs[0].bytes = 0;
+    let e = fx.caps.begin(fx.thread, lie).await.unwrap_err();
+    assert!(matches!(e, CapsuleError::ManifestInvalid(_)), "{e:?}");
+    let empty = blob("");
+    let begun = fx.caps.begin(fx.thread, begin_of(&[&empty])).await.unwrap();
+    assert_eq!(begun.missing.len(), 1);
+
+    // Claims not yet committed count against the capsule cap: a second
+    // begin naming other blobs cannot hand out more URLs than one capsule
+    // may hold.
+    let (x, y) = (blob("xxxxxxxxx"), blob("yyyyyyyyy"));
+    fx.caps.begin(fx.thread, begin_of(&[&x])).await.unwrap();
+    let e = fx.caps.begin(fx.thread, begin_of(&[&y])).await.unwrap_err();
+    assert!(matches!(e, CapsuleError::QuotaExceeded), "{e:?}");
+    // Naming `x` again is not counted twice.
+    fx.caps.begin(fx.thread, begin_of(&[&x])).await.unwrap();
+    // Once `x` is committed, `y` fits.
+    fx.upload(&[&x]);
+    assert_eq!(fx.commit(&[&x]).await.unwrap(), 1);
+    fx.caps.begin(fx.thread, begin_of(&[&y])).await.unwrap();
 }

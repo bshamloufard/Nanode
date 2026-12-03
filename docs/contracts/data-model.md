@@ -37,7 +37,7 @@ deletion, which takes them in the other order.
 | `daemon_requests` | daemon request answered | `(thread_id, key)` primary key, `method`, `result` (json), `created_at`. Makes daemon requests idempotent; rows older than 24 hours are deleted by the sweep. |
 | `sandboxes` | sandbox ever created | `id`, `thread_id`, `generation`, `key` (unique), `provider`, `provider_ref` (empty until `create` returns), `state`, `size`, `created_at`, `paused_at`, `destroyed_at`, `last_seen_at`, `boot_jti`, `boot_used_at`, `session_jti` |
 | `capsules` | committed capsule | `(thread_id, n)` primary key, `manifest` (json), `at_seq`, `bytes`, `created_at` |
-| `capsule_blobs` | stored capsule blob | `(thread_id, sha256)` primary key, `bytes` (as storage reports it; empty until the first commit that uses it), `created_at`, `verified_at`, `unreferenced_since` |
+| `capsule_blobs` | stored capsule blob | `(thread_id, sha256)` primary key, `bytes` (as storage reports it; empty until the first commit that uses it), `claimed_bytes` (the size `capsule.begin` was told, while `bytes` is empty), `created_at`, `verified_at`, `unreferenced_since` |
 | `artifacts` | artifact | `id`, `thread_id`, `user_id`, `kind`, `title`, `mime`, `bytes`, `storage_key`, `url`, `seq`, `expires_at` |
 | `approvals` | approval request | `id`, `thread_id`, `user_id`, `turn_id`, `item_id`, `kind`, `summary`, `details`, `decision` (empty while pending), `resolved_by`, `requested_seq`, `expires_at`, `resolved_at`, `used_at` (when an approved `push_default_branch` authorised its one push) |
 | `usage_ledger` | metered amount | `id`, `user_id` (cleared when the user is deleted), `thread_id` (cleared when the thread is deleted), `turn_id`, `kind` (`model`, `sandbox`, `storage`), quantity fields, `cost_usd_micros`, `ts`, `meta` |
@@ -76,10 +76,13 @@ Notes on `threads`:
   and cleared by the next committed capsule.
 
 Notes on `capsule_blobs`: `capsule.begin` answers from this table, inserting
-a row for each blob it hands an upload URL for, and setting
-`unreferenced_since` to now on every row it names that no retained manifest
-refers to, so a blob about to be reused is not swept under a write in
-progress. `capsule.commit` fills `bytes` from storage and clears
+a row, with `unreferenced_since` set to now, for each named blob that has
+none, which gives a write in progress a day to commit it. It never moves
+`unreferenced_since` on a row that exists, so naming a blob again does not
+keep it from the sweep. It records the claimed size on every named row
+whose `bytes` is empty, and refuses (`quota_exceeded`) when the thread's
+claimed sizes with `bytes` empty would pass the per-capsule cap.
+`capsule.commit` fills `bytes` from storage and clears
 `unreferenced_since` for every blob the new manifest refers to, and sets it
 for blobs only the dropped manifest referred to. `verified_at` is set when
 archiving has checked the blob's SHA-256.

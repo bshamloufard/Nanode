@@ -38,6 +38,8 @@ pub struct CapsuleLimits {
     pub blob_max_bytes: u64,
     /// The largest capsule, all blobs together (2 GiB).
     pub capsule_max_bytes: u64,
+    /// The most blobs one `capsule.begin` may name (2,048).
+    pub begin_max_blobs: usize,
     /// How long an upload URL from `begin` is good for (15 minutes).
     pub put_url_ttl: Duration,
     /// How long a download URL in a restore plan is good for (30 minutes).
@@ -53,6 +55,7 @@ impl Default for CapsuleLimits {
         Self {
             blob_max_bytes: 512 * 1024 * 1024,
             capsule_max_bytes: 2 * 1024 * 1024 * 1024,
+            begin_max_blobs: 2048,
             put_url_ttl: Duration::from_secs(15 * 60),
             get_url_ttl: Duration::from_secs(30 * 60),
             manifests_kept: 2,
