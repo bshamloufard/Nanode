@@ -18,6 +18,10 @@ devices and everything else change through the control plane's API, which
 validates them. The control plane connects with a role that bypasses
 row-level security and is the only writer.
 
+Every `user_id` column refers to `auth.users`. Deleting a user deletes their
+rows in every table, except `usage_ledger`, which keeps the rows, so spend is
+kept, and sets their `user_id` to null.
+
 | Table | One row per | Key columns |
 |---|---|---|
 | `user_settings` | user | `user_id`, `idle_to_warm_secs` (600), `warm_to_cold_secs` (259200), `max_active_threads` (5), `max_turn_secs` (7200), `thread_budget_usd_micros` (0), `monthly_budget_usd_micros` (0), `default_model`, `notify` |
@@ -29,8 +33,8 @@ row-level security and is the only writer.
 | `capsules` | committed capsule | `(thread_id, n)` primary key, `manifest` (json), `at_seq`, `bytes`, `created_at` |
 | `capsule_blobs` | stored capsule blob | `(thread_id, sha256)` primary key, `bytes` (as storage reports it; empty until the first commit that uses it), `created_at`, `verified_at`, `unreferenced_since` |
 | `artifacts` | artifact | `id`, `thread_id`, `user_id`, `kind`, `title`, `mime`, `bytes`, `storage_key`, `url`, `seq`, `expires_at` |
-| `approvals` | approval request | `id`, `thread_id`, `user_id`, `turn_id`, `item_id`, `kind`, `summary`, `details`, `decision` (empty while pending), `resolved_by`, `requested_seq`, `expires_at`, `resolved_at` |
-| `usage_ledger` | metered amount | `id`, `user_id`, `thread_id` (cleared when the thread is deleted), `turn_id`, `kind` (`model`, `sandbox`, `storage`), quantity fields, `cost_usd_micros`, `ts`, `meta` |
+| `approvals` | approval request | `id`, `thread_id`, `user_id`, `turn_id`, `item_id`, `kind`, `summary`, `details`, `decision` (empty while pending), `resolved_by`, `requested_seq`, `expires_at`, `resolved_at`, `used_at` (when an approved `push_default_branch` authorised its one push) |
+| `usage_ledger` | metered amount | `id`, `user_id` (cleared when the user is deleted), `thread_id` (cleared when the thread is deleted), `turn_id`, `kind` (`model`, `sandbox`, `storage`), quantity fields, `cost_usd_micros`, `ts`, `meta` |
 | `devices` | client device | `(user_id, device_id)` primary key, `apns_token` (unique across all rows, empty when none), `environment`, `bundle_id`, `updated_at`, `disabled_at` |
 | `user_secrets` | user secret | `(user_id, name)`, `ciphertext`, `nonce`, `key_version` |
 | `github_installations` | GitHub App installation linked to a user | `installation_id`, `user_id`, `account_login`. A thread may use a repository only when the installation GitHub reports for it has a row here for the thread's user; that the App is installed on the repository is not enough. Rows are written by the linking flow (phase 6), which proves the user controls the installation. |
@@ -49,9 +53,12 @@ Notes on `threads`:
   or delta the daemon sends for the open turn, and on a `status` whose
   `last_activity_at` has moved. Together they drive the turn
   limits.
-- `pending_abort` holds the reason and `through_input_seq` of an abort that
-  could not be sent because the daemon was not connected; it goes out in
-  the next `welcome`.
+- `pending_abort` holds the reason and `through_input_seq` of an abort of
+  the open turn, for the next `welcome`. It is written only while that turn
+  is still open (under the thread's lock), and `turn.started` and
+  `turn.completed` clear it. `abort_requested_at` is when the abort reached
+  a daemon, live or in a `welcome`; the 60 seconds of the abort grace count
+  from it.
 - `daemon_boot_id` and `acked_event_n` are the last daemon boot seen and the
   highest `n` taken from it.
 - `delivered_input_seq` mirrors the daemon's input mark (from `status`,
@@ -205,6 +212,7 @@ safe to run concurrently and does, in order:
    the daemon as lost (daemon-protocol.md, Turn limits).
 3. `active` threads whose daemon has not been seen for 120 seconds
    (`sandboxes.last_seen_at`, no socket connected): declare the daemon lost.
+
 4. `active` threads idle past the user's `idle_to_warm_secs` with no open
    turn, and `active` threads woken for `capsule_stale`: start pausing.
 5. `warm` threads older than `warm_to_cold_secs`: start archiving, or wake
@@ -213,6 +221,10 @@ safe to run concurrently and does, in order:
 7. `deleting` threads: carry the deletion on.
 8. Threads waiting for a slot, when the user has a free slot: wake, longest
    waiting first.
+
+Steps 2 and 3 count silence and absence from no earlier than the start of
+the control-plane process, so that after a restart every daemon has the full
+interval to reconnect and no turn is aborted for the outage.
 
 `POST /internal/cron/sweep`, hourly, with the same secret:
 

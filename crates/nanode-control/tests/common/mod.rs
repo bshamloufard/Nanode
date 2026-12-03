@@ -21,7 +21,9 @@ use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use nanode_control::config::Config;
-use nanode_control::seams::{GitHubApi, GitHubError, NewPullRequest, PullRequest, RepoName};
+use nanode_control::seams::{
+    GitHubApi, GitHubError, InstallationToken, NewPullRequest, PullRequest, RepoName,
+};
 use nanode_control::store::Store;
 use nanode_control::{Core, Deps, ProviderHandle, Tunables};
 use nanode_proto::client::{ClientOp, ServerMsg};
@@ -217,6 +219,9 @@ pub struct StubProvider {
     caps: Capabilities,
     pub state: Mutex<StubState>,
     booted: Notify,
+    /// `create` waits for this after counting the call: a test holds it to
+    /// keep creates in flight.
+    pub create_gate: tokio::sync::Mutex<()>,
 }
 
 impl StubProvider {
@@ -240,6 +245,7 @@ impl StubProvider {
             },
             state: Mutex::new(StubState::default()),
             booted: Notify::new(),
+            create_gate: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -274,8 +280,9 @@ impl SandboxProvider for StubProvider {
     }
 
     async fn create(&self, spec: &SandboxSpec) -> Result<SandboxRef, ProviderError> {
+        self.with(|s| *s.create_calls.entry(spec.key.clone()).or_default() += 1);
+        let _held = self.create_gate.lock().await;
         let mut s = self.state.lock().unwrap();
-        *s.create_calls.entry(spec.key.clone()).or_default() += 1;
         if s.transient > 0 {
             s.transient -= 1;
             return Err(ProviderError::Transient { retry_after: None });
@@ -376,11 +383,20 @@ impl SandboxProvider for StubProvider {
 
 // ---- GitHub -----------------------------------------------------------------
 
-/// GitHub in memory: every repository is accessible, `main` is the default
-/// branch, and a pull request per head and base is opened once.
+/// The installation [`MemGitHub`] reports for a repository it was not told
+/// about.
+pub const DEFAULT_INSTALLATION: u64 = 1;
+
+/// GitHub in memory: the App is installed on every repository (under
+/// [`DEFAULT_INSTALLATION`] unless [`MemGitHub::install`] says otherwise),
+/// `main` is the default branch, and every `open_pull_request` opens one.
+/// Whether an installation is linked to a user is the database's business:
+/// a repository here is "installed but not linked" until a test links it.
 #[derive(Default)]
 pub struct MemGitHub {
     pub opened: Mutex<Vec<(RepoName, NewPullRequest)>>,
+    /// Installation per lower-case `owner/name`; `None` for "not installed".
+    pub installs: Mutex<HashMap<String, Option<u64>>>,
     calls: AtomicU64,
 }
 
@@ -388,19 +404,33 @@ impl MemGitHub {
     pub fn open_calls(&self) -> u64 {
         self.calls.load(Ordering::SeqCst)
     }
+
+    /// Report `installation` (or none) for `owner/name`.
+    pub fn install(&self, full_name: &str, installation: Option<u64>) {
+        self.installs
+            .lock()
+            .unwrap()
+            .insert(full_name.to_ascii_lowercase(), installation);
+    }
 }
 
 #[async_trait]
 impl GitHubApi for MemGitHub {
-    async fn accessible(&self, _repo: &RepoName) -> Result<bool, GitHubError> {
-        Ok(true)
+    async fn installation(&self, repo: &RepoName) -> Result<Option<u64>, GitHubError> {
+        Ok(self
+            .installs
+            .lock()
+            .unwrap()
+            .get(&repo.full_name().to_ascii_lowercase())
+            .copied()
+            .unwrap_or(Some(DEFAULT_INSTALLATION)))
     }
 
     async fn default_branch(&self, _repo: &RepoName) -> Result<String, GitHubError> {
         Ok("main".to_owned())
     }
 
-    async fn git_token(&self, _repo: &RepoName) -> Result<String, GitHubError> {
+    async fn git_token(&self, _repo: &RepoName) -> Result<InstallationToken, GitHubError> {
         Err(GitHubError::NotConfigured)
     }
 
@@ -499,6 +529,15 @@ impl TestApp {
         }
     }
 
+    /// Stop this control plane and start another on the same database, as a
+    /// restart does. Session tokens stay valid (the signing keys are the
+    /// test configuration's); access tokens must be made again.
+    pub async fn restart(self) -> Self {
+        let TestApp { db, core, .. } = self;
+        core.shutdown.cancel();
+        Self::start(db).await
+    }
+
     pub fn url(&self, path: &str) -> String {
         format!("http://{}{path}", self.addr)
     }
@@ -546,8 +585,31 @@ impl TestApp {
         id
     }
 
-    /// Create a thread with a repository, returning its id.
+    /// The user an access token names.
+    pub async fn user_of(&self, token: &str) -> Uuid {
+        self.core
+            .verifier
+            .verify(token)
+            .await
+            .expect("valid token")
+            .user_id
+    }
+
+    /// Link `installation` to the token's user, as the linking flow will.
+    pub async fn link(&self, token: &str, installation: u64) {
+        let user = self.user_of(token).await;
+        self.core.ensure_user(user).await.unwrap();
+        self.core
+            .store
+            .link_github_installation(installation, user, "acme")
+            .await
+            .unwrap();
+    }
+
+    /// Create a thread with the repository `acme/web`, whose installation
+    /// is linked to the token's user, returning its id.
     pub async fn thread_with_repo(&self, token: &str) -> Uuid {
+        self.link(token, DEFAULT_INSTALLATION).await;
         let id = Uuid::new_v4();
         let (status, body) = self
             .post(

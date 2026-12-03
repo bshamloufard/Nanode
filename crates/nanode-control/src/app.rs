@@ -19,16 +19,18 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use axum::Router;
-use axum::http::StatusCode;
+use axum::extract::State;
+use axum::response::{IntoResponse as _, Response};
 use axum::routing::get;
+use nanode_proto::ErrorCode;
 use nanode_sandbox::SandboxProvider;
 use sqlx::PgPool;
-use tower_http::timeout::TimeoutLayer;
 
 use crate::auth::Verifier;
 use crate::backend::StoreBackend;
 use crate::config::{Config, SandboxProviderConfig};
 use crate::core::{Core, CoreParts, ProviderHandle, Tunables};
+use crate::error::ApiError;
 use crate::git_proxy::GitProxyState;
 use crate::github::GitHubClient;
 use crate::model_proxy::ModelProxyState;
@@ -39,6 +41,21 @@ use crate::store::Store;
 /// How long an HTTP API request may take. Not applied to the sockets or to
 /// the model proxy, whose streams run for minutes.
 pub const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Answer 503 `unavailable`, in the error shape, when a request takes
+/// longer than `limit`.
+async fn request_timeout(
+    State(limit): State<Duration>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match tokio::time::timeout(limit, next.run(req)).await {
+        Ok(response) => response,
+        Err(_) => {
+            ApiError::new(ErrorCode::Unavailable, "The request took too long; retry later.").into_response()
+        }
+    }
+}
 
 /// What [`build`] takes besides the configuration. Every field has a
 /// default that builds the production service from `Config`.
@@ -82,20 +99,31 @@ pub fn http_client() -> anyhow::Result<reqwest::Client> {
     crate::model_proxy::upstream_http_client().context("building the HTTP client")
 }
 
+/// The local provider's settings. The local provider runs daemons as the
+/// developer's own user, with no agent user to drop to, so it sets the
+/// daemon's explicit development switch for running the agent as the
+/// daemon's user (`NANODE_ALLOW_ROOT_AGENT=1`). No other provider sets it.
+fn local_config(local: &crate::config::LocalSandboxConfig) -> nanode_sandbox::local::LocalConfig {
+    let mut cfg = nanode_sandbox::local::LocalConfig::new(&local.root, &local.daemon_bin);
+    cfg.pass_env = vec!["RUST_LOG".to_owned()];
+    if let Some(pi) = &local.pi_bin {
+        cfg.daemon_env
+            .push(("NANODE_PI_BIN".to_owned(), pi.display().to_string()));
+    }
+    if let Some(dir) = &local.extension_dir {
+        cfg.daemon_env
+            .push(("NANODE_EXTENSION_DIR".to_owned(), dir.display().to_string()));
+    }
+    cfg.daemon_env
+        .push(("NANODE_ALLOW_ROOT_AGENT".to_owned(), "1".to_owned()));
+    cfg
+}
+
 /// The provider `Config::sandbox` names.
 pub fn configured_provider(config: &Config) -> anyhow::Result<ProviderHandle> {
     match &config.sandbox {
         SandboxProviderConfig::Local(local) => {
-            let mut cfg = nanode_sandbox::local::LocalConfig::new(&local.root, &local.daemon_bin);
-            cfg.pass_env = vec!["RUST_LOG".to_owned()];
-            if let Some(pi) = &local.pi_bin {
-                cfg.daemon_env
-                    .push(("NANODE_PI_BIN".to_owned(), pi.display().to_string()));
-            }
-            if let Some(dir) = &local.extension_dir {
-                cfg.daemon_env
-                    .push(("NANODE_EXTENSION_DIR".to_owned(), dir.display().to_string()));
-            }
+            let cfg = local_config(local);
             let provider: Arc<dyn SandboxProvider> = Arc::new(nanode_sandbox::local::LocalProvider::new(cfg));
             Ok(ProviderHandle {
                 name: "local".to_owned(),
@@ -165,9 +193,9 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
     let prices = PriceTable::load(config.anthropic.pricing_table_path.as_deref())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    let api = crate::api::router().layer(TimeoutLayer::with_status_code(
-        StatusCode::SERVICE_UNAVAILABLE,
+    let api = crate::api::router().layer(axum::middleware::from_fn_with_state(
         API_REQUEST_TIMEOUT,
+        request_timeout,
     ));
     let sockets = Router::new()
         .route("/v1/ws", get(crate::client_ws::upgrade))
@@ -235,7 +263,46 @@ pub async fn shutdown(core: &Core) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use axum::http::HeaderMap;
+
+    #[test]
+    fn only_the_local_provider_lets_the_agent_run_as_the_daemons_user() {
+        let local = crate::config::LocalSandboxConfig {
+            root: "/tmp/sandboxes".into(),
+            daemon_bin: "/usr/local/bin/nanoded".into(),
+            pi_bin: None,
+            extension_dir: None,
+        };
+        let cfg = local_config(&local);
+        assert!(
+            cfg.daemon_env
+                .contains(&("NANODE_ALLOW_ROOT_AGENT".to_owned(), "1".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_that_takes_too_long_gets_the_error_shape() {
+        let router = Router::new()
+            .route(
+                "/slow",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    "late"
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Duration::from_millis(50),
+                request_timeout,
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let r = reqwest::get(format!("http://{addr}/slow")).await.unwrap();
+        assert_eq!(r.status(), 503);
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "unavailable");
+    }
 
     #[tokio::test]
     async fn the_default_client_sends_a_user_agent() {

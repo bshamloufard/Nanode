@@ -319,7 +319,7 @@ fn repo(owner: &str, name: &str) -> RepoName {
 async fn not_configured_answers_not_configured() {
     let c = GitHubClient::new(&Config::for_tests(), client()).unwrap();
     let r = repo("acme", "web");
-    assert_eq!(c.accessible(&r).await, Err(GitHubError::NotConfigured));
+    assert_eq!(c.installation(&r).await, Err(GitHubError::NotConfigured));
     assert_eq!(c.git_token(&r).await, Err(GitHubError::NotConfigured));
     assert_eq!(c.default_branch(&r).await, Err(GitHubError::NotConfigured));
 }
@@ -345,10 +345,12 @@ async fn jwt_verifies_and_tokens_are_scoped_and_cached() {
     for (pkcs1, client_id) in [(true, None), (false, Some("Iv1.client"))] {
         let s = setup(pkcs1, client_id).await;
         let r = repo("acme", "web");
-        assert!(s.client.accessible(&r).await.unwrap());
-        assert!(!s.client.accessible(&repo("acme", "other")).await.unwrap());
+        assert_eq!(s.client.installation(&r).await.unwrap(), Some(77));
+        assert_eq!(s.client.installation(&repo("acme", "other")).await.unwrap(), None);
         let t1 = s.client.git_token(&r).await.unwrap();
-        assert!(t1.len() > 520 && t1.contains('.'));
+        assert!(t1.token.len() > 520 && t1.token.contains('.'));
+        assert_eq!(t1.installation_id, 77);
+        assert!(!format!("{t1:?}").contains("ghs_"), "token in Debug");
         let t2 = s.client.git_token(&r).await.unwrap();
         assert_eq!(t1, t2, "token not cached");
         // The same repository in other case shares the cache.
@@ -358,6 +360,12 @@ async fn jwt_verifies_and_tokens_are_scoped_and_cached() {
         assert_eq!(
             f.mint_bodies[0],
             json!({"repositories": ["web"], "permissions": {"contents": "write", "pull_requests": "write"}})
+        );
+        // Without `workflows`, GitHub refuses pushes that change CI.
+        assert!(
+            f.mint_bodies
+                .iter()
+                .all(|b| b["permissions"].get("workflows").is_none())
         );
         assert!(f.log.iter().all(|(_, _, versioned)| *versioned), "{:?}", f.log);
         drop(f);
@@ -397,7 +405,7 @@ async fn unknown_repositories_and_bad_names() {
             Err(GitHubError::NotAccessible),
             "{owner}/{name}"
         );
-        assert!(!s.client.accessible(&repo(owner, name)).await.unwrap());
+        assert_eq!(s.client.installation(&repo(owner, name)).await.unwrap(), None);
     }
     // Nothing with a bad name reached GitHub.
     assert!(

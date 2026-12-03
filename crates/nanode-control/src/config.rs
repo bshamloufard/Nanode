@@ -95,6 +95,10 @@ pub struct AnthropicConfig {
     pub allowed_models: Vec<String>,
     /// The model of a thread that names none (`NANODE_DEFAULT_MODEL`).
     pub default_model: String,
+    /// `anthropic-beta` values the model proxy passes on
+    /// (`ANTHROPIC_ALLOWED_BETAS`, comma-separated); others are dropped.
+    /// Default: what the pinned harness sends.
+    pub allowed_betas: Vec<String>,
     /// Optional price-table override (`PRICING_TABLE_PATH`).
     pub pricing_table_path: Option<PathBuf>,
 }
@@ -151,6 +155,10 @@ pub struct Config {
 
 const DEFAULT_MODEL: &str = "claude-opus-5-5";
 
+/// The `anthropic-beta` values the pinned harness sends
+/// (`docs/research/pi.md`).
+const DEFAULT_BETAS: &str = "interleaved-thinking-2025-05-14";
+
 impl Config {
     /// Read the settings from the process environment.
     pub fn from_env() -> Result<Self, ConfigError> {
@@ -206,6 +214,12 @@ impl Config {
         if !allowed_models.contains(&default_model) {
             allowed_models.push(default_model.clone());
         }
+        let allowed_betas: Vec<String> = opt("ANTHROPIC_ALLOWED_BETAS")
+            .unwrap_or_else(|| DEFAULT_BETAS.to_owned())
+            .split(',')
+            .map(|b| b.trim().to_owned())
+            .filter(|b| !b.is_empty())
+            .collect();
 
         let github_app = match opt("GITHUB_APP_ID") {
             None => None,
@@ -270,6 +284,7 @@ impl Config {
                 version_default: opt("ANTHROPIC_VERSION_DEFAULT").unwrap_or_else(|| "2023-06-01".to_owned()),
                 allowed_models,
                 default_model,
+                allowed_betas,
                 pricing_table_path: opt("PRICING_TABLE_PATH").map(Into::into),
             },
             daemon_token_key: key("DAEMON_TOKEN_SIGNING_KEY")?,
@@ -349,6 +364,7 @@ mod tests {
         let c = Config::for_tests();
         assert_eq!(c.anthropic.default_model, DEFAULT_MODEL);
         assert_eq!(c.anthropic.allowed_models, vec![DEFAULT_MODEL.to_owned()]);
+        assert_eq!(c.anthropic.allowed_betas, ["interleaved-thinking-2025-05-14"]);
         assert_eq!(c.auth.issuer, "http://127.0.0.1:1/auth/v1");
         assert_eq!(
             c.auth.jwks_url.as_str(),

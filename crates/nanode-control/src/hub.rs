@@ -19,7 +19,7 @@ use nanode_proto::client::{Baseline, CaughtUp, EventMsg, ServerMsg, Thread, Thre
 use nanode_proto::common::{ControlHolder, DeltaKind, DesktopInfo, TerminalInfo};
 use nanode_proto::daemon::{Abort, ApprovalResolution, Tokens};
 use nanode_proto::events::{Delta, OpenItem, is_input_type};
-use nanode_proto::text::{STREAM_WINDOW_BYTES, char_len, cut_to_chars, stream_window};
+use nanode_proto::text::{STREAM_WINDOW_BYTES, char_len, cut_to_chars, tail_bytes};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -153,82 +153,128 @@ pub struct DaemonLink {
     pub tx: mpsc::UnboundedSender<DaemonCmd>,
 }
 
+/// The most text the hub holds for one open `text` or `reasoning` item: the
+/// tail, for the snapshot in `caught_up` (daemon-protocol.md, Quotas). The
+/// whole text arrives with `item.completed`.
+pub const HELD_TEXT_BYTES: usize = 256 * 1024;
+
+/// The most open items of one thread that hold text. Deltas for further
+/// items are dropped until one completes.
+pub const HELD_ITEMS_PER_THREAD: usize = 16;
+
+/// The bytes held for an open item of this kind.
+fn held_cap(kind: &DeltaKind) -> usize {
+    match kind {
+        DeltaKind::ToolOutput => STREAM_WINDOW_BYTES,
+        _ => HELD_TEXT_BYTES,
+    }
+}
+
 /// Text held for one open item and delta kind.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct HeldText {
-    /// The text held: all of it, or for `tool_output` the last 32 KiB.
+    /// At least the last `cap` bytes of the text; up to a quarter more
+    /// between trims, so that trimming is not a copy per delta.
     text: String,
     /// Characters cut off before `text`.
     base: u64,
-    /// A coalesced delta not yet forwarded: its offset and text.
-    pending: Option<(u64, String)>,
+    /// Characters in `text`.
+    chars: u64,
+    /// The snapshot's limit in bytes.
+    cap: usize,
+    /// A coalesced delta not yet forwarded: its offset, text and characters.
+    pending: Option<(u64, String, u64)>,
 }
 
 impl HeldText {
-    fn len(&self) -> u64 {
-        self.base + char_len(&self.text) as u64
+    fn new(cap: usize) -> Self {
+        Self {
+            text: String::new(),
+            base: 0,
+            chars: 0,
+            cap,
+            pending: None,
+        }
     }
 
-    /// Apply a delta (events.md, guarantee 10). Returns false for a gap.
-    fn apply(&mut self, kind: &DeltaKind, offset: u64, text: &str) -> bool {
+    fn len(&self) -> u64 {
+        self.base + self.chars
+    }
+
+    /// The last `cap` bytes, cut on a character boundary, and the number of
+    /// characters before them.
+    fn snapshot(&self) -> (u64, &str) {
+        let tail = tail_bytes(&self.text, self.cap);
+        let cut = &self.text[..self.text.len() - tail.len()];
+        (self.base + char_len(cut) as u64, tail)
+    }
+
+    /// Apply a delta (events.md, guarantee 10). Returns `None` for a gap,
+    /// else the bytes of held text it had to walk, which the caller counts
+    /// against the connection's quota along with the delta itself.
+    fn apply(&mut self, offset: u64, text: &str) -> Option<usize> {
         if offset > self.len() {
-            return false;
+            return None;
         }
+        let mut walked = 0;
         if offset < self.base {
             self.text.clear();
             self.base = offset;
-        } else {
-            let keep = usize::try_from(offset - self.base).unwrap_or(usize::MAX);
-            let cut = cut_to_chars(&self.text, keep).len();
+            self.chars = 0;
+        } else if offset < self.len() {
+            let keep = offset - self.base;
+            let cut = cut_to_chars(&self.text, usize::try_from(keep).unwrap_or(usize::MAX)).len();
+            walked += cut;
             self.text.truncate(cut);
+            self.chars = keep;
         }
+        let text_chars = char_len(text) as u64;
         self.text.push_str(text);
-        if *kind == DeltaKind::ToolOutput && self.text.len() > STREAM_WINDOW_BYTES {
-            let (window, cut) = stream_window(&self.text);
-            let window = window.to_owned();
-            self.base += cut;
-            self.text = window;
+        self.chars += text_chars;
+        let limit = self.cap + self.cap / 4;
+        if self.text.len() > limit {
+            let (base, tail) = self.snapshot();
+            let cut = self.text.len() - tail.len();
+            walked += self.text.len();
+            self.chars -= base - self.base;
+            self.base = base;
+            self.text.drain(..cut);
         }
         self.pending = Some(match self.pending.take() {
-            None => (offset, text.to_owned()),
-            Some((p_off, mut p_text)) => {
-                let p_end = p_off + char_len(&p_text) as u64;
-                if offset >= p_off && offset <= p_end {
-                    let keep = usize::try_from(offset - p_off).unwrap_or(usize::MAX);
-                    let cut = cut_to_chars(&p_text, keep).len();
+            Some((p_off, mut p_text, p_chars)) if offset >= p_off && offset <= p_off + p_chars => {
+                let keep = offset - p_off;
+                if keep < p_chars {
+                    let cut = cut_to_chars(&p_text, usize::try_from(keep).unwrap_or(usize::MAX)).len();
+                    walked += cut;
                     p_text.truncate(cut);
-                    p_text.push_str(text);
-                    (p_off, p_text)
-                } else {
-                    // A rewind before what is pending (a repair delta), or a
-                    // jump the held text already covers: the new delta alone
-                    // brings any viewer up to date from its offset.
-                    (offset, text.to_owned())
                 }
+                p_text.push_str(text);
+                (p_off, p_text, keep + text_chars)
             }
+            // A rewind before what is pending (a repair delta), a jump the
+            // held text already covers, or nothing pending: the new delta
+            // alone brings any viewer up to date from its offset.
+            _ => (offset, text.to_owned(), text_chars),
         });
-        true
+        if self.pending.as_ref().is_some_and(|(_, p, _)| p.len() > limit) {
+            // Forward the tail only; a viewer further behind sees a gap and
+            // waits for `item.completed`.
+            let (base, tail) = self.snapshot();
+            walked += self.text.len();
+            self.pending = Some((base, tail.to_owned(), self.len() - base));
+        }
+        Some(walked)
     }
 }
 
 /// One open item.
 #[derive(Debug)]
 struct OpenItemState {
-    /// The delta kind its `kind` streams, for an empty snapshot entry.
+    /// The delta kind its `kind` streams. An item restored after a restart
+    /// takes the kind of its first delta.
     main_kind: Option<DeltaKind>,
-    /// Held text per delta kind, in first-seen order.
-    texts: Vec<(DeltaKind, HeldText)>,
-}
-
-impl OpenItemState {
-    fn held(&mut self, kind: &DeltaKind) -> &mut HeldText {
-        if let Some(i) = self.texts.iter().position(|(k, _)| k == kind) {
-            return &mut self.texts[i].1;
-        }
-        self.texts.push((kind.clone(), HeldText::default()));
-        let last = self.texts.len() - 1;
-        &mut self.texts[last].1
-    }
+    /// Held text of the main kind, once a delta has arrived.
+    held: Option<HeldText>,
 }
 
 /// Where a subscriber is in its opening sequence.
@@ -256,6 +302,8 @@ struct ThreadHub {
     last_seq: Option<i64>,
     subscribers: HashMap<SocketId, Subscriber>,
     items: HashMap<String, OpenItemState>,
+    /// Items that hold text.
+    holding: usize,
     terminals: Vec<TerminalInfo>,
     desktop: DesktopInfo,
     /// Some item has a pending delta.
@@ -268,6 +316,7 @@ impl Default for ThreadHub {
             last_seq: None,
             subscribers: HashMap::new(),
             items: HashMap::new(),
+            holding: 0,
             terminals: Vec::new(),
             desktop: DesktopInfo {
                 running: false,
@@ -285,24 +334,14 @@ impl ThreadHub {
         ids.sort();
         for id in ids {
             let item = &self.items[id];
-            if item.texts.is_empty()
-                && let Some(kind) = &item.main_kind
-            {
-                open_items.push(OpenItem {
-                    item_id: id.clone(),
-                    kind: kind.clone(),
-                    text: String::new(),
-                    text_offset: 0,
-                });
-            }
-            for (kind, held) in &item.texts {
-                open_items.push(OpenItem {
-                    item_id: id.clone(),
-                    kind: kind.clone(),
-                    text: held.text.clone(),
-                    text_offset: held.base,
-                });
-            }
+            let Some(kind) = &item.main_kind else { continue };
+            let (text_offset, text) = item.held.as_ref().map_or((0, ""), HeldText::snapshot);
+            open_items.push(OpenItem {
+                item_id: id.clone(),
+                kind: kind.clone(),
+                text: text.to_owned(),
+                text_offset,
+            });
         }
         ServerMsg::CaughtUp(CaughtUp {
             thread_id,
@@ -321,16 +360,16 @@ impl ThreadHub {
             if only.is_some_and(|o| o != id) {
                 continue;
             }
-            for (kind, held) in &mut item.texts {
-                if let Some((offset, text)) = held.pending.take() {
-                    out.push(ServerMsg::Delta(Delta {
-                        thread_id,
-                        item_id: id.clone(),
-                        kind: kind.clone(),
-                        offset,
-                        text,
-                    }));
-                }
+            if let (Some(kind), Some(held)) = (&item.main_kind, &mut item.held)
+                && let Some((offset, text, _)) = held.pending.take()
+            {
+                out.push(ServerMsg::Delta(Delta {
+                    thread_id,
+                    item_id: id.clone(),
+                    kind: kind.clone(),
+                    offset,
+                    text,
+                }));
             }
         }
         if only.is_none() {
@@ -479,6 +518,23 @@ impl Hub {
         ticket
     }
 
+    /// Whether the hub knows how far the thread's events were published.
+    /// It does not after it forgot the thread.
+    pub fn knows_published(&self, thread_id: Uuid) -> bool {
+        self.lock()
+            .threads
+            .get(&thread_id)
+            .is_some_and(|t| t.last_seq.is_some())
+    }
+
+    /// Record that every event up to `seq` was published. Only for a caller
+    /// holding the thread's commit lock.
+    pub fn seed_published(&self, thread_id: Uuid, seq: i64) {
+        let mut inner = self.lock();
+        let thread = inner.threads.entry(thread_id).or_default();
+        thread.last_seq = Some(thread.last_seq.map_or(seq, |s| s.max(seq)));
+    }
+
     /// Queue `baseline` for a subscription still opening. Kept in the hub so
     /// that nothing for the thread can overtake it.
     pub fn send_baseline(&self, sink: &ClientSink, thread: Thread) {
@@ -547,7 +603,7 @@ impl Hub {
                     if let Some((id, kind)) = item_of(event) {
                         thread.items.entry(id).or_insert_with(|| OpenItemState {
                             main_kind: main_delta_kind(&kind),
-                            texts: Vec::new(),
+                            held: None,
                         });
                     }
                 }
@@ -556,13 +612,16 @@ impl Hub {
                         // Pending deltas go out before the completion
                         // (guarantee 9); later ones find no item and drop.
                         thread.flush(thread_id, Some(&id));
-                        thread.items.remove(&id);
+                        if thread.items.remove(&id).is_some_and(|i| i.held.is_some()) {
+                            thread.holding -= 1;
+                        }
                     }
                 }
                 "turn.completed" => {
                     // Items of a turn cannot outlive it.
                     thread.flush(thread_id, None);
                     thread.items.clear();
+                    thread.holding = 0;
                 }
                 _ => {}
             }
@@ -610,17 +669,38 @@ impl Hub {
 
     /// Take a delta from the daemon. Dropped unless the item's
     /// `item.started` has been fanned out and its `item.completed` has not
-    /// (guarantee 9), and when its offset leaves a gap.
-    pub fn delta(&self, thread_id: Uuid, item_id: &str, kind: &DeltaKind, offset: u64, text: &str) {
+    /// (guarantee 9), when it is not of the item's kind, when its offset
+    /// leaves a gap, and when [`HELD_ITEMS_PER_THREAD`] other items already
+    /// hold text. Returns the bytes of held text the hub walked, for the
+    /// connection's quota.
+    pub fn delta(&self, thread_id: Uuid, item_id: &str, kind: &DeltaKind, offset: u64, text: &str) -> usize {
         let mut inner = self.lock();
         let Some(thread) = inner.threads.get_mut(&thread_id) else {
-            return;
+            return 0;
         };
+        let holding = thread.holding;
         let Some(item) = thread.items.get_mut(item_id) else {
-            return;
+            return 0;
         };
-        if item.held(kind).apply(kind, offset, text) {
-            thread.dirty = true;
+        match &item.main_kind {
+            Some(k) if k != kind => return 0,
+            Some(_) => {}
+            None => item.main_kind = Some(kind.clone()),
+        }
+        if item.held.is_none() {
+            if holding >= HELD_ITEMS_PER_THREAD {
+                return 0;
+            }
+            item.held = Some(HeldText::new(held_cap(kind)));
+            thread.holding += 1;
+        }
+        let held = item.held.as_mut().unwrap_or_else(|| unreachable!());
+        match held.apply(offset, text) {
+            Some(walked) => {
+                thread.dirty = true;
+                walked
+            }
+            None => 0,
         }
     }
 
@@ -632,7 +712,7 @@ impl Hub {
         for id in item_ids {
             thread.items.entry(id.clone()).or_insert_with(|| OpenItemState {
                 main_kind: None,
-                texts: Vec::new(),
+                held: None,
             });
         }
     }
@@ -710,36 +790,98 @@ mod tests {
 
     #[test]
     fn held_text_follows_guarantee_ten() {
-        let kind = DeltaKind::Text;
-        let mut h = HeldText::default();
-        assert!(h.apply(&kind, 0, "hello"));
-        assert!(h.apply(&kind, 5, " world"));
+        let mut h = HeldText::new(HELD_TEXT_BYTES);
+        assert!(h.apply(0, "hello").is_some());
+        assert!(h.apply(5, " world").is_some());
         assert_eq!(h.text, "hello world");
-        assert_eq!(h.pending, Some((0, "hello world".into())));
+        assert_eq!(h.pending, Some((0, "hello world".into(), 11)));
         // A gap is refused and changes nothing.
-        assert!(!h.apply(&kind, 20, "x"));
+        assert!(h.apply(20, "x").is_none());
         assert_eq!(h.text, "hello world");
         // A rewind truncates and appends.
-        assert!(h.apply(&kind, 5, "!"));
+        assert!(h.apply(5, "!").is_some());
         assert_eq!(h.text, "hello!");
-        assert_eq!(h.pending, Some((0, "hello!".into())));
+        assert_eq!(h.pending, Some((0, "hello!".into(), 6)));
         h.pending = None;
         // A repair delta at offset 0 replaces everything.
-        assert!(h.apply(&kind, 0, "héllo"));
+        assert!(h.apply(0, "héllo").is_some());
         assert_eq!(h.text, "héllo");
         assert_eq!(h.len(), 5);
     }
 
     #[test]
     fn tool_output_keeps_a_window() {
-        let kind = DeltaKind::ToolOutput;
-        let mut h = HeldText::default();
+        let mut h = HeldText::new(STREAM_WINDOW_BYTES);
         let big = "é".repeat(20_000);
-        assert!(h.apply(&kind, 0, &big));
-        assert!(h.text.len() <= STREAM_WINDOW_BYTES);
+        assert!(h.apply(0, &big).is_some());
+        let (offset, text) = h.snapshot();
+        assert!(text.len() <= STREAM_WINDOW_BYTES);
+        assert_eq!(offset as usize + char_len(text), 20_000);
         assert_eq!(h.len(), 20_000);
-        assert_eq!(h.base as usize + char_len(&h.text), 20_000);
-        assert!(h.apply(&kind, 20_000, "x"));
+        assert!(h.apply(20_000, "x").is_some());
         assert_eq!(h.len(), 20_001);
+    }
+
+    #[test]
+    fn held_text_stays_near_its_cap_and_counts_its_work() {
+        let cap = 1024;
+        let mut h = HeldText::new(cap);
+        let mut sent = 0u64;
+        for _ in 0..1000 {
+            let walked = h.apply(sent, "ab€").unwrap();
+            sent += 3;
+            assert!(h.text.len() <= cap + cap / 4);
+            // Appending walks nothing unless it trims.
+            assert!(walked == 0 || walked > cap);
+        }
+        assert_eq!(h.len(), sent);
+        assert_eq!(h.chars, char_len(&h.text) as u64);
+        let (offset, text) = h.snapshot();
+        assert!(text.len() <= cap && text.len() > cap - 5);
+        assert_eq!(offset + char_len(text) as u64, sent);
+        // What is pending is cut to the same tail.
+        let (p_off, p_text, p_chars) = h.pending.clone().unwrap();
+        assert!(p_text.len() <= cap + cap / 4);
+        assert_eq!(p_off + p_chars, sent);
+        // A rewind into held text counts the bytes walked to find it.
+        h.pending = None;
+        let walked = h.apply(sent - 10, "z").unwrap();
+        assert!(walked > cap / 2, "{walked}");
+    }
+
+    fn started(seq: i64, id: &str, kind: &str) -> Event {
+        serde_json::from_value(serde_json::json!({
+            "thread_id": Uuid::nil(), "seq": seq, "type": "item.started",
+            "ts": "2026-12-03T00:00:00Z", "turn_id": null,
+            "data": { "item": { "id": id, "kind": kind } }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn deltas_are_held_for_the_items_kind_and_a_bounded_number_of_items() {
+        let hub = Hub::new();
+        let thread = Uuid::new_v4();
+        let events: Vec<Event> = (0..HELD_ITEMS_PER_THREAD + 2)
+            .map(|i| started(i as i64 + 1, &format!("it-{i}"), "agent_message"))
+            .collect();
+        hub.publish(thread, &events);
+        // Another kind than the item's is dropped.
+        hub.delta(thread, "it-0", &DeltaKind::ToolOutput, 0, "x");
+        for i in 0..HELD_ITEMS_PER_THREAD + 2 {
+            hub.delta(thread, &format!("it-{i}"), &DeltaKind::Text, 0, "hi");
+        }
+        let inner = hub.lock();
+        let t = &inner.threads[&thread];
+        assert_eq!(t.holding, HELD_ITEMS_PER_THREAD);
+        assert_eq!(
+            t.items.values().filter(|i| i.held.is_some()).count(),
+            HELD_ITEMS_PER_THREAD
+        );
+        let ServerMsg::CaughtUp(c) = t.caught_up(thread, 1) else {
+            unreachable!()
+        };
+        assert!(c.open_items.iter().all(|o| o.kind == DeltaKind::Text));
+        assert_eq!(c.open_items.len(), HELD_ITEMS_PER_THREAD + 2);
     }
 }

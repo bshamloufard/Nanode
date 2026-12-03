@@ -13,6 +13,52 @@ use serde_json::json;
 use uuid::Uuid;
 
 #[tokio::test]
+async fn too_many_events_close_with_4429() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| {
+        t.event_rate = 3;
+        t.rate_window = std::time::Duration::from_secs(1);
+    })
+    .await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    // n = 0 is a resend of nothing: acknowledged, and counted.
+    for _ in 0..3 {
+        d.send(&ev(0, "turn.started", None, json!({}))).await;
+    }
+    d.until(|m| matches!(m, ControlToDaemon::EventAck(_)).then_some(()))
+        .await;
+    // The fourth within the window is one too many.
+    d.send(&ev(0, "turn.started", None, json!({}))).await;
+    assert_eq!(d.closed().await, close::RATE_LIMITED);
+}
+
+#[tokio::test]
+async fn a_flood_of_delta_bytes_closes_with_4429() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| {
+        t.delta_byte_rate = 64 * 1024;
+        t.rate_window = std::time::Duration::from_secs(1);
+    })
+    .await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let chunk = "x".repeat(16 * 1024);
+    for i in 0..8u64 {
+        d.send(&DaemonToControl::Delta(nanode_proto::daemon::DaemonDelta {
+            item_id: "it-1".to_owned(),
+            kind: nanode_proto::common::DeltaKind::Text,
+            offset: i * chunk.len() as u64,
+            text: chunk.clone(),
+        }))
+        .await;
+    }
+    assert_eq!(d.closed().await, close::RATE_LIMITED);
+}
+
+#[tokio::test]
 async fn boot_token_is_single_use() {
     let db = need_db!();
     let app = TestApp::start(db).await;
@@ -122,6 +168,41 @@ async fn session_token_rotates_and_a_revoked_one_bumps_the_generation() {
         matches!(refused, Some(close::STALE_GENERATION | close::NOT_RUNNING)),
         "{refused:?}"
     );
+}
+
+#[tokio::test]
+async fn a_saved_token_stays_valid_when_its_successor_is_lost() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (d, w1) = app.running_daemon(&token, thread).await;
+    drop(d);
+    let boot_id = Uuid::new_v4();
+    let s1 = w1.session_token.expose().to_owned();
+
+    // s1 gets s2; the daemon saves s2 and dies before its status.
+    let mut d = DaemonConn::connect(&app, Some(&s1)).await.unwrap();
+    let s2 = d
+        .hello(hello(boot_id, 0, 1, None))
+        .await
+        .session_token
+        .expose()
+        .to_owned();
+    drop(d);
+    // It connects with s2, gets s3, and dies before saving s3.
+    let mut d = DaemonConn::connect(&app, Some(&s2)).await.expect("s2 accepted");
+    d.hello(hello(boot_id, 0, 1, None)).await;
+    drop(d);
+    // s2 is what it holds; it must still open the socket.
+    let generation = app.core.store.thread(thread).await.unwrap().unwrap().generation;
+    let mut d = DaemonConn::connect(&app, Some(&s2))
+        .await
+        .expect("s2 still valid");
+    d.hello(hello(boot_id, 0, 1, None)).await;
+    let after = app.core.store.thread(thread).await.unwrap().unwrap();
+    assert_eq!(after.generation, generation);
+    assert_eq!(after.state, "active");
 }
 
 #[tokio::test]
@@ -439,6 +520,339 @@ async fn an_abort_reaches_the_daemon_now_or_in_the_next_welcome() {
 }
 
 #[tokio::test]
+async fn an_abort_that_arrives_after_its_turn_ended_touches_no_later_turn() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let input = app
+        .core
+        .store
+        .thread(thread)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_input_seq;
+    let x = Uuid::new_v4();
+    d.event(turn_started(1, x, &[input])).await.unwrap();
+    // The abort reads the thread with turn X open ...
+    let read = app.core.store.thread(thread).await.unwrap().unwrap();
+    // ... X ends before the abort is stored.
+    d.event(turn_completed(2, x)).await.unwrap();
+    nanode_control::ops::send_abort(&app.core, &read, nanode_proto::common::AbortReason::User)
+        .await
+        .unwrap();
+    let t = app.core.store.thread(thread).await.unwrap().unwrap();
+    assert!(t.pending_abort.is_none(), "{:?}", t.pending_abort);
+    assert!(t.abort_requested_at.is_none());
+
+    // A stale abort left on the row from before never reaches a new turn.
+    sqlx::query(
+        "UPDATE threads SET pending_abort = '{\"reason\":\"user\",\"through_input_seq\":1}',
+         abort_requested_at = now() - interval '1 hour' WHERE id = $1",
+    )
+    .bind(thread)
+    .execute(&app.db.pool)
+    .await
+    .unwrap();
+    let seq = app.message(&token, thread, "m-2", "again").await;
+    let y = Uuid::new_v4();
+    d.event(turn_started(3, y, &[seq])).await.unwrap();
+    let t = app.core.store.thread(thread).await.unwrap().unwrap();
+    assert_eq!(t.open_turn_id, Some(y));
+    assert!(t.pending_abort.is_none() && t.abort_requested_at.is_none());
+    app.core.tick().await.unwrap();
+    assert_eq!(app.state(thread).await, "active");
+}
+
+#[tokio::test]
+async fn the_abort_clock_starts_when_the_abort_reaches_the_daemon() {
+    let db = need_db!();
+    let grace = std::time::Duration::from_millis(300);
+    let app = TestApp::start_with(db, |t| t.abort_grace = grace).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, w) = app.running_daemon(&token, thread).await;
+    let input = app
+        .core
+        .store
+        .thread(thread)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_input_seq;
+    let turn = Uuid::new_v4();
+    d.event(turn_started(1, turn, &[input])).await.unwrap();
+    let boot_id = app
+        .core
+        .store
+        .thread(thread)
+        .await
+        .unwrap()
+        .unwrap()
+        .daemon_boot_id
+        .unwrap();
+    drop(d);
+    while app.core.hub.daemon(thread).is_some() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Asked while the daemon is away: no clock yet, and the grace passing
+    // does not make the daemon lost.
+    let (code, _) = app
+        .post(&token, &format!("/v1/threads/{thread}/abort"), json!({}))
+        .await;
+    assert_eq!(code, 202);
+    let t = app.core.store.thread(thread).await.unwrap().unwrap();
+    assert!(t.pending_abort.is_some() && t.abort_requested_at.is_none());
+    tokio::time::sleep(grace * 2).await;
+    app.core.tick().await.unwrap();
+    assert_eq!(app.state(thread).await, "active");
+
+    // The welcome delivers it and starts the clock.
+    let mut d = DaemonConn::connect(&app, Some(w.session_token.expose()))
+        .await
+        .unwrap();
+    let w2 = d.hello(hello(boot_id, input, 2, Some(turn))).await;
+    assert!(w2.abort.is_some());
+    let t = app.core.store.thread(thread).await.unwrap().unwrap();
+    assert!(t.abort_requested_at.is_some());
+    // A turn still open a grace after delivery means the daemon is lost.
+    tokio::time::sleep(grace * 2).await;
+    app.core.tick().await.unwrap();
+    assert_eq!(app.state(thread).await, "failed");
+}
+
+#[tokio::test]
+async fn turn_completed_and_the_cancel_of_its_approvals_commit_together() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, w) = app.running_daemon(&token, thread).await;
+    let input = app
+        .core
+        .store
+        .thread(thread)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_input_seq;
+    let turn = Uuid::new_v4();
+    d.event(turn_started(1, turn, &[input])).await.unwrap();
+    d.send_raw(
+        &json!({ "t": "req", "id": 1, "key": "ap-1", "method": "approval.request",
+            "params": { "kind": "other", "summary": "May I?", "details": {} } })
+        .to_string(),
+    )
+    .await;
+    d.until(|m| match m {
+        ControlToDaemon::Res(r) if r.id == 1 => Some(()),
+        _ => None,
+    })
+    .await;
+    let boot_id = app
+        .core
+        .store
+        .thread(thread)
+        .await
+        .unwrap()
+        .unwrap()
+        .daemon_boot_id
+        .unwrap();
+
+    // Resolving an approval fails while `fail_once` has a row.
+    for sql in [
+        "CREATE TABLE fail_once (x int)",
+        "CREATE FUNCTION fail_approval_update() RETURNS trigger AS $$
+         BEGIN IF EXISTS (SELECT 1 FROM fail_once) THEN RAISE EXCEPTION 'injected'; END IF;
+         RETURN NEW; END $$ LANGUAGE plpgsql",
+        "CREATE TRIGGER fail_approval BEFORE UPDATE ON approvals
+         FOR EACH ROW EXECUTE FUNCTION fail_approval_update()",
+        "INSERT INTO fail_once VALUES (1)",
+    ] {
+        sqlx::query(sql).execute(&app.db.pool).await.unwrap();
+    }
+    d.send(&turn_completed(2, turn)).await;
+    assert_eq!(d.closed().await, 1011);
+    sqlx::query("DELETE FROM fail_once")
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+
+    // The daemon resends; the turn ends and its approval is cancelled.
+    let mut d = DaemonConn::connect(&app, Some(w.session_token.expose()))
+        .await
+        .unwrap();
+    d.hello(hello(boot_id, input, 2, Some(turn))).await;
+    d.event(turn_completed(2, turn)).await.unwrap();
+    let decision: Option<String> = sqlx::query_scalar("SELECT decision FROM approvals WHERE thread_id = $1")
+        .bind(thread)
+        .fetch_one(&app.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(decision.as_deref(), Some("cancelled"));
+    let completed: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE thread_id = $1 AND type = 'turn.completed'")
+            .bind(thread)
+            .fetch_one(&app.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(completed, 1);
+}
+
+#[tokio::test]
+async fn an_event_after_the_generation_moved_on_is_refused() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let input = app
+        .core
+        .store
+        .thread(thread)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_input_seq;
+    // The thread is replaced (failed, re-driven) before this connection has
+    // handled its close.
+    sqlx::query("UPDATE threads SET generation = generation + 1, state = 'failed' WHERE id = $1")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    d.send(&turn_started(1, Uuid::new_v4(), &[input])).await;
+    assert_eq!(d.closed().await, close::STALE_GENERATION);
+    let t = app.core.store.thread(thread).await.unwrap().unwrap();
+    assert_eq!(t.open_turn_id, None);
+    let types = app.event_types(thread).await;
+    assert!(types.iter().all(|(_, ty)| ty != "turn.started"), "{types:?}");
+}
+
+#[tokio::test]
+async fn an_old_daemon_of_a_failed_thread_is_told_its_generation_is_stale() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (d, welcome) = app.running_daemon(&token, thread).await;
+    drop(d);
+    sqlx::query("UPDATE threads SET generation = generation + 1, state = 'failed' WHERE id = $1")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    // 4410 tells the daemon to stop; 4403 would have it retry forever.
+    let refused = DaemonConn::connect(&app, Some(welcome.session_token.expose()))
+        .await
+        .err();
+    assert_eq!(refused, Some(close::STALE_GENERATION));
+}
+
+#[tokio::test]
+async fn the_daemon_gets_fresh_proxy_and_git_tokens_on_a_timer() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| {
+        t.token_refresh_interval = std::time::Duration::from_millis(200);
+    })
+    .await;
+    let (user, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let generation = app.core.store.thread(thread).await.unwrap().unwrap().generation;
+    let mut seen = Vec::new();
+    while seen.len() < 2 {
+        let tokens = d
+            .until(|m| match m {
+                ControlToDaemon::Token(t) => Some(t.clone()),
+                _ => None,
+            })
+            .await;
+        for (secret, kind) in [
+            (&tokens.proxy_token, TokenKind::Proxy),
+            (&tokens.git_token, TokenKind::Git),
+        ] {
+            let claims = app
+                .core
+                .signer
+                .verify(secret.expose(), kind, Utc::now())
+                .expect("a valid token");
+            assert_eq!(
+                (claims.thread_id, claims.user_id, claims.generation),
+                (thread, user, generation)
+            );
+        }
+        seen.push(tokens.proxy_token.expose().to_owned());
+    }
+    assert_ne!(seen[0], seen[1], "each refresh mints new tokens");
+}
+
+#[tokio::test]
+async fn an_input_keeps_its_first_outcome() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let first = app
+        .core
+        .store
+        .thread(thread)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_input_seq;
+    let turn = Uuid::new_v4();
+    d.event(turn_started(1, turn, &[first])).await.unwrap();
+    let a = app.message(&token, thread, "m-a", "a").await;
+    let b = app.message(&token, thread, "m-b", "b").await;
+    let consumed = |n, seq| ev(n, "input.consumed", Some(turn), json!({ "input_seq": seq }));
+
+    // The first outcome is kept; a repeat is acknowledged without a seq.
+    assert!(d.event(consumed(2, a)).await.is_some());
+    assert_eq!(d.event(consumed(3, a)).await, None);
+    // An input that already started a turn has its outcome too.
+    assert_eq!(d.event(consumed(4, first)).await, None);
+    // A cancel keeps only the inputs that have no outcome yet.
+    let cancelled = ev(
+        5,
+        "input.cancelled",
+        None,
+        json!({ "input_seqs": [a, b], "reason": "user" }),
+    );
+    let seq = d.event(cancelled).await.expect("b is new");
+    let data: serde_json::Value =
+        sqlx::query_scalar("SELECT data FROM events WHERE thread_id = $1 AND seq = $2")
+            .bind(thread)
+            .bind(seq)
+            .fetch_one(&app.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(data["input_seqs"], json!([b]));
+    let fates: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE thread_id = $1 AND type IN ('input.consumed', 'input.cancelled')",
+    )
+    .bind(thread)
+    .fetch_one(&app.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(fates, 2);
+
+    // input.consumed without a turn_id, for an input consumed in a turn
+    // that has since closed, is taken.
+    let c = app.message(&token, thread, "m-c", "c").await;
+    d.event(turn_completed(6, turn)).await.unwrap();
+    assert!(
+        d.event(ev(7, "input.consumed", None, json!({ "input_seq": c })))
+            .await
+            .is_some()
+    );
+}
+
+#[tokio::test]
 async fn pr_open_with_one_key_opens_one_pull_request() {
     let db = need_db!();
     let app = TestApp::start(db).await;
@@ -515,6 +929,71 @@ async fn pr_open_with_one_key_opens_one_pull_request() {
         })
         .await;
     assert_eq!(refused.error.unwrap().code.as_str(), "repo_not_attached");
+
+    // A link removed after the thread was made stops pr.open.
+    sqlx::query("DELETE FROM github_installations")
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    d.send_raw(
+        &json!({ "t": "req", "id": 6, "key": "pr-3", "method": "pr.open",
+            "params": { "repo": "acme/web", "head": "nanode/other", "base": "main", "title": "t", "body": "" } })
+        .to_string(),
+    )
+    .await;
+    let refused = d
+        .until(|m| match m {
+            ControlToDaemon::Res(r) if r.id == 6 => Some(r.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(refused.error.unwrap().code.as_str(), "repo_not_accessible");
+    assert_eq!(app.github.open_calls(), 1);
+}
+
+#[tokio::test]
+async fn artifact_link_takes_https_and_never_makes_a_pull_request() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let cases = [
+        (
+            "pull_request",
+            "https://github.com/acme/web/pull/12",
+            Some("invalid_request"),
+        ),
+        ("preview", "http://example.com/", Some("invalid_request")),
+        ("preview", "javascript:alert(1)", Some("invalid_request")),
+        ("preview", "https://example.com/app", None),
+    ];
+    for (i, (kind, url, refused)) in cases.into_iter().enumerate() {
+        let id = i as u64 + 1;
+        d.send_raw(
+            &json!({ "t": "req", "id": id, "key": format!("l-{id}"), "method": "artifact.link",
+                "params": { "kind": kind, "title": "Link", "url": url } })
+            .to_string(),
+        )
+        .await;
+        let res = d
+            .until(|m| match m {
+                ControlToDaemon::Res(r) if r.id == id => Some(r.clone()),
+                _ => None,
+            })
+            .await;
+        assert_eq!(
+            res.error.as_ref().map(|e| e.code.as_str().to_owned()).as_deref(),
+            refused,
+            "{kind} {url}"
+        );
+    }
+    let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM artifacts WHERE thread_id = $1")
+        .bind(thread)
+        .fetch_all(&app.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(kinds, ["preview"]);
 }
 
 #[tokio::test]

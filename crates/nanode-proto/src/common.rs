@@ -176,7 +176,7 @@ string_enum! {
 string_enum! {
     /// What an approval is for.
     pub enum ApprovalKind {
-        /// A push to the repository's default branch; `details` is `{repo, ref, new_sha}`.
+        /// A push to the repository's default branch; `details` is `{repo, ref, old_sha, new_sha}`.
         PushDefaultBranch => "push_default_branch",
         /// A deployment.
         Deploy => "deploy",

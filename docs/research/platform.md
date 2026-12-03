@@ -695,6 +695,7 @@ Phase 1 built the Anthropic, Supabase Auth and GitHub fakes in `crates/nanode-fa
 | `ANTHROPIC_API_KEY` | S | real key; held only by the control plane |
 | `ANTHROPIC_VERSION_DEFAULT` | | `2023-06-01`; used when the VM sends none |
 | `ANTHROPIC_ALLOWED_MODELS` | | comma list; the proxy rejects other models |
+| `ANTHROPIC_ALLOWED_BETAS` | | comma list of `anthropic-beta` values the proxy passes on (default `interleaved-thinking-2025-05-14`); others are dropped |
 | `PROXY_TOKEN_SIGNING_KEY` | S | signs per-thread short-lived proxy tokens given to the VM |
 | `DAEMON_TOKEN_SIGNING_KEY` | S | signs daemon WebSocket credentials |
 | `PRICING_TABLE_PATH` | | optional; overrides the built-in per-model prices (§8.6) |

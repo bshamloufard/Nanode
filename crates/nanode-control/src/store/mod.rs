@@ -11,6 +11,7 @@
 
 mod approvals;
 mod events;
+mod installations;
 mod lifecycle;
 mod requests;
 mod sandboxes;

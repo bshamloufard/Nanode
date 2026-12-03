@@ -2,7 +2,11 @@
 //! Authentication): the signature against the project's JWKS (ES256 or
 //! RS256), or the legacy shared secret (HS256) when one is configured;
 //! `exp`, `iss`, and `aud`. The key set is cached and fetched again when a
-//! token names an unknown `kid`, at most once a minute.
+//! token names an unknown `kid`, at most once a minute, and before any use
+//! once it is ten minutes old, so a key the project removes stops being
+//! trusted within ten minutes. Nothing is fetched while no token arrives.
+//! If that fetch fails the old set stays in use and the fetch is retried
+//! at most once a minute.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -19,6 +23,9 @@ use crate::config::AuthConfig;
 
 /// The shortest time between two fetches of the key set.
 pub const JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The oldest key set used without fetching it again.
+pub const JWKS_MAX_AGE: Duration = Duration::from_secs(600);
 
 /// Leeway on `exp`, for clock skew.
 const LEEWAY_SECS: u64 = 30;
@@ -61,6 +68,8 @@ struct Claims {
 
 struct KeySet {
     keys: HashMap<String, (DecodingKey, Algorithm)>,
+    /// When the set was last fetched successfully.
+    fetched_at: Option<Instant>,
 }
 
 /// Verifies access tokens. Cheap to share behind an `Arc`.
@@ -70,6 +79,10 @@ pub struct Verifier {
     keys: RwLock<KeySet>,
     /// Held while fetching; holds when the last fetch started.
     fetching: Mutex<Option<Instant>>,
+    /// `JWKS_REFRESH_INTERVAL`, shorter in tests.
+    min_interval: Duration,
+    /// `JWKS_MAX_AGE`, shorter in tests.
+    max_age: Duration,
 }
 
 impl std::fmt::Debug for Verifier {
@@ -125,9 +138,22 @@ impl Verifier {
         Self {
             config,
             http,
-            keys: RwLock::new(KeySet { keys: HashMap::new() }),
+            keys: RwLock::new(KeySet {
+                keys: HashMap::new(),
+                fetched_at: None,
+            }),
             fetching: Mutex::new(None),
+            min_interval: JWKS_REFRESH_INTERVAL,
+            max_age: JWKS_MAX_AGE,
         }
+    }
+
+    /// The same with other intervals, for tests.
+    #[cfg(test)]
+    fn with_intervals(mut self, min_interval: Duration, max_age: Duration) -> Self {
+        self.min_interval = min_interval;
+        self.max_age = max_age;
+        self
     }
 
     /// The key set's URL.
@@ -139,7 +165,7 @@ impl Verifier {
     /// was made). Concurrent callers wait for one fetch.
     async fn refresh(&self) -> Result<(), AuthError> {
         let mut last = self.fetching.lock().await;
-        if last.is_some_and(|t| t.elapsed() < JWKS_REFRESH_INTERVAL) {
+        if last.is_some_and(|t| t.elapsed() < self.min_interval) {
             return Ok(());
         }
         *last = Some(Instant::now());
@@ -160,15 +186,28 @@ impl Verifier {
         let body: serde_json::Value = response.json().await.map_err(|_| AuthError::KeysUnavailable)?;
         let keys = parse_key_set(&body);
         tracing::debug!(keys = keys.len(), "key set fetched");
-        self.keys.write().await.keys = keys;
+        *self.keys.write().await = KeySet {
+            keys,
+            fetched_at: Some(Instant::now()),
+        };
         Ok(())
     }
 
     async fn key_for(&self, kid: &str) -> Result<(DecodingKey, Algorithm), AuthError> {
-        if let Some(found) = self.keys.read().await.keys.get(kid) {
-            return Ok(found.clone());
+        let (found, fresh) = {
+            let set = self.keys.read().await;
+            let fresh = set.fetched_at.is_some_and(|t| t.elapsed() < self.max_age);
+            (set.keys.get(kid).cloned(), fresh)
+        };
+        match found {
+            Some(found) if fresh => return Ok(found),
+            // Too old: fetch again, but keep using the old set if that
+            // fails.
+            Some(_) => {
+                let _ = self.refresh().await;
+            }
+            None => self.refresh().await?,
         }
-        self.refresh().await?;
         self.keys
             .read()
             .await
@@ -226,3 +265,6 @@ pub fn bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
     let (scheme, token) = value.split_once(' ')?;
     scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
 }
+
+#[cfg(test)]
+mod tests;

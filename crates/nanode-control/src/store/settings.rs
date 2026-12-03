@@ -90,7 +90,14 @@ impl Store {
     /// Store settings already checked. `default_model` equal to the server's
     /// default is stored as is, so a later change of the server's default does
     /// not move a user who chose it.
-    pub async fn put_settings(&self, user_id: Uuid, s: &Settings) -> StoreResult<SettingsRow> {
+    /// `s.default_model` is not stored: `default_model` is, with `None`
+    /// meaning the server's default, whatever it is at the time.
+    pub async fn put_settings(
+        &self,
+        user_id: Uuid,
+        s: &Settings,
+        default_model: Option<&str>,
+    ) -> StoreResult<SettingsRow> {
         let notify = serde_json::to_value(&s.notify).unwrap_or(Value::Null);
         let sql = format!(
             "INSERT INTO user_settings (user_id, idle_to_warm_secs, warm_to_cold_secs, max_active_threads,
@@ -117,7 +124,7 @@ impl Store {
             .bind(clamp_i32(s.max_turn_secs))
             .bind(s.thread_budget_usd_micros)
             .bind(s.monthly_budget_usd_micros)
-            .bind(&s.default_model)
+            .bind(default_model)
             .bind(notify)
             .fetch_one(&self.pool)
             .await?)

@@ -5,6 +5,10 @@
 //! - Installation tokens: one per repository, scoped to that repository with
 //!   `contents: write` and `pull_requests: write`, cached until five minutes
 //!   before they expire, dropped and fetched again on a 401.
+//! - The token request never asks for the `workflows` permission, even when
+//!   the App holds it. Without it GitHub refuses any push that adds or
+//!   changes a file under `.github/workflows`, so an agent cannot make CI
+//!   run code of its choosing with the repository's secrets.
 //! - Default branches: cached for five minutes.
 //! - Pull requests: opening one that already exists for the same head and
 //!   base returns the existing one.
@@ -26,7 +30,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::config::Config;
-use crate::seams::{GitHubApi, GitHubError, NewPullRequest, PullRequest, RepoName};
+use crate::seams::{GitHubApi, GitHubError, InstallationToken, NewPullRequest, PullRequest, RepoName};
 
 #[cfg(test)]
 mod tests;
@@ -86,7 +90,17 @@ struct Inner {
 
 struct CachedToken {
     token: String,
+    installation_id: u64,
     expires_at: DateTime<Utc>,
+}
+
+impl CachedToken {
+    fn installation_token(&self) -> InstallationToken {
+        InstallationToken {
+            token: self.token.clone(),
+            installation_id: self.installation_id,
+        }
+    }
 }
 
 impl GitHubClient {
@@ -268,15 +282,16 @@ impl Inner {
     }
 
     async fn mint_token(&self, repo: &RepoName) -> Result<CachedToken, GitHubError> {
-        let id = self
+        let installation_id = self
             .installation_id(repo)
             .await?
             .ok_or(GitHubError::NotAccessible)?;
+        // Exactly these two; never `workflows` (module docs).
         let body = json!({
             "repositories": [repo.name],
             "permissions": { "contents": "write", "pull_requests": "write" },
         });
-        let id = id.to_string();
+        let id = installation_id.to_string();
         let a = self
             .send(
                 Method::POST,
@@ -296,6 +311,7 @@ impl Inner {
                 let m: Minted = parse(&a)?;
                 Ok(CachedToken {
                     token: m.token,
+                    installation_id,
                     expires_at: m.expires_at,
                 })
             }
@@ -306,7 +322,7 @@ impl Inner {
 
     /// The repository's installation token, from the cache unless it is
     /// within five minutes of expiry or `fresh` is asked for.
-    async fn token(&self, repo: &RepoName, fresh: bool) -> Result<String, GitHubError> {
+    async fn token(&self, repo: &RepoName, fresh: bool) -> Result<InstallationToken, GitHubError> {
         check_name(repo)?;
         let slot = {
             let mut map = self
@@ -322,11 +338,11 @@ impl Inner {
                 .as_ref()
                 .filter(|c| Utc::now() + TOKEN_MARGIN < c.expires_at)
         {
-            return Ok(c.token.clone());
+            return Ok(c.installation_token());
         }
         *cached = None;
         let minted = self.mint_token(repo).await?;
-        let token = minted.token.clone();
+        let token = minted.installation_token();
         *cached = Some(minted);
         Ok(token)
     }
@@ -341,14 +357,14 @@ impl Inner {
         query: &[(&str, &str)],
         body: Option<&Value>,
     ) -> Result<Answer, GitHubError> {
-        let token = self.token(repo, false).await?;
+        let token = self.token(repo, false).await?.token;
         let a = self
             .send(method.clone(), path, query, Auth::Installation(&token), body)
             .await?;
         if a.status != StatusCode::UNAUTHORIZED {
             return Ok(a);
         }
-        let token = self.token(repo, true).await?;
+        let token = self.token(repo, true).await?.token;
         self.send(method, path, query, Auth::Installation(&token), body)
             .await
     }
@@ -394,12 +410,12 @@ impl PullJson {
 
 #[async_trait]
 impl GitHubApi for GitHubClient {
-    async fn accessible(&self, repo: &RepoName) -> Result<bool, GitHubError> {
+    async fn installation(&self, repo: &RepoName) -> Result<Option<u64>, GitHubError> {
         let inner = self.inner()?;
         if check_name(repo).is_err() {
-            return Ok(false);
+            return Ok(None);
         }
-        Ok(inner.installation_id(repo).await?.is_some())
+        inner.installation_id(repo).await
     }
 
     async fn default_branch(&self, repo: &RepoName) -> Result<String, GitHubError> {
@@ -439,7 +455,7 @@ impl GitHubApi for GitHubClient {
         }
     }
 
-    async fn git_token(&self, repo: &RepoName) -> Result<String, GitHubError> {
+    async fn git_token(&self, repo: &RepoName) -> Result<InstallationToken, GitHubError> {
         self.inner()?.token(repo, false).await
     }
 

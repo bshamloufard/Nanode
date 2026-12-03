@@ -124,29 +124,38 @@ impl Store {
         Ok(used == 1)
     }
 
-    /// How a session token stands.
+    /// How a session token stands. A daemon that connects with the pending
+    /// token has saved it, so that token becomes the current one here,
+    /// before the `welcome` issues the next: it stays valid if the daemon
+    /// dies before saving that one.
     pub async fn check_session(
         &self,
         thread_id: Uuid,
         generation: i64,
         jti: Uuid,
     ) -> StoreResult<SessionCheck> {
-        let row: Option<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
-            "SELECT session_jti, pending_session_jti FROM sandboxes
-             WHERE thread_id = $1 AND generation = $2 AND destroyed_at IS NULL",
+        let row: Option<Option<Uuid>> = sqlx::query_scalar(
+            "UPDATE sandboxes
+             SET session_jti = CASE WHEN pending_session_jti = $3 THEN $3 ELSE session_jti END,
+                 pending_session_jti = CASE WHEN pending_session_jti = $3 THEN NULL
+                                            ELSE pending_session_jti END
+             WHERE thread_id = $1 AND generation = $2 AND destroyed_at IS NULL
+             RETURNING session_jti",
         )
         .bind(thread_id)
         .bind(generation)
+        .bind(jti)
         .fetch_optional(&self.pool)
         .await?;
         Ok(match row {
-            Some((current, pending)) if current == Some(jti) || pending == Some(jti) => SessionCheck::Valid,
+            Some(current) if current == Some(jti) => SessionCheck::Valid,
             _ => SessionCheck::Revoked,
         })
     }
 
     /// Record the session token issued in a `welcome`. It replaces any
-    /// earlier unconfirmed one, which is thereby discarded.
+    /// earlier unconfirmed one, which no daemon has used to connect (one
+    /// that did was made current by `check_session`).
     pub async fn session_issued(&self, thread_id: Uuid, generation: i64, jti: Uuid) -> StoreResult<()> {
         sqlx::query(
             "UPDATE sandboxes SET pending_session_jti = $3, last_seen_at = now()

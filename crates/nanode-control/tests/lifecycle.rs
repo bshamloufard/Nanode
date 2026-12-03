@@ -126,11 +126,12 @@ async fn a_wake_that_never_gets_a_daemon_ends_failed_with_sandboxes_destroyed() 
             .unwrap();
     assert_eq!(live, 0);
     assert_eq!(states(&app, thread).await, vec!["waking", "failed"]);
-    // The boot token of a failed thread no longer opens a socket.
+    // The boot token of a failed thread no longer opens a socket; its
+    // generation is gone, so the daemon is told to stop.
     let boot = app.provider.boot(2).await;
     assert_eq!(
         DaemonConn::connect(&app, Some(&boot.boot_token)).await.err(),
-        Some(close::NOT_RUNNING)
+        Some(close::STALE_GENERATION)
     );
     // The tick does not retry the inputs that were waiting when it failed...
     app.core.tick().await.unwrap();
@@ -204,6 +205,165 @@ async fn the_user_cap_makes_threads_wait_for_a_slot() {
     assert_eq!(app.state(b).await, "waking");
     let (_, t) = app.get(&token, &format!("/v1/threads/{b}")).await;
     assert_eq!(t["waiting_for_slot"], false);
+}
+
+#[tokio::test]
+async fn a_machine_created_for_a_superseded_wake_is_destroyed() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| t.waking_deadline = Duration::from_millis(300)).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let gate = app.provider.create_gate.lock().await;
+    app.message(&token, thread, "m-1", "hi").await;
+    let provider = app.provider.clone();
+    let wait_creates = |n: u32| {
+        let provider = provider.clone();
+        async move {
+            tokio::time::timeout(common::WAIT, async {
+                while provider.total_creates() < n {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("create called");
+        }
+    };
+    wait_creates(1).await;
+    // Attempt one's create is slow; the deadline passes and attempt two
+    // starts, while the first machine is still being made.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    app.core.tick().await.unwrap();
+    wait_creates(2).await;
+    let first_live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sandboxes WHERE thread_id = $1 AND generation = 1 AND destroyed_at IS NULL",
+    )
+    .bind(thread)
+    .fetch_one(&app.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(first_live, 1, "a row whose create may still succeed stays live");
+
+    // Both creates return. The superseded one destroys its own machine.
+    drop(gate);
+    app.provider.boot(1).await;
+    tokio::time::timeout(common::WAIT, async {
+        while app.provider.with(|s| s.live.len()) > 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the superseded machine destroyed");
+    let generation = app.core.store.thread(thread).await.unwrap().unwrap().generation;
+    let live_keys: Vec<String> = app.provider.with(|s| {
+        s.live
+            .values()
+            .filter_map(|l| l.get(nanode_sandbox::LABEL_KEY).cloned())
+            .collect()
+    });
+    assert_eq!(live_keys, [nanode_sandbox::sandbox_key(thread, generation)]);
+    let rows: Vec<(i64, bool)> = sqlx::query_as(
+        "SELECT generation, destroyed_at IS NOT NULL FROM sandboxes WHERE thread_id = $1 ORDER BY generation",
+    )
+    .bind(thread)
+    .fetch_all(&app.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, [(1, true), (generation, false)]);
+}
+
+#[tokio::test]
+async fn a_slow_wake_does_not_hold_up_the_rest_of_the_tick() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| t.daemon_lost_after = Duration::from_millis(300)).await;
+    let (_, token) = app.user();
+    // Thread b's daemon goes away.
+    let b = app.thread(&token).await;
+    let (d, _) = app.running_daemon(&token, b).await;
+    drop(d);
+    // Thread a has an input waiting and a provider that does not answer.
+    let a = app.thread(&token).await;
+    let gate = app.provider.create_gate.lock().await;
+    app.message(&token, a, "m-1", "hi").await;
+    app.wait_state(a, "waking").await;
+    sqlx::query("UPDATE threads SET state = 'cold' WHERE id = $1")
+        .bind(a)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    tokio::time::timeout(Duration::from_secs(3), app.core.tick())
+        .await
+        .expect("the tick waits for no wake")
+        .unwrap();
+    app.wait_state(b, "failed").await;
+    drop(gate);
+}
+
+#[tokio::test]
+async fn after_a_restart_daemons_get_the_full_interval_to_reconnect() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, w) = app.running_daemon(&token, thread).await;
+    let input = app
+        .core
+        .store
+        .thread(thread)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_input_seq;
+    let turn = Uuid::new_v4();
+    d.event(turn_started(1, turn, &[input])).await.unwrap();
+    let boot_id = app
+        .core
+        .store
+        .thread(thread)
+        .await
+        .unwrap()
+        .unwrap()
+        .daemon_boot_id
+        .unwrap();
+    drop(d);
+
+    // The control plane is down for an hour: everything it last recorded
+    // is old.
+    sqlx::query("UPDATE sandboxes SET last_seen_at = now() - interval '1 hour' WHERE thread_id = $1")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE threads SET state_since = now() - interval '2 hours',
+           turn_started_at = now() - interval '30 minutes',
+           last_daemon_output_at = now() - interval '1 hour' WHERE id = $1",
+    )
+    .bind(thread)
+    .execute(&app.db.pool)
+    .await
+    .unwrap();
+    let app = app.restart().await;
+
+    // The first tick of the new process neither loses the daemon nor
+    // aborts the silent turn.
+    app.core.tick().await.unwrap();
+    let t = app.core.store.thread(thread).await.unwrap().unwrap();
+    assert_eq!(t.state, "active");
+    assert_eq!(t.open_turn_id, Some(turn));
+    assert!(t.pending_abort.is_none());
+
+    // The daemon reconnects with its session token and carries on.
+    let mut d = DaemonConn::connect(&app, Some(w.session_token.expose()))
+        .await
+        .expect("session token accepted after the restart");
+    let welcome = d.hello(hello(boot_id, input, 2, Some(turn))).await;
+    assert_eq!(welcome.closed_turn_id, None);
+    assert!(welcome.abort.is_none());
+    d.send(&DaemonToControl::Status(status(Some(turn), input))).await;
+    app.core.tick().await.unwrap();
+    assert_eq!(app.state(thread).await, "active");
 }
 
 #[tokio::test]

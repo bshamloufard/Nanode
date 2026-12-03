@@ -204,6 +204,239 @@ async fn http_api_basics() {
 }
 
 #[tokio::test]
+async fn a_repository_needs_an_installation_linked_to_the_user() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, owner) = app.user();
+    let (_, other) = app.user();
+    // A's organisation has the App installed, and A has linked it.
+    app.github.install("a-org/private", Some(7));
+    app.link(&owner, 7).await;
+    let create = |token: &str, repo: &str| {
+        let (o, n) = repo.split_once('/').unwrap();
+        let body = json!({ "id": Uuid::new_v4(), "repo": { "provider": "github", "owner": o, "name": n } });
+        let token = token.to_owned();
+        let app = &app;
+        async move { app.post(&token, "/v1/threads", body).await }
+    };
+    let (code, body) = create(&owner, "a-org/private").await;
+    assert_eq!(code, 201, "{body}");
+    // B, any other user, is refused A's repository.
+    let (code, body) = create(&other, "a-org/private").await;
+    assert_eq!(
+        (code, body["error"]["code"].as_str()),
+        (400, Some("repo_not_accessible")),
+        "{body}"
+    );
+    // Installed but linked to nobody; not installed at all.
+    let (code, body) = create(&other, "b-org/web").await;
+    assert_eq!(body["error"]["code"], "repo_not_accessible", "{code} {body}");
+    app.github.install("c-org/web", None);
+    let (code, body) = create(&owner, "c-org/web").await;
+    assert_eq!(body["error"]["code"], "repo_not_accessible", "{code} {body}");
+    // B links an installation of their own: still not A's.
+    app.link(&other, 8).await;
+    let (code, body) = create(&other, "a-org/private").await;
+    assert_eq!(body["error"]["code"], "repo_not_accessible", "{code} {body}");
+}
+
+#[tokio::test]
+async fn marking_a_deleting_thread_read_answers_thread_deleting() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    sqlx::query("UPDATE threads SET state = 'deleting' WHERE id = $1")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    let r = app
+        .http
+        .put(app.url(&format!("/v1/threads/{thread}/read")))
+        .bearer_auth(&token)
+        .json(&json!({ "seq": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+        "thread_deleting"
+    );
+}
+
+#[tokio::test]
+async fn a_new_thread_with_a_used_client_msg_id_is_refused() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let message = json!({ "client_msg_id": "c-1", "text": "first" });
+    let (status, body) = app
+        .post(
+            &token,
+            "/v1/threads",
+            json!({ "id": Uuid::new_v4(), "message": message }),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let second = Uuid::new_v4();
+    let (status, body) = app
+        .post(&token, "/v1/threads", json!({ "id": second, "message": message }))
+        .await;
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (400, Some("invalid_request")),
+        "{body}"
+    );
+    let (status, _) = app.get(&token, &format!("/v1/threads/{second}")).await;
+    assert_eq!(status, 404, "no empty thread is left behind");
+}
+
+#[tokio::test]
+async fn negative_numbers_are_out_of_range_not_malformed() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    // A negative page size is clamped like a too large one.
+    let (status, page) = app
+        .get(&token, &format!("/v1/threads/{thread}/events?limit=-5"))
+        .await;
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(page["events"].as_array().map(Vec::len), Some(1));
+    for patch in [
+        json!({ "max_turn_secs": -1 }),
+        json!({ "max_active_threads": -1 }),
+        json!({ "max_active_threads": 1u64 << 40 }),
+        json!({ "idle_to_warm_secs": -600 }),
+    ] {
+        let r = app
+            .http
+            .patch(app.url("/v1/me/settings"))
+            .bearer_auth(&token)
+            .json(&patch)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "{patch}");
+        assert_eq!(
+            r.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+            "setting_out_of_range",
+            "{patch}"
+        );
+    }
+    // Not a number at all is still malformed.
+    let r = app
+        .http
+        .patch(app.url("/v1/me/settings"))
+        .bearer_auth(&token)
+        .json(&json!({ "max_turn_secs": "long" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+        "invalid_request"
+    );
+}
+
+#[tokio::test]
+async fn a_settings_patch_keeps_following_the_server_default_model() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (user, token) = app.user();
+    let r = app
+        .http
+        .patch(app.url("/v1/me/settings"))
+        .bearer_auth(&token)
+        .json(&json!({ "max_turn_secs": 600 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT default_model FROM user_settings WHERE user_id = $1")
+            .bind(user)
+            .fetch_one(&app.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, None, "a patch that names no model stores none");
+    let model = app.core.config.anthropic.allowed_models[0].clone();
+    let r = app
+        .http
+        .patch(app.url("/v1/me/settings"))
+        .bearer_auth(&token)
+        .json(&json!({ "default_model": model }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT default_model FROM user_settings WHERE user_id = $1")
+            .bind(user)
+            .fetch_one(&app.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, Some(model));
+}
+
+#[tokio::test]
+async fn deleting_a_user_removes_their_rows_and_keeps_their_spend() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let user = app.user_of(&token).await;
+    let thread = app.thread(&token).await;
+    app.message(&token, thread, "c-1", "hello").await;
+    app.link(&token, 42).await;
+    let pool = &app.db.pool;
+    for sql in [
+        "INSERT INTO devices (user_id, device_id) VALUES ($1, gen_random_uuid())",
+        "INSERT INTO user_secrets (user_id, name, ciphertext, nonce, key_version)
+         VALUES ($1, 'gh', '\\x00', '\\x00', 1)",
+        "INSERT INTO usage_ledger (user_id, kind, cost_usd_micros) VALUES ($1, 'model', 5)",
+    ] {
+        sqlx::query(sql).bind(user).execute(pool).await.unwrap();
+    }
+    // A row for a user who does not exist is refused.
+    let orphan = sqlx::query("INSERT INTO devices (user_id, device_id) VALUES ($1, gen_random_uuid())")
+        .bind(Uuid::new_v4())
+        .execute(pool)
+        .await;
+    assert!(orphan.is_err(), "a device of no user was stored");
+
+    sqlx::query("DELETE FROM auth.users WHERE id = $1")
+        .bind(user)
+        .execute(pool)
+        .await
+        .unwrap();
+    for table in [
+        "events",
+        "client_messages",
+        "devices",
+        "user_secrets",
+        "github_installations",
+        "usage_ledger",
+    ] {
+        let left: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM {table} WHERE user_id = $1"
+        )))
+        .bind(user)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(left, 0, "{table} kept rows of a deleted user");
+    }
+    let kept: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM usage_ledger WHERE user_id IS NULL AND cost_usd_micros = 5")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, 1, "spend is kept");
+}
+
+#[tokio::test]
 async fn messages_are_idempotent_by_client_msg_id() {
     let db = need_db!();
     let app = TestApp::start(db).await;
@@ -352,6 +585,68 @@ async fn subscribing_during_appends_misses_nothing() {
     assert_eq!(messages, total as usize);
 }
 
+/// A thread the hub has forgotten: `caught_up` waits until a commit already
+/// in the database has been published.
+#[tokio::test]
+async fn caught_up_waits_for_a_commit_not_yet_published() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    // Nobody watches the thread, so the hub forgets it.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (release, gate) = tokio::sync::oneshot::channel::<()>();
+    let core = app.core.clone();
+    let commit = tokio::spawn(async move {
+        core.commit_events(thread, move |store| async move {
+            let notice = EventData::Notice(Notice {
+                level: NoticeLevel::Info,
+                code: "extension_notify".into(),
+                message: "n".to_owned(),
+            });
+            let committed = store
+                .append_control(thread, &[NewEvent::control(None, &notice).unwrap()])
+                .await?;
+            // In the database, not yet published.
+            let _ = gate.await;
+            Ok(committed)
+        })
+        .await
+        .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut c = ClientConn::open(&app, &token).await;
+    c.send(&ClientOp::Subscribe(Subscribe {
+        thread_id: thread,
+        after_seq: Some(0),
+    }))
+    .await;
+    let early = tokio::time::timeout(Duration::from_millis(400), async {
+        loop {
+            if let ServerMsg::CaughtUp(cu) = c.recv_skip_patches().await {
+                return cu.seq;
+            }
+        }
+    })
+    .await;
+    assert!(
+        early.is_err(),
+        "caught_up at {early:?} before the commit was published"
+    );
+    release.send(()).unwrap();
+    let last = commit.await.unwrap().events[0].seq;
+    let mut seen = Vec::new();
+    let caught_up = loop {
+        match c.recv_skip_patches().await {
+            ServerMsg::Event(e) => seen.push(e.event.seq),
+            ServerMsg::CaughtUp(cu) => break cu.seq,
+            _ => {}
+        }
+    };
+    assert_eq!(caught_up, last);
+    assert_eq!(seen, (1..=last).collect::<Vec<_>>());
+}
+
 #[tokio::test]
 async fn more_than_2000_missing_events_get_resync() {
     let db = need_db!();
@@ -497,6 +792,38 @@ async fn deltas_are_gated_and_caught_up_carries_the_text() {
     if let Ok(Read::Msg(ServerMsg::Delta(x))) = more {
         panic!("delta after item.completed: {x:?}");
     }
+}
+
+#[tokio::test]
+async fn a_client_that_falls_behind_is_closed_with_4408() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| t.client_queue = 8).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let mut c = ClientConn::open(&app, &token).await;
+    c.send(&ClientOp::Subscribe(Subscribe {
+        thread_id: thread,
+        after_seq: None,
+    }))
+    .await;
+    assert!(matches!(c.recv_skip_patches().await, ServerMsg::Baseline(_)));
+    assert!(matches!(c.recv_skip_patches().await, ServerMsg::CaughtUp(_)));
+    // Far more events in one publish than the socket may have queued.
+    let notice = EventData::Notice(Notice {
+        level: NoticeLevel::Info,
+        code: "extension_notify".into(),
+        message: "n".to_owned(),
+    });
+    let events: Vec<NewEvent> = (0..200)
+        .map(|_| NewEvent::control(None, &notice).unwrap())
+        .collect();
+    app.core
+        .commit_events(thread, move |store| async move {
+            store.append_control(thread, &events).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(c.closed().await, close::TOO_SLOW);
 }
 
 #[tokio::test]

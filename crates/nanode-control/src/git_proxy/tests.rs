@@ -26,10 +26,13 @@ use super::pktline::pkt;
 use super::{GitProxyState, router};
 use crate::config::Config;
 use crate::model_proxy::test_support::{MemBackend, client, serve};
-use crate::seams::{GitHubApi, GitHubError, NewPullRequest, PullRequest, RepoName};
+use crate::seams::{GitHubApi, GitHubError, InstallationToken, NewPullRequest, PullRequest, RepoName};
 use crate::tokens::{TokenKind, TokenSigner};
 
 const ZERO: &str = "0000000000000000000000000000000000000000";
+
+/// The installation the fake GitHub reports for every repository.
+const INSTALLATION: u64 = 41;
 
 /// A request the stand-in for GitHub received.
 #[derive(Debug, Clone)]
@@ -48,8 +51,8 @@ struct FakeGitHub {
 
 #[async_trait]
 impl GitHubApi for FakeGitHub {
-    async fn accessible(&self, _repo: &RepoName) -> Result<bool, GitHubError> {
-        Ok(true)
+    async fn installation(&self, _repo: &RepoName) -> Result<Option<u64>, GitHubError> {
+        Ok(Some(INSTALLATION))
     }
 
     async fn default_branch(&self, _repo: &RepoName) -> Result<String, GitHubError> {
@@ -59,11 +62,14 @@ impl GitHubApi for FakeGitHub {
         Ok(self.branch.lock().unwrap().clone())
     }
 
-    async fn git_token(&self, _repo: &RepoName) -> Result<String, GitHubError> {
+    async fn git_token(&self, _repo: &RepoName) -> Result<InstallationToken, GitHubError> {
         if self.fail.load(Ordering::SeqCst) {
             return Err(GitHubError::Upstream { status: Some(500) });
         }
-        Ok(self.token.clone())
+        Ok(InstallationToken {
+            token: self.token.clone(),
+            installation_id: INSTALLATION,
+        })
     }
 
     async fn open_pull_request(
@@ -392,12 +398,17 @@ impl Harness {
             .count()
     }
 
-    fn approve(&self, git_ref: &str, sha: &str) {
-        self.backend.approvals.lock().unwrap().push((
-            "acme/web".to_owned(),
-            git_ref.to_owned(),
-            sha.to_owned(),
-        ));
+    fn approve(&self, git_ref: &str, old_sha: &str, new_sha: &str) {
+        self.backend
+            .approvals
+            .lock()
+            .unwrap()
+            .push(crate::model_proxy::test_support::MemApproval {
+                repo: "acme/web".to_owned(),
+                git_ref: git_ref.to_owned(),
+                old_sha: old_sha.to_owned(),
+                new_sha: new_sha.to_owned(),
+            });
     }
 
     async fn push_raw(&self, body: Vec<u8>, gzip: bool) -> reqwest::Response {
@@ -538,17 +549,90 @@ async fn pushing_the_default_branch_needs_a_matching_approval() {
     assert_eq!(h.receive_posts(), 0, "a refused push reached GitHub");
 
     // An approval for another commit does not count.
-    h.approve("refs/heads/main", &before);
+    h.approve("refs/heads/main", &before, &before);
+    let out = h.git(&work, &["push", "origin", "HEAD:main"]).await;
+    assert!(!out.status.success());
+    assert!(text(&out).contains("approval_required"));
+    assert_eq!(h.receive_posts(), 0);
+
+    // Nor one for the same commit from another starting point.
+    h.approve("refs/heads/main", ZERO, &sha);
     let out = h.git(&work, &["push", "origin", "HEAD:main"]).await;
     assert!(!out.status.success());
     assert!(text(&out).contains("approval_required"));
     assert_eq!(h.receive_posts(), 0);
 
     // The matching one does.
-    h.approve("refs/heads/main", &sha);
+    h.approve("refs/heads/main", &before, &sha);
     let out = h.git(&work, &["push", "origin", "HEAD:main"]).await;
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(h.upstream_ref("refs/heads/main").await.unwrap(), sha);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approval_authorises_one_push() {
+    let h = Harness::new().await;
+    let work = h.clone_work("work").await;
+    let before = h.upstream_ref("refs/heads/main").await.unwrap();
+    let sha = h.commit(&work, "change.txt", "change\n").await;
+    h.approve("refs/heads/main", &before, &sha);
+    let out = h.git(&work, &["push", "origin", "HEAD:main"]).await;
+    assert!(out.status.success(), "{}", text(&out));
+
+    // Put main back, then replay the same update: the approval is used.
+    h.git_ok(
+        h.dir.path(),
+        &[
+            "--git-dir",
+            h.bare().to_str().unwrap(),
+            "update-ref",
+            "refs/heads/main",
+            &before,
+        ],
+    )
+    .await;
+    let posts = h.receive_posts();
+    let body = push_body(&[(&before, &sha, "refs/heads/main")], "report-status");
+    let r = h.push_raw(body, false).await;
+    assert_eq!(r.status(), 200);
+    let report = String::from_utf8_lossy(&r.bytes().await.unwrap()).into_owned();
+    assert!(
+        report.contains("ng refs/heads/main approval_required"),
+        "{report}"
+    );
+    assert_eq!(h.receive_posts(), posts);
+    assert_eq!(h.upstream_ref("refs/heads/main").await.unwrap(), before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_branches_can_be_pushed() {
+    let h = Harness::new().await;
+    let work = h.clone_work("work").await;
+    h.git_ok(&work, &["tag", "v1"]).await;
+    let out = h.git(&work, &["push", "origin", "refs/tags/v1"]).await;
+    assert!(!out.status.success());
+    assert!(text(&out).contains("ref_not_allowed"), "{}", text(&out));
+    assert_eq!(h.upstream_ref("refs/tags/v1").await, None);
+
+    // One such ref refuses the whole push, branches with it.
+    let out = h
+        .git(
+            &work,
+            &["push", "origin", "HEAD:refs/heads/side", "HEAD:refs/notes/x"],
+        )
+        .await;
+    assert!(!out.status.success());
+    assert!(text(&out).contains("ref_not_allowed"), "{}", text(&out));
+    assert_eq!(h.upstream_ref("refs/heads/side").await, None);
+    assert_eq!(h.receive_posts(), 0);
+
+    // Without report-status the answer is a 403.
+    let head = h.upstream_ref("refs/heads/main").await.unwrap();
+    let r = h
+        .push_raw(push_body(&[(ZERO, &head, "refs/tags/v2")], ""), false)
+        .await;
+    assert_eq!(r.status(), 403);
+    assert_eq!(error_code(r).await, "ref_not_allowed");
 }
 
 /// Bytes that do not compress, so that the pack is as large as the file.
@@ -705,6 +789,39 @@ async fn only_the_threads_repository_is_reachable() {
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
 
     assert_eq!(h.seen().len(), before, "a refused request reached GitHub");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repository_whose_installation_is_not_the_users_is_refused() {
+    let h = Harness::new().await;
+    let work = h.clone_work("work").await;
+    let before = h.seen().len();
+    // The link is removed after the thread was made: every route stops.
+    h.backend.linked.lock().unwrap().clear();
+    for (method, path) in [
+        ("GET", "acme/web.git/info/refs?service=git-upload-pack"),
+        ("GET", "acme/web.git/info/refs?service=git-receive-pack"),
+        ("POST", "acme/web.git/git-upload-pack"),
+        ("POST", "acme/web.git/git-receive-pack"),
+    ] {
+        let req = if method == "GET" {
+            client().get(h.url(path))
+        } else {
+            client().post(h.url(path)).body("0000")
+        };
+        let r = req.header("authorization", h.basic()).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        assert_eq!(error_code(r).await, "repo_not_accessible", "{method} {path}");
+    }
+    h.commit(&work, "change.txt", "change\n").await;
+    let out = h.git(&work, &["push", "origin", "HEAD:refs/heads/side"]).await;
+    assert!(!out.status.success());
+    assert_eq!(h.seen().len(), before, "a refused request reached GitHub");
+    // Another installation linked to the user does not help.
+    h.backend.linked.lock().unwrap().push(INSTALLATION + 1);
+    let out = h.git(&work, &["fetch", "origin"]).await;
+    assert!(!out.status.success());
+    assert_eq!(h.seen().len(), before);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

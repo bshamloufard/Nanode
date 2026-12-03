@@ -94,8 +94,9 @@ const APPEND_UPDATE: &str = "UPDATE threads SET
                           WHEN $6 = 'turn.completed' THEN NULL ELSE open_turn_id END,
       turn_started_at = CASE WHEN $6 = 'turn.started' THEN now()
                              WHEN $6 = 'turn.completed' THEN NULL ELSE turn_started_at END,
-      abort_requested_at = CASE WHEN $6 = 'turn.completed' THEN NULL ELSE abort_requested_at END,
-      pending_abort = CASE WHEN $6 = 'turn.completed' THEN NULL ELSE pending_abort END
+      abort_requested_at = CASE WHEN $6 IN ('turn.started', 'turn.completed') THEN NULL
+                                ELSE abort_requested_at END,
+      pending_abort = CASE WHEN $6 IN ('turn.started', 'turn.completed') THEN NULL ELSE pending_abort END
     WHERE id = $1 AND ($4::uuid IS NULL OR (daemon_boot_id = $4 AND acked_event_n = $5 - 1))
     RETURNING ";
 
@@ -224,9 +225,24 @@ impl Store {
         }
         match append(&mut tx, thread_id, &event).await? {
             Some((stored, thread)) => {
-                tx.commit().await?;
                 let mut committed = Committed::none();
                 committed.push(stored, thread);
+                // A turn's pending approvals end with it, in the same
+                // transaction, so a resend never finds the turn closed and
+                // its approvals still open.
+                if event.event_type == "turn.completed"
+                    && let Some(turn) = event.turn_id
+                {
+                    super::approvals::cancel_turn(
+                        &mut tx,
+                        thread_id,
+                        turn,
+                        &nanode_proto::common::ResolvedBy::Daemon,
+                        &mut committed,
+                    )
+                    .await?;
+                }
+                tx.commit().await?;
                 Ok(DaemonAppend::Appended(committed))
             }
             None => {
@@ -236,6 +252,25 @@ impl Store {
                 ))
             }
         }
+    }
+
+    /// Which of the inputs `seqs` already have an outcome in the log: an
+    /// `input.consumed` naming them, or an `input.cancelled` or
+    /// `turn.started` listing them.
+    pub async fn inputs_with_outcome(&self, thread_id: Uuid, seqs: &[i64]) -> StoreResult<Vec<i64>> {
+        Ok(sqlx::query_scalar(
+            "SELECT s FROM unnest($2::bigint[]) AS s
+             WHERE EXISTS (
+               SELECT 1 FROM events e
+               WHERE e.thread_id = $1 AND e.seq > s
+                 AND ((e.type = 'input.consumed' AND e.data->>'input_seq' = s::text)
+                   OR (e.type IN ('input.cancelled', 'turn.started')
+                       AND e.data->'input_seqs' @> jsonb_build_array(s))))",
+        )
+        .bind(thread_id)
+        .bind(seqs)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     /// The `seq` a daemon event became, if it was appended.

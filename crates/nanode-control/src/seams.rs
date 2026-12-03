@@ -122,16 +122,31 @@ pub trait ProxyBackend: Send + Sync {
     /// Write one model call to the ledger and the thread's totals.
     async fn record_model_call(&self, call: ModelCall) -> Result<(), GateError>;
 
-    /// Whether the thread holds an approved `push_default_branch` approval
-    /// whose details are exactly this repository (`owner/name`), ref and
-    /// new commit.
-    async fn push_approved(
-        &self,
-        thread_id: Uuid,
-        repo: &str,
-        git_ref: &str,
-        new_sha: &str,
-    ) -> Result<bool, GateError>;
+    /// Whether `installation_id` is linked to the user in
+    /// `github_installations`. A repository may be used only when the
+    /// installation GitHub reports for it is linked to the thread's user
+    /// (data-model.md); that the App is installed on it is not enough.
+    async fn installation_linked(&self, user_id: Uuid, installation_id: u64) -> Result<bool, GateError>;
+
+    /// Use an approved, unused `push_default_branch` approval of the thread
+    /// whose details are exactly this update's repository (`owner/name`),
+    /// ref, old commit and new commit: mark it used, in the same statement
+    /// that finds it, and return true. An approval authorises one push
+    /// (daemon-protocol.md, Git).
+    async fn push_approved(&self, thread_id: Uuid, update: &RefUpdate<'_>) -> Result<bool, GateError>;
+}
+
+/// One ref update of a push, as the push states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefUpdate<'a> {
+    /// `owner/name`.
+    pub repo: &'a str,
+    /// The full ref, `refs/heads/<branch>`.
+    pub git_ref: &'a str,
+    /// The commit the branch is at now; forty zeros when it is created.
+    pub old_sha: &'a str,
+    /// The commit the push sets it to.
+    pub new_sha: &'a str,
 }
 
 /// Counts model calls in flight per thread, so that closing a turn can wait
@@ -267,19 +282,40 @@ pub enum GitHubError {
     NotConfigured,
 }
 
+/// An installation token and the installation it was minted for.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InstallationToken {
+    /// The token. A credential: never logged, never sent to a sandbox.
+    pub token: String,
+    /// The App installation that covers the repository.
+    pub installation_id: u64,
+}
+
+impl std::fmt::Debug for InstallationToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InstallationToken")
+            .field("installation_id", &self.installation_id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What the control plane needs from GitHub. Tokens it returns never leave
 /// the control plane.
 #[async_trait]
 pub trait GitHubApi: Send + Sync {
-    /// Whether Nanode's App can reach the repository.
-    async fn accessible(&self, repo: &RepoName) -> Result<bool, GitHubError>;
+    /// The id of the App installation GitHub reports for the repository;
+    /// `None` when the App is not installed on it or it does not exist.
+    /// Whose installation that is, is for the caller to check
+    /// ([`ProxyBackend::installation_linked`]).
+    async fn installation(&self, repo: &RepoName) -> Result<Option<u64>, GitHubError>;
 
     /// The repository's default branch.
     async fn default_branch(&self, repo: &RepoName) -> Result<String, GitHubError>;
 
     /// An installation token scoped to this one repository, for git over
-    /// HTTP. A credential: never logged, never sent to a sandbox.
-    async fn git_token(&self, repo: &RepoName) -> Result<String, GitHubError>;
+    /// HTTP, with the installation it was minted for, so that the caller
+    /// can check that installation is linked to the thread's user.
+    async fn git_token(&self, repo: &RepoName) -> Result<InstallationToken, GitHubError>;
 
     /// Open a pull request, or return the open one for the same head and
     /// base.

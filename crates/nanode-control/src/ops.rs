@@ -98,14 +98,36 @@ pub async fn abort(core: &Core, user_id: Uuid, thread_id: Uuid) -> ApiResult<()>
     Ok(())
 }
 
-/// Ask the daemon to stop the open turn with `reason`.
+/// Ask the daemon to stop the turn that was open in `thread` with `reason`.
+/// Under the thread's lock: if that turn has closed since `thread` was
+/// read, nothing is done, so a late abort never reaches a later turn. The
+/// abort clock (`abort_requested_at`) starts only when the abort reaches a
+/// connected daemon; otherwise it starts when a `welcome` carries it.
 pub async fn send_abort(core: &Core, thread: &ThreadRow, reason: AbortReason) -> ApiResult<()> {
-    let abort = Abort {
-        reason,
-        through_input_seq: thread.last_input_seq,
+    let Some(turn) = thread.open_turn_id else {
+        return Ok(());
     };
-    core.store.set_pending_abort(thread.id, &abort).await?;
-    core.hub.to_daemon(thread.id, DaemonCmd::Abort(abort));
+    let (thread_id, hub) = (thread.id, core.hub.clone());
+    core.commit(thread_id, move |store| async move {
+        let Some(now) = store.thread(thread_id).await? else {
+            return Ok(((), Default::default()));
+        };
+        if now.open_turn_id != Some(turn) {
+            return Ok(((), Default::default()));
+        }
+        let abort = Abort {
+            reason,
+            through_input_seq: now.last_input_seq,
+        };
+        // The daemon's turn.completed waits for this lock, so the row is
+        // written before the turn can close.
+        let delivered = hub.to_daemon(thread_id, DaemonCmd::Abort(abort.clone()));
+        store
+            .set_pending_abort(thread_id, turn, &abort, delivered)
+            .await?;
+        Ok(((), Default::default()))
+    })
+    .await?;
     Ok(())
 }
 

@@ -79,10 +79,14 @@ impl Bucket {
         }
     }
 
-    fn take(&mut self) -> bool {
+    fn refill(&mut self) {
         let now = Instant::now();
         self.level = (self.level + now.duration_since(self.at).as_secs_f64() * self.rate).min(self.capacity);
         self.at = now;
+    }
+
+    fn take(&mut self) -> bool {
+        self.refill();
         if self.level >= 1.0 {
             self.level -= 1.0;
             true
@@ -90,7 +94,18 @@ impl Bucket {
             false
         }
     }
+
+    /// Spend `amount` already used; false once the bucket is overdrawn.
+    fn spend(&mut self, amount: f64) -> bool {
+        self.refill();
+        self.level -= amount;
+        self.level >= 0.0
+    }
 }
+
+/// The least a delta counts against the byte quota, so that tiny deltas
+/// cannot come in unbounded numbers.
+pub const DELTA_MIN_BYTES: usize = 256;
 
 /// Why the connection ends: a close code and a reason for the log.
 #[derive(Debug)]
@@ -132,11 +147,13 @@ async fn admit(core: &Core, token: Option<Secret>) -> Result<(Claims, ThreadRow)
     if thread.user_id != claims.user_id {
         return Err(Close(close::UNAUTHORIZED, "token invalid"));
     }
-    if !thread.state().admits_daemon() {
-        return Err(Close(close::NOT_RUNNING, "thread not running"));
-    }
+    // The generation first: an old daemon must hear 4410 and stop, where
+    // 4403 would have it retry.
     if claims.generation != thread.generation {
         return Err(Close(close::STALE_GENERATION, "stale generation"));
+    }
+    if !thread.state().admits_daemon() {
+        return Err(Close(close::NOT_RUNNING, "thread not running"));
     }
     match claims.kind {
         TokenKind::Boot => {
@@ -211,6 +228,7 @@ async fn run(core: Core, mut socket: WebSocket, token: Option<Secret>) {
             core.tunables.request_rate,
             core.tunables.rate_window,
         ))),
+        delta_bytes: Bucket::new(core.tunables.delta_byte_rate, core.tunables.rate_window),
         last_seen_write: None,
         last_activity: None,
         last_mark: None,
@@ -269,6 +287,7 @@ struct Session {
     welcome_abort: bool,
     events: Bucket,
     requests: Arc<Mutex<Bucket>>,
+    delta_bytes: Bucket,
     last_seen_write: Option<Instant>,
     last_activity: Option<chrono::DateTime<Utc>>,
     last_mark: Option<i64>,
@@ -446,6 +465,10 @@ impl Session {
             _ => None,
         };
         self.welcome_abort = abort.is_some();
+        if abort.is_some() {
+            // The abort clock runs from delivery, not from the request.
+            core.store.abort_delivered(thread_id).await?;
+        }
         let now = Utc::now();
         let (session_token, session) =
             core.signer
@@ -575,13 +598,17 @@ impl Session {
             DaemonToControl::Hello(_) => Err(Close(close::PROTOCOL_VIOLATION, "second hello")),
             DaemonToControl::Event(event) => self.on_event(sink, event).await,
             DaemonToControl::Delta(delta) => {
-                self.core.hub.delta(
+                let walked = self.core.hub.delta(
                     self.thread_id,
                     &delta.item_id,
                     &delta.kind,
                     delta.offset,
                     &delta.text,
                 );
+                let cost = text.len().max(DELTA_MIN_BYTES) + walked;
+                if !self.delta_bytes.spend(cost as f64) {
+                    return Err(Close(close::RATE_LIMITED, "over the delta byte rate"));
+                }
                 self.touch_activity().await
             }
             DaemonToControl::Status(status) => self.on_status(status).await,
@@ -694,12 +721,18 @@ impl Session {
                 tracing::warn!(%thread_id, %turn, "model calls still in flight at turn end");
             }
         }
-        let boot_id = self.boot_id;
+        let (boot_id, generation) = (self.boot_id, self.generation);
         let outcome = core
             .commit(thread_id, move |store| async move {
                 let Some(thread) = store.thread(thread_id).await? else {
                     return Ok((Verdict::Gone, Committed::none()));
                 };
+                // Under the lock: a connection whose generation was replaced
+                // (or whose thread stopped) speaks for nothing any more,
+                // even before it has handled its close.
+                if thread.generation != generation || !thread.state().admits_daemon() {
+                    return Ok((Verdict::Stale, Committed::none()));
+                }
                 let open = thread.open_turn_id;
                 let in_log = match turn_id {
                     Some(t) if open != Some(t) => store.turn_in_log(thread_id, t).await?,
@@ -707,31 +740,45 @@ impl Session {
                 };
                 let verdict = check_daemon_event(&event.event_type, turn_id, open, |_| in_log);
                 let mut event = event;
-                let closed = match verdict {
+                let mut closed = match verdict {
                     DaemonEventVerdict::Reject => return Ok((Verdict::Reject, Committed::none())),
                     DaemonEventVerdict::Drop => true,
                     DaemonEventVerdict::Append => false,
                 };
-                if !closed && let (EventData::TurnCompleted(mut done), Some(turn)) = (data, turn_id) {
-                    done.usage = Some(store.turn_usage(thread_id, turn).await?.to_turn_usage());
-                    let (_, value) = EventData::TurnCompleted(done)
-                        .to_parts()
-                        .map_err(|e| StoreError::Corrupt(e.to_string()))?;
-                    event.data = value;
+                if !closed {
+                    match data {
+                        EventData::TurnCompleted(mut done) => {
+                            if let Some(turn) = turn_id {
+                                done.usage = Some(store.turn_usage(thread_id, turn).await?.to_turn_usage());
+                                event.data = to_value(EventData::TurnCompleted(done))?;
+                            }
+                        }
+                        // An input keeps its first outcome; a repeat is
+                        // acknowledged and dropped (events.md, guarantee 12).
+                        EventData::InputConsumed(c) => {
+                            closed = !store
+                                .inputs_with_outcome(thread_id, &[c.input_seq])
+                                .await?
+                                .is_empty();
+                        }
+                        EventData::InputCancelled(mut c) => {
+                            let done = store.inputs_with_outcome(thread_id, &c.input_seqs).await?;
+                            if !done.is_empty() {
+                                c.input_seqs.retain(|s| !done.contains(s));
+                                closed = c.input_seqs.is_empty();
+                                event.data = to_value(EventData::InputCancelled(c))?;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 let appended = store
                     .append_daemon(thread_id, NewEvent::daemon(boot_id, event), closed)
                     .await?;
                 match appended {
-                    DaemonAppend::Appended(mut committed) => {
-                        let seq = committed.events.last().map(|e| e.seq);
-                        if completes && let Some(turn) = turn_id {
-                            let more = store.cancel_turn_approvals(thread_id, turn).await?;
-                            committed.events.extend(more.events);
-                            if more.thread.is_some() {
-                                committed.thread = more.thread;
-                            }
-                        }
+                    DaemonAppend::Appended(committed) => {
+                        // The event itself; approvals it cancelled follow it.
+                        let seq = committed.events.first().map(|e| e.seq);
                         Ok((Verdict::Ack(seq), committed))
                     }
                     DaemonAppend::Resent(seq) => Ok((Verdict::Ack(seq), Committed::none())),
@@ -746,6 +793,7 @@ impl Session {
             }
             Verdict::Reject => Err(Close(close::PROTOCOL_VIOLATION, "event not allowed")),
             Verdict::Gone => Err(Close(close::NOT_RUNNING, "no such thread")),
+            Verdict::Stale => Err(Close(close::STALE_GENERATION, "stale generation")),
         }
     }
 
@@ -775,11 +823,20 @@ impl Session {
     }
 }
 
+/// An event's `data` as stored.
+fn to_value(data: EventData) -> StoreResult<Value> {
+    data.to_parts()
+        .map(|(_, value)| value)
+        .map_err(|e| StoreError::Corrupt(e.to_string()))
+}
+
 /// What a committed daemon event comes to.
 enum Verdict {
     Ack(Option<i64>),
     Reject,
     Gone,
+    /// The connection's generation is no longer the thread's.
+    Stale,
 }
 
 /// Daemon requests in progress, by thread and key, so a resend that
@@ -848,6 +905,16 @@ fn stored_to_response(id: u64, stored: StoredResponse) -> Response {
 
 fn internal(id: u64) -> Response {
     Response::failure(id, ErrorInfo::new(ErrorCode::Internal, "Try again."))
+}
+
+/// Whether `details` are `{repo, ref, old_sha, new_sha}` for a branch, with
+/// both commits written as hex.
+fn push_details_valid(details: &serde_json::Map<String, Value>) -> bool {
+    let Ok(d) = PushDefaultBranchDetails::from_details(details) else {
+        return false;
+    };
+    let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+    d.repo.contains('/') && d.git_ref.starts_with("refs/heads/") && hex(&d.old_sha) && hex(&d.new_sha)
 }
 
 impl RequestCtx {
@@ -968,6 +1035,38 @@ impl RequestCtx {
             owner: repo.owner.clone(),
             name: repo.name.clone(),
         };
+        // Checked again on every use, so a link removed after the thread was
+        // made stops working (data-model.md, github_installations).
+        let linked = match self.core.github.installation(&name).await {
+            Ok(Some(installation)) => {
+                self.core
+                    .store
+                    .installation_linked(self.user_id, installation)
+                    .await?
+            }
+            Ok(None) | Err(GitHubError::NotAccessible) => false,
+            Err(e) => {
+                tracing::warn!(thread_id = %self.thread_id, error = %e, "pr.open: installation lookup failed");
+                return self
+                    .refuse(
+                        key,
+                        METHOD,
+                        ErrorCode::GithubError,
+                        "GitHub did not answer as expected.",
+                    )
+                    .await;
+            }
+        };
+        if !linked {
+            return self
+                .refuse(
+                    key,
+                    METHOD,
+                    ErrorCode::RepoNotAccessible,
+                    "The repository is not in any of the user's GitHub App installations.",
+                )
+                .await;
+        }
         let pr = NewPullRequest {
             head: p.head,
             base: p.base,
@@ -1011,14 +1110,26 @@ impl RequestCtx {
         a: nanode_proto::daemon::ArtifactLink,
     ) -> StoreResult<StoredResponse> {
         const METHOD: &str = "artifact.link";
-        let url_ok = url::Url::parse(&a.url).is_ok_and(|u| matches!(u.scheme(), "https" | "http"));
+        // Only pr.open makes pull_request artifacts: a linked one could
+        // point anywhere while the app shows it as the thread's PR.
+        if a.kind == ArtifactKind::PullRequest {
+            return self
+                .refuse(
+                    key,
+                    METHOD,
+                    ErrorCode::InvalidRequest,
+                    "pull_request artifacts come from pr.open.",
+                )
+                .await;
+        }
+        let url_ok = url::Url::parse(&a.url).is_ok_and(|u| u.scheme() == "https" && u.host().is_some());
         if !url_ok || a.title.is_empty() {
             return self
                 .refuse(
                     key,
                     METHOD,
                     ErrorCode::InvalidRequest,
-                    "An http(s) url and a title are required.",
+                    "An https url and a title are required.",
                 )
                 .await;
         }
@@ -1036,15 +1147,13 @@ impl RequestCtx {
         a: nanode_proto::daemon::ApprovalRequest,
     ) -> StoreResult<StoredResponse> {
         const METHOD: &str = "approval.request";
-        if a.kind == ApprovalKind::PushDefaultBranch
-            && PushDefaultBranchDetails::from_details(&a.details).is_err()
-        {
+        if a.kind == ApprovalKind::PushDefaultBranch && !push_details_valid(&a.details) {
             return self
                 .refuse(
                     key,
                     METHOD,
                     ErrorCode::InvalidRequest,
-                    "details must be {repo, ref, new_sha}.",
+                    "details must be {repo, ref, old_sha, new_sha}, ref under refs/heads/.",
                 )
                 .await;
         }

@@ -196,7 +196,10 @@ async fn the_provider_sees_the_real_key_and_nothing_of_the_sandbox() {
         .header("x-api-key", "nanode-dummy-harness-key")
         .header("anthropic-version", "2026-10-21")
         .header("anthropic-beta", "interleaved-thinking-2025-05-14")
-        .header("anthropic-beta", "other-beta")
+        .header(
+            "anthropic-beta",
+            "code-execution-2025-08-25, interleaved-thinking-2025-05-14",
+        )
         .header("x-nanode-turn", Uuid::new_v4().to_string())
         .header("x-nanode-thread", "t")
         .header("cookie", "session=1")
@@ -226,7 +229,8 @@ async fn the_provider_sees_the_real_key_and_nothing_of_the_sandbox() {
     assert_eq!(s.headers["x-api-key"], KEY);
     assert_eq!(s.headers["anthropic-version"], "2026-10-21");
     let betas: Vec<_> = s.headers.get_all("anthropic-beta").iter().collect();
-    assert_eq!(betas, ["interleaved-thinking-2025-05-14", "other-beta"]);
+    // Only allowed betas pass, once each; the others are dropped.
+    assert_eq!(betas, ["interleaved-thinking-2025-05-14"]);
     let token = h.token();
     let prefix = token.split('.').nth(1).unwrap();
     for (name, value) in &s.headers {

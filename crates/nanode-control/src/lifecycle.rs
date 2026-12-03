@@ -152,14 +152,32 @@ impl Core {
             .await;
         let sandbox = match created {
             Ok(sandbox) => sandbox,
-            Err(ProviderError::Capacity) => return Ok(Attempt::NoCapacity),
+            Err(ProviderError::Capacity) => {
+                // Nothing was made: the row need not wait for a label search.
+                self.store.sandbox_destroyed(step.sandbox_id).await?;
+                return Ok(Attempt::NoCapacity);
+            }
             Err(e) => return Ok(Attempt::Failed(format!("create: {e}"))),
         };
         self.store
             .sandbox_created(step.sandbox_id, &self.provider.name, &sandbox.id)
             .await?;
-        // A re-drive may have started meanwhile; it destroys this machine.
+        // A re-drive may have started meanwhile. It may have looked for this
+        // machine before it existed, so destroy it here.
         if self.store.thread(thread_id).await?.map(|t| t.generation) != Some(step.generation) {
+            tracing::info!(%thread_id, generation = step.generation, "wake superseded; destroying its machine");
+            let destroyed = self
+                .with_retries(|| {
+                    let (provider, sandbox) = (provider.clone(), sandbox.clone());
+                    async move { provider.destroy(&sandbox).await }
+                })
+                .await;
+            match destroyed {
+                Ok(()) | Err(ProviderError::NotFound) => {
+                    self.store.sandbox_destroyed(step.sandbox_id).await?
+                }
+                Err(e) => tracing::warn!(%thread_id, error = %e, "destroying a superseded machine failed"),
+            }
             return Ok(Attempt::Superseded);
         }
         let (boot_token, claims) = self.signer.mint(
@@ -239,6 +257,9 @@ impl Core {
                     row.key.clone(),
                 )]);
                 match provider.list(&labels).await {
+                    // Nothing yet, but a create may still be in flight: the
+                    // row stays live, and the next pass looks again.
+                    Ok(found) if found.is_empty() => continue,
                     Ok(found) => found.into_iter().map(|i| i.sandbox).collect(),
                     Err(e) => {
                         tracing::warn!(%thread_id, error = %e, "listing machines failed");
@@ -351,17 +372,24 @@ impl Core {
             } else {
                 ThreadStateReason::PendingInput
             };
-            if let Err(e) = self.wake(thread.id, reason).await {
-                tracing::warn!(thread_id = %thread.id, error = %e, "wake from tick failed");
-            }
+            // In the background: a slow provider must not hold up the
+            // later steps for every other thread.
+            self.wake_soon(thread.id, reason);
         }
         // 2. Turn limits.
         for (thread, max_turn_secs) in self.store.threads_with_open_turn().await? {
             self.check_turn_limits(&thread, max_turn_secs).await?;
         }
-        // 3. Daemons gone for too long.
+        // 3. Daemons gone for too long, counting from no earlier than this
+        //    process's start: after a restart every daemon is away.
         let connected = self.hub.connected_threads();
-        for thread in self.store.unseen_active(self.tunables.daemon_lost_after).await? {
+        let up = (Utc::now() - self.started_at).to_std().unwrap_or_default();
+        let unseen = if up >= self.tunables.daemon_lost_after {
+            self.store.unseen_active(self.tunables.daemon_lost_after).await?
+        } else {
+            Vec::new()
+        };
+        for thread in unseen {
             if connected.contains(&thread.id) {
                 continue;
             }
@@ -383,7 +411,8 @@ impl Core {
             return Ok(());
         };
         let now = Utc::now();
-        if let Some(asked) = thread.abort_requested_at {
+        // Silence and the abort grace count from no earlier than start-up.
+        if let Some(asked) = thread.abort_requested_at.map(|a| a.max(self.started_at)) {
             let grace = chrono::Duration::from_std(self.tunables.abort_grace).unwrap_or_default();
             if now - asked > grace {
                 tracing::warn!(thread_id = %thread.id, %turn_id, "turn still open after abort; daemon lost");
@@ -391,10 +420,19 @@ impl Core {
             }
             return Ok(());
         }
+        if thread.pending_abort.is_some() {
+            // Asked for but not yet delivered: the next welcome carries it,
+            // and an absent daemon is step 3's business.
+            return Ok(());
+        }
         let started = thread.turn_started_at.unwrap_or(now);
         let max_turn = chrono::Duration::seconds(i64::from(max_turn_secs));
         let idle = chrono::Duration::from_std(self.tunables.turn_idle_limit).unwrap_or_default();
-        let last_output = thread.last_daemon_output_at.unwrap_or(started).max(started);
+        let last_output = thread
+            .last_daemon_output_at
+            .unwrap_or(started)
+            .max(started)
+            .max(self.started_at);
         let reason = if now - started > max_turn {
             AbortReason::MaxTurn
         } else if now - last_output > idle {

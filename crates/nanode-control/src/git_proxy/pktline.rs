@@ -241,12 +241,36 @@ pub(super) fn pkt(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The `report-status` answer rejecting every command with `line_for`'s
-/// reason, framed in side-band 1 when the client asked for side-band.
-pub(super) fn rejection(commands: &[Command], branch: &str, side_band: SideBand) -> Vec<u8> {
+/// Why a whole push is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Refusal<'a> {
+    /// An update of the default branch, named here, lacks an approval.
+    ApprovalRequired(&'a str),
+    /// An update of a ref outside `refs/heads/`.
+    RefNotAllowed,
+}
+
+impl Refusal<'_> {
+    /// The `ng` line for `refname`, without the pkt-line length prefix.
+    pub(super) fn status_line(self, refname: &str) -> String {
+        match self {
+            Self::ApprovalRequired(branch) => {
+                nanode_proto::codes::approval_required_status_line(refname, branch)
+            }
+            Self::RefNotAllowed => format!(
+                "ng {refname} {}: only branches can be pushed",
+                nanode_proto::codes::REF_NOT_ALLOWED
+            ),
+        }
+    }
+}
+
+/// The `report-status` answer rejecting every command for `refusal`,
+/// framed in side-band 1 when the client asked for side-band.
+pub(super) fn rejection(commands: &[Command], refusal: Refusal<'_>, side_band: SideBand) -> Vec<u8> {
     let mut report = pkt(b"unpack ok\n");
     for c in commands {
-        let line = nanode_proto::codes::approval_required_status_line(&c.refname, branch);
+        let line = refusal.status_line(&c.refname);
         report.extend(pkt(format!("{line}\n").as_bytes()));
     }
     report.extend_from_slice(b"0000");
@@ -482,11 +506,20 @@ mod tests {
             &format!("{Z} {B} refs/heads/f"),
         ]))
         .unwrap();
-        let out = rejection(r.commands(), "main", SideBand::None);
+        let out = rejection(r.commands(), Refusal::ApprovalRequired("main"), SideBand::None);
         let expected = [
             pkt(b"unpack ok\n"),
             pkt(b"ng refs/heads/main approval_required: pushing to main needs approval (push_default_branch)\n"),
             pkt(b"ng refs/heads/f approval_required: pushing to main needs approval (push_default_branch)\n"),
+            b"0000".to_vec(),
+        ]
+        .concat();
+        assert_eq!(out, expected);
+        let out = rejection(r.commands(), Refusal::RefNotAllowed, SideBand::None);
+        let expected = [
+            pkt(b"unpack ok\n"),
+            pkt(b"ng refs/heads/main ref_not_allowed: only branches can be pushed\n"),
+            pkt(b"ng refs/heads/f ref_not_allowed: only branches can be pushed\n"),
             b"0000".to_vec(),
         ]
         .concat();
@@ -502,9 +535,10 @@ mod tests {
                 refname: format!("refs/heads/branch-{i}"),
             })
             .collect();
-        let bare = rejection(&commands, "main", SideBand::None);
+        let refusal = Refusal::ApprovalRequired("main");
+        let bare = rejection(&commands, refusal, SideBand::None);
         for (band, max) in [(SideBand::Small, 1000), (SideBand::Large, MAX_PKT)] {
-            let out = rejection(&commands, "main", band);
+            let out = rejection(&commands, refusal, band);
             // Unwrap the side-band packets and compare with the bare report.
             let mut pos = 0;
             let mut inner = Vec::new();

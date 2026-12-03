@@ -175,8 +175,9 @@ form the control plane forwards to clients; the daemon's `delta` has no
 The control plane coalesces deltas for the same item and kind and forwards
 them about every 50 ms. For each open item it holds the text streamed so far,
 for the snapshot a subscriber receives in `caught_up` (client-protocol.md).
-For `text` and `reasoning` it holds all of it. For `tool_output` it holds
-only the last 32 KiB, cut on a character boundary. A snapshot of an open item
+For `text` and `reasoning` it holds the last 256 KiB; for `tool_output` only
+the last 32 KiB; each cut on a character boundary (daemon-protocol.md,
+Quotas). `item.completed` carries the whole text. A snapshot of an open item
 is `{item_id, kind, text, text_offset}`, where `kind` is the delta kind and
 `text_offset` is the number of characters that came before `text` (0 unless
 the window cut the start off).

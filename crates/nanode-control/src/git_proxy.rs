@@ -1,8 +1,9 @@
 //! The git smart-HTTP proxy: `/v1/git/github/{owner}/{repo}.git/…`.
 //!
 //! Sandboxes reach GitHub only through here, with a git token as the Basic
-//! password. For every request the proxy checks the token, the thread and
-//! the repository; for a push it reads the ref-update commands at the head
+//! password. For every request the proxy checks the token, the thread, the
+//! repository, and that the installation covering the repository is linked
+//! to the thread's user (403 `repo_not_accessible`); for a push it reads the ref-update commands at the head
 //! of the body and refuses the whole push when an update of the default
 //! branch has no approval. Allowed requests go to `{GITHUB_GIT_URL}/{owner}/
 //! {repo}.git/…` with an installation token, and the answer streams back
@@ -42,7 +43,7 @@ use nanode_proto::codes;
 use crate::config::Config;
 use crate::github::{valid_owner, valid_repo_name};
 use crate::model_proxy::stream::IdleTimeout;
-use crate::seams::{GateError, GitHubApi, GitHubError, ProxyBackend, RepoName, ThreadGrant};
+use crate::seams::{GateError, GitHubApi, GitHubError, ProxyBackend, RefUpdate, RepoName, ThreadGrant};
 use crate::tokens::{TokenKind, TokenSigner};
 
 mod head;
@@ -52,7 +53,7 @@ mod pktline;
 mod tests;
 
 use head::{HeadError, HeadReader};
-use pktline::{PktError, rejection};
+use pktline::{PktError, Refusal, rejection};
 
 /// The username git presents with the git token.
 pub const USERNAME: &str = "x-nanode";
@@ -181,9 +182,58 @@ fn basic_password(headers: &HeaderMap) -> Option<String> {
     (user == USERNAME).then(|| password.to_owned())
 }
 
-/// Steps 1 and 2 of every request: the token, the thread, the repository.
-/// Returns the thread's grant and its repository as recorded.
-async fn gate(
+/// What [`gate`] lets through: the thread's grant, its repository as
+/// recorded, and the installation token for it.
+struct Gated {
+    grant: ThreadGrant,
+    repo: RepoName,
+    token: String,
+}
+
+/// Steps 1 and 2 of every request: the token, the thread, the repository,
+/// and that the installation covering the repository is linked to the
+/// thread's user, checked on every request so that a removed link stops
+/// working at once.
+async fn gate(s: &GitProxyState, headers: &HeaderMap, owner: &str, repo: &str) -> Result<Gated, Response> {
+    let (grant, repo) = gate_thread(s, headers, owner, repo).await?;
+    let token = match s.github.git_token(&repo).await {
+        Ok(t) => t,
+        Err(GitHubError::NotAccessible) => return Err(not_accessible()),
+        Err(e) => return Err(github_failed("installation token", &e)),
+    };
+    match s
+        .backend
+        .installation_linked(grant.user_id, token.installation_id)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(
+                thread_id = %grant.thread_id,
+                installation_id = token.installation_id,
+                "git proxy: the repository's installation is not linked to the thread's user"
+            );
+            return Err(not_accessible());
+        }
+        Err(_) => return Err(unavailable()),
+    }
+    Ok(Gated {
+        grant,
+        repo,
+        token: token.token,
+    })
+}
+
+fn not_accessible() -> Response {
+    error(
+        StatusCode::FORBIDDEN,
+        codes::REPO_NOT_ACCESSIBLE,
+        "The repository is not in any of the user's GitHub App installations.",
+    )
+}
+
+/// The token, the thread and the repository's name.
+async fn gate_thread(
     s: &GitProxyState,
     headers: &HeaderMap,
     owner: &str,
@@ -249,13 +299,15 @@ fn upstream_url(
 /// Send to GitHub and stream its answer back.
 async fn forward(
     s: &GitProxyState,
-    repo: &RepoName,
+    gated: Gated,
     method: Method,
     tail: &[&str],
     service: Option<Service>,
     client: &HeaderMap,
     body: Option<reqwest::Body>,
 ) -> Response {
+    let Gated { repo, token, .. } = gated;
+    let repo = &repo;
     let Some(url) = upstream_url(&s.config.github_git_url, repo, tail, service) else {
         tracing::error!("git proxy: GITHUB_GIT_URL cannot hold a path");
         return error(
@@ -263,10 +315,6 @@ async fn forward(
             codes::INTERNAL,
             "Internal error.",
         );
-    };
-    let token = match s.github.git_token(repo).await {
-        Ok(t) => t,
-        Err(e) => return github_failed("installation token", &e),
     };
     let mut headers = HeaderMap::new();
     for name in [header::CONTENT_TYPE, header::ACCEPT, header::CONTENT_ENCODING] {
@@ -339,7 +387,7 @@ async fn info_refs(
     RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
-    let (_, repo) = match gate(&s, &headers, &owner, &repo).await {
+    let gated = match gate(&s, &headers, &owner, &repo).await {
         Ok(g) => g,
         Err(r) => return r,
     };
@@ -360,7 +408,7 @@ async fn info_refs(
     };
     forward(
         &s,
-        &repo,
+        gated,
         Method::GET,
         &["info", "refs"],
         Some(service),
@@ -376,14 +424,14 @@ async fn upload_pack(
     req: Request,
 ) -> Response {
     let (parts, body) = req.into_parts();
-    let (_, repo) = match gate(&s, &parts.headers, &owner, &repo).await {
+    let gated = match gate(&s, &parts.headers, &owner, &repo).await {
         Ok(g) => g,
         Err(r) => return r,
     };
     let body = reqwest::Body::wrap_stream(body.into_data_stream());
     forward(
         &s,
-        &repo,
+        gated,
         Method::POST,
         &[Service::UploadPack.name()],
         None,
@@ -433,16 +481,48 @@ async fn drain(mut body: BodyDataStream) {
     }
 }
 
+/// Refuse a whole push: nothing goes to GitHub, the rest of the body is
+/// read and discarded, and every update is rejected in `report-status`
+/// (403 for a client that did not ask for it).
+async fn refuse_push(body: BodyDataStream, head: &head::Head, refusal: Refusal<'_>) -> Response {
+    drain(body).await;
+    if !head.report_status {
+        return match refusal {
+            Refusal::ApprovalRequired(branch) => error(
+                StatusCode::FORBIDDEN,
+                codes::APPROVAL_REQUIRED,
+                format!("Pushing to {branch} needs approval (push_default_branch)."),
+            ),
+            Refusal::RefNotAllowed => error(
+                StatusCode::FORBIDDEN,
+                codes::REF_NOT_ALLOWED,
+                "Only branches can be pushed.",
+            ),
+        };
+    }
+    let report = rejection(&head.commands, refusal, head.side_band);
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/x-git-receive-pack-result"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        report,
+    )
+        .into_response()
+}
+
 async fn receive_pack(
     State(s): State<Shared>,
     Path((owner, repo)): Path<(String, String)>,
     req: Request,
 ) -> Response {
     let (parts, body) = req.into_parts();
-    let (grant, repo) = match gate(&s, &parts.headers, &owner, &repo).await {
+    let gated = match gate(&s, &parts.headers, &owner, &repo).await {
         Ok(g) => g,
         Err(r) => return r,
     };
+    let (grant, repo) = (gated.grant.clone(), gated.repo.clone());
     let Some(gzip) = gzip_body(&parts.headers) else {
         return error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -477,22 +557,42 @@ async fn receive_pack(
     };
 
     if !head.commands.is_empty() {
+        // Only branches: a tag, note or pull-request ref is never pushed,
+        // so it cannot start a workflow that branch rules do not cover.
+        if let Some(c) = head
+            .commands
+            .iter()
+            .find(|c| !c.refname.starts_with("refs/heads/"))
+        {
+            tracing::info!(
+                thread_id = %grant.thread_id,
+                repo = %repo.full_name(),
+                git_ref = %c.refname,
+                "git proxy: push of a ref that is not a branch refused"
+            );
+            return refuse_push(body, &head, Refusal::RefNotAllowed).await;
+        }
         let branch = match s.github.default_branch(&repo).await {
             Ok(b) => b,
             Err(e) => return github_failed("default branch", &e),
         };
         let default_ref = format!("refs/heads/{branch}");
+        let full_name = repo.full_name();
         let mut refused = false;
         for c in head
             .commands
             .iter()
             .filter(|c| c.refname.eq_ignore_ascii_case(&default_ref))
         {
-            match s
-                .backend
-                .push_approved(grant.thread_id, &repo.full_name(), &c.refname, &c.new)
-                .await
-            {
+            let update = RefUpdate {
+                repo: &full_name,
+                git_ref: &c.refname,
+                old_sha: &c.old,
+                new_sha: &c.new,
+            };
+            // Using the approval marks it used before anything reaches
+            // GitHub: a push that then fails there needs a new one.
+            match s.backend.push_approved(grant.thread_id, &update).await {
                 Ok(true) => {}
                 Ok(false) => refused = true,
                 Err(_) => return unavailable(),
@@ -504,24 +604,7 @@ async fn receive_pack(
                 repo = %repo.full_name(),
                 "git proxy: push to the default branch without approval refused"
             );
-            drain(body).await;
-            if !head.report_status {
-                return error(
-                    StatusCode::FORBIDDEN,
-                    codes::APPROVAL_REQUIRED,
-                    format!("Pushing to {branch} needs approval (push_default_branch)."),
-                );
-            }
-            let report = rejection(&head.commands, &branch, head.side_band);
-            return (
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, "application/x-git-receive-pack-result"),
-                    (header::CACHE_CONTROL, "no-cache"),
-                ],
-                report,
-            )
-                .into_response();
+            return refuse_push(body, &head, Refusal::ApprovalRequired(&branch)).await;
         }
     }
 
@@ -530,7 +613,7 @@ async fn receive_pack(
     let body = reqwest::Body::wrap_stream(prefix.chain(body));
     forward(
         &s,
-        &repo,
+        gated,
         Method::POST,
         &[Service::ReceivePack.name()],
         None,
