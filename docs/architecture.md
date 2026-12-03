@@ -4,8 +4,8 @@ How the parts fit and why, for an engineer new to the repository and for
 the owner checking the build against [the plan](plan/build-plan.md). The
 wire formats are in [`contracts/`](contracts/README.md), which win where
 these notes differ; [decisions](decisions/README.md) are provisional
-until the owner confirms them. The notes describe the code while phase 6
-is being joined, and say where a piece is specified but not yet built.
+until the owner confirms them. The notes describe the code as of
+2026-12-03, with phase 6 built, reviewed and its review fixes joined.
 
 ## 1. What Nanode is
 
@@ -72,11 +72,11 @@ except the vendor's own control channel, which only the adapter uses.
 | `crates/nanode-proto` | The wire contracts as Rust types, with hand-written JSON fixtures that every type round-trips (`fixtures/`). The fixtures are the test vectors for the iOS app. | Any transport, database or vendor. |
 | `crates/nanode-control` | The one service: REST API (`api.rs`), client socket (`client_ws.rs`), fan-out (`hub.rs`), daemon gateway (`daemon_ws.rs`), lifecycle and reaper (`lifecycle.rs`, `store/lifecycle.rs`), model proxy, git proxy, capsule and artifact services, meters and budgets, push, terminal relay, secrets. | A vendor's API shape (only `nanode-sandbox` adapters name a vendor), Pi's protocol, the bytes of a terminal or a capsule. It never takes a thread from a daemon message, only from the token. |
 | `crates/nanode-sandbox` | The `SandboxProvider` trait and its adapters: `daytona` (v0) and `local`. | Threads, events, Postgres. An adapter holds configuration and an HTTP client, no hidden state. |
-| `crates/nanode-daemon` | `nanoded`: connection and reconnect, the outbox, Pi as a child process, the mapping of Pi's events to Nanode's, the forwarder, the local socket, capsule write and restore, the desktop and screen tools, the metadata firewall, file reads and diffs, redaction. | Postgres, any model key, any GitHub token, any other thread. It is the only place Pi's protocol is known. |
-| `extensions/nanode` | Nanode's Pi extension in TypeScript: declares tools and forwards each to the daemon's local socket; the `tool_call` hook on `bash`. | Anything but the socket path in `pi-agent/nanode.json`. Logic lives in the daemon. |
+| `crates/nanode-daemon` | `nanoded`: connection and reconnect, the outbox, Pi as a child process, the mapping of Pi's events to Nanode's, the forwarder, the local socket, capsule write and restore, the desktop and screen tools, terminals and the shared shell, the metadata firewall, file reads and diffs, secrets, redaction. | Postgres, any model key, any GitHub token, any other thread. It is the only place Pi's protocol is known. |
+| `extensions/nanode` | Nanode's Pi extension in TypeScript: declares tools and forwards each to the daemon's local socket; replaces Pi's `bash` with one that runs in the shared shell (`bash.run`); the `tool_call` hook on `bash`. | Anything but the socket path in `pi-agent/nanode.json`. Logic lives in the daemon. |
 | `harness/` | The pinned Pi package and its lockfile. | |
 | `crates/nanode-fakes` | Fakes of every vendor, speaking the vendor's wire protocol on a local port (section 11). | Nanode's internals. |
-| `crates/nanode-cli` | `nanode`, the reference client of the client protocol: thread log with the `seq`, delta and `rev` rules, reconnects, sign-in. | Anything not in the client protocol. |
+| `crates/nanode-cli` | `nanode`, the reference client of the client protocol: thread log with the `seq`, delta and `rev` rules, reconnects, sign-in, terminals (`term.rs`), secrets, GitHub linking, files and diff. | Anything not in the client protocol. |
 | `crates/nanode-e2e` | Starts a whole system inside one test: fresh database, fakes, control plane, real `nanoded`, real Pi, real `nanode` binary. | |
 | `crates/nanode-provider-check` | The thirteen-step check any provider must pass ([sandbox-provider.md](contracts/sandbox-provider.md), The provider check). | |
 | `supabase/migrations/` | The schema. [data-model.md](contracts/data-model.md) is the intent; the migrations are the fact. | |
@@ -240,14 +240,16 @@ coalesces. In both directions `term.open` without a `terminal_id` is not
 safe: it makes another terminal.
 
 **Backpressure.** Client: over 4 MiB of unsent terminal output is close
-4408; terminal input is read only as fast as the machine takes it; a
-frame over its limit is close 1009. Daemon: 100 events or 1 MiB of delta
-bytes a second (over 10 s) is close 4429 and a resend; 20 requests a
-second fail with `quota_exceeded`; one capsule request per connection at
-a time. Inside the machine the daemon stops reading terminals past 1 MiB
-unsent, and stops reading Pi, then aborts the run, when its outbox is
-full. Offline, the daemon aborts its turn after 90 seconds; the control
-plane declares it lost after 120 and closes the turn itself.
+4408; terminal input is read only as fast as the machine takes it (a
+queue of 16 frames per daemon connection); a frame over its limit is
+close 1009. Daemon: 100 events or 1 MiB of delta bytes a second (over
+10 s) is close 4429 and a resend; 20 requests a second fail with
+`quota_exceeded`; one capsule request per connection at a time. Inside
+the machine the daemon stops reading terminals past 1 MiB unsent, drops
+(and logs) input past 4 MiB queued for one terminal, and stops reading
+Pi, then aborts the run, when its outbox is full. Offline, the daemon
+aborts its turn after 90 seconds; the control plane declares it lost
+after 120 and closes the turn itself.
 
 ## 6. Trust boundaries and where secrets live
 
@@ -266,7 +268,10 @@ items 15 and 20 of decision
 | Boot token (15 min, single use) | A root-owned file on tmpfs, `/run/nanode/boot.json`, deleted on read | The daemon |
 | Session token (24 h, rotated every connect) | Daemon memory and a root-only file | The daemon |
 | Proxy and git tokens (1 h, refreshed) | Daemon memory; the git token is also handed to git's credential helper | Proxy token: the forwarder only. Git token: any process in the sandbox, but it reaches only the git proxy |
-| User secrets | AES-256-GCM ciphertext in `user_secrets`, key from `SECRETS_ENCRYPTION_KEY(S)`, user id and name as associated data (`secrets.rs`) | The control plane while answering `secrets.list`; the daemon's memory; the environment of Pi (and, once joined, terminals) |
+| User secrets | AES-256-GCM ciphertext in `user_secrets`, key from `SECRETS_ENCRYPTION_KEY(S)`, user id and name as associated data (`secrets.rs`) | The control plane while answering `secrets.list`; the daemon's memory; the environment of Pi and of every terminal; the model provider, when the agent prints one (decision 0019, rule 12) |
+| GitHub user token | Nowhere: used for one reading at linking, then dropped | The callback only |
+| Linking `state` and link code | Their SHA-256 in `github_link_attempts`, ten minutes | The user's browser and client |
+| `GITHUB_WEBHOOK_SECRET`, App client secret | The control plane's environment | The webhook route; the callback's code exchange |
 | Client sessions | The client; the control plane sees only the access token, never the refresh token | |
 | Live-view URL | The client's viewer, for up to 15 minutes | Whoever holds it |
 | `CRON_SHARED_SECRET`, token signing keys | The control plane's environment | |
@@ -287,8 +292,8 @@ it ends. The one body rewrite is decision 0010's thinking-parameter step.
 **How git works without a GitHub token.** The agent's git configuration
 rewrites `https://github.com/` to the git proxy, with a credential helper
 that asks the daemon's socket. The proxy (`git_proxy.rs`) checks the git
-token, the thread, that the repository is the thread's and its
-installation linked to the user; for a push it refuses refs outside
+token, the thread, that the repository is the thread's, and that the
+user may use it now (section 10); for a push it refuses refs outside
 `refs/heads/` and lets the default branch move only against an approved
 `push_default_branch` approval with the same repository, ref, old and new
 commit, used once. Then it adds an installation token and streams. The
@@ -299,7 +304,10 @@ extension's hook only warns early; the App's token never asks for the
 exact secret value of at least 8 characters, and each of its own tokens,
 with `[redacted:<NAME>]` in events, deltas, the capsule's copy of the
 session log, its own log, and `fs.read` and `git.diff` results
-(`redact.rs`). It is best effort: an encoded or split value passes.
+(`redact.rs`). A stream sent in pieces holds back an end that could
+start a value until the next piece, so a value split across deltas is
+scrubbed whole; an old value stays on the list for the daemon's life. It
+is best effort: an encoded value, or one printed in part, passes.
 Terminal bytes are not scrubbed (decision
 [0019](decisions/0019-connectors-rules.md), rule 12). A secret given to
 the agent is given to whatever the agent runs.
@@ -323,8 +331,8 @@ and revoked when the desktop stops or the thread leaves `active`.
 
 **Webhooks.** `POST /v1/webhooks/github` believes nothing before the
 HMAC-SHA256 signature over the raw body, compared in constant time
-([webhooks.md](contracts/webhooks.md)). This is specified and not yet on
-the branch (section 10).
+([webhooks.md](contracts/webhooks.md)); a CI log reaches the agent only
+quoted between random marks (section 10).
 
 What a compromised sandbox can and cannot do, with the agent not root:
 
@@ -333,7 +341,8 @@ What a compromised sandbox can and cannot do, with the agent not root:
 | Run any program as the agent user, use the network, and spend its own thread's model budget, plus at most four calls in flight past it | decision 0017, rules 6 and 7 |
 | Read the user's secrets from its environment | decision 0019, rule 12 |
 | Use the git token to fetch, and push non-default branches, of its own thread's repository | daemon-protocol.md, Git |
-| See whatever the user types into the live view or the agent's terminal | decision 0018, rule 1; decision 0019, rule 10 |
+| See whatever the user types into the live view or any terminal, and change how the terminals' shell behaves | decision 0018, rule 1; decision 0019, rule 10 |
+| Print into a later agent command's output from a program left running | harness-pi.md, The shared shell |
 | Write to its own recording file until the daemon takes it back | phase 5 report, gap 6 |
 
 | Cannot | Grounded in |
@@ -414,6 +423,9 @@ the operator more than the limits say.
 | Per-thread storage | 512 MiB per artifact, 5 GiB per thread; 2 GiB per capsule | daemon-protocol.md, Quotas |
 | Live views | 2 per thread, 6 requests a minute per user | `desktop.rs` |
 | Push | 10 devices, 32 queued, one in flight, about one a second after five | decision 0017, rule 10 |
+| Terminals | 8 channels per socket, 16 attaches per thread, 8 user terminals per machine | `terminals.rs`; daemon-protocol.md |
+| Secrets | 100 per user, 64 KiB each, 256 KiB together | `secrets.rs` |
+| GitHub | `install-url` 6 a minute; 20 watches per thread; 3 CI triggers per branch between user messages | `github/link.rs`, webhooks.md |
 
 **A slot is a running machine:** a thread `waking`, `active` or
 `pausing`, or with a machine neither paused nor destroyed. Both caps
@@ -465,38 +477,90 @@ As built in phase 5 ([phase-5 report](reports/phase-5.md); decision
 
 ## 10. Terminals, files, GitHub and webhooks (phase 6)
 
-Phase 6 is specified in the contracts, decision
-[0019](decisions/0019-connectors-rules.md) and
-[`specs/p6-overview.md`](specs/p6-overview.md), and is being joined. What
-is on the branch now:
+Built to client-protocol.md, daemon-protocol.md, harness-pi.md,
+webhooks.md and decision [0019](decisions/0019-connectors-rules.md),
+reviewed, and the review fixes joined ([fix
+decisions](reports/phase-6/fix-decisions.md); S and C below are its
+findings). Migrations `20261207000000_secrets.sql` and
+`20261207100000_github_links.sql` hold the tables.
 
-| Piece | Specified in | On the branch |
-|---|---|---|
-| File reads and diffs | client-protocol.md, Files; daemon-protocol.md, Files and diffs | Yes, both sides: `files.rs` (control), `workspace.rs` (daemon, as the agent user, results redacted) |
-| Secrets: API, encryption, `secrets.list`, `secrets.changed`, Pi's environment, redaction | client-protocol.md, Secrets; daemon-protocol.md, Secrets | Yes: `secrets.rs` in both crates, migration `20261207000000_secrets.sql` |
-| Terminal relay in the control plane | client-protocol.md, `term.*` and Binary frames | Yes: `terminals.rs` |
-| Terminals in the daemon, the shared shell (`bash.run`), the extension's `bash` override | daemon-protocol.md, Terminals; harness-pi.md, The shared shell | Not yet: the daemon answers `term.*` with `unknown_method` |
-| GitHub linking, re-check of access at use | client-protocol.md, Linking GitHub | Not yet: no `/v1/github/*` routes; `github_links`, `github_installation_repos` and `github_link_attempts` are not in the migrations, and `github_installations` is still keyed by installation alone |
-| Webhooks, branch watches, CI triggers | webhooks.md | Not yet: no webhook route; `thread_watches` and `webhook_deliveries` exist without their phase 6 columns |
+**Terminals** (`terminals.rs`; daemon `term.rs`). A shell in a
+pseudo-terminal, as the agent user, with the user's secrets in its
+environment; it outlives every attach, but not a daemon restart or a
+restore. The control plane maps daemon attach numbers to client channels
+and relays frames with only the header rewritten; the bytes live only in
+the machine's 256 KiB scrollback per terminal, replayed to each attach.
+`term.open` wakes the thread and waits up to 90 seconds on the hub's
+notice. Only output to an attach, or input, counts as activity (rules 9
+to 11). Every terminal runs as the agent's user, which clients must say
+(S4; NEEDS item 15), and the client's emulator must answer no query
+(S8).
 
-The design, in brief:
+**The shared shell** (daemon `term/agent.rs`, `term/shell.rs`). The
+extension's `bash` calls `bash.run`, which types the command into the
+`agent` terminal through a key binding. The shell's start-up file reads
+a per-terminal value from a descriptor and closes it, so the value is in
+no process's environment; each command also carries a value made for it
+alone, and the end-of-command mark (an OSC 6973 sequence) must carry
+both (S5). The daemon's commands run with job control off (`set +m`, as
+under `bash -c`); the hooks turn it back on and are put back if
+something replaced `PROMPT_COMMAND` (C4). An incomplete command fails at
+once with status 2 (C2), an empty one exits 0, and one sent while the
+user runs a program there fails after 10 seconds with `terminal_busy`.
+A left-over background program can still print into a later command's
+output: the output is what the terminal showed.
 
-- **Terminals and the shared shell.** A shell in a pseudo-terminal, as
-  the agent user, with the user's secrets in its environment. The control
-  plane relays frames without reading them; bytes live only in the
-  machine's 256 KiB scrollback. The agent's `bash` runs in the `agent`
-  terminal, which the user can watch and type into, with output and exit
-  status found from marks the shell emits. Opening a terminal wakes the
-  thread; an unattended one does not keep it awake (rules 9 to 11).
-- **GitHub linking.** A link is to a GitHub account proved by signing in,
-  and to the repositories it can push to; the user token is dropped after
-  one reading, and a page the person must confirm ends the flow. Access
-  is checked again at use, cached five minutes (rules 1 to 4).
-- **Webhooks and CI.** Signature first; a delivery id makes each delivery
-  act once; network work is left in `webhook_deliveries.work`. A failed
-  run on the commit a thread pushed becomes a `trigger.received` whose
-  text Nanode writes, quoting the log as output not to follow; three in a
-  row without a user message, then a notice (rules 5 to 8).
+**Files and diff** (`files.rs`; daemon `workspace.rs`). Run as the agent
+user, confined to the workspace, redacted: at most 2,000 entries,
+256 KiB of a file's text, 1 MiB of diff per repository. git runs with
+every way a repository could start a program turned off, on a copy of
+the index removed however the diff ends (C9). The control plane waits
+10 seconds for a file and 65 for a diff (the daemon's 60 and a margin),
+whose route is cut at 90 seconds instead of the API's 30.
+
+**Secrets** (`secrets.rs` in both crates). AES-256-GCM under the newest
+key of the ring, user id and name as associated data; at most 100 per
+user, 64 KiB each, 256 KiB together, since they travel in an environment
+(S9). Reserved names are refused by the control plane and dropped by the
+daemon. `secrets.changed` goes out only on a change (C11) and the daemon
+asks again (C1): new terminals and the scrubber get the value at once,
+the agent at its next machine start.
+
+**GitHub linking** (`github/link.rs`, `oauth.rs`, `pages.rs`).
+`install-url` (6 a minute per user) stores the SHA-256 of a random
+`state` for ten minutes. The callback uses it up, exchanges GitHub's
+code for a user token, reads as that user the repositories they can
+push to (answers size-capped), drops the token, and answers a page (no
+script, not frameable, not cached) naming the account and repositories
+and showing a **link code**. Nothing in a browser links: the signed-in
+client sends the code to `POST /v1/github/link`, which writes the link
+only for the user the `state` was made for. The first design, a
+one-button page on Nanode's address, could be phished (S3; rule 2). With
+`NANODE_APP_LINK_URL` set the page also links to that address with
+`code=` added. **Access is checked at use** (`github/access.rs`): at
+thread creation (after the id check, S7), on every git proxy request
+and pull request, and before a CI trigger, the repository must be in the
+user's linked set, under the installation it was linked through, and
+GitHub must give the linked account (by user id) `write` or `admin`. A
+yes is kept five minutes, a no 30 seconds, a failure never (rule 3).
+
+**Webhooks and CI** (`webhooks.rs`, `triggers.rs`). Signature over the
+raw body first; the delivery id makes a delivery act once; the answer
+comes before any GitHub call, and the work left is kept in
+`webhook_deliveries.work` for the tick. A push accepted through the git
+proxy writes or moves a watch (20 per thread), whose commit only moves
+forward (C13). A `workflow_run` counts only when its head repository is
+the repository itself and its `event` is `push` or `pull_request` (S1):
+a fork's pull request and hand-started or scheduled runs wake nothing,
+nor do runs for another commit or installation, or on an archived
+thread. Failures one to three become `trigger.received` (`github_ci`),
+the fourth one `ci_trigger_limit` notice, later ones nothing; a passing
+run changes nothing and only a user message resets the count (S2; rule
+7). The trigger quotes the last 8 KiB of the first failed job's log
+(read to its end, up to 20 MiB, over `https` unless the API itself is
+`http`, as the fake's is) between two lines carrying 16 random hex
+digits made for that trigger, with control and format characters and
+line separators removed, so the log cannot close the quote (S6; rule 6).
 
 ## 11. What is fake and what is real
 
@@ -511,7 +575,7 @@ port, so the production code path is the one under test (decision
 | Supabase Auth | Token endpoint and JWKS with real signed tokens (`supabase_auth.rs`) |
 | Object storage | S3 that checks signatures, sizes and expiry (`s3.rs`) |
 | Sandbox vendor | Daytona's REST and toolbox surface, backed by local processes (`daytona.rs`, `nanode-fake-daytona`) |
-| GitHub | REST, the App's token routes, git over HTTP with real repositories, pull requests (`github.rs`) |
+| GitHub | REST, the App's token routes, git over HTTP with real repositories, pull requests, the install and authorise pages (a browser is known by a cookie), CI runs with job logs, and signed webhooks (`github.rs`, `github/`) |
 | APNs | HTTP/2 push endpoint that checks the provider token, topic and payload (`apns.rs`) |
 
 Postgres is real in every test: a local server, one database per test.
@@ -523,7 +587,7 @@ control plane refuses it unless `NANODE_ALLOW_INSECURE_LOCAL_PROVIDER=1`.
 Which tests run only against fakes:
 
 - Every end-to-end test (`crates/nanode-e2e/tests/phase1.rs` to
-  `phase5.rs`): fakes for every vendor and the local provider.
+  `phase6.rs`): fakes for every vendor and the local provider.
 - The provider check: against the local provider and, through the
   Daytona adapter, against the fake Daytona with `--simulated`.
 - The control plane's and daemon's integration tests, against fakes or an
@@ -573,10 +637,12 @@ From the phase reports and decisions; none hides a failing test.
 - Taking control of the desktop is not private from the agent (NEEDS
   item 10). Chromium falls back to `--no-sandbox` where its own sandbox
   cannot start.
-- A secret reaches every thread of its user, and terminals are not
-  scrubbed.
-- Events are kept for ever; one repository per thread; no account
-  deletion (decision 0013, Left for later).
+- A secret reaches every thread of its user; terminals are not
+  scrubbed and run as the agent's user (NEEDS item 15); stored secrets
+  are not sealed again under a newer key.
+- Events are kept for ever; one repository per thread. No account
+  deletion (planned for phase 7 as `DELETE /v1/me`) and no general HTTP
+  rate limit (planned for phase 7's security pass, finding S7) yet.
 - A budget can be passed by the calls in flight; a thread over budget is
   not paused early.
 - A turn lost with its machine can run twice after a restore (events.md,
@@ -589,6 +655,10 @@ From the phase reports and decisions; none hides a failing test.
 - The fixes of phases 4 and 5 were not reviewed a second time; one
   control-plane test failed once under load, unexplained (phase 4 report,
   gap 11).
+- Phase 6 leaves open C12 (a late `terminal.closed` can end a new
+  attach to the agent's terminal; the client attaches again), C15 (heavy
+  terminal traffic both ways may block, suspected, not shown) and S12
+  (webhook delivery ids are not signed).
 - `GET /v1/usage` does not page; the monthly budget sums the month on
   every model call.
 - The daemon's uploads ignore HTTP proxy settings; the image is x86-64
