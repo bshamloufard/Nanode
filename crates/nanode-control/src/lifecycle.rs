@@ -152,14 +152,32 @@ impl Core {
             .await;
         let sandbox = match created {
             Ok(sandbox) => sandbox,
-            Err(ProviderError::Capacity) => return Ok(Attempt::NoCapacity),
+            Err(ProviderError::Capacity) => {
+                // Nothing was made: the row need not wait for a label search.
+                self.store.sandbox_destroyed(step.sandbox_id).await?;
+                return Ok(Attempt::NoCapacity);
+            }
             Err(e) => return Ok(Attempt::Failed(format!("create: {e}"))),
         };
         self.store
             .sandbox_created(step.sandbox_id, &self.provider.name, &sandbox.id)
             .await?;
-        // A re-drive may have started meanwhile; it destroys this machine.
+        // A re-drive may have started meanwhile. It may have looked for this
+        // machine before it existed, so destroy it here.
         if self.store.thread(thread_id).await?.map(|t| t.generation) != Some(step.generation) {
+            tracing::info!(%thread_id, generation = step.generation, "wake superseded; destroying its machine");
+            let destroyed = self
+                .with_retries(|| {
+                    let (provider, sandbox) = (provider.clone(), sandbox.clone());
+                    async move { provider.destroy(&sandbox).await }
+                })
+                .await;
+            match destroyed {
+                Ok(()) | Err(ProviderError::NotFound) => {
+                    self.store.sandbox_destroyed(step.sandbox_id).await?
+                }
+                Err(e) => tracing::warn!(%thread_id, error = %e, "destroying a superseded machine failed"),
+            }
             return Ok(Attempt::Superseded);
         }
         let (boot_token, claims) = self.signer.mint(
@@ -239,6 +257,9 @@ impl Core {
                     row.key.clone(),
                 )]);
                 match provider.list(&labels).await {
+                    // Nothing yet, but a create may still be in flight: the
+                    // row stays live, and the next pass looks again.
+                    Ok(found) if found.is_empty() => continue,
                     Ok(found) => found.into_iter().map(|i| i.sandbox).collect(),
                     Err(e) => {
                         tracing::warn!(%thread_id, error = %e, "listing machines failed");

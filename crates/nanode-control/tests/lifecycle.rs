@@ -207,6 +207,70 @@ async fn the_user_cap_makes_threads_wait_for_a_slot() {
 }
 
 #[tokio::test]
+async fn a_machine_created_for_a_superseded_wake_is_destroyed() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| t.waking_deadline = Duration::from_millis(300)).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let gate = app.provider.create_gate.lock().await;
+    app.message(&token, thread, "m-1", "hi").await;
+    let provider = app.provider.clone();
+    let wait_creates = |n: u32| {
+        let provider = provider.clone();
+        async move {
+            tokio::time::timeout(common::WAIT, async {
+                while provider.total_creates() < n {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("create called");
+        }
+    };
+    wait_creates(1).await;
+    // Attempt one's create is slow; the deadline passes and attempt two
+    // starts, while the first machine is still being made.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    app.core.tick().await.unwrap();
+    wait_creates(2).await;
+    let first_live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sandboxes WHERE thread_id = $1 AND generation = 1 AND destroyed_at IS NULL",
+    )
+    .bind(thread)
+    .fetch_one(&app.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(first_live, 1, "a row whose create may still succeed stays live");
+
+    // Both creates return. The superseded one destroys its own machine.
+    drop(gate);
+    app.provider.boot(1).await;
+    tokio::time::timeout(common::WAIT, async {
+        while app.provider.with(|s| s.live.len()) > 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the superseded machine destroyed");
+    let generation = app.core.store.thread(thread).await.unwrap().unwrap().generation;
+    let live_keys: Vec<String> = app.provider.with(|s| {
+        s.live
+            .values()
+            .filter_map(|l| l.get(nanode_sandbox::LABEL_KEY).cloned())
+            .collect()
+    });
+    assert_eq!(live_keys, [nanode_sandbox::sandbox_key(thread, generation)]);
+    let rows: Vec<(i64, bool)> = sqlx::query_as(
+        "SELECT generation, destroyed_at IS NOT NULL FROM sandboxes WHERE thread_id = $1 ORDER BY generation",
+    )
+    .bind(thread)
+    .fetch_all(&app.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, [(1, true), (generation, false)]);
+}
+
+#[tokio::test]
 async fn after_a_restart_daemons_get_the_full_interval_to_reconnect() {
     let db = need_db!();
     let app = TestApp::start(db).await;

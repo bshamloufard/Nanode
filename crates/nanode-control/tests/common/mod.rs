@@ -219,6 +219,9 @@ pub struct StubProvider {
     caps: Capabilities,
     pub state: Mutex<StubState>,
     booted: Notify,
+    /// `create` waits for this after counting the call: a test holds it to
+    /// keep creates in flight.
+    pub create_gate: tokio::sync::Mutex<()>,
 }
 
 impl StubProvider {
@@ -242,6 +245,7 @@ impl StubProvider {
             },
             state: Mutex::new(StubState::default()),
             booted: Notify::new(),
+            create_gate: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -276,8 +280,9 @@ impl SandboxProvider for StubProvider {
     }
 
     async fn create(&self, spec: &SandboxSpec) -> Result<SandboxRef, ProviderError> {
+        self.with(|s| *s.create_calls.entry(spec.key.clone()).or_default() += 1);
+        let _held = self.create_gate.lock().await;
         let mut s = self.state.lock().unwrap();
-        *s.create_calls.entry(spec.key.clone()).or_default() += 1;
         if s.transient > 0 {
             s.transient -= 1;
             return Err(ProviderError::Transient { retry_after: None });
