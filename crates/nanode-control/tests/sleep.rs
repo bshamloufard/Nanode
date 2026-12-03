@@ -966,6 +966,74 @@ async fn a_reconnect_during_a_restore_gets_the_restore_again() {
     app.wait_state(thread, "active").await;
 }
 
+/// A restore result the control plane already recorded (the link that
+/// carried it was replaced while the next welcome was being built) comes
+/// again: it is taken, changes nothing, and the link stays up.
+#[tokio::test]
+async fn a_restore_result_sent_again_is_taken_and_changes_nothing() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+    assert_eq!(pause(&app, &mut d, thread, true, mark).await, Some(1));
+    archive(&app, &token, thread).await;
+    app.message(&token, thread, "m-again", "again").await;
+
+    let (mut d, w) = fresh_daemon(&app, 2).await;
+    assert_eq!(w.restore.expect("a restore").manifest.n, Some(1));
+    // The result reaches the control plane over the earlier link.
+    let generation = row(&app, thread).await.generation;
+    let done = RestoreDone {
+        ok: true,
+        capsule_n: 1,
+        last_input_seq: mark,
+        error: None,
+        warnings: Vec::new(),
+    };
+    assert!(
+        app.core
+            .store
+            .restore_done(thread, generation, &done)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let before = app.event_types(thread).await;
+
+    // The daemon sends its stored result again on this link.
+    restored(&mut d, 1, mark).await;
+    app.wait_state(thread, "active").await;
+    let seq = app.message(&token, thread, "m-after", "after").await;
+    // The link stays up and inputs flow (the held one, then this one).
+    d.until(|m| matches!(m, ControlToDaemon::Input(i) if i.seq == seq).then_some(()))
+        .await;
+    let restored_events =
+        |events: &[(i64, String)]| events.iter().filter(|(_, t)| t == "thread.restored").count();
+    assert_eq!(
+        restored_events(&app.event_types(thread).await),
+        restored_events(&before)
+    );
+    assert_eq!(row(&app, thread).await.generation, generation);
+
+    // A result for another capsule is still refused.
+    let other = RestoreDone {
+        ok: true,
+        capsule_n: 7,
+        last_input_seq: mark,
+        error: None,
+        warnings: Vec::new(),
+    };
+    assert!(
+        app.core
+            .store
+            .restore_done(thread, generation, &other)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn a_restore_plan_that_fails_leaves_the_boot_token_usable() {
     let db = need_db!();

@@ -699,8 +699,9 @@ impl Store {
     /// The daemon restored its capsule: clear the pending restore and
     /// `capsule_stale`, mirror the input mark, append `thread.restored`, and
     /// a `notice` (`restored_older_capsule`) when the restored capsule is
-    /// older than the thread's latest work. `None` when no restore is
-    /// pending for `generation`.
+    /// older than the thread's latest work. The same result again, once
+    /// recorded for `generation`, changes nothing. `None` when `generation`
+    /// is not waking with that restore pending or done.
     pub async fn restore_done(
         &self,
         thread_id: Uuid,
@@ -708,16 +709,36 @@ impl Store {
         done: &RestoreDone,
     ) -> StoreResult<Option<Committed>> {
         let mut tx = self.pool.begin().await?;
-        let row: Option<(i64, Option<i64>, Option<i64>, bool)> = sqlx::query_as(
-            "SELECT generation, restore_n, capsule_n, capsule_stale FROM threads WHERE id = $1 FOR UPDATE",
+        let row: Option<(String, i64, Option<i64>, Option<i64>, bool)> = sqlx::query_as(
+            "SELECT state, generation, restore_n, capsule_n, capsule_stale FROM threads
+             WHERE id = $1 FOR UPDATE",
         )
         .bind(thread_id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((at, Some(restore_n), latest, stale)) = row else {
+        let Some((state, at, pending, latest, stale)) = row else {
             return Ok(None);
         };
         if at != generation {
+            return Ok(None);
+        }
+        let Some(restore_n) = pending else {
+            // Restored already at this generation: the only way a pending
+            // restore clears without a new generation or leaving the
+            // running states.
+            if !matches!(state.as_str(), "waking" | "active" | "pausing") {
+                return Ok(None);
+            }
+            let last: Option<i64> = sqlx::query_scalar(
+                "SELECT (data->>'capsule_n')::bigint FROM events
+                 WHERE thread_id = $1 AND type = 'thread.restored' ORDER BY seq DESC LIMIT 1",
+            )
+            .bind(thread_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            return Ok((last == Some(done.capsule_n)).then(Committed::none));
+        };
+        if state != "waking" || done.capsule_n != restore_n {
             return Ok(None);
         }
         let at_seq: i64 = sqlx::query_scalar("SELECT at_seq FROM capsules WHERE thread_id = $1 AND n = $2")

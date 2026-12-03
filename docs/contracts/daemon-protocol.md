@@ -265,7 +265,9 @@ seconds to 10 seconds, with jitter, forever.
 - `restore` is offered in every `welcome` until the control plane has
   recorded `restore.done` for it, whatever `hello.start` says. A daemon
   that is already running that restore ignores the repeat; one that has
-  finished it sends its `restore.done` again.
+  finished it sends its `restore.done` again. A `restore.done` the control
+  plane already recorded for the same generation and `capsule_n` is taken
+  and changes nothing.
 - Optional fields are omitted when they have no value.
 
 After acting on `welcome` the daemon resends its unacknowledged events, then
