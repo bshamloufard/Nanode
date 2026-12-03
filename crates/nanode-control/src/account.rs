@@ -99,10 +99,10 @@ async fn start(core: &Core, user: Uuid) -> StoreResult<()> {
     .map_err(|e| crate::store::StoreError::Corrupt(format!("account deletion task: {e}")))?
 }
 
-/// Carry the deletion on in the background now, whether or not its last
-/// pass failed lately: something moved it on (the request, or its last
-/// thread gone). A pass already running for the user runs once more when
-/// it ends instead.
+/// Carry the deletion on in the background now: something moved it on
+/// (the request, or its last thread gone). A pass already running for the
+/// user runs once more when it ends instead, unless it failed; an account
+/// waiting after a failure is left to the tick.
 pub(crate) fn carry_soon(core: &Core, user: Uuid) {
     if core.account_passes.begin(user, true, Utc::now()) {
         spawn_pass(core, user);
@@ -154,16 +154,17 @@ impl Passes {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Whether to start a pass for `user` now. Never beside a running one
-    /// (`now_asked` asks that one to run again); from the tick (`now_asked`
-    /// false) not before the wait after a failure has passed.
+    /// Whether to start a pass for `user` now: never beside a running one
+    /// (`now_asked`, from something that moved the deletion on, asks that
+    /// one to run once more), and never before the wait after a failure
+    /// has passed.
     fn begin(&self, user: Uuid, now_asked: bool, now: DateTime<Utc>) -> bool {
         let mut s = self.state();
         if let Some(again) = s.running.get_mut(&user) {
             *again |= now_asked;
             return false;
         }
-        if !now_asked && s.waiting.get(&user).is_some_and(|(at, _)| *at > now) {
+        if s.waiting.get(&user).is_some_and(|(at, _)| *at > now) {
             return false;
         }
         s.running.insert(user, false);
@@ -173,8 +174,8 @@ impl Passes {
     /// A pass for `user` ended with `outcome`. A failure (objects or the
     /// sign-in user left, or an error) waits `first`, then twice the last
     /// wait, up to `max`; anything else forgets the waits. `true` when
-    /// another pass was asked for meanwhile: the caller runs it, and the
-    /// user stays running.
+    /// another pass was asked for meanwhile and this one did not fail: the
+    /// caller runs it, and the user stays running.
     fn end(
         &self,
         user: Uuid,
@@ -194,7 +195,7 @@ impl Passes {
         } else {
             s.waiting.remove(&user);
         }
-        if s.running.get(&user).copied().unwrap_or(false) {
+        if !failed && s.running.get(&user).copied().unwrap_or(false) {
             s.running.insert(user, false);
             return true;
         }
@@ -437,13 +438,17 @@ mod tests {
         let (waiting, soonest) = passes.waiting(t0, None);
         assert_eq!(waiting, vec![user]);
         assert_eq!(soonest, Some(t0 + chrono::Duration::minutes(1)));
-        assert!(!passes.begin(user, false, t0 + chrono::Duration::seconds(59)));
-        // Something that moved it on starts one at once.
-        assert!(passes.begin(user, true, t0));
-        assert!(!passes.end(user, &Ok(Carried::ObjectsLeft), t0, limits));
-        let (_, soonest) = passes.waiting(t0, None);
-        assert_eq!(soonest, Some(t0 + chrono::Duration::minutes(2)), "doubled");
-        let later = t0 + chrono::Duration::minutes(3);
+        let soon = t0 + chrono::Duration::seconds(59);
+        assert!(!passes.begin(user, false, soon));
+        assert!(!passes.begin(user, true, soon), "not even when asked");
+        let t1 = t0 + chrono::Duration::minutes(1);
+        assert!(passes.begin(user, false, t1));
+        // Asked for while running, but this one failed: the wait wins.
+        assert!(!passes.begin(user, true, t1));
+        assert!(!passes.end(user, &Ok(Carried::ObjectsLeft), t1, limits));
+        let (_, soonest) = passes.waiting(t1, None);
+        assert_eq!(soonest, Some(t1 + chrono::Duration::minutes(2)), "doubled");
+        let later = t1 + chrono::Duration::minutes(3);
         assert!(passes.waiting(later, None).0.is_empty());
         assert!(passes.begin(user, false, later));
         // Asked for while running: one more pass when it ends.
