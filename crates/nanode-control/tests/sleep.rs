@@ -1190,12 +1190,15 @@ async fn a_thread_is_deleted_from_every_state() {
         assert_eq!(status, 404, "{state}: {body}");
         assert_eq!(body["error"]["code"], "thread_not_found");
     }
-    let kept: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM usage_ledger WHERE user_id = $1 AND thread_id IS NULL")
-            .bind(user)
-            .fetch_one(&app.db.pool)
-            .await
-            .unwrap();
+    // The five model rows written above; the machines' own sandbox rows are
+    // kept beside them.
+    let kept: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM usage_ledger WHERE user_id = $1 AND thread_id IS NULL AND kind = 'model'",
+    )
+    .bind(user)
+    .fetch_one(&app.db.pool)
+    .await
+    .unwrap();
     assert_eq!(kept, 5);
 }
 

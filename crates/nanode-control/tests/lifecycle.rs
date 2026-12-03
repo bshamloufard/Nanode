@@ -249,8 +249,20 @@ async fn a_machine_created_for_a_superseded_wake_is_destroyed() {
     // Both creates return. The superseded one destroys its own machine.
     drop(gate);
     app.provider.boot(1).await;
+    // The row is marked after the provider's destroy returns (with the
+    // machine's last usage row), so wait for both.
     tokio::time::timeout(common::WAIT, async {
-        while app.provider.with(|s| s.live.len()) > 1 {
+        loop {
+            let row_live: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM sandboxes WHERE thread_id = $1 AND generation = 1 AND destroyed_at IS NULL",
+            )
+            .bind(thread)
+            .fetch_one(&app.db.pool)
+            .await
+            .unwrap();
+            if app.provider.with(|s| s.live.len()) <= 1 && row_live == 0 {
+                return;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
