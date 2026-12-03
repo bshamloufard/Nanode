@@ -327,6 +327,7 @@ Body keys: `model, messages, max_tokens, stream:true, system, tools, thinking`.
 - `thinking` takes one of two values:
   - `{"type":"disabled"}` when the level is off. It is still sent.
   - `{"type":"enabled","budget_tokens":16384,"display":"summarized"}` at level high. The budgets are set in `thinkingBudgets`.
+  - With `"reasoning": false` on the model, no `thinking` key is sent at all. With `"reasoning": true` and the level off, `{"type":"disabled"}` is sent, which current models refuse with 400 (decision 0010). **verified** against the fake in `crates/nanode-fakes` (`tests/anthropic_pi.rs`).
 - `system` is one text block with `cache_control:{type:"ephemeral"}`. It contains the following parts, in order:
   - the preamble
   - `<tools>`, `<rules>` and `<docs>` (paths into `node_modules`)

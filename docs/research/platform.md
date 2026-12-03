@@ -644,6 +644,12 @@ Each base URL comes from config (see Environment variables), so tests point at l
   - HTTP 429 with `retry-after` and `anthropic-ratelimit-*` headers; 429 spend-cap with no `retry-after`; 529; 400. All use the §8.4 body with `request_id`.
 - `POST /v1/messages/count_tokens` returns `{"input_tokens":N}`.
 
+### Where the fakes are
+Phase 1 built the Anthropic, Supabase Auth and GitHub fakes in `crates/nanode-fakes` (modules `anthropic`, `supabase_auth`, `github`; binary `nanode-fakes`). Their module docs list what each checks and every behaviour they guess. Facts checked while building them, beyond the sections above:
+- The Supabase JWKS endpoint is public: the docs fetch it with a plain `createRemoteJWKSet` and no `apikey`. Its response carries `cache-control: public, max-age=600`. **confirmed** (https://supabase.com/docs/guides/auth/signing-keys, supabase/auth issue 1724).
+- GitHub refuses REST requests without a `User-Agent` header (403). Give reqwest one. **confirmed** (https://docs.github.com/en/rest/using-the-rest-api/getting-started-with-the-rest-api, "User-Agent"). The same page says an App JWT must use `Authorization: Bearer`, while installation tokens may use `Bearer` or `token`.
+- The Messages API reference lists `anthropic-version` as optional; the fake requires it, as this section and the phase-1 spec do. Consecutive messages with the same role are merged by the API, not refused.
+
 ---
 
 ## Environment variables
