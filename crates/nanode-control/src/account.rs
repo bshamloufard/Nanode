@@ -397,7 +397,7 @@ pub async fn tick(core: &Core) -> StoreResult<()> {
     Ok(())
 }
 
-/// The sweep's part: rows completed over a day ago.
+/// The sweep's part: rows completed over 7 days ago.
 pub async fn sweep(core: &Core) {
     if let Err(e) = core.store.sweep_account_deletions().await {
         tracing::warn!(error = %e, "sweep: deleting old account deletions failed");

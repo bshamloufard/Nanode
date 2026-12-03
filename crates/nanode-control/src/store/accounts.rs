@@ -248,11 +248,12 @@ impl Store {
         Ok(true)
     }
 
-    /// Delete rows completed over a day ago (the sweep): longer than any
-    /// token issued before them lives.
+    /// Delete rows completed over 7 days ago (the sweep): the longest life
+    /// Supabase lets a project give its access tokens, so a token issued
+    /// before the deletion finished is dead by the time its row goes.
     pub async fn sweep_account_deletions(&self) -> StoreResult<u64> {
         Ok(
-            sqlx::query("DELETE FROM account_deletions WHERE completed_at < now() - interval '24 hours'")
+            sqlx::query("DELETE FROM account_deletions WHERE completed_at < now() - interval '7 days'")
                 .execute(&self.pool)
                 .await?
                 .rows_affected(),

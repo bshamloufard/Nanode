@@ -430,14 +430,21 @@ async fn an_old_token_stays_refused_and_a_new_sign_in_starts_an_empty_account() 
     tick_until_done(&app, user).await;
     assert_eq!(rows_of(&app, user).await, vec![]);
 
-    // The sweep deletes the row a day after it completed.
-    app.core.sweep().await.unwrap().expect("no other sweep runs");
-    assert!(completed(&app, user).await.is_some(), "kept for a day");
-    sqlx::query("UPDATE account_deletions SET completed_at = now() - interval '25 hours' WHERE user_id = $1")
+    // The sweep deletes the row 7 days after it completed (the longest an
+    // access token can live), not before.
+    let aged = |age: &'static str| {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE account_deletions SET completed_at = now() - interval '{age}' WHERE user_id = $1"
+        )))
         .bind(user)
         .execute(&app.db.pool)
-        .await
-        .unwrap();
+    };
+    app.core.sweep().await.unwrap().expect("no other sweep runs");
+    assert!(completed(&app, user).await.is_some(), "kept");
+    aged("6 days 23 hours").await.unwrap();
+    app.core.sweep().await.unwrap().expect("no other sweep runs");
+    assert!(completed(&app, user).await.is_some(), "kept for 7 days");
+    aged("7 days 1 hour").await.unwrap();
     app.core.sweep().await.unwrap().expect("no other sweep runs");
     assert_eq!(completed(&app, user).await, None);
 }
