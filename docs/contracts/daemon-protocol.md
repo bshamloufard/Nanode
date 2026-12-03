@@ -252,8 +252,15 @@ seconds to 10 seconds, with jitter, forever.
   it before it accepts input, and report the result with `restore.done`.
 - `config.repo` has the shape of the client protocol's `repo` and is
   omitted for a thread without one. `config.git_user` is required.
-  `config.limits` is an object; version 1 names no fields in it, so a
-  reader treats it as opaque.
+  `config.limits` is an object of byte counts, each optional with the
+  default given: `untracked_file_cap` (5 MiB), `untracked_total_cap`
+  (50 MiB), `capsule_blob_cap` (512 MiB), `capsule_total_cap` (2 GiB). The
+  control plane sends the caps it enforces; a reader ignores fields it does
+  not know.
+- `restore` is offered in every `welcome` until the control plane has
+  recorded `restore.done` for it, whatever `hello.start` says. A daemon
+  that is already running that restore ignores the repeat; one that has
+  finished it sends its `restore.done` again.
 - Optional fields are omitted when they have no value.
 
 After acting on `welcome` the daemon resends its unacknowledged events, then
