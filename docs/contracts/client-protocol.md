@@ -211,8 +211,8 @@ HTTP upgrade.
 `caught_up` is the snapshot taken at `seq`: the thread's state as of the
 last event sent. `open_items` has one entry per item that had started and
 not completed by then, per delta kind, with the text the control plane held
-for it (for `tool_output`, only the last 32 KiB, with `text_offset` counting
-what was cut). The client sets its held text for each to the snapshot and
+for it (the last 256 KiB, for `tool_output` only the last 32 KiB, with
+`text_offset` counting what was cut). The client sets its held text for each to the snapshot and
 applies deltas from there ([events.md](events.md), guarantee 10).
 `terminals` are the open terminals and `desktop` the desktop's state.
 

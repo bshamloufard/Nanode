@@ -79,10 +79,14 @@ impl Bucket {
         }
     }
 
-    fn take(&mut self) -> bool {
+    fn refill(&mut self) {
         let now = Instant::now();
         self.level = (self.level + now.duration_since(self.at).as_secs_f64() * self.rate).min(self.capacity);
         self.at = now;
+    }
+
+    fn take(&mut self) -> bool {
+        self.refill();
         if self.level >= 1.0 {
             self.level -= 1.0;
             true
@@ -90,7 +94,18 @@ impl Bucket {
             false
         }
     }
+
+    /// Spend `amount` already used; false once the bucket is overdrawn.
+    fn spend(&mut self, amount: f64) -> bool {
+        self.refill();
+        self.level -= amount;
+        self.level >= 0.0
+    }
 }
+
+/// The least a delta counts against the byte quota, so that tiny deltas
+/// cannot come in unbounded numbers.
+pub const DELTA_MIN_BYTES: usize = 256;
 
 /// Why the connection ends: a close code and a reason for the log.
 #[derive(Debug)]
@@ -211,6 +226,7 @@ async fn run(core: Core, mut socket: WebSocket, token: Option<Secret>) {
             core.tunables.request_rate,
             core.tunables.rate_window,
         ))),
+        delta_bytes: Bucket::new(core.tunables.delta_byte_rate, core.tunables.rate_window),
         last_seen_write: None,
         last_activity: None,
         last_mark: None,
@@ -269,6 +285,7 @@ struct Session {
     welcome_abort: bool,
     events: Bucket,
     requests: Arc<Mutex<Bucket>>,
+    delta_bytes: Bucket,
     last_seen_write: Option<Instant>,
     last_activity: Option<chrono::DateTime<Utc>>,
     last_mark: Option<i64>,
@@ -575,13 +592,17 @@ impl Session {
             DaemonToControl::Hello(_) => Err(Close(close::PROTOCOL_VIOLATION, "second hello")),
             DaemonToControl::Event(event) => self.on_event(sink, event).await,
             DaemonToControl::Delta(delta) => {
-                self.core.hub.delta(
+                let walked = self.core.hub.delta(
                     self.thread_id,
                     &delta.item_id,
                     &delta.kind,
                     delta.offset,
                     &delta.text,
                 );
+                let cost = text.len().max(DELTA_MIN_BYTES) + walked;
+                if !self.delta_bytes.spend(cost as f64) {
+                    return Err(Close(close::RATE_LIMITED, "over the delta byte rate"));
+                }
                 self.touch_activity().await
             }
             DaemonToControl::Status(status) => self.on_status(status).await,

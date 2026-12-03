@@ -13,6 +13,52 @@ use serde_json::json;
 use uuid::Uuid;
 
 #[tokio::test]
+async fn too_many_events_close_with_4429() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| {
+        t.event_rate = 3;
+        t.rate_window = std::time::Duration::from_secs(1);
+    })
+    .await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    // n = 0 is a resend of nothing: acknowledged, and counted.
+    for _ in 0..3 {
+        d.send(&ev(0, "turn.started", None, json!({}))).await;
+    }
+    d.until(|m| matches!(m, ControlToDaemon::EventAck(_)).then_some(()))
+        .await;
+    // The fourth within the window is one too many.
+    d.send(&ev(0, "turn.started", None, json!({}))).await;
+    assert_eq!(d.closed().await, close::RATE_LIMITED);
+}
+
+#[tokio::test]
+async fn a_flood_of_delta_bytes_closes_with_4429() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| {
+        t.delta_byte_rate = 64 * 1024;
+        t.rate_window = std::time::Duration::from_secs(1);
+    })
+    .await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let chunk = "x".repeat(16 * 1024);
+    for i in 0..8u64 {
+        d.send(&DaemonToControl::Delta(nanode_proto::daemon::DaemonDelta {
+            item_id: "it-1".to_owned(),
+            kind: nanode_proto::common::DeltaKind::Text,
+            offset: i * chunk.len() as u64,
+            text: chunk.clone(),
+        }))
+        .await;
+    }
+    assert_eq!(d.closed().await, close::RATE_LIMITED);
+}
+
+#[tokio::test]
 async fn boot_token_is_single_use() {
     let db = need_db!();
     let app = TestApp::start(db).await;

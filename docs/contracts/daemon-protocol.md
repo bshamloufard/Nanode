@@ -433,6 +433,8 @@ Per-thread limits. Defaults are configuration of the control plane.
 | Capsule size | 512 MiB per blob, 2 GiB per capsule (`total_bytes`) | `capsule.begin` or `capsule.commit` fails with `quota_exceeded` |
 | Event rate | 100 events per second, averaged over 10 seconds | The socket is closed with 4429; the daemon backs off and resends |
 | Request rate | 20 daemon requests per second, averaged over 10 seconds | The request fails with `quota_exceeded` |
+| Delta bytes | 1 MiB per second per connection, averaged over 10 seconds. A delta counts its frame (at least 256 bytes) plus the held text the control plane walked to apply it (a rewind into held text, a trim) | The socket is closed with 4429 |
+| Held text | 256 KiB per open `text` or `reasoning` item, 32 KiB per `tool_output` item, the tail kept; 16 open items per thread | A snapshot carries the tail with its `text_offset`; deltas for a 17th item, or of a kind other than the item's, are dropped |
 
 ## Codes
 

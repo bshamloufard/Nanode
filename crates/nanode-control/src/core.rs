@@ -54,7 +54,12 @@ pub struct Tunables {
     pub event_rate: u32,
     /// Daemon requests per second, averaged over the same window.
     pub request_rate: u32,
-    /// The averaging window of the two rates (10 s).
+    /// Delta bytes per second from one daemon connection, averaged over the
+    /// same window (1 MiB). Each delta counts its frame, at least
+    /// [`crate::daemon_ws::DELTA_MIN_BYTES`], and the held text the hub
+    /// walked for it.
+    pub delta_byte_rate: u32,
+    /// The averaging window of the rates (10 s).
     pub rate_window: Duration,
     /// Create the `auth.users` row on first sight of a user. Only for a
     /// plain Postgres without Supabase Auth (tests, local runs); never on
@@ -83,6 +88,7 @@ impl Default for Tunables {
             abort_grace: Duration::from_secs(60),
             event_rate: 100,
             request_rate: 20,
+            delta_byte_rate: 1024 * 1024,
             rate_window: Duration::from_secs(10),
             create_auth_users: false,
             git_user: GitUser {
