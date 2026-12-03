@@ -95,35 +95,43 @@ USER_ID="${NANODE_FAKES_USERS#*:}"
 psql -q "$DATABASE_URL" -c "insert into auth.users (id, email) values ('$USER_ID', '$EMAIL') on conflict do nothing"
 
 # Sign the dev user in, and link their GitHub account through the real
-# flow, as a browser would: the install page signed in as the fake's GitHub
-# user acme (admin of acme/web), the linking page, its confirm button.
+# flow: `nanode github link` prints the URLs; a browser signed in as the
+# fake's GitHub user acme (admin of acme/web) opens the install page and is
+# sent back to the linking page, which shows a link code; the client reads
+# the code and finishes the link.
 export NANODE_URL="http://127.0.0.1:$PORT" NANODE_CONFIG_DIR="$RUN/client"
 nanode() { target/debug/nanode "$@"; }
 nanode login --email "$EMAIL" --password "$PASSWORD" >/dev/null
 GITHUB_SESSION="${NANODE_FAKES_GITHUB_USERS##*:}"
-install_url="$(nanode github link --json | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')"
+coproc LINK { nanode github link --json; }
+link_pid=$LINK_PID
+read -r urls <&"${LINK[0]}"
+install_url="$(printf '%s' "$urls" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')"
 callback="$(curl -s -o /dev/null -w '%{redirect_url}' -H "Cookie: user_session=$GITHUB_SESSION" "$install_url")"
-confirm="$(curl -s "$callback" | sed -n 's/.*name="confirm" value="\([^"]*\)".*/\1/p')"
-curl -sf -o /dev/null --data-urlencode "confirm=$confirm" "$NANODE_URL/v1/github/callback/confirm" \
-  || { echo "linking the dev user's GitHub account failed" >&2; exit 1; }
+link_code="$(curl -s "$callback" | sed -n 's/.*<code id="link-code">\([A-Za-z0-9_-]*\)<\/code>.*/\1/p')"
+printf '%s\n' "$link_code" >&"${LINK[1]}"
+wait "$link_pid" || { echo "linking the dev user's GitHub account failed" >&2; exit 1; }
 nanode github repos | grep -q 'acme/web' || { echo "acme/web is not linked" >&2; exit 1; }
 
 # `$RUN/ci-fail <branch>`: GitHub's signed webhook for a failed CI run on a
-# branch of acme/web a thread pushed, at the commit it pushed. The fake
-# never ran that CI, so the trigger says the log could not be fetched.
+# branch of acme/web a thread pushed, at the commit it pushed, started by
+# that push (`event` push, the head repository acme/web itself: a run from
+# a fork or started by hand is ignored). The fake never ran that CI, so the
+# trigger says the log could not be fetched.
 cat >"$RUN/ci-fail" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 branch="\${1:?usage: \$0 <branch>}"
 secret="\$(sed -n 's/^GITHUB_WEBHOOK_SECRET=//p' "$RUN/fakes.env")"
 installation="\$(sed -n 's/^NANODE_FAKES_INSTALLATIONS=acme://p' "$RUN/fakes.env")"
+repo_id="\$(sed -n 's/^NANODE_FAKES_REPOS=.*acme\/web:\([0-9]*\).*/\1/p' "$RUN/fakes.env")"
 sha="\$(psql -tA "$DATABASE_URL" -v branch="\$branch" <<'SQL'
 select head_sha from thread_watches where repo_full_name = 'acme/web' and branch = :'branch' limit 1
 SQL
 )"
 [ -n "\$sha" ] || { echo "no thread pushed \$branch" >&2; exit 1; }
 run=\$((RANDOM * 32768 + RANDOM))
-body="\$(printf '{"action":"completed","installation":{"id":%s},"repository":{"full_name":"acme/web"},"workflow_run":{"id":%s,"run_attempt":1,"name":"CI","head_branch":"%s","head_sha":"%s","conclusion":"failure","html_url":"https://github.example/acme/web/actions/runs/%s"}}' "\$installation" "\$run" "\$branch" "\$sha" "\$run")"
+body="\$(printf '{"action":"completed","installation":{"id":%s},"repository":{"id":%s,"full_name":"acme/web"},"workflow_run":{"id":%s,"run_attempt":1,"name":"CI","event":"push","head_repository":{"id":%s,"full_name":"acme/web"},"head_branch":"%s","head_sha":"%s","conclusion":"failure","html_url":"https://github.example/acme/web/actions/runs/%s"}}' "\$installation" "\$repo_id" "\$run" "\$repo_id" "\$branch" "\$sha" "\$run")"
 signature="\$(printf '%s' "\$body" | openssl dgst -sha256 -hmac "\$secret" | sed 's/^.* //')"
 curl -s -w ' %{http_code}\n' -H 'Content-Type: application/json' -H 'X-GitHub-Event: workflow_run' \\
   -H "X-GitHub-Delivery: dev-\$run" -H "X-Hub-Signature-256: sha256=\$signature" \\
@@ -191,7 +199,9 @@ value itself (terminals are not scrubbed). \`nanode secrets\` lists the
 names.
 
 GitHub: $EMAIL is linked to the fake GitHub user acme (\`nanode github
-repos\`). A CI failure: have a thread push a branch (for example
+repos\`). \`nanode github link\` links again: open its URL with the cookie
+user_session=$GITHUB_SESSION (the fake's acme), and paste the link code
+the last page shows. A CI failure: have a thread push a branch (for example
 nanode/demo), then
 
   $RUN/ci-fail nanode/demo
