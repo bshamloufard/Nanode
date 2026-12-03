@@ -16,7 +16,8 @@ use nanode_fakes::s3::{FakeS3, FakeS3Config};
 use nanode_fakes::supabase_auth::{FakeSupabaseAuth, FakeSupabaseAuthConfig};
 use nanode_proto::Secret;
 use nanode_sandbox::local::{LocalConfig, LocalProvider};
-use nanode_sandbox::{LABEL_THREAD, SandboxInfo, SandboxProvider as _};
+use nanode_sandbox::{LABEL_THREAD, ProviderCheckHooks as _, SandboxInfo, SandboxProvider as _};
+use sha2::{Digest as _, Sha256};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -597,6 +598,16 @@ impl System {
         machines.remove(0)
     }
 
+    /// Kills every process of the machine (its daemon, Pi, whatever the
+    /// agent runs) and keeps its directory, as a machine that crashed.
+    pub async fn kill_machine(&self, machine: &SandboxInfo) {
+        let provider = LocalProvider::new(LocalConfig::new(&self.sandbox_root, &self.bins.nanoded));
+        provider
+            .force_stop(&machine.sandbox)
+            .await
+            .expect("killing the machine's processes");
+    }
+
     /// The thread's workspace in its one machine.
     pub async fn workspace(&self, thread: Uuid) -> PathBuf {
         let machine = self.only_machine(thread).await;
@@ -618,6 +629,34 @@ impl System {
             capsule_n,
             capsule_stale,
         })
+    }
+
+    /// How many rows mention the thread, per table: `threads` by `id`, and
+    /// every other table of the `public` schema with a `thread_id` column.
+    /// Tables with none are left out.
+    pub async fn rows_of(&self, thread: Uuid) -> Vec<(String, i64)> {
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT table_name::text FROM information_schema.columns \
+             WHERE table_schema = 'public' AND column_name = 'thread_id' ORDER BY table_name",
+        )
+        .fetch_all(&self.db.pool)
+        .await
+        .expect("listing the tables");
+        let mut counts = Vec::new();
+        let queries =
+            std::iter::once(("threads".to_owned(), "id")).chain(tables.into_iter().map(|t| (t, "thread_id")));
+        for (table, column) in queries {
+            let sql = format!("SELECT count(*) FROM public.{table} WHERE {column} = $1");
+            let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .bind(thread)
+                .fetch_one(&self.db.pool)
+                .await
+                .expect("counting rows");
+            if n > 0 {
+                counts.push((table, n));
+            }
+        }
+        counts
     }
 
     /// Waits until the thread is in `state` (checked every 50 ms) and
@@ -677,6 +716,52 @@ impl System {
         serde_json::from_str(&body).unwrap_or(serde_json::Value::Null)
     }
 
+    /// Checks the thread's latest capsule from both sides: the control
+    /// plane recorded every blob of its manifest as verified, and every
+    /// blob is in the fake S3 under the thread's prefix with bytes that hash
+    /// to its name. Returns the capsule's number; panics otherwise.
+    pub async fn assert_latest_capsule_verified(&self, thread: Uuid) -> i64 {
+        let row = self.thread_row(thread).await.expect("the thread");
+        let n = row
+            .capsule_n
+            .unwrap_or_else(|| panic!("thread {thread} has no capsule"));
+        let (manifest,): (serde_json::Value,) =
+            sqlx::query_as("SELECT manifest FROM capsules WHERE thread_id = $1 AND n = $2")
+                .bind(thread)
+                .bind(n)
+                .fetch_one(&self.db.pool)
+                .await
+                .expect("the latest capsule's manifest");
+        let prefix = format!("capsules/{}/{thread}/", self.user.id);
+        assert!(
+            self.s3.object(&format!("{prefix}manifests/{n}.json")).is_some(),
+            "manifest {n} of {thread} is in storage"
+        );
+        let mut blobs = Vec::new();
+        blob_refs(&manifest, &mut blobs);
+        assert!(!blobs.is_empty(), "a manifest refers to blobs: {manifest}");
+        for digest in blobs {
+            let (verified,): (Option<chrono::DateTime<chrono::Utc>>,) =
+                sqlx::query_as("SELECT verified_at FROM capsule_blobs WHERE thread_id = $1 AND sha256 = $2")
+                    .bind(thread)
+                    .bind(&digest)
+                    .fetch_one(&self.db.pool)
+                    .await
+                    .unwrap_or_else(|e| panic!("blob {digest} of {thread} is recorded: {e}"));
+            assert!(verified.is_some(), "blob {digest} of {thread} is verified");
+            let bytes = self
+                .s3
+                .object(&format!("{prefix}blobs/{digest}"))
+                .unwrap_or_else(|| panic!("blob {digest} of {thread} is in storage"));
+            assert_eq!(
+                hex::encode(Sha256::digest(&bytes)),
+                digest,
+                "blob {digest} hashes to its name"
+            );
+        }
+        n
+    }
+
     /// The object keys under the thread's capsule prefix in the fake S3.
     pub fn capsule_keys(&self, thread: Uuid) -> Vec<String> {
         let prefix = format!("capsules/{}/{thread}/", self.user.id);
@@ -732,6 +817,22 @@ impl Drop for System {
         .join();
         self.db.drop_now();
         drop(self.dir.take());
+    }
+}
+
+/// The digests of every `"blob": "sha256:…"` reference in a manifest.
+fn blob_refs(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                match (k.as_str(), v.as_str().and_then(|s| s.strip_prefix("sha256:"))) {
+                    ("blob", Some(digest)) => out.push(digest.to_owned()),
+                    _ => blob_refs(v, out),
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|v| blob_refs(v, out)),
+        _ => {}
     }
 }
 

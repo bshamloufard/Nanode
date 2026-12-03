@@ -1482,12 +1482,15 @@ name = "nanode-e2e"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
+ "hex",
  "nanode-control",
  "nanode-fakes",
  "nanode-proto",
  "nanode-sandbox",
  "reqwest",
  "serde_json",
+ "sha2",
  "sqlx",
  "tempfile",
  "tokio",
