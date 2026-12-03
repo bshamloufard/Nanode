@@ -18,9 +18,15 @@ devices and everything else change through the control plane's API, which
 validates them. The control plane connects with a role that bypasses
 row-level security and is the only writer.
 
-Every `user_id` column refers to `auth.users`. Deleting a user deletes their
-rows in every table, except `usage_ledger`, which keeps the rows, so spend is
-kept, and sets their `user_id` to null.
+Deleting a user deletes their rows in every table, except `usage_ledger`,
+which keeps the rows, so spend is kept, and sets their `user_id` to null.
+The `user_id` of `user_settings`, `threads`, `devices`, `user_secrets`,
+`github_installations` and `usage_ledger` is a foreign key to `auth.users`.
+Tables whose rows belong to a thread (`events`, `client_messages`,
+`artifacts`, `approvals` and the rest) are removed with the thread and carry
+no key to `auth.users` of their own: a transaction that holds a thread's row
+must never then need its user's row, or it can deadlock with the user's
+deletion, which takes them in the other order.
 
 | Table | One row per | Key columns |
 |---|---|---|

@@ -238,10 +238,13 @@ that has just connected (`welcome.restore`):
       `git checkout --detach <head_commit>`. Without a `head_commit`:
       `git symbolic-ref HEAD refs/heads/<branch>`, leaving the branch
       unborn.
-   4. `git read-tree <wip_index_commit>`: the index is as it was.
-   5. `git restore --source=<wip_worktree_commit> --worktree -- .`: tracked
-      files on disk are as they were, including deletions, and the index is
-      untouched.
+   4. `git read-tree --reset -u <wip_worktree_commit>`: tracked files on
+      disk are as they were, including deletions. (Restoring the files with
+      `git restore --worktree` after setting the index would leave a file
+      whose deletion was staged, and the old name of a staged rename, on
+      disk as untracked files.)
+   5. `git read-tree <wip_index_commit>`: the index is as it was, and the
+      files on disk are untouched.
    6. Delete the three `refs/nanode/*` refs.
    7. Unpack `untracked` into the repository.
 3. Unpack `loose_files` into the workspace.
