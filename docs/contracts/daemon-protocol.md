@@ -72,7 +72,9 @@ fresh file at the same path (sandbox-provider.md). When the control plane
 closes the socket with 4401, the daemon reads that path again; if a file is
 there it connects with its boot token, which is how a VM paused for longer
 than its session token's life gets back in. If no file is there it retries
-with backoff.
+with backoff. The daemon keeps the control URL beside its session token
+(`$NANODE_HOME/run/control_url`), so a restarted daemon that finds no boot
+file still knows where to dial.
 
 ### Forwarder
 
@@ -236,7 +238,7 @@ The control plane closes the socket with these codes:
 | 4400 | A message broke this protocol (for example an event type the daemon may not write, or a wrong `turn_id`) | Logs it, reconnects with backoff |
 | 4401 | Token missing, invalid or expired | Reads the boot file again (above), reconnects |
 | 4403 | The thread is not `waking`, `active` or `pausing` | Reconnects with backoff |
-| 4409 | A newer connection for the same sandbox replaced this one | Stops using this connection |
+| 4409 | A newer connection for the same sandbox replaced this one | Drops this connection. If it was a connection the daemon had already given up on, nothing more; if it was the one in use, reconnects with backoff. |
 | 4410 | The sandbox's generation is no longer current | Stops the harness and exits |
 | 4429 | Over the event rate (see [Quotas](#quotas)) | Reconnects with backoff and resends |
 
@@ -352,6 +354,10 @@ daemon as lost at once: it bumps the generation (closing the socket with
 4410), closes the turn with code `daemon_lost`, and re-drives the thread.
 
 ## Liveness
+
+A paused machine keeps its TCP connection without knowing it is dead. When
+the control plane has paused a sandbox it closes the daemon's socket (1001);
+the daemon finds it closed when the machine resumes and reconnects at once.
 
 The control plane considers a sandbox's daemon lost when its socket has been
 closed for 120 seconds while the thread is `active`. It then closes any open
