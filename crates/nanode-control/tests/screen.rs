@@ -896,7 +896,12 @@ async fn live_views_are_revoked_on_pause_and_on_delete_and_keep_nothing_awake() 
 #[tokio::test]
 async fn live_view_refusals() {
     let db = need_db!();
-    let app = start(db).await;
+    // More requests than a user may make a minute.
+    let app = TestApp::start_with(db, |t| {
+        tune(t);
+        t.live_view_requests_per_minute = 100;
+    })
+    .await;
     let (_, token) = app.user();
     let (_, stranger) = app.user();
     let thread = app.thread(&token).await;
@@ -1081,6 +1086,70 @@ async fn a_desktop_that_stops_while_its_live_view_is_made_has_it_revoked() {
     let (status, body) = live_view(&app, &token, thread, &mut d).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(app.core.live_views.count(thread), 1);
+}
+
+#[tokio::test]
+async fn a_thread_keeps_two_live_views_and_a_third_revokes_the_oldest() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+
+    for _ in 0..2 {
+        let (status, body) = live_view(&app, &token, thread, &mut d).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    assert_eq!(app.core.live_views.count(thread), 2);
+    assert!(revoked(&app).is_empty());
+
+    let (status, body) = live_view(&app, &token, thread, &mut d).await;
+    assert_eq!(status, 200, "{body}");
+    eventually("the oldest is revoked at the provider", || async {
+        revoked(&app) == ["h-1"]
+    })
+    .await;
+    assert_eq!(app.core.live_views.count(thread), 2);
+}
+
+#[tokio::test]
+async fn live_view_requests_are_limited_per_user() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    let (_, other) = app.user();
+    let thread = app.thread(&token).await;
+    let second = app.thread(&token).await;
+    let others = app.thread(&other).await;
+
+    // Six a minute, whatever their answer and over all the user's threads.
+    for n in 0..6 {
+        let on = if n % 2 == 0 { thread } else { second };
+        let (status, body) = app.post(&token, &live_view_path(on), json!({})).await;
+        assert_eq!(
+            (status, body["error"]["code"].clone()),
+            (409, json!("thread_not_active"))
+        );
+    }
+    let r = app
+        .http
+        .post(app.url(&live_view_path(thread)))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(r.status().as_u16(), 429);
+    let wait: u64 = r.headers()["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((1..=60).contains(&wait), "retry-after {wait}");
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "rate_limited");
+
+    // Another user is not held up.
+    let (status, body) = app.post(&other, &live_view_path(others), json!({})).await;
+    assert_eq!(
+        (status, body["error"]["code"].clone()),
+        (409, json!("thread_not_active"))
+    );
 }
 
 #[tokio::test]
