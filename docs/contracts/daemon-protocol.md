@@ -616,7 +616,8 @@ same.
 
 The control plane sends `secrets.changed` to each of the user's connected
 daemons when a secret was set or deleted, and not when a request changed
-nothing. On `secrets.changed` the daemon asks again, and asks once more when a
+nothing (setting the value a secret already has, deleting a name that is
+not there). On `secrets.changed` the daemon asks again, and asks once more when a
 change arrives while it is waiting for an answer: the last change is
 never lost. Terminals made afterwards and the harness at its next start
 get the new values; nothing running is restarted. The agent's terminal is

@@ -1,5 +1,12 @@
 # Spec: linking GitHub, webhooks and CI triggers
 
+> **Changed after review.** Linking no longer ends with a confirmation
+> page and `POST /v1/github/callback/confirm`: the page shows a link code
+> and the signed-in client sends it to `POST /v1/github/link` (review
+> finding S3; decision 0019 rule 2; client-protocol.md, "Linking
+> GitHub"). The CI rules changed too (S1, S2, S6; webhooks.md). This
+> brief is kept as it was written.
+
 Phase 6. One implementer. In `crates/nanode-control`: `github` (the client
 routes and the linking flow), new modules `webhooks` and `triggers`,
 `store/installations.rs`, `store/watches.rs`, one migration

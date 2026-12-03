@@ -115,4 +115,4 @@ sees.
 `cargo test -p nanode-e2e a_secret_reaches_the_agent_only`: a secret set
 through the API is in the agent's environment on the next wake; when the
 agent prints it, the event shows `[redacted:NAME]`; the value appears
-nowhere in the database, the capsule's blobs or any log the test can read.
+nowhere in the database, the capsule's blobs or any log outside the machine that the test can read.

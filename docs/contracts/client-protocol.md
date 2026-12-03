@@ -257,7 +257,7 @@ establishes the first two and a first answer to the third:
 3. The callback answers a page that names the GitHub account and the
    repositories and shows a **link code**, good for ten minutes. Nothing
    in a browser can finish the link. When the service is configured with
-   the app's address (`NANODE_APP_LINK_URL`), the page has a button that
+   the app's address (`NANODE_APP_LINK_URL`), the page has a link that
    opens `<that address>?code=<link code>`; it always shows the code to
    copy, for a client that cannot be opened that way.
 4. The client, signed in, sends the code to `POST /v1/github/link`. Only
