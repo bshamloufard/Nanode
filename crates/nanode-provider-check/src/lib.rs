@@ -87,6 +87,10 @@ pub struct CheckConfig {
     pub settle: Duration,
     /// Deadline of each provider call.
     pub call_timeout: Duration,
+    /// The vendor is a simulation running on this computer (the fake
+    /// Daytona). It cannot switch users or give a machine its own kernel, so
+    /// step 4 reports those two points as not checked instead of failing.
+    pub simulated: bool,
 }
 
 impl CheckConfig {
@@ -103,6 +107,7 @@ impl CheckConfig {
             hello_timeout: Duration::from_secs(120),
             settle: Duration::from_secs(3),
             call_timeout: Duration::from_secs(600),
+            simulated: false,
         }
     }
 }
@@ -610,6 +615,10 @@ impl Run {
                     let who = String::from_utf8_lossy(&out.output).trim().to_owned();
                     if isolation == Isolation::Process {
                         step.note(format!("as {agent}: {who} (this provider ignores the user)"));
+                    } else if who != agent && self.config.simulated {
+                        step.note(format!(
+                            "NOT CHECKED: exec as {agent} ran as {who}; a simulated vendor cannot switch users"
+                        ));
                     } else if who != agent {
                         step.fail(format!("exec as {agent} ran as {who}"));
                     } else {
@@ -624,6 +633,9 @@ impl Run {
             let inside = self.sh(&sandbox, "cat /proc/sys/kernel/random/boot_id").await;
             let here = tokio::fs::read_to_string("/proc/sys/kernel/random/boot_id").await;
             match (inside, here) {
+                (Ok(inside), Ok(here)) if inside == here.trim() && self.config.simulated => {
+                    step.note("NOT CHECKED: own kernel; a simulated vendor runs on this computer's kernel");
+                }
                 (Ok(inside), Ok(here)) if inside == here.trim() => {
                     step.fail("the machine shares this computer's kernel, yet claims Vm isolation");
                 }

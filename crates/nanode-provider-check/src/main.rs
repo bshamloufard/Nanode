@@ -73,6 +73,11 @@ struct Args {
     #[arg(long, env = "NANODE_CHECK_SETTLE_SECS", default_value_t = 3)]
     settle_secs: u64,
 
+    /// The vendor is a simulation on this computer (the fake Daytona): user
+    /// switching and kernel isolation are reported as not checked.
+    #[arg(long, env = "NANODE_CHECK_SIMULATED")]
+    simulated: bool,
+
     /// Local provider: the machines' root. Default: a temporary directory,
     /// removed at the end.
     #[arg(long, env = "NANODE_CHECK_LOCAL_ROOT")]
@@ -141,6 +146,8 @@ async fn run(args: Args) -> anyhow::Result<bool> {
     config.agent_user = args.agent_user;
     config.hello_timeout = Duration::from_secs(args.hello_timeout_secs);
     config.settle = Duration::from_secs(args.settle_secs);
+    config.simulated = args.simulated;
+    let simulated = args.simulated;
     config.desktop = match (args.desktop_command, args.desktop_port) {
         (Some(command), Some(port)) => Some(Desktop { command, port }),
         _ => None,
@@ -150,7 +157,13 @@ async fn run(args: Args) -> anyhow::Result<bool> {
     let report = run_check(target, config, listener, |step| println!("{step}")).await;
     println!("timings: {}", report.timings);
     let passed = report.passed();
-    println!("{}", if passed { "result: PASS" } else { "result: FAIL" });
+    match (passed, simulated) {
+        (true, true) => println!(
+            "result: PASS against a simulated vendor only (user switching and kernel isolation not checked)"
+        ),
+        (true, false) => println!("result: PASS"),
+        (false, _) => println!("result: FAIL"),
+    }
     Ok(passed)
 }
 
@@ -178,12 +191,17 @@ fn local_target(root: PathBuf, daemon_bin: Option<PathBuf>) -> anyhow::Result<Ch
     })
 }
 
-/// The Daytona arm. `nanode_sandbox::daytona::from_env()` is being written
-/// by another implementer; the orchestrator joins it here (a provider that
-/// is also its hooks, `can_revoke_ports: true`, and its `verify()` as
-/// `verify_isolation`).
+/// The Daytona arm, configured from the `DAYTONA_*` environment variables.
 fn daytona_target() -> anyhow::Result<CheckTarget> {
-    bail!(
-        "the daytona provider is not built yet: nanode_sandbox::daytona::from_env() does not exist in this build"
-    )
+    let provider = Arc::new(nanode_sandbox::daytona::from_env().context("configuring the Daytona provider")?);
+    let verifier = provider.clone();
+    Ok(CheckTarget {
+        provider: provider.clone(),
+        hooks: provider,
+        can_revoke_ports: true,
+        verify_isolation: Some(Arc::new(move || {
+            let provider = verifier.clone();
+            Box::pin(async move { provider.verify().await.map_err(|e| e.to_string()) })
+        })),
+    })
 }

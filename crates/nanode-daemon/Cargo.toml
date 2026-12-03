@@ -32,6 +32,7 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+nanode-fakes = { path = "../nanode-fakes" }
 nanode-provider-check = { path = "../nanode-provider-check" }
 nanode-sandbox = { path = "../nanode-sandbox" }
 tempfile.workspace = true

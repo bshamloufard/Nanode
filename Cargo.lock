@@ -1078,6 +1078,7 @@ dependencies = [
  "chrono",
  "clap",
  "futures-util",
+ "nanode-fakes",
  "nanode-provider-check",
  "nanode-sandbox",
  "nix",
