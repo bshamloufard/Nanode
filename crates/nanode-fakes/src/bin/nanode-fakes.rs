@@ -55,7 +55,8 @@ struct Args {
     /// `/sandbox`).
     #[arg(long, default_value_t = 0)]
     apns_port: u16,
-    /// The bundle id the push service accepts as a topic.
+    /// The bundle id the push service accepts as a topic. Must be a bundle
+    /// id: it is printed as `APNS_TOPICS`, which the control plane checks.
     #[arg(long, default_value = nanode_fakes::apns::DEFAULT_TOPIC)]
     apns_topic: String,
     /// The model API key to accept; generated when absent.
@@ -185,9 +186,12 @@ async fn main() -> anyhow::Result<()> {
         ("APNS_PRIVATE_KEY", apns.private_key_pem().replace('\n', "\\n")),
         ("APNS_BASE_URL", trim(apns.url())),
         ("APNS_SANDBOX_BASE_URL", trim(apns.sandbox_url())),
+        // The bundle ids the control plane may push to: the fake's topic.
+        ("APNS_TOPICS", args.apns_topic.clone()),
         // Not read by the control plane: the bundle id a device must
-        // register with to be pushed to, and what a dev setup needs to link
-        // a user to an installation (`email:id,…` and `owner:id,…`).
+        // register with to be pushed to (the same as `APNS_TOPICS`), and
+        // what a dev setup needs to link a user to an installation
+        // (`email:id,…` and `owner:id,…`).
         // `NANODE_FAKES_INSTALLATIONS` stays last: `scripts/dev-up.sh`
         // waits for it.
         ("NANODE_FAKES_APNS_TOPIC", args.apns_topic.clone()),

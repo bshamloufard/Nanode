@@ -21,6 +21,7 @@
 //! No device token, provider token, private key or payload is ever logged.
 
 pub mod apns;
+mod queue;
 
 use std::sync::Arc;
 
@@ -171,6 +172,10 @@ const MAX_TOKEN_CHARS: usize = 512;
 /// The longest bundle id accepted (Apple's limit is 155 characters).
 const MAX_BUNDLE_ID_CHARS: usize = 155;
 
+/// The most devices with a token one user may have. Each push of a user is
+/// one request per device, so this bounds what one user costs the sender.
+pub const MAX_DEVICES: u32 = 10;
+
 fn device_id(raw: &str) -> ApiResult<Uuid> {
     Uuid::parse_str(raw).map_err(|_| ApiError::invalid("device_id must be a UUID."))
 }
@@ -193,18 +198,38 @@ async fn put_device(
         return Err(ApiError::invalid("environment must be sandbox or production."));
     }
     let bundle = body.bundle_id.as_str();
-    if bundle.is_empty()
-        || bundle.len() > MAX_BUNDLE_ID_CHARS
-        || !bundle
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-    {
+    if !is_bundle_id(bundle) {
         return Err(ApiError::invalid("bundle_id is not a bundle id."));
     }
-    core.store
-        .put_device(user, device, &token, environment, bundle)
+    // The topic is the operator's: a provider token is good for every app
+    // of the team, so a client must not pick another one.
+    if let Some(apns) = &core.config.apns
+        && !apns.topics.iter().any(|t| t == bundle)
+    {
+        return Err(ApiError::invalid(
+            "bundle_id is not an app this service sends pushes to.",
+        ));
+    }
+    let registered = core
+        .store
+        .put_device(user, device, &token, environment, bundle, MAX_DEVICES)
         .await?;
+    if !registered {
+        return Err(ApiError::invalid(format!(
+            "At most {MAX_DEVICES} devices can be registered; remove one first."
+        )));
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Whether `s` looks like a bundle id: letters, digits, dots and dashes,
+/// at most Apple's 155 characters. Neither a path nor a header can be made
+/// of one.
+pub fn is_bundle_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_BUNDLE_ID_CHARS
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
 /// `DELETE /v1/devices/{device_id}`: 204 whether or not it exists.
