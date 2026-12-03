@@ -181,7 +181,7 @@ const APPROVAL_TITLE: &str = "nanode-approval";
 pub fn start(
     settings: Settings,
     users: Resolution,
-    firewall_problem: Option<String>,
+    firewall: crate::firewall::Report,
     boot_id: Uuid,
     stop: watch::Sender<bool>,
     target: watch::Sender<Target>,
@@ -203,8 +203,8 @@ pub fn start(
         Resolution::Fatal(e) => (Runner::new(None), Some((NoticeLevel::Error, e))),
     };
     let user_fatal = matches!(user_problem, Some((NoticeLevel::Error, _)));
-    // The metadata firewall was asked for and is not in place (S10).
-    let fatal = user_fatal || firewall_problem.is_some();
+    // A firewall rule was asked for and is not in place (S10, H2).
+    let fatal = user_fatal || firewall.problem.is_some();
     let desktop = crate::desktop::Desktop::with_setup(
         runner.clone(),
         &settings.workspace,
@@ -362,9 +362,12 @@ pub fn start(
             core.notice(level, codes::AGENT_RUNS_AS_ROOT, &message);
         }
     }
-    if let Some(message) = firewall_problem {
+    if let Some(message) = firewall.problem {
         let message = format!("{message}; the harness is not started");
         core.notice(NoticeLevel::Error, codes::HARNESS_UNAVAILABLE, &message);
+    }
+    if let Some(message) = firewall.warning {
+        core.notice(NoticeLevel::Warning, codes::AGENT_RUNS_AS_ROOT, &message);
     }
     // Terminals start with the harness's directory and environment.
     core.terms.set_base(core.launch().cwd, core.terminal_env());
@@ -3346,6 +3349,7 @@ mod tests {
             exe: dir.path().join("no-nanoded"),
             chromium_bin: None,
             firewall: None,
+            firewall_closed_ports: None,
             test: Default::default(),
         };
         let (stop, mut stopped) = watch::channel(false);
@@ -3356,7 +3360,7 @@ mod tests {
             start(
                 settings,
                 Resolution::Same,
-                None,
+                crate::firewall::Report::default(),
                 Uuid::new_v4(),
                 stop,
                 target,

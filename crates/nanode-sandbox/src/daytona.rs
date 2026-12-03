@@ -54,6 +54,17 @@ const MAX_PREVIEW_SECS: u64 = 86_400;
 /// signed preview of one would hand a client the vendor's own agent.
 pub const RESERVED_PORTS: [u16; 3] = [2280, 22222, 33333];
 
+/// TCP ports in a Daytona machine that the agent's user may never connect
+/// to: Daytona's own daemon listens on them, on every address, and takes
+/// commands from anyone who reaches it from inside the machine. Toolbox
+/// (2280), SSH server (22220, which accepts any key), web terminal (22222)
+/// and recording dashboard (33333), from Daytona's daemon source
+/// (`apps/daemon`, v0.190.0). The daemon closes them to the agent's user
+/// with its firewall (`NANODE_FIREWALL_CLOSED_PORTS`); root and the
+/// sandbox's own user, which the adapter drives the machine as, still reach
+/// them.
+pub const AGENT_CLOSED_PORTS: [u16; 4] = [2280, 22220, 22222, 33333];
+
 /// Most pages `list` reads (200 sandboxes each).
 const MAX_LIST_PAGES: usize = 500;
 
@@ -118,7 +129,8 @@ impl DaytonaProvider {
             // Daytona v0 has no denylist. The daemon is started with
             // NANODE_FIREWALL=metadata (`daemon_command`): it refuses the
             // metadata addresses with nftables before the agent runs, and
-            // does not run the agent when it cannot.
+            // does not run the agent when it cannot. The same goes for
+            // AGENT_CLOSED_PORTS.
             blocks_metadata: false,
             sizes: config.sizes.clone(),
             regions: config.target.iter().cloned().collect(),
@@ -382,17 +394,25 @@ impl DaytonaProvider {
 
     /// The command line that starts the daemon, as root: the session runs
     /// as the sandbox's user, so through `sudo -n` unless that is root.
-    /// The argv is fixed; nothing in it comes from a caller. `env` sets
-    /// `NANODE_FIREWALL=metadata` after sudo has reset the environment:
-    /// Daytona does not block the cloud metadata addresses
-    /// (`blocks_metadata` is false), so the daemon does.
+    /// The argv is fixed; nothing in it comes from a caller. `env` sets the
+    /// firewall's settings after sudo has reset the environment:
+    /// `NANODE_FIREWALL=metadata` because Daytona does not block the cloud
+    /// metadata addresses (`blocks_metadata` is false), and
+    /// `NANODE_FIREWALL_CLOSED_PORTS` with [`AGENT_CLOSED_PORTS`], so the
+    /// agent cannot reach Daytona's own daemon inside the machine.
     fn daemon_command(&self, sb: &WireSandbox) -> Result<String, ProviderError> {
         let user = sb.user.as_deref().unwrap_or(&self.config.agent_user);
-        let mut argv = Vec::with_capacity(7);
+        let closed = AGENT_CLOSED_PORTS
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let closed = format!("NANODE_FIREWALL_CLOSED_PORTS={closed}");
+        let mut argv = Vec::with_capacity(8);
         if user != "root" {
             argv.extend(["sudo", "-n"]);
         }
-        argv.extend(["/usr/bin/env", "NANODE_FIREWALL=metadata"]);
+        argv.extend(["/usr/bin/env", "NANODE_FIREWALL=metadata", closed.as_str()]);
         argv.extend([self.config.daemon_path.as_str(), "--boot-file", BOOT_FILE_PATH]);
         quote_argv(&argv)
     }
@@ -1212,6 +1232,15 @@ mod tests {
             control_url: Url::parse("http://127.0.0.1:9/").unwrap(),
             boot_token: "nanode-dummy-boot".into(),
             thread_id: uuid::Uuid::nil(),
+        }
+    }
+
+    /// Every port a live view may not show is one the agent may not reach
+    /// either (H2).
+    #[test]
+    fn the_ports_closed_to_the_agent_include_every_reserved_one() {
+        for port in RESERVED_PORTS {
+            assert!(AGENT_CLOSED_PORTS.contains(&port), "{port}");
         }
     }
 

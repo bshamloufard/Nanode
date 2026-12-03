@@ -142,11 +142,16 @@ async fn the_metadata_firewall_is_not_asked_of_this_computer_fake_only() {
         sb["toolboxProxyUrl"].as_str().expect("toolbox"),
         sb["id"].as_str().expect("id")
     );
-    let command = "/usr/bin/env NANODE_FIREWALL=metadata sh -c 'echo fw=$NANODE_FIREWALL'";
+    let command = "/usr/bin/env NANODE_FIREWALL=metadata NANODE_FIREWALL_CLOSED_PORTS=2280,22222 \
+                   sh -c 'echo fw=$NANODE_FIREWALL ports=$NANODE_FIREWALL_CLOSED_PORTS.'";
     let (status, body) = api
         .call(reqwest::Method::POST, &execute, Some(json!({"command": command})))
         .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["result"].as_str().map(str::trim), Some("fw=off"), "{body}");
+    assert_eq!(
+        body["result"].as_str().map(str::trim),
+        Some("fw=off ports=."),
+        "{body}"
+    );
     api.fake.shutdown().await;
 }
