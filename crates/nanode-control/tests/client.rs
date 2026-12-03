@@ -1062,13 +1062,20 @@ async fn only_the_listed_users_may_use_the_service() {
         let mut socket = ClientConn::connect(&app, Some(token), Some(Uuid::new_v4())).await;
         assert_eq!(socket.closed().await, close::NOT_ALLOWED);
     }
-    // Nothing was stored for the stranger.
-    let rows: i64 = sqlx::query_scalar("select count(*) from user_settings where user_id = $1")
+    // Nothing was stored for the stranger: no settings, and `DELETE
+    // /v1/me` (which has its own extractor) wrote no account deletion.
+    for table in ["user_settings", "account_deletions"] {
+        let rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select count(*) from {table} where user_id = $1"
+        )))
         .bind(stranger)
         .fetch_one(&app.db.pool)
         .await
         .unwrap();
-    assert_eq!(rows, 0);
+        assert_eq!(rows, 0, "{table}");
+    }
+    // The request limit never gave them a bucket of their own.
+    assert_eq!(app.core.requests.users.len(), 2, "the two listed users only");
 
     // `*` lets in anyone who can sign in, but never an anonymous sign-in.
     let db = need_db!();
@@ -1084,4 +1091,46 @@ async fn only_the_listed_users_may_use_the_service() {
         (status, body["error"]["code"].as_str()),
         (403, Some("not_allowed"))
     );
+}
+
+/// H1: the request limit counts a user who may not use the service by
+/// address, as it counts a request without a valid token, so a list of
+/// strangers' tokens does not buy anyone a bucket of their own.
+#[tokio::test]
+async fn a_user_who_is_not_allowed_draws_on_the_address_limit() {
+    use nanode_control::auth::AllowedUsers;
+    let db = need_db!();
+    let allowed = AllowedUsers::parse("owner@example.test").unwrap();
+    let app = TestApp::start_full(
+        db,
+        |t| {
+            t.address_requests_per_sec = 1;
+            t.address_request_burst = 3;
+        },
+        |c| c.auth.allowed_users = allowed,
+        None,
+    )
+    .await;
+    for _ in 0..3 {
+        let stranger = app.jwks.token_with(
+            Uuid::new_v4(),
+            json!({"email": "someone@example.test", "is_anonymous": false}),
+        );
+        assert_eq!(app.get(&stranger, "/v1/me").await.0, 403);
+    }
+    let stranger = app.jwks.token_with(Uuid::new_v4(), json!({"is_anonymous": true}));
+    let (status, body) = app.get(&stranger, "/v1/me").await;
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (429, Some("rate_limited"))
+    );
+    // The same bucket as a request without a token.
+    assert_eq!(app.get("not-a-token", "/v1/me").await.0, 429);
+    assert_eq!(app.core.requests.users.len(), 0);
+    // A listed user has their own.
+    let owner = app.jwks.token_with(
+        Uuid::new_v4(),
+        json!({"email": "owner@example.test", "is_anonymous": false}),
+    );
+    assert_eq!(app.get(&owner, "/v1/me").await.0, 200);
 }
