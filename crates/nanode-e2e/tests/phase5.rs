@@ -495,9 +495,31 @@ async fn the_agent_sends_a_video() {
 // ---- Taking control ---------------------------------------------------------
 
 /// The page of the take-control test: one text field with the focus,
-/// filling the page, so a click anywhere on the page lands in it.
+/// filling the page, so a click anywhere on the page lands in it. It is
+/// green while the page has the keyboard (keys typed then reach the field)
+/// and red while it does not.
 const FORM: &str = "data:text/html,<title>Form</title><input id=note aria-label=Note autofocus \
-                    style=font-size:40px;width:100vw;height:100vh;box-sizing:border-box>";
+                    style=font-size:40px;width:100vw;height:100vh;box-sizing:border-box>\
+                    <script>f=()=>note.style.background=document.hasFocus()?'rgb(16,160,16)':'rgb(192,16,16)';\
+                    onfocus=onblur=f;f()</script>";
+
+/// Waits until the viewer sees the form green: the page has the keyboard,
+/// so keys that reach the browser go to the field. Each frame is a round
+/// trip to the VNC server, which paces the wait.
+async fn until_form_has_keyboard(vnc: &mut Vnc) {
+    let deadline = Instant::now() + EVENT_LIMIT;
+    loop {
+        let frame = vnc.frame().await.expect("a frame");
+        let colour = page_colour(&frame);
+        if colour == 'G' {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the page never had the keyboard (the form shows {colour:?})"
+        );
+    }
+}
 
 /// The base64 PNGs of every image the model was sent in a tool result.
 fn images_sent(call: &Value) -> Vec<String> {
@@ -598,6 +620,7 @@ async fn the_user_takes_control() {
             "Open the form.\n\n{}",
             script(&[
                 &format!("tool: browser_open {open}"),
+                "tool: screen_click {\"x\": 640, \"y\": 400}",
                 "tool: browser_snapshot {}",
                 "say: The form is open."
             ])
@@ -665,11 +688,10 @@ async fn the_user_takes_control() {
         frame.colours()
     );
 
-    // While the agent holds control the viewer's clicks and keys are
-    // dropped. The frame asked for after them comes once x11vnc has read
-    // them.
-    let middle = (SCREEN.0 as u16 / 2, SCREEN.1 as u16 / 2);
-    vnc.click(middle.0, middle.1).await.expect("a click");
+    // While the agent holds control the viewer's keys are dropped, though
+    // the page has the keyboard (the agent clicked into it). The frame
+    // asked for after them comes once x11vnc has read them.
+    until_form_has_keyboard(&mut vnc).await;
     vnc.type_text("drop").await.expect("keys");
     vnc.frame().await.expect("a frame");
 
@@ -695,8 +717,8 @@ async fn the_user_takes_control() {
         "{caught_up}"
     );
     socket.close().await;
-    // As a person would: click into the field, then type.
-    vnc.click(middle.0, middle.1).await.expect("a click");
+    // The user types into the field, which still has the keyboard.
+    until_form_has_keyboard(&mut vnc).await;
     vnc.type_text("typed by user").await.expect("keys");
     vnc.frame().await.expect("a frame");
 
@@ -765,6 +787,7 @@ async fn the_user_takes_control() {
         d["control"] == "agent" && d["running"] == true
     })
     .await;
+    until_form_has_keyboard(&mut vnc).await;
     vnc.type_text("late").await.expect("keys");
     vnc.frame().await.expect("a frame");
     let value = json!({ "expression": "document.getElementById('note').value" }).to_string();
