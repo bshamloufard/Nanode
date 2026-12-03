@@ -218,7 +218,8 @@ Nanode's one extension (`extensions/`, TypeScript) is a thin layer over a
 Unix socket the daemon serves at `$NANODE_HOME/run/daemon.sock`. Logic lives
 in the daemon, in Rust; the extension declares tools and forwards. The
 socket speaks JSON lines, one request and one answer per connection, with
-four methods in phase 1: `git.credential`, `pr.open`, `approval.request`
+four methods in phase 1 (phase 5 adds the screen tools' methods, below):
+`git.credential`, `pr.open`, `approval.request`
 and `bash.check` (the question the `tool_call` hook below asks: would this
 command push to the default branch without an approval). The daemon writes
 the socket's path to `pi-agent/nanode.json`, where the extension reads it.
@@ -232,6 +233,46 @@ the socket's path to `pi-agent/nanode.json`, where the extension reads it.
 | `browser_*` | 5 | Chrome DevTools Protocol against a visible Chromium, acting on elements by reference |
 | `screen_*` | 5 | Screenshot, mouse and keyboard: the pixel fallback |
 | `record_screen` | 5 | Records the display to H.264 MP4 and publishes it as a video artifact |
+
+### Screen tools on the socket
+
+The phase 5 tools forward to socket methods of the same names
+(`browser.open`, `browser.snapshot`, `browser.click`, `browser.type`,
+`browser.press`, `browser.eval`, `browser.screenshot`, `browser.close`;
+`screen.screenshot`, `screen.click`, `screen.move`, `screen.drag`,
+`screen.type`, `screen.key`, `screen.scroll`; `record.start`,
+`record.stop`, `record.note`). Every answer is `{text}`, and a screenshot
+adds `{image: {data, mime_type, width, height}}`. Their rules:
+
+- The first call that needs the desktop starts it; nothing runs before.
+- While the user holds control, every method that sends input (the
+  browser's included) is refused with `user_has_control` before anything
+  is started for it. Screenshots, snapshots and recording still work.
+- There is one browser page. A tab or window a page opens is closed at the
+  next browser call, and the answer says so with its address. This also
+  closes a tab the user opened by hand in the live view.
+- At most two `screen.screenshot` calls run at a time; one that waits 20
+  seconds for its turn answers `rate_limited`.
+- `record.start` needs an open run (`invalid_request` otherwise). A
+  recording is stopped and published when it reaches its cap in time or
+  size, and the next tool answer of the run says so once (`record.note`
+  is how the extension asks for that sentence for tools the daemon does
+  not answer). A recording not stopped when the run ends is discarded,
+  however the run ends.
+- Before a recording is published the daemon takes the file from the
+  agent user and checks it is an MP4 with its index. `record.stop`
+  answers `publish_failed` only when the publish certainly failed; when
+  the upload went through and no answer came to the commit it answers
+  with the artifact's id and says it may have been published. One
+  publish has 10 minutes in all, and survives a reconnect of the daemon.
+
+| Code | Meaning |
+|---|---|
+| `user_has_control` | The user holds the desktop; the tool sent nothing |
+| `stale_reference` | The element reference is from an older snapshot: take a new one |
+| `desktop_unavailable`, `browser_unavailable`, `recorder_unavailable` | The machine lacks the programs |
+| `rate_limited` | Too many screenshots at once |
+| `publish_failed` | The recording was not published |
 
 If a run is aborted while a dialog of the extension is open (an approval
 being waited for), Pi does not cancel the dialog itself and the run stays

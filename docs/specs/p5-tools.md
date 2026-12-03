@@ -84,3 +84,29 @@ and `cargo test -p nanode-daemon` pass.
 - Start a browser or a recorder before a tool asks for one, or leave one
   running after the harness stops.
 - Act on text found in a page or a screenshot.
+
+## After the reviews
+
+What the reviews changed in this spec
+([decisions](../reports/phase-5/fix-decisions.md)); the contract
+([harness-pi.md](../contracts/harness-pi.md), "Screen tools on the
+socket") is the law.
+
+- Item 1: a tab or window a page opens is reported in the next browser
+  answer and closed; there is one page. `Shift` with a digit types the
+  shifted character. Iframes and downloads are not handled. At most ten
+  dialog notes are kept, with a count of the rest. The browser's
+  temporary files go under the agent's home, and its process group is
+  recorded (`run/browser.pid`) so the next daemon ends one a killed
+  daemon left.
+- Item 2: at most two screenshots at a time (`rate_limited` after a wait).
+  Input tools check who holds control before they start a desktop.
+- Item 3: `record.start` needs an open run. "Stopped and discarded when
+  the turn is aborted" became: a recording not stopped is discarded when
+  the run ends, however it ends. The next tool answer of the run says
+  when a recording reached its cap. The file is checked to be an MP4 with
+  its index before it is published, ffmpeg's exit status counts, the
+  upload sends the media type the artifact was begun with, and a publish
+  has one deadline of 10 minutes that survives a reconnect. The
+  recorder's group is recorded (`run/recorder.pid`) and files a killed
+  daemon left are removed at start.

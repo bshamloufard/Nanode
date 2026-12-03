@@ -79,3 +79,35 @@ and `cargo test -p nanode-daemon` pass.
   never asks runs none.
 - Listen on anything but loopback, or leave the VNC server reachable
   without the bridge.
+
+## After the reviews
+
+What the reviews changed in this spec
+([decisions](../reports/phase-5/fix-decisions.md)); the contract
+([daemon-protocol.md](../contracts/daemon-protocol.md), "The desktop") is
+the law.
+
+- Item 1: the bridge serves only under a secret path made per start,
+  `web_path`, which `desktop.start` answers with the port: the page is
+  `{web_path}vnc.html` and the socket `{web_path}websockify`. Every other
+  path is refused. The daemon binds the bridge's socket itself. A part
+  that dies is started again; the display server's end restarts the whole
+  set, on its old display and VNC port when they are free and on free
+  ones when not. The web port and path never change while it runs.
+- Item 2: ffmpeg is one of the programs looked for. `hello.capabilities`
+  lists `record` when the recorder can run. A start that fails answers
+  `internal`, not `desktop_unavailable`.
+- Item 3: control goes back to the agent whenever the desktop stops, and
+  the user cannot be given control of a desktop that does not run.
+- Item 4 was wrong about who knows the VNC password. It reaches the VNC
+  server and the bridge in their environment, and they run as the agent
+  user, so the agent can read it. It is not a boundary against the agent
+  (the desktop is the agent's own, see S4 in the decisions); it keeps
+  other local users and anything without the URL out.
+- Item 5: the daemon writes `run/desktop.env` (`export DISPLAY=…` while
+  the desktop runs, empty otherwise), which the agent's shell reads.
+- A pause ends the desktop before the capsule is written and holds it off
+  until the machine runs again (the contract's "Pause").
+- The VNC server runs without System V shared memory (`-noshm`): killed
+  outright at every pause, it left its segments behind until the host had
+  none.

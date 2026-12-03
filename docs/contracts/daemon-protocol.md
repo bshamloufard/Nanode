@@ -239,6 +239,10 @@ seconds to 10 seconds, with jitter, forever.
 - `next_event_n` is the `n` of the next durable event the daemon will send.
 - `turn_id` is the daemon's open turn, omitted when none is open.
 - `open_approvals` lists the approvals the daemon is still waiting on.
+- `capabilities` says what this machine can do: `desktop` when every
+  program the desktop needs was found, and `record` when the recorder can
+  run too. Without `desktop`, every `desktop.*` request answers
+  `desktop_unavailable`.
 
 `welcome`:
 
@@ -363,8 +367,8 @@ connection at a time; a second waits for the first to be answered.
 | `fs.read` | `path`, `max_bytes?` | a directory listing or file contents, as in the client protocol |
 | `git.diff` | none | per-repository diffs against base, as in the client protocol |
 | `desktop.start` | `width?`, `height?` | `display` (the X display as a string, such as `:1`), `web_port` (the bridge's port on the machine's loopback), `web_path` (`/`, a random segment made for this start, `/`: the bridge serves a noVNC page at `{web_path}vnc.html` and RFB over WebSocket at `{web_path}websockify` and refuses every other path. It is a credential and is never logged) |
-| `desktop.stop` | none | none |
-| `desktop.control` | `holder` | none |
+| `desktop.stop` | none | none. Ends every process of the desktop and of the agent's screen tools (browser, recorder), and waits until they are gone. Control goes back to the agent. |
+| `desktop.control` | `holder` (`agent`, `user`) | none. `user` is refused with `desktop_unavailable` while no desktop runs; `agent` always succeeds. |
 | `shutdown` | `reason` (a free string) | none. Stop the harness cleanly and exit. |
 
 Every control-plane request is safe to repeat except `term.open` without
@@ -374,6 +378,34 @@ anything changed.
 
 An error is `{ "code": "…", "message": "…" }`. A request that gets no answer
 in 60 seconds (300 for `capsule.write`) has failed.
+
+### The desktop
+
+Nothing of the desktop runs until `desktop.start` or one of the agent's
+screen tools asks for it. What the control plane can rely on:
+
+- **Start.** `desktop.start` on a running desktop answers the running one
+  and starts nothing. A start that fails answers `internal` (it may be
+  tried again); `desktop_unavailable` means this machine has no desktop at
+  all. `web_port` and `web_path` stay the same for as long as the desktop
+  runs, across restarts of its parts; a new start makes a new `web_path`.
+  The `display` can change when the display server had to be started
+  again and its number was taken.
+- **Who holds control.** Control goes back to the agent whenever the
+  desktop stops, for any reason. The daemon never gives control to the
+  user by itself.
+- **State.** Every start, stop and change of holder appends
+  `desktop.state` and shows in `status.desktop`. A restart of a part is
+  not a change of state. The last `desktop.state` sent is always true.
+- **Pause.** `capsule.write` with reason `pause` first ends the screen
+  tools and the desktop, appends `desktop.state` (`running: false`,
+  reason `pause`), and only then writes the capsule: when it answers,
+  no process of the desktop is left. From then on nothing starts a
+  desktop (`desktop.start` answers `internal`, a tool is refused) until
+  the daemon says `hello` again, an `input` arrives, the capsule write
+  fails or is refused, or 10 minutes have passed.
+- **Exit.** The desktop and the screen tools never outlive the daemon: a
+  daemon that starts ends whatever an earlier one left.
 
 ## Inputs and turns
 
@@ -506,7 +538,7 @@ Per-thread limits. Defaults are configuration of the control plane.
 | `github_error` | `res` to `pr.open`; git proxy 502 | GitHub did not answer as expected |
 | `terminal_not_found` | `res` from the daemon | No terminal with that number or id |
 | `path_not_found` | `res` to `fs.read` | No such path |
-| `desktop_unavailable` | `res` to `desktop.*` | The image has no desktop |
+| `desktop_unavailable` | `res` to `desktop.*` | The machine has no desktop (a program it needs is missing); or `desktop.control` asked to give the user control while no desktop runs |
 | `harness_unavailable` | `res` from the daemon | The harness is not running (three crashes in five minutes) |
 | `unauthorized` | git proxy 401 | Missing or invalid git token |
 | `thread_not_running` | model and git proxy 403; `res` to `capsule.begin`, `capsule.commit` | The thread is not `waking`, `active` or `pausing`. For a capsule request also: the daemon's generation is no longer the thread's, or the thread is `waking` with its restore not yet done |
