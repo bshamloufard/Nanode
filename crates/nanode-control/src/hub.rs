@@ -777,11 +777,25 @@ impl Hub {
     }
 
     /// The terminals and desktop the daemon reported, for `caught_up`.
-    pub fn set_machine(&self, thread_id: Uuid, terminals: Vec<TerminalInfo>, desktop: DesktopInfo) {
+    /// Returns the desktop as it was before.
+    pub fn set_machine(
+        &self,
+        thread_id: Uuid,
+        terminals: Vec<TerminalInfo>,
+        desktop: DesktopInfo,
+    ) -> DesktopInfo {
         let mut inner = self.lock();
         let thread = inner.threads.entry(thread_id).or_default();
         thread.terminals = terminals;
-        thread.desktop = desktop;
+        std::mem::replace(&mut thread.desktop, desktop)
+    }
+
+    /// The desktop as a `desktop.state` event reported it, for `caught_up`.
+    /// Returns the desktop as it was before.
+    pub fn set_desktop(&self, thread_id: Uuid, desktop: DesktopInfo) -> DesktopInfo {
+        let mut inner = self.lock();
+        let thread = inner.threads.entry(thread_id).or_default();
+        std::mem::replace(&mut thread.desktop, desktop)
     }
 
     // ---- Daemon connections ----------------------------------------------
