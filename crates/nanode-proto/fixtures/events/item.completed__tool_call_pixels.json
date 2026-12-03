@@ -1,0 +1,20 @@
+{
+  "thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01",
+  "seq": 31,
+  "ts": "2026-12-02T22:12:04.900Z",
+  "type": "item.completed",
+  "turn_id": "0193a6c4-1a00-7d2e-8b11-3c4d5e6f7a01",
+  "data": {
+    "item": {
+      "id": "toolu_01Ms5c8",
+      "kind": "tool_call",
+      "title": "Screenshot",
+      "tool": "screen_screenshot",
+      "channel": "pixels",
+      "input": {},
+      "status": "ok",
+      "output": { "text": "Screenshot taken (1280×800).", "truncated": false, "total_bytes": 29 },
+      "duration_ms": 210
+    }
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "t": "req",
+  "id": 22,
+  "key": "artifact-preview-1",
+  "method": "artifact.link",
+  "params": { "kind": "preview", "title": "Staging preview", "url": "https://acme-web-git-nanode-fix-flaky-login.example.app" }
+}

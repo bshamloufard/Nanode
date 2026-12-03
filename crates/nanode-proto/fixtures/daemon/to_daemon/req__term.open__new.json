@@ -1,0 +1,1 @@
+{ "t": "req", "id": 7, "method": "term.open", "params": { "cols": 80, "rows": 24 } }

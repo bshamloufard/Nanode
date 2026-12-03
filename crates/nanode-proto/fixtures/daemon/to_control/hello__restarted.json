@@ -1,0 +1,12 @@
+{
+  "t": "hello",
+  "protocol": 1,
+  "daemon_version": "0.1.0",
+  "boot_id": "0193a6e2-0d00-7f10-b2c3-d4e5f6a7b8ca",
+  "harness": { "name": "pi", "version": "1.7.0" },
+  "start": "restarted",
+  "last_input_seq": 97,
+  "next_event_n": 1,
+  "open_approvals": [],
+  "capabilities": ["terminals"]
+}

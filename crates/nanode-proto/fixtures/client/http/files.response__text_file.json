@@ -1,0 +1,6 @@
+{
+  "path": "web/src/auth/retry.ts",
+  "bytes": 1840,
+  "text": "export async function retry<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {\n  let delay = 50;\n  // …\n}\n",
+  "truncated": false
+}

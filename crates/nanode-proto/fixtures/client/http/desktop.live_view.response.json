@@ -1,0 +1,5 @@
+{
+  "url": "https://6080-nanode-dummy-sandbox.proxy.example/vnc.html?tkn=nanode-dummy-preview-token",
+  "kind": "novnc_page",
+  "expires_at": "2026-12-03T02:02:03.000Z"
+}

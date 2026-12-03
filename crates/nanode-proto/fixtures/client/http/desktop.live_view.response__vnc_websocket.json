@@ -1,0 +1,5 @@
+{
+  "url": "wss://6080-nanode-dummy-sandbox.proxy.example/websockify?tkn=nanode-dummy-preview-token",
+  "kind": "vnc_websocket",
+  "expires_at": "2026-12-03T02:02:03.000Z"
+}

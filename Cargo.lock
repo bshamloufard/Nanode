@@ -1117,6 +1117,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanode-proto"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "nanode-provider-check"
 version = "0.1.0"
 dependencies = [

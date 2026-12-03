@@ -1,0 +1,13 @@
+{
+  "installations": [
+    {
+      "installation_id": 58102233,
+      "account": "acme",
+      "repos": [
+        { "owner": "acme", "name": "web", "default_branch": "main" },
+        { "owner": "acme", "name": "api", "default_branch": "trunk" }
+      ]
+    },
+    { "installation_id": 58109981, "account": "octo-sam", "repos": [] }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01",
+  "seq": 40,
+  "ts": "2026-12-02T23:10:04.912Z",
+  "type": "trigger.received",
+  "data": {
+    "trigger_id": "trg_0193a6d1",
+    "source": "github_ci",
+    "text": "CI failed on branch nanode/fix-flaky-login (job test, ubuntu-latest). Read the log at the run URL and fix the failure.",
+    "summary": "CI failed: test (ubuntu-latest)",
+    "ref": {
+      "repo": "acme/web",
+      "branch": "nanode/fix-flaky-login",
+      "run_url": "https://github.com/acme/web/actions/runs/12345678901"
+    }
+  }
+}

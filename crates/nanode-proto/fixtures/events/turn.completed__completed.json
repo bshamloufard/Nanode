@@ -1,0 +1,13 @@
+{
+  "thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01",
+  "seq": 38,
+  "ts": "2026-12-02T22:20:50.002Z",
+  "type": "turn.completed",
+  "turn_id": "0193a6c4-1a00-7d2e-8b11-3c4d5e6f7a01",
+  "data": {
+    "status": "completed",
+    "usage": { "input_tokens": 48211, "output_tokens": 3120, "cache_read_tokens": 120400, "cache_write_tokens": 9800, "model_calls": 7, "model_cost_usd_micros": 412350 },
+    "harness_usage": { "input_tokens": 48211, "output_tokens": 3120, "cache_read_tokens": 120400, "cache_write_tokens": 9800, "model_calls": 7 },
+    "duration_ms": 1227692
+  }
+}

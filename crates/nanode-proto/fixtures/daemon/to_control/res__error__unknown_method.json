@@ -1,0 +1,1 @@
+{ "t": "res", "id": 31, "ok": false, "error": { "code": "unknown_method", "message": "This daemon does not serve browser.snapshot." } }
