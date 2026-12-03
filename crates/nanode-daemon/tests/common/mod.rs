@@ -1559,9 +1559,11 @@ pub fn environ(pid: i32) -> Vec<String> {
 /// Everything needed for one test: control plane, sandbox, daemon, and the
 /// harness up and running.
 pub struct Setup {
+    /// First, so that the daemon and its terminals are killed before the
+    /// directory they write in is removed.
+    pub daemon: Daemon,
     pub cp: Cp,
     pub sb: Sandbox,
-    pub daemon: Daemon,
 }
 
 impl Setup {

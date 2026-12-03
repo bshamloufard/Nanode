@@ -51,9 +51,10 @@ fn agent_user() -> Option<Vec<(&'static str, &'static str)>> {
 
 /// A daemon with no Pi, its terminals and their shells as the agent user.
 struct Machine {
+    /// First, so that it is killed before its directory is removed.
+    daemon: common::Daemon,
     cp: Cp,
     sb: Sandbox,
-    daemon: common::Daemon,
     /// A directory every user may write, for the shells' files.
     shared: PathBuf,
     env: Vec<(&'static str, &'static str)>,
