@@ -27,8 +27,8 @@ use nanode_proto::capsule::Manifest;
 use nanode_proto::daemon::{
     ApprovalRequestResult, CapsuleBeginResult, CapsuleCommitResult, ControlRequest, ControlToDaemon,
     DaemonCall, DaemonConfig, DaemonDelta, DaemonEvent, DaemonRequest, DaemonToControl, EventAck, GitUser,
-    Hello, Input, InputKind, MissingBlob, PrOpenResult, Response as Res, Restore, RestoreDone, Status,
-    Welcome,
+    Hello, Input, InputKind, MissingBlob, PrOpenResult, Response as Res, Restore, RestoreDone, SecretValue,
+    SecretsListResult, Status, Welcome,
 };
 use nanode_proto::{ErrorInfo, MessageMode, RepoProvider, RepoRef, Secret};
 use nix::sys::signal::{Signal, killpg};
@@ -336,6 +336,8 @@ struct Inner {
     limits: serde_json::Map<String, Value>,
     store: Store,
     restore_dones: Vec<RestoreDone>,
+    /// What `secrets.list` answers: the secrets, or a failure.
+    secrets: Option<Vec<(String, String)>>,
 }
 
 /// The in-test control plane.
@@ -390,6 +392,7 @@ impl Cp {
                 limits: serde_json::Map::new(),
                 store: Store::default(),
                 restore_dones: Vec::new(),
+                secrets: Some(Vec::new()),
             })),
         };
         let app = Router::new()
@@ -623,6 +626,20 @@ impl Cp {
         };
         self.send(ControlToDaemon::Req(ControlRequest { id, call }));
         id
+    }
+
+    /// What `secrets.list` answers from now on; `None` fails it.
+    pub fn set_secrets(&self, secrets: Option<&[(&str, &str)]>) {
+        lock(&self.inner).secrets = secrets.map(|s| {
+            s.iter()
+                .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+                .collect()
+        });
+    }
+
+    /// Sends `secrets.changed`.
+    pub fn secrets_changed(&self) {
+        self.send(ControlToDaemon::SecretsChanged(nanode_proto::Empty {}));
     }
 
     /// Closes the current connection with `code`.
@@ -965,6 +982,22 @@ async fn serve(cp: Cp, socket: WebSocket, bearer: String) {
                             }
                         }
                     }
+                    DaemonCall::SecretsList(_) => match &inner.secrets {
+                        Some(secrets) => Res::success(
+                            req.id,
+                            &SecretsListResult {
+                                secrets: secrets
+                                    .iter()
+                                    .map(|(name, value)| SecretValue {
+                                        name: name.clone(),
+                                        value: Secret::new(value.clone()),
+                                    })
+                                    .collect(),
+                            },
+                        )
+                        .expect("json"),
+                        None => Res::failure(req.id, ErrorInfo::new("internal", "the store is away")),
+                    },
                     _ => Res::done(req.id),
                 };
                 inner.requests.push(req);

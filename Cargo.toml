@@ -12,6 +12,7 @@ rust-version = "1.97"
 # Versions are pinned here once so every crate agrees. Add a dependency here
 # first, then refer to it with `workspace = true`.
 [workspace.dependencies]
+aho-corasick = "1"
 anyhow = "1"
 async-trait = "0.1"
 aws-lc-rs = "1"

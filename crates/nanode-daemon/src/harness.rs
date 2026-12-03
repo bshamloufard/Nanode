@@ -15,12 +15,24 @@ use tokio::sync::mpsc;
 use crate::users::Runner;
 
 /// How to start Pi.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Launch {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
+}
+
+/// The environment's names only: it holds the user's secrets.
+impl std::fmt::Debug for Launch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Launch")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("cwd", &self.cwd)
+            .field("env", &self.env.iter().map(|(k, _)| k).collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 /// What a running Pi says, tagged with the generation of the process.
