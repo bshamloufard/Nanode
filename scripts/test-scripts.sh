@@ -375,6 +375,66 @@ reader() { awk '/^dotenv_read\(\) \{/,/^\}/' "$1"; }
 check "install-cron.sh reads a file as setup.sh does" \
   test -n "$(reader "$REPO/scripts/setup.sh")" -a "$(reader "$REPO/scripts/setup.sh")" = "$(reader "$REPO/scripts/install-cron.sh")"
 
+# ---- demo.sh ------------------------------------------------------------
+
+echo "== demo.sh"
+
+# A stand-in for the stack demo.sh starts: it records its run directory
+# and its process, then runs until it is stopped; `env` never finds it up,
+# so demo.sh waits for it.
+d="$TMP/m1"
+mkdir -p "$d/scripts" "$d/tmp"
+cp "$REPO/scripts/demo.sh" "$d/scripts/demo.sh"
+cat >"$d/scripts/setup.sh" <<EOF
+#!/usr/bin/env bash
+[ "\${1:-}" = env ] && exit 1
+echo "\$NANODE_DEV_RUN" >"$d/run"
+echo \$\$ >"$d/stack.pid"
+exec env --default-signal=INT sleep 300
+EOF
+chmod 755 "$d/scripts/setup.sh"
+demo() {
+  status=0
+  (cd "$d" && TMPDIR="$d/tmp" NANODE_DEV_PORT=18291 timeout 10 bash scripts/demo.sh "$@") >"$d/out" 2>&1 </dev/null || status=$?
+}
+# Whatever a failing check below leaves running is stopped at the end.
+note_stack() {
+  local p r
+  p="$(cat "$d/stack.pid" 2>/dev/null)"
+  r="$(cat "$d/run" 2>/dev/null)"
+  [ -n "$p" ] && leftover+=("$p")
+  [ -n "$r" ] && leftover_dirs+=("$r")
+}
+
+demo --help
+note_stack
+check "demo.sh --help exits at once" test "$status" = 0
+check "  saying it starts and stops a stack of its own" has "$d/out" "starts its own stack"
+check "  without starting one" test ! -e "$d/stack.pid"
+demo --colour
+note_stack
+check "demo.sh with an unknown argument stops" failed_quickly
+check "  and says so" has "$d/out" "unknown argument: --colour"
+check "  without starting a stack" test ! -e "$d/stack.pid"
+
+for sig in TERM HUP; do
+  rm -f "$d/stack.pid" "$d/run"
+  (cd "$d" && TMPDIR="$d/tmp" NANODE_DEV_PORT=18291 exec bash scripts/demo.sh) >"$d/out" 2>&1 </dev/null &
+  demo_pid=$!
+  leftover+=("$demo_pid")
+  for _ in $(seq 1 50); do [ -s "$d/stack.pid" ] && [ -s "$d/run" ] && break; sleep 0.2; done
+  note_stack
+  stack="$(cat "$d/stack.pid" 2>/dev/null)"
+  run="$(cat "$d/run" 2>/dev/null)"
+  check "demo.sh started its stack (before SIG$sig)" test -n "$stack" -a -n "$run"
+  kill -"$sig" "$demo_pid"
+  for _ in $(seq 1 50); do alive "$demo_pid" || break; sleep 0.2; done
+  check "SIG$sig ends demo.sh" dead "$demo_pid"
+  check "  and its stack" dead "${stack:-0}"
+  check "  and removes its run directory" test -n "$run" -a ! -e "${run:-/nonexistent}"
+  check "  and its own directory" test -z "$(ls -A "$d/tmp")"
+done
+
 # ---- check-readme.sh --------------------------------------------------
 
 echo "== check-readme.sh"
