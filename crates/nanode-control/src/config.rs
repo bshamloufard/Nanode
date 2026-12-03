@@ -50,6 +50,10 @@ pub struct LocalSandboxConfig {
     /// Nanode's Pi extension directory (`NANODE_LOCAL_EXTENSION_DIR`),
     /// handed to the daemon as `NANODE_EXTENSION_DIR`.
     pub extension_dir: Option<PathBuf>,
+    /// The user the daemon runs the agent as (`NANODE_LOCAL_AGENT_USER`),
+    /// for a control plane running as root. Without one the agent runs as
+    /// the daemon's own user.
+    pub agent_user: Option<String>,
 }
 
 /// GitHub App settings. Present only when an App is configured.
@@ -279,6 +283,7 @@ impl Config {
                     daemon_bin: req("NANODE_LOCAL_DAEMON_BIN")?.into(),
                     pi_bin: opt("NANODE_LOCAL_PI_BIN").map(Into::into),
                     extension_dir: opt("NANODE_LOCAL_EXTENSION_DIR").map(Into::into),
+                    agent_user: opt("NANODE_LOCAL_AGENT_USER"),
                 })
             }
             Some(other) => {
@@ -453,5 +458,35 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn the_local_agent_user_is_optional() {
+        let with = |agent_user: Option<&'static str>| {
+            move |name: &str| match name {
+                "NANODE_SANDBOX_PROVIDER" => Some("local".to_owned()),
+                "NANODE_ALLOW_INSECURE_LOCAL_PROVIDER" => Some("1".to_owned()),
+                "NANODE_LOCAL_SANDBOX_ROOT" => Some("/tmp/sandboxes".to_owned()),
+                "NANODE_LOCAL_DAEMON_BIN" => Some("/usr/local/bin/nanoded".to_owned()),
+                "NANODE_LOCAL_AGENT_USER" => agent_user.map(str::to_owned),
+                "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                _ => None,
+            }
+        };
+        let agent_user = |config: Config| match config.sandbox {
+            SandboxProviderConfig::Local(local) => local.agent_user,
+            other => panic!("not the local provider: {other:?}"),
+        };
+        assert_eq!(agent_user(Config::from_lookup(with(None)).expect("config")), None);
+        assert_eq!(
+            agent_user(Config::from_lookup(with(Some(" "))).expect("config")),
+            None
+        );
+        assert_eq!(
+            agent_user(Config::from_lookup(with(Some("agent"))).expect("config")).as_deref(),
+            Some("agent")
+        );
     }
 }

@@ -57,6 +57,9 @@ pub struct Options {
     pub tick_interval: Option<Duration>,
     /// Sign the user in on [`System::device`] with `nanode login`.
     pub sign_in: bool,
+    /// The user the daemons run the agent as. Needs the tests to run as
+    /// root, and the user to exist; the system is skipped otherwise.
+    pub agent_user: Option<String>,
 }
 
 impl Default for Options {
@@ -70,6 +73,7 @@ impl Default for Options {
             },
             tick_interval: None,
             sign_in: true,
+            agent_user: None,
         }
     }
 }
@@ -151,6 +155,7 @@ pub struct System {
     relay: Relay,
     sandbox_root: PathBuf,
     cron_secret: String,
+    agent_user: Option<AgentUser>,
     dir: Option<tempfile::TempDir>,
     serve: Option<JoinHandle<()>>,
     torn_down: bool,
@@ -205,7 +210,7 @@ macro_rules! system_or_skip {
                 eprintln!(
                     "{}: fake-only (every vendor is a fake; Postgres, the control plane, nanoded, Pi and git are real){}",
                     $name,
-                    $crate::system::root_note()
+                    system.root_note()
                 );
                 system
             }
@@ -218,25 +223,88 @@ macro_rules! system_or_skip {
     };
 }
 
-/// A note for test output when the tests run as root: the daemon then finds
-/// no agent user and runs Pi as root, which the local provider allows.
-pub fn root_note() -> &'static str {
-    let root = std::fs::read_to_string("/proc/self/status")
+/// Whether the tests run as root (effective user id 0).
+pub fn running_as_root() -> bool {
+    std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|s| {
             s.lines()
                 .find(|l| l.starts_with("Uid:"))
-                .map(|l| l.split_whitespace().nth(1) == Some("0"))
+                .map(|l| l.split_whitespace().nth(2) == Some("0"))
         })
-        .unwrap_or(false);
-    if root {
-        "; running as root, so the daemon runs Pi as root (no agent user)"
-    } else {
-        ""
+        .unwrap_or(false)
+}
+
+/// A user the agent runs as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentUser {
+    /// The login name.
+    pub name: String,
+    /// The user id.
+    pub uid: u32,
+    /// The primary group id.
+    pub gid: u32,
+}
+
+impl AgentUser {
+    /// The user named `name` in `/etc/passwd`, if there is one.
+    pub fn lookup(name: &str) -> Option<Self> {
+        let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+        passwd.lines().find_map(|line| {
+            let fields: Vec<&str> = line.split(':').collect();
+            if fields.len() < 4 || fields[0] != name {
+                return None;
+            }
+            Some(Self {
+                name: name.to_owned(),
+                uid: fields[2].parse().ok()?,
+                gid: fields[3].parse().ok()?,
+            })
+        })
     }
 }
 
+/// Makes `dir` passable by every user (0711), and checks that each of its
+/// parents already is, so an agent user can reach the machines under it.
+fn make_passable(dir: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o711))
+        .with_context(|| format!("making {} passable", dir.display()))?;
+    for parent in dir.ancestors().skip(1) {
+        let mode = std::fs::metadata(parent)
+            .with_context(|| format!("reading {}", parent.display()))?
+            .permissions()
+            .mode();
+        anyhow::ensure!(
+            mode & 0o001 != 0,
+            "{} is not passable by other users (mode {:o}), so the agent user cannot reach its machines; \
+             set TMPDIR to a directory whose every parent is",
+            parent.display(),
+            mode & 0o7777
+        );
+    }
+    Ok(())
+}
+
 impl System {
+    /// A note for test output on who the agent runs as, when the tests run
+    /// as root: without an agent user the daemon runs Pi as root, which the
+    /// local provider allows.
+    pub fn root_note(&self) -> String {
+        match &self.agent_user {
+            Some(user) => format!("; the daemon runs as root and the agent as {}", user.name),
+            None if running_as_root() => {
+                "; running as root, so the daemon runs Pi as root (no agent user)".to_owned()
+            }
+            None => String::new(),
+        }
+    }
+
+    /// The user the agent runs as, when one was asked for.
+    pub fn agent_user(&self) -> Option<&AgentUser> {
+        self.agent_user.as_ref()
+    }
+
     /// Starts a system with the default options.
     pub async fn start() -> Result<Self, StartError> {
         Self::start_with(Options::default()).await
@@ -258,6 +326,18 @@ impl System {
                 crate::db::DATABASE_URL_VAR
             )));
         };
+        let agent_user = match options.agent_user.as_deref() {
+            None => None,
+            Some(_) if !running_as_root() => {
+                return Err(StartError::Skip(
+                    "running the agent as another user needs the tests to run as root".to_owned(),
+                ));
+            }
+            Some(name) => match AgentUser::lookup(name) {
+                Some(user) => Some(user),
+                None => return Err(StartError::Skip(format!("there is no user {name}"))),
+            },
+        };
         let bins = bins()?;
         // Short names: the daemon's socket lives deep inside a machine's
         // directory, and a Unix socket path must fit in 107 bytes.
@@ -275,6 +355,10 @@ impl System {
             )));
         }
         std::fs::create_dir_all(&sandbox_root).context("making the sandbox root")?;
+        if agent_user.is_some() {
+            make_passable(&sandbox_root)?;
+            make_passable(dir.path())?;
+        }
 
         let anthropic = FakeAnthropic::start(FakeAnthropicConfig::default())
             .await
@@ -333,6 +417,7 @@ impl System {
             daemon_bin: bins.nanoded.clone(),
             pi_bin: Some(bins.pi.clone()),
             extension_dir: Some(bins.extension_dir.clone()),
+            agent_user: agent_user.as_ref().map(|u| u.name.clone()),
         });
         config.s3 = Some(S3Config {
             endpoint: s3.endpoint().clone(),
@@ -399,6 +484,7 @@ impl System {
             relay,
             sandbox_root,
             cron_secret,
+            agent_user,
             dir: Some(dir),
             serve: Some(serve),
             torn_down: false,

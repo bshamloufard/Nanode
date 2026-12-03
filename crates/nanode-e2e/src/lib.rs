@@ -23,6 +23,6 @@ pub mod system;
 pub use git::RepoState;
 pub use nanode::{Device, Output, Records, Running, files_containing};
 pub use system::{
-    DEFAULT_BRANCH, Options, REPO_NAME, REPO_OWNER, SEED_FILE, SEED_TEXT, StartError, StoredEvent, System,
-    TestUser, ThreadRow,
+    AgentUser, DEFAULT_BRANCH, Options, REPO_NAME, REPO_OWNER, SEED_FILE, SEED_TEXT, StartError, StoredEvent,
+    System, TestUser, ThreadRow,
 };
