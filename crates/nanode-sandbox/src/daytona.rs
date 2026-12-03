@@ -232,11 +232,7 @@ impl DaytonaProvider {
 
     /// One `GET /sandbox/{id}`.
     async fn fetch(&self, id: &str, deadline: Instant) -> Result<WireSandbox, Failure> {
-        let url = self.api(&["sandbox", id]).map_err(|e| Failure {
-            status: Some(reqwest::StatusCode::BAD_REQUEST),
-            retry_after: None,
-            message: e.to_string(),
-        })?;
+        let url = self.api(&["sandbox", id]).map_err(local_failure)?;
         self.http
             .send_json(self.http.request(Method::GET, url), deadline)
             .await
@@ -262,7 +258,10 @@ impl DaytonaProvider {
     /// deadline, or fails `Transient` when that is not possible.
     async fn nap(&self, deadline: Instant, hint: Option<Duration>) -> Result<(), ProviderError> {
         let wait = hint.unwrap_or_else(|| jittered(self.config.poll_interval));
-        if Instant::now() + wait > deadline && hint.is_some() {
+        // `checked_add`: a hint is clamped already, but an overflowing
+        // `Instant + Duration` would panic, so it is never assumed.
+        let past_deadline = Instant::now().checked_add(wait).is_none_or(|t| t > deadline);
+        if past_deadline && hint.is_some() {
             // Daytona asked for more time than is left: hand the hint up.
             return Err(ProviderError::Transient { retry_after: hint });
         }
@@ -483,11 +482,7 @@ impl DaytonaProvider {
 }
 
 fn local_failure(e: ProviderError) -> Failure {
-    Failure {
-        status: Some(reqwest::StatusCode::BAD_REQUEST),
-        retry_after: None,
-        message: e.to_string(),
-    }
+    Failure::local_fatal(e.to_string())
 }
 
 fn sandbox_error(sb: &WireSandbox) -> ProviderError {
@@ -757,16 +752,20 @@ impl SandboxProvider for DaytonaProvider {
             timeout: timeout_secs,
         };
         let deadline = Instant::now() + http_timeout;
-        let raw = match self
+        // The JSON-escaped output can be longer than the output; the slack
+        // covers the envelope. Past it, the body is cut, not buffered.
+        let body = match self
             .http
-            .send_with_timeout(
+            .send_limited(
                 self.http.request(Method::POST, url).json(&body),
                 deadline,
                 http_timeout,
+                EXEC_OUTPUT_CAP + http::EXEC_BODY_SLACK,
+                true,
             )
             .await
         {
-            Ok(raw) => raw,
+            Ok(body) => body,
             Err(f) if f.code() == Some(408) => {
                 return Err(ProviderError::fatal(format!(
                     "command timed out after {timeout_secs}s"
@@ -774,12 +773,17 @@ impl SandboxProvider for DaytonaProvider {
             }
             Err(f) => return Err(f.to_error()),
         };
-        let resp: ExecuteResponse = http::parse_json(&raw).map_err(|f| f.to_error())?;
-        let mut output = resp.result.into_bytes();
-        let truncated = output.len() > EXEC_OUTPUT_CAP;
+        let (exit_code, mut output, mut truncated) = if body.truncated {
+            let (exit_code, output) = http::parse_cut_exec(&body.bytes, &body.tail);
+            (exit_code, output, true)
+        } else {
+            let resp: ExecuteResponse = http::parse_json(&body.bytes).map_err(|f| f.to_error())?;
+            (resp.exit_code, resp.result.into_bytes(), false)
+        };
+        truncated |= output.len() > EXEC_OUTPUT_CAP;
         output.truncate(EXEC_OUTPUT_CAP);
         Ok(ExecOutput {
-            exit_code: resp.exit_code.unwrap_or(-1),
+            exit_code: exit_code.unwrap_or(-1),
             output,
             truncated,
         })
