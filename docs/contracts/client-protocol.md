@@ -36,7 +36,9 @@ that belongs to another user is answered exactly as one that does not exist
 Each client install generates a `device_id` (a UUID) once and keeps it. The
 device names itself on the WebSocket and, if it can receive pushes,
 registers its APNs token under that id. The command-line client has a
-`device_id` too and never registers a token.
+`device_id` too and never registers a token. A user has at most 10 devices
+with a token, and a device registers with the bundle id of one of the apps
+the service sends pushes to (both in `PUT /v1/devices/{device_id}`).
 
 ## HTTP API
 
@@ -150,7 +152,7 @@ monthly budget only.
 | `PATCH /v1/me/settings` | any of the settings below; `notify` may hold only some of its flags | `settings` | Sets values; repeating has no further effect |
 | `GET /v1/usage` | query `from?`, `to?` (RFC 3339 timestamps) | `{total: Usage, threads: [{thread_id, title, usage}]}` | Safe |
 | `GET /v1/models` | | `{models: [{id, name}]}`: the models a thread may use | Safe |
-| `PUT /v1/devices/{device_id}` | `apns_token` (hex), `environment` (`sandbox`, `production`; anything else is 400 `invalid_request`), `bundle_id` | 204. A `device_id` that is not a UUID is 400 `invalid_request`. Registers the device for push. An APNs token belongs to one device of one user at a time: registering it removes it from any other device row, of any user. | Upsert; repeating has no further effect |
+| `PUT /v1/devices/{device_id}` | `apns_token` (hex), `environment` (`sandbox`, `production`; anything else is 400 `invalid_request`), `bundle_id` (one of the apps the service is configured to push to; any other is 400 `invalid_request`. When the service sends no pushes, any bundle id is stored) | 204. A `device_id` that is not a UUID is 400 `invalid_request`. Registers the device for push. An APNs token belongs to one device of one user at a time: registering it removes it from any other device row, of any user. A user has at most 10 devices with a token: registering an eleventh is 400 `invalid_request`, while registering a `device_id` the user already has is always allowed. | Upsert; repeating has no further effect |
 | `DELETE /v1/devices/{device_id}` | | 204 | 204 whether or not the device exists |
 | `GET /v1/secrets` | | `{secrets: [{name, updated_at}]}`; values are never returned | Safe |
 | `PUT /v1/secrets/{name}` | `value` (at most 64 KiB) | 204. `name` matches `[A-Z_][A-Z0-9_]{0,63}`. | Upsert |
@@ -344,13 +346,20 @@ its own socket is open, its last `presence` is `foreground`, and its
 `thread_id`, `seq` and a `kind` (`turn_done`, `needs_input`, `artifact`) as
 top-level keys beside `aps`, so the app can open the thread and resume from
 its own last `seq`. A token APNs
-reports as unregistered is removed from its device.
+reports as unregistered, invalid, or not for the app's bundle id is removed
+from its device, unless the device registered again after that push was
+sent.
 
 A turn the user aborted sends no push; every other end of a turn does. Each
-event that qualifies is its own push. The alert text is fixed per `kind`
-and never holds a thread's title, a message, a file name or a repository
-name: what a thread is about stays off the lock screen and out of Apple's
-hands. Pushes of one thread and `kind` replace each other on the device
+event that qualifies is its own push, but a push still waiting to be sent is
+replaced by a newer one about the same thread and `kind`. A user's pushes
+are sent one at a time, in the order their events were committed, and at
+about one a second after a burst of five; at most 32 wait per user, and
+beyond that the user's oldest waiting push is dropped. Waiting pushes are
+held in memory only and are lost if the service restarts. The alert text
+is fixed per `kind` and never holds a thread's title, a message, a file
+name or a repository name: what a thread is about stays off the lock screen
+and out of Apple's hands. Pushes of one thread and `kind` replace each other on the device
 (`apns-collapse-id`) and group by thread (`aps.thread-id`).
 
 ## Codes

@@ -41,7 +41,9 @@
 //! 9. The payload: empty, 400 `PayloadEmpty`; over the limit (4096 bytes),
 //!    413 `PayloadTooLarge`; not a JSON object, 400 `BadPayload` (a guess:
 //!    Apple lists no reason for it).
-//! 10. An answer programmed for the device token with [`FakeApns::answer`].
+//! 10. An answer programmed for the device token with [`FakeApns::answer`]:
+//!     an error, no answer at all, or an error held back until
+//!     [`FakeApns::release_held`].
 //!
 //! Then 200 with an empty body and `apns-id` (the request's, or a new
 //! UUID). Every request is recorded, refused or not.
@@ -127,12 +129,29 @@ pub enum Answer {
     /// No answer until the client gives up or the fake stops (then 503
     /// `Shutdown`).
     Hang,
+    /// This status and reason, but only once [`FakeApns::release_held`] is
+    /// called (or 503 `Shutdown` if the fake stops first). Until then the
+    /// request is recorded with status 0.
+    Held {
+        /// The HTTP status.
+        status: u16,
+        /// The `reason`.
+        reason: String,
+    },
 }
 
 impl Answer {
     /// An error answer.
     pub fn error(status: u16, reason: &str) -> Self {
         Self::Error {
+            status,
+            reason: reason.to_owned(),
+        }
+    }
+
+    /// An error answer given only when released.
+    pub fn held(status: u16, reason: &str) -> Self {
+        Self::Held {
             status,
             reason: reason.to_owned(),
         }
@@ -200,6 +219,8 @@ struct Shared {
     world: Mutex<World>,
     abandoned: AtomicU64,
     stop: CancellationToken,
+    /// Bumped by [`FakeApns::release_held`].
+    release: tokio::sync::watch::Sender<u64>,
 }
 
 impl Shared {
@@ -243,6 +264,7 @@ impl FakeApns {
             }),
             abandoned: AtomicU64::new(0),
             stop: CancellationToken::new(),
+            release: tokio::sync::watch::Sender::new(0),
         });
         let router = Router::new().fallback(handle).with_state(shared.clone());
         let served = serve_listener(router, listener)?;
@@ -311,6 +333,11 @@ impl FakeApns {
             .world()
             .answers
             .remove(&device_token.to_ascii_lowercase());
+    }
+
+    /// Answer every request now waiting on an [`Answer::Held`].
+    pub fn release_held(&self) {
+        self.shared.release.send_modify(|n| *n += 1);
     }
 
     /// Treat every provider token issued before now (to the second) as
@@ -475,6 +502,31 @@ async fn handle(State(s): State<Arc<Shared>>, req: Request) -> Response {
             }
             drop(world);
             error_response(StatusCode::SERVICE_UNAVAILABLE, Some("Shutdown"), &apns_id)
+        }
+        Some(Answer::Held { status, reason }) => {
+            // Subscribed before the request is recorded, so a release made
+            // as soon as a test sees the record is not missed.
+            let mut released = s.release.subscribe();
+            let seq = record(&s, push.clone());
+            let mut pending = Pending {
+                shared: &s,
+                answered: false,
+            };
+            let (status, reason) = tokio::select! {
+                _ = released.changed() => (
+                    StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                    reason,
+                ),
+                () = s.stop.cancelled() => (StatusCode::SERVICE_UNAVAILABLE, "Shutdown".to_owned()),
+            };
+            pending.answered = true;
+            let mut world = s.world();
+            if let Some(p) = world.pushes.iter_mut().find(|p| p.seq == seq) {
+                p.status = status.as_u16();
+                p.reason = Some(reason.clone());
+            }
+            drop(world);
+            error_response(status, Some(&reason), &apns_id)
         }
     }
 }

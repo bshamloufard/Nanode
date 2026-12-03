@@ -26,6 +26,7 @@ fn apns_config(fake: &FakeApns) -> ApnsConfig {
         private_key: Secret::new(fake.private_key_pem()),
         base_url: fake.url().clone(),
         sandbox_base_url: fake.sandbox_url().clone(),
+        topics: vec![TOPIC.to_owned()],
     }
 }
 
@@ -118,7 +119,9 @@ impl World {
         let mut settings = fast_settings(&apns);
         tune(&mut settings);
         let sender: Arc<dyn Pusher> = Arc::new(ApnsSender::new(settings).expect("sender"));
-        let app = start_with_pusher(db, Some(sender), |_| {}).await;
+        // The configuration too: the device routes read the topics from it.
+        let config = apns_config(&apns);
+        let app = start_with_pusher(db, Some(sender), move |c| c.apns = Some(config)).await;
         Self { app, apns }
     }
 
@@ -307,6 +310,8 @@ async fn device_routes_register_move_and_forget_tokens() {
         json!({ "apns_token": tok(1), "environment": "staging", "bundle_id": TOPIC }),
         json!({ "apns_token": tok(1), "environment": "production", "bundle_id": "a b" }),
         json!({ "apns_token": tok(1), "environment": "production" }),
+        // A bundle id the service is not configured for.
+        json!({ "apns_token": tok(1), "environment": "production", "bundle_id": "com.example.other" }),
     ] {
         assert_eq!(
             w.put_device(&token_a, Uuid::new_v4(), bad.clone()).await,
@@ -333,6 +338,84 @@ async fn device_routes_register_move_and_forget_tokens() {
         .await
         .unwrap();
     assert_eq!(r.status().as_u16(), 401);
+}
+
+#[tokio::test]
+async fn a_user_has_at_most_ten_devices() {
+    let db = need_db!();
+    let w = World::start(db).await;
+    let (_, token) = w.app.user();
+    let body = |t: &str| json!({ "apns_token": t, "environment": "production", "bundle_id": TOPIC });
+    let mut devices = Vec::new();
+    for n in 1..=10 {
+        devices.push(w.device(&token, &tok(n), "production").await);
+    }
+    // An eleventh is refused and stored nowhere.
+    let eleventh = Uuid::new_v4();
+    let r = w
+        .app
+        .http
+        .put(w.app.url(&format!("/v1/devices/{eleventh}")))
+        .bearer_auth(&token)
+        .json(&body(&tok(11)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    let answer: Value = r.json().await.unwrap();
+    assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM devices")
+        .fetch_one(&w.app.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 10);
+
+    // Registering one of the ten again, even with a new token, is allowed.
+    assert_eq!(w.put_device(&token, devices[0], body(&tok(12))).await, 204);
+    // A token moved to a new device of the same user frees the row it
+    // leaves, so that is allowed too.
+    assert_eq!(w.put_device(&token, eleventh, body(&tok(2))).await, 204);
+    assert_eq!(w.stored_token(devices[1]).await, None);
+    // Another user is not counted against this one.
+    let (_, other) = w.app.user();
+    w.device(&other, &tok(13), "production").await;
+    // Removing a device makes room.
+    let (status, _) = w.app.delete(&token, &format!("/v1/devices/{}", devices[2])).await;
+    assert_eq!(status, 204);
+    assert_eq!(w.put_device(&token, Uuid::new_v4(), body(&tok(14))).await, 204);
+    assert_eq!(w.put_device(&token, Uuid::new_v4(), body(&tok(15))).await, 400);
+
+    // Ten new devices at once: no more than the cap gets in.
+    let (user, token) = w.app.user();
+    w.device(&token, &tok(20), "production").await;
+    let puts = (0..20u8).map(|n| {
+        let (w, token) = (&w, token.clone());
+        async move { w.put_device(&token, Uuid::new_v4(), body(&tok(21 + n))).await }
+    });
+    let statuses = futures_util::future::join_all(puts).await;
+    assert_eq!(statuses.iter().filter(|s| **s == 204).count(), 9, "{statuses:?}");
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM devices WHERE user_id = $1")
+        .bind(user)
+        .fetch_one(&w.app.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 10);
+}
+
+#[tokio::test]
+async fn with_push_off_any_bundle_id_is_accepted() {
+    let db = need_db!();
+    let app = start_with_pusher(db, None, |_| {}).await;
+    let (_, token) = app.user();
+    let r = app
+        .http
+        .put(app.url(&format!("/v1/devices/{}", Uuid::new_v4())))
+        .bearer_auth(&token)
+        .json(&json!({ "apns_token": tok(1), "environment": "production", "bundle_id": "com.example.other" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 204);
 }
 
 /// Through `from_config`, the path the binary takes: each reason reaches
@@ -506,30 +589,272 @@ async fn presence_decides_per_device() {
     );
 }
 
+/// Presence is read per user: another user's socket that names the same
+/// device id and has the thread on screen does not stop the push.
+#[tokio::test]
+async fn presence_is_per_user() {
+    let db = need_db!();
+    let w = World::start(db).await;
+    let (a, token_a) = w.app.user();
+    let (b, token_b) = w.app.user();
+    let device = w.device(&token_a, &tok(1), "production").await;
+    let thread = w.app.thread(&token_a).await;
+    let (mut d, _) = w.app.running_daemon(&token_a, thread).await;
+
+    let _other = socket(
+        &w.app,
+        &token_b,
+        device,
+        json!({ "op": "presence", "state": "foreground", "thread_id": thread }),
+    )
+    .await;
+    assert_eq!(w.app.core.hub.devices_on_screen(b, thread), [device]);
+    assert!(w.app.core.hub.devices_on_screen(a, thread).is_empty());
+
+    approval(&mut d, 1).await;
+    let pushes = w.pushes(1).await;
+    assert_eq!(pushes[0].device_token, tok(1));
+    assert!(pushes[0].delivered());
+}
+
 #[tokio::test]
 async fn a_dead_token_is_removed_and_not_tried_again() {
     let db = need_db!();
     let w = World::start(db).await;
     let (_, token) = w.app.user();
-    let unregistered = w.device(&token, &tok(1), "production").await;
-    let bad = w.device(&token, &tok(2), "sandbox").await;
-    let fine = w.device(&token, &tok(3), "production").await;
-    w.apns.answer(&tok(1), Answer::error(410, "Unregistered"));
-    w.apns.answer(&tok(2), Answer::error(400, "BadDeviceToken"));
+    let fine = w.device(&token, &tok(9), "production").await;
+    // Each answer that says the token is of no use for its row.
+    let dead = [
+        (410, "Unregistered", "production"),
+        (400, "BadDeviceToken", "sandbox"),
+        (400, "Unregistered", "production"),
+        (400, "DeviceTokenNotForTopic", "production"),
+        (400, "TopicDisallowed", "production"),
+        (400, "BadTopic", "sandbox"),
+    ];
+    let mut dead_devices = Vec::new();
+    for (n, (status, reason, environment)) in (1u8..).zip(dead) {
+        dead_devices.push(w.device(&token, &tok(n), environment).await);
+        w.apns.answer(&tok(n), Answer::error(status, reason));
+    }
     let thread = w.app.thread(&token).await;
     let (mut d, _) = w.app.running_daemon(&token, thread).await;
 
     approval(&mut d, 1).await;
-    w.pushes(3).await;
-    // The second job starts only after the first is done (one at a time).
+    w.pushes(7).await;
+    // The second job starts only after the first is done (one at a time
+    // per user).
+    approval(&mut d, 2).await;
+    let pushes = w.pushes(8).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(w.apns.pushes().len(), 8, "{pushes:#?}");
+    assert_eq!(pushes[7].device_token, tok(9));
+    for device in dead_devices {
+        assert_eq!(w.stored_token(device).await, None);
+    }
+    assert_eq!(w.stored_token(fine).await, Some(tok(9)));
+}
+
+/// A dead-token answer about a send removes only the row that send read: a
+/// device that registered again (here, to fix its environment) while the
+/// send was in flight keeps its token.
+#[tokio::test]
+async fn a_device_registered_again_during_a_failing_send_keeps_its_token() {
+    let db = need_db!();
+    let w = World::start(db).await;
+    let (_, token) = w.app.user();
+    let answers = [(400, "BadDeviceToken"), (410, "Unregistered")];
+    let mut devices = Vec::new();
+    for (n, (status, reason)) in (1u8..).zip(answers) {
+        devices.push(w.device(&token, &tok(n), "production").await);
+        w.apns.answer_times(&tok(n), Answer::held(status, reason), 1);
+    }
+    let thread = w.app.thread(&token).await;
+    let (mut d, _) = w.app.running_daemon(&token, thread).await;
+
+    approval(&mut d, 1).await;
+    w.pushes(2).await;
+    for (n, device) in (1u8..).zip(&devices) {
+        let again = json!({ "apns_token": tok(n), "environment": "sandbox", "bundle_id": TOPIC });
+        assert_eq!(w.put_device(&token, *device, again).await, 204);
+    }
+    w.apns.release_held();
+    // The next job of the user starts once the first one, and what it did
+    // with the answers, is done.
     approval(&mut d, 2).await;
     let pushes = w.pushes(4).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(w.apns.pushes().len(), 4, "{pushes:#?}");
-    assert_eq!(pushes[3].device_token, tok(3));
-    assert_eq!(w.stored_token(unregistered).await, None);
-    assert_eq!(w.stored_token(bad).await, None);
-    assert_eq!(w.stored_token(fine).await, Some(tok(3)));
+    let mut first: Vec<u16> = pushes[..2].iter().map(|p| p.status).collect();
+    first.sort_unstable();
+    assert_eq!(first, [400, 410], "{pushes:#?}");
+    for (n, device) in (1u8..).zip(devices) {
+        assert_eq!(w.stored_token(device).await, Some(tok(n)));
+        let resent = pushes[2..]
+            .iter()
+            .find(|p| p.device_token == tok(n))
+            .unwrap_or_else(|| panic!("no second push to device {n}: {pushes:#?}"));
+        assert!(
+            resent.delivered() && resent.environment == "sandbox",
+            "{resent:?}"
+        );
+    }
+}
+
+/// A row whose bundle id is not in `APNS_TOPICS` (registered before the
+/// list changed) is not pushed to.
+#[tokio::test]
+async fn a_device_outside_the_topics_is_not_pushed() {
+    let db = need_db!();
+    let w = World::start(db).await;
+    let (user, token) = w.app.user();
+    w.device(&token, &tok(1), "production").await;
+    sqlx::query(
+        "INSERT INTO devices (user_id, device_id, apns_token, environment, bundle_id)
+         VALUES ($1, $2, $3, 'production', 'com.example.other')",
+    )
+    .bind(user)
+    .bind(Uuid::new_v4())
+    .bind(tok(2))
+    .execute(&w.app.db.pool)
+    .await
+    .unwrap();
+    let thread = w.app.thread(&token).await;
+    let (mut d, _) = w.app.running_daemon(&token, thread).await;
+
+    approval(&mut d, 1).await;
+    let pushes = w.pushes(1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(w.apns.pushes().len(), 1, "{pushes:#?}");
+    assert_eq!(pushes[0].device_token, tok(1));
+}
+
+/// A device Apple answers 429 for (too many pushes to it) waits for its
+/// retries without a send slot: with one slot, another user's push goes
+/// out meanwhile, and so does the same push to the user's other device.
+#[tokio::test]
+async fn a_device_answering_429_holds_up_no_one_else() {
+    let db = need_db!();
+    let w = World::start_tuned(db, |s| {
+        s.concurrency = 1;
+        s.retries = 2;
+        s.retry_backoff = Duration::from_millis(400);
+    })
+    .await;
+    let (_, token_a) = w.app.user();
+    let (_, token_b) = w.app.user();
+    w.device(&token_a, &tok(1), "production").await;
+    w.device(&token_a, &tok(2), "production").await;
+    w.device(&token_b, &tok(3), "production").await;
+    w.apns.answer(&tok(1), Answer::error(429, "TooManyRequests"));
+    let thread_a = w.app.thread(&token_a).await;
+    let thread_b = w.app.thread(&token_b).await;
+    let (mut da, _) = w.app.running_daemon(&token_a, thread_a).await;
+    let (mut dbn, _) = w.app.running_daemon(&token_b, thread_b).await;
+
+    approval(&mut da, 1).await;
+    w.pushes(2).await;
+    approval(&mut dbn, 1).await;
+    let pushes = w.pushes(5).await;
+    let at = |t: &str| -> Vec<usize> {
+        pushes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.device_token == t)
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let throttled = at(&tok(1));
+    assert_eq!(throttled.len(), 3, "{pushes:#?}");
+    assert!(pushes[at(&tok(2))[0]].delivered(), "{pushes:#?}");
+    let b = at(&tok(3));
+    assert!(pushes[b[0]].delivered(), "{pushes:#?}");
+    assert!(
+        b[0] < throttled[1],
+        "the other user's push waited for the retries: {pushes:#?}"
+    );
+}
+
+/// One user's flood of pushes (a sandbox opening and closing turns, say)
+/// neither delays nor pushes out another user's push, and is itself cut
+/// down to what the device would show.
+#[tokio::test]
+async fn a_user_who_floods_delays_no_one_else() {
+    let db = need_db!();
+    let w = World::start_tuned(db, |s| {
+        s.concurrency = 1;
+        s.retries = 2;
+        s.retry_backoff = Duration::from_millis(300);
+    })
+    .await;
+    let (_, token_a) = w.app.user();
+    let (_, token_b) = w.app.user();
+    // Every push to the flooder's phone is slow: 429, then two retries.
+    w.device(&token_a, &tok(1), "production").await;
+    w.apns.answer(&tok(1), Answer::error(429, "TooManyRequests"));
+    w.device(&token_b, &tok(2), "production").await;
+    let thread_a = w.app.thread(&token_a).await;
+    let thread_b = w.app.thread(&token_b).await;
+    let (mut da, _) = w.app.running_daemon(&token_a, thread_a).await;
+    let (mut dbn, _) = w.app.running_daemon(&token_b, thread_b).await;
+
+    for id in 1..=20 {
+        approval(&mut da, id).await;
+    }
+    let started = Instant::now();
+    approval(&mut dbn, 1).await;
+    loop {
+        if w.apns.delivered().iter().any(|p| p.device_token == tok(2)) {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the other user's push is stuck behind the flood: {:#?}",
+            w.apns.pushes()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // It did not wait behind more than the flooder's first push (three
+    // requests); one queue for everyone would put it behind twenty.
+    let pushes = w.apns.pushes();
+    let b = pushes.iter().position(|p| p.device_token == tok(2)).unwrap();
+    let before = pushes[..b].iter().filter(|p| p.device_token == tok(1)).count();
+    assert!(
+        before <= 3,
+        "{before} requests for the flooder went first: {pushes:#?}"
+    );
+    // Twenty approvals of one thread are at most a few pushes: one in
+    // flight, the rest replaced by the newest.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let to_a = w
+        .apns
+        .pushes()
+        .iter()
+        .filter(|p| p.device_token == tok(1))
+        .count();
+    assert!(to_a <= 9, "{to_a} requests for the flooder");
+}
+
+/// A user with many devices is sent to a few devices at a time.
+#[tokio::test]
+async fn many_devices_of_one_user_are_sent_to_a_few_at_a_time() {
+    let db = need_db!();
+    let w = World::start_tuned(db, |s| {
+        s.concurrency = 8;
+        s.request_timeout = Duration::from_secs(60);
+    })
+    .await;
+    let (_, token) = w.app.user();
+    for n in 1..=10 {
+        w.device(&token, &tok(n), "production").await;
+        w.apns.answer(&tok(n), Answer::Hang);
+    }
+    let thread = w.app.thread(&token).await;
+    let (mut d, _) = w.app.running_daemon(&token, thread).await;
+
+    approval(&mut d, 1).await;
+    w.pushes(4).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(w.apns.pushes().len(), 4, "{:#?}", w.apns.pushes());
+    nanode_control::app::shutdown(&w.app.core).await;
 }
 
 #[tokio::test]
