@@ -7,8 +7,8 @@ use std::time::Duration;
 use nanode_proto::Secret;
 use nanode_proto::client::{
     CreateThread, DecideApproval, DesktopControl, DiffResult, EventsPage, EventsQuery, FilesResult,
-    GithubRepos, InstallUrl, LiveView, MessageAccepted, NewMessage, PutSecret, SecretList, SignedUrl, Thread,
-    ThreadList,
+    GithubLink, GithubRepos, InstallUrl, LiveView, MessageAccepted, NewMessage, PutSecret, SecretList,
+    SignedUrl, Thread, ThreadList,
 };
 use nanode_proto::common::{ApprovalDecision, ControlHolder, MessageMode};
 use reqwest::{Method, StatusCode};
@@ -348,6 +348,14 @@ impl Api {
     pub async fn github_repos(&self) -> Result<GithubRepos, ApiError> {
         self.typed::<_, Value>(Method::GET, "/v1/github/repos", &[], None)
             .await
+    }
+
+    /// `POST /v1/github/link`: finishes a linking with the code its page
+    /// showed. 400 `invalid_request` for any code that does not work.
+    pub async fn github_link(&self, code: Secret) -> Result<(), ApiError> {
+        self.call(Method::POST, "/v1/github/link", &[], Some(&GithubLink { code }))
+            .await
+            .map(|_| ())
     }
 
     /// `DELETE /v1/github/link`: 204 whether or not anything was linked.

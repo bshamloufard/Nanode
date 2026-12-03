@@ -734,9 +734,32 @@ impl System {
         anyhow::ensure!(answer.status() == 200, "install-url answered {}", answer.status());
         let urls: serde_json::Value = answer.json().await.context("reading install-url")?;
         let install = urls["url"].as_str().context("install-url has a url")?;
+        let code = self.link_code_from(install, github_user).await?;
 
+        let done = browser
+            .post(format!("{}/v1/github/link", self.url()))
+            .bearer_auth(self.access_token(user))
+            .json(&serde_json::json!({ "code": code }))
+            .send()
+            .await
+            .context("sending the link code")?;
+        let status = done.status();
+        let body = done.text().await.unwrap_or_default();
+        anyhow::ensure!(status == 204, "POST /v1/github/link answered {status}: {body}");
+        Ok(())
+    }
+
+    /// The browser's part of linking, as `github_user` signed in to the
+    /// fake GitHub: opens `install_url` (from `install-url`), follows GitHub
+    /// back to the callback and returns the link code its page shows.
+    pub async fn link_code_from(&self, install_url: &str, github_user: &UserInfo) -> anyhow::Result<String> {
+        let browser = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("building the browser's HTTP client")?;
         let page = browser
-            .get(install)
+            .get(install_url)
             .header("cookie", github_user.cookie())
             .send()
             .await
@@ -761,22 +784,14 @@ impl System {
         let status = page.status();
         let body = page.text().await.context("reading the callback page")?;
         anyhow::ensure!(status == 200, "the callback page answered {status}: {body}");
-        let confirm = confirm_value(&body).context("the callback page has a confirm button")?;
-
-        let form = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("confirm", confirm)
-            .finish();
-        let done = browser
-            .post(format!("{}/v1/github/callback/confirm", self.direct_url()))
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(form)
-            .send()
-            .await
-            .context("pressing confirm")?;
-        let status = done.status();
-        let body = done.text().await.unwrap_or_default();
-        anyhow::ensure!(status == 200, "the confirm answered {status}: {body}");
-        Ok(())
+        let lower = body.to_ascii_lowercase();
+        anyhow::ensure!(
+            !lower.contains("<form") && !lower.contains("<button"),
+            "nothing on the linking page can finish the link: {body}"
+        );
+        link_code(&body)
+            .map(str::to_owned)
+            .context("the linking page shows a link code")
     }
 
     /// The machine directories under the local provider's root.
@@ -1152,10 +1167,17 @@ fn secrets_key_ring() -> anyhow::Result<nanode_control::secrets::KeyRing> {
 
 /// The value of the linking page's confirm button
 /// (`name="confirm" value="…"`).
-fn confirm_value(page: &str) -> Option<&str> {
-    const MARK: &str = "name=\"confirm\" value=\"";
+/// The text of `<code id="link-code">…</code>` on the linking page: 43
+/// base64url characters, which HTML escaping leaves alone.
+fn link_code(page: &str) -> Option<&str> {
+    const MARK: &str = "<code id=\"link-code\">";
     let rest = &page[page.find(MARK)? + MARK.len()..];
-    rest.get(..rest.find('"')?)
+    let code = rest.get(..rest.find("</code>")?)?;
+    (code.len() == 43
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then_some(code)
 }
 
 /// The digests of every `"blob": "sha256:…"` reference in a manifest.

@@ -12,7 +12,7 @@ use nanode_e2e::{
     system_or_skip,
 };
 use nanode_fakes::anthropic::script;
-use nanode_fakes::github::CiScript;
+use nanode_fakes::github::{CiScript, RunOrigin};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
@@ -262,6 +262,36 @@ fn objects_holding(sys: &System, needle: &str) -> Vec<String> {
         .collect()
 }
 
+/// The mark and the quoted log of a CI trigger's text: what lies between
+/// `----- log <mark> -----` and `----- end of log <mark> -----`, the mark
+/// 16 hex digits (webhooks.md, CI runs).
+fn quoted_log(text: &str) -> Option<(&str, &str)> {
+    const OPEN: &str = "\n----- log ";
+    let at = text.find(OPEN)? + OPEN.len();
+    let mark = text.get(at..at + 16)?;
+    if !mark.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let rest = text.get(at + 16..)?.strip_prefix(" -----\n")?;
+    let end = rest.find(&format!("----- end of log {mark} -----\n"))?;
+    Some((mark, &rest[..end]))
+}
+
+/// A line of a job's log without the time GitHub puts at its start
+/// (`2026-12-03T17:04:05.1234567Z `); `None` when it has none.
+fn without_timestamp(line: &str) -> Option<&str> {
+    let (stamp, rest) = (line.get(..28)?, line.get(28..)?.strip_prefix(' ')?);
+    let shape = stamp.bytes().enumerate().all(|(i, b)| match i {
+        4 | 7 => b == b'-',
+        10 => b == b'T',
+        13 | 16 => b == b':',
+        19 => b == b'.',
+        27 => b == b'Z',
+        _ => b.is_ascii_digit(),
+    });
+    shape.then_some(rest)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn failing_ci_wakes_a_cold_thread() {
     let sys = system_or_skip!("failing_ci_wakes_a_cold_thread", Options::sleepy());
@@ -278,8 +308,47 @@ async fn failing_ci_wakes_a_cold_thread() {
         linked["installations"][0]["repos"],
         json!([{ "owner": REPO_OWNER, "name": REPO_NAME, "default_branch": "main" }])
     );
+    // The client links again itself: `nanode github link` prints the URLs,
+    // the browser ends at a page with a link code, and the client reads it.
+    let (mut link, mut keys) = sys.spawn_nanode_piped(&sys.device, &["github", "link", "--json"]);
+    let urls = link
+        .wait_for(TURN_LIMIT, "the linking URLs", |r| r["url"].is_string())
+        .await;
+    let code = sys
+        .link_code_from(urls["url"].as_str().unwrap_or(""), &sys.github_user)
+        .await
+        .expect("the browser's part of linking");
+    type_into(&mut keys, &format!("{code}\n")).await;
+    drop(keys);
+    let linked = link.finish(TURN_LIMIT).await;
+    assert_eq!(linked.code(), 0, "nanode github link: {}", linked.stderr);
+    assert_eq!(linked.records().0.last(), Some(&json!({ "linked": true })));
+    // A code works once; `--code` finishes a linking started elsewhere.
+    let again = sys
+        .run_nanode(&sys.device, &["github", "link", "--code", &code], TURN_LIMIT)
+        .await;
+    assert_ne!(again.code(), 0, "a used code: {}", again.stdout());
+    assert!(again.stderr.contains("did not work"), "{}", again.stderr);
+    let (status, urls) = sys
+        .api(reqwest::Method::GET, "/v1/github/install-url", None)
+        .await;
+    assert_eq!(status, 200, "{urls}");
+    let code = sys
+        .link_code_from(urls["url"].as_str().unwrap_or(""), &sys.github_user)
+        .await
+        .expect("the browser's part of linking");
+    let linked = sys
+        .run_nanode(&sys.device, &["github", "link", "--code", &code], TURN_LIMIT)
+        .await;
+    assert_eq!(linked.code(), 0, "nanode github link --code: {}", linked.stderr);
 
-    // 1. A thread pushes a branch and opens a pull request.
+    // 1. A thread pushes a branch and opens a pull request. Its script
+    // also holds the agent's reaction to the CI failure (steps 4 and 5):
+    // the fake model answers from the newest message holding a script, and
+    // the trigger holds none (a job log's lines start with GitHub's
+    // timestamps, so a script cannot ride in it). `recall` shows whether
+    // the failure's marker reached the model, the scripts left out.
+    let marker = format!("FAILURE-{}", Uuid::new_v4().simple());
     let prompt = format!(
         "Add a feature on a branch and open a pull request.\n\n{}",
         script(&[
@@ -288,10 +357,20 @@ async fn failing_ci_wakes_a_cold_thread() {
                  && git commit -qm 'Add the feature' && git push -q origin {branch}"
             ),
             r#"tool: open_pull_request {"title": "Add the feature", "body": "Adds it."}"#,
-            "say: Opened the pull request.",
+            &format!("say: Opened the pull request.\nrecall: {marker}"),
+            &format!(
+                "say: CI failed; fixing it.\nrecall: {marker}\n\
+                 bash: echo 'fixed' >> feature.txt && git commit -qam 'Fix the test' && git push -q origin {branch}"
+            ),
+            "say: Pushed the fix.",
         ])
     );
     let thread = run_turn(&sys, &prompt).await;
+    let texts = agent_texts(&sys.stored_events(thread).await);
+    assert!(
+        texts.contains(&format!("recall \"{marker}\": no")),
+        "the marker is not known before CI fails: {texts:?}"
+    );
     let pushed = sys
         .github
         .branch_head(REPO_OWNER, REPO_NAME, branch)
@@ -321,18 +400,10 @@ async fn failing_ci_wakes_a_cold_thread() {
     let cold_seq = sys.stored_events(thread).await.last().map_or(0, |e| e.seq);
 
     // 3. CI fails on the branch's head and GitHub delivers the signed
-    // webhook. The fake model's script rides in the job's log, which the
-    // trigger quotes as data.
-    let marker = format!("FAILURE-{}", Uuid::new_v4().simple());
-    let reaction = script(&[
-        &format!(
-            "say: CI failed; fixing it.\nrecall: {marker}\n\
-             bash: echo 'fixed' >> feature.txt && git commit -qam 'Fix the test' && git push -q origin {branch}"
-        ),
-        "say: Pushed the fix.",
-    ]);
+    // webhook. The job's log carries the marker; the trigger quotes it as
+    // data.
     let log = format!(
-        "running 3 tests\ntest greeting ... ok\ntest feature ... FAILED\n{marker}: expected 'fixed'\n{reaction}error: 1 test failed\n"
+        "running 3 tests\ntest greeting ... ok\ntest feature ... FAILED\n{marker}: expected 'fixed'\nerror: 1 test failed\n"
     );
     sys.github
         .script_ci(
@@ -379,9 +450,17 @@ async fn failing_ci_wakes_a_cold_thread() {
     );
     assert!(text.contains(&format!("Branch: {branch}\n")), "{text}");
     assert!(text.contains("Failed jobs: test\n"), "{text}");
+    // The quote is the job's log as GitHub serves it, a timestamp at the
+    // start of each line, between two lines with a mark made for it.
+    let (mark, quoted) = quoted_log(text).unwrap_or_else(|| panic!("a quoted log: {text}"));
     assert!(
-        text.contains(&format!("\n----- log -----\n{log}----- end of log -----\n")),
+        text.contains(&format!("between the two lines marked\n{mark}.")),
         "{text}"
+    );
+    let lines: Option<Vec<&str>> = quoted.lines().map(without_timestamp).collect();
+    assert_eq!(
+        lines.unwrap_or_else(|| panic!("every quoted line has a timestamp: {quoted}")),
+        log.lines().collect::<Vec<_>>()
     );
     assert_eq!(trigger.data["ref"]["head_sha"], pushed.as_str());
 
@@ -444,8 +523,8 @@ async fn failing_ci_wakes_a_cold_thread() {
         .expect("the fix");
     assert_eq!(commit.parents, std::slice::from_ref(&pushed));
 
-    // 6. The next CI run, on the fix, passes; the branch's failures in a
-    // row go back to none.
+    // 6. The next CI run, on the fix, passes. That changes nothing: only a
+    // message from the user starts the count of failures again.
     wait_watches(&sys, thread, "the branch at the fix, one failure", |w| {
         w == [(branch.to_owned(), Some(fixed.clone()), Some(pr), 1)]
     })
@@ -462,7 +541,7 @@ async fn failing_ci_wakes_a_cold_thread() {
     settled(&sys).await;
     assert_eq!(
         watches(&sys, thread).await,
-        [(branch.to_owned(), Some(fixed.clone()), Some(pr), 0)]
+        [(branch.to_owned(), Some(fixed.clone()), Some(pr), 1)]
     );
     let quiet_seq = sys.stored_events(thread).await.last().map_or(0, |e| e.seq);
     let rows = delivery_rows(&sys).await;
@@ -514,7 +593,41 @@ async fn failing_ci_wakes_a_cold_thread() {
     settled(&sys).await;
     assert_eq!(delivery_rows(&sys).await, rows + 1, "recorded, and ignored");
 
-    // None of the three reached the thread.
+    // 10. A stranger's pull request from a fork, its branch named as the
+    // thread's and holding the thread's commit, fails CI: nothing wakes.
+    sys.github
+        .script_ci(
+            REPO_OWNER,
+            REPO_NAME,
+            branch,
+            CiScript::fails("test", format!("{marker}: from a fork\n").as_bytes()),
+        )
+        .expect("scripting CI");
+    let forked = sys
+        .github
+        .run_ci_as(
+            REPO_OWNER,
+            REPO_NAME,
+            branch,
+            &fixed,
+            RunOrigin::ForkPullRequest {
+                owner: "stranger".to_owned(),
+            },
+        )
+        .await
+        .expect("running CI for the fork's pull request");
+    assert_eq!(
+        (
+            forked.conclusion.as_str(),
+            forked.head_sha.as_str(),
+            forked.deliveries.len()
+        ),
+        ("failure", fixed.as_str(), 1)
+    );
+    settled(&sys).await;
+    assert_eq!(delivery_rows(&sys).await, rows + 2, "recorded, and ignored");
+
+    // None of the four reached the thread.
     assert_eq!(events_of(&sys, thread, "trigger.received").await.len(), 1);
     let later: Vec<String> = sys
         .stored_events(thread)
@@ -527,7 +640,7 @@ async fn failing_ci_wakes_a_cold_thread() {
     assert!(later.is_empty(), "nothing happened to the thread: {later:?}");
     assert_eq!(
         watches(&sys, thread).await,
-        [(branch.to_owned(), Some(fixed), Some(pr), 0)]
+        [(branch.to_owned(), Some(fixed), Some(pr), 1)]
     );
     sys.stop().await;
 }
