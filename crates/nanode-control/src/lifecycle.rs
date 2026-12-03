@@ -372,9 +372,9 @@ impl Core {
             } else {
                 ThreadStateReason::PendingInput
             };
-            if let Err(e) = self.wake(thread.id, reason).await {
-                tracing::warn!(thread_id = %thread.id, error = %e, "wake from tick failed");
-            }
+            // In the background: a slow provider must not hold up the
+            // later steps for every other thread.
+            self.wake_soon(thread.id, reason);
         }
         // 2. Turn limits.
         for (thread, max_turn_secs) in self.store.threads_with_open_turn().await? {

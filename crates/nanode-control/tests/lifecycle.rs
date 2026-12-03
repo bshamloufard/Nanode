@@ -271,6 +271,35 @@ async fn a_machine_created_for_a_superseded_wake_is_destroyed() {
 }
 
 #[tokio::test]
+async fn a_slow_wake_does_not_hold_up_the_rest_of_the_tick() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| t.daemon_lost_after = Duration::from_millis(300)).await;
+    let (_, token) = app.user();
+    // Thread b's daemon goes away.
+    let b = app.thread(&token).await;
+    let (d, _) = app.running_daemon(&token, b).await;
+    drop(d);
+    // Thread a has an input waiting and a provider that does not answer.
+    let a = app.thread(&token).await;
+    let gate = app.provider.create_gate.lock().await;
+    app.message(&token, a, "m-1", "hi").await;
+    app.wait_state(a, "waking").await;
+    sqlx::query("UPDATE threads SET state = 'cold' WHERE id = $1")
+        .bind(a)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    tokio::time::timeout(Duration::from_secs(3), app.core.tick())
+        .await
+        .expect("the tick waits for no wake")
+        .unwrap();
+    app.wait_state(b, "failed").await;
+    drop(gate);
+}
+
+#[tokio::test]
 async fn after_a_restart_daemons_get_the_full_interval_to_reconnect() {
     let db = need_db!();
     let app = TestApp::start(db).await;
