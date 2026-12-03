@@ -373,6 +373,7 @@ impl CapsuleTx {
         // capture may already have moved it further.
         sqlx::query(
             "UPDATE threads SET capsule_n = $2, capsule_stale = false,
+               capsule_failures = 0, capsule_retry_at = NULL,
                delivered_input_seq = GREATEST(delivered_input_seq, $3)
              WHERE id = $1",
         )

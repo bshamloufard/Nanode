@@ -541,8 +541,7 @@ impl Core {
                         &["active", "pausing"],
                         detail,
                         deadline,
-                        &provider,
-                        &size,
+                        (&provider, &size),
                     )
                     .await?;
                 let c = step.as_ref().map(|s| s.committed.clone()).unwrap_or_default();
@@ -699,7 +698,7 @@ impl Core {
         if !paused {
             if !self.write_capsule(&thread).await? {
                 tracing::warn!(%thread_id, "no fresh capsule; pausing with capsule_stale");
-                self.store.set_capsule_stale(thread_id).await?;
+                self.capsule_failed(thread_id).await?;
             }
             if self
                 .store
@@ -809,6 +808,17 @@ impl Core {
             .is_some_and(|t| t.capsule_n == Some(written.capsule_n) && !t.capsule_stale))
     }
 
+    /// A capsule attempt failed: `capsule_stale`, the next attempt put
+    /// off, and a `notice` the first time (data-model.md, Archiving
+    /// destroys nothing unverified).
+    pub async fn capsule_failed(&self, thread_id: Uuid) -> StoreResult<()> {
+        self.commit_events(thread_id, move |store| async move {
+            store.capsule_failed(thread_id).await
+        })
+        .await?;
+        Ok(())
+    }
+
     /// Archive a thread in the background if it is due.
     pub fn archive_soon(&self, thread_id: Uuid) {
         let core = self.clone();
@@ -892,7 +902,7 @@ impl Core {
                 }
                 other => {
                     tracing::warn!(%thread_id, outcome = ?other, "latest capsule not verified; nothing destroyed");
-                    self.store.set_capsule_stale(thread_id).await?;
+                    self.capsule_failed(thread_id).await?;
                     let m = Move::new(&["archiving"], ThreadState::Warm, ThreadStateReason::CapsuleStale)
                         .detail("The latest capsule could not be verified.");
                     if self.move_thread(thread_id, Some(now.generation), m).await? {

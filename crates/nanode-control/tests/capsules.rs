@@ -232,11 +232,14 @@ async fn begin_offers_urls_only_for_missing_blobs_and_a_shared_capsule_uploads_o
     let db = need_db!();
     let fx = Fx::new(db, CapsuleLimits::default()).await;
     let (a, b, c) = (blob("a"), blob("bb"), blob("ccc"));
-    sqlx::query("UPDATE threads SET capsule_stale = true, delivered_input_seq = 3 WHERE id = $1")
-        .bind(fx.thread.thread_id)
-        .execute(&fx.db.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE threads SET capsule_stale = true, capsule_failures = 3, capsule_retry_at = now(),
+           delivered_input_seq = 3 WHERE id = $1",
+    )
+    .bind(fx.thread.thread_id)
+    .execute(&fx.db.pool)
+    .await
+    .unwrap();
 
     // Storage already holds `a` from an earlier, unfinished write.
     fx.upload(&[&a]);
@@ -279,12 +282,18 @@ async fn begin_offers_urls_only_for_missing_blobs_and_a_shared_capsule_uploads_o
     );
     let row = out.committed.thread.as_ref().expect("thread row");
     assert_eq!(row.delivered_input_seq, 7);
-    let stale: bool = sqlx::query_scalar("SELECT capsule_stale FROM threads WHERE id = $1")
-        .bind(fx.thread.thread_id)
-        .fetch_one(&fx.db.pool)
-        .await
-        .unwrap();
-    assert!(!stale);
+    let stale: (bool, i32, bool) = sqlx::query_as(
+        "SELECT capsule_stale, capsule_failures, capsule_retry_at IS NOT NULL FROM threads WHERE id = $1",
+    )
+    .bind(fx.thread.thread_id)
+    .fetch_one(&fx.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stale,
+        (false, 0, false),
+        "a committed capsule ends the failing cycle"
+    );
     assert_eq!(fx.capsule_n().await, Some(1));
 
     // The stored manifest carries its n and storage's total.

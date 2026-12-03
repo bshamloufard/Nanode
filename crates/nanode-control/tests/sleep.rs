@@ -369,6 +369,114 @@ async fn a_capsule_that_did_not_verify_is_repaired_and_a_skip_keeps_it_stale() {
     );
 }
 
+/// `capsule_failures` and the seconds from now to `capsule_retry_at`.
+async fn capsule_retry(app: &TestApp, thread: Uuid) -> (i32, f64) {
+    sqlx::query_as(
+        "SELECT capsule_failures,
+                COALESCE(EXTRACT(EPOCH FROM capsule_retry_at - now())::float8, 0)
+         FROM threads WHERE id = $1",
+    )
+    .bind(thread)
+    .fetch_one(&app.db.pool)
+    .await
+    .unwrap()
+}
+
+/// How many `notice` events with `code` the thread has.
+async fn notices(app: &TestApp, thread: Uuid, code: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE thread_id = $1 AND type = 'notice' AND data->>'code' = $2",
+    )
+    .bind(thread)
+    .bind(code)
+    .fetch_one(&app.db.pool)
+    .await
+    .unwrap()
+}
+
+/// A capsule that keeps failing is tried less and less often: the delay
+/// doubles from the user's idle interval up to a day, with one notice.
+#[tokio::test]
+async fn a_capsule_that_keeps_failing_is_retried_less_often() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+    app.intervals(&token, 60, 3600).await;
+    backdate_use(&app, thread).await;
+
+    // The first failure: retried after the idle interval, one notice.
+    assert_eq!(pause(&app, &mut d, thread, false, mark).await, None);
+    let (failures, wait) = capsule_retry(&app, thread).await;
+    assert_eq!(failures, 1);
+    assert!((50.0..=60.0).contains(&wait), "{wait}");
+    assert_eq!(notices(&app, thread, "capsule_failing").await, 1);
+
+    // Aged, but not yet due: not woken.
+    app.intervals(&token, 60, 0).await;
+    app.core.tick().await.unwrap();
+    assert_eq!(row(&app, thread).await.state, "warm");
+    assert!(app.provider.with(|s| s.resumed.is_empty()));
+
+    // Due: woken, and it fails again; the delay doubles, no new notice.
+    sqlx::query("UPDATE threads SET capsule_retry_at = now() - interval '1 second' WHERE id = $1")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    app.core.tick().await.unwrap();
+    let boot = app.provider.boot(2).await;
+    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token))
+        .await
+        .expect("daemon accepted");
+    let mut h = hello(Uuid::new_v4(), mark, 1, None);
+    h.start = StartKind::Restarted;
+    d.hello(h).await;
+    d.send(&DaemonToControl::Status(status(None, mark))).await;
+    assert_eq!(d.write_capsule(thread, false, mark).await, None);
+    assert_eq!(d.closed().await, GOING_AWAY);
+    app.wait_state(thread, "warm").await;
+    let (failures, wait) = capsule_retry(&app, thread).await;
+    assert_eq!(failures, 2);
+    assert!((110.0..=120.0).contains(&wait), "{wait}");
+    assert_eq!(notices(&app, thread, "capsule_failing").await, 1);
+    assert!(app.provider.with(|s| s.destroyed.is_empty()), "nothing destroyed");
+
+    // The delay stops at a day.
+    sqlx::query("UPDATE threads SET capsule_failures = 40 WHERE id = $1")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    app.core.capsule_failed(thread).await.unwrap();
+    let (_, wait) = capsule_retry(&app, thread).await;
+    assert!((86_390.0..=86_400.0).contains(&wait), "{wait}");
+
+    // A committed capsule ends it.
+    sqlx::query("UPDATE threads SET capsule_retry_at = now() - interval '1 second' WHERE id = $1")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    app.intervals(&token, 0, 0).await;
+    app.core.tick().await.unwrap();
+    let boot = app.provider.boot(3).await;
+    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token))
+        .await
+        .expect("daemon accepted");
+    let mut h = hello(Uuid::new_v4(), mark, 1, None);
+    h.start = StartKind::Restarted;
+    d.hello(h).await;
+    d.send(&DaemonToControl::Status(status(None, mark))).await;
+    assert_eq!(d.write_capsule(thread, true, mark).await, Some(1));
+    assert_eq!(d.closed().await, GOING_AWAY);
+    app.wait_state(thread, "warm").await;
+    app.core.tick().await.unwrap();
+    app.wait_state(thread, "cold").await;
+    assert_eq!(capsule_retry(&app, thread).await, (0, 0.0));
+}
+
 #[tokio::test]
 async fn a_wake_from_warm_resumes_the_same_machine() {
     let db = need_db!();

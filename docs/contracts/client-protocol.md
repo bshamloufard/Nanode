@@ -384,6 +384,7 @@ the op failed for that reason), `turn` for `turn.completed.error.code`, and
 | `setup_step_failed` | notice | A step of the environment recipe failed after a restore |
 | `files_not_restored` | notice | Files a restore deliberately did not bring back (such as `.env` files), named in `message` |
 | `restored_older_capsule` | notice | The thread was restored from a capsule older than its latest work |
+| `capsule_failing` | notice | The thread's work could not be saved; its machine is kept and saving is tried again, less and less often |
 | `agent_runs_as_root` | notice | The agent's processes run as root; only the local development provider allows this |
 
 Close codes are listed under [Closing](#closing).

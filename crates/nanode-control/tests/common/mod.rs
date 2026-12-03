@@ -604,12 +604,15 @@ impl Capsules for ScriptedCapsules {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        sqlx::query("UPDATE threads SET capsule_n = $2, capsule_stale = false WHERE id = $1")
-            .bind(thread.thread_id)
-            .bind(n)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+        sqlx::query(
+            "UPDATE threads SET capsule_n = $2, capsule_stale = false, capsule_failures = 0,
+               capsule_retry_at = NULL WHERE id = $1",
+        )
+        .bind(thread.thread_id)
+        .bind(n)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
         Ok(CommitOutcome {
             capsule_n: n,

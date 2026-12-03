@@ -125,6 +125,10 @@ pub struct CommitOutcome {
     pub committed: Committed,
 }
 
+/// `notice` code: a capsule attempt failed and the next is put off
+/// (client-protocol.md, Error codes). Not in `nanode_proto::codes` yet.
+pub const CAPSULE_FAILING: &str = "capsule_failing";
+
 /// What verifying a thread's latest capsule found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyOutcome {

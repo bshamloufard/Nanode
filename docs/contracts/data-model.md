@@ -36,7 +36,7 @@ append) and so locked the user's row.
 | Table | One row per | Key columns |
 |---|---|---|
 | `user_settings` | user | `user_id`, `idle_to_warm_secs` (600), `warm_to_cold_secs` (259200), `max_active_threads` (5), `max_turn_secs` (7200), `thread_budget_usd_micros` (0), `monthly_budget_usd_micros` (0), `default_model`, `notify` |
-| `threads` | thread | `id` (chosen by the client), `user_id`, `title`, `repo` (json), `model`, `state`, `state_since`, `state_deadline`, `rev`, `generation`, `waiting_for_slot_at`, `capsule_stale`, `last_seq`, `last_read_seq`, `delivered_input_seq`, `last_activity_at`, `last_used_at`, `open_turn_id`, `turn_started_at`, `last_daemon_output_at`, `pending_abort`, `daemon_boot_id`, `acked_event_n`, `sandbox_id`, `capsule_n`, `archived_at`, `created_at`, usage totals (the `Usage` fields of client-protocol.md) |
+| `threads` | thread | `id` (chosen by the client), `user_id`, `title`, `repo` (json), `model`, `state`, `state_since`, `state_deadline`, `rev`, `generation`, `waiting_for_slot_at`, `capsule_stale`, `capsule_failures`, `capsule_retry_at`, `last_seq`, `last_read_seq`, `delivered_input_seq`, `last_activity_at`, `last_used_at`, `open_turn_id`, `turn_started_at`, `last_daemon_output_at`, `pending_abort`, `daemon_boot_id`, `acked_event_n`, `sandbox_id`, `capsule_n`, `archived_at`, `created_at`, usage totals (the `Usage` fields of client-protocol.md) |
 | `events` | durable event | `(thread_id, seq)` primary key, `user_id`, `ts`, `type`, `turn_id`, `data` (json), `boot_id`, `boot_n`; unique `(thread_id, boot_id, boot_n)` when `boot_id` is set |
 | `client_messages` | accepted client message | `(user_id, client_msg_id)` primary key, `thread_id`, `seq`. Makes resends idempotent. |
 | `daemon_requests` | daemon request answered | `(thread_id, key)` primary key, `method`, `result` (json), `created_at`. Makes daemon requests idempotent; rows older than 24 hours are deleted by the sweep. |
@@ -80,6 +80,10 @@ Notes on `threads`:
 - `capsule_stale` is set when a pause went ahead without a fresh capsule,
   or the latest capsule did not verify, and cleared by the next committed
   capsule. A `skipped` answer to `capsule.write` clears nothing.
+- `capsule_failures` counts the capsule attempts that failed since the last
+  committed capsule, and `capsule_retry_at` is when a stale `warm` thread
+  may next be woken to write one (Archiving destroys nothing unverified).
+  The next committed capsule clears both.
 
 Notes on `capsule_blobs`: `capsule.begin` answers from this table, inserting
 a row, with `unreferenced_since` set to now, for each named blob that has
@@ -182,11 +186,21 @@ slot frees, the thread that has waited longest wakes.
   anyway with `capsule_stale` set.
 - **Archiving destroys nothing unverified.** `archiving` verifies the latest
   capsule's blobs (capsule.md, Verify before destroy) before it destroys the
-  sandbox. A thread with `capsule_stale` set is not archived: the reaper
-  wakes it (reason `capsule_stale`), and once it is `active` it starts
-  pausing at once, which writes a capsule. If that capsule fails as well the
-  thread goes back to `warm`, still stale, and is tried again after another
-  `warm_to_cold_secs`.
+  sandbox. When verification finds a blob missing or not matching its
+  digest, the capsule service forgets the blob (and deletes an object that
+  does not match), so the next `capsule.begin` asks for it again; the
+  thread goes back to `warm` with `capsule_stale` set. A thread with
+  `capsule_stale` set is not archived: the reaper wakes it (reason
+  `capsule_stale`), and once it is `active` it starts pausing at once,
+  which asks for a capsule with reason `repair`. The daemon never skips a
+  `repair`, and a `skipped` answer never clears `capsule_stale`.
+  Each failed attempt (a pause without a fresh capsule, or a capsule that
+  did not verify) puts the next one off: by the user's `idle_to_warm_secs`
+  after the first failure, doubling after each further one, up to 24 hours
+  (`capsule_retry_at`), and never sooner than `warm_to_cold_secs` in `warm`.
+  The first failure since the last committed capsule posts a `notice`
+  (`capsule_failing`). The bound only delays: the machine is kept, and
+  nothing is destroyed unverified.
 - **Entering `failed` destroys every sandbox the thread has.** Work since the
   last committed capsule is then lost.
 - **No stranded messages.** After any move into `warm`, `cold` or `failed`,
@@ -237,7 +251,7 @@ safe to run concurrently and does, in order:
    input appended to a thread clears its mark of being woken for
    `capsule_stale`, so it then pauses only once idle.
 5. `warm` threads older than `warm_to_cold_secs`: start archiving, or wake
-   them if `capsule_stale` is set.
+   them if `capsule_stale` is set and `capsule_retry_at` has passed.
 6. Transitional threads past `state_deadline`: re-drive.
 7. `deleting` threads: carry the deletion on.
 8. Threads waiting for a slot, when the user has a free slot: wake, longest
