@@ -36,6 +36,7 @@ check "the agent user is in no admin group"   '! id -nG agent | grep -Eqw "sudo|
 check "the agent cannot write Nanode files"   '! sudo -n -u agent test -w /opt/nanode/bin/nanoded && ! sudo -n -u agent test -w /opt/nanode/extensions/nanode/index.ts && ! sudo -n -u agent test -w /etc/nanode/agent-user'
 check "the agent cannot write NANODE_HOME"    '! sudo -n -u agent test -w /var/lib/nanode'
 check "the agent owns the workspace"          'sudo -n -u agent test -w /workspace'
+check "the daemon's user-switching tool is there" 'setpriv --version'
 check "git, node and python are present"      'git --version && node --version && python3 --version && rg --version'
 check "no setuid file beyond the stock ones"  'test -z "$(find / -xdev -perm -4000 -type f 2>/dev/null | grep -Ev "^/usr/(bin/(su|sudo|mount|umount|passwd|chsh|chfn|gpasswd|newgrp)|lib/openssh/ssh-keysign|lib/dbus-1.0/dbus-daemon-launch-helper)$")"'
 [ "$fail" = 0 ] && echo "image $TAG is laid out as expected" || { echo "image $TAG failed its checks" >&2; exit 1; }
