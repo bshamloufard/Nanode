@@ -1,0 +1,21 @@
+// Type-check only (Pi loads the TypeScript itself): scripts/check-extension.sh.
+// The types come from the pinned Pi in harness/.
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "module": "preserve",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "types": ["node"],
+    "typeRoots": ["../../harness/node_modules/@types"],
+    "paths": {
+      "@earendil-works/pi-coding-agent": ["../../harness/node_modules/@earendil-works/pi-coding-agent"],
+      "typebox": ["../../harness/node_modules/typebox"]
+    }
+  },
+  "include": ["*.ts"]
+}

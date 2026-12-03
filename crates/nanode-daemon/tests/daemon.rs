@@ -179,9 +179,10 @@ async fn hello_and_status_parse_as_nanode_proto() {
     let hello = hello.expect("a hello that parses");
     assert!(e.cp.wait_for_status(hello.conn, DEADLINE).await);
     assert_eq!(e.cp.violations(), Vec::<String>::new());
+    // No Pi is installed for these tests: the version is unknown.
     assert_eq!(
         hello.message["harness"],
-        serde_json::json!({"name": "none", "version": ""})
+        serde_json::json!({"name": "pi", "version": ""})
     );
     assert!(hello.message.get("turn_id").is_none(), "absent, never null");
 }

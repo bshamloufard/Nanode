@@ -1,0 +1,1910 @@
+//! The daemon's core: one task that owns the harness, the inputs, the open
+//! turn and its items, the approvals and the events on their way out. The
+//! connection, Pi's output, the local socket and the set-up task all talk to
+//! it through channels, so its state needs no locks.
+//!
+//! The rules it follows are `docs/contracts/harness-pi.md` (how Pi is
+//! driven and what its events become), `docs/contracts/daemon-protocol.md`
+//! (inputs, aborts, requests, liveness) and `docs/contracts/events.md`.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use nanode_proto::codes;
+use nanode_proto::daemon::{
+    Abort, ApprovalCancel, ApprovalRequest, ApprovalRequestResult, ApprovalResolution, ControlCall,
+    ControlRequest, ControlToDaemon, DaemonCall, DaemonConfig, DaemonEvent, DaemonRequest, DaemonToControl,
+    HarnessStatus, InputKind, PrOpen, PrOpenResult, Response, Welcome,
+};
+use nanode_proto::events::{
+    ContextCompacted, EventData, InputCancelled, InputConsumed, Notice, NoticeLevel,
+    PushDefaultBranchDetails, TurnCompleted, TurnStarted, TurnTrigger,
+};
+use nanode_proto::{
+    AbortReason, ApprovalDecision, ApprovalKind, CancelReason, ErrorInfo, HarnessUsage, MessageMode, Secret,
+    TurnStatus,
+};
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot, watch};
+use url::Url;
+use uuid::Uuid;
+
+use crate::forwarder::Target;
+use crate::gitsetup::{self, GitContext};
+use crate::harness::{self, Launch, Output, Pi};
+use crate::items::{Items, Out};
+use crate::messages::{self, HelloState};
+use crate::outbox::Outbox;
+use crate::piconfig::PiFiles;
+use crate::redact::Redactor;
+use crate::settings::Settings;
+use crate::socket::{self, LocalReply};
+use crate::state::InputMark;
+use crate::users::{Resolution, Runner};
+
+/// Messages from the connection to the core.
+pub enum Msg {
+    /// What `hello` should say.
+    Hello(oneshot::Sender<HelloState>),
+    /// A `welcome` arrived and its session token is saved. Messages for
+    /// this connection go to `link`.
+    Connected {
+        welcome: Box<Welcome>,
+        link: mpsc::UnboundedSender<DaemonToControl>,
+        control_url: Url,
+        /// The token the connection opened with, kept out of events.
+        opened_with: String,
+    },
+    /// Any later message on the connection.
+    Control(Box<ControlToDaemon>),
+    /// The connection is gone.
+    Disconnected,
+    /// The daemon is exiting: stop the harness, then answer.
+    Stop(oneshot::Sender<()>),
+}
+
+/// Work finished outside the core.
+enum Internal {
+    SetupProblem(String),
+    SetupDone {
+        cwd: PathBuf,
+    },
+    PrReady {
+        call: PrOpen,
+        reply: oneshot::Sender<LocalReply>,
+    },
+}
+
+/// Timing the contract fixes; tests of the core may shorten it.
+#[derive(Clone, Debug)]
+pub struct Timing {
+    pub status: Duration,
+    pub offline_abort: Duration,
+    pub request_timeout: Duration,
+    pub crash_window: Duration,
+    pub crash_limit: usize,
+    pub restart_delay: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            status: Duration::from_secs(30),
+            offline_abort: Duration::from_secs(90),
+            request_timeout: Duration::from_secs(nanode_proto::daemon::REQUEST_TIMEOUT_SECS),
+            crash_window: Duration::from_secs(300),
+            crash_limit: 3,
+            restart_delay: Duration::from_millis(500),
+        }
+    }
+}
+
+/// How long a git token is taken to be good for after it arrives. Tokens
+/// are opaque to the sandbox; they live an hour and are refreshed before
+/// they expire.
+const GIT_TOKEN_LIFE: chrono::TimeDelta = chrono::TimeDelta::minutes(55);
+
+/// The user name the git proxy expects.
+const GIT_USERNAME: &str = "x-nanode";
+
+/// The title Nanode's extension gives its approval dialogs.
+const APPROVAL_TITLE: &str = "nanode-approval";
+
+/// Starts the core. Returns where the connection sends its messages.
+pub fn start(
+    settings: Settings,
+    users: Resolution,
+    boot_id: Uuid,
+    stop: watch::Sender<bool>,
+    target: watch::Sender<Target>,
+    forwarder: std::net::SocketAddr,
+) -> (mpsc::UnboundedSender<Msg>, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (pi_tx, pi_rx) = mpsc::unbounded_channel();
+    let (local_tx, local_rx) = mpsc::unbounded_channel();
+    let (internal_tx, internal_rx) = mpsc::unbounded_channel();
+    let (runner, user_problem) = match users {
+        Resolution::Same => (Runner::new(None), None),
+        Resolution::SameWithWarning(w) => (Runner::new(None), Some((NoticeLevel::Warning, w))),
+        Resolution::Switch(user) => (Runner::new(Some(user)), None),
+        Resolution::Fatal(e) => (Runner::new(None), Some((NoticeLevel::Error, e))),
+    };
+    let fatal = matches!(user_problem, Some((NoticeLevel::Error, _)));
+    let mut core = Core {
+        harness_version: harness::version(&settings.pi_bin),
+        mark: InputMark::load(&settings.home),
+        settings,
+        runner,
+        boot_id,
+        timing: Timing::default(),
+        stop,
+        target,
+        forwarder,
+        pi_tx,
+        local_tx,
+        internal_tx,
+        link: None,
+        link_ready: false,
+        disconnected_since: Some(Instant::now()),
+        offline_aborted: false,
+        thread_id: None,
+        config: None,
+        git_token: None,
+        git_token_until: None,
+        redactor: Redactor::default(),
+        outbox: Outbox::default(),
+        last_activity: Utc::now(),
+        last_status: None,
+        last_status_at: Instant::now(),
+        harness: if fatal {
+            HarnessStatus::Unavailable
+        } else {
+            HarnessStatus::Restarting
+        },
+        harness_blocked: fatal,
+        setup_started: false,
+        cwd: None,
+        pi: None,
+        pi_generation: 0,
+        pi_ready: false,
+        restart_at: None,
+        crashes: VecDeque::new(),
+        cmd_queue: VecDeque::new(),
+        in_flight: None,
+        next_cmd: 0,
+        waiting: BTreeMap::new(),
+        handed: Vec::new(),
+        pending_starts: Vec::new(),
+        abort_through: None,
+        run_abort: None,
+        turn: None,
+        closed_turn: None,
+        items: Items::default(),
+        approvals: Vec::new(),
+        approved_pushes: Vec::new(),
+        requests: Vec::new(),
+        next_req_id: 1,
+        next_key: 0,
+        stopping: false,
+    };
+    if let Some((level, message)) = user_problem {
+        tracing::warn!(%message, "agent user");
+        if fatal {
+            let message = format!("{message}; the harness is not started");
+            core.notice(level, codes::HARNESS_UNAVAILABLE, &message);
+        } else {
+            core.notice(level, codes::SETUP_STEP_FAILED, &message);
+        }
+    }
+    if let Err(e) = socket::serve(&core.settings.home, &core.runner, core.local_tx.clone()) {
+        tracing::error!(error = format!("{e:#}"), "cannot serve the local socket");
+    }
+    let handle = tokio::spawn(core.run(rx, pi_rx, local_rx, internal_rx));
+    (tx, handle)
+}
+
+/// An input the daemon holds and has not handed to Pi.
+#[derive(Clone, Debug)]
+struct Waiting {
+    seq: i64,
+    kind: InputKind,
+    mode: MessageMode,
+    text: String,
+}
+
+/// An input handed to Pi and not yet seen in its session.
+#[derive(Clone, Debug)]
+struct Held {
+    input: Waiting,
+    /// The text Pi was given (with a space before a leading `/`).
+    sent: String,
+    /// Pi answered `started` (else `queued`).
+    started: bool,
+    /// Its `turn.started` was emitted.
+    in_turn_started: bool,
+}
+
+/// A command to Pi that expects a response.
+#[derive(Debug)]
+enum Cmd {
+    GetState,
+    Prompt(Waiting),
+    ClearQueue(CancelReason),
+    Abort,
+}
+
+#[derive(Debug)]
+struct Turn {
+    id: Uuid,
+    started: Instant,
+    usage: HarnessUsage,
+    /// `errorMessage` of the run's last assistant message, when it failed.
+    last_error: Option<String>,
+    /// The control plane closed it (`welcome.closed_turn_id`): its events
+    /// are not sent.
+    closed_by_control: bool,
+}
+
+/// Who waits for an approval's decision.
+enum Waiter {
+    /// Pi's `extension_ui_request` with this id.
+    Pi(String),
+    /// A caller on the local socket.
+    Socket(oneshot::Sender<LocalReply>),
+    /// Nobody any more (cancelled before the control plane answered).
+    Gone,
+}
+
+struct Approval {
+    key: String,
+    approval_id: Option<Uuid>,
+    kind: ApprovalKind,
+    details: serde_json::Map<String, Value>,
+    waiter: Waiter,
+}
+
+/// What a daemon request's answer is for.
+enum Purpose {
+    PrOpen(oneshot::Sender<LocalReply>),
+    Approval,
+    Cancel,
+}
+
+struct PendingRequest {
+    key: String,
+    call: DaemonCall,
+    /// Its `id` on the current connection.
+    id: Option<u64>,
+    deadline: Instant,
+    purpose: Purpose,
+}
+
+struct Core {
+    settings: Settings,
+    runner: Runner,
+    boot_id: Uuid,
+    timing: Timing,
+    harness_version: String,
+    stop: watch::Sender<bool>,
+    target: watch::Sender<Target>,
+    forwarder: std::net::SocketAddr,
+    pi_tx: mpsc::UnboundedSender<(u64, Output)>,
+    local_tx: mpsc::UnboundedSender<socket::Incoming>,
+    internal_tx: mpsc::UnboundedSender<Internal>,
+
+    link: Option<mpsc::UnboundedSender<DaemonToControl>>,
+    /// Events may be sent on `link` (false while a `welcome` is acted on).
+    link_ready: bool,
+    disconnected_since: Option<Instant>,
+    offline_aborted: bool,
+    thread_id: Option<Uuid>,
+    config: Option<DaemonConfig>,
+    git_token: Option<Secret>,
+    git_token_until: Option<chrono::DateTime<Utc>>,
+    redactor: Redactor,
+    outbox: Outbox,
+    mark: InputMark,
+    last_activity: chrono::DateTime<Utc>,
+    last_status: Option<(Option<Uuid>, i64, HarnessStatus)>,
+    last_status_at: Instant,
+
+    harness: HarnessStatus,
+    /// The harness must not be started (a start-up error).
+    harness_blocked: bool,
+    setup_started: bool,
+    /// Pi's working directory, once set-up is done.
+    cwd: Option<PathBuf>,
+    pi: Option<Pi>,
+    pi_generation: u64,
+    /// `get_state` was answered.
+    pi_ready: bool,
+    restart_at: Option<Instant>,
+    crashes: VecDeque<Instant>,
+    cmd_queue: VecDeque<Cmd>,
+    in_flight: Option<(String, Cmd)>,
+    next_cmd: u64,
+
+    waiting: BTreeMap<i64, Waiting>,
+    handed: Vec<Held>,
+    /// Inputs Pi answered `started` for, for the next `turn.started`.
+    pending_starts: Vec<(i64, InputKind)>,
+    /// Inputs at or below this are cancelled when they arrive.
+    abort_through: Option<(i64, CancelReason)>,
+    /// The reason of the abort sent to Pi for the current run.
+    run_abort: Option<AbortReason>,
+    turn: Option<Turn>,
+    /// The last turn the control plane closed (`welcome.closed_turn_id`).
+    closed_turn: Option<Uuid>,
+    items: Items,
+
+    approvals: Vec<Approval>,
+    approved_pushes: Vec<PushDefaultBranchDetails>,
+    requests: Vec<PendingRequest>,
+    next_req_id: u64,
+    next_key: u64,
+    stopping: bool,
+}
+
+impl Core {
+    async fn run(
+        mut self,
+        mut rx: mpsc::UnboundedReceiver<Msg>,
+        mut pi_rx: mpsc::UnboundedReceiver<(u64, Output)>,
+        mut local_rx: mpsc::UnboundedReceiver<socket::Incoming>,
+        mut internal_rx: mpsc::UnboundedReceiver<Internal>,
+    ) {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                msg = rx.recv() => match msg {
+                    Some(Msg::Stop(done)) => {
+                        self.shut_down().await;
+                        let _ = done.send(());
+                        return;
+                    }
+                    Some(msg) => self.on_msg(msg),
+                    None => {
+                        self.shut_down().await;
+                        return;
+                    }
+                },
+                Some((generation, output)) = pi_rx.recv() => self.on_pi(generation, output),
+                Some(incoming) = local_rx.recv() => self.on_local(incoming),
+                Some(internal) = internal_rx.recv() => self.on_internal(internal),
+                _ = tick.tick() => self.on_tick(),
+            }
+            self.pump();
+            self.maybe_status(false);
+        }
+    }
+
+    // ---- The connection ------------------------------------------------
+
+    fn on_msg(&mut self, msg: Msg) {
+        match msg {
+            Msg::Hello(reply) => {
+                let _ = reply.send(HelloState {
+                    harness_version: self.harness_version.clone(),
+                    last_input_seq: self.mark.mark(),
+                    next_event_n: self.outbox.next_n(),
+                    turn_id: self.visible_turn(),
+                    open_approvals: self
+                        .approvals
+                        .iter()
+                        .filter(|a| !matches!(a.waiter, Waiter::Gone))
+                        .filter_map(|a| a.approval_id)
+                        .collect(),
+                });
+            }
+            Msg::Connected {
+                welcome,
+                link,
+                control_url,
+                opened_with,
+            } => self.on_welcome(*welcome, link, control_url, &opened_with),
+            Msg::Control(msg) => self.on_control(*msg),
+            Msg::Disconnected => {
+                self.link = None;
+                self.link_ready = false;
+                self.disconnected_since = Some(Instant::now());
+                for r in &mut self.requests {
+                    r.id = None;
+                }
+            }
+            Msg::Stop(_) => unreachable!("handled in run"),
+        }
+    }
+
+    fn on_welcome(
+        &mut self,
+        welcome: Welcome,
+        link: mpsc::UnboundedSender<DaemonToControl>,
+        control_url: Url,
+        opened_with: &str,
+    ) {
+        self.link = Some(link);
+        self.link_ready = false;
+        self.disconnected_since = None;
+        self.offline_aborted = false;
+        self.thread_id = Some(welcome.thread_id);
+        self.redactor.add("daemon_token", opened_with);
+        self.redactor.add("session_token", welcome.session_token.expose());
+        self.set_tokens(&welcome.proxy_token, &welcome.git_token);
+        self.target.send_modify(|t| t.control_url = Some(control_url));
+
+        // The first message after `welcome` confirms the session token's save.
+        self.maybe_status(true);
+
+        // Number the held events against what the control plane has taken.
+        let closed = welcome
+            .closed_turn_id
+            .filter(|t| self.turn.as_ref().is_some_and(|turn| turn.id == *t));
+        let _ = self.outbox.rebase(welcome.acked_event_n, welcome.closed_turn_id);
+        if let Some(turn) = closed.and(self.turn.as_mut()) {
+            turn.closed_by_control = true;
+            self.closed_turn = Some(turn.id);
+            tracing::info!(turn_id = %turn.id, "the control plane closed the open turn; aborting it");
+            self.abort_run(None, CancelReason::TurnClosed);
+        }
+
+        if self.config.is_none() {
+            self.config = Some(welcome.config.clone());
+        }
+        for resolution in &welcome.resolved_approvals {
+            self.on_resolved(resolution);
+        }
+        if let Some(abort) = &welcome.abort {
+            self.on_abort(abort);
+        }
+        if !self.setup_started && !self.harness_blocked {
+            self.setup_started = true;
+            if self.harness_installed() {
+                self.start_setup();
+            }
+        }
+
+        // Resend what is not acknowledged, in order, then the repair deltas.
+        self.link_ready = true;
+        for event in self.outbox.held() {
+            self.send(DaemonToControl::Event(event));
+        }
+        for i in 0..self.requests.len() {
+            self.send_request(i);
+        }
+        if self.visible_turn().is_some() {
+            for delta in self.items.repair() {
+                self.send(DaemonToControl::Delta(delta));
+            }
+        }
+    }
+
+    fn on_control(&mut self, msg: ControlToDaemon) {
+        match msg {
+            ControlToDaemon::EventAck(ack) => self.outbox.ack(ack.n),
+            ControlToDaemon::Input(input) => self.on_input(Waiting {
+                seq: input.seq,
+                kind: input.kind,
+                mode: input.mode,
+                text: input.text,
+            }),
+            ControlToDaemon::Abort(abort) => self.on_abort(&abort),
+            ControlToDaemon::ApprovalResolved(resolution) => self.on_resolved(&resolution),
+            ControlToDaemon::Token(tokens) => self.set_tokens(&tokens.proxy_token, &tokens.git_token),
+            ControlToDaemon::Req(req) => self.on_control_request(req),
+            ControlToDaemon::Res(res) => self.on_response(res),
+            ControlToDaemon::Welcome(_) => tracing::warn!("a second welcome on one connection ignored"),
+            ControlToDaemon::Unknown { tag, .. } => tracing::debug!(%tag, "unknown message ignored"),
+        }
+    }
+
+    fn set_tokens(&mut self, proxy: &Secret, git: &Secret) {
+        self.redactor.add("proxy_token", proxy.expose());
+        self.redactor.add("git_token", git.expose());
+        self.git_token = Some(git.clone());
+        self.git_token_until = Some(Utc::now() + GIT_TOKEN_LIFE);
+        self.target.send_modify(|t| t.proxy_token = Some(proxy.clone()));
+    }
+
+    fn on_control_request(&mut self, req: ControlRequest) {
+        let res = match &req.call {
+            ControlCall::Shutdown(s) => {
+                tracing::info!(reason = %s.reason, "shutdown requested by the control plane");
+                let _ = self.stop.send(true);
+                Response::done(req.id)
+            }
+            other => Response::failure(
+                req.id,
+                ErrorInfo::new(
+                    codes::UNKNOWN_METHOD,
+                    format!("{} is not served by this daemon version", other.tag()),
+                ),
+            ),
+        };
+        self.send(DaemonToControl::Res(res));
+    }
+
+    /// Sends on the connection, when there is one.
+    fn send(&mut self, msg: DaemonToControl) {
+        if let Some(link) = &self.link
+            && link.send(msg).is_err()
+        {
+            self.link = None;
+            self.link_ready = false;
+        }
+    }
+
+    fn maybe_status(&mut self, force: bool) {
+        if self.link.is_none() {
+            return;
+        }
+        let now_state = (self.visible_turn(), self.mark.mark(), self.harness.clone());
+        let due = self.last_status_at.elapsed() >= self.timing.status;
+        if !force && !due && self.last_status.as_ref() == Some(&now_state) {
+            return;
+        }
+        if due && self.items.tool_running() && self.pi.is_some() {
+            // A tool call is executing: its silence is not inactivity.
+            self.last_activity = Utc::now();
+        }
+        self.last_status = Some(now_state.clone());
+        self.last_status_at = Instant::now();
+        let (turn, mark, harness) = now_state;
+        self.send(messages::status(turn, mark, self.last_activity, harness));
+    }
+
+    /// The open turn as the control plane knows it.
+    fn visible_turn(&self) -> Option<Uuid> {
+        self.turn.as_ref().filter(|t| !t.closed_by_control).map(|t| t.id)
+    }
+
+    // ---- Events --------------------------------------------------------
+
+    fn emit(&mut self, mut turn_id: Option<Uuid>, data: EventData) {
+        if turn_id.is_some() && turn_id == self.closed_turn {
+            // The control plane closed this turn: its events are not sent,
+            // but an input's fate still is, without the turn.
+            if !matches!(data, EventData::InputConsumed(_)) {
+                return;
+            }
+            turn_id = None;
+        }
+        let mut event = match DaemonEvent::new(0, Utc::now(), turn_id, &data) {
+            Ok(event) => event,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot encode an event");
+                return;
+            }
+        };
+        event.data = self.redactor.json(&event.data);
+        let event = self.outbox.push(event);
+        self.last_activity = Utc::now();
+        if self.link_ready {
+            self.send(DaemonToControl::Event(event));
+        }
+    }
+
+    fn emit_outs(&mut self, outs: Vec<Out>) {
+        let Some(turn) = self.turn.as_ref().map(|t| t.id) else {
+            return;
+        };
+        let visible = self.visible_turn().is_some();
+        for out in outs {
+            match out {
+                Out::Event(data) => self.emit(Some(turn), data),
+                Out::Delta(delta) if visible && self.link_ready => self.send(DaemonToControl::Delta(delta)),
+                Out::Delta(_) => {}
+            }
+        }
+    }
+
+    fn notice(&mut self, level: NoticeLevel, code: &str, message: &str) {
+        let message = nanode_proto::text::cut_to_bytes(message, 4096).to_owned();
+        let turn = self.visible_turn();
+        self.emit(
+            turn,
+            EventData::Notice(Notice {
+                level,
+                code: code.into(),
+                message,
+            }),
+        );
+    }
+
+    /// Records inputs as settled in `state.json`, before the event that
+    /// says so is emitted.
+    fn settle(&mut self, seqs: &[i64]) {
+        if let Err(e) = self.mark.settle(seqs) {
+            tracing::error!(error = %e, "cannot write state.json");
+        }
+    }
+
+    fn cancel_inputs(&mut self, seqs: Vec<i64>, reason: CancelReason) {
+        if seqs.is_empty() {
+            return;
+        }
+        self.settle(&seqs);
+        self.emit(
+            None,
+            EventData::InputCancelled(InputCancelled {
+                input_seqs: seqs,
+                reason,
+            }),
+        );
+    }
+
+    // ---- Inputs and aborts --------------------------------------------
+
+    fn on_input(&mut self, input: Waiting) {
+        if self.mark.knows(input.seq)
+            || self.waiting.contains_key(&input.seq)
+            || self.handed.iter().any(|h| h.input.seq == input.seq)
+        {
+            return;
+        }
+        self.mark.open(input.seq);
+        if let Some((through, reason)) = &self.abort_through
+            && input.seq <= *through
+        {
+            let reason = reason.clone();
+            self.cancel_inputs(vec![input.seq], reason);
+            return;
+        }
+        self.waiting.insert(input.seq, input);
+    }
+
+    fn on_abort(&mut self, abort: &Abort) {
+        let reason = CancelReason::from(abort.reason.clone());
+        if self
+            .abort_through
+            .as_ref()
+            .is_none_or(|(t, _)| abort.through_input_seq >= *t)
+        {
+            self.abort_through = Some((abort.through_input_seq, reason.clone()));
+        }
+        let late: Vec<i64> = self
+            .waiting
+            .range(..=abort.through_input_seq)
+            .map(|(seq, _)| *seq)
+            .collect();
+        for seq in &late {
+            self.waiting.remove(seq);
+        }
+        self.cancel_inputs(late, reason.clone());
+        self.abort_run(Some(abort.reason.clone()), reason);
+    }
+
+    /// Stops Pi's current run, if there is one: answers its open approval
+    /// dialogs (a dialog left open keeps the run from stopping), clears
+    /// its queues (cancelling what they held), then aborts.
+    fn abort_run(&mut self, by: Option<AbortReason>, reason: CancelReason) {
+        let running = self.turn.is_some() || !self.pending_starts.is_empty() || self.prompt_in_flight();
+        if !running || self.pi.is_none() {
+            return;
+        }
+        if self.run_abort.is_none() {
+            self.run_abort = by;
+        }
+        self.cancel_approvals();
+        self.cmd_queue.push_back(Cmd::ClearQueue(reason));
+        self.cmd_queue.push_back(Cmd::Abort);
+    }
+
+    fn prompt_in_flight(&self) -> bool {
+        matches!(self.in_flight, Some((_, Cmd::Prompt(_))))
+    }
+
+    // ---- Pi ------------------------------------------------------------
+
+    fn start_setup(&mut self) {
+        let Some(config) = self.config.clone() else {
+            return;
+        };
+        let settings = self.settings.clone();
+        let runner = self.runner.clone();
+        let forwarder = self.forwarder;
+        let internal = self.internal_tx.clone();
+        let base_env = self.base_env();
+        tokio::spawn(async move {
+            let cwd = setup(&settings, &runner, &config, forwarder, base_env, &internal).await;
+            let _ = internal.send(Internal::SetupDone { cwd });
+        });
+    }
+
+    /// `PATH`, `HOME`, `LANG` and `TERM` for the agent's processes.
+    fn base_env(&self) -> Vec<(String, String)> {
+        let mut env = Vec::new();
+        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        env.push((
+            "PATH".to_owned(),
+            var("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".to_owned()),
+        ));
+        let home = match self.runner.user() {
+            Some(user) => user
+                .home
+                .clone()
+                .unwrap_or_else(|| self.settings.fallback_agent_home()),
+            None => var("HOME").map_or_else(|| self.settings.fallback_agent_home(), PathBuf::from),
+        };
+        env.push(("HOME".to_owned(), home.to_string_lossy().into_owned()));
+        env.push((
+            "LANG".to_owned(),
+            var("LANG").unwrap_or_else(|| "C.UTF-8".to_owned()),
+        ));
+        if let Some(term) = var("TERM") {
+            env.push(("TERM".to_owned(), term));
+        }
+        env
+    }
+
+    fn launch(&self) -> Launch {
+        let mut env = self.base_env();
+        env.push((
+            "PI_CODING_AGENT_DIR".to_owned(),
+            self.settings.pi_agent_dir().to_string_lossy().into_owned(),
+        ));
+        env.push(("PI_OFFLINE".to_owned(), "1".to_owned()));
+        env.extend(gitsetup::git_env(&self.settings.git_config()));
+        let thread = self.thread_id.map(|t| t.to_string()).unwrap_or_default();
+        Launch {
+            program: self.settings.pi_bin.clone(),
+            args: vec![
+                "--mode".into(),
+                "rpc".into(),
+                "--session-dir".into(),
+                self.settings.pi_sessions_dir().to_string_lossy().into_owned(),
+                "--session-id".into(),
+                thread,
+                "--no-approve".into(),
+                "--no-extensions".into(),
+                "-e".into(),
+                self.settings.extension_entry().to_string_lossy().into_owned(),
+            ],
+            cwd: self
+                .cwd
+                .clone()
+                .unwrap_or_else(|| self.settings.workspace.clone()),
+            env,
+        }
+    }
+
+    fn start_pi(&mut self) {
+        self.restart_at = None;
+        if self.stopping || self.harness_blocked {
+            return;
+        }
+        if !self.harness_installed() {
+            return;
+        }
+        if !self.settings.extension_entry().exists() {
+            let message = format!(
+                "Nanode's extension is missing: {} does not exist",
+                self.settings.extension_entry().display()
+            );
+            self.notice(NoticeLevel::Error, codes::EXTENSION_ERROR, &message);
+        }
+        self.pi_generation += 1;
+        match Pi::spawn(
+            &self.runner,
+            &self.launch(),
+            self.pi_generation,
+            self.pi_tx.clone(),
+        ) {
+            Ok(pi) => {
+                self.pi = Some(pi);
+                self.pi_ready = false;
+                self.cmd_queue.push_front(Cmd::GetState);
+            }
+            Err(e) => {
+                self.harness_blocked = true;
+                self.harness = HarnessStatus::Unavailable;
+                let message = format!("the harness could not be started: {e:#}; inputs are held");
+                tracing::error!(%message);
+                self.notice(NoticeLevel::Error, codes::HARNESS_UNAVAILABLE, &message);
+            }
+        }
+    }
+
+    /// Whether Pi's binary is there; when it is not, says so once and
+    /// marks the harness unavailable.
+    fn harness_installed(&mut self) -> bool {
+        if self.settings.pi_bin.exists() {
+            return true;
+        }
+        self.harness_blocked = true;
+        self.harness = HarnessStatus::Unavailable;
+        let message = format!(
+            "The harness is not installed: {} does not exist. Inputs are held.",
+            self.settings.pi_bin.display()
+        );
+        tracing::error!(%message);
+        self.notice(NoticeLevel::Error, codes::HARNESS_UNAVAILABLE, &message);
+        false
+    }
+
+    /// Sends Pi its next command: queued commands first, then the lowest
+    /// waiting input as a `prompt`. One command at a time.
+    fn pump(&mut self) {
+        if self.in_flight.is_some() {
+            return;
+        }
+        let Some(pi) = &self.pi else {
+            return;
+        };
+        let cmd = match self.cmd_queue.pop_front() {
+            Some(cmd) => cmd,
+            None => {
+                // An agent that cannot report may not start new work.
+                if !self.pi_ready || self.offline_aborted {
+                    return;
+                }
+                let Some((_, input)) = self.waiting.pop_first() else {
+                    return;
+                };
+                Cmd::Prompt(input)
+            }
+        };
+        self.next_cmd += 1;
+        let id = format!("c{}", self.next_cmd);
+        let body = match &cmd {
+            Cmd::GetState => json!({"type": "get_state", "id": id}),
+            Cmd::ClearQueue(_) => json!({"type": "clear_queue", "id": id}),
+            Cmd::Abort => json!({"type": "abort", "id": id}),
+            Cmd::Prompt(input) => json!({
+                "type": "prompt",
+                "id": id,
+                "message": prompt_text(&input.text),
+                "streamingBehavior": match input.mode {
+                    MessageMode::Steer => "steer",
+                    _ => "followUp",
+                },
+            }),
+        };
+        pi.send(&body);
+        self.in_flight = Some((id, cmd));
+    }
+
+    fn on_pi(&mut self, generation: u64, output: Output) {
+        if generation != self.pi_generation {
+            return;
+        }
+        match output {
+            Output::Record(record) => {
+                self.last_activity = Utc::now();
+                self.on_record(&record);
+            }
+            Output::Exited(how) => self.on_pi_exit(&how),
+        }
+    }
+
+    fn on_record(&mut self, r: &Value) {
+        let kind = r.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "response" => self.on_pi_response(r),
+            "agent_start" => self.on_agent_start(),
+            "agent_settled" => {
+                let aborted = r.get("aborted").and_then(Value::as_bool).unwrap_or(false);
+                self.on_settled(aborted);
+            }
+            "message_start" => {
+                if role(r) == "assistant" {
+                    self.items.message_start(&r["message"]);
+                }
+            }
+            "message_update" => {
+                let outs = self
+                    .items
+                    .message_update(&r["assistantMessageEvent"], &self.redactor);
+                self.emit_outs(outs);
+            }
+            "message_end" => match role(r) {
+                "assistant" => self.on_assistant_end(&r["message"]),
+                "user" => self.on_user_message(&r["message"]),
+                _ => {}
+            },
+            "tool_execution_start" => {
+                let outs = self.items.tool_start(r, &self.redactor);
+                self.emit_outs(outs);
+            }
+            "tool_execution_update" => {
+                let outs = self.items.tool_update(r, &self.redactor);
+                self.emit_outs(outs);
+            }
+            "tool_execution_end" => {
+                let outs = self.items.tool_end(r, &self.redactor);
+                self.emit_outs(outs);
+            }
+            "compaction_end" => {
+                if !r.get("aborted").and_then(Value::as_bool).unwrap_or(false)
+                    && let Some(result) = r.get("result").filter(|v| v.is_object())
+                {
+                    let data = EventData::ContextCompacted(ContextCompacted {
+                        tokens_before: result["tokensBefore"].as_u64().unwrap_or(0),
+                        tokens_after: result["estimatedTokensAfter"].as_u64().unwrap_or(0),
+                        summary_chars: result["summary"]
+                            .as_str()
+                            .map_or(0, |s| nanode_proto::text::char_len(s) as u64),
+                    });
+                    if let Some(turn) = self.turn.as_ref().map(|t| t.id) {
+                        self.emit(Some(turn), data);
+                    }
+                }
+            }
+            "auto_retry_start" => {
+                let message = format!(
+                    "A model call failed ({}); retry {} of {} in {} ms",
+                    first_line(r["errorMessage"].as_str().unwrap_or("unknown error")),
+                    r["attempt"].as_u64().unwrap_or(0),
+                    r["maxAttempts"].as_u64().unwrap_or(0),
+                    r["delayMs"].as_u64().unwrap_or(0),
+                );
+                self.notice(NoticeLevel::Warning, codes::MODEL_RETRY, &message);
+            }
+            "auto_retry_end" => {
+                if r.get("success").and_then(Value::as_bool) == Some(false) {
+                    let message = format!(
+                        "Retries of a model call ran out: {}",
+                        first_line(r["finalError"].as_str().unwrap_or("unknown error"))
+                    );
+                    self.notice(NoticeLevel::Error, codes::MODEL_RETRY_EXHAUSTED, &message);
+                }
+            }
+            "extension_error" => {
+                let message = format!(
+                    "{} ({}): {}",
+                    r["extensionPath"].as_str().unwrap_or("extension"),
+                    r["event"].as_str().unwrap_or("?"),
+                    r["error"].as_str().unwrap_or("unknown error")
+                );
+                self.notice(NoticeLevel::Error, codes::EXTENSION_ERROR, &message);
+            }
+            "extension_ui_request" => self.on_ui_request(r),
+            _ => {}
+        }
+    }
+
+    fn on_pi_response(&mut self, r: &Value) {
+        let id = r.get("id").and_then(Value::as_str);
+        let Some((expected, cmd)) = self.in_flight.take() else {
+            tracing::debug!(?id, "a response with no command in flight");
+            return;
+        };
+        if id != Some(expected.as_str()) {
+            tracing::warn!(?id, %expected, "a response to another command; ignored");
+            self.in_flight = Some((expected, cmd));
+            return;
+        }
+        let success = r.get("success").and_then(Value::as_bool).unwrap_or(false);
+        match cmd {
+            Cmd::GetState => {
+                if success {
+                    self.pi_ready = true;
+                    self.harness = HarnessStatus::Running;
+                    tracing::info!("the harness is running");
+                } else {
+                    tracing::warn!("get_state failed");
+                }
+            }
+            Cmd::Prompt(input) => self.on_prompt_response(input, r, success),
+            Cmd::ClearQueue(reason) => {
+                let mut removed: Vec<String> = Vec::new();
+                for list in ["steering", "followUp"] {
+                    if let Some(texts) = r.pointer(&format!("/data/{list}")).and_then(Value::as_array) {
+                        removed.extend(texts.iter().filter_map(Value::as_str).map(str::to_owned));
+                    }
+                }
+                let mut seqs = Vec::new();
+                for text in removed {
+                    if let Some(i) = self.handed.iter().position(|h| !h.started && h.sent == text) {
+                        seqs.push(self.handed.remove(i).input.seq);
+                    }
+                }
+                seqs.sort_unstable();
+                self.cancel_inputs(seqs, reason);
+            }
+            Cmd::Abort => {}
+        }
+    }
+
+    fn on_prompt_response(&mut self, input: Waiting, r: &Value, success: bool) {
+        let disposition = r
+            .pointer("/data/disposition")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let seq = input.seq;
+        if !success {
+            let error = r
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("refused")
+                .to_owned();
+            self.cancel_inputs(vec![seq], CancelReason::Refused);
+            self.notice(
+                NoticeLevel::Warning,
+                codes::INPUT_REFUSED,
+                &format!("The harness refused input {seq}: {error}"),
+            );
+            return;
+        }
+        let sent = prompt_text(&input.text);
+        match disposition {
+            "started" => {
+                self.pending_starts.push((seq, input.kind.clone()));
+                self.handed.push(Held {
+                    input,
+                    sent,
+                    started: true,
+                    in_turn_started: false,
+                });
+            }
+            "handled" => {
+                self.settle(&[seq]);
+                self.emit(None, EventData::InputConsumed(InputConsumed { input_seq: seq }));
+                self.notice(
+                    NoticeLevel::Info,
+                    codes::INPUT_HANDLED,
+                    &format!("The harness handled input {seq} without starting a turn"),
+                );
+            }
+            _ => self.handed.push(Held {
+                input,
+                sent,
+                started: false,
+                in_turn_started: false,
+            }),
+        }
+    }
+
+    fn on_agent_start(&mut self) {
+        if self.turn.is_some() {
+            return;
+        }
+        let starts = std::mem::take(&mut self.pending_starts);
+        let trigger = match starts.first() {
+            Some((_, InputKind::Trigger)) => TurnTrigger::Trigger,
+            _ => TurnTrigger::User,
+        };
+        let seqs: Vec<i64> = starts.iter().map(|(s, _)| *s).collect();
+        for held in &mut self.handed {
+            if seqs.contains(&held.input.seq) {
+                held.in_turn_started = true;
+            }
+        }
+        let id = Uuid::now_v7();
+        self.turn = Some(Turn {
+            id,
+            started: Instant::now(),
+            usage: HarnessUsage::default(),
+            last_error: None,
+            closed_by_control: false,
+        });
+        self.items = Items::default();
+        self.target.send_modify(|t| t.turn_id = Some(id));
+        self.emit(
+            Some(id),
+            EventData::TurnStarted(TurnStarted {
+                trigger,
+                input_seqs: seqs,
+            }),
+        );
+    }
+
+    fn on_assistant_end(&mut self, message: &Value) {
+        let outs = self.items.message_end();
+        self.emit_outs(outs);
+        let Some(turn) = self.turn.as_mut() else {
+            return;
+        };
+        let usage = &message["usage"];
+        turn.usage.input_tokens += usage["input"].as_u64().unwrap_or(0);
+        turn.usage.output_tokens += usage["output"].as_u64().unwrap_or(0);
+        turn.usage.cache_read_tokens += usage["cacheRead"].as_u64().unwrap_or(0);
+        turn.usage.cache_write_tokens += usage["cacheWrite"].as_u64().unwrap_or(0);
+        turn.usage.model_calls += 1;
+        turn.last_error = (message["stopReason"].as_str() == Some("error")).then(|| {
+            message["errorMessage"]
+                .as_str()
+                .unwrap_or("model error")
+                .to_owned()
+        });
+    }
+
+    /// A user message was written to Pi's session: the oldest handed input
+    /// with its text is consumed.
+    fn on_user_message(&mut self, message: &Value) {
+        let text = match &message["content"] {
+            Value::String(s) => s.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter(|p| p["type"] == "text")
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join(""),
+            _ => return,
+        };
+        let Some(i) = self.handed.iter().position(|h| h.sent == text) else {
+            return;
+        };
+        let held = self.handed.remove(i);
+        let seq = held.input.seq;
+        self.settle(&[seq]);
+        if !held.started
+            && let Some(turn) = self.turn.as_ref().map(|t| t.id)
+        {
+            self.emit(
+                Some(turn),
+                EventData::InputConsumed(InputConsumed { input_seq: seq }),
+            );
+        }
+    }
+
+    fn on_settled(&mut self, aborted: bool) {
+        self.cancel_approvals();
+        let outs = self.items.close_all();
+        self.emit_outs(outs);
+        let by = self.run_abort.take();
+        let Some(turn) = self.turn.take() else {
+            return;
+        };
+        self.target.send_modify(|t| t.turn_id = None);
+        let (status, error, aborted_by) = if aborted {
+            (TurnStatus::Aborted, None, by)
+        } else if let Some(message) = &turn.last_error {
+            (TurnStatus::Failed, Some(model_error(message)), None)
+        } else {
+            (TurnStatus::Completed, None, None)
+        };
+        let data = EventData::TurnCompleted(TurnCompleted {
+            status,
+            error,
+            aborted_by,
+            usage: None,
+            harness_usage: Some(turn.usage.clone()),
+            duration_ms: turn.started.elapsed().as_millis() as u64,
+        });
+        self.emit(Some(turn.id), data);
+        // Inputs that started this run and were never seen in the session
+        // have their fate recorded by `turn.started`.
+        let recorded: Vec<i64> = self
+            .handed
+            .iter()
+            .filter(|h| h.in_turn_started)
+            .map(|h| h.input.seq)
+            .collect();
+        self.handed.retain(|h| !h.in_turn_started);
+        if !recorded.is_empty() {
+            self.settle(&recorded);
+        }
+    }
+
+    fn on_pi_exit(&mut self, how: &str) {
+        tracing::warn!(%how, "the harness exited");
+        self.pi = None;
+        self.pi_ready = false;
+        if let Some((_, Cmd::Prompt(input))) = self.in_flight.take() {
+            self.waiting.insert(input.seq, input);
+        }
+        self.cmd_queue.clear();
+        self.cancel_approvals();
+        if self.stopping {
+            return;
+        }
+        let outs = self.items.close_all();
+        self.emit_outs(outs);
+        if let Some(turn) = self.turn.take() {
+            self.target.send_modify(|t| t.turn_id = None);
+            let data = EventData::TurnCompleted(TurnCompleted {
+                status: TurnStatus::Failed,
+                error: Some(ErrorInfo::new(
+                    codes::HARNESS_CRASHED,
+                    format!("the harness exited during the turn: {how}"),
+                )),
+                aborted_by: None,
+                usage: None,
+                harness_usage: Some(turn.usage.clone()),
+                duration_ms: turn.started.elapsed().as_millis() as u64,
+            });
+            self.emit(Some(turn.id), data);
+        }
+        self.run_abort = None;
+        self.pending_starts.clear();
+        // Inputs Pi held and had not consumed go back, in order; those whose
+        // fate `turn.started` recorded are settled.
+        let mut recorded = Vec::new();
+        for held in std::mem::take(&mut self.handed) {
+            if held.in_turn_started {
+                recorded.push(held.input.seq);
+            } else {
+                self.waiting.insert(held.input.seq, held.input);
+            }
+        }
+        if !recorded.is_empty() {
+            self.settle(&recorded);
+        }
+
+        let now = Instant::now();
+        self.crashes.push_back(now);
+        while self
+            .crashes
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > self.timing.crash_window)
+        {
+            self.crashes.pop_front();
+        }
+        if self.crashes.len() >= self.timing.crash_limit {
+            self.harness = HarnessStatus::Unavailable;
+            self.harness_blocked = true;
+            self.notice(
+                NoticeLevel::Error,
+                codes::HARNESS_UNAVAILABLE,
+                &format!(
+                    "The harness died {} times in five minutes and is not restarted; inputs are held. Last exit: {how}",
+                    self.crashes.len()
+                ),
+            );
+        } else {
+            self.harness = HarnessStatus::Restarting;
+            self.notice(
+                NoticeLevel::Warning,
+                codes::HARNESS_RESTARTED,
+                &format!("The harness exited ({how}) and is being restarted on the same session"),
+            );
+            self.restart_at = Some(now + self.timing.restart_delay);
+        }
+    }
+
+    // ---- Approvals ----------------------------------------------------
+
+    fn on_ui_request(&mut self, r: &Value) {
+        let Some(id) = r.get("id").and_then(Value::as_str).map(str::to_owned) else {
+            return;
+        };
+        match r.get("method").and_then(Value::as_str).unwrap_or("") {
+            "confirm" => {
+                let title = r["title"].as_str().unwrap_or("");
+                let message = r["message"].as_str().unwrap_or("");
+                let request = if title == APPROVAL_TITLE {
+                    serde_json::from_str::<ApprovalRequest>(message).ok()
+                } else {
+                    None
+                };
+                let request = request.unwrap_or_else(|| {
+                    let mut details = serde_json::Map::new();
+                    details.insert("message".into(), Value::String(message.to_owned()));
+                    ApprovalRequest {
+                        kind: ApprovalKind::Other,
+                        summary: if title.is_empty() {
+                            "Approval".to_owned()
+                        } else {
+                            title.to_owned()
+                        },
+                        details,
+                        item_id: None,
+                    }
+                });
+                if self.turn.is_none() {
+                    self.answer_ui(&id, json!({"cancelled": true}));
+                    return;
+                }
+                self.request_approval(request, Waiter::Pi(id));
+            }
+            "notify" => {
+                let level = match r["notifyType"].as_str() {
+                    Some("warning") => NoticeLevel::Warning,
+                    Some("error") => NoticeLevel::Error,
+                    _ => NoticeLevel::Info,
+                };
+                let message = r["message"].as_str().unwrap_or("").to_owned();
+                self.notice(level, codes::EXTENSION_NOTIFY, &message);
+            }
+            _ => self.answer_ui(&id, json!({"cancelled": true})),
+        }
+    }
+
+    fn answer_ui(&self, id: &str, answer: Value) {
+        if let Some(pi) = &self.pi {
+            let mut body = json!({"type": "extension_ui_response", "id": id});
+            if let (Some(body), Some(answer)) = (body.as_object_mut(), answer.as_object()) {
+                body.extend(answer.clone());
+            }
+            pi.send(&body);
+        }
+    }
+
+    fn request_approval(&mut self, request: ApprovalRequest, waiter: Waiter) {
+        let key = self.new_key("approval");
+        self.approvals.push(Approval {
+            key: key.clone(),
+            approval_id: None,
+            kind: request.kind.clone(),
+            details: request.details.clone(),
+            waiter,
+        });
+        self.add_request(key, DaemonCall::ApprovalRequest(request), Purpose::Approval);
+    }
+
+    fn on_resolved(&mut self, resolution: &ApprovalResolution) {
+        let Some(i) = self
+            .approvals
+            .iter()
+            .position(|a| a.approval_id == Some(resolution.approval_id))
+        else {
+            return;
+        };
+        let approval = self.approvals.remove(i);
+        if approval.kind == ApprovalKind::PushDefaultBranch
+            && resolution.decision == ApprovalDecision::Approved
+            && let Ok(details) = PushDefaultBranchDetails::from_details(&approval.details)
+        {
+            self.approved_pushes.push(details);
+        }
+        self.answer_waiter(approval.waiter, &resolution.decision);
+    }
+
+    fn answer_waiter(&self, waiter: Waiter, decision: &ApprovalDecision) {
+        match waiter {
+            Waiter::Pi(id) => {
+                let answer = match decision {
+                    ApprovalDecision::Approved => json!({"confirmed": true}),
+                    ApprovalDecision::Denied => json!({"confirmed": false}),
+                    _ => json!({"cancelled": true}),
+                };
+                self.answer_ui(&id, answer);
+            }
+            Waiter::Socket(reply) => {
+                let _ = reply.send(Ok(json!({"decision": decision})));
+            }
+            Waiter::Gone => {}
+        }
+    }
+
+    /// Withdraws every open approval: answers its waiter `cancelled` and
+    /// tells the control plane (`approval.cancel`).
+    fn cancel_approvals(&mut self) {
+        let mut cancels = Vec::new();
+        for approval in &mut self.approvals {
+            let waiter = std::mem::replace(&mut approval.waiter, Waiter::Gone);
+            match waiter {
+                Waiter::Pi(id) => {
+                    if let Some(pi) = &self.pi {
+                        pi.send(&json!({"type": "extension_ui_response", "id": id, "cancelled": true}));
+                    }
+                }
+                Waiter::Socket(reply) => {
+                    let _ = reply.send(Ok(json!({"decision": ApprovalDecision::Cancelled})));
+                }
+                Waiter::Gone => {}
+            }
+            if let Some(id) = approval.approval_id {
+                cancels.push(id);
+            }
+        }
+        // Approvals still waiting for their id stay (as `Gone`) until it
+        // arrives, then are cancelled.
+        self.approvals.retain(|a| a.approval_id.is_none());
+        for id in cancels {
+            let key = self.new_key("cancel");
+            self.add_request(
+                key,
+                DaemonCall::ApprovalCancel(ApprovalCancel { approval_id: id }),
+                Purpose::Cancel,
+            );
+        }
+    }
+
+    // ---- Requests to the control plane ---------------------------------
+
+    fn new_key(&mut self, what: &str) -> String {
+        self.next_key += 1;
+        format!("{what}-{}-{}", self.boot_id.simple(), self.next_key)
+    }
+
+    fn add_request(&mut self, key: String, call: DaemonCall, purpose: Purpose) {
+        self.requests.push(PendingRequest {
+            key,
+            call,
+            id: None,
+            deadline: Instant::now() + self.timing.request_timeout,
+            purpose,
+        });
+        let i = self.requests.len() - 1;
+        self.send_request(i);
+    }
+
+    fn send_request(&mut self, i: usize) {
+        if !self.link_ready {
+            return;
+        }
+        let id = self.next_req_id;
+        self.next_req_id += 1;
+        let request = &mut self.requests[i];
+        request.id = Some(id);
+        let msg = DaemonToControl::Req(DaemonRequest {
+            id,
+            key: request.key.clone(),
+            call: request.call.clone(),
+        });
+        self.send(msg);
+    }
+
+    fn on_response(&mut self, res: Response) {
+        let Some(i) = self.requests.iter().position(|r| r.id == Some(res.id)) else {
+            tracing::debug!(id = res.id, "a response to no pending request");
+            return;
+        };
+        let request = self.requests.remove(i);
+        let outcome: Result<Value, ErrorInfo> = if res.ok {
+            Ok(res.result.clone().unwrap_or(Value::Null))
+        } else {
+            Err(res
+                .error
+                .clone()
+                .unwrap_or_else(|| ErrorInfo::new(codes::INTERNAL, "no error given")))
+        };
+        self.finish_request(request, outcome);
+    }
+
+    fn finish_request(&mut self, request: PendingRequest, outcome: Result<Value, ErrorInfo>) {
+        match request.purpose {
+            Purpose::PrOpen(reply) => {
+                let result = outcome.and_then(|v| {
+                    serde_json::from_value::<PrOpenResult>(v)
+                        .map(|r| json!({"url": r.url, "number": r.number}))
+                        .map_err(|e| {
+                            ErrorInfo::new(codes::INTERNAL, format!("a malformed pr.open result: {e}"))
+                        })
+                });
+                let _ = reply.send(result);
+            }
+            Purpose::Approval => {
+                let Some(i) = self.approvals.iter().position(|a| a.key == request.key) else {
+                    return;
+                };
+                let id = outcome.and_then(|v| {
+                    serde_json::from_value::<ApprovalRequestResult>(v)
+                        .map(|r| r.approval_id)
+                        .map_err(|e| ErrorInfo::new(codes::INTERNAL, e.to_string()))
+                });
+                match id {
+                    Ok(id) if matches!(self.approvals[i].waiter, Waiter::Gone) => {
+                        self.approvals.remove(i);
+                        let key = self.new_key("cancel");
+                        self.add_request(
+                            key,
+                            DaemonCall::ApprovalCancel(ApprovalCancel { approval_id: id }),
+                            Purpose::Cancel,
+                        );
+                    }
+                    Ok(id) => self.approvals[i].approval_id = Some(id),
+                    Err(e) => {
+                        tracing::warn!(code = %e.code, "approval.request failed");
+                        let approval = self.approvals.remove(i);
+                        self.answer_waiter(approval.waiter, &ApprovalDecision::Cancelled);
+                    }
+                }
+            }
+            Purpose::Cancel => {}
+        }
+    }
+
+    // ---- The local socket ---------------------------------------------
+
+    fn on_local(&mut self, incoming: socket::Incoming) {
+        let socket::Incoming { request, reply } = incoming;
+        match request.method.as_str() {
+            "git.credential" => {
+                let _ = reply.send(Ok(self.git_credential(&request.params)));
+            }
+            "approval.request" => match serde_json::from_value::<ApprovalRequest>(request.params) {
+                Ok(_) if self.turn.is_none() => {
+                    let _ = reply.send(Err(ErrorInfo::new(codes::INVALID_REQUEST, "no run is open")));
+                }
+                Ok(params) => self.request_approval(params, Waiter::Socket(reply)),
+                Err(e) => {
+                    let _ = reply.send(Err(ErrorInfo::new(codes::INVALID_REQUEST, e.to_string())));
+                }
+            },
+            "pr.open" => self.prepare_pr(request.params, reply),
+            "bash.check" => self.check_bash(request.params, reply),
+            other => {
+                let _ = reply.send(Err(ErrorInfo::new(
+                    codes::UNKNOWN_METHOD,
+                    format!("unknown method {other}"),
+                )));
+            }
+        }
+    }
+
+    /// The git token for the git proxy's host; nothing for any other.
+    fn git_credential(&self, params: &Value) -> Value {
+        let (Some(config), Some(token)) = (&self.config, &self.git_token) else {
+            return json!({});
+        };
+        let Ok(proxy) = Url::parse(&config.git_proxy_url) else {
+            return json!({});
+        };
+        let host = match (proxy.host_str(), proxy.port()) {
+            (Some(h), Some(p)) => format!("{h}:{p}"),
+            (Some(h), None) => h.to_owned(),
+            _ => return json!({}),
+        };
+        if params["protocol"].as_str() != Some(proxy.scheme())
+            || params["host"].as_str() != Some(host.as_str())
+        {
+            return json!({});
+        }
+        let until = self.git_token_until.unwrap_or_else(Utc::now);
+        json!({
+            "username": GIT_USERNAME,
+            "password": token.expose(),
+            "expires_at": nanode_proto::time::format_ts(&until),
+            "expires_at_unix": until.timestamp(),
+        })
+    }
+
+    fn repo_dir(&self) -> Option<PathBuf> {
+        let repo = self.config.as_ref()?.repo.as_ref()?;
+        Some(gitsetup::repo_dir(&self.settings.workspace, repo))
+    }
+
+    fn git_context(&self) -> GitContext {
+        let mut env = self.base_env();
+        env.extend(gitsetup::git_env(&self.settings.git_config()));
+        GitContext {
+            runner: self.runner.clone(),
+            env,
+        }
+    }
+
+    fn prepare_pr(&mut self, params: Value, reply: oneshot::Sender<LocalReply>) {
+        let (Some(repo), Some(dir)) = (self.config.as_ref().and_then(|c| c.repo.clone()), self.repo_dir())
+        else {
+            let _ = reply.send(Err(ErrorInfo::new(
+                codes::REPO_NOT_ATTACHED,
+                "this thread has no repository",
+            )));
+            return;
+        };
+        let text = |name: &str| params[name].as_str().map(str::to_owned);
+        let (Some(title), body) = (text("title"), text("body").unwrap_or_default()) else {
+            let _ = reply.send(Err(ErrorInfo::new(codes::INVALID_REQUEST, "title is required")));
+            return;
+        };
+        let head = text("head").filter(|h| !h.is_empty());
+        let base = text("base")
+            .filter(|b| !b.is_empty())
+            .or_else(|| repo.base_branch.clone());
+        let draft = params["draft"].as_bool();
+        let git = self.git_context();
+        let internal = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let head = match head {
+                Some(head) => head,
+                None => match git.output(&dir, &["symbolic-ref", "--short", "HEAD"]).await {
+                    Ok(branch) => branch,
+                    Err(e) => {
+                        let _ = reply.send(Err(ErrorInfo::new(
+                            codes::INVALID_REQUEST,
+                            format!("no head branch given and none checked out: {e}"),
+                        )));
+                        return;
+                    }
+                },
+            };
+            let base = match base {
+                Some(base) => base,
+                None => default_branch(&git, &dir)
+                    .await
+                    .unwrap_or_else(|| "main".to_owned()),
+            };
+            let call = PrOpen {
+                repo: repo.full_name(),
+                head,
+                base,
+                title,
+                body,
+                draft,
+            };
+            let _ = internal.send(Internal::PrReady { call, reply });
+        });
+    }
+
+    /// The extension's `tool_call` hook: does this shell command push to
+    /// the default branch without an approved `push_default_branch`
+    /// approval for that commit?
+    fn check_bash(&mut self, params: Value, reply: oneshot::Sender<LocalReply>) {
+        let command = params["command"].as_str().unwrap_or("").to_owned();
+        let targets = gitsetup::push_targets(&command);
+        let (Some(repo), Some(dir)) = (self.config.as_ref().and_then(|c| c.repo.clone()), self.repo_dir())
+        else {
+            let _ = reply.send(Ok(json!({"block": false})));
+            return;
+        };
+        if targets.is_empty() {
+            let _ = reply.send(Ok(json!({"block": false})));
+            return;
+        }
+        let approved = self.approved_pushes.clone();
+        let git = self.git_context();
+        tokio::spawn(async move {
+            let default = default_branch(&git, &dir)
+                .await
+                .or_else(|| repo.base_branch.clone())
+                .unwrap_or_else(|| "main".to_owned());
+            let current = git.output(&dir, &["symbolic-ref", "--short", "HEAD"]).await.ok();
+            for target in targets {
+                let dst = if target.dst.as_deref() == Some("@all") {
+                    Some(default.clone())
+                } else {
+                    target.dst.clone().or_else(|| current.clone())
+                };
+                if dst.as_deref() != Some(default.as_str()) {
+                    continue;
+                }
+                let src = match target.src.as_deref() {
+                    None | Some("@all") => "HEAD".to_owned(),
+                    Some(src) => src.to_owned(),
+                };
+                let sha = git
+                    .output(&dir, &["rev-parse", "--verify", &format!("{src}^{{commit}}")])
+                    .await
+                    .ok();
+                let git_ref = format!("refs/heads/{default}");
+                let ok = sha.as_ref().is_some_and(|sha| {
+                    approved.iter().any(|a| {
+                        a.repo.eq_ignore_ascii_case(&repo.full_name())
+                            && a.git_ref == git_ref
+                            && &a.new_sha == sha
+                    })
+                });
+                if !ok {
+                    let details = json!({
+                        "repo": repo.full_name(),
+                        "ref": git_ref,
+                        "new_sha": sha.unwrap_or_else(|| "<the commit you push>".to_owned()),
+                    });
+                    let reason = format!(
+                        "{}: pushing to {default} needs approval (push_default_branch). Push a branch of \
+                         your own and call open_pull_request, or call request_approval with kind \
+                         \"push_default_branch\" and details {details} first.",
+                        codes::APPROVAL_REQUIRED
+                    );
+                    let _ = reply.send(Ok(json!({"block": true, "reason": reason})));
+                    return;
+                }
+            }
+            let _ = reply.send(Ok(json!({"block": false})));
+        });
+    }
+
+    fn on_internal(&mut self, internal: Internal) {
+        match internal {
+            Internal::SetupDone { cwd } => {
+                tracing::info!(cwd = %cwd.display(), "set-up done; starting the harness");
+                self.cwd = Some(cwd);
+                self.start_pi();
+            }
+            Internal::SetupProblem(message) => {
+                self.notice(NoticeLevel::Error, codes::SETUP_STEP_FAILED, &message);
+            }
+            Internal::PrReady { call, reply } => {
+                let key = self.new_key("pr");
+                self.add_request(key, DaemonCall::PrOpen(call), Purpose::PrOpen(reply));
+            }
+        }
+    }
+
+    // ---- Time ----------------------------------------------------------
+
+    fn on_tick(&mut self) {
+        let now = Instant::now();
+        if self.restart_at.is_some_and(|at| now >= at) {
+            self.start_pi();
+        }
+        let offline = self
+            .disconnected_since
+            .is_some_and(|since| now.duration_since(since) >= self.timing.offline_abort);
+        if (offline || self.outbox.is_full()) && !self.offline_aborted {
+            let running = self.turn.is_some() || !self.pending_starts.is_empty();
+            if running {
+                tracing::warn!(
+                    full = self.outbox.is_full(),
+                    "aborting the run: the control plane is out of reach"
+                );
+                self.offline_aborted = true;
+                self.abort_run(Some(AbortReason::Offline), CancelReason::Offline);
+            } else if offline {
+                // Hold new work until the control plane is back.
+                self.offline_aborted = true;
+            }
+        }
+        let expired: Vec<usize> = self
+            .requests
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| now >= r.deadline)
+            .map(|(i, _)| i)
+            .rev()
+            .collect();
+        for i in expired {
+            let request = self.requests.remove(i);
+            tracing::warn!(key = %request.key, method = request.call.tag(), "a request got no answer in time");
+            self.finish_request(
+                request,
+                Err(ErrorInfo::new(
+                    codes::INTERNAL,
+                    "the control plane did not answer in time",
+                )),
+            );
+        }
+    }
+
+    async fn shut_down(&mut self) {
+        self.stopping = true;
+        self.cancel_approvals();
+        if let Some(pi) = self.pi.take() {
+            pi.stop(Duration::from_secs(5)).await;
+        }
+    }
+}
+
+/// The text Pi is given: a leading `/` gets a space before it, so Pi does
+/// not run it as a command (verified against Pi 1.7.0).
+fn prompt_text(text: &str) -> String {
+    if text.starts_with('/') {
+        format!(" {text}")
+    } else {
+        text.to_owned()
+    }
+}
+
+fn role(r: &Value) -> &str {
+    r.pointer("/message/role").and_then(Value::as_str).unwrap_or("")
+}
+
+fn first_line(s: &str) -> String {
+    nanode_proto::text::cut_to_chars(s.lines().next().unwrap_or(""), 500).to_owned()
+}
+
+/// `turn.completed.error` for a run whose last model call failed, from the
+/// HTTP status at the start of Pi's `errorMessage`.
+fn model_error(message: &str) -> ErrorInfo {
+    let status: String = message.chars().take_while(char::is_ascii_digit).collect();
+    let code = match status.as_str() {
+        "401" => codes::PROXY_UNAUTHORIZED,
+        "402" => codes::BUDGET_EXCEEDED,
+        "429" => codes::RATE_LIMITED,
+        "529" => codes::OVERLOADED,
+        _ => codes::MODEL_ERROR,
+    };
+    ErrorInfo::new(code, nanode_proto::text::cut_to_chars(message, 1000))
+}
+
+/// The branch `origin/HEAD` names (the remote's default branch, recorded
+/// by the clone).
+async fn default_branch(git: &GitContext, dir: &std::path::Path) -> Option<String> {
+    let full = git
+        .output(dir, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+        .await
+        .ok()?;
+    full.strip_prefix("origin/").map(str::to_owned)
+}
+
+/// Lays out the directories, writes the agent's git configuration, clones
+/// the repository and writes Pi's files. Returns Pi's working directory.
+/// Problems are reported on `problems` and do not stop the harness.
+async fn setup(
+    settings: &Settings,
+    runner: &Runner,
+    config: &DaemonConfig,
+    forwarder: std::net::SocketAddr,
+    base_env: Vec<(String, String)>,
+    problems: &mpsc::UnboundedSender<Internal>,
+) -> PathBuf {
+    let report = |message: String| {
+        tracing::error!(%message, "set-up");
+        let _ = problems.send(Internal::SetupProblem(message));
+    };
+    let dirs = [
+        settings.workspace.clone(),
+        settings.pi_agent_dir(),
+        settings.pi_sessions_dir(),
+    ];
+    for dir in &dirs {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            report(format!("creating {}: {e}", dir.display()));
+        }
+    }
+    if runner.user().is_some_and(|u| u.home.is_none()) || std::env::var_os("HOME").is_none() {
+        let home = settings.fallback_agent_home();
+        if let Err(e) = std::fs::create_dir_all(&home)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| runner.chown(&home))
+        {
+            report(format!("preparing {}: {e:#}", home.display()));
+        }
+    }
+    if !settings.notes().exists() {
+        let _ = std::fs::write(settings.notes(), "");
+    }
+    let helper = gitsetup::helper_command(&settings.exe, &socket::path(&settings.home));
+    let git_config = gitsetup::config_text(&config.git_user, &config.git_proxy_url, &helper);
+    if let Err(e) = std::fs::write(settings.git_config(), git_config) {
+        report(format!("writing the git configuration: {e}"));
+    }
+    let socket_path = socket::path(&settings.home);
+    let files = PiFiles {
+        agent_dir: &settings.pi_agent_dir(),
+        forwarder,
+        model: &config.model,
+        socket: &socket_path,
+        notes: &settings.notes(),
+    };
+    if let Err(e) = files.write() {
+        report(format!("writing Pi's configuration: {e}"));
+    }
+    for path in [
+        settings.workspace.clone(),
+        settings.git_config(),
+        settings.notes(),
+    ] {
+        if let Err(e) = runner.chown(&path) {
+            report(format!("{e:#}"));
+        }
+    }
+    for path in [settings.pi_agent_dir(), settings.pi_sessions_dir()] {
+        if let Err(e) = runner.chown_tree(&path) {
+            report(format!("giving {} to the agent user: {e:#}", path.display()));
+        }
+    }
+
+    let Some(repo) = &config.repo else {
+        return settings.workspace.clone();
+    };
+    let mut env = base_env;
+    env.extend(gitsetup::git_env(&settings.git_config()));
+    let git = GitContext {
+        runner: runner.clone(),
+        env,
+    };
+    match git.clone_repo(repo, &settings.workspace).await {
+        Ok(dir) => {
+            tracing::info!(repo = %repo.full_name(), dir = %dir.display(), "repository ready");
+            dir
+        }
+        Err(e) => {
+            report(format!(
+                "cloning {} failed; the agent starts in an empty workspace: {}",
+                repo.full_name(),
+                first_line(&e)
+            ));
+            settings.workspace.clone()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_errors_map_by_status() {
+        assert_eq!(
+            model_error("401 {\"type\":\"error\"}").code,
+            codes::PROXY_UNAUTHORIZED.into()
+        );
+        assert_eq!(model_error("402 budget").code, codes::BUDGET_EXCEEDED.into());
+        assert_eq!(model_error("429 slow down").code, codes::RATE_LIMITED.into());
+        assert_eq!(model_error("529 {}").code, codes::OVERLOADED.into());
+        assert_eq!(model_error("500 {}").code, codes::MODEL_ERROR.into());
+        assert_eq!(model_error("Connection error.").code, codes::MODEL_ERROR.into());
+    }
+
+    #[test]
+    fn a_leading_slash_gets_a_space() {
+        assert_eq!(prompt_text("/hello"), " /hello");
+        assert_eq!(prompt_text("hello /x"), "hello /x");
+    }
+}

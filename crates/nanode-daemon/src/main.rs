@@ -1,58 +1,121 @@
-//! `nanoded`, the daemon that runs inside every sandbox. This is the first
-//! cut (`docs/specs/p0-local-and-check.md`): only the connection half. It
-//! reads and deletes its boot file, scrubs its environment, keeps a single
-//! instance per `NANODE_HOME`, dials the control plane and stays connected.
+//! `nanoded`, the daemon that runs inside every sandbox
+//! (`docs/specs/p1-daemon.md`). It reads and deletes its boot file, scrubs
+//! its environment, keeps a single instance per `NANODE_HOME`, dials the
+//! control plane and stays connected, and drives Pi for the agent.
 
 mod conn;
+mod core;
 mod files;
+mod forwarder;
+mod gitsetup;
+mod harness;
+mod items;
 mod messages;
+mod outbox;
+mod piconfig;
+mod redact;
+mod settings;
+mod socket;
+mod state;
+mod users;
 
 use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::Context;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
+use uuid::Uuid;
 
-/// Where the daemon keeps its state when `NANODE_HOME` is not set.
-const DEFAULT_HOME: &str = "/var/lib/nanode";
+use crate::settings::{
+    DEFAULT_EXTENSION_DIR, DEFAULT_HOME, DEFAULT_PI_BIN, DEFAULT_WORKSPACE, Settings, path_setting,
+};
 
 /// Prefix of the variables the daemon removes from its own environment.
 const SCRUBBED_PREFIX: &str = "NANODE_";
 
 #[derive(Parser, Debug)]
-#[command(name = "nanoded", version, about = "The Nanode sandbox daemon")]
+#[command(
+    name = "nanoded",
+    version,
+    about = "The Nanode sandbox daemon",
+    args_conflicts_with_subcommands = true
+)]
 struct Args {
     /// The boot file the sandbox adapter wrote. Read, then deleted.
     #[arg(long)]
-    boot_file: PathBuf,
+    boot_file: Option<PathBuf>,
 
-    /// `NANODE_HOME`, carried across the daemon's own re-exec (which is how
-    /// it removes `NANODE_*` from its environment). Not for operators.
+    /// The settings below carry `NANODE_*` across the daemon's own re-exec
+    /// (which is how it removes them from its environment). Not for
+    /// operators.
     #[arg(long, hide = true)]
     home: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    workspace: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    pi_bin: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    extension_dir: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    agent_user: Option<String>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Git's credential helper: asks the running daemon over its socket.
+    GitCredential {
+        /// The daemon's local socket.
+        #[arg(long)]
+        socket: PathBuf,
+        /// `get`, `store` or `erase`.
+        action: String,
+    },
 }
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    if let Some(Command::GitCredential { socket, action }) = &args.command {
+        return git_credential(socket, action);
+    }
+    let Some(boot_file) = args.boot_file.clone() else {
+        eprintln!("nanoded: --boot-file is required");
+        return ExitCode::from(2);
+    };
     // Read what is needed from the environment before scrubbing it.
-    let home = args
-        .home
-        .clone()
-        .or_else(|| std::env::var_os("NANODE_HOME").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_HOME));
+    let settings = Settings {
+        home: path_setting(args.home.clone(), "NANODE_HOME", DEFAULT_HOME),
+        workspace: path_setting(args.workspace.clone(), "NANODE_WORKSPACE", DEFAULT_WORKSPACE),
+        pi_bin: path_setting(args.pi_bin.clone(), "NANODE_PI_BIN", DEFAULT_PI_BIN),
+        extension_dir: path_setting(
+            args.extension_dir.clone(),
+            "NANODE_EXTENSION_DIR",
+            DEFAULT_EXTENSION_DIR,
+        ),
+        agent_user: args
+            .agent_user
+            .clone()
+            .or_else(|| std::env::var("NANODE_AGENT_USER").ok())
+            .filter(|u| !u.is_empty()),
+        exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("nanoded")),
+    };
     init_tracing();
 
-    if let Some(error) = scrub_environment(&args.boot_file, &home) {
-        // Only reached when the re-exec failed. Children inherit nothing
-        // from this process's environment in this cut, so carry on.
+    if let Some(error) = scrub_environment(&boot_file, &settings) {
+        // Only reached when the re-exec failed. Children get a fresh
+        // environment of their own, so carry on.
         tracing::warn!(%error, "could not scrub NANODE_* from the environment");
     }
 
-    match run(args.boot_file, home) {
+    match run(boot_file, settings) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!(error = format!("{e:#}"), "nanoded failed");
@@ -61,7 +124,19 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(boot_file: PathBuf, home: PathBuf) -> anyhow::Result<()> {
+fn git_credential(socket: &Path, action: &str) -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("nanoded git-credential: {e}");
+            return ExitCode::SUCCESS;
+        }
+    };
+    runtime.block_on(socket::git_credential(socket, action))
+}
+
+fn run(boot_file: PathBuf, settings: Settings) -> anyhow::Result<()> {
+    let home = settings.home.clone();
     files::ensure_run_dir(&home)?;
     // The lock is taken before the boot file is touched, so a second daemon
     // leaves the file to the running one.
@@ -72,6 +147,18 @@ fn run(boot_file: PathBuf, home: PathBuf) -> anyhow::Result<()> {
     // One crypto provider for TLS; ignore "already installed".
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
+    let users = users::resolve(
+        users::is_root(),
+        settings.agent_user.as_deref(),
+        Path::new(users::AGENT_USER_FILE),
+    );
+    if let users::Resolution::Switch(user) = &users {
+        tracing::info!(user = %user.name, uid = user.uid, "the agent's processes run as the agent user");
+        // The agent user reaches its files and the socket through here.
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o711))
+            .with_context(|| format!("setting the mode of {}", home.display()))?;
+    }
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -80,49 +167,75 @@ fn run(boot_file: PathBuf, home: PathBuf) -> anyhow::Result<()> {
         let (stop_tx, stop_rx) = watch::channel(false);
         let mut term = signal(SignalKind::terminate()).context("installing the SIGTERM handler")?;
         let mut int = signal(SignalKind::interrupt()).context("installing the SIGINT handler")?;
+        let signalled = stop_tx.clone();
         tokio::spawn(async move {
             tokio::select! {
                 _ = term.recv() => {}
                 _ = int.recv() => {}
             }
             tracing::info!("signal received; stopping");
-            let _ = stop_tx.send(true);
+            let _ = signalled.send(true);
         });
 
-        let daemon = conn::Daemon::start(boot_file, home, conn::Timing::default(), stop_rx).await;
+        let (target_tx, target_rx) = watch::channel(forwarder::Target::default());
+        let forwarder = forwarder::start(target_rx)
+            .await
+            .context("starting the forwarder")?;
+        tracing::info!(%forwarder, "forwarder listening");
+
+        let boot_id = Uuid::new_v4();
+        let (core_tx, core_task) = core::start(settings, users, boot_id, stop_tx, target_tx, forwarder);
+        let daemon = conn::Daemon::start(
+            boot_file,
+            home,
+            boot_id,
+            conn::Timing::default(),
+            stop_rx,
+            core_tx.clone(),
+        )
+        .await;
         let exit = daemon.run().await;
         tracing::info!(?exit, "nanoded exiting");
+        let (done_tx, done_rx) = oneshot::channel();
+        if core_tx.send(core::Msg::Stop(done_tx)).is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(10), done_rx).await;
+        }
+        drop(core_task);
         Ok(())
     })
 }
 
 /// Replaces this process with itself minus every `NANODE_*` variable, with
-/// `NANODE_HOME` passed as `--home` instead. Returns only on failure, or
-/// with `None` when there was nothing to scrub. Re-executing is the only
-/// way to drop variables without `unsafe` (`std::env::remove_var` is unsafe
-/// in edition 2024), and unlike `remove_var` it also clears what
+/// the settings passed as hidden arguments instead. Returns only on
+/// failure, or with `None` when there was nothing to scrub. Re-executing is
+/// the only way to drop variables without `unsafe` (`std::env::remove_var`
+/// is unsafe in edition 2024), and unlike `remove_var` it also clears what
 /// `/proc/<pid>/environ` shows.
-fn scrub_environment(boot_file: &std::path::Path, home: &std::path::Path) -> Option<String> {
+fn scrub_environment(boot_file: &Path, settings: &Settings) -> Option<String> {
     let has_nanode = std::env::vars_os().any(|(name, _)| is_scrubbed(&name));
     if !has_nanode {
         return None;
     }
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(e) => return Some(format!("finding the daemon's own binary: {e}")),
-    };
     let kept: Vec<(OsString, OsString)> = std::env::vars_os()
         .filter(|(name, _)| !is_scrubbed(name))
         .collect();
-    let error = std::process::Command::new(exe)
+    let mut command = std::process::Command::new(&settings.exe);
+    command
         .arg0("nanoded")
         .arg("--boot-file")
         .arg(boot_file)
         .arg("--home")
-        .arg(home)
-        .env_clear()
-        .envs(kept)
-        .exec();
+        .arg(&settings.home)
+        .arg("--workspace")
+        .arg(&settings.workspace)
+        .arg("--pi-bin")
+        .arg(&settings.pi_bin)
+        .arg("--extension-dir")
+        .arg(&settings.extension_dir);
+    if let Some(user) = &settings.agent_user {
+        command.arg("--agent-user").arg(user);
+    }
+    let error = command.env_clear().envs(kept).exec();
     Some(error.to_string())
 }
 

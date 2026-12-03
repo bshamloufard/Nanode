@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -17,8 +17,9 @@ use tokio_tungstenite::tungstenite::{Bytes, Message};
 use url::Url;
 use uuid::Uuid;
 
-use nanode_proto::daemon::{StartKind, close};
+use nanode_proto::daemon::{DaemonToControl, StartKind, close};
 
+use crate::core::Msg;
 use crate::files;
 use crate::messages::{self, Incoming};
 
@@ -27,8 +28,6 @@ use crate::messages::{self, Incoming};
 pub struct Timing {
     /// WebSocket ping period; two unanswered pings mean a dead connection.
     pub ping: Duration,
-    /// Longest gap between two `status` messages.
-    pub status: Duration,
     /// First reconnect delay.
     pub backoff_min: Duration,
     /// Largest reconnect delay.
@@ -43,7 +42,6 @@ impl Default for Timing {
     fn default() -> Self {
         Self {
             ping: Duration::from_secs(15),
-            status: Duration::from_secs(30),
             backoff_min: Duration::from_millis(250),
             backoff_max: Duration::from_secs(10),
             connect_timeout: Duration::from_secs(20),
@@ -77,6 +75,8 @@ pub struct Daemon {
     /// Whether this process has had a `welcome`.
     welcomed: bool,
     shutdown: watch::Receiver<bool>,
+    /// The daemon's core, which owns everything but the socket.
+    core: mpsc::UnboundedSender<Msg>,
 }
 
 /// How one connection ended.
@@ -101,13 +101,14 @@ impl Daemon {
     pub async fn start(
         boot_file: PathBuf,
         home: PathBuf,
+        boot_id: Uuid,
         timing: Timing,
         shutdown: watch::Receiver<bool>,
+        core: mpsc::UnboundedSender<Msg>,
     ) -> Self {
         let boot = files::take_boot_file(&boot_file).await;
         let session_token = files::read_session_token(&home).await;
         let saved_control_url = files::read_control_url(&home).await;
-        let boot_id = Uuid::new_v4();
         tracing::info!(%boot_id, has_boot_file = boot.is_some(), has_session_token = session_token.is_some(), has_control_url = saved_control_url.is_some(), "daemon starting");
         Self {
             boot_file,
@@ -125,6 +126,7 @@ impl Daemon {
             session_token,
             welcomed: false,
             shutdown,
+            core,
         }
     }
 
@@ -241,7 +243,14 @@ impl Daemon {
         };
         tracing::info!(?start, "connected; sending hello");
 
-        if let Err(e) = send_json(&mut ws, &messages::hello(self.boot_id, start)).await {
+        let (state_tx, state_rx) = oneshot::channel();
+        if self.core.send(Msg::Hello(state_tx)).is_err() {
+            return Ended::Shutdown;
+        }
+        let Ok(state) = state_rx.await else {
+            return Ended::Shutdown;
+        };
+        if let Err(e) = send_json(&mut ws, &messages::hello(self.boot_id, start, state)).await {
             return Ended::Failed(format!("sending hello: {e}"));
         }
 
@@ -254,7 +263,8 @@ impl Daemon {
                     Some(Ok(Message::Text(text))) => match messages::read(&text) {
                         Incoming::Welcome(welcome) => break welcome,
                         Incoming::BadWelcome(e) => return Ended::Failed(format!("malformed welcome: {e}")),
-                        Incoming::Other(t) => tracing::debug!(t = ?t, "message before welcome ignored"),
+                        Incoming::Message(m) => tracing::debug!(t = m.tag(), "message before welcome ignored"),
+                        Incoming::Unreadable(t) => tracing::debug!(t = ?t, "unreadable message before welcome ignored"),
                     },
                     Some(Ok(Message::Close(frame))) => return Ended::Closed(frame.map(|f| u16::from(f.code))),
                     Some(Ok(_)) => {}
@@ -284,7 +294,7 @@ impl Daemon {
             // token: drop this connection without confirming.
             return Ended::Failed(format!("saving the session token: {e}"));
         }
-        self.session_token = Some(welcome.session_token.into_inner());
+        self.session_token = Some(welcome.session_token.expose().to_owned());
         self.boot_token = None;
         self.welcomed = true;
         backoff.reset();
@@ -293,33 +303,60 @@ impl Daemon {
         // needed, and its token must not sit on disk for its whole life.
         files::discard_boot_file(&self.boot_file).await;
 
-        let mut last_activity = chrono::Utc::now();
-        if let Err(e) = send_json(&mut ws, &messages::status(last_activity)).await {
-            return Ended::Failed(format!("sending status: {e}"));
+        // The core sends the `status` that confirms the save, then whatever
+        // it holds for the control plane.
+        let (link_tx, link_rx) = mpsc::unbounded_channel();
+        let connected = Msg::Connected {
+            welcome,
+            link: link_tx,
+            control_url: url.clone(),
+            opened_with: token.to_owned(),
+        };
+        if self.core.send(connected).is_err() {
+            close_quietly(&mut ws).await;
+            return Ended::Shutdown;
         }
+        let ended = self.serve(&mut ws, link_rx).await;
+        let _ = self.core.send(Msg::Disconnected);
+        ended
+    }
 
+    /// Carries messages both ways until the connection ends.
+    async fn serve(&mut self, ws: &mut Ws, mut link: mpsc::UnboundedReceiver<DaemonToControl>) -> Ended {
         let mut ping = tokio::time::interval_at(Instant::now() + self.timing.ping, self.timing.ping);
         ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut status = tokio::time::interval_at(Instant::now() + self.timing.status, self.timing.status);
-        status.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut unanswered_pings = 0u32;
         loop {
             tokio::select! {
                 msg = ws.next() => match msg {
-                    Some(Ok(Message::Text(text))) => {
-                        last_activity = chrono::Utc::now();
-                        // Phase 1 acts on these; this cut only notes them.
-                        let t = match messages::read(&text) {
-                            Incoming::Other(t) => t,
-                            Incoming::Welcome(_) | Incoming::BadWelcome(_) => Some("welcome".to_owned()),
-                        };
-                        tracing::debug!(t = ?t, "message ignored by this daemon version");
-                    }
+                    Some(Ok(Message::Text(text))) => match messages::read(&text) {
+                        Incoming::Message(m) => {
+                            if self.core.send(Msg::Control(m)).is_err() {
+                                close_quietly(ws).await;
+                                return Ended::Shutdown;
+                            }
+                        }
+                        Incoming::Welcome(_) | Incoming::BadWelcome(_) => {
+                            tracing::warn!("a second welcome on one connection ignored");
+                        }
+                        Incoming::Unreadable(t) => tracing::debug!(t = ?t, "unreadable message ignored"),
+                    },
                     Some(Ok(Message::Pong(_))) => unanswered_pings = 0,
                     Some(Ok(Message::Close(frame))) => return Ended::Closed(frame.map(|f| u16::from(f.code))),
                     Some(Ok(_)) => {}
                     Some(Err(e)) => return Ended::Failed(format!("reading: {e}")),
                     None => return Ended::Closed(None),
+                },
+                out = link.recv() => match out {
+                    Some(out) => {
+                        if let Err(e) = send_json(ws, &out).await {
+                            return Ended::Failed(format!("sending: {e}"));
+                        }
+                    }
+                    None => {
+                        close_quietly(ws).await;
+                        return Ended::Shutdown;
+                    }
                 },
                 _ = ping.tick() => {
                     if unanswered_pings >= 2 {
@@ -330,13 +367,13 @@ impl Daemon {
                         return Ended::Failed(format!("sending ping: {e}"));
                     }
                 }
-                _ = status.tick() => {
-                    if let Err(e) = send_json(&mut ws, &messages::status(last_activity)).await {
-                        return Ended::Failed(format!("sending status: {e}"));
-                    }
-                }
                 _ = self.shutdown.wait_for(|stop| *stop) => {
-                    close_quietly(&mut ws).await;
+                    // What the core queued (such as the answer to
+                    // `shutdown`) goes out first.
+                    while let Ok(out) = link.try_recv() {
+                        let _ = send_json(ws, &out).await;
+                    }
+                    close_quietly(ws).await;
                     return Ended::Shutdown;
                 }
             }
