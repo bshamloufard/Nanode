@@ -198,6 +198,7 @@ pub fn start(
         setup_done: false,
         shutdown_requested: false,
         http: capsule::transfer::client(),
+        desktop: crate::desktop::Desktop::new(runner.clone(), &settings.workspace),
         settings,
         runner,
         boot_id,
@@ -403,6 +404,10 @@ struct PendingRequest {
 struct Core {
     settings: Settings,
     runner: Runner,
+    /// The machine's one desktop (phase 5 seam; `desktop.rs`). The
+    /// `desktop.*` requests and the screen tools share it.
+    #[allow(dead_code)]
+    desktop: crate::desktop::Desktop,
     boot_id: Uuid,
     timing: Timing,
     harness_version: String,

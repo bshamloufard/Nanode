@@ -7,6 +7,7 @@ mod agentfs;
 mod capsule;
 mod conn;
 mod core;
+mod desktop;
 mod files;
 mod forwarder;
 mod gitsetup;
