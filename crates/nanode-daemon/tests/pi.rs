@@ -598,6 +598,61 @@ async fn open_pull_request_reaches_the_control_plane_and_returns_its_url() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_extension_declares_the_screen_tools_and_forwards_them() {
+    let pi = pi_or_skip!("the_extension_declares_the_screen_tools_and_forwards_them");
+    let s = Setup::start(pi, true, &[ROOT_AGENT]).await;
+    s.cp.push_replies([Reply::Tool {
+        name: "browser_snapshot".into(),
+        input: json!({}),
+    }]);
+    s.cp.input(1, MessageMode::Queue, "look at the page");
+    let turn =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    completed(&s.cp, turn).await;
+    let tool =
+        s.cp.wait_event("item.completed", |e| item(e)["tool"] == "browser_snapshot")
+            .await;
+    assert_eq!(item(&tool)["channel"], "browser");
+    // No browser is open: the daemon's refusal reaches the agent.
+    assert_eq!(item(&tool)["status"], "error");
+    let output = item(&tool)["output"]["text"].as_str().expect("output");
+    assert!(output.contains("browser_unavailable"), "{output}");
+    // Every screen tool is offered to the model.
+    let tools: Vec<String> = s.cp.model_requests()[0].body["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_owned))
+        .collect();
+    for name in [
+        "browser_open",
+        "browser_snapshot",
+        "browser_click",
+        "browser_type",
+        "browser_press",
+        "browser_eval",
+        "browser_screenshot",
+        "browser_close",
+        "screen_screenshot",
+        "screen_click",
+        "screen_move",
+        "screen_drag",
+        "screen_type",
+        "screen_key",
+        "screen_scroll",
+        "record_screen",
+    ] {
+        assert!(
+            tools.iter().any(|t| t == name),
+            "{name} is not offered: {tools:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_push_to_the_default_branch_is_blocked_until_approved() {
     let pi = pi_or_skip!("a_push_to_the_default_branch_is_blocked_until_approved");
     let s = Setup::start(pi, true, &[ROOT_AGENT]).await;

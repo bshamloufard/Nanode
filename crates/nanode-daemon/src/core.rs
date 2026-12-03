@@ -90,6 +90,11 @@ enum Internal {
     },
     /// `bash.check` let pushes through on these approvals.
     PushApprovalsUsed(Vec<PushApproval>),
+    /// A screen tool's request to the control plane (`artifact.*`).
+    ToolRequest {
+        call: Box<DaemonCall>,
+        reply: oneshot::Sender<Result<Value, ErrorInfo>>,
+    },
 }
 
 /// A restore's result, with what of its manifest the core takes over.
@@ -168,6 +173,7 @@ pub fn start(
         Resolution::Fatal(e) => (Runner::new(None), Some((NoticeLevel::Error, e))),
     };
     let fatal = matches!(user_problem, Some((NoticeLevel::Error, _)));
+    let desktop = crate::desktop::Desktop::new(runner.clone(), &settings.workspace);
     let mut timing = Timing::default();
     if let Some(ms) = settings.test.offline_abort_ms {
         timing.offline_abort = Duration::from_millis(ms);
@@ -198,7 +204,13 @@ pub fn start(
         setup_done: false,
         shutdown_requested: false,
         http: capsule::transfer::client(),
-        desktop: crate::desktop::Desktop::new(runner.clone(), &settings.workspace),
+        tools: crate::tools::Tools::new(
+            desktop.clone(),
+            runner.clone(),
+            &settings,
+            tool_requests(internal_tx.clone()),
+        ),
+        desktop,
         settings,
         runner,
         boot_id,
@@ -387,6 +399,8 @@ enum Purpose {
     Cancel,
     /// `capsule.begin` or `capsule.commit` for the capsule writer.
     Capsule(oneshot::Sender<Result<Value, ErrorInfo>>),
+    /// `artifact.*` for a screen tool.
+    Tool(oneshot::Sender<Result<Value, ErrorInfo>>),
 }
 
 /// A request the capsule writer makes of the control plane.
@@ -408,6 +422,8 @@ struct Core {
     /// `desktop.*` requests and the screen tools share it.
     #[allow(dead_code)]
     desktop: crate::desktop::Desktop,
+    /// The browser, pixel and recording tools (`tools.rs`).
+    tools: crate::tools::Tools,
     boot_id: Uuid,
     timing: Timing,
     harness_version: String,
@@ -1556,6 +1572,9 @@ impl Core {
 
     fn on_settled(&mut self, aborted: bool) {
         self.cancel_approvals();
+        // A recording the run did not stop is discarded with it.
+        let tools = self.tools.clone();
+        tokio::spawn(async move { tools.run_ended().await });
         let outs = self.items.close_all();
         self.emit_outs(outs);
         let by = self.run_abort.take();
@@ -1600,6 +1619,9 @@ impl Core {
     fn on_pi_exit(&mut self, how: &str) {
         tracing::warn!(%how, "the harness exited");
         self.pi = None;
+        // The browser and a recording do not outlive the harness.
+        let tools = self.tools.clone();
+        tokio::spawn(async move { tools.stop().await });
         self.pi_ready = false;
         if let Some((_, Cmd::Prompt(input))) = self.in_flight.take() {
             self.waiting.insert(input.seq, input);
@@ -1909,7 +1931,7 @@ impl Core {
                 }
             }
             Purpose::Cancel => {}
-            Purpose::Capsule(reply) => {
+            Purpose::Capsule(reply) | Purpose::Tool(reply) => {
                 let _ = reply.send(outcome);
             }
         }
@@ -1936,6 +1958,14 @@ impl Core {
             "bash.check" => self.check_bash(request.params, reply),
             "record_setup_step" => {
                 let _ = reply.send(self.record_setup_step(&request.params));
+            }
+            method if crate::tools::serves(method) => {
+                // A browser step or a recording takes seconds: off the loop.
+                let tools = self.tools.clone();
+                tokio::spawn(async move {
+                    let answer = tools.call(&request.method, &request.params).await;
+                    let _ = reply.send(answer);
+                });
             }
             other => {
                 let _ = reply.send(Err(ErrorInfo::new(
@@ -2103,6 +2133,10 @@ impl Core {
                         self.approved_pushes.remove(i);
                     }
                 }
+            }
+            Internal::ToolRequest { call, reply } => {
+                let key = self.new_key("tool");
+                self.add_request(key, *call, Purpose::Tool(reply));
             }
         }
     }
@@ -2444,7 +2478,27 @@ impl Core {
         if let Some(pi) = self.pi.take() {
             pi.stop(Duration::from_secs(5)).await;
         }
+        // After the harness, so no tool call starts them again.
+        if tokio::time::timeout(Duration::from_secs(20), self.tools.stop())
+            .await
+            .is_err()
+        {
+            tracing::warn!("the screen tools did not stop in time");
+        }
     }
+}
+
+/// How the screen tools reach the control plane: through the core, which
+/// keys, sends and resends the request like its own.
+fn tool_requests(internal: mpsc::UnboundedSender<Internal>) -> crate::record::ControlFn {
+    std::sync::Arc::new(move |call| {
+        let (reply, answer) = oneshot::channel();
+        let _ = internal.send(Internal::ToolRequest {
+            call: Box::new(call),
+            reply,
+        });
+        answer
+    })
 }
 
 /// The text Pi is given: a leading `/` gets a space before it, so Pi does

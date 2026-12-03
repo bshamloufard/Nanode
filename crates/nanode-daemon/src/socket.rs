@@ -15,6 +15,7 @@
 //! | `approval.request` | `kind`, `summary`, `details`, `item_id?` | `decision`, once decided |
 //! | `bash.check` | `command` | `block` and, when it blocks, `reason` |
 //! | `record_setup_step` | `command` | `recorded`, and `new`: false when it was recorded before |
+//! | `browser.*`, `screen.*`, `record.*` | see `tools.rs` | `text`, and `image` for a screenshot |
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

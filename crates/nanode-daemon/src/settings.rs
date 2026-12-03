@@ -26,6 +26,9 @@ pub struct Settings {
     pub allow_root_agent: bool,
     /// The daemon's own binary, for the git credential helper.
     pub exe: PathBuf,
+    /// `NANODE_CHROMIUM_BIN`: the browser the browser tools start. Unset,
+    /// it is looked up on `PATH` when first needed.
+    pub chromium_bin: Option<PathBuf>,
     /// Limits that tests shorten; the contract's values otherwise.
     pub test: TestLimits,
 }

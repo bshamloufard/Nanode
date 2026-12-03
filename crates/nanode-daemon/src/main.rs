@@ -4,6 +4,7 @@
 //! control plane and stays connected, and drives Pi for the agent.
 
 mod agentfs;
+mod browser;
 mod capsule;
 mod conn;
 mod core;
@@ -16,10 +17,13 @@ mod items;
 mod messages;
 mod outbox;
 mod piconfig;
+mod record;
 mod redact;
+mod screen;
 mod settings;
 mod socket;
 mod state;
+mod tools;
 mod users;
 
 use std::ffi::OsString;
@@ -70,6 +74,8 @@ struct Args {
     agent_user: Option<String>,
     #[arg(long, hide = true)]
     allow_root_agent: bool,
+    #[arg(long, hide = true)]
+    chromium_bin: Option<PathBuf>,
     #[arg(long, hide = true)]
     test_outbox_max_events: Option<usize>,
     #[arg(long, hide = true)]
@@ -132,6 +138,11 @@ fn main() -> ExitCode {
         allow_root_agent: args.allow_root_agent
             || std::env::var("NANODE_ALLOW_ROOT_AGENT").is_ok_and(|v| v == "1"),
         exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("nanoded")),
+        chromium_bin: args
+            .chromium_bin
+            .clone()
+            .or_else(|| std::env::var_os("NANODE_CHROMIUM_BIN").map(PathBuf::from))
+            .filter(|p| !p.as_os_str().is_empty()),
         test: TestLimits {
             outbox_max_events: args
                 .test_outbox_max_events
@@ -272,6 +283,9 @@ fn scrub_environment(boot_file: &Path, settings: &Settings) -> Option<String> {
     }
     if settings.allow_root_agent {
         command.arg("--allow-root-agent");
+    }
+    if let Some(bin) = &settings.chromium_bin {
+        command.arg("--chromium-bin").arg(bin);
     }
     if let Some(n) = settings.test.outbox_max_events {
         command.arg("--test-outbox-max-events").arg(n.to_string());
