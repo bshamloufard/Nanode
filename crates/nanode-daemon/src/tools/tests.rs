@@ -867,12 +867,14 @@ fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
+/// A home as deep as a local provider's machine directory puts it: too
+/// deep for the browser's socket under it.
+const DEEP_HOME: &str = "machines/nanode-00000000-0000-0000-0000-000000000000-1/var/lib/nanode/agent-home";
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_home_too_long_for_a_socket_still_starts_and_leaves_nothing_in_tmp() {
+async fn a_stop_dropped_part_way_still_ends_the_browser() {
     let bin = need_programs!();
     let display = display(1024, 700).await;
-    // As deep as a local provider's machine directory puts it.
-    let tail = "machines/nanode-00000000-0000-0000-0000-000000000000-1/var/lib/nanode/agent-home";
     let rig = rig_full(
         bin,
         &display,
@@ -880,7 +882,50 @@ async fn a_home_too_long_for_a_socket_still_starts_and_leaves_nothing_in_tmp() {
         crate::record::MAX_DURATION,
         crate::record::MAX_BYTES,
         |c| c,
-        tail,
+        DEEP_HOME,
+    )
+    .await;
+    let site = web_server().await;
+    rig.ok("browser.open", json!({ "url": format!("http://{site}/") }))
+        .await;
+    let link = browser_tmpdir(&rig.home);
+    assert!(is_link(&link));
+    let pid_file = rig.run_dir.join("browser.pid");
+    assert!(pid_file.exists());
+    // A browser that does not answer `Browser.close`, and a caller that
+    // gives up first, as a pause does.
+    let pgid = rig.tools.processes().await.0.expect("the browser runs");
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pgid),
+        nix::sys::signal::Signal::SIGSTOP,
+    )
+    .expect("stop the browser");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), rig.tools.stop())
+            .await
+            .is_err(),
+        "the stop should still be waiting"
+    );
+    assert!(!is_link(&link), "{} is left", link.display());
+    assert!(!pid_file.exists(), "browser.pid is left");
+    eventually("the browser's processes to end", Duration::from_secs(10), || {
+        group_members(pgid).is_empty()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_home_too_long_for_a_socket_still_starts_and_leaves_nothing_in_tmp() {
+    let bin = need_programs!();
+    let display = display(1024, 700).await;
+    let rig = rig_full(
+        bin,
+        &display,
+        None,
+        crate::record::MAX_DURATION,
+        crate::record::MAX_BYTES,
+        |c| c,
+        DEEP_HOME,
     )
     .await;
     assert!(rig.home.as_os_str().len() + 45 > 107, "{}", rig.home.display());

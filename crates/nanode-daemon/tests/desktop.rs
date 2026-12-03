@@ -814,6 +814,20 @@ async fn a_pause_is_answered_only_once_the_desktop_is_gone() {
         Vec::new(),
         "the browser still runs when capsule.write answers"
     );
+    // Nor is its temporary link left in /tmp (made when the home is too
+    // deep for the browser's socket).
+    let links: Vec<std::path::PathBuf> = std::fs::read_dir("/tmp")
+        .expect("/tmp")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("nanode-b-"))
+        .map(|e| e.path())
+        .filter(|p| std::fs::read_link(p).is_ok_and(|to| to.starts_with(s.sb.tmp.path())))
+        .collect();
+    assert_eq!(
+        links,
+        Vec::<std::path::PathBuf>::new(),
+        "the browser's link is left"
+    );
     let stop = states(&s.cp)
         .into_iter()
         .find(|state| !state.running)
