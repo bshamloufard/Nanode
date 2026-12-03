@@ -168,9 +168,9 @@ impl Default for Timing {
 const PI_OUTPUT_QUEUE: usize = 64;
 
 /// How long a git token is taken to be good for after it arrives. Tokens
-/// are opaque to the sandbox; they live an hour and are refreshed before
-/// they expire.
-const GIT_TOKEN_LIFE: chrono::TimeDelta = chrono::TimeDelta::minutes(55);
+/// are opaque to the sandbox; they live 15 minutes (daemon-protocol.md)
+/// and the control plane sends new ones when a third of that is left.
+const GIT_TOKEN_LIFE: chrono::TimeDelta = chrono::TimeDelta::minutes(14);
 
 /// The user name the git proxy expects.
 const GIT_USERNAME: &str = "x-nanode";
