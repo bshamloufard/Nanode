@@ -362,7 +362,7 @@ connection at a time; a second waits for the first to be answered.
 | `term.detach` | `number` | none |
 | `fs.read` | `path`, `max_bytes?` | a directory listing or file contents, as in the client protocol |
 | `git.diff` | none | per-repository diffs against base, as in the client protocol |
-| `desktop.start` | `width?`, `height?` | `display` (the X display as a string, such as `:1`), `web_port` (serves a noVNC page at `/vnc.html` and RFB over WebSocket at `/websockify`) |
+| `desktop.start` | `width?`, `height?` | `display` (the X display as a string, such as `:1`), `web_port` (the bridge's port on the machine's loopback), `web_path` (`/`, a random segment made for this start, `/`: the bridge serves a noVNC page at `{web_path}vnc.html` and RFB over WebSocket at `{web_path}websockify` and refuses every other path. It is a credential and is never logged) |
 | `desktop.stop` | none | none |
 | `desktop.control` | `holder` | none |
 | `shutdown` | `reason` (a free string) | none. Stop the harness cleanly and exit. |

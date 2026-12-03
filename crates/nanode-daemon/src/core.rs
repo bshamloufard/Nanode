@@ -830,6 +830,7 @@ impl Core {
                                 let result = DesktopStartResult {
                                     display: started.screen.display,
                                     web_port: started.web_port,
+                                    web_path: String::new(),
                                 };
                                 Response::success(id, &result).unwrap_or_else(|e| {
                                     Response::failure(id, ErrorInfo::new(codes::INTERNAL, e.to_string()))

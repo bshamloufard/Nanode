@@ -911,8 +911,16 @@ pub struct DesktopStart {
 pub struct DesktopStartResult {
     /// The X display, such as `:1`.
     pub display: String,
-    /// Serves noVNC at `/vnc.html` and RFB over WebSocket at `/websockify`.
+    /// The bridge's port on the machine's loopback.
     pub web_port: u16,
+    /// The path the bridge serves under: `/`, a random segment made for
+    /// this start, `/`. noVNC is at `{web_path}vnc.html` and RFB over
+    /// WebSocket at `{web_path}websockify`; every other path is refused.
+    /// It is a credential (a page that can reach the port cannot guess
+    /// it) and is never logged. Empty from a daemon that has none, which
+    /// the control plane reads as `/`.
+    #[serde(default)]
+    pub web_path: String,
 }
 
 /// `desktop.control` params.
