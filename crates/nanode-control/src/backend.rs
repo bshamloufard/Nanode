@@ -6,7 +6,9 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::core::Core;
-use crate::seams::{GateError, ModelCall, ProxyBackend, RefUpdate, RepoName, ThreadGrant};
+use crate::seams::{
+    GateError, ModelCall, ProxyBackend, PushedBranch, RefUpdate, RepoAccess, RepoName, ThreadGrant,
+};
 use crate::store::StoreError;
 use crate::tokens::Claims;
 
@@ -186,10 +188,21 @@ impl ProxyBackend for StoreBackend {
         Ok(())
     }
 
-    async fn installation_linked(&self, user_id: Uuid, installation_id: u64) -> Result<bool, GateError> {
+    async fn repo_access(&self, user_id: Uuid, repo: &RepoName) -> Result<RepoAccess, GateError> {
+        crate::github::access::repo_access(&self.core, user_id, repo)
+            .await
+            .map_err(unavailable)
+    }
+
+    async fn pushed(
+        &self,
+        thread_id: Uuid,
+        repo: &RepoName,
+        branches: &[PushedBranch],
+    ) -> Result<(), GateError> {
         self.core
             .store
-            .installation_linked(user_id, installation_id)
+            .record_pushed_branches(thread_id, &repo.full_name(), branches)
             .await
             .map_err(unavailable)
     }

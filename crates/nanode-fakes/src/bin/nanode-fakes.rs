@@ -9,9 +9,10 @@
 //! Each line is `NAME=value`. The GitHub App's and the push service's
 //! private keys are printed with their newlines written as `\n`, which the
 //! control plane's configuration turns back into newlines. Every key is
-//! generated at start unless passed. The last three lines give the bundle id
-//! the push fake accepts, the created users' ids and the installations' ids,
-//! which `scripts/dev-up.sh` uses to link them.
+//! generated at start unless passed. The last five lines give the bundle id
+//! the push fake accepts, the created users' ids, the GitHub users made for
+//! each account (`login:id:session`), the repositories' ids and the
+//! installations' ids, which `scripts/dev-up.sh` uses to link them.
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -72,6 +73,15 @@ struct Args {
     /// The GitHub App's slug.
     #[arg(long, default_value = "nanode-dev")]
     app_slug: String,
+    /// The GitHub App's callback URL (the control plane's
+    /// `{PUBLIC_BASE_URL}/v1/github/callback`), where the fake's install
+    /// and authorise pages send the browser.
+    #[arg(long)]
+    github_callback_url: Option<String>,
+    /// The GitHub App's webhook URL (the control plane's
+    /// `{PUBLIC_BASE_URL}/v1/webhooks/github`).
+    #[arg(long)]
+    github_webhook_url: Option<String>,
 }
 
 #[tokio::main]
@@ -128,19 +138,30 @@ async fn main() -> anyhow::Result<()> {
         user_ids.push(format!("{email}:{}", user.id));
     }
     let app = github.create_app(&args.app_slug);
+    // Made at run time, like every other key here.
+    let webhook_secret = format!("nanode-dummy-{}", uuid::Uuid::new_v4().simple());
+    if let Some(url) = &args.github_callback_url {
+        github.set_callback_url(app.id, url);
+    }
+    if let Some(url) = &args.github_webhook_url {
+        github.set_webhook(app.id, url, &webhook_secret);
+    }
     let mut owners: Vec<&str> = Vec::new();
+    let mut repo_ids = Vec::new();
     for r in &args.repos {
         let Some((owner, name)) = r.split_once('/') else {
             bail!("--repo takes owner/name, got {r:?}");
         };
-        github
+        let repo = github
             .create_repo(owner, name, "main", &[("README.md", &format!("# {name}\n"))])
             .with_context(|| format!("creating {r}"))?;
+        repo_ids.push(format!("{r}:{}", repo.id));
         if !owners.contains(&owner) {
             owners.push(owner);
         }
     }
     let mut installations = Vec::new();
+    let mut github_users = Vec::new();
     for owner in owners {
         let id = github
             .create_installation(
@@ -150,11 +171,16 @@ async fn main() -> anyhow::Result<()> {
                 &[
                     ("contents", "write"),
                     ("pull_requests", "write"),
+                    ("actions", "read"),
                     ("metadata", "read"),
                 ],
             )
             .with_context(|| format!("installing the App on {owner}"))?;
         installations.push(format!("{owner}:{id}"));
+        // A GitHub user named like the account is admin of its
+        // repositories, so a dev user can link as it.
+        let user = github.create_user(owner);
+        github_users.push(format!("{}:{}:{}", user.login, user.id, user.session));
     }
 
     let trim = |u: &url::Url| u.as_str().trim_end_matches('/').to_owned();
@@ -176,6 +202,8 @@ async fn main() -> anyhow::Result<()> {
         ("GITHUB_APP_CLIENT_ID", app.client_id.clone()),
         ("GITHUB_APP_SLUG", app.slug.clone()),
         ("GITHUB_APP_PRIVATE_KEY", app.private_key_pem.replace('\n', "\\n")),
+        ("GITHUB_APP_CLIENT_SECRET", app.client_secret.clone()),
+        ("GITHUB_WEBHOOK_SECRET", webhook_secret.clone()),
         ("S3_ENDPOINT", trim(s3.endpoint())),
         ("S3_REGION", s3.region().to_owned()),
         ("S3_BUCKET", s3.bucket().to_owned()),
@@ -196,6 +224,11 @@ async fn main() -> anyhow::Result<()> {
         // waits for it.
         ("NANODE_FAKES_APNS_TOPIC", args.apns_topic.clone()),
         ("NANODE_FAKES_USERS", user_ids.join(",")),
+        // `login:id:session` of each GitHub user; send
+        // `Cookie: user_session=<session>` to the fake's install page.
+        ("NANODE_FAKES_GITHUB_USERS", github_users.join(",")),
+        // `owner/name:id` of each repository.
+        ("NANODE_FAKES_REPOS", repo_ids.join(",")),
         ("NANODE_FAKES_INSTALLATIONS", installations.join(",")),
     ];
     for (name, value) in lines {

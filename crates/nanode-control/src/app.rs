@@ -269,6 +269,7 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         objects,
         push,
         in_flight: in_flight.clone(),
+        github_state: crate::github::access::GitHubState::new(http.clone()),
     });
     let backend: Arc<dyn ProxyBackend> = Arc::new(StoreBackend::new(core.clone()));
     let prices = PriceTable::load(config.anthropic.pricing_table_path.as_deref())
@@ -284,11 +285,17 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         DESKTOP_REQUEST_TIMEOUT,
         request_timeout,
     ));
+    // GitHub linking's browser pages read from GitHub for up to 30 seconds.
+    let github_pages = crate::github::link::pages().layer(axum::middleware::from_fn_with_state(
+        crate::github::link::CALLBACK_TIMEOUT,
+        request_timeout,
+    ));
     let sockets = Router::new()
         .route("/v1/ws", get(crate::client_ws::upgrade))
         .route("/v1/daemon/ws", get(crate::daemon_ws::upgrade));
     let router = api
         .merge(desktop)
+        .merge(github_pages)
         .merge(sockets)
         .with_state(core.clone())
         .merge(crate::model_proxy::router(ModelProxyState {

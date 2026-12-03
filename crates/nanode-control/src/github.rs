@@ -13,8 +13,19 @@
 //! - Pull requests: opening one that already exists for the same head and
 //!   base returns the existing one.
 //!
+//! - Permission checks, an installation's repositories and CI's jobs and
+//!   logs use tokens made for that one call and not cached: one for the
+//!   repository alone with `metadata: read` or `actions: read`, or one for
+//!   the whole installation with `metadata: read` only.
+//! - A job's log: GitHub answers 302 with a short-lived URL ("Download job
+//!   logs for a workflow run"), fetched without any credential, read up to
+//!   a size cap within [`LOG_TIMEOUT`].
+//!
 //! Tokens are opaque, of any length, and never logged. Failures carry
 //! GitHub's status, never a token or a response body.
+//!
+//! Linking a user's account (`link`, `oauth`, `pages`) and the check at use
+//! (`access`) are submodules.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -30,8 +41,15 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::config::Config;
-use crate::seams::{GitHubApi, GitHubError, InstallationToken, NewPullRequest, PullRequest, RepoName};
+use crate::seams::{
+    Collaborator, GitHubApi, GitHubError, InstallationToken, Job, NewPullRequest, PullRequest, RepoMeta,
+    RepoName,
+};
 
+pub mod access;
+pub mod link;
+pub(crate) mod oauth;
+mod pages;
 #[cfg(test)]
 mod tests;
 
@@ -41,6 +59,12 @@ const TOKEN_MARGIN: chrono::Duration = chrono::Duration::minutes(5);
 const BRANCH_TTL: Duration = Duration::from_secs(300);
 /// Longest GitHub message passed on in [`GitHubError::Rejected`].
 const MAX_MESSAGE: usize = 500;
+/// How long fetching a job's log may take, redirect included.
+pub const LOG_TIMEOUT: Duration = Duration::from_secs(20);
+/// Most repositories read from one installation.
+pub const MAX_INSTALLATION_REPOS: usize = 5000;
+/// Most jobs read from one run attempt.
+const MAX_JOBS: usize = 500;
 
 /// Whether `owner` can be a GitHub account name: letters, digits and
 /// hyphens (underscores for managed users), 1 to 39 characters, not
@@ -320,6 +344,46 @@ impl Inner {
         }
     }
 
+    /// A token for this one call: for the repository alone with
+    /// `permissions`, through the installation GitHub reports for it.
+    async fn one_off_token(&self, repo: &RepoName, permissions: Value) -> Result<String, GitHubError> {
+        check_name(repo)?;
+        let installation_id = self
+            .installation_id(repo)
+            .await?
+            .ok_or(GitHubError::NotAccessible)?;
+        let body = json!({ "repositories": [repo.name], "permissions": permissions });
+        self.mint(installation_id, &body)
+            .await?
+            .ok_or(GitHubError::NotAccessible)
+    }
+
+    /// `POST /app/installations/{id}/access_tokens`; `None` when GitHub
+    /// says the installation or a repository is not there.
+    async fn mint(&self, installation_id: u64, body: &Value) -> Result<Option<String>, GitHubError> {
+        let id = installation_id.to_string();
+        let a = self
+            .send(
+                Method::POST,
+                &["app", "installations", &id, "access_tokens"],
+                &[],
+                Auth::App,
+                Some(body),
+            )
+            .await?;
+        match a.status {
+            StatusCode::CREATED | StatusCode::OK => {
+                #[derive(Deserialize)]
+                struct Minted {
+                    token: String,
+                }
+                Ok(Some(parse::<Minted>(&a)?.token))
+            }
+            StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY => Ok(None),
+            s => Err(upstream(s)),
+        }
+    }
+
     /// The repository's installation token, from the cache unless it is
     /// within five minutes of expiry or `fresh` is asked for.
     async fn token(&self, repo: &RepoName, fresh: bool) -> Result<InstallationToken, GitHubError> {
@@ -391,6 +455,35 @@ impl Inner {
         let list: Vec<PullJson> = parse(&a)?;
         Ok(list.into_iter().next().map(PullJson::into_pull_request))
     }
+}
+
+#[derive(Deserialize)]
+struct RepoJson {
+    id: i64,
+    full_name: String,
+    default_branch: String,
+}
+
+#[derive(Deserialize)]
+struct JobJson {
+    id: u64,
+    name: String,
+    conclusion: Option<String>,
+}
+
+/// Read at most `max` bytes of `resp`'s body.
+async fn read_capped(resp: reqwest::Response, max: usize) -> Result<Vec<u8>, reqwest::Error> {
+    use futures_util::StreamExt as _;
+    let mut out = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while out.len() < max
+        && let Some(chunk) = stream.next().await
+    {
+        let chunk = chunk?;
+        let room = max - out.len();
+        out.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    }
+    Ok(out)
 }
 
 #[derive(Deserialize)]
@@ -496,5 +589,203 @@ impl GitHubApi for GitHubClient {
             StatusCode::NOT_FOUND => Err(GitHubError::NotAccessible),
             s => Err(upstream(s)),
         }
+    }
+
+    async fn collaborator_permission(
+        &self,
+        repo: &RepoName,
+        login: &str,
+    ) -> Result<Option<Collaborator>, GitHubError> {
+        let inner = self.inner()?;
+        if !valid_owner(login) {
+            return Ok(None);
+        }
+        // "Get repository permissions for a user": Metadata read is enough.
+        let token = inner.one_off_token(repo, json!({ "metadata": "read" })).await?;
+        let a = inner
+            .send(
+                Method::GET,
+                &[
+                    "repos",
+                    &repo.owner,
+                    &repo.name,
+                    "collaborators",
+                    login,
+                    "permission",
+                ],
+                &[],
+                Auth::Installation(&token),
+                None,
+            )
+            .await?;
+        match a.status {
+            StatusCode::OK => {
+                #[derive(Deserialize)]
+                struct User {
+                    id: i64,
+                }
+                #[derive(Deserialize)]
+                struct Answer {
+                    permission: String,
+                    user: Option<User>,
+                }
+                let answer: Answer = parse(&a)?;
+                Ok(answer.user.map(|u| Collaborator {
+                    user_id: u.id,
+                    permission: answer.permission,
+                }))
+            }
+            StatusCode::NOT_FOUND => Ok(None),
+            s => Err(upstream(s)),
+        }
+    }
+
+    async fn installation_repositories(
+        &self,
+        installation_id: u64,
+    ) -> Result<Option<Vec<RepoMeta>>, GitHubError> {
+        let inner = self.inner()?;
+        let Some(token) = inner
+            .mint(installation_id, &json!({ "permissions": { "metadata": "read" } }))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let mut out = Vec::new();
+        for page in 1.. {
+            let page = page.to_string();
+            // "List repositories accessible to the app installation".
+            let a = inner
+                .send(
+                    Method::GET,
+                    &["installation", "repositories"],
+                    &[("per_page", "100"), ("page", &page)],
+                    Auth::Installation(&token),
+                    None,
+                )
+                .await?;
+            if a.status != StatusCode::OK {
+                return Err(upstream(a.status));
+            }
+            #[derive(Deserialize)]
+            struct List {
+                repositories: Vec<RepoJson>,
+            }
+            let list: List = parse(&a)?;
+            let n = list.repositories.len();
+            out.extend(list.repositories.into_iter().map(|r| RepoMeta {
+                id: r.id,
+                full_name: r.full_name,
+                default_branch: r.default_branch,
+            }));
+            if n < 100 || out.len() >= MAX_INSTALLATION_REPOS {
+                break;
+            }
+        }
+        out.truncate(MAX_INSTALLATION_REPOS);
+        Ok(Some(out))
+    }
+
+    async fn failed_jobs(&self, repo: &RepoName, run_id: u64, attempt: u64) -> Result<Vec<Job>, GitHubError> {
+        let inner = self.inner()?;
+        let token = inner.one_off_token(repo, json!({ "actions": "read" })).await?;
+        let (run, attempt) = (run_id.to_string(), attempt.to_string());
+        let mut out = Vec::new();
+        let mut seen = 0;
+        for page in 1.. {
+            let page = page.to_string();
+            // "List jobs for a workflow run attempt".
+            let a = inner
+                .send(
+                    Method::GET,
+                    &[
+                        "repos",
+                        &repo.owner,
+                        &repo.name,
+                        "actions",
+                        "runs",
+                        &run,
+                        "attempts",
+                        &attempt,
+                        "jobs",
+                    ],
+                    &[("per_page", "100"), ("page", &page)],
+                    Auth::Installation(&token),
+                    None,
+                )
+                .await?;
+            if a.status != StatusCode::OK {
+                return Err(upstream(a.status));
+            }
+            #[derive(Deserialize)]
+            struct List {
+                jobs: Vec<JobJson>,
+            }
+            let list: List = parse(&a)?;
+            let n = list.jobs.len();
+            seen += n;
+            out.extend(
+                list.jobs
+                    .into_iter()
+                    .filter(|j| matches!(j.conclusion.as_deref(), Some("failure" | "timed_out")))
+                    .map(|j| Job {
+                        id: j.id,
+                        name: j.name,
+                    }),
+            );
+            if n < 100 || seen >= MAX_JOBS {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    async fn job_log(&self, repo: &RepoName, job_id: u64, max_bytes: usize) -> Result<Vec<u8>, GitHubError> {
+        let inner = self.inner()?;
+        let fetch = async {
+            let token = inner.one_off_token(repo, json!({ "actions": "read" })).await?;
+            let job = job_id.to_string();
+            let mut url = inner.api.clone();
+            url.path_segments_mut()
+                .map_err(|()| GitHubError::Upstream { status: None })?
+                .pop_if_empty()
+                .extend(["repos", &repo.owner, &repo.name, "actions", "jobs", &job, "logs"]);
+            // The client follows no redirect, so the token never reaches the
+            // URL GitHub sends us to.
+            let resp = inner
+                .http
+                .get(url)
+                .bearer_auth(&token)
+                .header("accept", "application/vnd.github+json")
+                .header("x-github-api-version", &inner.api_version)
+                .send()
+                .await
+                .map_err(|_| GitHubError::Upstream { status: None })?;
+            if resp.status() != StatusCode::FOUND {
+                return Err(upstream(resp.status()));
+            }
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| Url::parse(v).ok())
+                .filter(|u| matches!(u.scheme(), "https" | "http"))
+                .ok_or(GitHubError::Upstream { status: Some(302) })?;
+            let log = inner
+                .http
+                .get(location)
+                .send()
+                .await
+                .map_err(|_| GitHubError::Upstream { status: None })?;
+            if !log.status().is_success() {
+                return Err(upstream(log.status()));
+            }
+            read_capped(log, max_bytes)
+                .await
+                .map_err(|_| GitHubError::Upstream { status: None })
+        };
+        tokio::time::timeout(LOG_TIMEOUT, fetch)
+            .await
+            .unwrap_or(Err(GitHubError::Upstream { status: None }))
     }
 }

@@ -1437,7 +1437,12 @@ impl Core {
     /// with a compare-and-swap or a claim in the database. When nothing is
     /// due it is one query.
     pub async fn tick(&self) -> StoreResult<DueThreads> {
-        let due = self.store.due_threads().await?;
+        let mut due = self.store.due_threads().await?;
+        // GitHub webhooks' work left undone (webhooks.md); its next time
+        // keeps an idle timer from sleeping past it.
+        if let Some(at) = crate::webhooks::tick(self).await {
+            due.next_at = Some(due.next_at.map_or(at, |n| n.min(at)));
+        }
         // The meter's periodic rows. A failure there never stops the tick.
         if let Err(e) = crate::metering::tick(self, &due).await {
             tracing::warn!(error = %e, "tick: the meter failed");
@@ -1716,6 +1721,8 @@ impl Core {
             .store
             .delete_expired(self.tunables.daemon_request_ttl)
             .await?;
+        // GitHub: old webhook deliveries and linking attempts.
+        crate::webhooks::sweep(self).await;
         if report.machines_destroyed > 0 || report.rows_cleared > 0 {
             // Each may have held a slot.
             self.promote(None).await?;

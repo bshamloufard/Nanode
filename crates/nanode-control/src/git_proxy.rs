@@ -2,12 +2,14 @@
 //!
 //! Sandboxes reach GitHub only through here, with a git token as the Basic
 //! password. For every request the proxy checks the token, the thread, the
-//! repository, and that the installation covering the repository is linked
-//! to the thread's user (403 `repo_not_accessible`); for a push it reads the ref-update commands at the head
+//! repository, and that the thread's user may use the repository now
+//! (403 `repo_not_accessible`); for a push it reads the ref-update commands at the head
 //! of the body and refuses the whole push when an update of the default
 //! branch has no approval. Allowed requests go to `{GITHUB_GIT_URL}/{owner}/
 //! {repo}.git/…` with an installation token, and the answer streams back
-//! (`docs/contracts/daemon-protocol.md`, Git).
+//! (`docs/contracts/daemon-protocol.md`, Git). On the way back, a push's
+//! `report-status` is read (`report`) and the branches GitHub accepted
+//! become the thread's watches (webhooks.md, Watches).
 //!
 //! What crosses the boundary, and nothing else:
 //!
@@ -43,11 +45,14 @@ use nanode_proto::codes;
 use crate::config::Config;
 use crate::github::{valid_owner, valid_repo_name};
 use crate::model_proxy::stream::IdleTimeout;
-use crate::seams::{GateError, GitHubApi, GitHubError, ProxyBackend, RefUpdate, RepoName, ThreadGrant};
+use crate::seams::{
+    GateError, GitHubApi, GitHubError, ProxyBackend, RefUpdate, RepoAccess, RepoName, ThreadGrant,
+};
 use crate::tokens::{TokenKind, TokenSigner};
 
 mod head;
 mod pktline;
+mod report;
 
 #[cfg(test)]
 mod tests;
@@ -191,31 +196,41 @@ struct Gated {
 }
 
 /// Steps 1 and 2 of every request: the token, the thread, the repository,
-/// and that the installation covering the repository is linked to the
-/// thread's user, checked on every request so that a removed link stops
-/// working at once.
+/// and that the thread's user may use the repository now (the check at
+/// use, `crate::github::access`), checked on every request so that a
+/// removed link stops working at once. The installation token must be for
+/// the installation the repository is linked through.
 async fn gate(s: &GitProxyState, headers: &HeaderMap, owner: &str, repo: &str) -> Result<Gated, Response> {
     let (grant, repo) = gate_thread(s, headers, owner, repo).await?;
+    let installation_id = match s.backend.repo_access(grant.user_id, &repo).await {
+        Ok(RepoAccess::Allowed { installation_id }) => installation_id,
+        Ok(RepoAccess::Refused) => {
+            tracing::warn!(
+                thread_id = %grant.thread_id,
+                "git proxy: the thread's user may not use the repository"
+            );
+            return Err(not_accessible());
+        }
+        Ok(RepoAccess::GitHubFailed) => {
+            return Err(github_failed(
+                "access check",
+                &GitHubError::Upstream { status: None },
+            ));
+        }
+        Err(_) => return Err(unavailable()),
+    };
     let token = match s.github.git_token(&repo).await {
         Ok(t) => t,
         Err(GitHubError::NotAccessible) => return Err(not_accessible()),
         Err(e) => return Err(github_failed("installation token", &e)),
     };
-    match s
-        .backend
-        .installation_linked(grant.user_id, token.installation_id)
-        .await
-    {
-        Ok(true) => {}
-        Ok(false) => {
-            tracing::warn!(
-                thread_id = %grant.thread_id,
-                installation_id = token.installation_id,
-                "git proxy: the repository's installation is not linked to the thread's user"
-            );
-            return Err(not_accessible());
-        }
-        Err(_) => return Err(unavailable()),
+    if token.installation_id != installation_id {
+        tracing::warn!(
+            thread_id = %grant.thread_id,
+            installation_id = token.installation_id,
+            "git proxy: the repository's installation is not the one it is linked through"
+        );
+        return Err(not_accessible());
     }
     Ok(Gated {
         grant,
@@ -228,7 +243,7 @@ fn not_accessible() -> Response {
     error(
         StatusCode::FORBIDDEN,
         codes::REPO_NOT_ACCESSIBLE,
-        "The repository is not in any of the user's GitHub App installations.",
+        "The repository is not one the user has linked, or their GitHub account can no longer push to it.",
     )
 }
 
@@ -609,9 +624,10 @@ async fn receive_pack(
     }
 
     // Step 4: what was read, then the rest, unchanged.
+    let (commands, side_band, report_status) = (head.commands.clone(), head.side_band, head.report_status);
     let prefix = futures_util::stream::iter(head.prefix.into_iter().map(Ok::<Bytes, axum::Error>));
     let body = reqwest::Body::wrap_stream(prefix.chain(body));
-    forward(
+    let answer = forward(
         &s,
         gated,
         Method::POST,
@@ -620,5 +636,17 @@ async fn receive_pack(
         &parts.headers,
         Some(body),
     )
-    .await
+    .await;
+    // Phase 6: the branches GitHub accepted become the thread's watches.
+    if !report_status {
+        return answer;
+    }
+    report::watch_answer(
+        answer,
+        side_band,
+        commands,
+        s.backend.clone(),
+        grant.thread_id,
+        repo,
+    )
 }

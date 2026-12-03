@@ -119,6 +119,14 @@ pub struct Tunables {
     pub terminal_open_wait: Duration,
     /// How long `fs.read` and `git.diff` are waited for (10 seconds).
     pub workspace_timeout: Duration,
+    /// GitHub (phase 6): how long GitHub's answer to "may this user push to
+    /// this repository" is kept per user and repository (5 minutes).
+    pub github_access_ttl: Duration,
+    /// GitHub: how long `GET /v1/github/repos` is kept per user (1 minute).
+    pub github_repos_ttl: Duration,
+    /// GitHub: how long a webhook delivery's work may stay undone before
+    /// the tick takes it up (1 minute).
+    pub webhook_work_stale: Duration,
 }
 
 impl Default for Tunables {
@@ -168,6 +176,9 @@ impl Default for Tunables {
             live_view_requests_per_minute: 6,
             terminal_open_wait: Duration::from_secs(90),
             workspace_timeout: Duration::from_secs(10),
+            github_access_ttl: Duration::from_secs(5 * 60),
+            github_repos_ttl: Duration::from_secs(60),
+            webhook_work_stale: Duration::from_secs(60),
         }
     }
 }
@@ -223,6 +234,9 @@ pub struct CoreInner {
     pub terminals: crate::terminals::Relay,
     /// Model calls in flight, shared with the model proxy.
     pub in_flight: InFlight,
+    /// GitHub (phase 6): the linking flow's client and the caches of the
+    /// check at use and of the repository list.
+    pub github_state: crate::github::access::GitHubState,
     /// Serialises append and fan-out per thread.
     thread_locks: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     /// Users whose settings row is known to exist.
@@ -276,6 +290,8 @@ pub struct CoreParts {
     pub push: Arc<dyn crate::push::Pusher>,
     /// Model calls in flight.
     pub in_flight: InFlight,
+    /// GitHub (phase 6): see [`CoreInner::github_state`].
+    pub github_state: crate::github::access::GitHubState,
 }
 
 impl Core {
@@ -296,6 +312,7 @@ impl Core {
             push: parts.push,
             in_flight: parts.in_flight,
             terminals: crate::terminals::Relay::default(),
+            github_state: parts.github_state,
             thread_locks: Mutex::new(HashMap::new()),
             seen_users: Mutex::new(std::collections::HashSet::new()),
             shutdown: tokio_util::sync::CancellationToken::new(),

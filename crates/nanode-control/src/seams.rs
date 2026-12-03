@@ -125,11 +125,20 @@ pub trait ProxyBackend: Send + Sync {
     /// Write one model call to the ledger and the thread's totals.
     async fn record_model_call(&self, call: ModelCall) -> Result<(), GateError>;
 
-    /// Whether `installation_id` is linked to the user in
-    /// `github_installations`. A repository may be used only when the
-    /// installation GitHub reports for it is linked to the thread's user
-    /// (data-model.md); that the App is installed on it is not enough.
-    async fn installation_linked(&self, user_id: Uuid, installation_id: u64) -> Result<bool, GateError>;
+    /// Whether the user may use the repository now: it is in the user's
+    /// linked set, the installation GitHub reports for it is that link's,
+    /// and GitHub says the linked account can still push to it
+    /// (client-protocol.md, Linking GitHub; `crate::github::access`).
+    async fn repo_access(&self, user_id: Uuid, repo: &RepoName) -> Result<RepoAccess, GateError>;
+
+    /// GitHub accepted a push of the thread's: record the branches it
+    /// updated as the thread's watches (webhooks.md, Watches).
+    async fn pushed(
+        &self,
+        thread_id: Uuid,
+        repo: &RepoName,
+        branches: &[PushedBranch],
+    ) -> Result<(), GateError>;
 
     /// Use an approved, unused `push_default_branch` approval of the thread
     /// whose details are exactly this update's repository (`owner/name`),
@@ -137,6 +146,30 @@ pub trait ProxyBackend: Send + Sync {
     /// that finds it, and return true. An approval authorises one push
     /// (daemon-protocol.md, Git).
     async fn push_approved(&self, thread_id: Uuid, update: &RefUpdate<'_>) -> Result<bool, GateError>;
+}
+
+/// The answer to "may this user use this repository now".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoAccess {
+    /// Yes, through this installation.
+    Allowed {
+        /// The installation the repository is linked through.
+        installation_id: u64,
+    },
+    /// No: answer `repo_not_accessible`.
+    Refused,
+    /// GitHub did not answer as expected: answer `github_error`. Never a
+    /// pass.
+    GitHubFailed,
+}
+
+/// A branch a push updated, as GitHub accepted it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushedBranch {
+    /// The branch, without `refs/heads/`.
+    pub branch: String,
+    /// The commit it now points at; `None` when the push deleted it.
+    pub head_sha: Option<String>,
 }
 
 /// One ref update of a push, as the push states it.
@@ -328,7 +361,7 @@ pub trait GitHubApi: Send + Sync {
     /// The id of the App installation GitHub reports for the repository;
     /// `None` when the App is not installed on it or it does not exist.
     /// Whose installation that is, is for the caller to check
-    /// ([`ProxyBackend::installation_linked`]).
+    /// ([`ProxyBackend::repo_access`]).
     async fn installation(&self, repo: &RepoName) -> Result<Option<u64>, GitHubError>;
 
     /// The repository's default branch.
@@ -346,4 +379,64 @@ pub trait GitHubApi: Send + Sync {
         repo: &RepoName,
         pr: &NewPullRequest,
     ) -> Result<PullRequest, GitHubError>;
+
+    /// What GitHub says of `login`'s permission on the repository, asked
+    /// with the installation's token; `None` when GitHub knows no such
+    /// user or answers 404.
+    async fn collaborator_permission(
+        &self,
+        repo: &RepoName,
+        login: &str,
+    ) -> Result<Option<Collaborator>, GitHubError>;
+
+    /// Every repository an installation reaches, with its default branch,
+    /// read with an installation token; `None` when the installation is
+    /// gone.
+    async fn installation_repositories(
+        &self,
+        installation_id: u64,
+    ) -> Result<Option<Vec<RepoMeta>>, GitHubError>;
+
+    /// The jobs of a workflow run's attempt that failed, in GitHub's order.
+    async fn failed_jobs(&self, repo: &RepoName, run_id: u64, attempt: u64) -> Result<Vec<Job>, GitHubError>;
+
+    /// The start of a job's log, at most `max_bytes` of it. GitHub answers
+    /// with a short-lived URL that is fetched without the token.
+    async fn job_log(&self, repo: &RepoName, job_id: u64, max_bytes: usize) -> Result<Vec<u8>, GitHubError>;
+}
+
+/// A user's permission on a repository, as GitHub states it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Collaborator {
+    /// GitHub's id of the user the answer is about.
+    pub user_id: i64,
+    /// `admin`, `write`, `read` or `none` (maintain counts as write).
+    pub permission: String,
+}
+
+impl Collaborator {
+    /// Whether the permission lets the user push.
+    pub fn can_push(&self) -> bool {
+        matches!(self.permission.as_str(), "admin" | "write")
+    }
+}
+
+/// A repository an installation reaches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoMeta {
+    /// GitHub's id.
+    pub id: i64,
+    /// `owner/name`.
+    pub full_name: String,
+    /// Its default branch.
+    pub default_branch: String,
+}
+
+/// A job of a workflow run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Job {
+    /// GitHub's id.
+    pub id: u64,
+    /// Its name, as the workflow gives it.
+    pub name: String,
 }
