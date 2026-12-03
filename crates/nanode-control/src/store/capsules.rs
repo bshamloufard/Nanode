@@ -1,16 +1,21 @@
 //! The `capsules` and `capsule_blobs` tables (data-model.md) and the
 //! thread's capsule lock.
 //!
-//! Begin, commit and the sweep each run in a [`CapsuleTx`]: a transaction
-//! holding the thread's transaction-scoped advisory lock, so they never
-//! interleave for one thread (capsule.md, Storage layout). The capsule
-//! service makes its storage calls while it holds one.
+//! Begin, commit and the sweep each record what they do in a [`CapsuleTx`]:
+//! a short transaction holding the thread's transaction-scoped advisory
+//! lock, so their records never interleave for one thread (capsule.md,
+//! Storage layout). The capsule service makes no storage call while it
+//! holds one: it reads storage first and checks again under the lock. The
+//! sweep marks the rows it is about to delete (`deleting_since`), deletes
+//! the objects, then the rows; each of those steps bumps the thread's
+//! `capsule_sweeps`, which a commit compares to what it read before its
+//! storage calls.
 //!
 //! The rule kept here: a blob row's `unreferenced_since` is null exactly
 //! when a retained manifest refers to the blob. Begin stamps the rows it
-//! names that are not referenced (new ones included), so the sweep, which
-//! deletes rows stamped more than a day ago, never takes a blob a write in
-//! progress is about to use.
+//! creates, which gives a write in progress a day to commit them; it never
+//! moves the stamp of a row that exists, so naming a blob again does not
+//! keep it from the sweep.
 
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
@@ -41,6 +46,38 @@ pub struct CapsuleThreadRow {
     pub user_id: Uuid,
     /// The latest committed capsule.
     pub capsule_n: Option<i64>,
+    /// Bumped by every sweep step that marks or removes blob rows.
+    pub sweeps: i64,
+    /// The thread's generation.
+    pub generation: i64,
+    /// `active`, `pausing` or `waking` with no restore pending: a daemon
+    /// may write a capsule.
+    pub running: bool,
+    /// `deleting`.
+    pub deleting: bool,
+}
+
+impl CapsuleThreadRow {
+    /// Whether a daemon of `generation` may write a capsule now.
+    pub fn takes_capsules_from(&self, generation: i64) -> bool {
+        self.running && self.generation == generation
+    }
+}
+
+const THREAD_SQL: &str = "SELECT user_id, capsule_n, capsule_sweeps, generation,
+       (state IN ('active', 'pausing') OR (state = 'waking' AND restore_n IS NULL)) AS running,
+       state = 'deleting' AS deleting
+     FROM threads WHERE id = $1";
+
+fn thread_row(r: &sqlx::postgres::PgRow) -> StoreResult<CapsuleThreadRow> {
+    Ok(CapsuleThreadRow {
+        user_id: r.try_get("user_id")?,
+        capsule_n: r.try_get("capsule_n")?,
+        sweeps: r.try_get("capsule_sweeps")?,
+        generation: r.try_get("generation")?,
+        running: r.try_get("running")?,
+        deleting: r.try_get("deleting")?,
+    })
 }
 
 /// What a commit writes, after the service has checked it against storage.
@@ -96,19 +133,42 @@ impl Store {
         Ok(CapsuleTx { tx, thread_id })
     }
 
+    /// Record storage keys to delete, so that a delete that fails is
+    /// retried by the sweep.
+    pub async fn note_orphans(&self, keys: &[String]) -> StoreResult<()> {
+        sqlx::query("INSERT INTO capsule_orphans (key) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING")
+            .bind(keys)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Forget storage keys whose objects were deleted.
+    pub async fn forget_orphans(&self, keys: &[String]) -> StoreResult<()> {
+        sqlx::query("DELETE FROM capsule_orphans WHERE key = ANY($1)")
+            .bind(keys)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Storage keys whose delete has not succeeded yet, oldest first.
+    pub async fn orphans(&self, limit: i64) -> StoreResult<Vec<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT key FROM capsule_orphans ORDER BY since LIMIT $1")
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
     /// The thread's owner and latest capsule, when the thread exists.
     pub async fn capsule_thread(&self, thread_id: Uuid) -> StoreResult<Option<CapsuleThreadRow>> {
-        let row = sqlx::query("SELECT user_id, capsule_n FROM threads WHERE id = $1")
+        let row = sqlx::query(THREAD_SQL)
             .bind(thread_id)
             .fetch_optional(&self.pool)
             .await?;
-        row.map(|r| {
-            Ok(CapsuleThreadRow {
-                user_id: r.try_get("user_id")?,
-                capsule_n: r.try_get("capsule_n")?,
-            })
-        })
-        .transpose()
+        row.as_ref().map(thread_row).transpose()
     }
 
     /// Stored manifest `n` of the thread.
@@ -165,12 +225,13 @@ impl Store {
     }
 
     /// Threads (with their owners) holding a blob unreferenced for longer
-    /// than `ttl`.
+    /// than `ttl`, or one an earlier sweep failed to delete.
     pub async fn threads_with_old_blobs(&self, ttl: Duration) -> StoreResult<Vec<(Uuid, Uuid)>> {
         let rows = sqlx::query(
             "SELECT DISTINCT b.thread_id, t.user_id
              FROM capsule_blobs b JOIN threads t ON t.id = b.thread_id
-             WHERE b.unreferenced_since < now() - make_interval(secs => $1)",
+             WHERE b.unreferenced_since < now() - make_interval(secs => $1)
+                OR b.deleting_since IS NOT NULL",
         )
         .bind(ttl.as_secs_f64())
         .fetch_all(&self.pool)
@@ -188,25 +249,20 @@ fn parse_manifest(value: serde_json::Value) -> StoreResult<Manifest> {
 impl CapsuleTx {
     /// The thread, read under the lock.
     pub async fn thread(&mut self) -> StoreResult<Option<CapsuleThreadRow>> {
-        let row = sqlx::query("SELECT user_id, capsule_n FROM threads WHERE id = $1")
+        let row = sqlx::query(THREAD_SQL)
             .bind(self.thread_id)
             .fetch_optional(&mut *self.tx)
             .await?;
-        row.map(|r| {
-            Ok(CapsuleThreadRow {
-                user_id: r.try_get("user_id")?,
-                capsule_n: r.try_get("capsule_n")?,
-            })
-        })
-        .transpose()
+        row.as_ref().map(thread_row).transpose()
     }
 
-    /// Of `digests`, the ones a commit has recorded a stored size for:
-    /// storage held them then.
+    /// Of `digests`, the ones a commit has recorded a stored size for
+    /// (storage held them then) and the sweep is not deleting.
     pub async fn committed_blobs(&mut self, digests: &[String]) -> StoreResult<BTreeSet<String>> {
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT sha256 FROM capsule_blobs
-             WHERE thread_id = $1 AND sha256 = ANY($2) AND bytes IS NOT NULL",
+             WHERE thread_id = $1 AND sha256 = ANY($2) AND bytes IS NOT NULL
+               AND deleting_since IS NULL",
         )
         .bind(self.thread_id)
         .bind(digests)
@@ -215,21 +271,50 @@ impl CapsuleTx {
         Ok(rows.into_iter().collect())
     }
 
-    /// `capsule.begin`: a row for every named blob, and a fresh
-    /// `unreferenced_since` on every one no retained manifest refers to, so
-    /// the sweep leaves them a day for the write to finish.
-    pub async fn note_begin(&mut self, digests: &[String]) -> StoreResult<()> {
-        sqlx::query(
-            "INSERT INTO capsule_blobs (thread_id, sha256, unreferenced_since)
-             SELECT $1, d, now() FROM unnest($2::text[]) AS d
-             ON CONFLICT (thread_id, sha256) DO UPDATE SET unreferenced_since = now()
-             WHERE capsule_blobs.unreferenced_since IS NOT NULL",
+    /// Of `digests`, the ones the sweep has marked for deletion.
+    pub async fn deleting_blobs(&mut self, digests: &[String]) -> StoreResult<BTreeSet<String>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT sha256 FROM capsule_blobs
+             WHERE thread_id = $1 AND sha256 = ANY($2) AND deleting_since IS NOT NULL",
         )
         .bind(self.thread_id)
         .bind(digests)
+        .fetch_all(&mut *self.tx)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// `capsule.begin`: a row, stamped now, for every named blob that has
+    /// none, and the claimed size on every row no commit has recorded a
+    /// size for. Returns the bytes claimed and not yet committed across the
+    /// thread, which the caller holds to the capsule cap. An existing row's
+    /// stamp is left alone.
+    pub async fn note_begin(&mut self, claims: &[(String, u64)]) -> StoreResult<u64> {
+        let digests: Vec<&str> = claims.iter().map(|(d, _)| d.as_str()).collect();
+        let sizes: Vec<i64> = claims
+            .iter()
+            .map(|(_, n)| to_i64(*n))
+            .collect::<StoreResult<_>>()?;
+        sqlx::query(
+            "INSERT INTO capsule_blobs (thread_id, sha256, claimed_bytes, unreferenced_since)
+             SELECT $1, d, b, now() FROM unnest($2::text[], $3::bigint[]) AS t(d, b)
+             ON CONFLICT (thread_id, sha256) DO UPDATE
+               SET claimed_bytes = GREATEST(COALESCE(capsule_blobs.claimed_bytes, 0), EXCLUDED.claimed_bytes)
+             WHERE capsule_blobs.bytes IS NULL",
+        )
+        .bind(self.thread_id)
+        .bind(&digests)
+        .bind(&sizes)
         .execute(&mut *self.tx)
         .await?;
-        Ok(())
+        let in_flight: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(sum(claimed_bytes), 0)::bigint FROM capsule_blobs
+             WHERE thread_id = $1 AND bytes IS NULL",
+        )
+        .bind(self.thread_id)
+        .fetch_one(&mut *self.tx)
+        .await?;
+        Ok(u64::try_from(in_flight).unwrap_or(0))
     }
 
     /// A blob the records said was stored is not: forget its size so the
@@ -244,6 +329,21 @@ impl CapsuleTx {
         .execute(&mut *self.tx)
         .await?;
         Ok(())
+    }
+
+    /// Whether the object under the blob's key is a wrong upload: no
+    /// commit has recorded the blob (no retained capsule needs it), and
+    /// storage's size `stored` is not the size `capsule.begin` was told,
+    /// which the upload URL was signed for.
+    pub async fn wrong_upload(&mut self, sha256: &str, stored: u64) -> StoreResult<bool> {
+        let row: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT bytes, claimed_bytes FROM capsule_blobs WHERE thread_id = $1 AND sha256 = $2",
+        )
+        .bind(self.thread_id)
+        .bind(sha256)
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        Ok(matches!(row, Some((None, Some(claimed))) if u64::try_from(claimed).ok() != Some(stored)))
     }
 
     /// `capsule.commit`, once checked: the `capsules` row, the blob rows,
@@ -302,6 +402,7 @@ impl CapsuleTx {
         // capture may already have moved it further.
         sqlx::query(
             "UPDATE threads SET capsule_n = $2, capsule_stale = false,
+               capsule_failures = 0, capsule_retry_at = NULL,
                delivered_input_seq = GREATEST(delivered_input_seq, $3)
              WHERE id = $1",
         )
@@ -372,29 +473,51 @@ impl CapsuleTx {
         Ok(dropped)
     }
 
-    /// Blobs unreferenced for longer than `ttl`, read under the lock.
-    pub async fn old_blobs(&mut self, ttl: Duration) -> StoreResult<Vec<String>> {
-        Ok(sqlx::query_scalar(
-            "SELECT sha256 FROM capsule_blobs
-             WHERE thread_id = $1 AND unreferenced_since < now() - make_interval(secs => $2)
-             ORDER BY sha256",
+    /// Mark for deletion the blobs unreferenced for longer than `ttl`,
+    /// read under the lock, and return them with those an earlier sweep
+    /// marked and could not delete.
+    pub async fn mark_old_blobs(&mut self, ttl: Duration) -> StoreResult<Vec<String>> {
+        let mut marked: Vec<String> = sqlx::query_scalar(
+            "UPDATE capsule_blobs SET deleting_since = COALESCE(deleting_since, now())
+             WHERE thread_id = $1
+               AND (unreferenced_since < now() - make_interval(secs => $2)
+                    OR deleting_since IS NOT NULL)
+             RETURNING sha256",
         )
         .bind(self.thread_id)
         .bind(ttl.as_secs_f64())
         .fetch_all(&mut *self.tx)
-        .await?)
+        .await?;
+        marked.sort();
+        if !marked.is_empty() {
+            self.bump_sweeps().await?;
+        }
+        Ok(marked)
     }
 
-    /// Delete blob rows whose objects are gone.
+    /// Delete the rows of marked blobs whose objects are gone.
     pub async fn delete_blob_rows(&mut self, digests: &[String]) -> StoreResult<u64> {
-        Ok(
-            sqlx::query("DELETE FROM capsule_blobs WHERE thread_id = $1 AND sha256 = ANY($2)")
-                .bind(self.thread_id)
-                .bind(digests)
-                .execute(&mut *self.tx)
-                .await?
-                .rows_affected(),
+        let n = sqlx::query(
+            "DELETE FROM capsule_blobs
+             WHERE thread_id = $1 AND sha256 = ANY($2) AND deleting_since IS NOT NULL",
         )
+        .bind(self.thread_id)
+        .bind(digests)
+        .execute(&mut *self.tx)
+        .await?
+        .rows_affected();
+        if n > 0 {
+            self.bump_sweeps().await?;
+        }
+        Ok(n)
+    }
+
+    async fn bump_sweeps(&mut self) -> StoreResult<()> {
+        sqlx::query("UPDATE threads SET capsule_sweeps = capsule_sweeps + 1 WHERE id = $1")
+            .bind(self.thread_id)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
     }
 
     /// Commit, releasing the lock.

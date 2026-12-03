@@ -57,8 +57,13 @@ data-model.md): which exist, their size as storage reports it, whether their
 checksum has been verified, and since when no retained manifest refers to
 them. It keeps the two newest manifests per thread. A blob that no retained
 manifest refers to is deleted by the sweep once it has been unreferenced for
-24 hours, which leaves any capsule write in progress time to finish. Commit
-and sweep each take the thread's advisory lock, so they never interleave.
+24 hours, which leaves any capsule write in progress time to finish. Begin,
+commit and sweep each record what they do under the thread's advisory lock,
+so their records never interleave, and none holds a database transaction
+across a storage call. The sweep marks the blobs it will delete under the
+lock, deletes them outside it, then removes their rows; a commit reads
+storage first and refuses (`blob_missing`) a blob marked for deletion, or
+reads again if a sweep step ran in the meantime.
 
 ## Manifest
 
@@ -231,14 +236,19 @@ per-capsule cap is left out whole and listed as `not_captured` (the
 largest repositories first; a session log keeps its beginning, cut at a
 line), so that one oversized file cannot stop every later capsule.
 
-**Validation on commit.** Under the thread's advisory lock the control
-plane checks that `thread_id` is the thread of the daemon's token; that
+**Validation on commit.** The control plane checks that the daemon's
+generation is still the thread's and that the thread is `active`,
+`pausing`, or `waking` with its restore done (else `thread_not_running`,
+which `capsule.begin` checks too); that `thread_id` is the thread of the daemon's token; that
 `schema` is known; that every blob reference has the form above; and that
 every referenced blob exists in storage under this thread's prefix, taking
-its size from storage, not from the manifest, which must agree. It enforces
-the per-blob and per-capsule caps on those sizes. It never fetches a URL
-found in a manifest. A failed check is `manifest_invalid`, `blob_missing`,
-`blob_too_large` or `quota_exceeded`.
+its size from storage, not from the manifest, which must agree (read before
+it takes the thread's advisory lock, and checked against the sweep under
+it). It enforces the per-blob and per-capsule caps on those sizes. It never fetches a URL
+found in a manifest. A failed check is `thread_not_running`,
+`manifest_invalid`, `blob_missing`, `blob_too_large` or `quota_exceeded`.
+A commit recorded just as the thread starts deleting takes back the
+manifest copy it stored, so no object outlives the thread.
 
 ## Restoring
 
@@ -326,8 +336,19 @@ Archiving (data-model.md) destroys a sandbox only after the latest capsule
 is proven readable: the control plane streams every blob of that manifest
 whose checksum it has not yet verified, computes its SHA-256 and compares it
 with the name. Each match is recorded, so a blob is verified once. A
-mismatch means the capsule cannot be trusted; the thread is handled as
-`capsule_stale` and nothing is destroyed.
+missing blob or a mismatch means the capsule cannot be trusted; the thread
+is handled as `capsule_stale` and nothing is destroyed. The control plane
+deletes a mismatching object and forgets the blob's recorded size, so the
+next `capsule.begin` asks for it again, and asks the daemon for a
+`capsule.write` with reason `repair` (daemon-protocol.md). When every blob
+matches but the manifest lists a `not_captured` entry, the capsule is
+incomplete: nothing is destroyed either, and the thread waits for a later
+capsule (data-model.md, Archiving destroys nothing unverified).
+
+A commit that finds an object of the wrong size deletes it, so the next
+`capsule.begin` asks for it again, when no commit has recorded that blob
+and its size is not the one `capsule.begin` was told; otherwise the
+manifest is what is wrong and the object stays.
 
 ## The restore test
 

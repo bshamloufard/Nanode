@@ -27,7 +27,8 @@ use crate::capsule::{CapsuleThread, VerifyOutcome};
 use crate::core::Core;
 use crate::hub::DaemonCmd;
 use crate::store::{
-    Committed, DueThreads, Move, RestoreFailed, StoreResult, ThreadRow, WakeBegin, WakeStep, WakeWay,
+    Committed, DueThreads, Move, RestoreFailed, ResumeRetry, StoreResult, ThreadRow, WakeBegin, WakeStep,
+    WakeWay,
 };
 use crate::tokens::TokenKind;
 
@@ -43,6 +44,9 @@ enum Attempt {
     NoCapacity,
     /// The attempt failed; another may follow.
     Failed(String),
+    /// Resuming a paused machine that holds work no capsule has failed:
+    /// the machine is kept and the resume tried again later.
+    ResumeFailed(String),
     /// The thread moved on meanwhile; nothing more to do.
     Superseded,
 }
@@ -134,6 +138,10 @@ impl Core {
                     .await?;
                     return Ok(());
                 }
+                Attempt::ResumeFailed(detail) => {
+                    tracing::warn!(%thread_id, generation = step.generation, %detail, "resume failed; the machine is kept");
+                    return self.resume_failed(thread_id, &step, detail).await;
+                }
                 Attempt::Failed(detail) => {
                     tracing::warn!(%thread_id, generation = step.generation, %detail, "wake attempt failed");
                     match self.next_attempt(thread_id, &step, detail).await? {
@@ -167,6 +175,44 @@ impl Core {
                 &self.config.sandbox_size,
             )
             .await
+    }
+
+    /// A resume failed on a machine that holds work no capsule has: back to
+    /// `warm` to try again later, or, once the attempts are used up,
+    /// `failed` with the machine kept (data-model.md, Rules).
+    async fn resume_failed(&self, thread_id: Uuid, step: &WakeStep, detail: String) -> StoreResult<()> {
+        let (generation, max, backoff) = (
+            step.generation,
+            self.tunables.max_wake_attempts,
+            self.tunables.resume_retry_backoff,
+        );
+        let why = detail.clone();
+        let retry = self
+            .commit(thread_id, move |store| async move {
+                let retry = store
+                    .resume_failed(thread_id, generation, max, backoff, why)
+                    .await?;
+                let c = match &retry {
+                    Some(ResumeRetry::Later(c)) => (**c).clone(),
+                    _ => Committed::none(),
+                };
+                Ok((retry, c))
+            })
+            .await?;
+        if !matches!(retry, Some(ResumeRetry::Exhausted)) {
+            return Ok(());
+        }
+        let failed = self
+            .commit(thread_id, move |store| async move {
+                let c = store.fail_keeping_machine(thread_id, generation, detail).await?;
+                Ok((c.is_some(), c.unwrap_or_default()))
+            })
+            .await?;
+        if failed {
+            tracing::warn!(%thread_id, "thread failed; its paused machine is kept");
+            self.destroy_sandboxes(thread_id, Some(generation)).await;
+        }
+        Ok(())
     }
 
     /// A boot file with a fresh boot token for `step`'s machine; the token is
@@ -268,8 +314,10 @@ impl Core {
 
     /// Resume the paused machine of `step`'s generation with a fresh boot
     /// file. The daemon reconnects by itself (data-model.md, Rules: waking
-    /// prefers the cheapest path). A machine that is gone, or any failure,
-    /// leads to a new generation that restores the capsule.
+    /// prefers the cheapest path). A machine that is gone, or any failure
+    /// when the thread's capsule is fresh, leads to a new generation that
+    /// restores the capsule. Any other failure with `capsule_stale` set
+    /// keeps the machine, which holds the only copy of the latest work.
     async fn resume_attempt(&self, thread_id: Uuid, step: &WakeStep) -> StoreResult<Attempt> {
         let Some(thread) = self.still_waking(thread_id, step).await? else {
             return Ok(Attempt::Superseded);
@@ -282,6 +330,13 @@ impl Core {
         let Some(row) = row else {
             return Ok(Attempt::Failed("resume: the paused machine is gone".to_owned()));
         };
+        if row.paused_at.is_none() {
+            // Never paused (the provider cannot pause): the machine runs,
+            // and its daemon reconnects by itself now that the thread is
+            // `waking` again.
+            tracing::info!(%thread_id, generation = step.generation, "machine still running; waiting for its daemon");
+            return Ok(Attempt::Started);
+        }
         let sandbox = SandboxRef {
             provider: row.provider.clone(),
             id: row.provider_ref.clone(),
@@ -304,6 +359,7 @@ impl Core {
                 self.store.sandbox_destroyed(row.id).await?;
                 Ok(Attempt::Failed("resume: the paused machine is gone".to_owned()))
             }
+            Err(e) if thread.capsule_stale => Ok(Attempt::ResumeFailed(format!("resume: {e}"))),
             Err(e) => Ok(Attempt::Failed(format!("resume: {e}"))),
         }
     }
@@ -494,10 +550,15 @@ impl Core {
     /// generation, and restore the latest capsule into a new machine (a
     /// fresh one when there is none). The old machine is destroyed before
     /// the new one is made. `failed` only after the allowed attempts.
-    pub async fn daemon_lost(&self, thread_id: Uuid) -> StoreResult<()> {
+    /// `generation` is the one the caller saw lost: nothing happens once
+    /// the thread has moved past it (another caller re-drove it already).
+    pub async fn daemon_lost(&self, thread_id: Uuid, generation: i64) -> StoreResult<()> {
         let Some(thread) = self.store.thread(thread_id).await? else {
             return Ok(());
         };
+        if thread.generation != generation {
+            return Ok(());
+        }
         let state = thread.state();
         if !matches!(
             state,
@@ -532,11 +593,11 @@ impl Core {
                 let step = store
                     .redrive_lost(
                         thread_id,
+                        generation,
                         &["active", "pausing"],
                         detail,
                         deadline,
-                        &provider,
-                        &size,
+                        (&provider, &size),
                     )
                     .await?;
                 let c = step.as_ref().map(|s| s.committed.clone()).unwrap_or_default();
@@ -675,7 +736,8 @@ impl Core {
     /// `provider.pause`, close the daemon (1001), and `warm`. A failed or
     /// timed-out capsule sets `capsule_stale` and the pause goes on. A
     /// provider that cannot pause goes on to archiving. An input that came
-    /// meanwhile wins: back to `waking` on the running machine.
+    /// meanwhile, or a failed `provider.pause`, sends the thread back to
+    /// `waking` on the running machine.
     async fn drive_pause(&self, thread_id: Uuid, reason: ThreadStateReason) -> StoreResult<()> {
         let Some(thread) = self.store.thread(thread_id).await? else {
             return Ok(());
@@ -693,7 +755,7 @@ impl Core {
         if !paused {
             if !self.write_capsule(&thread).await? {
                 tracing::warn!(%thread_id, "no fresh capsule; pausing with capsule_stale");
-                self.store.set_capsule_stale(thread_id).await?;
+                self.capsule_failed(thread_id).await?;
             }
             if self
                 .store
@@ -701,7 +763,9 @@ impl Core {
                 .await?
                 .is_some_and(|t| t.has_pending_inputs())
             {
-                return self.pause_lost_to_input(thread_id, generation).await;
+                return self
+                    .back_from_pausing(thread_id, generation, ThreadStateReason::PendingInput, None)
+                    .await;
             }
             if let Some(row) = &row {
                 let sandbox = SandboxRef {
@@ -721,7 +785,12 @@ impl Core {
                 match outcome {
                     Ok(_) => self.store.sandbox_paused(row.id).await?,
                     Err(ProviderError::Unsupported) => {
-                        // Nothing to keep warm: on to archiving.
+                        // Nothing to keep warm: on to archiving. The daemon
+                        // is closed first, as for a pause: if the capsule
+                        // does not verify, the thread is `warm` on this
+                        // running machine, and its daemon reconnects when
+                        // the thread wakes.
+                        self.close_daemon_of(thread_id, generation, GOING_AWAY);
                         let m = Move::new(&["pausing"], ThreadState::Archiving, reason.clone())
                             .deadline(self.tunables.archiving_deadline);
                         if self.move_thread(thread_id, Some(generation), m).await? {
@@ -734,9 +803,17 @@ impl Core {
                         self.store.sandbox_destroyed(row.id).await?;
                     }
                     Err(e) => {
-                        // The reaper drives it again past the deadline.
-                        tracing::warn!(%thread_id, error = %e, "provider pause failed");
-                        return Ok(());
+                        // Not parked in `pausing`: the machine still runs,
+                        // so the thread runs again and pauses once idle.
+                        tracing::warn!(%thread_id, error = %e, "provider pause failed; running again");
+                        return self
+                            .back_from_pausing(
+                                thread_id,
+                                generation,
+                                ThreadStateReason::Error,
+                                Some("The machine could not be paused.".to_owned()),
+                            )
+                            .await;
                     }
                 }
             }
@@ -750,14 +827,21 @@ impl Core {
         Ok(())
     }
 
-    /// An input arrived while pausing, before the machine was paused: back
-    /// to `waking`, and the daemon (still running) gets its inputs and makes
-    /// the thread `active` again.
-    async fn pause_lost_to_input(&self, thread_id: Uuid, generation: i64) -> StoreResult<()> {
-        let m = Move::new(&["pausing"], ThreadState::Waking, ThreadStateReason::PendingInput)
-            .deadline(self.tunables.waking_deadline);
+    /// The pause stops before the machine was paused (an input arrived, or
+    /// the provider could not pause it): back to `waking`, and the daemon
+    /// (still running) gets its inputs and makes the thread `active` again.
+    async fn back_from_pausing(
+        &self,
+        thread_id: Uuid,
+        generation: i64,
+        reason: ThreadStateReason,
+        detail: Option<String>,
+    ) -> StoreResult<()> {
+        let mut m =
+            Move::new(&["pausing"], ThreadState::Waking, reason).deadline(self.tunables.waking_deadline);
+        m.detail = detail;
         if self.move_thread(thread_id, Some(generation), m).await? {
-            tracing::info!(%thread_id, "an input won over the pause");
+            tracing::info!(%thread_id, "the pause gave way; running again");
             // A daemon that is away gets its inputs when it reconnects; one
             // that never does is re-driven past the waking deadline.
             self.hub.to_daemon(thread_id, DaemonCmd::ReleaseInputs);
@@ -765,12 +849,16 @@ impl Core {
         Ok(())
     }
 
-    /// Ask the daemon for a capsule (reason `pause`). `true` when the
+    /// Ask the daemon for a capsule: reason `repair` when the latest one is
+    /// stale (the daemon never skips it), `pause` otherwise. `true` when the
     /// thread's latest capsule is now fresh.
     async fn write_capsule(&self, thread: &ThreadRow) -> StoreResult<bool> {
-        let call = ControlCall::CapsuleWrite(CapsuleWrite {
-            reason: CapsuleWriteReason::Pause,
-        });
+        let reason = if thread.capsule_stale {
+            CapsuleWriteReason::Repair
+        } else {
+            CapsuleWriteReason::Pause
+        };
+        let call = ControlCall::CapsuleWrite(CapsuleWrite { reason });
         let Some(res) = self
             .ask_daemon(
                 thread.id,
@@ -790,15 +878,24 @@ impl Core {
             return Ok(false);
         };
         // A capsule the daemon wrote cleared `capsule_stale` when it was
-        // committed; one it skipped is current if it is still the latest.
-        self.store
-            .clear_capsule_stale(thread.id, written.capsule_n)
-            .await?;
+        // committed. A skip clears nothing: a stale capsule may be one that
+        // did not verify, whatever the daemon's workspace says.
         Ok(self
             .store
             .thread(thread.id)
             .await?
             .is_some_and(|t| t.capsule_n == Some(written.capsule_n) && !t.capsule_stale))
+    }
+
+    /// A capsule attempt failed: `capsule_stale`, the next attempt put
+    /// off, and a `notice` the first time (data-model.md, Archiving
+    /// destroys nothing unverified).
+    pub async fn capsule_failed(&self, thread_id: Uuid) -> StoreResult<()> {
+        self.commit_events(thread_id, move |store| async move {
+            store.capsule_failed(thread_id).await
+        })
+        .await?;
+        Ok(())
     }
 
     /// Archive a thread in the background if it is due.
@@ -830,8 +927,9 @@ impl Core {
     /// every blob of the thread's current capsule was read back and matched
     /// is the machine destroyed and the thread `cold`. Otherwise (no
     /// capsule, a bad blob) `capsule_stale` is set, nothing is destroyed,
-    /// and the thread goes back to `warm`. A storage failure leaves it
-    /// `archiving` for the reaper to try again.
+    /// and the thread goes back to `warm`. So does a storage failure,
+    /// without `capsule_stale`; a later aging tries again. An incomplete
+    /// capsule goes back to `warm` and waits for a later one.
     async fn drive_archive(&self, thread_id: Uuid) -> StoreResult<()> {
         for _ in 0..3 {
             let Some(thread) = self.store.thread(thread_id).await? else {
@@ -843,23 +941,19 @@ impl Core {
             let ct = CapsuleThread {
                 thread_id,
                 user_id: thread.user_id,
+                generation: thread.generation,
             };
             let verified = match self.capsules.verify_latest(ct).await {
                 Ok(v) => v,
                 Err(e) => {
+                    // Not parked in `archiving`, where a message would wait
+                    // for the deadline: back to `warm`, nothing destroyed,
+                    // archived on a later try. An input waiting wakes it.
                     tracing::warn!(%thread_id, error = %e, "verifying the capsule failed; trying later");
-                    // An input waiting does not wait for storage: back to
-                    // `warm`, nothing destroyed, and the input wakes it.
-                    if self
-                        .store
-                        .thread(thread_id)
-                        .await?
-                        .is_some_and(|t| t.state() == ThreadState::Archiving && t.has_pending_inputs())
-                    {
-                        let m = Move::new(&["archiving"], ThreadState::Warm, ThreadStateReason::PendingInput);
-                        if self.move_thread(thread_id, Some(thread.generation), m).await? {
-                            self.no_stranded(thread_id).await?;
-                        }
+                    let m = Move::new(&["archiving"], ThreadState::Warm, ThreadStateReason::Error)
+                        .detail("Storage could not be read; archiving later.");
+                    if self.move_thread(thread_id, Some(thread.generation), m).await? {
+                        self.no_stranded(thread_id).await?;
                     }
                     return Ok(());
                 }
@@ -881,9 +975,31 @@ impl Core {
                 VerifyOutcome::Verified { .. } if !now.capsule_stale => {
                     return self.finish_archive(thread_id, now.generation).await;
                 }
+                VerifyOutcome::Incomplete { capsule_n, .. } if now.capsule_n != Some(capsule_n) => {
+                    continue;
+                }
+                VerifyOutcome::Incomplete { capsule_n, paths } if !now.capsule_stale => {
+                    // Not stale and no timer: the machine waits for a later
+                    // capsule, which use of the thread writes.
+                    tracing::warn!(%thread_id, capsule_n, ?paths, "latest capsule incomplete; nothing destroyed");
+                    self.commit_events(thread_id, move |store| async move {
+                        store.capsule_incomplete(thread_id, capsule_n, &paths).await
+                    })
+                    .await?;
+                    let m = Move::new(
+                        &["archiving"],
+                        ThreadState::Warm,
+                        ThreadStateReason::from("capsule_incomplete"),
+                    )
+                    .detail("The latest capsule is incomplete; the machine is kept.");
+                    if self.move_thread(thread_id, Some(now.generation), m).await? {
+                        self.no_stranded(thread_id).await?;
+                    }
+                    return Ok(());
+                }
                 other => {
                     tracing::warn!(%thread_id, outcome = ?other, "latest capsule not verified; nothing destroyed");
-                    self.store.set_capsule_stale(thread_id).await?;
+                    self.capsule_failed(thread_id).await?;
                     let m = Move::new(&["archiving"], ThreadState::Warm, ThreadStateReason::CapsuleStale)
                         .detail("The latest capsule could not be verified.");
                     if self.move_thread(thread_id, Some(now.generation), m).await? {
@@ -967,6 +1083,7 @@ impl Core {
         let ct = CapsuleThread {
             thread_id,
             user_id: thread.user_id,
+            generation: thread.generation,
         };
         if let Err(e) = self.capsules.delete_all(ct).await {
             tracing::warn!(%thread_id, error = %e, "deleting the thread's objects failed; trying later");
@@ -1019,7 +1136,7 @@ impl Core {
                 continue;
             }
             tracing::warn!(thread_id = %thread.id, "daemon lost");
-            self.daemon_lost(thread.id).await?;
+            self.daemon_lost(thread.id, thread.generation).await?;
         }
         // 4. Idle `active` threads, and those woken for `capsule_stale`.
         for thread in self.store.threads_to_pause().await? {
@@ -1051,7 +1168,7 @@ impl Core {
             let grace = chrono::Duration::from_std(self.tunables.abort_grace).unwrap_or_default();
             if now - asked > grace {
                 tracing::warn!(thread_id = %thread.id, %turn_id, "turn still open after abort; daemon lost");
-                self.daemon_lost(thread.id).await?;
+                self.daemon_lost(thread.id, thread.generation).await?;
             }
             return Ok(());
         }
@@ -1192,9 +1309,13 @@ impl Core {
             let unwanted = match &known {
                 None => true,
                 Some((row, state, generation)) => {
+                    // A `failed` thread's paused machine at its generation
+                    // was kept on purpose: it holds unsaved work.
+                    let kept = state == "failed" && row.generation == *generation && row.paused_at.is_some();
                     row.destroyed_at.is_some()
                         || row.generation < *generation
-                        || matches!(state.as_str(), "cold" | "failed" | "deleting")
+                        || matches!(state.as_str(), "cold" | "deleting")
+                        || (state == "failed" && !kept)
                 }
             };
             if !unwanted {

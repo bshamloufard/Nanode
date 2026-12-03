@@ -193,15 +193,27 @@ pub struct Presign<'a> {
     /// Parameters the URL carries besides the signing ones, not encoded;
     /// they are signed too.
     pub query: &'a [(String, String)],
+    /// Headers the bearer must send with exactly these values, besides
+    /// `host` (lower-case names), such as `content-length`.
+    pub headers: &'a [(String, String)],
     /// Normally [`UNSIGNED_PAYLOAD`].
     pub payload_hash: &'a str,
     /// Lifetime in seconds, capped at [`MAX_PRESIGN_SECS`].
     pub expires_secs: u64,
 }
 
-/// The query parameters of a presigned URL, `X-Amz-Signature` last. Only
-/// `host` is signed among headers, so the bearer may send any other header.
+/// The query parameters of a presigned URL, `X-Amz-Signature` last. Among
+/// headers only `host` and [`Presign::headers`] are signed; the bearer may
+/// send others, which S3 refuses when they are `x-amz-*`.
 pub fn presign(creds: &Credentials<'_>, url: &Presign<'_>, at: DateTime<Utc>) -> Vec<(String, String)> {
+    let mut headers: Vec<(String, String)> = vec![("host".to_owned(), url.host.to_owned())];
+    headers.extend(url.headers.iter().cloned());
+    headers.sort();
+    let signed_headers = headers
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .collect::<Vec<_>>()
+        .join(";");
     let mut params: Vec<(String, String)> = url.query.to_vec();
     params.extend([
         ("X-Amz-Algorithm".to_owned(), ALGORITHM.to_owned()),
@@ -214,9 +226,8 @@ pub fn presign(creds: &Credentials<'_>, url: &Presign<'_>, at: DateTime<Utc>) ->
             "X-Amz-Expires".to_owned(),
             url.expires_secs.clamp(1, MAX_PRESIGN_SECS).to_string(),
         ),
-        ("X-Amz-SignedHeaders".to_owned(), "host".to_owned()),
+        ("X-Amz-SignedHeaders".to_owned(), signed_headers),
     ]);
-    let headers = [("host".to_owned(), url.host.to_owned())];
     let sig = signature(
         creds,
         &Request {
@@ -280,6 +291,7 @@ mod tests {
             path: "/test.txt",
             host: HOST,
             query: &[],
+            headers: &[],
             payload_hash: UNSIGNED_PAYLOAD,
             expires_secs,
         }

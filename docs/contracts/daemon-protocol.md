@@ -43,6 +43,11 @@ Rules:
 - A token for an older generation of the thread's sandbox is refused (close
   4410), so a stale or cloned VM cannot speak for the thread. When the
   control plane destroys or replaces a sandbox it bumps the generation.
+- The boot token is spent when the control plane sends the `welcome`, not
+  when the socket opens. A connection closed before its `welcome` (1011
+  when the restore plan cannot be built, for example) leaves it unspent,
+  and the daemon retries with the same boot token, which it keeps in
+  memory until a `welcome` arrives.
 - The session token rotates on every connect: each `welcome` carries a new
   one. The daemon writes the new token to its file before it acts on
   anything else in `welcome`, and its first message after that (a `status`)
@@ -260,7 +265,9 @@ seconds to 10 seconds, with jitter, forever.
 - `restore` is offered in every `welcome` until the control plane has
   recorded `restore.done` for it, whatever `hello.start` says. A daemon
   that is already running that restore ignores the repeat; one that has
-  finished it sends its `restore.done` again.
+  finished it sends its `restore.done` again. A `restore.done` the control
+  plane already recorded for the same generation and `capsule_n` is taken
+  and changes nothing.
 - Optional fields are omitted when they have no value.
 
 After acting on `welcome` the daemon resends its unacknowledged events, then
@@ -307,11 +314,17 @@ request and reused on every resend of it, across reconnects. `id` only pairs
 a `res` with its `req` on one connection. The control plane stores the
 result of each request, or the error when it is not `internal`, per thread
 and `key` for 24 hours, and answers a repeated `key` with the stored result
-without acting again.
+without acting again. The one exception is `capsule.begin`: upload URLs are
+credentials, so its stored result keeps the digests only, and a repeated
+`key` is answered with fresh URLs for those digests, at the sizes the
+repeated request names.
+
+The control plane runs one `capsule.begin` or `capsule.commit` per
+connection at a time; a second waits for the first to be answered.
 
 | `method` | `params` | `result` |
 |---|---|---|
-| `capsule.begin` | `blobs: [{sha256, bytes}]`, `sha256` being the bare digest (64 lower-case hex, no `sha256:` prefix, unlike the manifest's blob references) | `missing: [{sha256, put_url}]`. Answered from the control plane's blob records. Each `put_url` accepts one object at that blob's key. |
+| `capsule.begin` | `blobs: [{sha256, bytes}]`, `sha256` being the bare digest (64 lower-case hex, no `sha256:` prefix, unlike the manifest's blob references) | `missing: [{sha256, put_url}]`. Answered from the control plane's blob records. Each `put_url` accepts one object at that blob's key, of exactly the size the daemon named: `Content-Length` is signed into it, so the upload must send that header and a body of that length. |
 | `capsule.commit` | `manifest` (without `n`) | `capsule_n`. See capsule.md for the checks. |
 | `artifact.begin` | `kind`, `title`, `mime`, `bytes`, `duration_ms?` | `artifact_id`, `put_url` |
 | `artifact.commit` | `artifact_id` | none. The control plane appends `artifact.created`. |
@@ -362,7 +375,13 @@ in 60 seconds (300 for `capsule.write`) has failed.
 - On every connection the control plane sends every input above the
   daemon's mark, in `seq` order, once per connection. The mark is
   `hello.last_input_seq`; when `welcome` carries a restore, the control
-  plane waits for `restore.done` and uses its `last_input_seq`.
+  plane waits for `restore.done` and uses its `last_input_seq`. An input
+  whose fate the log holds for good is not sent again, even when it is
+  above the mark, as after a restore of a capsule older than a lost
+  machine's work: one cancelled (`input.cancelled`), handled without a turn
+  (`input.consumed` with no `turn_id`), or taken into a turn the daemon
+  completed. An input taken into a turn the control plane closed because
+  its daemon was lost is sent again (events.md, guarantee 12).
 - The daemon drops an input it already holds in the harness's queue or has
   already consumed. Every other input it hands to the harness as
   [harness-pi.md](harness-pi.md) says, and records the input's fate with
@@ -442,7 +461,8 @@ Per-thread limits. Defaults are configuration of the control plane.
 | Limit | Default | Exceeded |
 |---|---|---|
 | Artifact size | 512 MiB per artifact, 5 GiB per thread | `artifact.begin` fails with `quota_exceeded` |
-| Capsule size | 512 MiB per blob, 2 GiB per capsule (`total_bytes`) | `capsule.begin` or `capsule.commit` fails with `quota_exceeded` |
+| Capsule size | 512 MiB per blob, 2 GiB per capsule (`total_bytes`). The sizes named in `capsule.begin` calls for blobs no commit has recorded yet count against the 2 GiB too, across the thread | `capsule.begin` or `capsule.commit` fails with `quota_exceeded` (`blob_too_large` for one blob) |
+| Capsule blobs | 2,048 per `capsule.begin`. A blob named with 0 bytes must be the empty one (else `manifest_invalid`) | `capsule.begin` fails with `quota_exceeded` |
 | Event rate | 100 events per second, averaged over 10 seconds | The socket is closed with 4429; the daemon backs off and resends |
 | Request rate | 20 daemon requests per second, averaged over 10 seconds | The request fails with `quota_exceeded` |
 | Delta bytes | 1 MiB per second per connection, averaged over 10 seconds. A delta counts its frame (at least 256 bytes) plus the held text the control plane walked to apply it (a rewind into held text, a trim) | The socket is closed with 4429 |
@@ -456,7 +476,7 @@ Per-thread limits. Defaults are configuration of the control plane.
 | `unknown_method` | `res` either way | A method this side does not serve |
 | `internal` | `res` either way | A fault on the answering side; the request may be retried with the same `key` |
 | `quota_exceeded` | `res` from the control plane | Over a limit in [Quotas](#quotas) |
-| `manifest_invalid` | `res` to `capsule.commit` | Wrong `thread_id`, a malformed blob reference, or an unknown `schema` |
+| `manifest_invalid` | `res` to `capsule.begin`, `capsule.commit` | Wrong `thread_id`, a malformed blob reference, an unknown `schema`, a blob named with two sizes, or a blob other than the empty one named with 0 bytes |
 | `blob_missing` | `res` to `capsule.commit` | A referenced blob is not in storage |
 | `blob_too_large` | `res` to `capsule.begin`, `capsule.commit` | A blob over the per-blob cap |
 | `artifact_not_found` | `res` to `artifact.commit` | No such artifact, or its bytes were not uploaded |
@@ -469,7 +489,7 @@ Per-thread limits. Defaults are configuration of the control plane.
 | `desktop_unavailable` | `res` to `desktop.*` | The image has no desktop |
 | `harness_unavailable` | `res` from the daemon | The harness is not running (three crashes in five minutes) |
 | `unauthorized` | git proxy 401 | Missing or invalid git token |
-| `thread_not_running` | model and git proxy 403 | The thread is not `waking`, `active` or `pausing` |
+| `thread_not_running` | model and git proxy 403; `res` to `capsule.begin`, `capsule.commit` | The thread is not `waking`, `active` or `pausing`. For a capsule request also: the daemon's generation is no longer the thread's, or the thread is `waking` with its restore not yet done |
 | `proxy_unauthorized` | model proxy 401 | Missing, invalid or expired proxy token |
 | `budget_exceeded` | model proxy 402 | The thread or monthly budget is spent |
 | `approval_required` | git proxy `report-status` | A push to the default branch without a matching approval |

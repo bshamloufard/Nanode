@@ -23,8 +23,12 @@ use crate::tokens::TokenSigner;
 pub struct Tunables {
     /// How long a thread may stay `waking` (data-model.md: 10 minutes).
     pub waking_deadline: Duration,
-    /// Wake attempts (generations) before the thread is `failed`.
+    /// Wake attempts (generations) before the thread is `failed`. Also the
+    /// resume attempts of a paused machine that holds unsaved work.
     pub max_wake_attempts: i32,
+    /// After a resume of a paused machine holding unsaved work fails, the
+    /// next is tried this long later, doubling each time (one minute).
+    pub resume_retry_backoff: Duration,
     /// Provider calls retried on `Transient`, per step.
     pub provider_retries: u32,
     /// First backoff between provider retries; doubles each time.
@@ -92,6 +96,7 @@ impl Default for Tunables {
         Self {
             waking_deadline: Duration::from_secs(600),
             max_wake_attempts: 3,
+            resume_retry_backoff: Duration::from_secs(60),
             provider_retries: 5,
             provider_backoff: Duration::from_secs(1),
             daemon_lost_after: Duration::from_secs(120),

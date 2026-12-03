@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use nanode_proto::daemon::{CapsuleBegin, CapsuleBeginResult, CapsuleCommit, CapsuleCommitResult, Restore};
+use nanode_proto::daemon::{
+    BlobSize, CapsuleBegin, CapsuleBeginResult, CapsuleCommit, CapsuleCommitResult, MissingBlob, Restore,
+};
 use uuid::Uuid;
 
 use crate::core::Core;
@@ -21,14 +23,19 @@ use crate::store::{Committed, Store, StoreError};
 
 mod service;
 
-/// The thread a capsule call is about. Both ids come from the database row
-/// behind the caller's token, never from a daemon's message.
+/// The thread a capsule call is about. The ids and the generation come from
+/// the database row behind the caller's token, never from a daemon's
+/// message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CapsuleThread {
     /// The thread.
     pub thread_id: Uuid,
     /// Its owner, which is part of every storage key.
     pub user_id: Uuid,
+    /// The generation of the daemon that asked. `begin` and `commit` act
+    /// only while the thread is still at it, and `waking` with no restore
+    /// pending, `active` or `pausing`. The other calls ignore it.
+    pub generation: i64,
 }
 
 /// Limits and lifetimes the contracts fix. Tests shorten them.
@@ -38,6 +45,8 @@ pub struct CapsuleLimits {
     pub blob_max_bytes: u64,
     /// The largest capsule, all blobs together (2 GiB).
     pub capsule_max_bytes: u64,
+    /// The most blobs one `capsule.begin` may name (2,048).
+    pub begin_max_blobs: usize,
     /// How long an upload URL from `begin` is good for (15 minutes).
     pub put_url_ttl: Duration,
     /// How long a download URL in a restore plan is good for (30 minutes).
@@ -53,6 +62,7 @@ impl Default for CapsuleLimits {
         Self {
             blob_max_bytes: 512 * 1024 * 1024,
             capsule_max_bytes: 2 * 1024 * 1024 * 1024,
+            begin_max_blobs: 2048,
             put_url_ttl: Duration::from_secs(15 * 60),
             get_url_ttl: Duration::from_secs(30 * 60),
             manifests_kept: 2,
@@ -79,6 +89,10 @@ pub enum CapsuleError {
     /// The thread has no capsule (or not the one asked for).
     #[error("no such capsule")]
     NoCapsule,
+    /// The caller's generation is no longer the thread's, or the thread is
+    /// in no state to take a capsule. Daemon code `thread_not_running`.
+    #[error("the thread is not running at this generation")]
+    NotRunning,
     /// Storage failed. Daemon code `unavailable`; retry later.
     #[error(transparent)]
     Storage(#[from] ObjectError),
@@ -96,6 +110,7 @@ impl CapsuleError {
             Self::BlobMissing(_) => codes::BLOB_MISSING,
             Self::BlobTooLarge(_) => codes::BLOB_TOO_LARGE,
             Self::QuotaExceeded => codes::QUOTA_EXCEEDED,
+            Self::NotRunning => codes::THREAD_NOT_RUNNING,
             Self::Storage(_) | Self::Store(_) => codes::UNAVAILABLE,
         }
     }
@@ -109,6 +124,14 @@ pub struct CommitOutcome {
     /// The `capsule.written` event and the thread row after it.
     pub committed: Committed,
 }
+
+/// `notice` code: a capsule attempt failed and the next is put off
+/// (client-protocol.md, Error codes). Not in `nanode_proto::codes` yet.
+pub const CAPSULE_FAILING: &str = "capsule_failing";
+
+/// `notice` code: the latest capsule left something out, so the machine is
+/// kept (client-protocol.md, Error codes). Not in `nanode_proto::codes` yet.
+pub const CAPSULE_INCOMPLETE: &str = "capsule_incomplete";
 
 /// What verifying a thread's latest capsule found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +154,15 @@ pub enum VerifyOutcome {
         sha256: String,
         /// `missing` or `mismatch`.
         why: &'static str,
+    },
+    /// Every blob of capsule `capsule_n` verified, but its manifest lists
+    /// something it could not carry (`omitted` with reason `not_captured`).
+    /// The machine holds the only full copy; nothing may be destroyed.
+    Incomplete {
+        /// The capsule that was verified.
+        capsule_n: i64,
+        /// The `not_captured` paths, in manifest order.
+        paths: Vec<String>,
     },
 }
 
@@ -168,6 +200,15 @@ pub trait Capsules: Send + Sync {
         thread: CapsuleThread,
         request: CapsuleCommit,
     ) -> Result<CommitOutcome, CapsuleError>;
+
+    /// An upload URL for each of `blobs`, at the size named: what a
+    /// repeated `capsule.begin` is answered with, since its stored answer
+    /// keeps the digests only. Signing is local; nothing is recorded.
+    fn sign_uploads(
+        &self,
+        thread: CapsuleThread,
+        blobs: &[BlobSize],
+    ) -> Result<Vec<MissingBlob>, CapsuleError>;
 
     /// Read back every not-yet-verified blob of the thread's latest capsule
     /// and compare its SHA-256 with its name ("Verify before destroy").

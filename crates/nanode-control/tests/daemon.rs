@@ -334,7 +334,8 @@ async fn the_write_allowlist_closes_with_4400() {
         let (mut d, _) = app.running_daemon(&token, thread).await;
         d.send(&ev(1, event_type, None, data)).await;
         assert_eq!(d.closed().await, close::PROTOCOL_VIOLATION, "{event_type}");
-        app.core.daemon_lost(thread).await.unwrap();
+        let generation = app.core.store.thread(thread).await.unwrap().unwrap().generation;
+        app.core.daemon_lost(thread, generation).await.unwrap();
     }
     // A wrong turn_id breaks the protocol too.
     let (mut d, _) = app.running_daemon(&token, thread).await;

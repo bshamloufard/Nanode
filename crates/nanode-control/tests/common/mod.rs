@@ -263,6 +263,10 @@ pub struct StubState {
     pub pause_fails: bool,
     /// `resume` answers `NotFound` while set.
     pub resume_not_found: bool,
+    /// `resume` fails with `Fatal` while set.
+    pub resume_fails: bool,
+    /// `resume` calls, whatever they answered.
+    pub resume_calls: u32,
     /// What `list` reports as a machine's creation time; none when absent.
     pub created_at: HashMap<String, DateTime<Utc>>,
     next_id: u32,
@@ -414,8 +418,12 @@ impl SandboxProvider for StubProvider {
     async fn resume(&self, sandbox: &SandboxRef, boot: &BootFile) -> Result<ResumeOutcome, ProviderError> {
         {
             let mut s = self.state.lock().unwrap();
+            s.resume_calls += 1;
             if s.resume_not_found || !s.live.contains_key(&sandbox.id) {
                 return Err(ProviderError::NotFound);
+            }
+            if s.resume_fails {
+                return Err(ProviderError::fatal("scripted resume failure"));
             }
             s.resumed.push(sandbox.id.clone());
             s.boots.push(boot.clone());
@@ -492,6 +500,12 @@ pub struct CapsuleScript {
     pub verify_fails: bool,
     /// `delete_all` fails as storage would.
     pub delete_all_fails: bool,
+    /// `restore_plan` fails as storage would.
+    pub plan_fails: bool,
+    /// `begin` answers that storage lacks every blob named.
+    pub begin_missing: bool,
+    /// Upload URLs signed so far.
+    pub signed: u32,
     /// Calls per method.
     pub calls: BTreeMap<&'static str, u32>,
     /// Threads `delete_all` succeeded for.
@@ -509,6 +523,8 @@ pub struct ScriptedCapsules {
     /// `verify_latest` waits for this after counting the call: a test holds
     /// it to keep a verification in flight.
     pub verify_gate: tokio::sync::Mutex<()>,
+    /// `begin` waits for this after counting the call.
+    pub begin_gate: tokio::sync::Mutex<()>,
 }
 
 fn db_err(e: sqlx::Error) -> CapsuleError {
@@ -521,6 +537,7 @@ impl ScriptedCapsules {
             pool,
             script: Mutex::new(CapsuleScript::default()),
             verify_gate: tokio::sync::Mutex::new(()),
+            begin_gate: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -556,6 +573,12 @@ impl Capsules for ScriptedCapsules {
         _request: CapsuleBegin,
     ) -> Result<CapsuleBeginResult, CapsuleError> {
         self.count("begin");
+        drop(self.begin_gate.lock().await);
+        if self.with(|s| s.begin_missing) {
+            return Ok(CapsuleBeginResult {
+                missing: self.sign_uploads(_thread, &_request.blobs)?,
+            });
+        }
         Ok(CapsuleBeginResult { missing: Vec::new() })
     }
 
@@ -589,12 +612,15 @@ impl Capsules for ScriptedCapsules {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        sqlx::query("UPDATE threads SET capsule_n = $2, capsule_stale = false WHERE id = $1")
-            .bind(thread.thread_id)
-            .bind(n)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+        sqlx::query(
+            "UPDATE threads SET capsule_n = $2, capsule_stale = false, capsule_failures = 0,
+               capsule_retry_at = NULL WHERE id = $1",
+        )
+        .bind(thread.thread_id)
+        .bind(n)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
         Ok(CommitOutcome {
             capsule_n: n,
@@ -622,6 +648,11 @@ impl Capsules for ScriptedCapsules {
 
     async fn restore_plan(&self, thread: CapsuleThread, n: Option<i64>) -> Result<RestorePlan, CapsuleError> {
         self.count("restore_plan");
+        if self.with(|s| s.plan_fails) {
+            return Err(CapsuleError::Storage(
+                nanode_control::objects::ObjectError::NotConfigured,
+            ));
+        }
         let Some(found) = self.latest(thread.thread_id, n).await? else {
             return Err(CapsuleError::NoCapsule);
         };
@@ -644,6 +675,30 @@ impl Capsules for ScriptedCapsules {
             },
             fallback_n,
         })
+    }
+
+    fn sign_uploads(
+        &self,
+        _thread: CapsuleThread,
+        blobs: &[nanode_proto::daemon::BlobSize],
+    ) -> Result<Vec<nanode_proto::daemon::MissingBlob>, CapsuleError> {
+        Ok(blobs
+            .iter()
+            .map(|b| {
+                let n = self.with(|s| {
+                    s.signed += 1;
+                    s.signed
+                });
+                nanode_proto::daemon::MissingBlob {
+                    sha256: b.sha256.clone(),
+                    put_url: nanode_proto::Secret::new(format!(
+                        "scripted://PUT/{}?bytes={}&n={n}",
+                        b.sha256.as_str(),
+                        b.bytes
+                    )),
+                }
+            })
+            .collect())
     }
 
     async fn sweep_blobs(&self) -> Result<u64, CapsuleError> {

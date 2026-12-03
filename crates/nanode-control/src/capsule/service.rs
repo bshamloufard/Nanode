@@ -1,9 +1,12 @@
 //! The capsule service over Postgres and a bucket.
 //!
-//! Begin, commit and the sweep run under the thread's capsule lock
-//! ([`Store::capsule_tx`]) and make their storage calls while holding it.
-//! Verify, restore and delete read without it: the blobs they touch belong
-//! to a retained manifest, which the sweep never takes.
+//! Begin, commit and the sweep record what they do under the thread's
+//! capsule lock ([`Store::capsule_tx`]), in short transactions, and make
+//! their storage calls outside them: no pooled connection waits on storage.
+//! A commit reads storage first and checks under the lock that no sweep
+//! step ran meanwhile (`capsule_sweeps`) and that none of its blobs is being
+//! deleted. Verify, restore and delete read without the lock: the blobs
+//! they touch belong to a retained manifest, which the sweep never takes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -12,8 +15,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::StreamExt as _;
 use nanode_proto::Secret;
-use nanode_proto::capsule::{BlobRef, Manifest};
-use nanode_proto::daemon::{CapsuleBegin, CapsuleBeginResult, CapsuleCommit, MissingBlob, Restore};
+use nanode_proto::capsule::{BlobRef, Manifest, OmittedReason};
+use nanode_proto::daemon::{BlobSize, CapsuleBegin, CapsuleBeginResult, CapsuleCommit, MissingBlob, Restore};
 use sha2::{Digest as _, Sha256};
 
 use super::{
@@ -60,6 +63,13 @@ fn digests(manifest: &Manifest) -> Vec<String> {
     set.into_iter().collect()
 }
 
+/// The SHA-256 of no bytes: the one blob that may be 0 bytes long.
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// How many times a commit reads storage again because a sweep step ran
+/// while it read.
+const COMMIT_ROUNDS: u32 = 3;
+
 fn missing_thread() -> CapsuleError {
     CapsuleError::ManifestInvalid("not this thread".into())
 }
@@ -72,6 +82,67 @@ impl CapsuleService {
             m.n = Some(n);
             m
         }))
+    }
+
+    /// The size storage reports for each distinct blob of `manifest`, which
+    /// the manifest must agree with. Read without the lock.
+    async fn stored_sizes(
+        &self,
+        thread: CapsuleThread,
+        manifest: &Manifest,
+    ) -> Result<BTreeMap<String, u64>, CapsuleError> {
+        let mut stored: BTreeMap<String, u64> = BTreeMap::new();
+        for (blob, claimed) in parts(manifest) {
+            let digest = blob.digest().as_str().to_owned();
+            let size = match stored.get(&digest) {
+                Some(&size) => size,
+                None => {
+                    let key = blob_key(thread.user_id, thread.thread_id, &digest);
+                    let Some(info) = self.objects.head(&key).await? else {
+                        // Whatever the records said, the next begin asks for it.
+                        let mut tx = self.store.capsule_tx(thread.thread_id).await?;
+                        tx.forget_blob(&digest).await?;
+                        tx.commit().await?;
+                        return Err(CapsuleError::BlobMissing(digest));
+                    };
+                    if info.bytes > self.limits.blob_max_bytes {
+                        self.discard_wrong_upload(thread, &digest, info.bytes).await?;
+                        return Err(CapsuleError::BlobTooLarge(digest));
+                    }
+                    stored.insert(digest.clone(), info.bytes);
+                    info.bytes
+                }
+            };
+            if size != claimed {
+                self.discard_wrong_upload(thread, &digest, size).await?;
+                return Err(CapsuleError::ManifestInvalid(format!(
+                    "blob {digest} is {size} bytes in storage, not {claimed}"
+                )));
+            }
+        }
+        Ok(stored)
+    }
+
+    /// A blob whose object storage reports at `stored` bytes, which the
+    /// manifest disputes: when it is a wrong upload (no commit recorded it,
+    /// and its size is not the one its upload URL was signed for), delete
+    /// it, so the next `capsule.begin` asks for it again. Otherwise the
+    /// manifest is what is wrong, and the object stays.
+    async fn discard_wrong_upload(
+        &self,
+        thread: CapsuleThread,
+        sha256: &str,
+        stored: u64,
+    ) -> Result<(), CapsuleError> {
+        let mut tx = self.store.capsule_tx(thread.thread_id).await?;
+        let wrong = tx.wrong_upload(sha256, stored).await?;
+        tx.commit().await?;
+        if wrong {
+            self.objects
+                .delete(&blob_key(thread.user_id, thread.thread_id, sha256))
+                .await?;
+        }
+        Ok(())
     }
 
     /// Hash one blob as it streams out of storage.
@@ -97,12 +168,20 @@ impl Capsules for CapsuleService {
         request: CapsuleBegin,
     ) -> Result<CapsuleBeginResult, CapsuleError> {
         // Digests are checked when the request is read (`Sha256Hex`).
+        if request.blobs.len() > self.limits.begin_max_blobs {
+            return Err(CapsuleError::QuotaExceeded);
+        }
         let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
         let mut order = Vec::new();
         for blob in &request.blobs {
             let digest = blob.sha256.as_str().to_owned();
             if blob.bytes > self.limits.blob_max_bytes {
                 return Err(CapsuleError::BlobTooLarge(digest));
+            }
+            if blob.bytes == 0 && digest != EMPTY_SHA256 {
+                return Err(CapsuleError::ManifestInvalid(format!(
+                    "blob {digest} is named with 0 bytes"
+                )));
             }
             match sizes.get(&digest) {
                 Some(&seen) if seen != blob.bytes => {
@@ -123,29 +202,44 @@ impl Capsules for CapsuleService {
         }
 
         let names: Vec<String> = sizes.keys().cloned().collect();
+        let claims: Vec<(String, u64)> = sizes.iter().map(|(d, b)| (d.clone(), *b)).collect();
         let mut tx = self.store.capsule_tx(thread.thread_id).await?;
         match tx.thread().await? {
-            Some(row) if row.user_id == thread.user_id => {}
+            Some(row) if row.user_id == thread.user_id => {
+                if !row.takes_capsules_from(thread.generation) {
+                    return Err(CapsuleError::NotRunning);
+                }
+            }
             _ => return Err(missing_thread()),
         }
-        tx.note_begin(&names).await?;
+        let in_flight = tx.note_begin(&claims).await?;
+        if in_flight > self.limits.capsule_max_bytes {
+            // Dropping the transaction undoes the claims.
+            return Err(CapsuleError::QuotaExceeded);
+        }
         let held = tx.committed_blobs(&names).await?;
+        let deleting = tx.deleting_blobs(&names).await?;
+        tx.commit().await?;
+
         let mut missing = Vec::new();
         for sha in order {
             if held.contains(sha.as_str()) {
                 continue;
             }
             let key = blob_key(thread.user_id, thread.thread_id, sha.as_str());
-            if self.objects.head(&key).await?.is_some() {
+            // One the sweep is deleting is uploaded again whatever storage
+            // holds now.
+            if !deleting.contains(sha.as_str()) && self.objects.head(&key).await?.is_some() {
                 continue;
             }
-            let put_url = self.objects.presign_put(&key, self.limits.put_url_ttl)?;
+            let put_url = self
+                .objects
+                .presign_put(&key, sizes[sha.as_str()], self.limits.put_url_ttl)?;
             missing.push(MissingBlob {
                 sha256: sha,
                 put_url: Secret::new(put_url),
             });
         }
-        tx.commit().await?;
         Ok(CapsuleBeginResult { missing })
     }
 
@@ -154,7 +248,7 @@ impl Capsules for CapsuleService {
         thread: CapsuleThread,
         request: CapsuleCommit,
     ) -> Result<CommitOutcome, CapsuleError> {
-        let mut manifest = request.manifest;
+        let manifest = request.manifest;
         if manifest.thread_id != thread.thread_id {
             return Err(CapsuleError::ManifestInvalid(
                 "thread_id is not this thread".into(),
@@ -167,78 +261,115 @@ impl Capsules for CapsuleService {
             )));
         }
 
-        let mut tx = self.store.capsule_tx(thread.thread_id).await?;
-        let row = match tx.thread().await? {
-            Some(row) if row.user_id == thread.user_id => row,
-            _ => return Err(missing_thread()),
+        // A sweep step between reading storage and taking the lock sends
+        // the commit round again; sweeps are hourly, so one more round is
+        // all it takes.
+        let mut rounds = 0;
+        let (n, manifest, recorded) = loop {
+            rounds += 1;
+            let before = match self.store.capsule_thread(thread.thread_id).await? {
+                Some(row) if row.user_id == thread.user_id => {
+                    if !row.takes_capsules_from(thread.generation) {
+                        return Err(CapsuleError::NotRunning);
+                    }
+                    row.sweeps
+                }
+                _ => return Err(missing_thread()),
+            };
+            let stored = self.stored_sizes(thread, &manifest).await?;
+            let total = stored.values().fold(0u64, |a, b| a.saturating_add(*b));
+            if total > self.limits.capsule_max_bytes {
+                return Err(CapsuleError::QuotaExceeded);
+            }
+
+            let mut tx = self.store.capsule_tx(thread.thread_id).await?;
+            let row = match tx.thread().await? {
+                Some(row) if row.user_id == thread.user_id => row,
+                _ => return Err(missing_thread()),
+            };
+            // A daemon replaced, or a thread paused, archived or being
+            // deleted since it asked, records nothing.
+            if !row.takes_capsules_from(thread.generation) {
+                return Err(CapsuleError::NotRunning);
+            }
+            if row.sweeps != before {
+                drop(tx);
+                if rounds < COMMIT_ROUNDS {
+                    continue;
+                }
+                return Err(ObjectError::Transient("blobs are being swept".into()).into());
+            }
+            let digests: Vec<String> = stored.keys().cloned().collect();
+            if let Some(gone) = tx.deleting_blobs(&digests).await?.into_iter().next() {
+                return Err(CapsuleError::BlobMissing(gone));
+            }
+            let n = row.capsule_n.unwrap_or(0) + 1;
+            let mut manifest = manifest.clone();
+            manifest.n = Some(n);
+            manifest.total_bytes = total;
+            let recorded = tx
+                .record_commit(&CapsuleRecord {
+                    n,
+                    manifest: manifest.clone(),
+                    blobs: stored.into_iter().collect(),
+                    keep: self.limits.manifests_kept,
+                })
+                .await?;
+            tx.commit().await?;
+            break (n, manifest, recorded);
         };
 
-        // Sizes come from storage; the manifest must agree with them.
-        let mut stored: BTreeMap<String, u64> = BTreeMap::new();
-        for (blob, claimed) in parts(&manifest) {
-            let digest = blob.digest().as_str().to_owned();
-            let size = match stored.get(&digest) {
-                Some(&size) => size,
-                None => {
-                    let key = blob_key(thread.user_id, thread.thread_id, &digest);
-                    let Some(info) = self.objects.head(&key).await? else {
-                        // Whatever the records said, the next begin asks for it.
-                        tx.forget_blob(&digest).await?;
-                        tx.commit().await?;
-                        return Err(CapsuleError::BlobMissing(digest));
-                    };
-                    if info.bytes > self.limits.blob_max_bytes {
-                        return Err(CapsuleError::BlobTooLarge(digest));
-                    }
-                    stored.insert(digest.clone(), info.bytes);
-                    info.bytes
-                }
-            };
-            if size != claimed {
-                return Err(CapsuleError::ManifestInvalid(format!(
-                    "blob {digest} is {size} bytes in storage, not {claimed}"
-                )));
-            }
-        }
-        let total = stored.values().fold(0u64, |a, b| a.saturating_add(*b));
-        if total > self.limits.capsule_max_bytes {
-            return Err(CapsuleError::QuotaExceeded);
-        }
-
-        let n = row.capsule_n.unwrap_or(0) + 1;
-        manifest.n = Some(n);
-        manifest.total_bytes = total;
+        // Postgres holds the manifest a restore reads; storage gets a copy
+        // under the layout's key. A copy that fails is logged, not fatal:
+        // the capsule exists once it is recorded.
         let body =
             serde_json::to_vec(&manifest).map_err(|e| StoreError::Corrupt(format!("manifest: {e}")))?;
-        self.objects
+        if let Err(e) = self
+            .objects
             .put(
                 &manifest_key(thread.user_id, thread.thread_id, n),
                 Bytes::from(body),
                 "application/json",
             )
-            .await?;
-
-        let recorded = tx
-            .record_commit(&CapsuleRecord {
-                n,
-                manifest,
-                blobs: stored.into_iter().collect(),
-                keep: self.limits.manifests_kept,
-            })
-            .await?;
-        tx.commit().await?;
-
-        for old in recorded.dropped {
-            let key = manifest_key(thread.user_id, thread.thread_id, old);
-            if let Err(e) = self.objects.delete(&key).await {
-                tracing::warn!(thread_id = %thread.thread_id, n = old, error = %e,
-                    "could not delete a manifest no longer retained");
-            }
+            .await
+        {
+            tracing::warn!(thread_id = %thread.thread_id, n, error = %e, "could not store the manifest's copy");
         }
+        // Copies no row will name: those of dropped manifests, and this one
+        // when a deletion began since the record (it may have listed the
+        // thread's objects before the copy landed). Each is noted first, so
+        // a delete that fails is retried by the sweep.
+        let mut orphans: Vec<String> = recorded
+            .dropped
+            .iter()
+            .map(|old| manifest_key(thread.user_id, thread.thread_id, *old))
+            .collect();
+        if !matches!(self.store.capsule_thread(thread.thread_id).await?, Some(row) if !row.deleting) {
+            orphans.push(manifest_key(thread.user_id, thread.thread_id, n));
+        }
+        self.delete_orphans(orphans).await?;
         Ok(CommitOutcome {
             capsule_n: n,
             committed: recorded.committed,
         })
+    }
+
+    fn sign_uploads(
+        &self,
+        thread: CapsuleThread,
+        blobs: &[BlobSize],
+    ) -> Result<Vec<MissingBlob>, CapsuleError> {
+        blobs
+            .iter()
+            .map(|b| {
+                let key = blob_key(thread.user_id, thread.thread_id, b.sha256.as_str());
+                let put_url = self.objects.presign_put(&key, b.bytes, self.limits.put_url_ttl)?;
+                Ok(MissingBlob {
+                    sha256: b.sha256.clone(),
+                    put_url: Secret::new(put_url),
+                })
+            })
+            .collect()
     }
 
     async fn verify_latest(&self, thread: CapsuleThread) -> Result<VerifyOutcome, CapsuleError> {
@@ -268,11 +399,28 @@ impl Capsules for CapsuleService {
                     continue;
                 }
             };
+            // A bad object goes, and the records forget the blob, so the
+            // next `capsule.begin` (a `repair` write) uploads it again.
+            if why == "mismatch" {
+                self.objects.delete(&key).await?;
+            }
+            let mut tx = self.store.capsule_tx(thread.thread_id).await?;
+            tx.forget_blob(&sha256).await?;
+            tx.commit().await?;
             return Ok(VerifyOutcome::Bad {
                 capsule_n: n,
                 sha256,
                 why,
             });
+        }
+        let paths: Vec<String> = manifest
+            .omitted
+            .iter()
+            .filter(|o| o.reason == OmittedReason::NotCaptured)
+            .map(|o| o.path.clone())
+            .collect();
+        if !paths.is_empty() {
+            return Ok(VerifyOutcome::Incomplete { capsule_n: n, paths });
         }
         Ok(VerifyOutcome::Verified { capsule_n: n })
     }
@@ -311,15 +459,22 @@ impl Capsules for CapsuleService {
     }
 
     async fn sweep_blobs(&self) -> Result<u64, CapsuleError> {
+        // Objects whose delete failed before.
+        let orphans = self.store.orphans(ORPHANS_PER_SWEEP).await?;
+        if let Err(e) = self.delete_noted(orphans).await {
+            tracing::warn!(error = %e, "sweep: forgetting deleted objects failed");
+        }
         let ttl = self.limits.unreferenced_blob_ttl;
         let threads = self.store.threads_with_old_blobs(ttl).await?;
         let mut deleted = 0u64;
         for (thread_id, user_id) in threads {
             let swept: Result<u64, CapsuleError> = async {
+                // Mark under the lock (a commit since may have taken some
+                // back, and a commit from now on refuses a marked one),
+                // delete outside it, then drop the rows.
                 let mut tx = self.store.capsule_tx(thread_id).await?;
-                // Read again under the lock: a commit since may have taken
-                // some of them back.
-                let old = tx.old_blobs(ttl).await?;
+                let old = tx.mark_old_blobs(ttl).await?;
+                tx.commit().await?;
                 let mut gone = Vec::new();
                 for sha256 in old {
                     match self.objects.delete(&blob_key(user_id, thread_id, &sha256)).await {
@@ -329,6 +484,7 @@ impl Capsules for CapsuleService {
                         }
                     }
                 }
+                let mut tx = self.store.capsule_tx(thread_id).await?;
                 let n = tx.delete_blob_rows(&gone).await?;
                 tx.commit().await?;
                 Ok(n)
@@ -362,6 +518,38 @@ impl Capsules for CapsuleService {
                 left.objects.len()
             ))
             .into());
+        }
+        Ok(())
+    }
+}
+
+/// How many noted orphans one sweep tries to delete.
+const ORPHANS_PER_SWEEP: i64 = 1000;
+
+impl CapsuleService {
+    /// Note `keys` as orphans, then delete them (data-model.md,
+    /// `capsule_orphans`). A failed delete stays noted for the sweep.
+    async fn delete_orphans(&self, keys: Vec<String>) -> Result<(), CapsuleError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        self.store.note_orphans(&keys).await?;
+        self.delete_noted(keys).await
+    }
+
+    /// Delete noted orphans; forget those that are gone.
+    async fn delete_noted(&self, keys: Vec<String>) -> Result<(), CapsuleError> {
+        let mut gone = Vec::new();
+        for key in keys {
+            match self.objects.delete(&key).await {
+                Ok(()) => gone.push(key),
+                Err(e) => {
+                    tracing::warn!(%key, error = %e, "could not delete an object no row names; the sweep tries again")
+                }
+            }
+        }
+        if !gone.is_empty() {
+            self.store.forget_orphans(&gone).await?;
         }
         Ok(())
     }

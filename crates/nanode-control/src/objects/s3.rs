@@ -187,6 +187,7 @@ impl S3Store {
         method: &str,
         key: &str,
         query: &[(String, String)],
+        headers: &[(String, String)],
         ttl: Duration,
     ) -> Result<String, ObjectError> {
         let path = self.path(Some(key));
@@ -197,6 +198,7 @@ impl S3Store {
                 path: &path,
                 host: &self.host,
                 query,
+                headers,
                 payload_hash: sigv4::UNSIGNED_PAYLOAD,
                 expires_secs: ttl.as_secs().max(1),
             },
@@ -314,17 +316,19 @@ impl ObjectStore for S3Store {
     }
 
     fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, ObjectError> {
-        self.presign("GET", key, &[], ttl)
+        self.presign("GET", key, &[], &[], ttl)
     }
 
-    fn presign_put(&self, key: &str, ttl: Duration) -> Result<String, ObjectError> {
+    fn presign_put(&self, key: &str, bytes: u64, ttl: Duration) -> Result<String, ObjectError> {
         // Naming the payload hash in the URL makes the server use it rather
         // than guess one for a body it streams.
         let query = [(
             "X-Amz-Content-Sha256".to_owned(),
             sigv4::UNSIGNED_PAYLOAD.to_owned(),
         )];
-        self.presign("PUT", key, &query, ttl)
+        // The length is signed, so a body of any other size is refused.
+        let headers = [("content-length".to_owned(), bytes.to_string())];
+        self.presign("PUT", key, &query, &headers, ttl)
     }
 }
 
@@ -504,11 +508,12 @@ mod tests {
     fn a_presigned_url_names_one_key_and_hides_the_secret() {
         let s = store("http://127.0.0.1:9000/storage/v1/s3/");
         let url = s
-            .presign_put("capsules/u/t/blobs/ab", Duration::from_secs(900))
+            .presign_put("capsules/u/t/blobs/ab", 7, Duration::from_secs(900))
             .unwrap();
         assert!(url.starts_with("http://127.0.0.1:9000/storage/v1/s3/capsules/capsules/u/t/blobs/ab?"));
         assert!(url.contains("X-Amz-Expires=900"));
         assert!(url.contains("X-Amz-Content-Sha256=UNSIGNED-PAYLOAD"));
+        assert!(url.contains("X-Amz-SignedHeaders=content-length%3Bhost"));
         assert!(!url.contains("nanode-dummy-secret"));
         assert!(!format!("{s:?}").contains("nanode-dummy-secret"));
     }

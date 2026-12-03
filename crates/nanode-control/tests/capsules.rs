@@ -10,7 +10,7 @@ use nanode_control::capsule::{CapsuleError, CapsuleLimits, CapsuleThread, Capsul
 use nanode_control::objects::memory::MemoryStore;
 use nanode_control::objects::{ObjectStore, blob_key, manifest_key, thread_prefix};
 use nanode_control::store::Store;
-use nanode_proto::capsule::{MANIFEST_SCHEMA, Manifest, Sha256Hex};
+use nanode_proto::capsule::{MANIFEST_SCHEMA, Manifest, Omitted, OmittedReason, Sha256Hex};
 use nanode_proto::daemon::{BlobSize, CapsuleBegin, CapsuleCommit};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -104,6 +104,7 @@ impl Fx {
             thread: CapsuleThread {
                 thread_id: Uuid::nil(),
                 user_id: Uuid::nil(),
+                generation: 0,
             },
         };
         fx.thread = fx.new_thread().await;
@@ -119,13 +120,21 @@ impl Fx {
             .execute(&self.db.pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO threads (id, user_id, title, model) VALUES ($1, $2, 't', 'm')")
-            .bind(thread_id)
-            .bind(user_id)
-            .execute(&self.db.pool)
-            .await
-            .unwrap();
-        CapsuleThread { thread_id, user_id }
+        // A running thread at generation 0, as a daemon writing a capsule
+        // finds it.
+        sqlx::query(
+            "INSERT INTO threads (id, user_id, title, model, state) VALUES ($1, $2, 't', 'm', 'active')",
+        )
+        .bind(thread_id)
+        .bind(user_id)
+        .execute(&self.db.pool)
+        .await
+        .unwrap();
+        CapsuleThread {
+            thread_id,
+            user_id,
+            generation: 0,
+        }
     }
 
     fn key(&self, b: &Blob) -> String {
@@ -223,11 +232,14 @@ async fn begin_offers_urls_only_for_missing_blobs_and_a_shared_capsule_uploads_o
     let db = need_db!();
     let fx = Fx::new(db, CapsuleLimits::default()).await;
     let (a, b, c) = (blob("a"), blob("bb"), blob("ccc"));
-    sqlx::query("UPDATE threads SET capsule_stale = true, delivered_input_seq = 3 WHERE id = $1")
-        .bind(fx.thread.thread_id)
-        .execute(&fx.db.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE threads SET capsule_stale = true, capsule_failures = 3, capsule_retry_at = now(),
+           delivered_input_seq = 3 WHERE id = $1",
+    )
+    .bind(fx.thread.thread_id)
+    .execute(&fx.db.pool)
+    .await
+    .unwrap();
 
     // Storage already holds `a` from an earlier, unfinished write.
     fx.upload(&[&a]);
@@ -270,12 +282,18 @@ async fn begin_offers_urls_only_for_missing_blobs_and_a_shared_capsule_uploads_o
     );
     let row = out.committed.thread.as_ref().expect("thread row");
     assert_eq!(row.delivered_input_seq, 7);
-    let stale: bool = sqlx::query_scalar("SELECT capsule_stale FROM threads WHERE id = $1")
-        .bind(fx.thread.thread_id)
-        .fetch_one(&fx.db.pool)
-        .await
-        .unwrap();
-    assert!(!stale);
+    let stale: (bool, i32, bool) = sqlx::query_as(
+        "SELECT capsule_stale, capsule_failures, capsule_retry_at IS NOT NULL FROM threads WHERE id = $1",
+    )
+    .bind(fx.thread.thread_id)
+    .fetch_one(&fx.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stale,
+        (false, 0, false),
+        "a committed capsule ends the failing cycle"
+    );
     assert_eq!(fx.capsule_n().await, Some(1));
 
     // The stored manifest carries its n and storage's total.
@@ -465,6 +483,43 @@ async fn retention_keeps_two_manifests_and_stamps_the_right_blobs() {
     assert_eq!(fx.stamped().await, shas(&[&c]));
 }
 
+/// A manifest copy whose delete failed is not left behind: the sweep
+/// deletes it.
+#[tokio::test]
+async fn a_manifest_copy_that_could_not_be_deleted_is_swept() {
+    let db = need_db!();
+    let fx = Fx::new(db, CapsuleLimits::default()).await;
+    let (a, b, c, d) = (blob("a"), blob("b"), blob("c"), blob("d"));
+    fx.write(0, &[&a, &b]).await.unwrap();
+    fx.write(0, &[&a, &c]).await.unwrap();
+    fx.mem.fail_deletes(true);
+    fx.write(0, &[&a, &d]).await.unwrap();
+    let key = manifest_key(fx.thread.user_id, fx.thread.thread_id, 1);
+    assert!(fx.mem.object(&key).is_some(), "the delete was meant to fail");
+    assert_eq!(fx.retained().await, vec![2, 3]);
+
+    // Storage is still refusing: the sweep keeps it for the next one.
+    fx.caps.sweep_blobs().await.unwrap();
+    assert!(fx.mem.object(&key).is_some());
+
+    fx.mem.fail_deletes(false);
+    fx.caps.sweep_blobs().await.unwrap();
+    assert!(
+        fx.mem.object(&key).is_none(),
+        "the sweep deleted the orphaned copy"
+    );
+    assert!(
+        fx.mem
+            .object(&manifest_key(fx.thread.user_id, fx.thread.thread_id, 2))
+            .is_some()
+    );
+    assert!(
+        fx.mem
+            .object(&manifest_key(fx.thread.user_id, fx.thread.thread_id, 3))
+            .is_some()
+    );
+}
+
 #[tokio::test]
 async fn verify_reads_each_good_blob_once_and_catches_bad_ones() {
     let db = need_db!();
@@ -514,6 +569,48 @@ async fn verify_reads_each_good_blob_once_and_catches_bad_ones() {
             why: "missing"
         }
     );
+
+    // A capsule that says it left something out is incomplete, once its
+    // blobs verify. Other reasons to leave things out do not count.
+    let f = blob("f");
+    let begun = fx.caps.begin(fx.thread, begin_of(&[&a, &f])).await.unwrap();
+    assert_eq!(begun.missing.len(), 1);
+    fx.upload(&[&f]);
+    let mut m = manifest(fx.thread.thread_id, 0, &[&a, &f]);
+    for (path, reason) in [
+        ("node_modules", OmittedReason::Cache),
+        ("data/big.bin", OmittedReason::NotCaptured),
+        ("logs", OmittedReason::NotCaptured),
+    ] {
+        m.omitted.push(Omitted {
+            path: path.to_owned(),
+            reason,
+            bytes: None,
+            detail: None,
+        });
+    }
+    fx.caps
+        .commit(fx.thread, CapsuleCommit { manifest: m })
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.caps.verify_latest(fx.thread).await.unwrap(),
+        VerifyOutcome::Incomplete {
+            capsule_n: 4,
+            paths: vec!["data/big.bin".to_owned(), "logs".to_owned()],
+        }
+    );
+    // A blob that is bad is still reported first.
+    fx.mem.remove(&fx.key(&f));
+    sqlx::query("UPDATE capsule_blobs SET verified_at = NULL WHERE thread_id = $1")
+        .bind(fx.thread.thread_id)
+        .execute(&fx.db.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        fx.caps.verify_latest(fx.thread).await.unwrap(),
+        VerifyOutcome::Bad { capsule_n: 4, .. }
+    ));
 
     // A thread naming a capsule with no record is an error, not NoCapsule.
     sqlx::query("UPDATE threads SET capsule_n = 99 WHERE id = $1")
@@ -580,21 +677,21 @@ async fn the_sweep_takes_only_blobs_unreferenced_for_a_day() {
     assert!(fx.mem.object(&fx.key(&b)).is_some());
 
     // A write in progress names a new blob and `b` again, a day after `b`
-    // was last referenced: both are kept.
+    // was last referenced. Naming a blob does not reset its clock (a daemon
+    // could keep junk for ever so): `b` goes, the new blob is kept.
     fx.backdate(&b, 25).await;
     let e = blob("e");
     let begun = fx.caps.begin(fx.thread, begin_of(&[&a, &b, &e])).await.unwrap();
     assert_eq!(begun.missing.len(), 1);
     fx.upload(&[&e]);
-    assert_eq!(fx.caps.sweep_blobs().await.unwrap(), 0);
-    assert!(fx.mem.object(&fx.key(&b)).is_some());
+    assert_eq!(fx.caps.sweep_blobs().await.unwrap(), 1);
+    assert!(fx.mem.object(&fx.key(&b)).is_none());
     assert!(fx.mem.object(&fx.key(&e)).is_some());
 
-    // That write is abandoned; a day later both go, and nothing referenced.
-    fx.backdate(&b, 25).await;
+    // That write is abandoned; a day later its blob goes, and nothing
+    // referenced.
     fx.backdate(&e, 25).await;
-    assert_eq!(fx.caps.sweep_blobs().await.unwrap(), 2);
-    assert!(fx.mem.object(&fx.key(&b)).is_none());
+    assert_eq!(fx.caps.sweep_blobs().await.unwrap(), 1);
     assert!(fx.mem.object(&fx.key(&e)).is_none());
     for x in [&a, &c, &d] {
         assert!(fx.mem.object(&fx.key(x)).is_some());
@@ -669,4 +766,244 @@ async fn delete_all_empties_the_thread_prefix_and_nothing_else() {
     assert!(fx.mem.keys().iter().all(|k| !k.starts_with(&prefix)));
     assert!(fx.mem.object(&other_key).is_some());
     fx.caps.delete_all(fx.thread).await.unwrap();
+}
+
+#[tokio::test]
+async fn begin_refuses_floods_empty_claims_and_too_much_in_flight() {
+    let db = need_db!();
+    let limits = CapsuleLimits {
+        blob_max_bytes: 10,
+        capsule_max_bytes: 16,
+        ..CapsuleLimits::default()
+    };
+    let fx = Fx::new(db, limits).await;
+
+    // More blobs than one capsule can have.
+    let many: Vec<Blob> = (0..2049).map(|i| blob(&format!("{i}"))).collect();
+    let refs: Vec<&Blob> = many.iter().collect();
+    let e = fx.caps.begin(fx.thread, begin_of(&refs)).await.unwrap_err();
+    assert!(matches!(e, CapsuleError::QuotaExceeded), "{e:?}");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM capsule_blobs WHERE thread_id = $1")
+        .bind(fx.thread.thread_id)
+        .fetch_one(&fx.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+
+    // A claim of 0 bytes is a lie unless the blob is the empty one.
+    let mut lie = begin_of(&[&blob("not empty")]);
+    lie.blobs[0].bytes = 0;
+    let e = fx.caps.begin(fx.thread, lie).await.unwrap_err();
+    assert!(matches!(e, CapsuleError::ManifestInvalid(_)), "{e:?}");
+    let empty = blob("");
+    let begun = fx.caps.begin(fx.thread, begin_of(&[&empty])).await.unwrap();
+    assert_eq!(begun.missing.len(), 1);
+
+    // Claims not yet committed count against the capsule cap: a second
+    // begin naming other blobs cannot hand out more URLs than one capsule
+    // may hold.
+    let (x, y) = (blob("xxxxxxxxx"), blob("yyyyyyyyy"));
+    fx.caps.begin(fx.thread, begin_of(&[&x])).await.unwrap();
+    let e = fx.caps.begin(fx.thread, begin_of(&[&y])).await.unwrap_err();
+    assert!(matches!(e, CapsuleError::QuotaExceeded), "{e:?}");
+    // Naming `x` again is not counted twice.
+    fx.caps.begin(fx.thread, begin_of(&[&x])).await.unwrap();
+    // Once `x` is committed, `y` fits.
+    fx.upload(&[&x]);
+    assert_eq!(fx.commit(&[&x]).await.unwrap(), 1);
+    fx.caps.begin(fx.thread, begin_of(&[&y])).await.unwrap();
+}
+
+/// Connections of this test database that have sat in an open
+/// transaction, between statements, for longer than a statement takes:
+/// they wait on something else.
+async fn in_transaction(pool: &sqlx::PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity
+         WHERE datname = current_database() AND state LIKE 'idle in transaction%'
+           AND state_change < clock_timestamp() - interval '80 milliseconds'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Run `work` with slow storage and check, while it waits on storage, that
+/// no database transaction is held open.
+async fn holds_no_transaction<F>(fx: &Arc<Fx>, what: &str, work: F)
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    fx.mem.set_latency(Duration::from_millis(150));
+    let task = tokio::spawn(work);
+    let mut seen = 0;
+    while !task.is_finished() {
+        seen = seen.max(in_transaction(&fx.db.pool).await);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    task.await.unwrap();
+    fx.mem.set_latency(Duration::ZERO);
+    assert_eq!(seen, 0, "{what} held a transaction open across a storage call");
+}
+
+#[tokio::test]
+async fn no_storage_call_runs_inside_a_database_transaction() {
+    let db = need_db!();
+    let fx = Arc::new(Fx::new(db, CapsuleLimits::default()).await);
+    let (a, b, c) = (blob("a"), blob("b"), blob("c"));
+
+    let f = fx.clone();
+    let (a2, b2) = (a.clone(), b.clone());
+    holds_no_transaction(&fx, "begin", async move {
+        f.caps.begin(f.thread, begin_of(&[&a2, &b2])).await.unwrap();
+    })
+    .await;
+    fx.upload(&[&a, &b]);
+    let f = fx.clone();
+    let (a2, b2) = (a.clone(), b.clone());
+    holds_no_transaction(&fx, "commit", async move {
+        f.commit(&[&a2, &b2]).await.unwrap();
+    })
+    .await;
+
+    // Three more capsules leave `b` unreferenced; a day later it is swept.
+    fx.write(0, &[&a, &c]).await.unwrap();
+    fx.write(0, &[&a]).await.unwrap();
+    fx.backdate(&b, 25).await;
+    let f = fx.clone();
+    holds_no_transaction(&fx, "the sweep", async move {
+        assert_eq!(f.caps.sweep_blobs().await.unwrap(), 1);
+    })
+    .await;
+    assert!(fx.mem.object(&fx.key(&b)).is_none());
+}
+
+#[tokio::test]
+async fn capsule_calls_act_only_for_the_current_generation_of_a_running_thread() {
+    let db = need_db!();
+    let fx = Arc::new(Fx::new(db, CapsuleLimits::default()).await);
+    let a = blob("a");
+    fx.upload(&[&a]);
+    let set = |sql: &'static str| {
+        let fx = fx.clone();
+        async move {
+            sqlx::query(sql)
+                .bind(fx.thread.thread_id)
+                .execute(&fx.db.pool)
+                .await
+                .unwrap();
+        }
+    };
+    let refused = |e: CapsuleError| assert!(matches!(e, CapsuleError::NotRunning), "{e:?}");
+
+    // A replaced generation.
+    set("UPDATE threads SET generation = 1 WHERE id = $1").await;
+    refused(fx.caps.begin(fx.thread, begin_of(&[&a])).await.unwrap_err());
+    refused(fx.commit(&[&a]).await.unwrap_err());
+    set("UPDATE threads SET generation = 0 WHERE id = $1").await;
+
+    // Waking with a restore pending, `warm`, `deleting`: refused.
+    for sql in [
+        "UPDATE threads SET state = 'waking', restore_n = 1 WHERE id = $1",
+        "UPDATE threads SET state = 'warm', restore_n = NULL WHERE id = $1",
+        "UPDATE threads SET state = 'deleting' WHERE id = $1",
+    ] {
+        set(sql).await;
+        refused(fx.caps.begin(fx.thread, begin_of(&[&a])).await.unwrap_err());
+        refused(fx.commit(&[&a]).await.unwrap_err());
+    }
+    assert_eq!(fx.capsule_n().await, None);
+    assert!(fx.mem.keys().iter().all(|k| !k.contains("/manifests/")));
+
+    // `waking` once restored, `active` and `pausing`: accepted.
+    for (sql, n) in [
+        ("UPDATE threads SET state = 'waking' WHERE id = $1", 1),
+        ("UPDATE threads SET state = 'active' WHERE id = $1", 2),
+        ("UPDATE threads SET state = 'pausing' WHERE id = $1", 3),
+    ] {
+        set(sql).await;
+        fx.caps.begin(fx.thread, begin_of(&[&a])).await.unwrap();
+        assert_eq!(fx.commit(&[&a]).await.unwrap(), n);
+    }
+
+    // A commit still reading storage when the thread starts deleting
+    // leaves no manifest behind.
+    fx.mem.set_latency(Duration::from_millis(100));
+    let committing = {
+        let (fx, a) = (fx.clone(), a.clone());
+        tokio::spawn(async move { fx.commit(&[&a]).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    set("UPDATE threads SET state = 'deleting' WHERE id = $1").await;
+    refused(committing.await.unwrap().unwrap_err());
+    fx.mem.set_latency(Duration::ZERO);
+    let user = fx.thread.user_id;
+    let thread = fx.thread.thread_id;
+    assert!(fx.mem.object(&manifest_key(user, thread, 4)).is_none());
+}
+
+/// The digests `begin` hands an upload URL for.
+async fn asked_for(fx: &Fx, blobs: &[&Blob]) -> Vec<String> {
+    let begun = fx.caps.begin(fx.thread, begin_of(blobs)).await.unwrap();
+    begun
+        .missing
+        .iter()
+        .map(|m| m.sha256.as_str().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_bad_blob_is_forgotten_so_the_next_write_uploads_it_again() {
+    let db = need_db!();
+    let fx = Fx::new(db, CapsuleLimits::default()).await;
+    let (a, d, e) = (blob("a"), blob("d"), blob("e"));
+
+    // Verification finds a blob that reads back wrong: it is deleted and
+    // forgotten, and the next begin asks for it.
+    fx.write(0, &[&a, &d]).await.unwrap();
+    assert!(fx.mem.corrupt(&fx.key(&d)));
+    assert!(matches!(
+        fx.caps.verify_latest(fx.thread).await.unwrap(),
+        VerifyOutcome::Bad { why: "mismatch", .. }
+    ));
+    assert!(fx.mem.object(&fx.key(&d)).is_none());
+    assert_eq!(asked_for(&fx, &[&a, &d]).await, vec![d.sha.clone()]);
+    fx.upload(&[&d]);
+    assert_eq!(fx.commit(&[&a, &d]).await.unwrap(), 2);
+    assert_eq!(
+        fx.caps.verify_latest(fx.thread).await.unwrap(),
+        VerifyOutcome::Verified { capsule_n: 2 }
+    );
+
+    // One that is missing: forgotten too.
+    fx.write(0, &[&a, &e]).await.unwrap();
+    fx.mem.remove(&fx.key(&e));
+    assert!(matches!(
+        fx.caps.verify_latest(fx.thread).await.unwrap(),
+        VerifyOutcome::Bad { why: "missing", .. }
+    ));
+    assert_eq!(asked_for(&fx, &[&a, &e]).await, vec![e.sha.clone()]);
+
+    // An upload of the wrong size, not yet committed: the commit refuses
+    // it and deletes it, and the next begin asks for it again.
+    let f = blob("ffff");
+    assert_eq!(asked_for(&fx, &[&a, &f]).await, vec![f.sha.clone()]);
+    fx.mem.insert(&fx.key(&f), "ff");
+    let e2 = fx.commit(&[&a, &f]).await.unwrap_err();
+    assert!(matches!(e2, CapsuleError::ManifestInvalid(_)), "{e2:?}");
+    assert!(fx.mem.object(&fx.key(&f)).is_none());
+    assert_eq!(asked_for(&fx, &[&a, &f]).await, vec![f.sha.clone()]);
+
+    // A manifest that misstates the size of a committed blob does not
+    // cost that blob.
+    let mut m = manifest(fx.thread.thread_id, 0, &[&a]);
+    m.harness.session.bytes = 9;
+    let e3 = fx
+        .caps
+        .commit(fx.thread, CapsuleCommit { manifest: m })
+        .await
+        .unwrap_err();
+    assert!(matches!(e3, CapsuleError::ManifestInvalid(_)), "{e3:?}");
+    assert!(fx.mem.object(&fx.key(&a)).is_some());
 }

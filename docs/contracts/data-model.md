@@ -20,24 +20,30 @@ row-level security and is the only writer.
 
 Deleting a user deletes their rows in every table, except `usage_ledger`,
 which keeps the rows, so spend is kept, and sets their `user_id` to null.
-The `user_id` of `user_settings`, `threads`, `devices`, `user_secrets`,
+The `user_id` of `user_settings`, `devices`, `user_secrets`,
 `github_installations` and `usage_ledger` is a foreign key to `auth.users`.
-Tables whose rows belong to a thread (`events`, `client_messages`,
-`artifacts`, `approvals` and the rest) are removed with the thread and carry
-no key to `auth.users` of their own: a transaction that holds a thread's row
-must never then need its user's row, or it can deadlock with the user's
-deletion, which takes them in the other order.
+`threads.user_id` is not: a trigger checks it names a user when a thread is
+made, and a trigger on `auth.users` deletes a user's threads. Tables whose
+rows belong to a thread (`events`, `client_messages`, `artifacts`,
+`approvals` and the rest) are removed with the thread and carry no key to
+`auth.users` of their own. The rule behind both: a transaction that holds a
+thread's row must never then need its user's row, or it can deadlock with
+the user's deletion, which takes them in the other order. A foreign key on
+`threads` broke it, because Postgres checks the key again on a second
+update of the same row in one transaction (a state move, then an event
+append) and so locked the user's row.
 
 | Table | One row per | Key columns |
 |---|---|---|
 | `user_settings` | user | `user_id`, `idle_to_warm_secs` (600), `warm_to_cold_secs` (259200), `max_active_threads` (5), `max_turn_secs` (7200), `thread_budget_usd_micros` (0), `monthly_budget_usd_micros` (0), `default_model`, `notify` |
-| `threads` | thread | `id` (chosen by the client), `user_id`, `title`, `repo` (json), `model`, `state`, `state_since`, `state_deadline`, `rev`, `generation`, `waiting_for_slot_at`, `capsule_stale`, `last_seq`, `last_read_seq`, `delivered_input_seq`, `last_activity_at`, `last_used_at`, `open_turn_id`, `turn_started_at`, `last_daemon_output_at`, `pending_abort`, `daemon_boot_id`, `acked_event_n`, `sandbox_id`, `capsule_n`, `archived_at`, `created_at`, usage totals (the `Usage` fields of client-protocol.md) |
+| `threads` | thread | `id` (chosen by the client), `user_id`, `title`, `repo` (json), `model`, `state`, `state_since`, `state_deadline`, `rev`, `generation`, `waiting_for_slot_at`, `capsule_stale`, `capsule_failures`, `capsule_retry_at`, `capsule_incomplete_n`, `resume_failures`, `resume_retry_at`, `last_seq`, `last_read_seq`, `delivered_input_seq`, `last_activity_at`, `last_used_at`, `open_turn_id`, `turn_started_at`, `last_daemon_output_at`, `pending_abort`, `daemon_boot_id`, `acked_event_n`, `sandbox_id`, `capsule_n`, `archived_at`, `created_at`, usage totals (the `Usage` fields of client-protocol.md) |
 | `events` | durable event | `(thread_id, seq)` primary key, `user_id`, `ts`, `type`, `turn_id`, `data` (json), `boot_id`, `boot_n`; unique `(thread_id, boot_id, boot_n)` when `boot_id` is set |
 | `client_messages` | accepted client message | `(user_id, client_msg_id)` primary key, `thread_id`, `seq`. Makes resends idempotent. |
 | `daemon_requests` | daemon request answered | `(thread_id, key)` primary key, `method`, `result` (json), `created_at`. Makes daemon requests idempotent; rows older than 24 hours are deleted by the sweep. |
 | `sandboxes` | sandbox ever created | `id`, `thread_id`, `generation`, `key` (unique), `provider`, `provider_ref` (empty until `create` returns), `state`, `size`, `created_at`, `paused_at`, `destroyed_at`, `last_seen_at`, `boot_jti`, `boot_used_at`, `session_jti` |
 | `capsules` | committed capsule | `(thread_id, n)` primary key, `manifest` (json), `at_seq`, `bytes`, `created_at` |
-| `capsule_blobs` | stored capsule blob | `(thread_id, sha256)` primary key, `bytes` (as storage reports it; empty until the first commit that uses it), `created_at`, `verified_at`, `unreferenced_since` |
+| `capsule_orphans` | storage object to delete | `key` primary key, `since`; no foreign key (the thread may be gone) |
+| `capsule_blobs` | stored capsule blob | `(thread_id, sha256)` primary key, `bytes` (as storage reports it; empty until the first commit that uses it), `claimed_bytes` (the size `capsule.begin` was told, while `bytes` is empty), `created_at`, `verified_at`, `unreferenced_since` |
 | `artifacts` | artifact | `id`, `thread_id`, `user_id`, `kind`, `title`, `mime`, `bytes`, `storage_key`, `url`, `seq`, `expires_at` |
 | `approvals` | approval request | `id`, `thread_id`, `user_id`, `turn_id`, `item_id`, `kind`, `summary`, `details`, `decision` (empty while pending), `resolved_by`, `requested_seq`, `expires_at`, `resolved_at`, `used_at` (when an approved `push_default_branch` authorised its one push) |
 | `usage_ledger` | metered amount | `id`, `user_id` (cleared when the user is deleted), `thread_id` (cleared when the thread is deleted), `turn_id`, `kind` (`model`, `sandbox`, `storage`), quantity fields, `cost_usd_micros`, `ts`, `meta` |
@@ -52,8 +58,10 @@ Notes on `threads`:
 - `rev` is bumped by every update that changes a field of the client's
   `Thread`, in the same statement.
 - `last_activity_at` moves only when an input is appended or the daemon
-  appends an event. `last_used_at` is the idle clock: it also moves on
-  terminal traffic (at most once a minute) and on live-view requests.
+  appends an event. `last_used_at` is the idle clock: it moves when an input
+  is appended, when a turn ends (`turn.completed`), on terminal traffic (at
+  most once a minute) and on live-view requests. Other daemon events and
+  daemon reports (`status`, deltas) do not move it.
 - `open_turn_id` and `turn_started_at` are set by `turn.started` and
   cleared by `turn.completed`. `last_daemon_output_at` moves on every event
   or delta the daemon sends for the open turn, and on a `status` whose
@@ -71,13 +79,27 @@ Notes on `threads`:
   `restore.done` and each committed manifest). It is used only to decide
   whether the thread has inputs waiting.
 - `capsule_stale` is set when a pause went ahead without a fresh capsule,
-  and cleared by the next committed capsule.
+  or the latest capsule did not verify, and cleared by the next committed
+  capsule. A `skipped` answer to `capsule.write` clears nothing.
+- `capsule_failures` counts the capsule attempts that failed since the last
+  committed capsule, and `capsule_retry_at` is when a stale `warm` thread
+  may next be woken to write one (Archiving destroys nothing unverified).
+  The next committed capsule clears both.
+- `capsule_incomplete_n` is the capsule archiving found incomplete. While
+  it equals `capsule_n` the thread is not archived.
+- `resume_failures` counts the failed resumes of a paused machine that
+  holds unsaved work, and `resume_retry_at` is when the next may start
+  (Rules, Waking prefers the cheapest path). Both are cleared when the
+  thread is next `active`.
 
 Notes on `capsule_blobs`: `capsule.begin` answers from this table, inserting
-a row for each blob it hands an upload URL for, and setting
-`unreferenced_since` to now on every row it names that no retained manifest
-refers to, so a blob about to be reused is not swept under a write in
-progress. `capsule.commit` fills `bytes` from storage and clears
+a row, with `unreferenced_since` set to now, for each named blob that has
+none, which gives a write in progress a day to commit it. It never moves
+`unreferenced_since` on a row that exists, so naming a blob again does not
+keep it from the sweep. It records the claimed size on every named row
+whose `bytes` is empty, and refuses (`quota_exceeded`) when the thread's
+claimed sizes with `bytes` empty would pass the per-capsule cap.
+`capsule.commit` fills `bytes` from storage and clears
 `unreferenced_since` for every blob the new manifest refers to, and sets it
 for blobs only the dropped manifest referred to. `verified_at` is set when
 archiving has checked the blob's SHA-256.
@@ -131,7 +153,7 @@ event. A thread **has pending inputs** when an input event has a `seq` above
 | `pausing` | running | The final capsule is being written, then the provider pauses the VM. |
 | `warm` | paused | Disk only. |
 | `archiving` | paused, being destroyed | The latest capsule is verified, then the VM is destroyed. |
-| `failed` | none | A transition failed more times than allowed. Every sandbox of the thread was destroyed on entry. A new message retries from `cold`. |
+| `failed` | none (or a kept paused VM) | A transition failed more times than allowed. Every sandbox of the thread was destroyed on entry, except a paused VM kept because it holds unsaved work (Rules). A new message retries from `cold`, or resumes the kept VM. |
 | `deleting` | being destroyed | The thread is being removed (below). |
 
 `waiting_for_slot_at` is set instead of entering `waking` when the user is
@@ -161,32 +183,73 @@ slot frees, the thread that has waited longest wakes.
   died mid-transition leaves nothing stuck.
 - **Waking prefers the cheapest path and falls back.** From `warm`: `resume`
   the paused VM; on `NotFound`, or if the daemon does not reconnect in time,
-  destroy the VM and restore from the capsule as if cold. From `cold`:
+  destroy the VM and restore from the capsule as if cold. A VM that was
+  never paused (the provider cannot pause, so `pausing` went on to
+  `archiving`, which closed the daemon first, and the capsule did not
+  verify) is not resumed: its daemon reconnects by itself once the thread
+  is `waking`. From `cold`:
   create a VM, `start_daemon`, and restore. When a thread with
   `capsule_stale` set has to be restored, the work since its last capsule
   is lost, and the control plane posts a `notice` (`restored_older_capsule`).
+  A paused VM that holds the only copy of work is never destroyed because a
+  resume failed: when `resume` fails with anything but `NotFound` and
+  `capsule_stale` is set, the VM is kept, the thread goes back to `warm` on
+  the same generation, and the resume is tried again after one minute,
+  doubling each time (`resume_retry_at`; nothing wakes it sooner). After
+  the allowed attempts (three) the thread is `failed` with the VM kept, and
+  a `notice` (`unavailable`) says so. A thread whose capsule is not stale
+  is restored from its capsule as above.
 - **Pausing never waits on a failed capsule.** `pausing` asks the daemon for
-  a capsule (`capsule.write`, reason `pause`). If that fails or times out,
-  the thread pauses anyway with `capsule_stale` set.
+  a capsule (`capsule.write`, reason `pause`, or `repair` when
+  `capsule_stale` is set). If that fails or times out, the thread pauses
+  anyway with `capsule_stale` set.
 - **Archiving destroys nothing unverified.** `archiving` verifies the latest
   capsule's blobs (capsule.md, Verify before destroy) before it destroys the
-  sandbox. A thread with `capsule_stale` set is not archived: the reaper
-  wakes it (reason `capsule_stale`), and once it is `active` it starts
-  pausing at once, which writes a capsule. If that capsule fails as well the
-  thread goes back to `warm`, still stale, and is tried again after another
-  `warm_to_cold_secs`.
+  sandbox. When verification finds a blob missing or not matching its
+  digest, the capsule service forgets the blob (and deletes an object that
+  does not match), so the next `capsule.begin` asks for it again; the
+  thread goes back to `warm` with `capsule_stale` set. A thread with
+  `capsule_stale` set is not archived: the reaper wakes it (reason
+  `capsule_stale`), and once it is `active` it starts pausing at once,
+  which asks for a capsule with reason `repair`. The daemon never skips a
+  `repair`, and a `skipped` answer never clears `capsule_stale`.
+  Each failed attempt (a pause without a fresh capsule, or a capsule that
+  did not verify) puts the next one off: by the user's `idle_to_warm_secs`
+  after the first failure, doubling after each further one, up to 24 hours
+  (`capsule_retry_at`), and never sooner than `warm_to_cold_secs` in `warm`.
+  The first failure since the last committed capsule posts a `notice`
+  (`capsule_failing`). The bound only delays: the machine is kept, and
+  nothing is destroyed unverified.
+  An incomplete capsule (capsule.md: an `omitted` entry with reason
+  `not_captured`) never lets the machine be destroyed either: when every
+  blob verifies but the capsule is incomplete, nothing is destroyed and the
+  thread goes back to `warm`, but it is not marked stale and is not woken
+  on a timer. The control plane posts one `notice` (`capsule_incomplete`,
+  level `warning`, naming up to three of the paths) and records the
+  capsule in `capsule_incomplete_n`; the thread is not archived again
+  until a later capsule is committed (by a pause after the thread is used
+  again), and that one is then verified as usual. Deleting the thread is
+  not affected.
 - **Entering `failed` destroys every sandbox the thread has.** Work since the
-  last committed capsule is then lost.
+  last committed capsule is then lost. The one exception is a paused VM
+  kept because its resumes failed while `capsule_stale` was set (above):
+  the generation is not bumped, the sweep leaves that VM alone, and the
+  next wake of the `failed` thread resumes it.
 - **No stranded messages.** After any move into `warm`, `cold` or `failed`,
   the writer checks again for pending inputs and, if there are any, wakes the
   thread (from `failed` by way of `cold`). The reaper's first step catches
   any it missed.
 - **A message while pausing or archiving wins.** The thread goes back to
   `waking` once the in-flight step finishes; a paused VM is resumed, a
-  destroyed one is restored.
-- **Activity resets the idle clock** (`last_used_at`): a user input, a
-  daemon event, terminal traffic, or a live-view request. A turn in progress
-  blocks pausing entirely.
+  destroyed one is restored. Neither state waits out its deadline on a
+  failure: when the provider cannot pause the VM the thread goes back to
+  `waking` on the running VM (and pauses once idle again), and when storage
+  cannot be read to verify the capsule the thread goes back to `warm`,
+  nothing destroyed, and is archived on a later try.
+- **Activity resets the idle clock** (`last_used_at`): a user input, the
+  end of a turn, terminal traffic, or a live-view request. A turn in
+  progress blocks pausing entirely; with no turn open, nothing the daemon
+  reports keeps the thread awake.
 - **Daemon tokens are accepted only while** the thread is `waking`,
   `active` or `pausing` (daemon-protocol.md, Tokens). A revoked session
   token presented again bumps `generation` and re-drives the thread.
@@ -220,9 +283,12 @@ safe to run concurrently and does, in order:
    (`sandboxes.last_seen_at`, no socket connected): declare the daemon lost.
 
 4. `active` threads idle past the user's `idle_to_warm_secs` with no open
-   turn, and `active` threads woken for `capsule_stale`: start pausing.
+   turn, and `active` threads woken for `capsule_stale`: start pausing. An
+   input appended to a thread clears its mark of being woken for
+   `capsule_stale`, so it then pauses only once idle.
 5. `warm` threads older than `warm_to_cold_secs`: start archiving, or wake
-   them if `capsule_stale` is set.
+   them if `capsule_stale` is set and `capsule_retry_at` has passed. A
+   thread whose latest capsule was found incomplete is left alone.
 6. Transitional threads past `state_deadline`: re-drive.
 7. `deleting` threads: carry the deletion on.
 8. Threads waiting for a slot, when the user has a free slot: wake, longest
@@ -238,9 +304,14 @@ interval to reconnect and no turn is aborted for the outage.
   than the `waking` deadline, which may be a create still in flight.
   Destroy the rest that Postgres does not know, believes destroyed, or holds
   for an older generation, and every running machine whose thread should
-  have none (`cold`, `failed`, `deleting`, or gone).
+  have none (`cold`, `failed`, `deleting`, or gone), except the paused
+  machine a `failed` thread keeps at its generation (Rules).
 - Delete capsule blobs unreferenced for 24 hours, under the thread's
   advisory lock.
+- Delete the objects in `capsule_orphans`: copies of manifests no longer
+  retained, or stored for a thread being deleted, whose first delete
+  failed. A commit notes each such key before it deletes the object, and
+  forgets it once the delete succeeds.
 - Delete artifacts past `expires_at`, and `daemon_requests` rows older than
   24 hours.
 

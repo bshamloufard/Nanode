@@ -2,7 +2,8 @@
 //!
 //! Besides the trait it lets a test act as the daemon (put an object
 //! directly, as an upload through a presigned URL would) and break things:
-//! corrupt an object, lose one, make puts fail, slow every call down.
+//! corrupt an object, lose one, make puts or deletes fail, slow every call
+//! down.
 //! Presigned URLs are `memory://{method}/{key}?expires_in={secs}`: nothing
 //! fetches them, but a test can see which key each names.
 
@@ -22,6 +23,7 @@ const CHUNK: usize = 64 * 1024;
 struct Inner {
     objects: BTreeMap<String, Bytes>,
     fail_puts: bool,
+    fail_deletes: bool,
     latency: Duration,
     page_size: usize,
     gets: HashMap<String, u32>,
@@ -105,6 +107,11 @@ impl MemoryStore {
         self.lock().fail_puts = fail;
     }
 
+    /// Make every `delete` fail with a transient error, or stop doing so.
+    pub fn fail_deletes(&self, fail: bool) {
+        self.lock().fail_deletes = fail;
+    }
+
     /// Delay every call by `latency`, to widen race windows in tests.
     pub fn set_latency(&self, latency: Duration) {
         self.lock().latency = latency;
@@ -164,6 +171,9 @@ impl ObjectStore for MemoryStore {
         self.delay().await;
         let mut inner = self.lock();
         inner.deletes.push(key.to_owned());
+        if inner.fail_deletes {
+            return Err(ObjectError::Transient("delete refused by the test".to_owned()));
+        }
         inner.objects.remove(key);
         Ok(())
     }
@@ -195,8 +205,11 @@ impl ObjectStore for MemoryStore {
         Ok(format!("memory://GET/{key}?expires_in={}", ttl.as_secs()))
     }
 
-    fn presign_put(&self, key: &str, ttl: Duration) -> Result<String, ObjectError> {
-        Ok(format!("memory://PUT/{key}?expires_in={}", ttl.as_secs()))
+    fn presign_put(&self, key: &str, bytes: u64, ttl: Duration) -> Result<String, ObjectError> {
+        Ok(format!(
+            "memory://PUT/{key}?bytes={bytes}&expires_in={}",
+            ttl.as_secs()
+        ))
     }
 }
 

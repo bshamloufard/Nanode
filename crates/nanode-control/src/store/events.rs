@@ -86,7 +86,8 @@ const APPEND_UPDATE: &str = "UPDATE threads SET
       last_seq = last_seq + 1,
       rev = rev + 1,
       last_activity_at = CASE WHEN $2 THEN now() ELSE last_activity_at END,
-      last_used_at = CASE WHEN $2 THEN now() ELSE last_used_at END,
+      last_used_at = CASE WHEN $3 OR $6 = 'turn.completed' THEN now() ELSE last_used_at END,
+      woken_for = CASE WHEN $3 THEN NULL ELSE woken_for END,
       last_input_seq = CASE WHEN $3 THEN last_seq + 1 ELSE last_input_seq END,
       acked_event_n = CASE WHEN $4::uuid IS NULL THEN acked_event_n ELSE $5 END,
       last_daemon_output_at = CASE WHEN $4::uuid IS NULL THEN last_daemon_output_at ELSE now() END,
@@ -266,6 +267,33 @@ impl Store {
                  AND ((e.type = 'input.consumed' AND e.data->>'input_seq' = s::text)
                    OR (e.type IN ('input.cancelled', 'turn.started')
                        AND e.data->'input_seqs' @> jsonb_build_array(s))))",
+        )
+        .bind(thread_id)
+        .bind(seqs)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Those of `seqs` whose fate stands, and which are not to be sent to a
+    /// daemon again: cancelled, handled without a turn, or taken into a
+    /// turn that the daemon itself completed. An input whose turn the
+    /// control plane closed (its daemon was lost) runs again (events.md,
+    /// guarantee 12).
+    pub async fn inputs_settled(&self, thread_id: Uuid, seqs: &[i64]) -> StoreResult<Vec<i64>> {
+        Ok(sqlx::query_scalar(
+            "SELECT s FROM unnest($2::bigint[]) AS s
+             WHERE EXISTS (
+               SELECT 1 FROM events e
+               WHERE e.thread_id = $1 AND e.seq > s
+                 AND ((e.type = 'input.cancelled' AND e.data->'input_seqs' @> jsonb_build_array(s))
+                   OR (e.type = 'input.consumed' AND e.data->>'input_seq' = s::text AND e.turn_id IS NULL)
+                   OR (e.turn_id IS NOT NULL
+                       AND ((e.type = 'input.consumed' AND e.data->>'input_seq' = s::text)
+                         OR (e.type = 'turn.started' AND e.data->'input_seqs' @> jsonb_build_array(s)))
+                       AND EXISTS (
+                         SELECT 1 FROM events c
+                         WHERE c.thread_id = $1 AND c.type = 'turn.completed'
+                           AND c.turn_id = e.turn_id AND c.boot_id IS NOT NULL))))",
         )
         .bind(thread_id)
         .bind(seqs)

@@ -18,6 +18,7 @@ use super::events::append_into;
 use super::{
     Committed, LedgerTotals, NewEvent, Store, StoreError, StoreResult, THREAD_COLS, ThreadRow, user_lock_key,
 };
+use crate::capsule::{CAPSULE_FAILING, CAPSULE_INCOMPLETE};
 
 /// What an attempt to move a thread into `waking` did.
 #[derive(Debug)]
@@ -70,6 +71,16 @@ pub enum RestoreFailed {
     Fail,
     /// The thread moved on; nothing to do.
     Stale,
+}
+
+/// What a failed resume of a paused machine holding unsaved work leads to.
+#[derive(Debug)]
+pub enum ResumeRetry {
+    /// Back to `warm`; the resume is tried again after `resume_retry_at`.
+    Later(Box<Committed>),
+    /// The attempts are used up: the caller fails the thread, keeping the
+    /// machine.
+    Exhausted,
 }
 
 /// What the reaper's first query found.
@@ -243,6 +254,8 @@ async fn cas_state(
            wake_attempts = CASE WHEN $3 IN ('active', 'cold', 'warm', 'pausing', 'archiving', 'deleting')
                                 THEN 0 ELSE wake_attempts END,
            woken_for = CASE WHEN $3 = 'waking' THEN $6 ELSE woken_for END,
+           resume_failures = CASE WHEN $3 IN ('active', 'cold', 'deleting') THEN 0 ELSE resume_failures END,
+           resume_retry_at = CASE WHEN $3 IN ('active', 'cold', 'deleting') THEN NULL ELSE resume_retry_at END,
            restore_n = CASE WHEN $3 IN ('cold', 'failed', 'deleting', 'warm') THEN NULL ELSE restore_n END,
            restore_fallback_n = CASE WHEN $3 IN ('cold', 'failed', 'deleting', 'warm') THEN NULL
                                      ELSE restore_fallback_n END,
@@ -296,6 +309,23 @@ const IDLE_SECS: &str =
 const WARM_SECS: &str =
     "COALESCE((SELECT warm_to_cold_secs FROM user_settings s WHERE s.user_id = t.user_id), 259200)";
 
+/// When a `warm` thread is due to be archived, or, with `capsule_stale`
+/// set, woken to write a capsule: once warm for the user's
+/// `warm_to_cold_secs`, and for a stale one not before `capsule_retry_at`.
+const WARM_DUE_AT: &str = "GREATEST(t.state_since + make_interval(secs => COALESCE(
+      (SELECT warm_to_cold_secs FROM user_settings s WHERE s.user_id = t.user_id), 259200)),
+      CASE WHEN t.capsule_stale THEN t.capsule_retry_at END)";
+
+/// A thread whose latest capsule was found incomplete: not archived until
+/// a later capsule.
+const HELD_INCOMPLETE: &str = "COALESCE(t.capsule_incomplete_n = t.capsule_n, false)";
+
+/// A `warm` thread the reaper has something to do for.
+const WARM_DUE: &str = "(t.capsule_stale OR NOT COALESCE(t.capsule_incomplete_n = t.capsule_n, false))";
+
+/// The longest delay between two capsule attempts of a stale thread.
+const CAPSULE_RETRY_MAX_SECS: i64 = 24 * 60 * 60;
+
 /// A `failed` thread wakes only for an input newer than its failure: the
 /// inputs that were waiting when it failed would make a thread that cannot
 /// start loop.
@@ -303,10 +333,27 @@ const FAILED_WAKES: &str = "t.state = 'failed' AND t.last_input_seq > t.delivere
       AND t.last_input_seq > COALESCE(
       (SELECT max(seq) FROM events e WHERE e.thread_id = t.id AND e.type = 'thread.state'), 0)";
 
+/// Whether the thread has a paused machine at `generation` that no
+/// destroy has taken.
+async fn paused_machine(conn: &mut PgConnection, thread_id: Uuid, generation: i64) -> StoreResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sandboxes
+           WHERE thread_id = $1 AND generation = $2 AND destroyed_at IS NULL
+             AND provider_ref <> '' AND paused_at IS NOT NULL)",
+    )
+    .bind(thread_id)
+    .bind(generation)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
 /// `active` threads to pause: no turn, nothing waiting, no restore
 /// pending, and idle or woken to write a capsule.
 /// `state, generation, restore_n, restore_fallback_n, capsule_n`.
 type RestoreRow = (String, i64, Option<i64>, Option<i64>, Option<i64>);
+
+/// `state, generation, restore_n, capsule_n, capsule_stale`.
+type RestoreDoneRow = (String, i64, Option<i64>, Option<i64>, bool);
 
 const PAUSE_DUE: &str = "t.state = 'active' AND t.open_turn_id IS NULL
       AND t.last_input_seq <= t.delivered_input_seq AND t.restore_n IS NULL";
@@ -333,18 +380,30 @@ impl Store {
         };
         let mut tx = self.pool.begin().await?;
         lock_user(&mut tx, user_id).await?;
-        let row: Option<(String, i64)> =
-            sqlx::query_as("SELECT state, generation FROM threads WHERE id = $1 FOR UPDATE")
-                .bind(thread_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some((state, generation)) = row else {
+        let row: Option<(String, i64, bool)> = sqlx::query_as(
+            "SELECT state, generation, COALESCE(resume_retry_at > now(), false) FROM threads
+             WHERE id = $1 FOR UPDATE",
+        )
+        .bind(thread_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((state, generation, resume_later)) = row else {
             return Ok(WakeBegin::NotNow);
         };
         let mut committed = Committed::none();
         let from = match ThreadState::from(state.as_str()) {
             ThreadState::Cold => "cold",
+            // A failed resume is tried again only after its delay.
+            ThreadState::Warm if resume_later => return Ok(WakeBegin::NotNow),
             ThreadState::Warm => "warm",
+            // A machine kept when its resumes failed is resumed again.
+            ThreadState::Failed if paused_machine(&mut tx, thread_id, generation).await? => {
+                sqlx::query("UPDATE threads SET resume_failures = 0, resume_retry_at = NULL WHERE id = $1")
+                    .bind(thread_id)
+                    .execute(&mut *tx)
+                    .await?;
+                "failed"
+            }
             ThreadState::Failed => {
                 cas_state(
                     &mut tx,
@@ -382,7 +441,7 @@ impl Store {
             .bind(thread_id)
             .execute(&mut *tx)
             .await?;
-        if from == "warm" {
+        if from == "warm" || from == "failed" {
             // The paused machine of this generation, if the row says it is
             // still there; otherwise restore into a new one.
             let paused: Option<(Uuid, String)> = sqlx::query_as(
@@ -443,17 +502,26 @@ impl Store {
     /// Re-drive a thread whose daemon is lost: from one of `from` into
     /// `waking` with a new generation that restores the latest capsule
     /// (data-model.md, Rules). The thread was already counted as awake, so
-    /// no slot is taken. `None` when it was not in `from`.
+    /// no slot is taken. `None` when it was not in `from` or no longer at
+    /// `generation`, the one the caller saw lost.
     pub async fn redrive_lost(
         &self,
         thread_id: Uuid,
+        generation: i64,
         from: &[&str],
         detail: String,
         deadline: Duration,
-        provider: &str,
-        size: &str,
+        (provider, size): (&str, &str),
     ) -> StoreResult<Option<WakeStep>> {
         let mut tx = self.pool.begin().await?;
+        let current: Option<i64> =
+            sqlx::query_scalar("SELECT generation FROM threads WHERE id = $1 FOR UPDATE")
+                .bind(thread_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if current != Some(generation) {
+            return Ok(None);
+        }
         let mut committed = Committed::none();
         let waking = Move::new(from, ThreadState::Waking, ThreadStateReason::Error)
             .deadline(deadline)
@@ -461,10 +529,6 @@ impl Store {
         if !cas_state(&mut tx, thread_id, &waking, &mut committed).await? {
             return Ok(None);
         }
-        let generation: i64 = sqlx::query_scalar("SELECT generation FROM threads WHERE id = $1")
-            .bind(thread_id)
-            .fetch_one(&mut *tx)
-            .await?;
         let Some(mut step) =
             new_generation(&mut tx, thread_id, generation, deadline, (provider, size), None).await?
         else {
@@ -541,6 +605,88 @@ impl Store {
         .await
     }
 
+    /// The resume of the paused machine at `generation`, which holds work no
+    /// capsule has, failed (not `NotFound`): back to `warm` with the next
+    /// resume put off by `backoff`, doubled for each earlier failure, or
+    /// [`ResumeRetry::Exhausted`] once `max` resumes have failed. `None`
+    /// when the thread is no longer `waking` at `generation`.
+    pub async fn resume_failed(
+        &self,
+        thread_id: Uuid,
+        generation: i64,
+        max: i32,
+        backoff: Duration,
+        detail: String,
+    ) -> StoreResult<Option<ResumeRetry>> {
+        let mut tx = self.pool.begin().await?;
+        let row: Option<(String, i64, i32)> =
+            sqlx::query_as("SELECT state, generation, resume_failures FROM threads WHERE id = $1 FOR UPDATE")
+                .bind(thread_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((state, at, failures)) = row else {
+            return Ok(None);
+        };
+        if state != "waking" || at != generation {
+            return Ok(None);
+        }
+        if failures + 1 >= max {
+            return Ok(Some(ResumeRetry::Exhausted));
+        }
+        let mut committed = Committed::none();
+        let warm = Move::new(&["waking"], ThreadState::Warm, ThreadStateReason::Error).detail(detail);
+        cas_state(&mut tx, thread_id, &warm, &mut committed).await?;
+        sqlx::query(
+            "UPDATE threads SET resume_failures = resume_failures + 1,
+               resume_retry_at = now() + make_interval(secs => $2 * power(2, LEAST(resume_failures, 20)))
+             WHERE id = $1",
+        )
+        .bind(thread_id)
+        .bind(secs(backoff))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(ResumeRetry::Later(Box::new(committed))))
+    }
+
+    /// `waking` at `generation` → `failed` without bumping the generation
+    /// or touching the paused machine, which holds work no capsule has: the
+    /// sweep leaves it, and a later wake resumes it. A `notice` says so.
+    pub async fn fail_keeping_machine(
+        &self,
+        thread_id: Uuid,
+        generation: i64,
+        detail: String,
+    ) -> StoreResult<Option<Committed>> {
+        let mut tx = self.pool.begin().await?;
+        let at: Option<i64> = sqlx::query_scalar(
+            "SELECT generation FROM threads WHERE id = $1 AND state = 'waking' FOR UPDATE",
+        )
+        .bind(thread_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if at != Some(generation) {
+            return Ok(None);
+        }
+        let mut committed = Committed::none();
+        let failed = Move::new(&["waking"], ThreadState::Failed, ThreadStateReason::Error).detail(detail);
+        cas_state(&mut tx, thread_id, &failed, &mut committed).await?;
+        let notice = NewEvent::control(
+            None,
+            &EventData::Notice(Notice {
+                level: NoticeLevel::Error,
+                code: ErrorCode::Unavailable,
+                message:
+                    "The thread's machine could not be resumed. It is kept, with the work not yet saved; \
+                          a new message tries again."
+                        .to_owned(),
+            }),
+        )?;
+        append_into(&mut tx, thread_id, &notice, &mut committed).await?;
+        tx.commit().await?;
+        Ok(Some(committed))
+    }
+
     /// Move to `failed` from any of `from`, bumping the generation so no
     /// token of the old sandboxes is accepted again. The caller destroys
     /// the sandboxes.
@@ -601,7 +747,7 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         let sql = format!(
             "SELECT t.id FROM threads t
-             WHERE t.id = $1 AND t.state = 'warm' AND NOT t.capsule_stale
+             WHERE t.id = $1 AND t.state = 'warm' AND NOT t.capsule_stale AND NOT {HELD_INCOMPLETE}
                AND t.state_since < now() - make_interval(secs => {WARM_SECS})
              FOR UPDATE"
         );
@@ -646,25 +792,86 @@ impl Store {
         )
     }
 
-    /// Set `capsule_stale`: a pause went ahead without a fresh capsule, or
-    /// the latest capsule did not verify. Not part of the client's `Thread`.
-    pub async fn set_capsule_stale(&self, thread_id: Uuid) -> StoreResult<()> {
-        sqlx::query("UPDATE threads SET capsule_stale = true WHERE id = $1")
+    /// A capsule attempt failed: a pause went ahead without a fresh
+    /// capsule, or the latest capsule did not verify. Set `capsule_stale`,
+    /// count the failure, and put the next attempt off by the user's
+    /// `idle_to_warm_secs` doubled for each earlier failure, up to a day.
+    /// The first failure since the last committed capsule posts a `notice`
+    /// (`capsule_failing`). `capsule_stale` is not part of the client's
+    /// `Thread`.
+    pub async fn capsule_failed(&self, thread_id: Uuid) -> StoreResult<Committed> {
+        let mut tx = self.pool.begin().await?;
+        let sql = format!(
+            "UPDATE threads t SET capsule_stale = true, capsule_failures = capsule_failures + 1,
+               capsule_retry_at = now() + make_interval(secs => LEAST($2::float8,
+                 {IDLE_SECS} * power(2, LEAST(capsule_failures, 30))))
+             WHERE id = $1 RETURNING capsule_failures"
+        );
+        let failures: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(thread_id)
-            .execute(&self.pool)
+            .bind(CAPSULE_RETRY_MAX_SECS as f64)
+            .fetch_optional(&mut *tx)
             .await?;
-        Ok(())
+        let mut committed = Committed::none();
+        if failures == Some(1) {
+            let notice = NewEvent::control(
+                None,
+                &EventData::Notice(Notice {
+                    level: NoticeLevel::Warning,
+                    code: ErrorCode::from(CAPSULE_FAILING),
+                    message: "The thread's work could not be saved. Its machine is kept, and saving is \
+                              tried again later."
+                        .to_owned(),
+                }),
+            )?;
+            append_into(&mut tx, thread_id, &notice, &mut committed).await?;
+        }
+        tx.commit().await?;
+        Ok(committed)
     }
 
-    /// Clear `capsule_stale` when capsule `n` is still the latest: the
-    /// daemon said nothing changed since it.
-    pub async fn clear_capsule_stale(&self, thread_id: Uuid, n: i64) -> StoreResult<()> {
-        sqlx::query("UPDATE threads SET capsule_stale = false WHERE id = $1 AND capsule_n = $2")
-            .bind(thread_id)
-            .bind(n)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+    /// Verification found capsule `n` incomplete (`paths` not captured):
+    /// hold the thread from archiving until a later capsule, and post a
+    /// `notice` (`capsule_incomplete`) the first time for `n`. Nothing when
+    /// `n` is no longer the latest.
+    pub async fn capsule_incomplete(
+        &self,
+        thread_id: Uuid,
+        n: i64,
+        paths: &[String],
+    ) -> StoreResult<Committed> {
+        let mut tx = self.pool.begin().await?;
+        let marked = sqlx::query(
+            "UPDATE threads SET capsule_incomplete_n = $2
+             WHERE id = $1 AND capsule_n = $2 AND capsule_incomplete_n IS DISTINCT FROM $2",
+        )
+        .bind(thread_id)
+        .bind(n)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let mut committed = Committed::none();
+        if marked == 1 {
+            const NAMED: usize = 3;
+            let mut named = paths.iter().take(NAMED).cloned().collect::<Vec<_>>().join(", ");
+            if paths.len() > NAMED {
+                named.push_str(&format!(" and {} more", paths.len() - NAMED));
+            }
+            let notice = NewEvent::control(
+                None,
+                &EventData::Notice(Notice {
+                    level: NoticeLevel::Warning,
+                    code: ErrorCode::from(CAPSULE_INCOMPLETE),
+                    message: format!(
+                        "The thread's latest capsule could not carry {named}. Its machine is kept until a \
+                         complete capsule is saved."
+                    ),
+                }),
+            )?;
+            append_into(&mut tx, thread_id, &notice, &mut committed).await?;
+        }
+        tx.commit().await?;
+        Ok(committed)
     }
 
     /// Take the re-drive of a thread in `state` past its deadline: the
@@ -693,8 +900,9 @@ impl Store {
     /// The daemon restored its capsule: clear the pending restore and
     /// `capsule_stale`, mirror the input mark, append `thread.restored`, and
     /// a `notice` (`restored_older_capsule`) when the restored capsule is
-    /// older than the thread's latest work. `None` when no restore is
-    /// pending for `generation`.
+    /// older than the thread's latest work. The same result again, once
+    /// recorded for `generation`, changes nothing. `None` when `generation`
+    /// is not waking with that restore pending or done.
     pub async fn restore_done(
         &self,
         thread_id: Uuid,
@@ -702,16 +910,36 @@ impl Store {
         done: &RestoreDone,
     ) -> StoreResult<Option<Committed>> {
         let mut tx = self.pool.begin().await?;
-        let row: Option<(i64, Option<i64>, Option<i64>, bool)> = sqlx::query_as(
-            "SELECT generation, restore_n, capsule_n, capsule_stale FROM threads WHERE id = $1 FOR UPDATE",
+        let row: Option<RestoreDoneRow> = sqlx::query_as(
+            "SELECT state, generation, restore_n, capsule_n, capsule_stale FROM threads
+             WHERE id = $1 FOR UPDATE",
         )
         .bind(thread_id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((at, Some(restore_n), latest, stale)) = row else {
+        let Some((state, at, pending, latest, stale)) = row else {
             return Ok(None);
         };
         if at != generation {
+            return Ok(None);
+        }
+        let Some(restore_n) = pending else {
+            // Restored already at this generation: the only way a pending
+            // restore clears without a new generation or leaving the
+            // running states.
+            if !matches!(state.as_str(), "waking" | "active" | "pausing") {
+                return Ok(None);
+            }
+            let last: Option<i64> = sqlx::query_scalar(
+                "SELECT (data->>'capsule_n')::bigint FROM events
+                 WHERE thread_id = $1 AND type = 'thread.restored' ORDER BY seq DESC LIMIT 1",
+            )
+            .bind(thread_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            return Ok((last == Some(done.capsule_n)).then(Committed::none));
+        };
+        if state != "waking" || done.capsule_n != restore_n {
             return Ok(None);
         }
         let at_seq: i64 = sqlx::query_scalar("SELECT at_seq FROM capsules WHERE thread_id = $1 AND n = $2")
@@ -722,7 +950,7 @@ impl Store {
             .unwrap_or(0);
         sqlx::query(
             "UPDATE threads SET restore_n = NULL, restore_fallback_n = NULL, capsule_stale = false,
-               delivered_input_seq = $2
+               capsule_failures = 0, capsule_retry_at = NULL, delivered_input_seq = $2
              WHERE id = $1",
         )
         .bind(thread_id)
@@ -841,10 +1069,10 @@ impl Store {
                       t.state IN ('waking', 'active', 'pausing', 'archiving', 'deleting')
                    OR (t.state IN ('warm', 'cold') AND t.last_input_seq > t.delivered_input_seq)
                    OR ({FAILED_WAKES})
-                   OR (t.state = 'warm' AND t.state_since < now() - make_interval(secs => {WARM_SECS}))),
+                   OR (t.state = 'warm' AND {WARM_DUE} AND {WARM_DUE_AT} < now())),
                     count(*) FILTER (WHERE
                       t.state IN ('waking', 'active', 'pausing', 'archiving', 'deleting')),
-                    min(t.state_since + make_interval(secs => {WARM_SECS})) FILTER (WHERE t.state = 'warm')
+                    min({WARM_DUE_AT}) FILTER (WHERE t.state = 'warm' AND {WARM_DUE})
              FROM threads t
              WHERE t.state <> 'cold' OR t.last_input_seq > t.delivered_input_seq"
         );
@@ -869,11 +1097,12 @@ impl Store {
             .await?)
     }
 
-    /// `warm` threads older than the user's `warm_to_cold_secs`.
+    /// `warm` threads older than the user's `warm_to_cold_secs` (and, when
+    /// stale, past `capsule_retry_at`).
     pub async fn aged_warm(&self) -> StoreResult<Vec<ThreadRow>> {
         let sql = format!(
             "SELECT {THREAD_COLS} FROM threads t
-             WHERE t.state = 'warm' AND t.state_since < now() - make_interval(secs => {WARM_SECS})"
+             WHERE t.state = 'warm' AND {WARM_DUE} AND {WARM_DUE_AT} < now()"
         );
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .fetch_all(&self.pool)

@@ -19,7 +19,7 @@ use nanode_proto::common::{ApprovalKind, ArtifactKind, ErrorInfo, ThreadState, i
 use nanode_proto::daemon::{
     Abort, ApprovalRequestResult, ApprovalResolution, ArtifactLinkResult, ControlRequest, ControlToDaemon,
     DaemonCall, DaemonConfig, DaemonEvent, DaemonRequest, DaemonToControl, EventAck, HarnessStatus, Hello,
-    Input, InputKind, PrOpenResult, Response, RestoreDone, StartKind, Status, Tokens, Welcome, close,
+    Input, InputKind, PrOpenResult, Response, RestoreDone, Status, Tokens, Welcome, close,
 };
 use nanode_proto::events::{DaemonEventVerdict, check_daemon_event};
 use nanode_proto::events::{PushDefaultBranchDetails, TriggerReceived, TriggerSource};
@@ -158,9 +158,10 @@ async fn admit(core: &Core, token: Option<Secret>) -> Result<(Claims, ThreadRow)
     }
     match claims.kind {
         TokenKind::Boot => {
+            // Spent by the welcome, once the restore plan is in hand.
             if !core
                 .store
-                .use_boot_token(thread.id, claims.generation, claims.jti)
+                .boot_token_unused(thread.id, claims.generation, claims.jti)
                 .await?
             {
                 return Err(Close(close::UNAUTHORIZED, "boot token used"));
@@ -175,15 +176,17 @@ async fn admit(core: &Core, token: Option<Secret>) -> Result<(Claims, ThreadRow)
             SessionCheck::Revoked => {
                 // Two machines hold the thread's credentials.
                 tracing::warn!(thread_id = %thread.id, "revoked session token presented");
-                core.store.bump_generation(thread.id, claims.generation).await?;
+                let bumped = core.store.bump_generation(thread.id, claims.generation).await?;
                 core.hub.close_daemon(thread.id, close::STALE_GENERATION);
-                let c = core.clone();
-                let id = thread.id;
-                tokio::spawn(async move {
-                    if let Err(e) = c.daemon_lost(id).await {
-                        tracing::warn!(thread_id = %id, error = %e, "re-drive after a revoked token failed");
-                    }
-                });
+                if bumped {
+                    let c = core.clone();
+                    let (id, generation) = (thread.id, claims.generation + 1);
+                    tokio::spawn(async move {
+                        if let Err(e) = c.daemon_lost(id, generation).await {
+                            tracing::warn!(thread_id = %id, error = %e, "re-drive after a revoked token failed");
+                        }
+                    });
+                }
                 return Err(Close(close::STALE_GENERATION, "token revoked"));
             }
         },
@@ -219,6 +222,7 @@ async fn run(core: Core, mut socket: WebSocket, token: Option<Secret>) {
         thread_id: thread.id,
         user_id: thread.user_id,
         generation: claims.generation,
+        boot_jti: (claims.kind == TokenKind::Boot).then_some(claims.jti),
         boot_id: hello.boot_id,
         acked: 0,
         last_input_sent: hello.last_input_seq,
@@ -229,6 +233,7 @@ async fn run(core: Core, mut socket: WebSocket, token: Option<Secret>) {
             core.tunables.request_rate,
             core.tunables.rate_window,
         ))),
+        capsule_gate: Arc::new(tokio::sync::Mutex::new(())),
         delta_bytes: Bucket::new(core.tunables.delta_byte_rate, core.tunables.rate_window),
         last_seen_write: None,
         last_activity: None,
@@ -282,6 +287,8 @@ struct Session {
     thread_id: Uuid,
     user_id: Uuid,
     generation: i64,
+    /// The boot token this connection came with, spent by the welcome.
+    boot_jti: Option<Uuid>,
     boot_id: Uuid,
     /// The highest `n` taken for `boot_id`.
     acked: i64,
@@ -293,6 +300,8 @@ struct Session {
     welcome_abort: bool,
     events: Bucket,
     requests: Arc<Mutex<Bucket>>,
+    /// One capsule request at a time on this connection.
+    capsule_gate: Arc<tokio::sync::Mutex<()>>,
     delta_bytes: Bucket,
     last_seen_write: Option<Instant>,
     last_activity: Option<chrono::DateTime<Utc>>,
@@ -454,7 +463,12 @@ impl Session {
         if thread.generation != self.generation || !thread.state().admits_daemon() {
             return Err(Close(close::STALE_GENERATION, "stale generation"));
         }
-        let restore = self.restore_for(&thread, hello).await?;
+        let restore = self.restore_for(&thread).await?;
+        if let Some(jti) = self.boot_jti.take()
+            && !core.store.use_boot_token(thread_id, self.generation, jti).await?
+        {
+            return Err(Close(close::UNAUTHORIZED, "boot token used"));
+        }
         self.hold = self.restoring || thread.state() == ThreadState::Pausing;
         self.acked = thread.acked_event_n;
         let closed_turn_id = match hello.turn_id {
@@ -506,7 +520,7 @@ impl Session {
             config: DaemonConfig {
                 model: thread.model.clone(),
                 repo: thread.repo(),
-                limits: Map::new(),
+                limits: self.limits(),
                 git_user: core.tunables.git_user.clone(),
                 git_proxy_url: core.config.git_proxy_url(),
             },
@@ -514,25 +528,33 @@ impl Session {
         })
     }
 
+    /// `welcome.config.limits`: the caps the control plane enforces
+    /// (daemon-protocol.md, `welcome`).
+    fn limits(&self) -> Map<String, Value> {
+        let caps = &self.core.tunables.capsule;
+        let mut limits = Map::new();
+        limits.insert("capsule_blob_cap".to_owned(), caps.blob_max_bytes.into());
+        limits.insert("capsule_total_cap".to_owned(), caps.capsule_max_bytes.into());
+        limits
+    }
+
     /// The capsule to restore, when the thread is `waking` with a restore
-    /// pending. A daemon process reconnecting in the middle of it
-    /// (`start: resumed`) carries on with the restore it has; a fresh or
-    /// restarted one gets the plan.
+    /// pending. Every welcome on that generation carries it, whatever the
+    /// hello's `start`: a daemon that reconnects in the middle of the
+    /// restore, or after finishing it while the link was down, answers from
+    /// the restore it has (daemon-protocol.md, `welcome`).
     async fn restore_for(
         &mut self,
         thread: &ThreadRow,
-        hello: &Hello,
     ) -> Result<Option<nanode_proto::daemon::Restore>, Close> {
         let Some(n) = thread.restore_n.filter(|_| thread.state() == ThreadState::Waking) else {
             return Ok(None);
         };
         self.restoring = true;
-        if hello.start == StartKind::Resumed {
-            return Ok(None);
-        }
         let ct = CapsuleThread {
             thread_id: self.thread_id,
             user_id: self.user_id,
+            generation: self.generation,
         };
         match self.core.capsules.restore_plan(ct, Some(n)).await {
             Ok(plan) => {
@@ -559,14 +581,21 @@ impl Session {
     }
 
     /// Send every input above what this connection sent (the daemon's mark
-    /// to begin with).
+    /// to begin with), except those the log already gave an outcome: after
+    /// a restore the mark can be below inputs a lost machine settled.
     async fn send_inputs(&mut self, sink: &mut Sink) -> Result<(), Close> {
-        for event in self
+        let events = self
             .core
             .store
             .inputs_after(self.thread_id, self.last_input_sent)
-            .await?
-        {
+            .await?;
+        let seqs: Vec<i64> = events.iter().map(|e| e.seq).collect();
+        let settled = self.core.store.inputs_settled(self.thread_id, &seqs).await?;
+        for event in events {
+            if settled.contains(&event.seq) {
+                self.last_input_sent = self.last_input_sent.max(event.seq);
+                continue;
+            }
             self.send_input(sink, &event).await?;
         }
         Ok(())
@@ -957,6 +986,8 @@ impl Session {
             core: self.core.clone(),
             thread_id: self.thread_id,
             user_id: self.user_id,
+            generation: self.generation,
+            capsule_gate: self.capsule_gate.clone(),
         };
         tokio::spawn(async move {
             let id = req.id;
@@ -1038,6 +1069,11 @@ struct RequestCtx {
     core: Core,
     thread_id: Uuid,
     user_id: Uuid,
+    /// The connection's generation.
+    generation: i64,
+    /// Held by the connection's capsule request in progress: a second
+    /// waits for it (one storage-bound request per daemon at a time).
+    capsule_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 fn stored_to_response(id: u64, stored: StoredResponse) -> Response {
@@ -1079,7 +1115,12 @@ impl RequestCtx {
         let guard = key_lock(self.thread_id, &req.key);
         guard.acquire().await;
         match self.core.store.stored_request(self.thread_id, &req.key).await {
-            Ok(Some(stored)) => return stored_to_response(id, stored),
+            Ok(Some(stored)) => {
+                return match &req.call {
+                    DaemonCall::CapsuleBegin(b) => self.begin_again(id, b, stored),
+                    _ => stored_to_response(id, stored),
+                };
+            }
             Ok(None) => {}
             Err(e) => {
                 tracing::warn!(error = %e, "reading a stored request failed");
@@ -1334,6 +1375,7 @@ impl RequestCtx {
         CapsuleThread {
             thread_id: self.thread_id,
             user_id: self.user_id,
+            generation: self.generation,
         }
     }
 
@@ -1377,9 +1419,63 @@ impl RequestCtx {
         b: nanode_proto::daemon::CapsuleBegin,
     ) -> StoreResult<StoredResponse> {
         const METHOD: &str = "capsule.begin";
+        let _one_at_a_time = self.capsule_gate.lock().await;
         match self.core.capsules.begin(self.capsule_thread(), b).await {
-            Ok(result) => self.store_ok(key, METHOD, &result).await,
+            Ok(result) => {
+                // An upload URL is a credential: the stored answer keeps
+                // the digests, and a resend is signed afresh.
+                let digests: Vec<Value> = result
+                    .missing
+                    .iter()
+                    .map(|m| serde_json::json!({ "sha256": m.sha256 }))
+                    .collect();
+                self.store_ok(key, METHOD, &serde_json::json!({ "missing": digests }))
+                    .await?;
+                let result = serde_json::to_value(&result).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+                Ok(StoredResponse::Ok { result: Some(result) })
+            }
             Err(e) => self.capsule_failure(key, METHOD, e).await,
+        }
+    }
+
+    /// The answer to a repeated `capsule.begin`: fresh upload URLs for the
+    /// digests the stored answer names, at the sizes the request names.
+    fn begin_again(
+        &self,
+        id: u64,
+        b: &nanode_proto::daemon::CapsuleBegin,
+        stored: StoredResponse,
+    ) -> Response {
+        let StoredResponse::Ok { result: Some(result) } = &stored else {
+            return stored_to_response(id, stored);
+        };
+        let digests = result["missing"].as_array().cloned().unwrap_or_default();
+        let mut blobs = Vec::with_capacity(digests.len());
+        for d in &digests {
+            let Some(blob) = b
+                .blobs
+                .iter()
+                .find(|x| Some(x.sha256.as_str()) == d["sha256"].as_str())
+            else {
+                return Response::failure(
+                    id,
+                    ErrorInfo::new(ErrorCode::InvalidRequest, "A resend must repeat the request."),
+                );
+            };
+            blobs.push(blob.clone());
+        }
+        match self.core.capsules.sign_uploads(self.capsule_thread(), &blobs) {
+            Ok(missing) => match serde_json::to_value(nanode_proto::daemon::CapsuleBeginResult { missing }) {
+                Ok(result) => stored_to_response(id, StoredResponse::Ok { result: Some(result) }),
+                Err(_) => internal(id),
+            },
+            Err(e) => Response::failure(
+                id,
+                ErrorInfo::new(
+                    ErrorCode::from(e.code()),
+                    "Capsule storage is unavailable; try again later.",
+                ),
+            ),
         }
     }
 
@@ -1389,6 +1485,7 @@ impl RequestCtx {
         c: nanode_proto::daemon::CapsuleCommit,
     ) -> StoreResult<StoredResponse> {
         const METHOD: &str = "capsule.commit";
+        let _one_at_a_time = self.capsule_gate.lock().await;
         match crate::capsule::commit_and_publish(&self.core, self.capsule_thread(), c).await {
             Ok(result) => self.store_ok(key, METHOD, &result).await,
             Err(e) => self.capsule_failure(key, METHOD, e).await,

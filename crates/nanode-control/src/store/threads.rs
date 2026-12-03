@@ -317,7 +317,7 @@ impl Store {
 
     /// Move `last_daemon_output_at` (activity for the turn limits).
     pub async fn touch_daemon_output(&self, thread_id: Uuid) -> StoreResult<()> {
-        sqlx::query("UPDATE threads SET last_daemon_output_at = now(), last_used_at = now() WHERE id = $1")
+        sqlx::query("UPDATE threads SET last_daemon_output_at = now() WHERE id = $1")
             .bind(thread_id)
             .execute(&self.pool)
             .await?;
