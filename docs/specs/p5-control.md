@@ -70,3 +70,35 @@ and stops answering after expiry and after revocation.
   daemon sends.
 - Proxy desktop pixels through the control plane, or put a storage path or
   a signed URL in an event or a stored row.
+
+## After the reviews
+
+What the reviews changed in this spec
+([decisions](../reports/phase-5/fix-decisions.md)); the contracts
+([daemon-protocol.md](../contracts/daemon-protocol.md), "Stored
+artifacts"; [client-protocol.md](../contracts/client-protocol.md), "Live
+view", "Control" and "Artifacts") are the law.
+
+- Item 1: the media types a kind may have are a fixed list, signed into
+  the upload and the download; downloads are attachments. An upload URL
+  never outlives its row's pending window. A storage fault answers
+  `internal`.
+- Item 3: the storage meter is counted again after bytes expire through a
+  table of recounts owed (`storage_recounts`), so a failed recount is not
+  lost; a thread being deleted is skipped.
+- Item 4: the URL is built under the bridge's secret path
+  (`desktop.start`'s `web_path`). Two live views per thread, six requests
+  a minute per user. A web port below 1024 or one the provider reserves
+  is refused. A desktop that stops while its view is being made has the
+  view revoked. Exposing and remembering happen in a task the request's
+  timeout cannot cancel.
+- Item 5: the user can be given control only while the thread has an open
+  live view, and control goes back to the agent when the last one ends.
+  The control plane never sends `desktop.stop`: the desktop stops with
+  the machine's pause.
+- Item 6: the local provider also starts each daemon in a session of its
+  own, so that pause and destroy reach the desktop, the browser and the
+  recorder.
+- A control-plane restart forgets its live views: their URLs end at their
+  own expiry (15 minutes), and control is not handed back until the
+  desktop stops. A known gap.
