@@ -1,0 +1,1 @@
+{ "t": "req", "id": 9, "method": "term.resize", "params": { "number": 3, "cols": 100, "rows": 40 } }

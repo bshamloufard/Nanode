@@ -1,0 +1,1 @@
+{ "error": { "code": "thread_not_active", "message": "The thread is warm; send a message to wake it." } }

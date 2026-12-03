@@ -1,0 +1,7 @@
+{
+  "thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01",
+  "seq": 120,
+  "ts": "2026-12-03T01:10:00.000Z",
+  "type": "notice",
+  "data": { "level": "error", "code": "extension_error", "message": "nanode extension: daemon socket closed while calling open_pull_request." }
+}

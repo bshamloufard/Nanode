@@ -1,0 +1,22 @@
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "nanode": {
+      "name": "Nanode proxy",
+      "baseUrl": "http://127.0.0.1:8787",
+      "api": "anthropic-messages",
+      "apiKey": "$NANODE_PROXY_TOKEN",
+      "models": [
+        {
+          "id": "claude-sonnet-4-5",
+          "name": "Claude Sonnet 4.5 (via Nanode)",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "contextWindow": 200000,
+          "maxTokens": 32000,
+          "cost": { "input": 3, "output": 15, "cacheRead": 0.3, "cacheWrite": 3.75 }
+        }
+      ]
+    }
+  }
+}

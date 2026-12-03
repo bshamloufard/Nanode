@@ -1,0 +1,610 @@
+//! Tests of the local provider alone, with a stand-in daemon (a shell script
+//! that holds the daemon's lock with `flock(1)` and appends to a counter
+//! file). The real daemon runs against this provider in
+//! `crates/nanode-daemon/tests/provider_check_local.rs`.
+
+use std::os::unix::fs::PermissionsExt;
+
+use uuid::Uuid;
+
+use super::*;
+use crate::types::{sandbox_key, standard_labels};
+
+/// Generous: the machine running the tests may be busy.
+const DEADLINE: Duration = Duration::from_secs(30);
+
+const STAND_IN: &str = r#"#!/bin/sh
+# Stand-in daemon for the local provider's tests. Holds the daemon's
+# single-instance lock like nanoded does, and counts while it runs.
+mkdir -p "$NANODE_HOME/run"
+exec flock -n "$NANODE_HOME/run/nanoded.lock" sh -c 'while :; do echo x >> "$HOME/counter"; sleep 0.02; done'
+"#;
+
+/// A provider over a temporary root. Dropping it kills every process group
+/// it made, even when the test failed, and removes the directory.
+struct Fixture {
+    provider: LocalProvider,
+    _tmp: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self::with(|_| {})
+    }
+
+    fn with(configure: impl FnOnce(&mut LocalConfig)) -> Self {
+        let tmp = tempfile::tempdir().expect("temporary directory");
+        let stand_in = tmp.path().join("stand-in-daemon");
+        std::fs::write(&stand_in, STAND_IN).expect("write the stand-in daemon");
+        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mut config = LocalConfig::new(tmp.path().join("machines"), stand_in);
+        configure(&mut config);
+        Self {
+            provider: LocalProvider::new(config),
+            _tmp: tmp,
+        }
+    }
+
+    fn root(&self) -> &Path {
+        &self.provider.config.root
+    }
+
+    fn machine_dir(&self, sandbox: &SandboxRef) -> PathBuf {
+        self.root().join(&sandbox.id)
+    }
+
+    fn spec(&self) -> SandboxSpec {
+        let thread = Uuid::new_v4();
+        let key = sandbox_key(thread, 1);
+        SandboxSpec {
+            labels: standard_labels(thread, 1, &key, "test"),
+            key,
+            image: "local".to_owned(),
+            size: SIZE.to_owned(),
+            region: None,
+        }
+    }
+
+    async fn create(&self) -> SandboxRef {
+        self.provider.create(&self.spec()).await.expect("create")
+    }
+
+    fn pgid(&self, sandbox: &SandboxRef) -> i32 {
+        let meta: Meta = serde_json::from_slice(
+            &std::fs::read(self.machine_dir(sandbox).join("meta.json")).expect("meta"),
+        )
+        .expect("meta.json");
+        meta.pgid.expect("a running machine has a process group")
+    }
+
+    fn counter_len(&self, sandbox: &SandboxRef) -> u64 {
+        std::fs::metadata(self.machine_dir(sandbox).join("home/counter"))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+
+    /// Waits until the stand-in daemon's counter grows past `than`.
+    async fn counter_grows(&self, sandbox: &SandboxRef, than: u64) {
+        assert!(
+            wait_until(DEADLINE, || async { self.counter_len(sandbox) > than }).await,
+            "the counter never grew past {than}"
+        );
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let Ok(entries) = std::fs::read_dir(self.root()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(bytes) = std::fs::read(entry.path().join("meta.json")) else {
+                continue;
+            };
+            if let Ok(Meta { pgid: Some(pgid), .. }) = serde_json::from_slice::<Meta>(&bytes)
+                && signallable(pgid)
+            {
+                let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+            }
+        }
+    }
+}
+
+fn boot() -> BootFile {
+    BootFile {
+        control_url: Url::parse("http://127.0.0.1:9/").expect("url"),
+        boot_token: "nanode-dummy-boot-token".to_owned(),
+        thread_id: Uuid::new_v4(),
+    }
+}
+
+fn exec_spec(argv: &[&str]) -> ExecSpec {
+    ExecSpec {
+        argv: argv.iter().map(|s| (*s).to_owned()).collect(),
+        user: None,
+        timeout: DEADLINE,
+    }
+}
+
+/// Processes of the group whose command line mentions `needle`.
+fn members_running(pgid: i32, needle: &str) -> usize {
+    proc_group_members(pgid)
+        .iter()
+        .filter(|(pid, _)| {
+            std::fs::read(format!("/proc/{pid}/cmdline"))
+                .map(|c| String::from_utf8_lossy(&c).contains(needle))
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn concurrent_creates_with_one_key_make_one_machine() {
+    let fx = Fixture::new();
+    let spec = fx.spec();
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let provider = fx.provider.clone();
+        let spec = spec.clone();
+        set.spawn(async move { provider.create(&spec).await });
+    }
+    let refs: Vec<SandboxRef> = set
+        .join_all()
+        .await
+        .into_iter()
+        .map(|r| r.expect("create"))
+        .collect();
+    assert!(refs.iter().all(|r| *r == refs[0]));
+
+    let machines: Vec<String> = std::fs::read_dir(fx.root())
+        .expect("root")
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    assert_eq!(machines, vec![spec.key.clone()]);
+    let staging = std::fs::read_dir(fx.root().join(".creating"))
+        .expect("staging")
+        .count();
+    assert_eq!(staging, 0, "losing creates clean up after themselves");
+
+    assert_eq!(
+        fx.provider.get(&refs[0]).await.expect("get").state,
+        SandboxState::Running
+    );
+    let by_key = BTreeMap::from([(crate::LABEL_KEY.to_owned(), spec.key.clone())]);
+    assert_eq!(fx.provider.list(&by_key).await.expect("list").len(), 1);
+    // Exactly one process group was started.
+    assert_eq!(members_running(fx.pgid(&refs[0]), "2147483647"), 1);
+}
+
+#[tokio::test]
+async fn pause_stops_every_process_and_resume_continues_them() {
+    let fx = Fixture::new();
+    let m = fx.create().await;
+    fx.provider.start_daemon(&m, &boot()).await.expect("start_daemon");
+    fx.counter_grows(&m, 0).await;
+
+    assert_eq!(fx.provider.pause(&m).await.expect("pause"), PauseKind::Memory);
+    assert_eq!(
+        fx.provider.get(&m).await.expect("get").state,
+        SandboxState::Paused
+    );
+    let pgid = fx.pgid(&m);
+    assert!(
+        group_stopped(pgid).await,
+        "pause returns once every process is stopped"
+    );
+    let frozen = fx.counter_len(&m);
+
+    // `exec` never resumes a machine.
+    let err = fx
+        .provider
+        .exec(&m, &exec_spec(&["true"]))
+        .await
+        .expect_err("exec on paused");
+    assert!(matches!(err, ProviderError::Fatal { .. }), "{err:?}");
+    assert_eq!(
+        fx.provider.get(&m).await.expect("get").state,
+        SandboxState::Paused
+    );
+    // Pausing twice is fine.
+    assert_eq!(
+        fx.provider.pause(&m).await.expect("pause again"),
+        PauseKind::Memory
+    );
+    assert_eq!(fx.counter_len(&m), frozen, "nothing ran while paused");
+
+    let outcome = fx.provider.resume(&m, &boot()).await.expect("resume");
+    assert_eq!(outcome, ResumeOutcome::Memory, "the stand-in daemon survived");
+    assert_eq!(
+        fx.provider.get(&m).await.expect("get").state,
+        SandboxState::Running
+    );
+    fx.counter_grows(&m, frozen).await;
+    assert!(
+        fx.machine_dir(&m).join("run/nanode/boot.json").exists(),
+        "a fresh boot file"
+    );
+}
+
+#[tokio::test]
+async fn exec_on_a_paused_machine_fails_and_leaves_it_paused() {
+    let fx = Fixture::new();
+    let m = fx.create().await;
+    fx.provider.pause(&m).await.expect("pause");
+    let err = fx
+        .provider
+        .exec(&m, &exec_spec(&["sh", "-c", "echo ran > ran.txt"]))
+        .await
+        .expect_err("exec on paused");
+    assert!(matches!(err, ProviderError::Fatal { .. }), "{err:?}");
+    assert_eq!(
+        fx.provider.get(&m).await.expect("get").state,
+        SandboxState::Paused
+    );
+    assert!(group_stopped(fx.pgid(&m)).await);
+    assert!(!fx.machine_dir(&m).join("workspace/ran.txt").exists());
+}
+
+#[tokio::test]
+async fn exec_runs_in_the_workspace_with_a_scrubbed_environment() {
+    let fx = Fixture::new();
+    let m = fx.create().await;
+    let dir = fx.machine_dir(&m);
+
+    let out = fx.provider.exec(&m, &exec_spec(&["pwd"])).await.expect("pwd");
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(
+        String::from_utf8_lossy(&out.output).trim(),
+        dir.join("workspace").to_string_lossy()
+    );
+
+    let out = fx.provider.exec(&m, &exec_spec(&["env"])).await.expect("env");
+    let env = String::from_utf8_lossy(&out.output);
+    let mut names: Vec<&str> = env.lines().filter_map(|l| l.split('=').next()).collect();
+    names.sort_unstable();
+    names.retain(|n| *n != "PWD" && *n != "SHLVL" && *n != "_");
+    assert_eq!(names, vec!["HOME", "PATH"]);
+    assert!(env.contains(&format!("HOME={}", dir.join("home").to_string_lossy())));
+
+    let out = fx
+        .provider
+        .exec(&m, &exec_spec(&["sh", "-c", "echo out; echo err >&2; exit 3"]))
+        .await
+        .expect("exit 3");
+    assert_eq!(out.exit_code, 3);
+    let text = String::from_utf8_lossy(&out.output);
+    assert!(text.contains("out") && text.contains("err"), "{text}");
+
+    let out = fx
+        .provider
+        .exec(&m, &exec_spec(&["no-such-program-nanode"]))
+        .await
+        .expect("missing program");
+    assert_eq!(out.exit_code, 127);
+
+    let out = fx
+        .provider
+        .exec(&m, &exec_spec(&["head", "-c", "3000000", "/dev/zero"]))
+        .await
+        .expect("big output");
+    assert_eq!(out.exit_code, 0);
+    assert!(out.truncated);
+    assert_eq!(out.output.len(), EXEC_OUTPUT_CAP);
+
+    let err = fx
+        .provider
+        .exec(&m, &exec_spec(&[]))
+        .await
+        .expect_err("empty argv");
+    assert!(matches!(err, ProviderError::Fatal { .. }));
+}
+
+#[tokio::test]
+async fn exec_kills_the_program_at_its_timeout() {
+    let fx = Fixture::new();
+    let m = fx.create().await;
+    let started = Instant::now();
+    let spec = ExecSpec {
+        argv: vec!["sleep".to_owned(), "600".to_owned()],
+        user: None,
+        timeout: Duration::from_millis(300),
+    };
+    let out = fx.provider.exec(&m, &spec).await.expect("exec");
+    assert_eq!(out.exit_code, EXEC_TIMEOUT_EXIT_CODE);
+    assert!(started.elapsed() < DEADLINE);
+    assert_eq!(members_running(fx.pgid(&m), "600"), 0, "the program was killed");
+}
+
+#[tokio::test]
+async fn exec_returns_while_a_background_child_keeps_its_pipes() {
+    let fx = Fixture::new();
+    let m = fx.create().await;
+    let out = fx
+        .provider
+        .exec(&m, &exec_spec(&["sh", "-c", "sleep 600 & echo started"]))
+        .await
+        .expect("exec");
+    assert_eq!(out.exit_code, 0);
+    assert_eq!(String::from_utf8_lossy(&out.output).trim(), "started");
+    // The background child is in the machine's group, so destroy takes it.
+    assert_eq!(members_running(fx.pgid(&m), "600"), 1);
+}
+
+#[tokio::test]
+async fn start_daemon_twice_runs_one_daemon() {
+    let fx = Fixture::new();
+    let m = fx.create().await;
+    fx.provider.start_daemon(&m, &boot()).await.expect("start_daemon");
+    fx.counter_grows(&m, 0).await;
+    fx.provider
+        .start_daemon(&m, &boot())
+        .await
+        .expect("start_daemon again");
+    // The stand-in became `flock -n <lock> sh -c …`.
+    assert_eq!(members_running(fx.pgid(&m), "nanoded.lock"), 1);
+    let boot_file = fx.machine_dir(&m).join("run/nanode/boot.json");
+    let mode = std::fs::metadata(&boot_file)
+        .expect("boot file")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[tokio::test]
+async fn lose_paused_loses_the_machine() {
+    let fx = Fixture::with(|c| c.lose_paused = true);
+    let m = fx.create().await;
+    fx.provider.start_daemon(&m, &boot()).await.expect("start_daemon");
+    let pgid = fx.pgid(&m);
+    fx.provider.pause(&m).await.expect("pause");
+    assert_eq!(fx.provider.get(&m).await, Err(ProviderError::NotFound));
+    assert_eq!(
+        fx.provider.resume(&m, &boot()).await,
+        Err(ProviderError::NotFound)
+    );
+    assert!(!fx.machine_dir(&m).exists());
+    assert!(!group_alive(pgid).await);
+}
+
+#[tokio::test]
+async fn a_second_provider_over_the_same_root_sees_the_same_machines() {
+    let fx = Fixture::new();
+    let m = fx.create().await;
+    let other = LocalProvider::new(fx.provider.config().clone());
+    assert_eq!(other.get(&m).await.expect("get").state, SandboxState::Running);
+    let all = other.list(&BTreeMap::new()).await.expect("list");
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].sandbox, m);
+
+    other.pause(&m).await.expect("pause through the second value");
+    assert_eq!(
+        fx.provider.get(&m).await.expect("get").state,
+        SandboxState::Paused
+    );
+    fx.provider
+        .resume(&m, &boot())
+        .await
+        .expect("resume through the first");
+    assert_eq!(other.get(&m).await.expect("get").state, SandboxState::Running);
+    other.destroy(&m).await.expect("destroy");
+    assert_eq!(fx.provider.get(&m).await, Err(ProviderError::NotFound));
+}
+
+#[tokio::test]
+async fn destroy_leaves_no_process_behind() {
+    let fx = Fixture::new();
+    let m = fx.create().await;
+    fx.provider.start_daemon(&m, &boot()).await.expect("start_daemon");
+    fx.provider
+        .exec(&m, &exec_spec(&["sh", "-c", "sleep 600 >/dev/null 2>&1 &"]))
+        .await
+        .expect("background process");
+    let pgid = fx.pgid(&m);
+    fx.provider.pause(&m).await.expect("pause");
+    assert!(group_alive(pgid).await);
+
+    fx.provider.destroy(&m).await.expect("destroy");
+    assert!(
+        proc_group_members(pgid).is_empty(),
+        "no process is left in the group"
+    );
+    assert!(!fx.machine_dir(&m).exists());
+    assert_eq!(fx.provider.get(&m).await, Err(ProviderError::NotFound));
+    fx.provider.destroy(&m).await.expect("destroy is idempotent");
+    assert!(fx.provider.list(&BTreeMap::new()).await.expect("list").is_empty());
+}
+
+#[tokio::test]
+async fn force_stop_then_resume_restarts_the_daemon() {
+    let fx = Fixture::new();
+    let m = fx.create().await;
+    fx.provider.start_daemon(&m, &boot()).await.expect("start_daemon");
+    fx.counter_grows(&m, 0).await;
+    let pgid = fx.pgid(&m);
+
+    fx.provider.force_stop(&m).await.expect("force_stop");
+    assert!(!group_alive(pgid).await);
+    assert_eq!(
+        fx.provider.get(&m).await.expect("get").state,
+        SandboxState::Stopped
+    );
+    assert!(fx.provider.exec(&m, &exec_spec(&["true"])).await.is_err());
+    assert!(fx.provider.timers_off(&m).await.expect("timers"));
+
+    let before = fx.counter_len(&m);
+    assert_eq!(
+        fx.provider.resume(&m, &boot()).await.expect("resume"),
+        ResumeOutcome::Restarted
+    );
+    assert_eq!(
+        fx.provider.get(&m).await.expect("get").state,
+        SandboxState::Running
+    );
+    fx.counter_grows(&m, before).await;
+    // A machine that is already running only gets its boot file.
+    assert_eq!(
+        fx.provider.resume(&m, &boot()).await.expect("resume"),
+        ResumeOutcome::Memory
+    );
+}
+
+#[tokio::test]
+async fn a_group_that_dies_by_itself_is_a_stopped_machine() {
+    let fx = Fixture::new();
+    let m = fx.create().await;
+    let pgid = fx.pgid(&m);
+    killpg(Pid::from_raw(pgid), Signal::SIGKILL).expect("kill");
+    assert!(wait_until(DEADLINE, || async { !group_alive(pgid).await }).await);
+    assert_eq!(
+        fx.provider.get(&m).await.expect("get").state,
+        SandboxState::Stopped
+    );
+    // Create with the same key does not hand back a machine that is not
+    // running as if it were (see the next test).
+    let spec = SandboxSpec {
+        key: m.id.clone(),
+        ..fx.spec()
+    };
+    assert!(matches!(
+        fx.provider.create(&spec).await,
+        Err(ProviderError::Fatal { .. })
+    ));
+}
+
+/// `create` returns when the machine is running; a repeated key used to
+/// hand back a paused or stopped machine as if it were.
+#[tokio::test]
+async fn create_with_the_key_of_a_machine_not_running_is_fatal() {
+    let fx = Fixture::new();
+    let spec = fx.spec();
+    let m = fx.provider.create(&spec).await.expect("create");
+    assert_eq!(fx.provider.create(&spec).await.expect("again, running"), m);
+    fx.provider.pause(&m).await.expect("pause");
+    match fx.provider.create(&spec).await {
+        Err(ProviderError::Fatal { message }) => {
+            assert!(
+                message.contains("Paused") && message.contains(&spec.key),
+                "{message}"
+            );
+        }
+        other => panic!("expected Fatal, got {other:?}"),
+    }
+    fx.provider.force_stop(&m).await.expect("force stop");
+    match fx.provider.create(&spec).await {
+        Err(ProviderError::Fatal { message }) => assert!(message.contains("Stopped"), "{message}"),
+        other => panic!("expected Fatal, got {other:?}"),
+    }
+    // Nothing was started by the refused creates.
+    assert_eq!(
+        fx.provider.get(&m).await.expect("get").state,
+        SandboxState::Stopped
+    );
+}
+
+fn rewrite_meta(fx: &Fixture, m: &SandboxRef, edit: impl FnOnce(&mut Meta)) {
+    let path = fx.machine_dir(m).join("meta.json");
+    let mut meta: Meta = serde_json::from_slice(&std::fs::read(&path).expect("meta")).expect("json");
+    edit(&mut meta);
+    std::fs::write(&path, serde_json::to_vec(&meta).expect("encode")).expect("write meta");
+}
+
+/// A remembered group id whose leader is not the process the provider
+/// started (the id was reused) is never trusted or signalled.
+#[tokio::test]
+async fn a_reused_process_group_id_is_never_signalled() {
+    let fx = Fixture::new();
+    let m = fx.create().await;
+    let pgid = fx.pgid(&m);
+    let start = leader_start_time(pgid).await.expect("start time");
+    // Same id, another start time: as if the group died and its id now
+    // belongs to someone else's processes.
+    rewrite_meta(&fx, &m, |meta| {
+        assert_eq!(meta.pgid_start, Some(start), "create records the start time");
+        meta.pgid_start = Some(start + 1);
+    });
+    assert_eq!(
+        fx.provider.get(&m).await.expect("get").state,
+        SandboxState::Stopped
+    );
+    fx.provider.destroy(&m).await.expect("destroy");
+    assert!(group_alive(pgid).await, "the stranger's group was killed");
+    killpg(Pid::from_raw(pgid), Signal::SIGKILL).expect("clean up");
+}
+
+/// Group ids 0, 1, negative and the provider's own are never signalled,
+/// whatever `meta.json` says.
+#[tokio::test]
+async fn init_and_the_providers_own_group_are_never_signalled() {
+    let fx = Fixture::new();
+    let own = nix::unistd::getpgrp().as_raw();
+    let own_start = leader_start_time(own).await;
+    for (pgid, start) in [
+        (1, leader_start_time(1).await),
+        (0, None),
+        (-1, None),
+        (own, own_start),
+    ] {
+        let m = fx.create().await;
+        let real = fx.pgid(&m);
+        rewrite_meta(&fx, &m, |meta| {
+            meta.pgid = Some(pgid);
+            meta.pgid_start = start;
+        });
+        assert_eq!(
+            fx.provider.get(&m).await.expect("get").state,
+            SandboxState::Stopped,
+            "pgid {pgid}"
+        );
+        // Each of these would signal the group if it trusted it.
+        assert_eq!(fx.provider.pause(&m).await, Ok(PauseKind::Disk));
+        fx.provider.force_stop(&m).await.expect("force stop");
+        fx.provider.destroy(&m).await.expect("destroy");
+        assert!(signal_group(pgid, Signal::SIGCONT).is_err(), "pgid {pgid}");
+        killpg(Pid::from_raw(real), Signal::SIGKILL).expect("clean up");
+    }
+}
+
+#[test]
+fn start_times_parse() {
+    let stat = "7 (a) b) S 1 7 7 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 123456 2000000 100";
+    assert_eq!(parse_start_time(stat), Some(123_456));
+    assert_eq!(parse_start_time("7 (x) S 1"), None);
+}
+
+#[tokio::test]
+async fn bad_names_and_foreign_refs_are_refused() {
+    let fx = Fixture::new();
+    let mut spec = fx.spec();
+    spec.key = "../escape".to_owned();
+    assert!(matches!(
+        fx.provider.create(&spec).await,
+        Err(ProviderError::Fatal { .. })
+    ));
+    let foreign = SandboxRef {
+        provider: "daytona".to_owned(),
+        id: "x".to_owned(),
+    };
+    assert!(matches!(
+        fx.provider.get(&foreign).await,
+        Err(ProviderError::Fatal { .. })
+    ));
+    let missing = LocalProvider::sandbox_ref("nanode-missing");
+    assert_eq!(fx.provider.get(&missing).await, Err(ProviderError::NotFound));
+    assert_eq!(
+        fx.provider.resume(&missing, &boot()).await,
+        Err(ProviderError::NotFound)
+    );
+    fx.provider
+        .destroy(&missing)
+        .await
+        .expect("destroying nothing succeeds");
+}
+
+#[test]
+fn stat_lines_parse_with_odd_command_names() {
+    assert_eq!(parse_stat("42 (a) b) T 1 77 77 0"), Some(('T', 77)));
+    assert_eq!(parse_stat("7 (sleep) S 1 7 7 0 -1"), Some(('S', 7)));
+    assert_eq!(parse_stat("garbage"), None);
+}

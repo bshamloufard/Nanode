@@ -1,0 +1,43 @@
+provider check: Local, control plane on 127.0.0.1:33295
+PASS  1 capabilities (0.00s)
+        isolation Process, pause Some(Memory), live view Some(NoVncPage), blocks metadata false, sizes [local], regions [], max run None
+PASS  2 two concurrent creates make one running machine (0.01s)
+        machine nanode-3181469e-1879-436e-a990-b57f5b54f16b-1
+PASS  3 vendor timers read back as off (0.00s)
+PART  4 exec as the default and the agent's user (0.01s): not checked: exec as agent runs as agent (process isolation ignores the user)
+        default user: root
+        as agent: root
+        isolation is Process: no claim of an own kernel to check
+PASS  5 the daemon dials out and says hello; one daemon only (3.25s)
+        hello: boot_id 03a97f88-2a81-4bbf-956f-5cc7f7d9fb06, start fresh
+        the first connection presented the boot token from the boot file
+        no second daemon said hello within 3.00s of the second start_daemon
+        the reconnect presented the session token from the last welcome
+PASS  6 write a file and start a background process (0.01s)
+        background process 12896 running
+PASS  7 pause; exec fails and the machine stays paused (0.03s)
+        pause took 0.02s, kind Memory
+        exec on the paused machine failed with Fatal
+        the check's control plane dropped the daemon's connection while paused
+PASS  8 resume keeps memory; the same daemon reconnects (0.24s)
+        resume took 0.00s, outcome Memory
+        background process 12896 still running
+        hello 0.24s after resume: boot_id 03a97f88-2a81-4bbf-956f-5cc7f7d9fb06, start resumed
+        the same daemon process reconnected (same boot_id)
+PASS  9 stop through the vendor, then resume restarts the daemon (0.03s)
+        resume took 0.00s, outcome Restarted
+        the disk survived the stop
+        hello 0.01s after resume: boot_id 7c53aea1-e16d-48d0-9dc2-c055bd22cc49, start restarted
+        a new daemon process (new boot_id)
+PART 10 desktop port exposed and revoked (0.11s): not checked: revoke_port cuts the URL off (this provider cannot revoke a port URL)
+        the exposed URL answers (200 OK)
+PASS 11 list by label finds the machine (0.00s)
+        1 machine(s) carry all the standard labels
+PASS 12 destroy; the machine is gone everywhere (0.03s)
+        destroying it again succeeds
+PASS 13 times measured (0.00s)
+        create to hello 0.02s; pause 0.02s; resume to hello 0.24s; resume after stop to hello 0.01s
+timings: create to hello 0.02s; pause 0.02s; resume to hello 0.24s; resume after stop to hello 0.01s
+result: PASS with 2 points not checked:
+  step 4: exec as agent runs as agent (process isolation ignores the user)
+  step 10: revoke_port cuts the URL off (this provider cannot revoke a port URL)

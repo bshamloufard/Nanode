@@ -1,0 +1,16 @@
+{
+  "t": "req",
+  "id": 17,
+  "key": "cap-7-begin",
+  "method": "capsule.begin",
+  "params": {
+    "blobs": [
+      { "sha256": "66216110697ee175acfccdd84a624f7f8892fc8d284f355eaeb5ffd88ce9cc88", "bytes": 48211 },
+      { "sha256": "3bacc16c57cb2bb70dcec6087cadc9291fe11a7ffc495884318316e59ebd0929", "bytes": 10422 },
+      { "sha256": "204a348e79e9eca7a57f3e567f04b9f512eb2eb470850b65fb37ced2aadc1794", "bytes": 2048 },
+      { "sha256": "07edcfbe85d5a249ee27df00f7c3fc1564c7779ab18cb341a917ea30a5f6b043", "bytes": 512 },
+      { "sha256": "e31093fb3bd590186d295fda65d990cfd4f430870371cc157e7e47deea9baf90", "bytes": 212 },
+      { "sha256": "81da68c8aec8a49fd53e468dad93cd911b9741f07b9d0aef3c5198266af4e0f1", "bytes": 640 }
+    ]
+  }
+}

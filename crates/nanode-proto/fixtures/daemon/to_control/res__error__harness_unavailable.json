@@ -1,0 +1,1 @@
+{ "t": "res", "id": 36, "ok": false, "error": { "code": "harness_unavailable", "message": "The harness crashed three times in five minutes." } }

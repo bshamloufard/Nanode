@@ -1,0 +1,13 @@
+{
+  "t": "status",
+  "turn_id": "0193a6c4-1a00-7d2e-8b11-3c4d5e6f7a01",
+  "last_input_seq": 97,
+  "last_activity_at": "2026-12-02T22:03:12.488Z",
+  "terminals": [
+    { "terminal_id": "agent", "title": "agent", "owner": "agent", "cols": 120, "rows": 32 },
+    { "terminal_id": "t_2", "title": "bash", "owner": "user", "cols": 80, "rows": 24 }
+  ],
+  "desktop": { "running": true, "control": "agent" },
+  "dirty": true,
+  "harness": "running"
+}

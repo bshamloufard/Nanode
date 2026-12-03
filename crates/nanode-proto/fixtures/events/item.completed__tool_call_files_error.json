@@ -1,0 +1,20 @@
+{
+  "thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01",
+  "seq": 15,
+  "ts": "2026-12-02T22:03:31.400Z",
+  "type": "item.completed",
+  "turn_id": "0193a6c4-1a00-7d2e-8b11-3c4d5e6f7a01",
+  "data": {
+    "item": {
+      "id": "toolu_01Kq3a6",
+      "kind": "tool_call",
+      "title": "src/auth/retries.ts",
+      "tool": "edit",
+      "channel": "files",
+      "input": { "path": "src/auth/retries.ts", "oldText": "let delay", "newText": "const delay" },
+      "status": "error",
+      "output": { "text": "File not found: src/auth/retries.ts", "truncated": false, "total_bytes": 35 },
+      "duration_ms": 1
+    }
+  }
+}

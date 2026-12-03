@@ -1,0 +1,11 @@
+{
+  "t": "res",
+  "id": 17,
+  "ok": true,
+  "result": {
+    "missing": [
+      { "sha256": "3bacc16c57cb2bb70dcec6087cadc9291fe11a7ffc495884318316e59ebd0929", "put_url": "https://storage.example/object/upload/sign/capsules/u/t/blobs/3bacc16c?token=nanode-dummy-upload-token-1" },
+      { "sha256": "204a348e79e9eca7a57f3e567f04b9f512eb2eb470850b65fb37ced2aadc1794", "put_url": "https://storage.example/object/upload/sign/capsules/u/t/blobs/204a348e?token=nanode-dummy-upload-token-2" }
+    ]
+  }
+}

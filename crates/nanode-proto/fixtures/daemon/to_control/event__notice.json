@@ -1,0 +1,7 @@
+{
+  "t": "event",
+  "n": 3,
+  "ts": "2026-12-06T08:31:02.000Z",
+  "type": "notice",
+  "data": { "level": "info", "code": "files_not_restored", "message": "Not restored on purpose: web/.env" }
+}

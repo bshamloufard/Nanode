@@ -1,0 +1,13 @@
+{
+  "thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01",
+  "seq": 61,
+  "ts": "2026-12-02T23:31:12.050Z",
+  "type": "trigger.received",
+  "data": {
+    "trigger_id": "trg_0193a6e0",
+    "source": "recovery",
+    "text": "Your last run was interrupted. Check the workspace before you continue.",
+    "summary": "Last run was interrupted",
+    "ref": {}
+  }
+}
