@@ -744,9 +744,21 @@ async fn reconnect_misses_nothing() {
         "resubscribed after the last applied seq ({after} < {seen_before})"
     );
 
-    // Complete, gap-free and exactly what the database holds.
+    // Complete, gap-free and exactly what the database holds up to the
+    // turn's end, where `run` stops. After it the database may already
+    // hold the capsule the daemon writes once a turn ends; nothing else.
     let events = assert_gap_free(&records, &tid);
-    let stored = sys.stored_events(thread).await;
+    let mut stored = sys.stored_events(thread).await;
+    let end = stored
+        .iter()
+        .position(|e| e.event_type == "turn.completed")
+        .expect("the turn completed");
+    let later: Vec<&str> = stored[end + 1..].iter().map(|e| e.event_type.as_str()).collect();
+    assert!(
+        later.iter().all(|t| *t == "capsule.written"),
+        "after the turn: {later:?}"
+    );
+    stored.truncate(end + 1);
     assert_eq!(events.len(), stored.len(), "{:#?}", types(&events));
     for (got, want) in events.iter().zip(&stored) {
         assert_eq!(got["seq"].as_i64(), Some(want.seq));
@@ -807,7 +819,16 @@ async fn two_clients_see_the_same() {
     let watched = watch.kill().await;
 
     let phone_log = assert_gap_free(&out.records(), &tid);
-    let tablet_log = assert_gap_free(&watched.records(), &tid);
+    let mut tablet_log = assert_gap_free(&watched.records(), &tid);
+    // `run` stops at the turn's end; the tablet, killed after it, may also
+    // have the capsule the daemon writes once a turn ends, and nothing else.
+    let end = position(&tablet_log, "turn.completed", |e| e["type"] == "turn.completed");
+    let later: Vec<&Value> = tablet_log[end + 1..].iter().map(|e| &e["type"]).collect();
+    assert!(
+        later.iter().all(|t| *t == "capsule.written"),
+        "after the turn: {later:?}"
+    );
+    tablet_log.truncate(end + 1);
     assert_eq!(phone_log, tablet_log, "both devices hold the same log");
     assert_eq!(
         phone_log.last().map(|e| e["type"].clone()),
