@@ -37,7 +37,8 @@ with an in-memory implementation of it.
      Bodies over 32 MiB are refused.
    - Forward to `{ANTHROPIC_BASE_URL}/v1/messages` with the real key in
      `x-api-key`, the client's `anthropic-version` (default from
-     configuration) and `anthropic-beta` passed through, and no other
+     configuration) and those `anthropic-beta` values that are on
+     `ANTHROPIC_ALLOWED_BETAS` (others dropped), and no other
      client header: strip `authorization`, cookies, `x-nanode-*`,
      `x-forwarded-*`. Never follow a redirect. The query string is not
      forwarded.

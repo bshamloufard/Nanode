@@ -9,7 +9,8 @@
 //! What crosses the boundary, and nothing else:
 //!
 //! - upstream: the body (changed only by decision 0010's thinking step),
-//!   `anthropic-version`, `anthropic-beta`, the real key, `content-type`.
+//!   `anthropic-version`, the `anthropic-beta` values on
+//!   `ANTHROPIC_ALLOWED_BETAS`, the real key, `content-type`.
 //!   No other client header, and not the query string.
 //! - back: the provider's status, body and headers, less hop-by-hop headers,
 //!   cookies and the headers that name the account.
@@ -370,14 +371,52 @@ fn upstream_request(s: &ModelProxyState, client: &HeaderMap, body: Bytes) -> req
     if let Some(v) = version {
         headers.insert(HeaderName::from_static("anthropic-version"), v);
     }
-    for beta in client.get_all("anthropic-beta") {
-        headers.append(HeaderName::from_static("anthropic-beta"), beta.clone());
+    if let Some(betas) = allowed_betas(client, &s.config.anthropic.allowed_betas) {
+        headers.insert(HeaderName::from_static("anthropic-beta"), betas);
     }
     if let Ok(mut key) = HeaderValue::from_str(s.config.anthropic.api_key.expose()) {
         key.set_sensitive(true);
         headers.insert(HeaderName::from_static("x-api-key"), key);
     }
     s.http.post(url).headers(headers).body(body)
+}
+
+/// The client's `anthropic-beta` values that are on the allowlist, in the
+/// order sent, as one comma-separated header. Others are dropped, not
+/// refused: a beta can turn on server-side features whose cost the meter
+/// does not see.
+fn allowed_betas(client: &HeaderMap, allowed: &[String]) -> Option<HeaderValue> {
+    let mut kept: Vec<&str> = Vec::new();
+    for value in client.get_all("anthropic-beta") {
+        let Ok(value) = value.to_str() else { continue };
+        for beta in value.split(',').map(str::trim) {
+            if allowed.iter().any(|a| a == beta) && !kept.contains(&beta) {
+                kept.push(beta);
+            }
+        }
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    HeaderValue::from_str(&kept.join(",")).ok()
+}
+
+#[cfg(test)]
+mod beta_tests {
+    use super::*;
+
+    #[test]
+    fn only_allowed_betas_pass() {
+        let allowed = ["a-1".to_owned(), "b-2".to_owned()];
+        let mut h = HeaderMap::new();
+        assert_eq!(allowed_betas(&h, &allowed), None);
+        h.append("anthropic-beta", HeaderValue::from_static("x-9"));
+        assert_eq!(allowed_betas(&h, &allowed), None);
+        h.append("anthropic-beta", HeaderValue::from_static("b-2 , x-8,a-1"));
+        h.append("anthropic-beta", HeaderValue::from_static("a-1"));
+        assert_eq!(allowed_betas(&h, &allowed).unwrap(), "b-2,a-1");
+        assert_eq!(allowed_betas(&h, &[]), None);
+    }
 }
 
 /// The provider's headers, less what must not reach the sandbox or does not
