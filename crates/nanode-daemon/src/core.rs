@@ -180,6 +180,7 @@ pub fn start(
         abort_through: None,
         run_abort: None,
         turn: None,
+        closed_turn: None,
         items: Items::default(),
         approvals: Vec::new(),
         approved_pushes: Vec::new(),
@@ -334,6 +335,8 @@ struct Core {
     /// The reason of the abort sent to Pi for the current run.
     run_abort: Option<AbortReason>,
     turn: Option<Turn>,
+    /// The last turn the control plane closed (`welcome.closed_turn_id`).
+    closed_turn: Option<Uuid>,
     items: Items,
 
     approvals: Vec<Approval>,
@@ -442,6 +445,7 @@ impl Core {
         let _ = self.outbox.rebase(welcome.acked_event_n, welcome.closed_turn_id);
         if let Some(turn) = closed.and(self.turn.as_mut()) {
             turn.closed_by_control = true;
+            self.closed_turn = Some(turn.id);
             tracing::info!(turn_id = %turn.id, "the control plane closed the open turn; aborting it");
             self.abort_run(None, CancelReason::TurnClosed);
         }
@@ -558,14 +562,14 @@ impl Core {
 
     // ---- Events --------------------------------------------------------
 
-    fn emit(&mut self, turn_id: Option<Uuid>, data: EventData) {
-        if turn_id.is_some()
-            && self
-                .turn
-                .as_ref()
-                .is_some_and(|t| t.closed_by_control && Some(t.id) == turn_id)
-        {
-            return;
+    fn emit(&mut self, mut turn_id: Option<Uuid>, data: EventData) {
+        if turn_id.is_some() && turn_id == self.closed_turn {
+            // The control plane closed this turn: its events are not sent,
+            // but an input's fate still is, without the turn.
+            if !matches!(data, EventData::InputConsumed(_)) {
+                return;
+            }
+            turn_id = None;
         }
         let mut event = match DaemonEvent::new(0, Utc::now(), turn_id, &data) {
             Ok(event) => event,
