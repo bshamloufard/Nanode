@@ -26,10 +26,11 @@ use nanode_control::capsule::{
 use nanode_control::config::Config;
 use nanode_control::objects::memory::MemoryStore;
 use nanode_control::seams::{
-    GitHubApi, GitHubError, InstallationToken, NewPullRequest, PullRequest, RepoName,
+    Collaborator, GitHubApi, GitHubError, InstallationToken, Job, NewPullRequest, PullRequest, RepoMeta,
+    RepoName,
 };
 use nanode_control::store::Store;
-use nanode_control::store::{Committed, StoreError};
+use nanode_control::store::{Committed, FoundInstallation, FoundLink, FoundRepo, StoreError};
 use nanode_control::{Core, Deps, ProviderHandle, Tunables};
 use nanode_proto::Secret;
 use nanode_proto::capsule::Manifest;
@@ -809,16 +810,44 @@ impl Capsules for ScriptedCapsules {
 /// about.
 pub const DEFAULT_INSTALLATION: u64 = 1;
 
+/// The repository every test thread uses by default, on
+/// [`DEFAULT_INSTALLATION`].
+pub const DEFAULT_REPO: &str = "acme/web";
+
+/// A stable GitHub id for a name (a login or `owner/name`).
+pub fn github_id(name: &str) -> i64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.to_ascii_lowercase().bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    i64::try_from(h >> 12).unwrap_or(1).max(1)
+}
+
+/// The GitHub login [`TestApp::link`] gives a user.
+pub fn login_of(user: Uuid) -> String {
+    format!("gh-{}", &user.simple().to_string()[..12])
+}
+
 /// GitHub in memory: the App is installed on every repository (under
 /// [`DEFAULT_INSTALLATION`] unless [`MemGitHub::install`] says otherwise),
 /// `main` is the default branch, and every `open_pull_request` opens one.
-/// Whether an installation is linked to a user is the database's business:
-/// a repository here is "installed but not linked" until a test links it.
+/// Every login may push to every repository and is the GitHub user
+/// [`github_id`] names, unless a test says otherwise. Whether a repository
+/// is linked to a user is the database's business: a repository here is
+/// "installed but not linked" until a test links it.
 #[derive(Default)]
 pub struct MemGitHub {
     pub opened: Mutex<Vec<(RepoName, NewPullRequest)>>,
     /// Installation per lower-case `owner/name`; `None` for "not installed".
     pub installs: Mutex<HashMap<String, Option<u64>>>,
+    /// `(lower-case owner/name, login)` whose permission is only `read`.
+    pub read_only: Mutex<Vec<(String, String)>>,
+    /// Logins now held by another GitHub user.
+    pub taken_over: Mutex<Vec<String>>,
+    /// Permission checks fail as GitHub being down.
+    pub permission_fails: std::sync::atomic::AtomicBool,
+    /// Permission checks asked.
+    pub permission_calls: AtomicU64,
     calls: AtomicU64,
 }
 
@@ -834,6 +863,23 @@ impl MemGitHub {
             .unwrap()
             .insert(full_name.to_ascii_lowercase(), installation);
     }
+
+    /// The repositories GitHub lists for `installation`: those
+    /// [`MemGitHub::install`] put there, and [`DEFAULT_REPO`] on the default
+    /// installation unless it was moved.
+    pub fn repos_of(&self, installation: u64) -> Vec<String> {
+        let installs = self.installs.lock().unwrap();
+        let mut repos: Vec<String> = installs
+            .iter()
+            .filter(|(_, i)| **i == Some(installation))
+            .map(|(r, _)| r.clone())
+            .collect();
+        if installation == DEFAULT_INSTALLATION && !installs.contains_key(DEFAULT_REPO) {
+            repos.push(DEFAULT_REPO.to_owned());
+        }
+        repos.sort();
+        repos
+    }
 }
 
 #[async_trait]
@@ -846,6 +892,58 @@ impl GitHubApi for MemGitHub {
             .get(&repo.full_name().to_ascii_lowercase())
             .copied()
             .unwrap_or(Some(DEFAULT_INSTALLATION)))
+    }
+
+    async fn collaborator_permission(
+        &self,
+        repo: &RepoName,
+        login: &str,
+    ) -> Result<Option<Collaborator>, GitHubError> {
+        self.permission_calls.fetch_add(1, Ordering::SeqCst);
+        if self.permission_fails.load(Ordering::SeqCst) {
+            return Err(GitHubError::Upstream { status: Some(502) });
+        }
+        let key = (repo.full_name().to_ascii_lowercase(), login.to_owned());
+        let read_only = self.read_only.lock().unwrap().contains(&key);
+        let taken = self.taken_over.lock().unwrap().iter().any(|l| l == login);
+        Ok(Some(Collaborator {
+            user_id: github_id(login) + i64::from(taken),
+            permission: if read_only { "read" } else { "write" }.to_owned(),
+        }))
+    }
+
+    async fn installation_repositories(
+        &self,
+        installation_id: u64,
+    ) -> Result<Option<Vec<RepoMeta>>, GitHubError> {
+        Ok(Some(
+            self.repos_of(installation_id)
+                .into_iter()
+                .map(|full_name| RepoMeta {
+                    id: github_id(&full_name),
+                    full_name,
+                    default_branch: "main".to_owned(),
+                })
+                .collect(),
+        ))
+    }
+
+    async fn failed_jobs(
+        &self,
+        _repo: &RepoName,
+        _run_id: u64,
+        _attempt: u64,
+    ) -> Result<Vec<Job>, GitHubError> {
+        Err(GitHubError::NotConfigured)
+    }
+
+    async fn job_log(
+        &self,
+        _repo: &RepoName,
+        _job_id: u64,
+        _max_bytes: usize,
+    ) -> Result<Vec<u8>, GitHubError> {
+        Err(GitHubError::NotConfigured)
     }
 
     async fn default_branch(&self, _repo: &RepoName) -> Result<String, GitHubError> {
@@ -1103,19 +1201,49 @@ impl TestApp {
             .user_id
     }
 
-    /// Link `installation` to the token's user, as the linking flow will.
+    /// Link the token's user to the GitHub account [`login_of`] names, with
+    /// every repository [`MemGitHub`] lists for `installation`, as a
+    /// confirmed linking does. Replaces the user's link.
     pub async fn link(&self, token: &str, installation: u64) {
-        let user = self.user_of(token).await;
-        self.core.ensure_user(user).await.unwrap();
-        self.core
-            .store
-            .link_github_installation(installation, user, "acme")
-            .await
-            .unwrap();
+        let repos = self.github.repos_of(installation);
+        let repos: Vec<&str> = repos.iter().map(String::as_str).collect();
+        self.link_repos(token, &[(installation, &repos)]).await;
     }
 
-    /// Create a thread with the repository `acme/web`, whose installation
-    /// is linked to the token's user, returning its id.
+    /// Link the token's user with exactly these repositories, by
+    /// installation. Replaces the user's link.
+    pub async fn link_repos(&self, token: &str, installations: &[(u64, &[&str])]) {
+        let user = self.user_of(token).await;
+        self.core.ensure_user(user).await.unwrap();
+        let login = login_of(user);
+        let found = FoundLink {
+            github_user_id: github_id(&login),
+            github_login: login,
+            installations: installations
+                .iter()
+                .map(|(id, repos)| FoundInstallation {
+                    installation_id: i64::try_from(*id).unwrap(),
+                    account: repos
+                        .first()
+                        .and_then(|r| r.split_once('/'))
+                        .map_or("acme", |(o, _)| o)
+                        .to_owned(),
+                    repos: repos
+                        .iter()
+                        .map(|r| FoundRepo {
+                            id: github_id(r),
+                            full_name: (*r).to_owned(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        };
+        self.core.store.replace_github_link(user, &found).await.unwrap();
+        self.core.github_state.forget_user(user);
+    }
+
+    /// Create a thread with the repository `acme/web`, linked to the
+    /// token's user, returning its id.
     pub async fn thread_with_repo(&self, token: &str) -> Uuid {
         self.link(token, DEFAULT_INSTALLATION).await;
         let id = Uuid::new_v4();

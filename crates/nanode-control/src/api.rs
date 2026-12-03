@@ -27,7 +27,7 @@ use uuid::Uuid;
 use crate::core::Core;
 use crate::error::{ApiError, ApiResult};
 use crate::ops;
-use crate::seams::{GitHubError, RepoName};
+use crate::seams::{GitHubError, RepoAccess, RepoName};
 use crate::store::{CreateOutcome, NewThread, ThreadRow};
 
 /// Characters of the first message used as a thread's title.
@@ -121,6 +121,9 @@ pub fn router() -> Router<Core> {
         .merge(crate::metering::routes())
         .merge(crate::push::routes())
         .merge(crate::artifacts::routes())
+        // Phase 6, GitHub: linking, the repository list, webhooks.
+        .merge(crate::github::link::routes())
+        .merge(crate::webhooks::routes())
 }
 
 /// 404 `not_found` for any route not served, and for a method a route does
@@ -162,7 +165,7 @@ async fn user_default_model(core: &Core, user: Uuid) -> ApiResult<String> {
         .unwrap_or_else(|| core.config.anthropic.default_model.clone()))
 }
 
-fn github_failure(e: &GitHubError) -> ApiError {
+pub(crate) fn github_failure(e: &GitHubError) -> ApiError {
     match e {
         GitHubError::NotAccessible | GitHubError::NotConfigured => ApiError::new(
             ErrorCode::RepoNotAccessible,
@@ -172,6 +175,14 @@ fn github_failure(e: &GitHubError) -> ApiError {
             ApiError::new(ErrorCode::GithubError, "GitHub did not answer as expected.")
         }
     }
+}
+
+/// 400 `repo_not_accessible` for a repository the check at use refuses.
+pub(crate) fn repo_refused() -> ApiError {
+    ApiError::new(
+        ErrorCode::RepoNotAccessible,
+        "The repository is not one you have linked, or your GitHub account can no longer push to it.",
+    )
 }
 
 async fn create_thread(
@@ -199,15 +210,13 @@ async fn create_thread(
                 name: repo.name.clone(),
             };
             // The App being installed on the repository is not enough: the
-            // installation must be linked to this user (data-model.md).
-            let installation = core
-                .github
-                .installation(&name)
-                .await
-                .map_err(|e| github_failure(&e))?
-                .ok_or_else(|| github_failure(&GitHubError::NotAccessible))?;
-            if !core.store.installation_linked(user, installation).await? {
-                return Err(github_failure(&GitHubError::NotAccessible));
+            // user must have linked it and still be able to push to it.
+            match crate::github::access::repo_access(&core, user, &name).await? {
+                RepoAccess::Allowed { .. } => {}
+                RepoAccess::Refused => return Err(repo_refused()),
+                RepoAccess::GitHubFailed => {
+                    return Err(github_failure(&GitHubError::Upstream { status: None }));
+                }
             }
             if repo.base_branch.is_none() {
                 repo.base_branch = Some(

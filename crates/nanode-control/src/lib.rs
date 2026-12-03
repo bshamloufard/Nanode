@@ -36,5 +36,9 @@ pub mod github;
 pub mod model_proxy;
 pub mod pricing;
 
+// Phase 6, GitHub: what GitHub tells the control plane, and CI triggers.
+pub mod triggers;
+pub mod webhooks;
+
 pub use app::{Deps, Service, build};
 pub use core::{Core, ProviderHandle, Tunables};

@@ -1,12 +1,12 @@
 //! What the proxies ask of the database, through `StoreBackend` against
-//! real Postgres: push approvals, the token check, installation links.
+//! real Postgres: push approvals, the token check, repository links.
 
 mod common;
 
 use chrono::Utc;
 use common::{DEFAULT_INSTALLATION, DaemonConn, TestApp};
 use nanode_control::backend::StoreBackend;
-use nanode_control::seams::{GateError, ProxyBackend, RefUpdate};
+use nanode_control::seams::{GateError, ProxyBackend, RefUpdate, RepoAccess, RepoName};
 use nanode_control::tokens::{Claims, TokenKind};
 use nanode_proto::daemon::ControlToDaemon;
 use serde_json::{Value, json};
@@ -191,7 +191,7 @@ async fn the_proxy_token_check_reads_the_thread() {
 }
 
 #[tokio::test]
-async fn an_installation_is_linked_to_one_user() {
+async fn a_linked_repository_is_its_users_alone() {
     let db = need_db!();
     let app = TestApp::start(db).await;
     let backend = StoreBackend::new(app.core.clone());
@@ -199,22 +199,19 @@ async fn an_installation_is_linked_to_one_user() {
     let (_, b) = app.user();
     app.link(&a, DEFAULT_INSTALLATION).await;
     let (ua, ub) = (app.user_of(&a).await, app.user_of(&b).await);
-    assert!(
-        backend
-            .installation_linked(ua, DEFAULT_INSTALLATION)
-            .await
-            .unwrap()
+    let web = RepoName {
+        owner: "acme".to_owned(),
+        name: "web".to_owned(),
+    };
+    assert_eq!(
+        backend.repo_access(ua, &web).await.unwrap(),
+        RepoAccess::Allowed {
+            installation_id: DEFAULT_INSTALLATION
+        }
     );
-    assert!(
-        !backend
-            .installation_linked(ub, DEFAULT_INSTALLATION)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !backend
-            .installation_linked(ua, DEFAULT_INSTALLATION + 1)
-            .await
-            .unwrap()
-    );
+    assert_eq!(backend.repo_access(ub, &web).await.unwrap(), RepoAccess::Refused);
+    // GitHub now reports another installation for the repository.
+    app.github.install("acme/web", Some(DEFAULT_INSTALLATION + 1));
+    app.core.github_state.forget_all();
+    assert_eq!(backend.repo_access(ua, &web).await.unwrap(), RepoAccess::Refused);
 }

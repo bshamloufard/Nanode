@@ -430,6 +430,9 @@ async fn deleting_a_user_removes_their_rows_and_keeps_their_spend() {
         "devices",
         "user_secrets",
         "github_installations",
+        "github_links",
+        "github_installation_repos",
+        "github_link_attempts",
         "usage_ledger",
     ] {
         let left: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(

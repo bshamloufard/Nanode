@@ -1282,18 +1282,22 @@ impl RequestCtx {
             owner: repo.owner.clone(),
             name: repo.name.clone(),
         };
-        // Checked again on every use, so a link removed after the thread was
-        // made stops working (data-model.md, github_installations).
-        let linked = match self.core.github.installation(&name).await {
-            Ok(Some(installation)) => {
-                self.core
-                    .store
-                    .installation_linked(self.user_id, installation)
-                    .await?
+        // The check at use, on every pull request, so a removed link or lost
+        // push access stops working (client-protocol.md, Linking GitHub).
+        match crate::github::access::repo_access(&self.core, self.user_id, &name).await? {
+            crate::seams::RepoAccess::Allowed { .. } => {}
+            crate::seams::RepoAccess::Refused => {
+                return self
+                    .refuse(
+                        key,
+                        METHOD,
+                        ErrorCode::RepoNotAccessible,
+                        "The repository is not one the user has linked, or their GitHub account can no longer push to it.",
+                    )
+                    .await;
             }
-            Ok(None) | Err(GitHubError::NotAccessible) => false,
-            Err(e) => {
-                tracing::warn!(thread_id = %self.thread_id, error = %e, "pr.open: installation lookup failed");
+            crate::seams::RepoAccess::GitHubFailed => {
+                tracing::warn!(thread_id = %self.thread_id, "pr.open: the access check could not ask GitHub");
                 return self
                     .refuse(
                         key,
@@ -1303,17 +1307,8 @@ impl RequestCtx {
                     )
                     .await;
             }
-        };
-        if !linked {
-            return self
-                .refuse(
-                    key,
-                    METHOD,
-                    ErrorCode::RepoNotAccessible,
-                    "The repository is not in any of the user's GitHub App installations.",
-                )
-                .await;
         }
+        let head = p.head.clone();
         let pr = NewPullRequest {
             head: p.head,
             base: p.base,
@@ -1328,6 +1323,16 @@ impl RequestCtx {
                     number: opened.number,
                 })
                 .map_err(|e| StoreError::Corrupt(e.to_string()))?;
+                // Phase 6: the pull request goes on the head branch's watch.
+                if let Ok(number) = i64::try_from(opened.number)
+                    && let Err(e) = self
+                        .core
+                        .store
+                        .record_pull_request(self.thread_id, &name.full_name(), &head, number)
+                        .await
+                {
+                    tracing::warn!(thread_id = %self.thread_id, error = %e, "pr.open: recording the watch failed");
+                }
                 let artifact = LinkedArtifact {
                     kind: ArtifactKind::PullRequest,
                     title: p.title,

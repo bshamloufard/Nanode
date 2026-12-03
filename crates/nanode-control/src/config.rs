@@ -182,6 +182,11 @@ pub struct Config {
     pub github_api_version: String,
     /// The GitHub App, when configured.
     pub github_app: Option<GitHubAppConfig>,
+    /// The GitHub App's client secret, for linking a user's account
+    /// (`GITHUB_APP_CLIENT_SECRET`). Linking also needs the App's client id
+    /// and slug; without all three `GET /v1/github/install-url` answers
+    /// 503.
+    pub github_client_secret: Option<Secret>,
     /// Object storage for capsules. `None` when `S3_ENDPOINT` is unset:
     /// the service runs, but no capsule can be written.
     pub s3: Option<S3Config>,
@@ -388,6 +393,7 @@ impl Config {
             )?,
             github_api_version: opt("GITHUB_API_VERSION").unwrap_or_else(|| "2026-03-10".to_owned()),
             github_app,
+            github_client_secret: opt("GITHUB_APP_CLIENT_SECRET").map(Secret::new),
             s3,
             sandbox,
             sandbox_image: opt("NANODE_SANDBOX_IMAGE").unwrap_or_else(|| "default".to_owned()),
