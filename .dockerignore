@@ -1,0 +1,12 @@
+# Keep the build context to what the images need.
+.git
+.claude
+target
+**/node_modules
+**/dist
+.env
+.env.*
+*.pem
+*.p8
+*.key
+docs
