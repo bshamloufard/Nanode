@@ -77,10 +77,13 @@ pub enum Report {
 /// What the connection sends for the terminals.
 pub enum LinkOut {
     /// A `res` to a `term.*` request.
-    Text(DaemonToControl),
+    Text(Box<DaemonToControl>),
     /// An output frame, and how many of its bytes count against the bound.
     Frame(Vec<u8>, usize),
 }
+
+/// Where terminals report what happens to them.
+type ReportFn = Arc<dyn Fn(Report) + Send + Sync>;
 
 /// The machine's terminals. Cheap to clone.
 #[derive(Clone)]
@@ -98,7 +101,7 @@ struct Inner {
     key: String,
     busy_wait: Duration,
     state: Mutex<State>,
-    report: Mutex<Option<Arc<dyn Fn(Report) + Send + Sync>>>,
+    report: Mutex<Option<ReportFn>>,
     /// One `bash.run` at a time.
     run_lock: tokio::sync::Mutex<()>,
     /// A terminal ended; `shutdown` waits on it.
@@ -402,7 +405,7 @@ impl Terminals {
     fn answer(&self, conn: u64, res: Response) {
         let st = lock(&self.inner.state);
         if let Some(c) = st.conn.as_ref().filter(|c| c.id == conn) {
-            let _ = c.out.send(LinkOut::Text(DaemonToControl::Res(res)));
+            let _ = c.out.send(LinkOut::Text(Box::new(DaemonToControl::Res(res))));
         }
     }
 
@@ -588,7 +591,7 @@ impl Terminals {
         };
         let res = Response::success(req, &result)
             .unwrap_or_else(|e| Response::failure(req, ErrorInfo::new(codes::INTERNAL, e.to_string())));
-        let _ = c.out.send(LinkOut::Text(DaemonToControl::Res(res)));
+        let _ = c.out.send(LinkOut::Text(Box::new(DaemonToControl::Res(res))));
         // A terminal that ended meanwhile is not attached.
         if !st.terms.get(&term.id).is_some_and(|t| Arc::ptr_eq(t, &term)) {
             budget.release(reserved);
