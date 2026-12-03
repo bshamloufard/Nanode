@@ -111,12 +111,13 @@ pub fn router() -> Router<Core> {
         .route("/v1/threads/{id}/messages", post(send_message))
         .route("/v1/threads/{id}/abort", post(abort))
         .route("/v1/threads/{id}/approvals/{approval_id}", post(decide))
-        .route("/v1/threads/{id}/usage", get(usage))
         .route("/v1/me", get(me))
         .route("/v1/me/settings", axum::routing::patch(patch_settings))
         .route("/v1/models", get(models))
         .route("/internal/cron/tick", post(cron_tick))
         .route("/internal/cron/sweep", post(cron_sweep))
+        .merge(crate::metering::routes())
+        .merge(crate::push::routes())
 }
 
 /// 404 `not_found` for any route not served, and for a method a route does
@@ -273,7 +274,7 @@ async fn list_threads(
 }
 
 /// The user's thread, hiding one being deleted.
-async fn visible_thread(core: &Core, user: Uuid, id: Uuid) -> ApiResult<ThreadRow> {
+pub(crate) async fn visible_thread(core: &Core, user: Uuid, id: Uuid) -> ApiResult<ThreadRow> {
     core.store
         .user_thread(user, id)
         .await?
@@ -468,14 +469,6 @@ async fn decide(
         .map_err(|_| ApiError::new(ErrorCode::ApprovalNotFound, "No such approval."))?;
     ops::decide(&core, user, id, approval_id, d.decision).await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-async fn usage(
-    State(core): State<Core>,
-    User(user): User,
-    P(id): P<Uuid>,
-) -> ApiResult<Json<nanode_proto::common::Usage>> {
-    Ok(Json(visible_thread(&core, user, id).await?.usage()))
 }
 
 fn limits(core: &Core) -> Limits {

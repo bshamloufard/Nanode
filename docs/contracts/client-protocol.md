@@ -386,6 +386,7 @@ the op failed for that reason), `turn` for `turn.completed.error.code`, and
 | `restored_older_capsule` | notice | The thread was restored from a capsule older than its latest work |
 | `capsule_incomplete` | notice | The thread's latest capsule could not carry everything (the paths are named in `message`); its machine is kept until a complete capsule is saved |
 | `capsule_failing` | notice | The thread's work could not be saved; its machine is kept and saving is tried again, less and less often |
+| `provider_busy` | notice | The sandbox provider has no machine free; the thread waits (`waiting_for_slot`) and is started as soon as one is |
 | `agent_runs_as_root` | notice | The agent's processes run as root; only the local development provider allows this |
 
 Close codes are listed under [Closing](#closing).

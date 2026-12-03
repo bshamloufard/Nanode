@@ -91,6 +91,8 @@ pub struct Deps {
     pub objects: Option<Arc<dyn crate::objects::ObjectStore>>,
     /// A capsule service to use instead of the real one over `objects`.
     pub capsules: Option<Arc<dyn crate::capsule::Capsules>>,
+    /// A push sender to use instead of the configured one.
+    pub push: Option<Arc<dyn crate::push::Pusher>>,
 }
 
 /// The built service.
@@ -221,6 +223,9 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
             crate::capsule::service(store.clone(), objects, tunables.capsule.clone())
         }
     };
+    let push = deps
+        .push
+        .unwrap_or_else(|| crate::push::from_config(&config, &http));
     let core = Core::new(CoreParts {
         config: config.clone(),
         tunables,
@@ -230,6 +235,7 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         provider,
         github: github.clone(),
         capsules,
+        push,
         in_flight: in_flight.clone(),
     });
     let backend: Arc<dyn ProxyBackend> = Arc::new(StoreBackend::new(core.clone()));

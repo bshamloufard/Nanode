@@ -124,6 +124,21 @@ pub struct S3Config {
     pub secret_access_key: Secret,
 }
 
+/// Apple's push service, with token-based authentication.
+#[derive(Debug, Clone)]
+pub struct ApnsConfig {
+    /// The Apple developer team (`APNS_TEAM_ID`).
+    pub team_id: String,
+    /// The id of the signing key (`APNS_KEY_ID`).
+    pub key_id: String,
+    /// The `.p8` key, PEM (`APNS_PRIVATE_KEY`). Never leaves this process.
+    pub private_key: Secret,
+    /// Where production devices are pushed to (`APNS_BASE_URL`).
+    pub base_url: Url,
+    /// Where development devices are pushed to (`APNS_SANDBOX_BASE_URL`).
+    pub sandbox_base_url: Url,
+}
+
 /// Every setting of the control plane.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -175,6 +190,16 @@ pub struct Config {
     /// How often the in-process lifecycle tick runs
     /// (`NANODE_TICK_INTERVAL_SECS`).
     pub tick_interval: Duration,
+    /// The most sandboxes that may run at once across all users
+    /// (`NANODE_MAX_SANDBOXES`); 0 is no limit. For an account whose
+    /// provider pool is small.
+    pub max_sandboxes: u32,
+    /// A JSON file that overrides the built-in sandbox and storage rates
+    /// (`NANODE_RATES_FILE`).
+    pub rates_path: Option<std::path::PathBuf>,
+    /// Apple's push service. `None` when `APNS_TEAM_ID` is unset: no push
+    /// is sent.
+    pub apns: Option<ApnsConfig>,
 }
 
 const DEFAULT_MODEL: &str = "claude-opus-5-5";
@@ -254,6 +279,24 @@ impl Config {
                 // Hosts often store a PEM with literal "\n" in place of newlines.
                 private_key: Secret::new(req("GITHUB_APP_PRIVATE_KEY")?.replace("\\n", "\n")),
                 webhook_secret: opt("GITHUB_WEBHOOK_SECRET").map(Secret::new),
+            }),
+        };
+
+        let apns = match opt("APNS_TEAM_ID") {
+            None => None,
+            Some(team_id) => Some(ApnsConfig {
+                team_id,
+                key_id: req("APNS_KEY_ID")?,
+                private_key: Secret::new(req("APNS_PRIVATE_KEY")?.replace("\\n", "\n")),
+                base_url: url(
+                    "APNS_BASE_URL",
+                    opt("APNS_BASE_URL").unwrap_or_else(|| "https://api.push.apple.com".to_owned()),
+                )?,
+                sandbox_base_url: url(
+                    "APNS_SANDBOX_BASE_URL",
+                    opt("APNS_SANDBOX_BASE_URL")
+                        .unwrap_or_else(|| "https://api.sandbox.push.apple.com".to_owned()),
+                )?,
             }),
         };
 
@@ -343,6 +386,9 @@ impl Config {
             max_active_threads_limit: u32::try_from(number("NANODE_MAX_ACTIVE_THREADS_LIMIT", 20)?)
                 .unwrap_or(20),
             tick_interval: Duration::from_secs(number("NANODE_TICK_INTERVAL_SECS", 10)?.max(1)),
+            max_sandboxes: u32::try_from(number("NANODE_MAX_SANDBOXES", 0)?).unwrap_or(u32::MAX),
+            rates_path: opt("NANODE_RATES_FILE").map(Into::into),
+            apns,
         })
     }
 

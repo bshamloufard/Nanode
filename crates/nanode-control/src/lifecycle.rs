@@ -1103,6 +1103,10 @@ impl Core {
     /// due it is one query.
     pub async fn tick(&self) -> StoreResult<DueThreads> {
         let due = self.store.due_threads().await?;
+        // The meter's periodic rows. A failure there never stops the tick.
+        if let Err(e) = crate::metering::tick(self, &due).await {
+            tracing::warn!(error = %e, "tick: the meter failed");
+        }
         if due.due == 0 {
             self.prune_locks();
             return Ok(due);

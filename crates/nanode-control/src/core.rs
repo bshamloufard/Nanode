@@ -171,6 +171,8 @@ pub struct CoreInner {
     pub github: Arc<dyn GitHubApi>,
     /// Capsules.
     pub capsules: Arc<dyn crate::capsule::Capsules>,
+    /// Push notifications.
+    pub push: Arc<dyn crate::push::Pusher>,
     /// Model calls in flight, shared with the model proxy.
     pub in_flight: InFlight,
     /// Serialises append and fan-out per thread.
@@ -218,6 +220,8 @@ pub struct CoreParts {
     pub github: Arc<dyn GitHubApi>,
     /// Capsules.
     pub capsules: Arc<dyn crate::capsule::Capsules>,
+    /// Push notifications.
+    pub push: Arc<dyn crate::push::Pusher>,
     /// Model calls in flight.
     pub in_flight: InFlight,
 }
@@ -235,6 +239,7 @@ impl Core {
             provider: parts.provider,
             github: parts.github,
             capsules: parts.capsules,
+            push: parts.push,
             in_flight: parts.in_flight,
             thread_locks: Mutex::new(HashMap::new()),
             seen_users: Mutex::new(std::collections::HashSet::new()),
@@ -313,6 +318,9 @@ impl Core {
         self.hub.publish(thread_id, &committed.events);
         if let Some(thread) = &committed.thread {
             self.hub.thread_patch(&thread.to_api(), thread.user_id);
+            if !committed.events.is_empty() {
+                self.push.committed(self, thread.user_id, &committed.events);
+            }
         }
     }
 
