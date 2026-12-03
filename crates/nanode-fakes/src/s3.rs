@@ -19,8 +19,10 @@
 //!
 //! Strict where S3 is: a header-signed PUT's body must hash to its
 //! `x-amz-content-sha256` (400 `XAmzContentSHA256Mismatch`), and every
-//! `x-amz-*` header sent must be signed. Lax where Supabase is: a PUT
-//! without `Content-Length` (a chunked body) is accepted, and the region
+//! `x-amz-*` header sent must be signed, and a URL that signs
+//! `content-length` takes a body of that length only. Lax where Supabase
+//! is: a PUT without `Content-Length` (a chunked body) is accepted when the
+//! length is not signed, and the region
 //! must match exactly (Supabase can be configured to accept `us-east-1` and
 //! `auto` too). Multipart uploads are not served (501): Nanode does not use
 //! them.
@@ -511,6 +513,14 @@ async fn put(
     };
     if bytes.len() as u64 > limit {
         return too_large();
+    }
+    // A signed length binds the body: a body of another size is refused.
+    if checked.signed_headers.iter().any(|h| h == "content-length") && declared != Some(bytes.len() as u64) {
+        return Answer::err(
+            StatusCode::BAD_REQUEST,
+            "IncompleteBody",
+            "You did not provide the number of bytes specified by the Content-Length HTTP header.",
+        );
     }
     if checked.payload_hash != "UNSIGNED-PAYLOAD"
         && hex::encode(Sha256::digest(&bytes)) != checked.payload_hash

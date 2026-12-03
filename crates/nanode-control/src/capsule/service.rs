@@ -139,7 +139,9 @@ impl Capsules for CapsuleService {
             if self.objects.head(&key).await?.is_some() {
                 continue;
             }
-            let put_url = self.objects.presign_put(&key, self.limits.put_url_ttl)?;
+            let put_url = self
+                .objects
+                .presign_put(&key, sizes[sha.as_str()], self.limits.put_url_ttl)?;
             missing.push(MissingBlob {
                 sha256: sha,
                 put_url: Secret::new(put_url),

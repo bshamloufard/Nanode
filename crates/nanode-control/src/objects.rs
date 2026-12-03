@@ -90,8 +90,9 @@ pub trait ObjectStore: Send + Sync {
     /// A URL that lets its bearer GET this one key until `ttl` passes.
     fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, ObjectError>;
 
-    /// A URL that lets its bearer PUT this one key until `ttl` passes.
-    fn presign_put(&self, key: &str, ttl: Duration) -> Result<String, ObjectError>;
+    /// A URL that lets its bearer PUT this one key, with a body of exactly
+    /// `bytes` bytes (`Content-Length` is signed), until `ttl` passes.
+    fn presign_put(&self, key: &str, bytes: u64, ttl: Duration) -> Result<String, ObjectError>;
 }
 
 /// The key of a capsule blob.
@@ -150,7 +151,7 @@ impl ObjectStore for Unconfigured {
     fn presign_get(&self, _key: &str, _ttl: Duration) -> Result<String, ObjectError> {
         Err(ObjectError::NotConfigured)
     }
-    fn presign_put(&self, _key: &str, _ttl: Duration) -> Result<String, ObjectError> {
+    fn presign_put(&self, _key: &str, _bytes: u64, _ttl: Duration) -> Result<String, ObjectError> {
         Err(ObjectError::NotConfigured)
     }
 }
@@ -179,7 +180,7 @@ mod tests {
         let store = unconfigured();
         assert_eq!(store.head("k").await, Err(ObjectError::NotConfigured));
         assert_eq!(
-            store.presign_put("k", Duration::from_secs(1)),
+            store.presign_put("k", 1, Duration::from_secs(1)),
             Err(ObjectError::NotConfigured)
         );
     }

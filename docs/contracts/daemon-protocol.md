@@ -313,7 +313,7 @@ without acting again.
 
 | `method` | `params` | `result` |
 |---|---|---|
-| `capsule.begin` | `blobs: [{sha256, bytes}]`, `sha256` being the bare digest (64 lower-case hex, no `sha256:` prefix, unlike the manifest's blob references) | `missing: [{sha256, put_url}]`. Answered from the control plane's blob records. Each `put_url` accepts one object at that blob's key. |
+| `capsule.begin` | `blobs: [{sha256, bytes}]`, `sha256` being the bare digest (64 lower-case hex, no `sha256:` prefix, unlike the manifest's blob references) | `missing: [{sha256, put_url}]`. Answered from the control plane's blob records. Each `put_url` accepts one object at that blob's key, of exactly the size the daemon named: `Content-Length` is signed into it, so the upload must send that header and a body of that length. |
 | `capsule.commit` | `manifest` (without `n`) | `capsule_n`. See capsule.md for the checks. |
 | `artifact.begin` | `kind`, `title`, `mime`, `bytes`, `duration_ms?` | `artifact_id`, `put_url` |
 | `artifact.commit` | `artifact_id` | none. The control plane appends `artifact.created`. |

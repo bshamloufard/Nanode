@@ -195,8 +195,11 @@ impl ObjectStore for MemoryStore {
         Ok(format!("memory://GET/{key}?expires_in={}", ttl.as_secs()))
     }
 
-    fn presign_put(&self, key: &str, ttl: Duration) -> Result<String, ObjectError> {
-        Ok(format!("memory://PUT/{key}?expires_in={}", ttl.as_secs()))
+    fn presign_put(&self, key: &str, bytes: u64, ttl: Duration) -> Result<String, ObjectError> {
+        Ok(format!(
+            "memory://PUT/{key}?bytes={bytes}&expires_in={}",
+            ttl.as_secs()
+        ))
     }
 }
 
