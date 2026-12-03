@@ -1,0 +1,12 @@
+{
+  "name": "nanode-harness",
+  "private": true,
+  "description": "The pinned agent harness Nanode runs inside each sandbox. Install with: npm ci --ignore-scripts",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.7.0"
+  }
+}
