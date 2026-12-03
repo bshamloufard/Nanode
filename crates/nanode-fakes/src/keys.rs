@@ -54,6 +54,10 @@ impl EcKey {
         EncodingKey::from_ec_der(&self.pkcs8)
     }
 
+    pub fn decoding_key(&self) -> DecodingKey {
+        DecodingKey::from_ec_components(&self.x, &self.y).expect("own public key decodes")
+    }
+
     /// The public key as Supabase publishes it.
     pub fn jwk(&self) -> Value {
         json!({
