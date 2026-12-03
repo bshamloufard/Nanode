@@ -854,3 +854,68 @@ async fn capsule_calls_act_only_for_the_current_generation_of_a_running_thread()
     let thread = fx.thread.thread_id;
     assert!(fx.mem.object(&manifest_key(user, thread, 4)).is_none());
 }
+
+/// The digests `begin` hands an upload URL for.
+async fn asked_for(fx: &Fx, blobs: &[&Blob]) -> Vec<String> {
+    let begun = fx.caps.begin(fx.thread, begin_of(blobs)).await.unwrap();
+    begun
+        .missing
+        .iter()
+        .map(|m| m.sha256.as_str().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_bad_blob_is_forgotten_so_the_next_write_uploads_it_again() {
+    let db = need_db!();
+    let fx = Fx::new(db, CapsuleLimits::default()).await;
+    let (a, d, e) = (blob("a"), blob("d"), blob("e"));
+
+    // Verification finds a blob that reads back wrong: it is deleted and
+    // forgotten, and the next begin asks for it.
+    fx.write(0, &[&a, &d]).await.unwrap();
+    assert!(fx.mem.corrupt(&fx.key(&d)));
+    assert!(matches!(
+        fx.caps.verify_latest(fx.thread).await.unwrap(),
+        VerifyOutcome::Bad { why: "mismatch", .. }
+    ));
+    assert!(fx.mem.object(&fx.key(&d)).is_none());
+    assert_eq!(asked_for(&fx, &[&a, &d]).await, vec![d.sha.clone()]);
+    fx.upload(&[&d]);
+    assert_eq!(fx.commit(&[&a, &d]).await.unwrap(), 2);
+    assert_eq!(
+        fx.caps.verify_latest(fx.thread).await.unwrap(),
+        VerifyOutcome::Verified { capsule_n: 2 }
+    );
+
+    // One that is missing: forgotten too.
+    fx.write(0, &[&a, &e]).await.unwrap();
+    fx.mem.remove(&fx.key(&e));
+    assert!(matches!(
+        fx.caps.verify_latest(fx.thread).await.unwrap(),
+        VerifyOutcome::Bad { why: "missing", .. }
+    ));
+    assert_eq!(asked_for(&fx, &[&a, &e]).await, vec![e.sha.clone()]);
+
+    // An upload of the wrong size, not yet committed: the commit refuses
+    // it and deletes it, and the next begin asks for it again.
+    let f = blob("ffff");
+    assert_eq!(asked_for(&fx, &[&a, &f]).await, vec![f.sha.clone()]);
+    fx.mem.insert(&fx.key(&f), "ff");
+    let e2 = fx.commit(&[&a, &f]).await.unwrap_err();
+    assert!(matches!(e2, CapsuleError::ManifestInvalid(_)), "{e2:?}");
+    assert!(fx.mem.object(&fx.key(&f)).is_none());
+    assert_eq!(asked_for(&fx, &[&a, &f]).await, vec![f.sha.clone()]);
+
+    // A manifest that misstates the size of a committed blob does not
+    // cost that blob.
+    let mut m = manifest(fx.thread.thread_id, 0, &[&a]);
+    m.harness.session.bytes = 9;
+    let e3 = fx
+        .caps
+        .commit(fx.thread, CapsuleCommit { manifest: m })
+        .await
+        .unwrap_err();
+    assert!(matches!(e3, CapsuleError::ManifestInvalid(_)), "{e3:?}");
+    assert!(fx.mem.object(&fx.key(&a)).is_some());
+}

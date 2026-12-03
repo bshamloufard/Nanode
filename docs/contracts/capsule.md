@@ -287,8 +287,16 @@ Archiving (data-model.md) destroys a sandbox only after the latest capsule
 is proven readable: the control plane streams every blob of that manifest
 whose checksum it has not yet verified, computes its SHA-256 and compares it
 with the name. Each match is recorded, so a blob is verified once. A
-mismatch means the capsule cannot be trusted; the thread is handled as
-`capsule_stale` and nothing is destroyed.
+missing blob or a mismatch means the capsule cannot be trusted; the thread
+is handled as `capsule_stale` and nothing is destroyed. The control plane
+deletes a mismatching object and forgets the blob's recorded size, so the
+next `capsule.begin` asks for it again, and asks the daemon for a
+`capsule.write` with reason `repair` (daemon-protocol.md).
+
+A commit that finds an object of the wrong size deletes it, so the next
+`capsule.begin` asks for it again, when no commit has recorded that blob
+and its size is not the one `capsule.begin` was told; otherwise the
+manifest is what is wrong and the object stays.
 
 ## The restore test
 

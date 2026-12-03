@@ -302,6 +302,21 @@ impl CapsuleTx {
         Ok(())
     }
 
+    /// Whether the object under the blob's key is a wrong upload: no
+    /// commit has recorded the blob (no retained capsule needs it), and
+    /// storage's size `stored` is not the size `capsule.begin` was told,
+    /// which the upload URL was signed for.
+    pub async fn wrong_upload(&mut self, sha256: &str, stored: u64) -> StoreResult<bool> {
+        let row: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT bytes, claimed_bytes FROM capsule_blobs WHERE thread_id = $1 AND sha256 = $2",
+        )
+        .bind(self.thread_id)
+        .bind(sha256)
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        Ok(matches!(row, Some((None, Some(claimed))) if u64::try_from(claimed).ok() != Some(stored)))
+    }
+
     /// `capsule.commit`, once checked: the `capsules` row, the blob rows,
     /// the thread (`capsule_n`, `capsule_stale`, the input mark),
     /// `capsule.written`, and retention.

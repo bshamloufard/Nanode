@@ -106,6 +106,7 @@ impl CapsuleService {
                         return Err(CapsuleError::BlobMissing(digest));
                     };
                     if info.bytes > self.limits.blob_max_bytes {
+                        self.discard_wrong_upload(thread, &digest, info.bytes).await?;
                         return Err(CapsuleError::BlobTooLarge(digest));
                     }
                     stored.insert(digest.clone(), info.bytes);
@@ -113,12 +114,35 @@ impl CapsuleService {
                 }
             };
             if size != claimed {
+                self.discard_wrong_upload(thread, &digest, size).await?;
                 return Err(CapsuleError::ManifestInvalid(format!(
                     "blob {digest} is {size} bytes in storage, not {claimed}"
                 )));
             }
         }
         Ok(stored)
+    }
+
+    /// A blob whose object storage reports at `stored` bytes, which the
+    /// manifest disputes: when it is a wrong upload (no commit recorded it,
+    /// and its size is not the one its upload URL was signed for), delete
+    /// it, so the next `capsule.begin` asks for it again. Otherwise the
+    /// manifest is what is wrong, and the object stays.
+    async fn discard_wrong_upload(
+        &self,
+        thread: CapsuleThread,
+        sha256: &str,
+        stored: u64,
+    ) -> Result<(), CapsuleError> {
+        let mut tx = self.store.capsule_tx(thread.thread_id).await?;
+        let wrong = tx.wrong_upload(sha256, stored).await?;
+        tx.commit().await?;
+        if wrong {
+            self.objects
+                .delete(&blob_key(thread.user_id, thread.thread_id, sha256))
+                .await?;
+        }
+        Ok(())
     }
 
     /// Hash one blob as it streams out of storage.
@@ -382,6 +406,14 @@ impl Capsules for CapsuleService {
                     continue;
                 }
             };
+            // A bad object goes, and the records forget the blob, so the
+            // next `capsule.begin` (a `repair` write) uploads it again.
+            if why == "mismatch" {
+                self.objects.delete(&key).await?;
+            }
+            let mut tx = self.store.capsule_tx(thread.thread_id).await?;
+            tx.forget_blob(&sha256).await?;
+            tx.commit().await?;
             return Ok(VerifyOutcome::Bad {
                 capsule_n: n,
                 sha256,
