@@ -50,7 +50,10 @@ Rules:
   confirmation arrives, not before, so a daemon that dies between `welcome`
   and the save can still reconnect with the old one; such a connection
   replaces the unconfirmed one (4409) and the token issued to it is
-  discarded. A connection that presents a revoked session token means two
+  discarded. Connecting with the unconfirmed token shows the daemon saved
+  it, so it becomes the current token then (the older one is revoked) and
+  stays valid until the next confirmation. A connection that presents a
+  revoked session token means two
   VMs hold the thread's credentials; the control plane bumps the generation,
   closes every connection for the thread with 4410, and re-drives the thread
   (data-model.md).

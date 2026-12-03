@@ -125,6 +125,41 @@ async fn session_token_rotates_and_a_revoked_one_bumps_the_generation() {
 }
 
 #[tokio::test]
+async fn a_saved_token_stays_valid_when_its_successor_is_lost() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (d, w1) = app.running_daemon(&token, thread).await;
+    drop(d);
+    let boot_id = Uuid::new_v4();
+    let s1 = w1.session_token.expose().to_owned();
+
+    // s1 gets s2; the daemon saves s2 and dies before its status.
+    let mut d = DaemonConn::connect(&app, Some(&s1)).await.unwrap();
+    let s2 = d
+        .hello(hello(boot_id, 0, 1, None))
+        .await
+        .session_token
+        .expose()
+        .to_owned();
+    drop(d);
+    // It connects with s2, gets s3, and dies before saving s3.
+    let mut d = DaemonConn::connect(&app, Some(&s2)).await.expect("s2 accepted");
+    d.hello(hello(boot_id, 0, 1, None)).await;
+    drop(d);
+    // s2 is what it holds; it must still open the socket.
+    let generation = app.core.store.thread(thread).await.unwrap().unwrap().generation;
+    let mut d = DaemonConn::connect(&app, Some(&s2))
+        .await
+        .expect("s2 still valid");
+    d.hello(hello(boot_id, 0, 1, None)).await;
+    let after = app.core.store.thread(thread).await.unwrap().unwrap();
+    assert_eq!(after.generation, generation);
+    assert_eq!(after.state, "active");
+}
+
+#[tokio::test]
 async fn a_newer_connection_replaces_the_older() {
     let db = need_db!();
     let app = TestApp::start(db).await;
