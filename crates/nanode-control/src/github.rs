@@ -792,18 +792,23 @@ impl GitHubApi for GitHubClient {
                 .and_then(|v| Url::parse(v).ok())
                 .filter(|u| log_location_allowed(u, &inner.api))
                 .ok_or(GitHubError::Upstream { status: Some(302) })?;
-            let log = inner
-                .http
-                .get(location)
-                .send()
-                .await
-                .map_err(|_| GitHubError::Upstream { status: None })?;
+            // The address is a signed URL that reads the log: an error is
+            // logged without it.
+            let log = inner.http.get(location).send().await.map_err(|e| {
+                tracing::info!(error = %e.without_url(), "github: the job log's download failed");
+                GitHubError::Upstream { status: None }
+            })?;
             if !log.status().is_success() {
+                tracing::info!(
+                    status = log.status().as_u16(),
+                    "github: the job log's download failed"
+                );
                 return Err(upstream(log.status()));
             }
-            read_tail(log, MAX_LOG_READ, max_bytes)
-                .await
-                .map_err(|_| GitHubError::Upstream { status: None })
+            read_tail(log, MAX_LOG_READ, max_bytes).await.map_err(|e| {
+                tracing::info!(error = %e.without_url(), "github: the job log's download failed");
+                GitHubError::Upstream { status: None }
+            })
         };
         tokio::time::timeout(LOG_TIMEOUT, fetch)
             .await
