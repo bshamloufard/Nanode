@@ -121,7 +121,7 @@ impl Feature {
     pub fn source(self) -> &'static str {
         match self {
             Feature::Service => {
-                "PUBLIC_BASE_URL is the service's public address (NEEDS_FROM_OWNER.md item 8); make each signing key with openssl rand -base64 48; NANODE_ALLOWED_USERS lists the emails or user ids that may use the service (* for anyone who can sign in)."
+                "PUBLIC_BASE_URL is the service's public address (NEEDS_FROM_OWNER.md item 8); make each signing key with openssl rand -base64 48; NANODE_ALLOWED_USERS lists the emails or user ids that may use the service (* for anyone who can sign in; NEEDS_FROM_OWNER.md item 16)."
             }
             Feature::Database | Feature::SignIn | Feature::Storage => "See NEEDS_FROM_OWNER.md item 7.",
             Feature::Model => "See NEEDS_FROM_OWNER.md item 4.",
@@ -131,7 +131,7 @@ impl Feature {
             Feature::GitHub => "See NEEDS_FROM_OWNER.md item 12.",
             Feature::Push => "See NEEDS_FROM_OWNER.md item 9.",
             Feature::Secrets => "See NEEDS_FROM_OWNER.md item 13.",
-            Feature::Cron => "Make one with openssl rand -base64 32, then run scripts/install-cron.sh once.",
+            Feature::Cron => "Make one with openssl rand -base64 48, then run scripts/install-cron.sh once.",
             Feature::AccountDeletion => "See NEEDS_FROM_OWNER.md item 17.",
         }
     }
@@ -534,6 +534,29 @@ mod tests {
                 v.name
             );
         }
+    }
+
+    /// Newcomer (8): the cron secret is made the same way wherever it is
+    /// described, as long as a signing key.
+    #[test]
+    fn the_cron_secret_is_made_one_way() {
+        let make = "openssl rand -base64 48";
+        assert!(
+            Feature::Cron.source().contains(make),
+            "{}",
+            Feature::Cron.source()
+        );
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.env.example");
+        let text = std::fs::read_to_string(path).expect(".env.example");
+        let section = text
+            .split("\n\n")
+            .find(|block| block.contains("\nCRON_SHARED_SECRET="))
+            .expect("a cron section");
+        assert!(section.contains(make), "{section}");
+        assert!(!section.contains("-base64 32"), "{section}");
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/install-cron.sh");
+        let script = std::fs::read_to_string(script).expect("install-cron.sh");
+        assert!(script.contains(make) && !script.contains("-base64 32"));
     }
 
     #[test]

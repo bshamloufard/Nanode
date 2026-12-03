@@ -751,6 +751,32 @@ mod tests {
         assert_eq!(config.snapshot_for("default", "small"), None);
     }
 
+    /// Newcomer (8): a trailing slash on PUBLIC_BASE_URL is dropped where
+    /// it is read, so every address built from it is the same either way.
+    #[test]
+    fn a_trailing_slash_on_the_public_address_is_dropped() {
+        let with = |public: &'static str| {
+            move |name: &str| match name {
+                "PUBLIC_BASE_URL" => Some(public.to_owned()),
+                "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
+                "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                _ => None,
+            }
+        };
+        for (a, b) in [
+            ("https://nanode.example.test", "https://nanode.example.test/"),
+            ("https://example.test/nanode", "https://example.test/nanode/"),
+        ] {
+            let a = Config::from_lookup(with(a)).expect("config");
+            let b = Config::from_lookup(with(b)).expect("config");
+            assert_eq!(a.public_base_url, b.public_base_url);
+            assert_eq!(a.git_proxy_url(), b.git_proxy_url());
+            assert!(!a.git_proxy_url().contains("//v1"), "{}", a.git_proxy_url());
+        }
+    }
+
     /// Newcomer (11): the URL parser's words are not passed through.
     #[test]
     fn a_value_that_is_not_a_url_is_said_plainly() {

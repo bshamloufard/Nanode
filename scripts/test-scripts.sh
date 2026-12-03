@@ -2,10 +2,12 @@
 # Checks what the development scripts promise about the files and
 # processes around them: scripts/dev-up.sh (its run directory, the wait for
 # the fakes, what it stops and when), scripts/setup.sh (`env`, and how it
-# reads .env) and scripts/check-readme.sh (what it removes). Each runs in a
-# copy of the repository under a temporary directory, with stand-ins for
-# cargo, psql, curl, the dev database and the fakes, so nothing here
-# builds, starts a database or touches this checkout. Takes a few seconds.
+# reads .env), scripts/install-cron.sh (--env-file), scripts/demo.sh (its
+# arguments, and what a signal stops) and scripts/check-readme.sh (what it
+# removes). Each runs in a copy of the repository under a temporary
+# directory, with stand-ins for cargo, psql, curl, the dev database, the
+# fakes and the stack, so nothing here builds, starts a database or
+# touches this checkout. Takes a few seconds.
 #
 # Usage: scripts/test-scripts.sh   exits non-zero when a check fails
 # The checks that need a directory owned by another user run only as root
@@ -19,9 +21,12 @@ TMP="$(cd "$TMP" && pwd -P)"
 passes=0
 fails=0
 leftover=()
+# Directories made outside $TMP (demo.sh's run directory is under /tmp).
+leftover_dirs=()
 cleanup() {
   local p
   for p in "${leftover[@]}"; do kill "$p" 2>/dev/null; done
+  for p in "${leftover_dirs[@]}"; do rm -rf "$p"; done
   # A directory the root-only checks gave to another user.
   chmod -R u+rwX "$TMP" 2>/dev/null
   rm -rf "$TMP"
@@ -231,6 +236,9 @@ cat >"$d/control" <<'EOF'
 for name in PLAIN EMPTY DOUBLE SINGLE DOLLAR PEM CMD SPACED; do
   printf '%s=[%s]\n' "$name" "${!name-unset}"
 done
+echo "service (required): missing NANODE_ALLOWED_USERS."
+echo "account deletion (optional): missing SUPABASE_SECRET_KEY."
+echo "sign-in (required): missing SUPABASE_URL."
 echo "stand-in: checked"
 EOF
 chmod 755 "$d/stubs/"* "$d/control"
@@ -262,6 +270,9 @@ check "  \$ not expanded" has "$d/out" "DOLLAR=[nanode-dummy-\$HOME]"
 check "  \\n kept as written" has "$d/out" 'PEM=[-----BEGIN-----\nnanode-dummy\n-----END-----]'
 check "  \$(...) not run" test ! -e "$d/ran"
 check "  and kept as written" has "$d/out" "CMD=[\$(touch\${IFS}$d/ran)]"
+check "the allowed users are item 16" has "$d/out" "NANODE_ALLOWED_USERS: item 16 (who may use your Nanode)"
+check "Supabase's secret key is item 17" has "$d/out" "SUPABASE_SECRET_KEY: item 17 (Supabase's secret key, for deleting sign-ins)"
+check "  the other Supabase settings item 7" has "$d/out" "SUPABASE_URL: item 7 (a Supabase project)"
 
 cat >"$d/.env" <<EOF
 PLAIN=nanode-dummy-plain

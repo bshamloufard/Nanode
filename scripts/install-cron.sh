@@ -82,7 +82,7 @@ if [ "$remove" = 1 ]; then
 fi
 
 [ -n "${PUBLIC_BASE_URL:-}" ] || fail "PUBLIC_BASE_URL is not set"
-[ -n "${CRON_SHARED_SECRET:-}" ] || fail "CRON_SHARED_SECRET is not set (make one with: openssl rand -base64 32)"
+[ -n "${CRON_SHARED_SECRET:-}" ] || fail "CRON_SHARED_SECRET is not set (make one with: openssl rand -base64 48)"
 url="${PUBLIC_BASE_URL%/}"
 # The bearer goes to this address: in clear only to this computer.
 case "$url" in

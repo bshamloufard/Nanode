@@ -216,12 +216,13 @@ owner_item() {
     DAYTONA_SNAPSHOTS) echo "3 (a VM snapshot in the Daytona account)" ;;
     DAYTONA_*) echo "1 (a Daytona account and API key)" ;;
     ANTHROPIC_*) echo "4 (an Anthropic API key)" ;;
+    SUPABASE_SECRET_KEY) echo "17 (Supabase's secret key, for deleting sign-ins)" ;;
     DATABASE_*|SUPABASE_*|S3_*) echo "7 (a Supabase project)" ;;
     PORT|PUBLIC_BASE_URL) echo "8 (a Railway project for the control plane)" ;;
     APNS_*) echo "9 (an Apple push key)" ;;
     GITHUB_*) echo "12 (a GitHub App registered for Nanode)" ;;
     SECRETS_ENCRYPTION_KEY*) echo "13 (a key for encrypting your users' secrets)" ;;
-    NANODE_ALLOWED_USERS) echo "none: the sign-ins you allow (README.md, \"Before you put real keys in\")" ;;
+    NANODE_ALLOWED_USERS) echo "16 (who may use your Nanode)" ;;
     DAEMON_TOKEN_SIGNING_KEY|PROXY_TOKEN_SIGNING_KEY|CRON_SHARED_SECRET)
       echo "none: make it yourself with openssl rand -base64 48" ;;
     *) echo "" ;;
