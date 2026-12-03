@@ -832,7 +832,7 @@ async fn capacity_past_the_wait_on_resume_fails_keeping_an_incomplete_machine() 
         .execute(&app.db.pool)
         .await
         .unwrap();
-    app.core.sweep().await.unwrap();
+    app.core.sweep().await.unwrap().expect("no other sweep runs");
     assert!(app.provider.with(|s| s.destroyed.is_empty()), "the sweep kept it");
 
     // The next message resumes the same machine.
@@ -1390,7 +1390,7 @@ async fn a_machine_that_cannot_be_destroyed_keeps_its_slot_until_the_sweep() {
 
     app.provider.with(|s| s.destroy_fails = false);
     age_machines(&app, a).await;
-    let report = app.core.sweep().await.unwrap();
+    let report = app.core.sweep().await.unwrap().expect("no other sweep runs");
     assert_eq!(report.machines_destroyed, 1);
     let rb = run(&app, &next_boot(&app, &mut seen).await).await;
     assert_eq!(rb.thread, b);

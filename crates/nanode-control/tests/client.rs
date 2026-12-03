@@ -4,7 +4,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{ClientConn, Read, TestApp, item, turn_started};
+use common::{ClientConn, Read, TestApp, WAIT, item, turn_started};
 use nanode_control::store::NewEvent;
 use nanode_proto::EventData;
 use nanode_proto::client::{ClientOp, SendMessage, ServerMsg, Subscribe, close};
@@ -424,6 +424,17 @@ async fn deleting_a_user_removes_their_rows_and_keeps_their_spend() {
         .execute(pool)
         .await
         .unwrap();
+    // The thread is kept, `deleting`, for the reaper to destroy its
+    // machines and objects first (data-model.md); its rows go with it.
+    assert_eq!(app.state(thread).await, "deleting");
+    let ok = tokio::time::timeout(WAIT, async {
+        while app.core.store.thread(thread).await.unwrap().is_some() {
+            app.core.tick().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(ok.is_ok(), "the reaper never deleted the thread");
     for table in [
         "events",
         "client_messages",
@@ -491,12 +502,12 @@ async fn deleting_a_user_between_two_updates_of_their_thread_does_not_deadlock()
         .expect("the second update of the thread row");
     tx.commit().await.unwrap();
     deleting.await.unwrap().expect("the user's deletion");
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM threads WHERE id = $1")
-        .bind(thread)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(left, 0, "the thread went with its user");
+    // The thread is kept for the reaper, `deleting` (data-model.md).
+    assert_eq!(
+        app.state(thread).await,
+        "deleting",
+        "the thread goes with its user"
+    );
 
     // A thread of no user is still refused.
     let orphan = sqlx::query("INSERT INTO threads (id, user_id, title, model) VALUES ($1, $2, 't', 'm')")

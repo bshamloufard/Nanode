@@ -1987,6 +1987,17 @@ async fn deleting_the_user_removes_every_row_linking_made() {
         .unwrap();
         assert_eq!(left, 0, "{table} kept rows of a deleted user");
     }
+    // The thread is kept, `deleting`, until the reaper deletes it; its
+    // watches go with it.
+    assert_eq!(gh.app.state(thread).await, "deleting");
+    let ok = tokio::time::timeout(WAIT, async {
+        while gh.app.core.store.thread(thread).await.unwrap().is_some() {
+            gh.app.core.tick().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(ok.is_ok(), "the reaper never deleted the thread");
     let watches: i64 = sqlx::query_scalar("SELECT count(*) FROM thread_watches WHERE thread_id = $1")
         .bind(thread)
         .fetch_one(pool)

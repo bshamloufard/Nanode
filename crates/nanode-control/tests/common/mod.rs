@@ -1027,6 +1027,9 @@ pub fn fast_tunables() -> Tunables {
         user_request_burst: 100_000,
         address_requests_per_sec: 100_000,
         address_request_burst: 100_000,
+        // Like the reaper's timer (`tick_interval`), the sweep's runs only
+        // where a test sets it.
+        sweep_first_after: Duration::from_secs(3600),
         ..Tunables::default()
     }
 }

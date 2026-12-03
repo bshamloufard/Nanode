@@ -150,6 +150,12 @@ pub struct Tunables {
     /// The most addresses with a bucket of their own; past it, new
     /// addresses share one (`rate::Buckets::admit`) (100 000).
     pub address_buckets_max: usize,
+    /// How long after the start the service's own timer runs the first
+    /// sweep (data-model.md, The reaper: shortly after start) (1 minute).
+    pub sweep_first_after: Duration,
+    /// How often the service's own timer runs the sweep after that
+    /// (hourly).
+    pub sweep_interval: Duration,
 }
 
 impl Default for Tunables {
@@ -210,6 +216,8 @@ impl Default for Tunables {
             address_requests_per_sec: 5,
             address_request_burst: 50,
             address_buckets_max: 100_000,
+            sweep_first_after: Duration::from_secs(60),
+            sweep_interval: Duration::from_secs(60 * 60),
         }
     }
 }
@@ -284,6 +292,8 @@ pub struct CoreInner {
     timer: tokio::sync::Notify,
     /// Queue starts asked for and not yet run, coalesced.
     pub(crate) promotions: crate::lifecycle::Promotions,
+    /// Held while a sweep runs: one at a time in this process.
+    pub(crate) sweeping: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::ops::Deref for Core {
@@ -353,6 +363,7 @@ impl Core {
             started_at: chrono::Utc::now(),
             timer: tokio::sync::Notify::new(),
             promotions: crate::lifecycle::Promotions::default(),
+            sweeping: Arc::default(),
         }))
     }
 

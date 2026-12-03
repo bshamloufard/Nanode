@@ -105,7 +105,7 @@ impl Feature {
                 "The key users' secrets are sealed with. Off without it: the secrets routes answer unavailable and daemons get no secrets."
             }
             Feature::Cron => {
-                "The bearer (32 bytes or more) Supabase Cron calls /internal/cron/tick and /internal/cron/sweep with. Off without it: the cron routes are refused, so nothing outside the process runs the reaper while the service sleeps, and nothing runs the hourly sweep at all (it has no in-process timer)."
+                "The bearer (32 bytes or more) Supabase Cron calls /internal/cron/tick and /internal/cron/sweep with. Off without it: the cron routes are refused, so the reaper and the hourly sweep run only on the service's own timers, and not while the service sleeps."
             }
         }
     }
