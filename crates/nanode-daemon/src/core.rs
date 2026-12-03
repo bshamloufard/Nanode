@@ -90,9 +90,11 @@ enum Internal {
     },
     /// `bash.check` let pushes through on these approvals.
     PushApprovalsUsed(Vec<PushApproval>),
-    /// A screen tool's request to the control plane (`artifact.*`).
+    /// A screen tool's request to the control plane (`artifact.*`), kept
+    /// until its deadline.
     ToolRequest {
         call: Box<DaemonCall>,
+        deadline: Instant,
         reply: oneshot::Sender<Result<Value, ErrorInfo>>,
     },
     /// The desktop started, stopped or changed hands.
@@ -232,6 +234,7 @@ pub fn start(
             runner.clone(),
             &settings,
             tool_requests(internal_tx.clone()),
+            open_run(target.subscribe()),
         ),
         desktop,
         settings,
@@ -422,7 +425,8 @@ enum Purpose {
     Cancel,
     /// `capsule.begin` or `capsule.commit` for the capsule writer.
     Capsule(oneshot::Sender<Result<Value, ErrorInfo>>),
-    /// `artifact.*` for a screen tool.
+    /// `artifact.*` for a screen tool. Dropped unanswered at its deadline,
+    /// which the tool set: the tool then knows only that no answer came.
     Tool(oneshot::Sender<Result<Value, ErrorInfo>>),
 }
 
@@ -1692,17 +1696,20 @@ impl Core {
 
     fn on_settled(&mut self, aborted: bool) {
         self.cancel_approvals();
-        // A recording the run did not stop is discarded with it.
-        let tools = self.tools.clone();
-        tokio::spawn(async move { tools.run_ended().await });
         let outs = self.items.close_all();
         self.emit_outs(outs);
         let by = self.run_abort.take();
         let fate = self.started_fate();
-        let Some(turn) = self.turn.take() else {
+        let turn = self.turn.take();
+        self.publish_turn();
+        // A recording the run did not stop is discarded with it, however the
+        // run ended. After the turn is published as closed, so that no
+        // recording starts in it once this discard has looked.
+        let tools = self.tools.clone();
+        tokio::spawn(async move { tools.run_ended().await });
+        let Some(turn) = turn else {
             return;
         };
-        self.publish_turn();
         let (status, error, aborted_by) = if aborted {
             (TurnStatus::Aborted, None, by)
         } else if let Some(message) = &turn.last_error {
@@ -1967,11 +1974,18 @@ impl Core {
     }
 
     fn add_request(&mut self, key: String, call: DaemonCall, purpose: Purpose) {
+        let deadline = Instant::now() + self.timing.request_timeout;
+        self.add_request_until(key, call, purpose, deadline);
+    }
+
+    /// Sends a request now if the link is up, and again after every
+    /// reconnect with the same key, until it is answered or `deadline`.
+    fn add_request_until(&mut self, key: String, call: DaemonCall, purpose: Purpose, deadline: Instant) {
         self.requests.push(PendingRequest {
             key,
             call,
             id: None,
-            deadline: Instant::now() + self.timing.request_timeout,
+            deadline,
             purpose,
         });
         let i = self.requests.len() - 1;
@@ -2254,9 +2268,13 @@ impl Core {
                     }
                 }
             }
-            Internal::ToolRequest { call, reply } => {
+            Internal::ToolRequest {
+                call,
+                deadline,
+                reply,
+            } => {
                 let key = self.new_key("tool");
-                self.add_request(key, *call, Purpose::Tool(reply));
+                self.add_request_until(key, *call, Purpose::Tool(reply), deadline);
             }
             Internal::Desktop(state) => {
                 tracing::info!(running = state.running, control = %state.control, reason = %state.reason, "desktop");
@@ -2601,17 +2619,13 @@ impl Core {
             self.offline_aborted = true;
             self.abort_run(Some(AbortReason::Offline), CancelReason::Offline);
         }
-        let expired: Vec<usize> = self
-            .requests
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| now >= r.deadline)
-            .map(|(i, _)| i)
-            .rev()
-            .collect();
-        for i in expired {
-            let request = self.requests.remove(i);
+        for request in take_expired(&mut self.requests, now) {
             tracing::warn!(key = %request.key, method = request.call.tag(), "a request got no answer in time");
+            if matches!(request.purpose, Purpose::Tool(_)) {
+                // The tool stopped waiting at this deadline; whether the
+                // control plane carried it out is not known.
+                continue;
+            }
             self.finish_request(
                 request,
                 Err(ErrorInfo::new(
@@ -2655,17 +2669,36 @@ fn agent_home(runner: &Runner, settings: &Settings) -> PathBuf {
     }
 }
 
+/// Removes the requests whose deadline has passed, in the order they were
+/// made.
+fn take_expired(requests: &mut Vec<PendingRequest>, now: Instant) -> Vec<PendingRequest> {
+    let (expired, kept) = std::mem::take(requests)
+        .into_iter()
+        .partition(|r| now >= r.deadline);
+    *requests = kept;
+    expired
+}
+
 /// How the screen tools reach the control plane: through the core, which
-/// keys, sends and resends the request like its own.
+/// keys, sends and resends the request like its own until the tool's
+/// deadline.
 fn tool_requests(internal: mpsc::UnboundedSender<Internal>) -> crate::record::ControlFn {
-    std::sync::Arc::new(move |call| {
+    std::sync::Arc::new(move |call, deadline| {
         let (reply, answer) = oneshot::channel();
         let _ = internal.send(Internal::ToolRequest {
             call: Box::new(call),
+            deadline,
             reply,
         });
         answer
     })
+}
+
+/// The run the screen tools see as open: the turn the core last published
+/// ([`Core::publish_turn`]), which is current at the end of every message
+/// the core handles and at once when a run ends ([`Core::on_settled`]).
+fn open_run(target: watch::Receiver<Target>) -> crate::record::RunFn {
+    std::sync::Arc::new(move || target.borrow().turn_id)
 }
 
 /// The text Pi is given: a leading `/` gets a space before it, so Pi does
@@ -2967,6 +3000,63 @@ mod tests {
         assert_eq!(model_error("529 {}").code, codes::OVERLOADED.into());
         assert_eq!(model_error("500 {}").code, codes::MODEL_ERROR.into());
         assert_eq!(model_error("Connection error.").code, codes::MODEL_ERROR.into());
+    }
+
+    fn pending(key: &str, purpose: Purpose, deadline: Instant) -> PendingRequest {
+        PendingRequest {
+            key: key.to_owned(),
+            call: DaemonCall::ArtifactCommit(nanode_proto::daemon::ArtifactCommit {
+                artifact_id: Uuid::nil(),
+            }),
+            id: Some(1),
+            deadline,
+            purpose,
+        }
+    }
+
+    #[test]
+    fn a_tool_request_is_kept_until_the_deadline_its_tool_gave() {
+        let now = Instant::now();
+        let (tool_tx, mut tool_rx) = oneshot::channel();
+        let (capsule_tx, _capsule_rx) = oneshot::channel();
+        let mut requests = vec![
+            pending("tool-1", Purpose::Tool(tool_tx), now + Duration::from_secs(600)),
+            pending(
+                "capsule-1",
+                Purpose::Capsule(capsule_tx),
+                now + Duration::from_secs(60),
+            ),
+        ];
+        let keys = |r: &[PendingRequest]| r.iter().map(|r| r.key.clone()).collect::<Vec<_>>();
+        let gone = take_expired(&mut requests, now + Duration::from_secs(61));
+        assert_eq!(keys(&gone), ["capsule-1"]);
+        assert_eq!(keys(&requests), ["tool-1"]);
+        assert!(take_expired(&mut requests, now + Duration::from_secs(599)).is_empty());
+        let gone = take_expired(&mut requests, now + Duration::from_secs(600));
+        assert_eq!(keys(&gone), ["tool-1"]);
+        assert!(requests.is_empty());
+        // Dropped, the tool hears there was no answer.
+        drop(gone);
+        assert!(matches!(
+            tool_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+    }
+
+    #[test]
+    fn a_tool_request_carries_the_deadline_its_tool_gave() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let deadline = Instant::now() + Duration::from_secs(600);
+        let _answer = tool_requests(tx)(
+            DaemonCall::ArtifactCommit(nanode_proto::daemon::ArtifactCommit {
+                artifact_id: Uuid::nil(),
+            }),
+            deadline,
+        );
+        match rx.try_recv() {
+            Ok(Internal::ToolRequest { deadline: got, .. }) => assert_eq!(got, deadline),
+            _ => panic!("no tool request"),
+        }
     }
 
     #[test]

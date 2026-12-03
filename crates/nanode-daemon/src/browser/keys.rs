@@ -1,6 +1,7 @@
 //! Key names for `browser_press` (`Enter`, `Tab`, `Control+a`) as the
 //! fields of CDP's `Input.dispatchKeyEvent`. The names are the DOM's `key`
-//! values; modifiers are joined with `+`.
+//! values; modifiers are joined with `+`. Shift with a letter, digit or
+//! punctuation types what it types on a US keyboard (`Shift+1` is `!`).
 
 /// One key press, ready for `Input.dispatchKeyEvent`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +47,32 @@ const NAMED: &[(&str, &str, u32, &str)] = &[
     ("F10", "F10", 121, ""),
     ("F11", "F11", 122, ""),
     ("F12", "F12", 123, ""),
+];
+
+/// Digits and punctuation on a US keyboard: (character, with Shift, code,
+/// key code). Shift with the first types the second.
+const US_KEYS: &[(char, char, &str, u32)] = &[
+    ('1', '!', "Digit1", 49),
+    ('2', '@', "Digit2", 50),
+    ('3', '#', "Digit3", 51),
+    ('4', '$', "Digit4", 52),
+    ('5', '%', "Digit5", 53),
+    ('6', '^', "Digit6", 54),
+    ('7', '&', "Digit7", 55),
+    ('8', '*', "Digit8", 56),
+    ('9', '(', "Digit9", 57),
+    ('0', ')', "Digit0", 48),
+    ('-', '_', "Minus", 189),
+    ('=', '+', "Equal", 187),
+    ('[', '{', "BracketLeft", 219),
+    (']', '}', "BracketRight", 221),
+    ('\\', '|', "Backslash", 220),
+    (';', ':', "Semicolon", 186),
+    ('\'', '"', "Quote", 222),
+    (',', '<', "Comma", 188),
+    ('.', '>', "Period", 190),
+    ('/', '?', "Slash", 191),
+    ('`', '~', "Backquote", 192),
 ];
 
 /// Other spellings agents use.
@@ -115,14 +142,21 @@ pub fn parse(spec: &str) -> Result<Press, String> {
         ));
     };
     let shifted = modifiers & 8 != 0;
-    let typed = if shifted { c.to_ascii_uppercase() } else { c };
-    let (code, key_code) = match c {
-        'a'..='z' | 'A'..='Z' => (
+    let row = US_KEYS
+        .iter()
+        .find(|(plain, shift, ..)| c == *plain || c == *shift);
+    let (typed, code, key_code) = match (c, row) {
+        ('a'..='z' | 'A'..='Z', _) => (
+            if shifted { c.to_ascii_uppercase() } else { c },
             format!("Key{}", c.to_ascii_uppercase()),
             u32::from(c.to_ascii_uppercase()),
         ),
-        '0'..='9' => (format!("Digit{c}"), u32::from(c)),
-        _ => (String::new(), 0),
+        (_, Some((plain, shift, code, key_code))) => (
+            if shifted && c == *plain { *shift } else { c },
+            (*code).to_owned(),
+            *key_code,
+        ),
+        _ => (c, String::new(), 0),
     };
     Ok(Press {
         key: typed.to_string(),
@@ -158,6 +192,31 @@ mod tests {
         assert_eq!((back.key.as_str(), back.modifiers), ("Tab", 8));
         assert_eq!(parse("Ctrl++").unwrap().key, "+");
         assert_eq!(parse("esc").unwrap().key, "Escape");
+    }
+
+    #[test]
+    fn shift_types_the_shifted_character_of_a_us_keyboard() {
+        let fields = |p: Press| (p.key, p.code, p.key_code, p.text);
+        let s = |v: &str| v.to_owned();
+        assert_eq!(
+            fields(parse("Shift+1").unwrap()),
+            (s("!"), s("Digit1"), 49, s("!"))
+        );
+        assert_eq!(
+            fields(parse("Shift+/").unwrap()),
+            (s("?"), s("Slash"), 191, s("?"))
+        );
+        assert_eq!(
+            fields(parse("Shift+'").unwrap()),
+            (s("\""), s("Quote"), 222, s("\""))
+        );
+        assert_eq!(parse("Shift+=").unwrap().text, "+");
+        assert_eq!(parse("Shift+a").unwrap().text, "A");
+        // Unshifted punctuation, and a shifted character named itself.
+        assert_eq!(fields(parse("-").unwrap()), (s("-"), s("Minus"), 189, s("-")));
+        assert_eq!(fields(parse("@").unwrap()), (s("@"), s("Digit2"), 50, s("@")));
+        // A shortcut types nothing.
+        assert_eq!(parse("Control+Shift+1").unwrap().text, "");
     }
 
     #[test]

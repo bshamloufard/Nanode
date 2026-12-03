@@ -27,14 +27,17 @@
 //! | `screen.scroll` | `x`, `y`, `dx?`, `dy?` (wheel steps; positive is right and down) |
 //! | `record.start` | `title?` |
 //! | `record.stop` | `title?` |
+//! | `record.note` | none: what the next answer would add about a recording that reached its cap |
 //!
 //! While the user holds the desktop, every method that sends input (the
 //! browser's included, as it acts on the screen the user is using) is
-//! refused with `user_has_control`; screenshots, snapshots and recording
-//! still work.
+//! refused with `user_has_control`, before anything is started for it;
+//! screenshots, snapshots and recording still work.
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use base64::Engine as _;
 use nanode_proto::{ControlHolder, ErrorInfo, codes};
@@ -42,7 +45,7 @@ use serde_json::{Value, json};
 
 use crate::browser::{Browser, BrowserConfig};
 use crate::desktop::{Button, Desktop, DesktopError, Input, Screen};
-use crate::record::{ControlFn, Recorder, RecorderConfig};
+use crate::record::{ControlFn, Recorder, RecorderConfig, RunFn};
 use crate::screen::{self, MAX_SHOT};
 use crate::settings::Settings;
 use crate::socket::LocalReply;
@@ -53,6 +56,13 @@ pub const USER_HAS_CONTROL: &str = "user_has_control";
 
 /// The longest text `screen.type` takes.
 const MAX_TYPED: usize = 10_000;
+
+/// The most `screen.screenshot` calls at a time: each holds a PNG of up to
+/// 32 MiB and its base64 in the daemon's memory.
+const MAX_SHOTS: usize = 2;
+
+/// How long a screenshot waits for its turn before it is refused.
+const SHOT_WAIT: Duration = Duration::from_secs(20);
 
 /// Whether `method` is one of the screen tools'.
 pub fn serves(method: &str) -> bool {
@@ -71,14 +81,26 @@ struct Inner {
     cwd: PathBuf,
     browser: Browser,
     recorder: Recorder,
+    /// Turns for `screen.screenshot` ([`MAX_SHOTS`]).
+    shots: tokio::sync::Semaphore,
+    /// [`SHOT_WAIT`], in milliseconds; shorter in tests.
+    shot_wait_ms: AtomicU64,
 }
 
 impl Tools {
     /// The tools for the agent run by `runner`, on `desktop`, asking the
-    /// control plane through `control`.
-    pub fn new(desktop: Desktop, runner: Runner, settings: &Settings, control: ControlFn) -> Self {
+    /// control plane through `control`; `open_run` says which run is open.
+    pub fn new(
+        desktop: Desktop,
+        runner: Runner,
+        settings: &Settings,
+        control: ControlFn,
+        open_run: RunFn,
+    ) -> Self {
         let home = agent_home(&runner, settings);
         let cwd = settings.workspace.clone();
+        // Beside the desktop's `desktop.pid`.
+        let run_dir = crate::files::run_dir(&settings.home);
         Self::with(
             desktop,
             BrowserConfig {
@@ -86,25 +108,31 @@ impl Tools {
                 runner: runner.clone(),
                 home,
                 cwd: cwd.clone(),
+                pid_file: run_dir.join("browser.pid"),
             },
             RecorderConfig {
                 runner,
                 cwd,
-                dir: crate::files::run_dir(&settings.home).join("record"),
+                dir: run_dir.join("record"),
+                pid_file: run_dir.join("recorder.pid"),
                 max_duration: crate::record::MAX_DURATION,
                 max_bytes: crate::record::MAX_BYTES,
                 http: crate::capsule::transfer::client(),
             },
             control,
+            open_run,
         )
     }
 
-    /// The tools with every setting given; for tests.
+    /// The tools with every setting given. Ends a browser and a recorder
+    /// an earlier daemon left running, and empties the recordings'
+    /// directory.
     pub fn with(
         desktop: Desktop,
         browser: BrowserConfig,
         recorder: RecorderConfig,
         control: ControlFn,
+        open_run: RunFn,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -112,13 +140,39 @@ impl Tools {
                 runner: recorder.runner.clone(),
                 cwd: recorder.cwd.clone(),
                 browser: Browser::new(browser),
-                recorder: Recorder::new(recorder, control),
+                recorder: Recorder::new(recorder, control, open_run),
+                shots: tokio::sync::Semaphore::new(MAX_SHOTS),
+                shot_wait_ms: AtomicU64::new(SHOT_WAIT.as_millis() as u64),
             }),
         }
     }
 
-    /// Answers one call.
+    /// Answers one call. The first answer after a recording reached its cap
+    /// says so; `record.note` answers only that (the extension asks it after
+    /// the tools the daemon does not answer).
     pub async fn call(&self, method: &str, params: &Value) -> LocalReply {
+        let recorder = &self.inner.recorder;
+        if method == "record.note" {
+            return Ok(json!({ "text": recorder.take_note().unwrap_or_default() }));
+        }
+        let answer = self.answer(method, params).await;
+        let Some(note) = recorder.take_note() else {
+            return answer;
+        };
+        match answer {
+            Ok(mut value) => {
+                let text = value["text"].as_str().unwrap_or_default();
+                value["text"] = json!(format!("{text}\n\nNote: {note}"));
+                Ok(value)
+            }
+            Err(mut e) => {
+                e.message = format!("{}\n\nNote: {note}", e.message);
+                Err(e)
+            }
+        }
+    }
+
+    async fn answer(&self, method: &str, params: &Value) -> LocalReply {
         let inner = &self.inner;
         let text = |name: &str| params.get(name).and_then(Value::as_str);
         let required = |name: &str| {
@@ -169,6 +223,20 @@ impl Tools {
                 inner.browser.close().await
             }
             "screen.screenshot" => {
+                let wait = Duration::from_millis(inner.shot_wait_ms.load(Ordering::Relaxed));
+                let _turn = tokio::time::timeout(wait, inner.shots.acquire())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .ok_or_else(|| {
+                        ErrorInfo::new(
+                            codes::RATE_LIMITED,
+                            format!(
+                                "{MAX_SHOTS} screenshots were already being taken for {} s; try again",
+                                wait.as_secs()
+                            ),
+                        )
+                    })?;
                 let screen = self.screen().await?;
                 let shot = screen::screenshot(&inner.runner, &inner.cwd, &screen)
                     .await
@@ -189,6 +257,7 @@ impl Tools {
                 Ok(image(said, &shot.png, shot.width, shot.height))
             }
             "screen.click" => {
+                self.agent_holds()?;
                 let screen = self.screen().await?;
                 let (x, y) = point(&screen, params, "x", "y")?;
                 let button = match text("button").unwrap_or("left") {
@@ -211,12 +280,14 @@ impl Tools {
                 Ok(json!({"text": format!("Clicked at ({x}, {y}) on the display.")}))
             }
             "screen.move" => {
+                self.agent_holds()?;
                 let screen = self.screen().await?;
                 let (x, y) = point(&screen, params, "x", "y")?;
                 self.input(Input::Move { x, y }).await?;
                 Ok(json!({"text": format!("Moved the pointer to ({x}, {y}) on the display.")}))
             }
             "screen.drag" => {
+                self.agent_holds()?;
                 let screen = self.screen().await?;
                 let from = point(&screen, params, "from_x", "from_y")?;
                 let to = point(&screen, params, "to_x", "to_y")?;
@@ -229,6 +300,7 @@ impl Tools {
                 Ok(json!({"text": "Dragged."}))
             }
             "screen.type" => {
+                self.agent_holds()?;
                 let typed = required("text")?;
                 if typed.chars().count() > MAX_TYPED {
                     return Err(ErrorInfo::new(
@@ -244,6 +316,7 @@ impl Tools {
                 Ok(json!({"text": format!("Typed {} characters.", typed.chars().count())}))
             }
             "screen.key" => {
+                self.agent_holds()?;
                 let keys = required("keys")?;
                 self.screen().await?;
                 self.input(Input::Key {
@@ -253,6 +326,7 @@ impl Tools {
                 Ok(json!({"text": format!("Pressed {keys}.")}))
             }
             "screen.scroll" => {
+                self.agent_holds()?;
                 let screen = self.screen().await?;
                 let (x, y) = point(&screen, params, "x", "y")?;
                 let steps = |name: &str| {
@@ -267,6 +341,8 @@ impl Tools {
                 Ok(json!({"text": format!("Scrolled {dx} right and {dy} down at ({x}, {y}).")}))
             }
             "record.start" => {
+                // Before the desktop is started for it.
+                inner.recorder.run()?;
                 let screen = self.screen().await?;
                 inner.recorder.start(&screen, text("title")).await
             }
@@ -278,16 +354,17 @@ impl Tools {
         }
     }
 
-    /// The run ended: a recording that was not stopped is discarded.
+    /// The run ended, however it ended: a recording that was not stopped
+    /// is discarded.
     pub async fn run_ended(&self) {
-        self.inner.recorder.discard().await;
+        self.inner.recorder.run_ended().await;
     }
 
     /// The harness stopped or the daemon is exiting: the browser and any
     /// recording end.
     pub async fn stop(&self) {
         let inner = &self.inner;
-        tokio::join!(inner.recorder.discard(), async {
+        tokio::join!(inner.recorder.run_ended(), async {
             let _ = inner.browser.close().await;
         });
     }
@@ -299,6 +376,20 @@ impl Tools {
             self.inner.browser.process_group().await,
             self.inner.recorder.pid().await,
         )
+    }
+
+    /// For tests: holds `n` screenshot turns.
+    #[cfg(test)]
+    pub async fn hold_shots(&self, n: u32) -> tokio::sync::SemaphorePermit<'_> {
+        self.inner.shots.acquire_many(n).await.expect("open")
+    }
+
+    /// For tests: how long a screenshot waits for its turn.
+    #[cfg(test)]
+    pub fn set_shot_wait(&self, wait: Duration) {
+        self.inner
+            .shot_wait_ms
+            .store(wait.as_millis() as u64, Ordering::Relaxed);
     }
 
     async fn screen(&self) -> Result<Screen, ErrorInfo> {
@@ -315,6 +406,16 @@ impl Tools {
         } else {
             Ok(())
         }
+    }
+}
+
+/// Deletes the record of a process group made with
+/// [`crate::harness::record_group`], if it still names `pgid`.
+pub fn forget_group(path: &std::path::Path, pgid: i32) {
+    let names_it = std::fs::read_to_string(path)
+        .is_ok_and(|text| text.split_whitespace().next() == Some(pgid.to_string().as_str()));
+    if names_it {
+        let _ = std::fs::remove_file(path);
     }
 }
 

@@ -125,7 +125,10 @@ description: How to work inside a Nanode sandbox - which tools to prefer, where 
   The screen starts when one of these tools first needs it.
 - To show the user that something works, record it: `record_screen` with
   action `start`, do it, then action `stop` with a title. The video reaches
-  the user's phone.
+  the user's phone. A recording is capped at 5 minutes (and in size): at
+  the cap it stops and is published by itself, and your next tool result
+  says so. Stop it before you finish: a recording still running when the
+  run ends is discarded, however the run ends.
 - While the user has control of the screen, the tools that click or type are
   refused; screenshots still work. Wait for the user to hand it back.
 - Keep `notes.md` (named in your system prompt) current: what you are doing,
