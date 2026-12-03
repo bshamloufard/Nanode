@@ -318,6 +318,16 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         .method_not_allowed_fallback(crate::api::not_found)
         .layer(axum::middleware::from_fn_with_state(core.clone(), poke_timer));
     let background = core.spawn_background();
+    // A one-off count, logged; the service does not wait for it.
+    tokio::spawn({
+        let core = core.clone();
+        async move {
+            tokio::select! {
+                () = crate::secrets::count_unopenable(core.clone()) => {}
+                () = core.shutdown.cancelled() => {}
+            }
+        }
+    });
     Ok(Service {
         router,
         core,

@@ -379,6 +379,46 @@ async fn tell_daemons(core: &Core, user: Uuid) {
     }
 }
 
+/// Count the stored secrets that no key of the ring opens, and warn when
+/// there are any: their users' daemons get them no more until the users
+/// set them again (a key version dropped from `SECRETS_ENCRYPTION_KEYS`, or
+/// replaced by another key). Run once at start, in the background; reads
+/// the rows a page at a time.
+pub async fn count_unopenable(core: Core) {
+    const PAGE: i64 = 500;
+    let Some(ring) = core.config.secrets_keys.as_ref() else {
+        return;
+    };
+    let (mut unopenable, mut after) = (0u64, None);
+    loop {
+        let page = match core.store.sealed_secrets_page(after.as_ref(), PAGE).await {
+            Ok(page) => page,
+            Err(e) => {
+                tracing::warn!(error = %e, "secrets: counting the stored secrets that do not open failed");
+                return;
+            }
+        };
+        let full = i64::try_from(page.len()).unwrap_or(i64::MAX) >= PAGE;
+        for (user, row) in &page {
+            if ring.open(*user, &row.name, &row.sealed).is_err() {
+                unopenable += 1;
+            }
+        }
+        if !full {
+            break;
+        }
+        after = page.last().map(|(user, row)| (*user, row.name.clone()));
+    }
+    if unopenable > 0 {
+        tracing::warn!(
+            unopenable,
+            "secrets: {unopenable} stored secrets open with no key in the ring; daemons do not \
+             get them until their users set them again (keep old key versions in \
+             SECRETS_ENCRYPTION_KEYS until then)"
+        );
+    }
+}
+
 /// `secrets.list` for a daemon of a thread of `user_id`: every secret that
 /// opens, by name. With no key configured, none. A row that does not open
 /// is left out and logged by name. Answered afresh each time: the result

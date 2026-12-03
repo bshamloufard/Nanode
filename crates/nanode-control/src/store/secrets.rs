@@ -80,6 +80,41 @@ impl Store {
         .await?)
     }
 
+    /// Every user's secrets as stored, `limit` at a time, by user and name,
+    /// after `after` (a user and name from the last page).
+    pub async fn sealed_secrets_page(
+        &self,
+        after: Option<&(Uuid, String)>,
+        limit: i64,
+    ) -> StoreResult<Vec<(Uuid, SecretRow)>> {
+        let rows: Vec<(Uuid, String, Vec<u8>, Vec<u8>, i32)> = sqlx::query_as(
+            "SELECT user_id, name, ciphertext, nonce, key_version FROM user_secrets
+             WHERE $1::uuid IS NULL OR (user_id, name) > ($1, $2)
+             ORDER BY user_id, name LIMIT $3",
+        )
+        .bind(after.map(|a| a.0))
+        .bind(after.map(|a| a.1.as_str()))
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(user, name, ciphertext, nonce, key_version)| {
+                (
+                    user,
+                    SecretRow {
+                        name,
+                        sealed: SealedSecret {
+                            ciphertext,
+                            nonce,
+                            key_version,
+                        },
+                    },
+                )
+            })
+            .collect())
+    }
+
     /// Make or replace a secret. A new name is refused once the user has
     /// `max` secrets, and any value that would bring the user's values
     /// together past `max_bytes` (a replaced value no longer counts). The

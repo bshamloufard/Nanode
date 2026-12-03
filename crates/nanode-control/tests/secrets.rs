@@ -330,6 +330,34 @@ async fn a_row_moved_to_another_user_or_name_does_not_open() {
 }
 
 #[tokio::test]
+async fn at_start_the_secrets_no_key_opens_are_counted_in_the_log() {
+    let log = capture_log();
+    let db = need_db!();
+    let (k1, k2) = (random_key(), random_key());
+    let app = start(db, vec![(1, k1)]).await;
+    let (user, token) = app.user();
+    // Seven, a count no other test of this file leaves unopened.
+    for i in 0..7 {
+        assert_eq!(put(&app, &token, &format!("S_{i}"), &value()).await.0, 204);
+    }
+    // Restarted with version 1 replaced by another key under version 2:
+    // all seven open with no key, and the names are still listed.
+    let TestApp { db, core, .. } = app;
+    core.shutdown.cancel();
+    let app = start(db, vec![(2, k2)]).await;
+    let token = app.jwks.token(user);
+    assert_eq!(names(&app, &token).await.len(), 7);
+    let said = "7 stored secrets open with no key";
+    let seen = tokio::time::timeout(Duration::from_secs(10), async {
+        while !log.contains(said) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(seen.is_ok(), "the start did not count them");
+}
+
+#[tokio::test]
 async fn keys_rotate_and_a_wrong_key_fails_closed() {
     let log = capture_log();
     let db = need_db!();
