@@ -524,6 +524,15 @@ impl TestApp {
         }
     }
 
+    /// Stop this control plane and start another on the same database, as a
+    /// restart does. Session tokens stay valid (the signing keys are the
+    /// test configuration's); access tokens must be made again.
+    pub async fn restart(self) -> Self {
+        let TestApp { db, core, .. } = self;
+        core.shutdown.cancel();
+        Self::start(db).await
+    }
+
     pub fn url(&self, path: &str) -> String {
         format!("http://{}{path}", self.addr)
     }

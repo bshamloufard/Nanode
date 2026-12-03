@@ -146,6 +146,10 @@ pub struct CoreInner {
     seen_users: Mutex<std::collections::HashSet<Uuid>>,
     /// Stops background work and sockets on shutdown.
     pub shutdown: tokio_util::sync::CancellationToken,
+    /// When this process started. The reaper measures a daemon's absence and
+    /// a turn's silence from no earlier than this, so daemons get the full
+    /// interval to reconnect after a restart.
+    pub started_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl std::ops::Deref for Core {
@@ -197,6 +201,7 @@ impl Core {
             thread_locks: Mutex::new(HashMap::new()),
             seen_users: Mutex::new(std::collections::HashSet::new()),
             shutdown: tokio_util::sync::CancellationToken::new(),
+            started_at: chrono::Utc::now(),
         }))
     }
 

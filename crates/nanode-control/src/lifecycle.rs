@@ -359,9 +359,16 @@ impl Core {
         for (thread, max_turn_secs) in self.store.threads_with_open_turn().await? {
             self.check_turn_limits(&thread, max_turn_secs).await?;
         }
-        // 3. Daemons gone for too long.
+        // 3. Daemons gone for too long, counting from no earlier than this
+        //    process's start: after a restart every daemon is away.
         let connected = self.hub.connected_threads();
-        for thread in self.store.unseen_active(self.tunables.daemon_lost_after).await? {
+        let up = (Utc::now() - self.started_at).to_std().unwrap_or_default();
+        let unseen = if up >= self.tunables.daemon_lost_after {
+            self.store.unseen_active(self.tunables.daemon_lost_after).await?
+        } else {
+            Vec::new()
+        };
+        for thread in unseen {
             if connected.contains(&thread.id) {
                 continue;
             }
@@ -383,7 +390,8 @@ impl Core {
             return Ok(());
         };
         let now = Utc::now();
-        if let Some(asked) = thread.abort_requested_at {
+        // Silence and the abort grace count from no earlier than start-up.
+        if let Some(asked) = thread.abort_requested_at.map(|a| a.max(self.started_at)) {
             let grace = chrono::Duration::from_std(self.tunables.abort_grace).unwrap_or_default();
             if now - asked > grace {
                 tracing::warn!(thread_id = %thread.id, %turn_id, "turn still open after abort; daemon lost");
@@ -399,7 +407,11 @@ impl Core {
         let started = thread.turn_started_at.unwrap_or(now);
         let max_turn = chrono::Duration::seconds(i64::from(max_turn_secs));
         let idle = chrono::Duration::from_std(self.tunables.turn_idle_limit).unwrap_or_default();
-        let last_output = thread.last_daemon_output_at.unwrap_or(started).max(started);
+        let last_output = thread
+            .last_daemon_output_at
+            .unwrap_or(started)
+            .max(started)
+            .max(self.started_at);
         let reason = if now - started > max_turn {
             AbortReason::MaxTurn
         } else if now - last_output > idle {

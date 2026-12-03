@@ -208,6 +208,7 @@ safe to run concurrently and does, in order:
    the daemon as lost (daemon-protocol.md, Turn limits).
 3. `active` threads whose daemon has not been seen for 120 seconds
    (`sandboxes.last_seen_at`, no socket connected): declare the daemon lost.
+
 4. `active` threads idle past the user's `idle_to_warm_secs` with no open
    turn, and `active` threads woken for `capsule_stale`: start pausing.
 5. `warm` threads older than `warm_to_cold_secs`: start archiving, or wake
@@ -216,6 +217,10 @@ safe to run concurrently and does, in order:
 7. `deleting` threads: carry the deletion on.
 8. Threads waiting for a slot, when the user has a free slot: wake, longest
    waiting first.
+
+Steps 2 and 3 count silence and absence from no earlier than the start of
+the control-plane process, so that after a restart every daemon has the full
+interval to reconnect and no turn is aborted for the outage.
 
 `POST /internal/cron/sweep`, hourly, with the same secret:
 

@@ -207,6 +207,72 @@ async fn the_user_cap_makes_threads_wait_for_a_slot() {
 }
 
 #[tokio::test]
+async fn after_a_restart_daemons_get_the_full_interval_to_reconnect() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, w) = app.running_daemon(&token, thread).await;
+    let input = app
+        .core
+        .store
+        .thread(thread)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_input_seq;
+    let turn = Uuid::new_v4();
+    d.event(turn_started(1, turn, &[input])).await.unwrap();
+    let boot_id = app
+        .core
+        .store
+        .thread(thread)
+        .await
+        .unwrap()
+        .unwrap()
+        .daemon_boot_id
+        .unwrap();
+    drop(d);
+
+    // The control plane is down for an hour: everything it last recorded
+    // is old.
+    sqlx::query("UPDATE sandboxes SET last_seen_at = now() - interval '1 hour' WHERE thread_id = $1")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE threads SET state_since = now() - interval '2 hours',
+           turn_started_at = now() - interval '30 minutes',
+           last_daemon_output_at = now() - interval '1 hour' WHERE id = $1",
+    )
+    .bind(thread)
+    .execute(&app.db.pool)
+    .await
+    .unwrap();
+    let app = app.restart().await;
+
+    // The first tick of the new process neither loses the daemon nor
+    // aborts the silent turn.
+    app.core.tick().await.unwrap();
+    let t = app.core.store.thread(thread).await.unwrap().unwrap();
+    assert_eq!(t.state, "active");
+    assert_eq!(t.open_turn_id, Some(turn));
+    assert!(t.pending_abort.is_none());
+
+    // The daemon reconnects with its session token and carries on.
+    let mut d = DaemonConn::connect(&app, Some(w.session_token.expose()))
+        .await
+        .expect("session token accepted after the restart");
+    let welcome = d.hello(hello(boot_id, input, 2, Some(turn))).await;
+    assert_eq!(welcome.closed_turn_id, None);
+    assert!(welcome.abort.is_none());
+    d.send(&DaemonToControl::Status(status(Some(turn), input))).await;
+    app.core.tick().await.unwrap();
+    assert_eq!(app.state(thread).await, "active");
+}
+
+#[tokio::test]
 async fn a_daemon_gone_for_too_long_closes_the_turn_and_fails_the_thread() {
     let db = need_db!();
     let app = TestApp::start_with(db, |t| t.daemon_lost_after = Duration::from_millis(300)).await;
