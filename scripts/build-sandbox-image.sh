@@ -54,7 +54,9 @@ check "Chromium has all its libraries"        '! ldd /opt/chromium/chrome | grep
 as_agent "the display server runs"            'xdpyinfo | grep -q "dimensions: *1280x800"'
 as_agent "the window manager runs"            'openbox --sm-disable & sleep 1; kill -0 $!'
 as_agent "the VNC server listens on loopback" 'x11vnc -display :5 -localhost -nopw -norc -quiet -rfbport 5905 >/dev/null 2>&1 & for i in $(seq 50); do nc -z 127.0.0.1 5905 && exit 0; sleep 0.1; done; exit 1'
-as_agent "the web bridge serves noVNC"        'echo pw | /opt/nanode/bin/nanoded desktop-bridge --port 0 --vnc-port 5905 --web /usr/share/novnc >/tmp/bridge & for i in $(seq 50); do p=$(sed -n "s/^PORT=//p" /tmp/bridge); [ -n "$p" ] && break; sleep 0.1; done; curl -fs "http://127.0.0.1:$p/vnc.html" | grep -qi novnc'
+# The bridge is given its listening socket as standard input and serves only under its path.
+as_agent "the web bridge serves noVNC"        'export NANODE_VNC_PASSWORD=pw NANODE_WEB_PATH=/image-check-path-0123456789/; python3 -c "import os,socket; s=socket.socket(); s.bind((\"127.0.0.1\",5906)); s.listen(8); os.dup2(s.fileno(),0); os.execv(\"/opt/nanode/bin/nanoded\",[\"nanoded\",\"desktop-bridge\",\"--vnc-port\",\"5905\",\"--web\",\"/usr/share/novnc\"])" & u=http://127.0.0.1:5906; for i in $(seq 50); do curl -fs $u/image-check-path-0123456789/vnc.html >/dev/null && break; sleep 0.1; done; curl -fs $u/image-check-path-0123456789/vnc.html | grep -qi novnc && ! curl -fs $u/vnc.html >/dev/null'
+as_agent "the web bridge needs its path"      'export NANODE_VNC_PASSWORD=pw; ! /opt/nanode/bin/nanoded desktop-bridge --vnc-port 5905 --web /usr/share/novnc </dev/null'
 # Without a window manager, xdotool 3.20160805 on Xvfb leaves the pointer where it is.
 as_agent "xdotool moves the pointer"          'openbox --sm-disable >/dev/null 2>&1 & sleep 1; xdotool mousemove 10 20 && xdotool getmouselocation | grep -q "x:10 y:20"'
 as_agent "scrot and import take screenshots"  'scrot /tmp/s.png && test -s /tmp/s.png && import -window root /tmp/i.png && test -s /tmp/i.png'
