@@ -118,6 +118,23 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  pi.registerTool({
+    name: "record_setup_step",
+    label: "Record setup step",
+    description:
+      "Record a command that set up this environment (an install, a toolchain, a build of dependencies), " +
+      "so that it is run again when the sandbox is rebuilt from its capsule. Record it after it worked. " +
+      "Do not record commands that change the repository's files.",
+    promptSnippet: "Record a setup command for the environment recipe",
+    parameters: Type.Object({
+      command: Type.String({ description: "The shell command, exactly as you ran it" }),
+    }),
+    async execute(_toolCallId, params) {
+      await call("record_setup_step", { command: params.command });
+      return text(`Recorded: ${params.command}`);
+    },
+  });
+
   // Tells the agent early that a push to the default branch needs an
   // approval with these exact details and that tags cannot be pushed; the
   // daemon's answer says which, and how. The git proxy enforces both either
