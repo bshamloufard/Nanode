@@ -28,6 +28,8 @@ pub const TERMINAL_NOT_FOUND: &str = "terminal_not_found";
 pub const TERMINAL_LIMIT: &str = "terminal_limit";
 /// HTTP 404. `GET …/files` named a path that does not exist. Also `res` to `fs.read`.
 pub const PATH_NOT_FOUND: &str = "path_not_found";
+/// HTTP 403. `DELETE /v1/me` with a token issued more than 5 minutes ago.
+pub const RECENT_SIGN_IN_REQUIRED: &str = "recent_sign_in_required";
 /// HTTP 404. No such route.
 pub const NOT_FOUND: &str = "not_found";
 /// HTTP 409. `POST /v1/threads` with an `id` another user holds.
@@ -36,6 +38,9 @@ pub const THREAD_ID_TAKEN: &str = "thread_id_taken";
 pub const APPROVAL_ALREADY_RESOLVED: &str = "approval_already_resolved";
 /// HTTP 409. Files, diff or live view asked of a thread that is not `active`.
 pub const THREAD_NOT_ACTIVE: &str = "thread_not_active";
+/// HTTP 409. Any request but `DELETE /v1/me` while the user's account is
+/// being deleted, or with a token issued before a deletion finished.
+pub const ACCOUNT_DELETING: &str = "account_deleting";
 /// HTTP 409. Any change to a thread that is `deleting`.
 pub const THREAD_DELETING: &str = "thread_deleting";
 /// HTTP 409. The thread's sandbox cannot show a desktop. Also `res` to `desktop.*`.
@@ -134,10 +139,12 @@ pub const ALL: &[&str] = &[
     TERMINAL_NOT_FOUND,
     TERMINAL_LIMIT,
     PATH_NOT_FOUND,
+    RECENT_SIGN_IN_REQUIRED,
     NOT_FOUND,
     THREAD_ID_TAKEN,
     APPROVAL_ALREADY_RESOLVED,
     THREAD_NOT_ACTIVE,
+    ACCOUNT_DELETING,
     THREAD_DELETING,
     DESKTOP_UNAVAILABLE,
     PAYLOAD_TOO_LARGE,
@@ -206,6 +213,8 @@ string_enum! {
         TerminalLimit => "terminal_limit",
         /// See [`PATH_NOT_FOUND`].
         PathNotFound => "path_not_found",
+        /// See [`RECENT_SIGN_IN_REQUIRED`].
+        RecentSignInRequired => "recent_sign_in_required",
         /// See [`NOT_FOUND`].
         NotFound => "not_found",
         /// See [`THREAD_ID_TAKEN`].
@@ -214,6 +223,8 @@ string_enum! {
         ApprovalAlreadyResolved => "approval_already_resolved",
         /// See [`THREAD_NOT_ACTIVE`].
         ThreadNotActive => "thread_not_active",
+        /// See [`ACCOUNT_DELETING`].
+        AccountDeleting => "account_deleting",
         /// See [`THREAD_DELETING`].
         ThreadDeleting => "thread_deleting",
         /// See [`DESKTOP_UNAVAILABLE`].
@@ -304,11 +315,13 @@ impl ErrorCode {
         Some(match self {
             InvalidRequest | SettingOutOfRange | UnknownModel | RepoNotAccessible => 400,
             Unauthorized => 401,
+            RecentSignInRequired => 403,
             ThreadNotFound | ApprovalNotFound | ArtifactNotFound | TerminalNotFound | PathNotFound
             | NotFound => 404,
             ThreadIdTaken
             | ApprovalAlreadyResolved
             | ThreadNotActive
+            | AccountDeleting
             | ThreadDeleting
             | TerminalLimit
             | DesktopUnavailable => 409,
