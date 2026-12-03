@@ -147,6 +147,20 @@ setInterval(() => {
 }, 100);
 </script></body></html>"#;
 
+/// Noise that changes ten times a second, which compresses badly: a
+/// recording of it grows fast.
+const NOISE_PAGE: &str = r#"<!doctype html>
+<html><head><title>Noise</title></head><body style="margin:0">
+<canvas id="c" width="320" height="200" style="width:640px;height:400px"></canvas>
+<script>
+const c = document.getElementById('c').getContext('2d');
+const img = c.createImageData(320, 200);
+setInterval(() => {
+  for (let i = 0; i < img.data.length; i++) img.data[i] = (i % 4 === 3) ? 255 : Math.random() * 256;
+  c.putImageData(img, 0, 0);
+}, 100);
+</script></body></html>"#;
+
 async fn web_server() -> SocketAddr {
     let page = |html: &'static str| get(move || async move { ([("content-type", "text/html")], html) });
     let app = axum::Router::new()
@@ -154,7 +168,8 @@ async fn web_server() -> SocketAddr {
         .route("/second", page(SECOND_PAGE))
         .route("/tab", page(TAB_PAGE))
         .route("/block", page(BLOCK_PAGE))
-        .route("/moving", page(MOVING_PAGE));
+        .route("/moving", page(MOVING_PAGE))
+        .route("/noise", page(NOISE_PAGE));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     tokio::spawn(async move {
@@ -1025,6 +1040,40 @@ async fn the_cap_publishes_and_a_discard_leaves_nothing() {
     assert_eq!(std::fs::read_dir(&rig.record_dir).unwrap().count(), 0);
     let a = rig.stand_in.lock();
     assert_eq!((a.puts, a.commits.len(), a.begun.len()), (1, 1, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_size_cap_stops_a_recording_and_publishes_it() {
+    let bin = need_programs!();
+    let display = display(1280, 800).await;
+    // Under the stand-in's 2 MB limit on a request's body.
+    let cap: u64 = 1024 * 1024;
+    let rig = rig_with(bin, &display, None, Duration::from_secs(60), cap, |c| c).await;
+    let site = web_server().await;
+    rig.ok("browser.open", json!({ "url": format!("http://{site}/noise") }))
+        .await;
+    let started = Instant::now();
+    rig.ok("record.start", json!({ "title": "Large" })).await;
+    eventually(
+        "the recording to reach its size cap",
+        Duration::from_secs(40),
+        || rig.stand_in.lock().commits.len() == 1,
+    )
+    .await;
+    // Long before the length cap.
+    assert!(started.elapsed() < Duration::from_secs(45));
+    let stopped = rig.ok("record.stop", json!({})).await;
+    assert!(
+        stopped["text"].as_str().unwrap().contains("reached its cap"),
+        "{stopped}"
+    );
+    let id: Uuid = serde_json::from_value(stopped["artifact_id"].clone()).unwrap();
+    let bytes = rig.stand_in.lock().uploaded[&id].clone();
+    // `-fs` caps the media; the index comes after it.
+    let size = bytes.len() as u64;
+    assert!(size > cap / 2 && size <= cap + cap / 8, "{size} bytes");
+    let boxes = mp4_boxes(&bytes);
+    assert!(boxes.iter().any(|b| b == "moov"), "{boxes:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
