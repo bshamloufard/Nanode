@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Checks what the development scripts promise about the files and
 # processes around them: scripts/dev-up.sh (its run directory, the wait for
-# the fakes, what it stops and when) and scripts/setup.sh (`env`, and how
-# it reads .env). Each runs in a
+# the fakes, what it stops and when), scripts/setup.sh (`env`, and how it
+# reads .env) and scripts/check-readme.sh (what it removes). Each runs in a
 # copy of the repository under a temporary directory, with stand-ins for
 # cargo, psql, curl, the dev database and the fakes, so nothing here
 # builds, starts a database or touches this checkout. Takes a few seconds.
@@ -282,6 +282,51 @@ done
 check "  line 1 and 8 are not" bash -c "! grep -qE 'line (1|8) ' '$d/out'"
 check "  no value is printed" lacks "$d/out" "nanode-dummy"
 check "  nothing is run" test ! -e "$d/ran"
+
+# ---- check-readme.sh --------------------------------------------------
+
+echo "== check-readme.sh"
+
+# A repository whose README has one checked block. The block writes a file
+# it names, and starts a stand-in for a developer who creates files of
+# their own in the repository meanwhile, with awkward names.
+d="$TMP/c1"
+mkdir -p "$d/scripts"
+cp "$REPO/scripts/check-readme.sh" "$d/scripts/check-readme.sh"
+cat >"$d/README.md" <<'EOF'
+# A repository
+
+## Try it
+
+<!-- check-readme
+expect: made
+-->
+```sh
+echo made > made.out && echo made
+bash "$DEVELOPER"
+```
+
+## After
+EOF
+: >"$d/a"
+: >"$d/b"
+git -C "$d" init -q
+git -C "$d" add README.md a b scripts/check-readme.sh
+git -C "$d" -c user.name=test -c user.email=test@example.invalid commit -q -m start
+: >"$d/untracked-before"
+cat >"$d/developer.sh" <<EOF
+: >"$d/notes.txt"
+: >"$d/a b"
+: >"$d/*"
+EOF
+status=0
+(cd "$d" && DEVELOPER="$d/developer.sh" NANODE_DEV_PORT=18090 timeout 60 bash scripts/check-readme.sh) \
+  >"$d/out" 2>&1 </dev/null || status=$?
+check "check-readme passes" test "$status" = 0
+check "it removes the file its block named" test ! -e "$d/made.out"
+for f in "notes.txt" "a b" "*" "a" "b" "README.md" "untracked-before" "developer.sh"; do
+  check "it keeps $f" test -e "$d/$f"
+done
 
 echo
 echo "$passes passed, $fails failed"
