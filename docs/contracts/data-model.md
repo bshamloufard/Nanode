@@ -16,7 +16,11 @@ a `user_id` column. Every other table is closed to clients: no policy, no
 grant to `anon` or `authenticated`. Clients write nothing directly; settings,
 devices and everything else change through the control plane's API, which
 validates them. The control plane connects with a role that bypasses
-row-level security and is the only writer.
+row-level security and is the only writer. The table that records which
+migrations ran (`_sqlx_migrations`, which the control plane makes in
+`public` itself) is closed the same way; a Supabase project would
+otherwise grant it to both roles like any new table. A test takes each
+role as Supabase's Data API does and proves all of this for every table.
 
 Deleting a user deletes their rows in every table, except `usage_ledger`,
 which keeps the rows, so spend is kept, and sets their `user_id` to null.
@@ -384,8 +388,10 @@ concurrently:
 
 The order matters. Secrets and the GitHub link go first, so that a
 machine that will not be destroyed cannot keep them usable. The sign-in
-user goes last, because its deletion fires the trigger on `auth.users`
-that removes the user's threads.
+user goes last: its deletion fires the trigger on `auth.users`, which
+records an account deletion and moves the user's threads to `deleting`,
+and by then the row is there and no thread is left, so it changes
+nothing.
 
 The tick does not wait for this work. It starts a pass for each account
 in the background, one pass per user at a time in a process, so a slow
@@ -409,8 +415,9 @@ too: Supabase Cron calls that every minute with the bearer
 put the service to sleep. No migration creates the jobs, because the
 address and the secret differ per deployment; they are kept in Supabase
 Vault. Without the secret the cron routes are refused. A cron route
-starts the work and answers 202 at once, so the work is not cut short
-when the caller hangs up. The tick is safe to run concurrently and does,
+starts the work and answers 202 at once with `{"started": true}`
+(`false` when a sweep is already running in the process, which is not
+started twice), so the work is not cut short when the caller hangs up. The tick is safe to run concurrently and does,
 in order:
 
 1. `warm`, `cold` and `failed` threads with pending inputs that are not

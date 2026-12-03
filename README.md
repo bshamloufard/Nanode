@@ -224,9 +224,12 @@ each item blocks; [.env.example](.env.example) lists every setting.
 > - **Whoever can sign in to your Supabase project can use Nanode on your
 >   model key and your sandbox account.** In the Supabase project, turn off
 >   open sign-ups and anonymous sign-ins. Set `NANODE_ALLOWED_USERS` to the
->   emails or user ids allowed in, comma-separated (`*` lets in anyone who
->   can sign in). Cap the machines of the whole service with
->   `NANODE_MAX_SANDBOXES` (0, the default, means no cap), and give each
+>   emails or user ids allowed in, comma-separated; the service does not
+>   start without it (`*` lets in anyone who can sign in, anonymous
+>   sign-ins excepted). An email entry is only as good as Supabase's
+>   confirmation of it: keep "Confirm email" on, or list user ids. The
+>   whole service runs at most `NANODE_MAX_SANDBOXES` machines at once
+>   (default 20; 0 means no cap; at the cap a thread waits), and give each
 >   user budgets (`nanode settings set monthly_budget_usd_micros 50000000`
 >   is $50 a month; `thread_budget_usd_micros` is per thread; 0 means none).
 > - **The agent asks before nothing but a push to a repository's default
@@ -284,12 +287,15 @@ there is no separate command. On a plain Postgres (not Supabase) the
 `auth` schema they expect must exist first: `supabase/local/auth.sql`
 creates a stand-in, for development only.
 
-**The scheduled jobs.** The control plane runs its reaper every ten
-seconds while it is up. So that sleeping threads still move to cold when
-the service itself sleeps, `scripts/install-cron.sh` creates the Supabase
-Cron jobs that call `POST /internal/cron/tick` (every minute) and
-`POST /internal/cron/sweep` (hourly) with `CRON_SHARED_SECRET`. Run it once
-the control plane has its public address; its header says what it reads.
+**The scheduled jobs.** While it is up, the control plane runs its
+reaper every ten seconds and its sweep a minute after start and then
+hourly. So that sleeping threads still move to cold when the service
+itself sleeps, `scripts/install-cron.sh` creates the Supabase Cron jobs
+that call `POST /internal/cron/tick` (every minute) and
+`POST /internal/cron/sweep` (hourly) with `CRON_SHARED_SECRET`; each
+route starts its work and answers 202 at once. Run it, with psql 16 or
+newer, once the control plane has its public `https` address; its header
+says what it reads.
 
 **The control plane's image.** `scripts/build-control-image.sh` builds
 `images/control/Dockerfile` (the release binary on a small base with no

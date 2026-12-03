@@ -5,7 +5,8 @@ the owner checking the build against [the plan](plan/build-plan.md). The
 wire formats are in [`contracts/`](contracts/README.md), which win where
 these notes differ; [decisions](decisions/README.md) are provisional
 until the owner confirms them. The notes describe the code as of
-2026-12-03, with phase 6 built, reviewed and its review fixes joined.
+2026-12-03, with phase 7 (the last backend phase) built, reviewed and
+its review fixes joined.
 
 ## 1. What Nanode is
 
@@ -75,7 +76,7 @@ except the vendor's own control channel, which only the adapter uses.
 | `crates/nanode-daemon` | `nanoded`: connection and reconnect, the outbox, Pi as a child process, the mapping of Pi's events to Nanode's, the forwarder, the local socket, capsule write and restore, the desktop and screen tools, terminals and the shared shell, the metadata firewall, file reads and diffs, secrets, redaction. | Postgres, any model key, any GitHub token, any other thread. It is the only place Pi's protocol is known. |
 | `extensions/nanode` | Nanode's Pi extension in TypeScript: declares tools and forwards each to the daemon's local socket; replaces Pi's `bash` with one that runs in the shared shell (`bash.run`); the `tool_call` hook on `bash`. | Anything but the socket path in `pi-agent/nanode.json`. Logic lives in the daemon. |
 | `harness/` | The pinned Pi package and its lockfile. | |
-| `crates/nanode-fakes` | Fakes of every vendor, speaking the vendor's wire protocol on a local port (section 11). | Nanode's internals. |
+| `crates/nanode-fakes` | Fakes of every vendor, speaking the vendor's wire protocol on a local port (section 12). | Nanode's internals. |
 | `crates/nanode-cli` | `nanode`, the reference client of the client protocol: thread log with the `seq`, delta and `rev` rules, reconnects, sign-in, terminals (`term.rs`), secrets, GitHub linking, files and diff. | Anything not in the client protocol. |
 | `crates/nanode-e2e` | Starts a whole system inside one test: fresh database, fakes, control plane, real `nanoded`, real Pi, real `nanode` binary. | |
 | `crates/nanode-provider-check` | The thirteen-step check any provider must pass ([sandbox-provider.md](contracts/sandbox-provider.md), The provider check). | |
@@ -149,14 +150,16 @@ Who moves each state, all through the store's compare-and-swap:
 | any to `failed` | too many failed wakes or resumes, a restore of `n` and `n−1` that both failed, an hour of a full provider with an input waiting, an input left untaken for ten minutes | `fail` |
 | any to `deleting` | `DELETE /v1/threads/{id}`; the reaper carries it on (step 7) | `delete_thread`, `carry_delete` |
 
-The reaper is `POST /internal/cron/tick` (every minute from Supabase
-Cron, with a shared secret) and an in-process timer while the service is
-up (`NANODE_TICK_INTERVAL_SECS`, default 10). An hourly
-`POST /internal/cron/sweep` finds orphan machines by label, sweeps
-unreferenced blobs and expired artifact bytes, and deletes old
-idempotency rows. The Supabase Cron jobs are not created by any
-migration; the deployer runs `scripts/install-cron.sh` once. The sweep
-has no in-process timer, so without those jobs it never runs.
+The reaper is an in-process timer while the service is up
+(`NANODE_TICK_INTERVAL_SECS`, default 10) and `POST /internal/cron/tick`
+(every minute from Supabase Cron, with a shared secret) for when the
+host has put the service to sleep. The sweep finds orphan machines by
+label, sweeps unreferenced blobs and expired artifact bytes, and deletes
+old idempotency rows; the service runs it a minute after start and then
+hourly, and `POST /internal/cron/sweep` runs it too, one at a time. The
+cron routes start their work and answer 202 at once. The Supabase Cron
+jobs are not created by any migration; the deployer runs
+`scripts/install-cron.sh` once.
 
 ## 4. The event log
 
@@ -267,7 +270,7 @@ items 15 and 20 of decision
 | Storage access keys | The control plane (`objects/`) | Nobody else: the sandbox gets one presigned URL per object, with its size (and media type, for an artifact) signed in |
 | Boot token (15 min, single use) | A root-owned file on tmpfs, `/run/nanode/boot.json`, deleted on read | The daemon |
 | Session token (24 h, rotated every connect) | Daemon memory and a root-only file | The daemon |
-| Proxy and git tokens (1 h, refreshed) | Daemon memory; the git token is also handed to git's credential helper | Proxy token: the forwarder only. Git token: any process in the sandbox, but it reaches only the git proxy |
+| Proxy and git tokens (15 min, renewed over the daemon's socket when a third is left) | Daemon memory; the git token is also handed to git's credential helper | Proxy token: the forwarder only. Git token: any process in the sandbox, but it reaches only the git proxy |
 | User secrets | AES-256-GCM ciphertext in `user_secrets`, key from `SECRETS_ENCRYPTION_KEY(S)`, user id and name as associated data (`secrets.rs`) | The control plane while answering `secrets.list`; the daemon's memory; the environment of Pi and of every terminal; the model provider, when the agent prints one (decision 0019, rule 12) |
 | GitHub user token | Nowhere: used for one reading at linking, then dropped | The callback only |
 | Linking `state` and link code | Their SHA-256 in `github_link_attempts`, ten minutes | The user's browser and client |
@@ -422,7 +425,7 @@ the operator more than the limits say.
 | What bounds a user | Default | Where |
 |---|---|---|
 | Machines at once (`max_active_threads`) | 5; a user may set up to `NANODE_MAX_ACTIVE_THREADS_LIMIT` (20) | `user_settings`, `config.rs` |
-| Machines for the whole service | `NANODE_MAX_SANDBOXES`, 0 for none | `config.rs` |
+| Machines for the whole service | `NANODE_MAX_SANDBOXES`, default 20, 0 for none; at the cap a thread waits | `config.rs` |
 | Thread and monthly budgets | 0 (none); model, machine and storage cost count | `backend.rs`, `check_budget_at` |
 | Model calls in flight per thread | 4; a fifth is 429 and Pi retries | `Tunables::model_calls_per_thread` |
 | Turn length | `max_turn_secs` 7,200; 15 minutes with no activity | events.md, guarantee 6 |
@@ -568,7 +571,74 @@ run changes nothing and only a user message resets the count (S2; rule
 digits made for that trigger, with control and format characters and
 line separators removed, so the log cannot close the quote (S6; rule 6).
 
-## 11. What is fake and what is real
+## 11. Who may use it, and what is enforced (phase 7)
+
+Phase 7 was a pass over the plan's security list
+([security pass](reports/phase-7/security-pass.md)), an independent
+[review](reports/phase-7/review.md) of the code it added, and the fixes
+([decisions](reports/phase-7/fix-decisions.md)). The rules are decision
+[0020](decisions/0020-who-may-use-it-and-what-is-enforced.md).
+
+**Who may use the service.** A valid Supabase token is not enough.
+`NANODE_ALLOWED_USERS` (required; emails, user ids, or `*`) is checked
+wherever a user's token is accepted (`auth.rs`, `AllowedUsers`): the HTTP
+extractors, the client socket and its `auth` op. Anyone else, and every
+anonymous sign-in, gets 403 `not_allowed` or close code 4403 before
+anything is read or stored for them. The provider's `verify()` runs at
+start, so a Daytona snapshot that is not a VM stops the service instead
+of running agents in containers.
+
+**The request limit** (`rate.rs`). A token bucket per user (20 a second,
+bursts of 200) over every HTTP request, the socket upgrade and each JSON
+message on a socket; per network address (5 a second, bursts of 50) for
+requests without a valid or allowed token. Kept in memory. Not limited:
+`/healthz`, the webhook (its signature), the cron routes (their secret)
+and what a thread's machine calls. Behind a proxy the address comes from
+`X-Forwarded-For`, counted from the right by `NANODE_TRUSTED_PROXY_HOPS`.
+
+**Deleting an account** (`account.rs`, `store/accounts.rs`).
+`DELETE /v1/me` needs a token issued in the last five minutes. In one
+transaction it writes the `account_deletions` row, deletes the user's
+secrets, GitHub link and devices, and moves every thread to `deleting`;
+from then on the user's token is refused everywhere (409
+`account_deleting`, 4403). The reaper finishes in the background: the
+threads (machines, then objects, then rows), every object left under the
+user's prefixes, the settings, the user's id on usage rows, and last the
+sign-in user when the service holds `SUPABASE_SECRET_KEY`. Deleting a
+user in Supabase's dashboard takes the same path through a trigger on
+`auth.users`. The row stays seven days so that an old token cannot bring
+the account back.
+
+**What is enforced and what is the agent's word.** The control plane
+enforces: no model key in the sandbox; a thread's tokens reach only its
+own thread; pushes go only to branches of the thread's repository, and
+the default branch moves only against an approval with the same
+repository, ref and commits, once; every accepted push is recorded by
+the control plane as a `git.pushed` event the agent cannot write or
+suppress. It does **not** enforce "deploying or spending money needs
+approval": approvals of kind `deploy`, `spend` and `other` exist because
+the agent is told to ask, and an agent holding a deploy token in its
+secrets can act without asking. A branch the agent pushes runs the
+repository's CI like any branch. The operator's guard there is GitHub's
+own (branch protection, read-only workflow tokens); the owner's list has
+both.
+
+**The provider's services inside the machine.** Daytona runs a toolbox
+in every sandbox that executes commands for whoever reaches it. The
+adapter names its ports (`AGENT_CLOSED_PORTS`) and the daemon's firewall
+refuses them to the agent's user on every address, reads its rules again
+every 30 seconds, and stops the agent when they cannot be kept
+(`firewall.rs`). Whether that closes every route on real Daytona is not
+known (owner's list, items 11 and 19).
+
+**Configuration.** `config/vars.rs` is the one list of every variable
+the control plane reads; `--check-config` reports on each feature from
+it without printing a value, and tests hold the list, the reading code
+and `.env.example` to each other. `scripts/setup.sh` is the one command:
+with no `.env` it starts the whole system on fakes; with one it checks
+it and starts against the real services.
+
+## 12. What is fake and what is real
 
 Until the owner supplies keys, every vendor has a fake in
 `crates/nanode-fakes` that speaks the vendor's wire protocol on a local
@@ -619,7 +689,7 @@ with `scripts/install-cron.sh`. The control plane's image is
 `scripts/build-control-image.sh`; the sandbox image is built with
 `scripts/build-sandbox-image.sh`.
 
-## 12. Known gaps and deliberate limits
+## 13. Known gaps and deliberate limits
 
 From the phase reports and decisions; none hides a failing test.
 
@@ -649,9 +719,10 @@ From the phase reports and decisions; none hides a failing test.
 - A secret reaches every thread of its user; terminals are not
   scrubbed and run as the agent's user (NEEDS item 15); stored secrets
   are not sealed again under a newer key.
-- Events are kept for ever; one repository per thread. No account
-  deletion (planned for phase 7 as `DELETE /v1/me`) and no general HTTP
-  rate limit (planned for phase 7's security pass, finding S7) yet.
+- Events are kept for ever; one repository per thread.
+- The request limit is per process and in memory; an account deletion
+  shows no progress and cannot be undone.
+- Only a default-branch push is an enforced approval (section 11).
 - A budget can be passed by the calls in flight; a thread over budget is
   not paused early.
 - A turn lost with its machine can run twice after a restore (events.md,
@@ -673,7 +744,13 @@ From the phase reports and decisions; none hides a failing test.
 - The daemon's uploads ignore HTTP proxy settings; the image is x86-64
   only; the browser tools do not reach into iframes or handle downloads.
 
+- Phase 7 leaves open: pinning CI actions and base images by digest and
+  audit jobs in CI (L7); scrubbing secrets from workspace files in a
+  capsule (L4); a warning when a repository with deploy secrets is linked
+  (M2); the address table of the request limit can be filled from very
+  many IPv6 networks (R1).
+
 Read next: [events.md](contracts/events.md),
 [data-model.md](contracts/data-model.md),
 [daemon-protocol.md](contracts/daemon-protocol.md), and the phase reports
-from [phase 5](reports/phase-5.md) back to [phase 0](reports/phase-0.md).
+from [phase 7](reports/phase-7.md) back to [phase 0](reports/phase-0.md).

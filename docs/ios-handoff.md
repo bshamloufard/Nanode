@@ -71,9 +71,16 @@ Settings), and a terminal emulator must refuse some escape sequences
 
 ### Running the backend locally
 
-`scripts/dev-up.sh [port]` starts a whole Nanode on one computer: every
-vendor fake, a throwaway Postgres, and a control plane whose sandboxes are
-local processes (no isolation). Ctrl-C stops everything.
+`scripts/setup.sh` is the one command (README, "Try it in one command"):
+it checks what is installed, says how to install what is missing, and
+then runs `scripts/dev-up.sh [port]`, which starts a whole Nanode on one
+computer: every vendor fake, a throwaway Postgres, and a control plane
+whose sandboxes are local processes (no isolation). Ctrl-C stops
+everything. `scripts/setup.sh env` prints the settings below again from
+another terminal. Everything listens on 127.0.0.1 only, the run
+directory is private to the user who started it, and only the dev user
+is allowed in (`NANODE_ALLOWED_USERS`): a second test user is refused
+with `not_allowed`, which is also how to see that code.
 
 Needs, from the script and the repository:
 

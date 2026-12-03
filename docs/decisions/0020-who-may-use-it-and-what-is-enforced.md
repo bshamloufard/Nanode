@@ -20,7 +20,10 @@ third kind.
    spends the operator's model key and sandbox account, and a Supabase
    project lets anyone sign up unless it is told not to. The operator is
    also told to turn open sign-ups and anonymous sign-ins off, and the
-   number of machines has a default cap. (Finding H1.)
+   number of machines has a default cap (`NANODE_MAX_SANDBOXES`, 20; at
+   the cap a thread waits for a slot). An email entry trusts the sign-in
+   provider's confirmation of that email; where confirmation is off, the
+   operator lists user ids. (Finding H1.)
 
 2. **What a sandbox provider runs inside the machine is out of the
    agent's reach.** The provider's adapter names the local ports of its

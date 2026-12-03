@@ -26,7 +26,11 @@ against the token's `email`, or user ids, compared against `sub`; `*`
 means anyone who can sign in). A user who is not listed gets 403
 `not_allowed` on every route and close code 4403 on a WebSocket, and
 nothing is stored for them. A token for an anonymous sign-in
-(`is_anonymous`) is never allowed, also not by `*`.
+(`is_anonymous`) is never allowed, also not by `*`. An email in the list
+is as good as the sign-in provider's proof of it: where the project lets
+people sign up without confirming their email, a listed email that has
+not signed up yet can be taken by someone else, so an operator who allows
+that lists user ids instead.
 
 Errors use one shape everywhere:
 

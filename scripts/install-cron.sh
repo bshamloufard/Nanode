@@ -69,8 +69,8 @@ install-cron: this database does not have $missing.
 Nothing was changed. On Supabase, enable the pg_cron and pg_net extensions
 (Dashboard: Database, Extensions; Vault is on in every project), then run
 this again. Without the schedule the control plane still runs the reaper
-while it is awake, but nothing runs it while the service sleeps, and
-nothing runs the hourly sweep.
+while it is awake, and the sweep hourly, but nothing runs either while
+the service sleeps.
 EOF
   exit 1
 fi
