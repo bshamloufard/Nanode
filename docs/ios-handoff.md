@@ -1,8 +1,8 @@
 # iOS handoff
 
-Written 2026-12-03 on the `phase-6-terminal-and-connectors` branch, and
-revised the same day once phase 6 was built and reviewed. For the
-engineer (or agent) who builds the Nanode iOS app on a Mac.
+Written 2026-12-03, and revised after phase 6 and again after phase 7
+(the last backend phase). For the engineer (or agent) who builds the
+Nanode iOS app on a Mac.
 
 Nanode is a mobile-first cloud coding agent. Each thread is an agent
 working in its own cloud VM; the user watches it, steers it and gets video
@@ -262,6 +262,25 @@ on HTTP and close code 4401 on the socket. The first request from a new
 user creates their settings row; there is no sign-up route on the control
 plane.
 
+**A valid token is not enough.** The operator lists who may use their
+Nanode (`NANODE_ALLOWED_USERS`; decision 0020). A signed-in user who is
+not listed gets 403 `not_allowed` on every route and close code 4403 on
+the socket, and so does every anonymous sign-in. Show "this account may
+not use this server", offer sign out, and do not retry. On the local
+stack the dev user is listed.
+
+**The request limit.** A user's requests are limited as a whole: 20 a
+second on average with bursts of 200, counting every HTTP request, the
+socket upgrade and each JSON message sent on an open socket (terminal
+input frames are binary and are not counted). One too many is 429
+`rate_limited` with `Retry-After` in whole seconds on HTTP, and an
+`error` op with `rate_limited` on the socket; nothing was done, so send
+it again after that long. A request with no valid token is limited by
+network address instead (5 a second, bursts of 50), so a loop that keeps
+sending an expired token is cut off quickly: refresh first. An app that
+pages a long history politely will not meet the limit; one that resends
+on every keystroke can.
+
 **What the app does:**
 
 1. Sign in with Supabase Auth. In release builds: native Sign in with
@@ -299,6 +318,8 @@ plane.
    end the Supabase session (the CLI posts to
    `/auth/v1/logout?scope=local`), delete the Keychain items, close the
    socket and wipe the local cache.
+8. **Delete account** (section 6, Settings): `DELETE /v1/me`, then the
+   same clean-up as sign out without the device call.
 
 The access token is a credential: never log it, never put it in a URL,
 and never send it anywhere but the control plane and Supabase Auth (in
@@ -470,6 +491,7 @@ are delivered in order.
 | 1012 | Server restarting | Reconnect with backoff |
 | 4400 | Missing or malformed `device_id` | A bug; do not retry unchanged |
 | 4401 | Token missing, invalid or expired | Refresh the session, then reconnect at once |
+| 4403 | The account is being deleted, or the user may not use this server | Treat as signed out: do not reconnect. Ask `GET /v1/me` once to tell which (`not_allowed` or `account_deleting`) |
 | 4408 | Too slow to keep up (the server's per-socket queue, 4096 messages, filled, or more than 4 MiB of terminal output unsent) | Reconnect and resubscribe; reattach terminals |
 | 4409 | Replaced by a newer socket with the same `device_id` | Do not reconnect from this socket |
 | 4429 | Too many sockets for this user (20 in the code) | Back off |
@@ -640,6 +662,7 @@ Render the log, event by event (`events.md` has every field):
 | `input.consumed`, `input.cancelled` | Update the fate of the inputs they name |
 | `turn.completed` | How the turn ended: `completed`; `aborted` with `aborted_by` (`user`, `max_turn`, `no_events`, `offline`); `failed` with `error.code` (section 9). Show `usage.model_cost_usd_micros` for the turn if you like |
 | `approval.requested` / `approval.resolved` | The approval card (below) |
+| `git.pushed` | A line "pushed `ref` in `repo`", with `old_sha` and `new_sha` shortened (`new_sha` of forty zeros: the ref was deleted; `old_sha` of forty zeros: it was created). Written by the control plane from what it saw GitHub accept, not by the agent, so it is the trustworthy record of what left the machine. `approval_id?` links it to the approval card that let a default-branch push through |
 | `artifact.created` | The artifact (below) |
 | `notice` | A line styled by `level` (`info`, `warning`, `error`) with `message`; codes in section 9 |
 | `thread.state` | Update the header; optionally a quiet line with `reason` (`user_message`, `pending_input`, `idle`, `aged`, `trigger`, `capacity`, `capsule_stale`, `capsule_incomplete`, `deleted`, `error`, or a value you do not know) |
@@ -691,7 +714,15 @@ notice. Either way the next message tries again.
 For `push_default_branch`, `details` is `{repo, ref, old_sha, new_sha}`:
 show the repository, the branch and both commits (an `old_sha` of forty
 zeros means the branch does not exist yet). Other kinds: show `summary`
-and `details` as data. Until its `approval.resolved` arrives, show Approve
+and `details` as data. **Only `push_default_branch` is enforced**: the
+control plane checks those four values against the push it then lets
+through, once. Every other kind, and every `summary`, is the agent's own
+text: the agent asks because it was told to, nothing stops one that does
+not ask, and nothing checks what it wrote (`events.md`, Approvals;
+decision 0020, rules 4 and 6). Label such a card as the agent's request
+("The agent asks: …"), never as something Nanode verified, and do not
+tell the user that denying a `deploy` or `spend` request prevents the
+deploy or the spend. Until its `approval.resolved` arrives, show Approve
 and Deny on the card. `approval.resolved` has `decision` (`approved`,
 `denied`, `cancelled`) and `by` (`user`, `timeout`, `policy`, `daemon`,
 `turn_closed`). Repeating the same decision is harmless (204); a
@@ -998,6 +1029,27 @@ the secrets routes and the GitHub routes.
 - **Connected accounts: GitHub** and **Secrets**: below.
 - **Notifications**: the `notify` flags, plus the system permission.
 - **Sign out**: section 3.
+- **Delete account**: `DELETE /v1/me` (`client-protocol.md`, Deleting the
+  account). Apple requires this of an app with sign-in. The steps:
+  1. Read `limits.deletes_sign_in` from `GET /v1/me`. Tell the user what
+     will be deleted (every thread, its machine and saved work, secrets,
+     the GitHub link, devices, settings) and what will not: commits,
+     branches and pull requests on GitHub, and Nanode's GitHub App there,
+     which they remove themselves; what the model and sandbox providers
+     keep by their own rules. When `deletes_sign_in` is false, also say
+     that the sign-in itself remains and signing in again starts an empty
+     account. There is no undo: ask for an explicit confirmation.
+  2. **Refresh the session just before the call.** The token must have
+     been issued in the last 5 minutes (its `iat`); an older one is 403
+     `recent_sign_in_required` and nothing was done: refresh and call
+     once more.
+  3. On 202, sign out locally (Keychain, cache, socket). Do not call
+     `DELETE /v1/devices/{device_id}` afterwards: the devices are already
+     gone, and every other request now answers 409 `account_deleting`.
+  4. From then on treat 409 `account_deleting` and close code 4403 as
+     "signed out", on any device: a token issued before the deletion
+     finished stays refused for as long as it lives. The deletion carries
+     on in the background; there is no progress to show.
 
 #### GitHub
 
@@ -1362,10 +1414,12 @@ them; each has its reason.
    push to the default branch: repository, branch, both commits), and
    send that card's `approval_id`. No approval from a notification action,
    a lock-screen action, a bulk "approve all", or a typed message.
-   *Why:* approvals are how pushing to a default branch, deploying and
-   spending money stay under the user's control (plan, Security). The git
-   proxy lets a push through only against an approval with the same four
-   values, once; the decision must be the user's informed one.
+   *Why:* an approval of a push to a default branch is enforced: the git
+   proxy lets the push through only against an approval with the same
+   four values, once, so the decision must be the user's informed one.
+   Approvals of other kinds are the agent's own request and are not
+   enforced by anything (section 6, Approvals); the card must not look
+   as if they were.
 
 ---
 
@@ -1386,6 +1440,8 @@ people; you may show it.
 | `unknown_model` | 400 | Re-read `GET /v1/models` |
 | `repo_not_accessible` | 400 | The repository is not linked, or the user's GitHub account can no longer push to it: offer to link GitHub again |
 | `unauthorized` | 401 | Refresh once and retry; else sign in |
+| `not_allowed` | 403 | The operator has not listed this user: say so, offer sign out, do not retry |
+| `recent_sign_in_required` | 403 | Only from `DELETE /v1/me`: refresh the session and call once more |
 | `thread_not_found` | 404 | Remove the thread locally (also answers a malformed thread id in a path) |
 | `approval_not_found` | 404 | Remove the card's buttons |
 | `artifact_not_found` | 404 | "Expired or unavailable" |
@@ -1396,10 +1452,11 @@ people; you may show it.
 | `approval_already_resolved` | 409 | Show the resolution from the log |
 | `thread_not_active` | 409 | Files, diff, live view, desktop control: say the thread is asleep (see Gaps). `term.open`: the thread cannot run (`failed`, `deleting`, archived) |
 | `thread_deleting` | 409 | Hide the thread |
+| `account_deleting` | 409 | The account is being or was deleted: treat as signed out (section 6, Settings) |
 | `terminal_limit` | 409 | Too many channels on the socket (8), attaches to the thread (16) or user terminals in the machine (8): say so; offer to close one |
 | `desktop_unavailable` | 409 | Explain; for control, open a live view first |
 | `payload_too_large` | 413 | Message over 128 KiB, or secret over 64 KiB |
-| `rate_limited` | 429 | Wait `Retry-After` seconds (live views and `install-url`: 6 a minute each) |
+| `rate_limited` | 429 | Wait `Retry-After` seconds, then send the same call again (the general limit, section 3; live views and `install-url`: 6 a minute each). On the socket it comes as an `error` op with no `Retry-After`: wait a second |
 | `internal` | 500 | Retry later |
 | `github_error` | 502 | GitHub did not answer as expected (thread creation, `GET /v1/github/repos`): retry later |
 | `unavailable` | 503 | Retry with backoff. Also: secrets or GitHub linking not configured on the server (say so, do not retry); files or diff when the machine did not answer in time; `term.open` when the thread did not become active within 90 seconds |
@@ -1647,15 +1704,14 @@ invented here as API; each is a request to the backend.
    gap 9).
 8. **No push or event says a push was dropped** (pushes are held in
    memory and rationed); the app must not rely on them for state.
-9. **No route deletes an account yet.** It is planned for phase 7 as
-   `DELETE /v1/me`; it is not built and not in the contracts. App Store
-   release is out of scope, but Apple requires one for apps with
-   sign-in.
-10. **No general rate limit on the HTTP API yet.** Only live views and
-    `GET /v1/github/install-url` are limited (6 a minute per user each).
-    A general limit is planned for phase 7's security pass (review
-    finding S7); build every call to handle 429 `rate_limited` with
-    `Retry-After` now.
+9. **Account deletion shows no progress and cannot be undone.**
+   `DELETE /v1/me` answers 202 and the rest happens in the background;
+   no route says when it finished. Whether the sign-in user is deleted
+   too depends on the server holding Supabase's secret key
+   (`limits.deletes_sign_in`).
+10. **The request limit is per server process and held in memory**: it
+    starts again when the service restarts, and the socket's
+    `rate_limited` error carries no wait time.
 11. **Push alerts are fixed English text** with no localisation key, by
     the privacy rule that keeps thread content off the lock screen.
 12. **Files cannot be downloaded or edited.** `GET …/files` gives at most
@@ -1667,7 +1723,7 @@ invented here as API; each is a request to the backend.
 ## 13. Differences found
 
 Where the documents, fixtures and code disagree. Last checked against the
-contracts, the fixtures and the code on 2026-12-03, after phase 6. Nothing
+contracts, the fixtures and the code on 2026-12-03, after phase 7. Nothing
 here was changed; each is for the orchestrator to settle. This document
 follows the code and `webhooks.md` where they differ from a contract
 line.
@@ -1678,27 +1734,15 @@ written only through `PATCH /v1/me/settings`; close code 1011,
 `thread_not_active` for desktop control, the bundle-id shape check, the
 token leeway, one `open_items` entry per item, and `unavailable` as a
 notice are in `client-protocol.md`; the CI trigger and push-default-branch
-fixtures match `webhooks.md` and `events.md`). What differs now:
+fixtures match `webhooks.md` and `events.md`).
 
-1. **`ci_trigger_limit` in the Codes table.** `client-protocol.md`
-   (Codes, the `ci_trigger_limit` row) says the agent is not woken again
-   "until the user sends a message or a run passes", after "three
-   failures in a row". `webhooks.md` (CI runs), decision 0019 rule 7 and
-   the code (`triggers.rs`, `limit_notice`) say a passing run changes
-   nothing and only a message from the user starts the count again
-   (review finding S2). Section 6 and section 9 follow `webhooks.md`.
-2. **`install-url` when linking is not configured.** The code answers
-   503 `unavailable` ("Linking GitHub is not configured on this
-   server."); the route's row in `client-protocol.md` names only 429.
-3. **A directory listing's `truncated`.** The Files paragraph of
-   `client-protocol.md` says a listing "says `truncated: true`" when the
-   directory has more; the route's row shows only `{entries: [...]}`.
-   The code sends `truncated` only when true; decode it as optional.
-4. **`base` of a diff for a repository with no commit.** The contract
-   calls `base` "the base commit id"; for a repository with no commit
-   yet the daemon answers the id of git's empty tree, which is not a
-   commit. Show `base` as an id; do not link it as a commit.
-5. **Terminal ids in fixtures.** The `terminal.opened` and
+The five differences listed after phase 6 were checked again after
+phase 7. Four are settled in `client-protocol.md` (the `ci_trigger_limit`
+row, `install-url` answering 503 when linking is not configured, a
+listing's optional `truncated`, and `base` being git's empty-tree id for
+a repository with no commit). One remains:
+
+1. **Terminal ids in fixtures.** The `terminal.opened` and
    `terminal.closed` fixtures use ids such as `t_2`; the daemon names user
    terminals `u1`, `u2`, … (`daemon-protocol.md`, Terminals). Ids are
    opaque; no client difference.
