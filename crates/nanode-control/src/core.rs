@@ -67,6 +67,8 @@ pub struct Tunables {
     pub create_auth_users: bool,
     /// The identity the agent commits as (`welcome.config.git_user`).
     pub git_user: GitUser,
+    /// Capsule sizes and lifetimes.
+    pub capsule: crate::capsule::CapsuleLimits,
 }
 
 impl Default for Tunables {
@@ -95,6 +97,7 @@ impl Default for Tunables {
                 name: "Nanode agent".to_owned(),
                 email: "agent@nanode.invalid".to_owned(),
             },
+            capsule: crate::capsule::CapsuleLimits::default(),
         }
     }
 }
@@ -138,6 +141,8 @@ pub struct CoreInner {
     pub provider: ProviderHandle,
     /// GitHub.
     pub github: Arc<dyn GitHubApi>,
+    /// Capsules.
+    pub capsules: Arc<dyn crate::capsule::Capsules>,
     /// Model calls in flight, shared with the model proxy.
     pub in_flight: InFlight,
     /// Serialises append and fan-out per thread.
@@ -181,6 +186,8 @@ pub struct CoreParts {
     pub provider: ProviderHandle,
     /// GitHub.
     pub github: Arc<dyn GitHubApi>,
+    /// Capsules.
+    pub capsules: Arc<dyn crate::capsule::Capsules>,
     /// Model calls in flight.
     pub in_flight: InFlight,
 }
@@ -197,6 +204,7 @@ impl Core {
             verifier: parts.verifier,
             provider: parts.provider,
             github: parts.github,
+            capsules: parts.capsules,
             in_flight: parts.in_flight,
             thread_locks: Mutex::new(HashMap::new()),
             seen_users: Mutex::new(std::collections::HashSet::new()),

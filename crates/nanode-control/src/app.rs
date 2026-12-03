@@ -76,6 +76,10 @@ pub struct Deps {
     pub http: Option<reqwest::Client>,
     /// Timings and limits; `None` is [`Tunables::default`].
     pub tunables: Option<Tunables>,
+    /// A bucket to use instead of the configured one.
+    pub objects: Option<Arc<dyn crate::objects::ObjectStore>>,
+    /// A capsule service to use instead of the real one over `objects`.
+    pub capsules: Option<Arc<dyn crate::capsule::Capsules>>,
 }
 
 /// The built service.
@@ -179,14 +183,27 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         .token_signer()
         .map_err(|e| anyhow::anyhow!("token signing keys: {e}"))?;
     let in_flight = InFlight::new();
+    let tunables = deps.tunables.unwrap_or_default();
+    let capsules = match deps.capsules {
+        Some(c) => c,
+        None => {
+            let objects = match deps.objects {
+                Some(o) => o,
+                None => crate::objects::from_config(&config, &http)
+                    .map_err(|e| anyhow::anyhow!("object storage: {e}"))?,
+            };
+            crate::capsule::service(store.clone(), objects, tunables.capsule.clone())
+        }
+    };
     let core = Core::new(CoreParts {
         config: config.clone(),
-        tunables: deps.tunables.unwrap_or_default(),
+        tunables,
         store,
         signer: signer.clone(),
         verifier: Verifier::new(config.auth.clone(), http.clone()),
         provider,
         github: github.clone(),
+        capsules,
         in_flight: in_flight.clone(),
     });
     let backend: Arc<dyn ProxyBackend> = Arc::new(StoreBackend::new(core.clone()));

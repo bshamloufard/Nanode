@@ -1,0 +1,185 @@
+//! Object storage, as the control plane sees it.
+//!
+//! Capsule blobs and manifests live in an S3-compatible bucket
+//! (`docs/contracts/capsule.md`, "Storage layout"). Everything above this
+//! module talks to the [`ObjectStore`] trait, so it can be tested against a
+//! store in memory, and the storage vendor can change without touching it.
+//!
+//! Storage credentials stay in this process. A sandbox is only ever given a
+//! presigned URL for one key, which is itself a secret: never log one and
+//! never put one in an event.
+
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures_util::Stream;
+
+/// Why a storage call failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ObjectError {
+    /// No bucket is configured (`S3_ENDPOINT` and the rest are unset).
+    #[error("object storage is not configured")]
+    NotConfigured,
+    /// The object is not there. `head` reports absence as `Ok(None)`; this
+    /// is for `get`.
+    #[error("no such object")]
+    NotFound,
+    /// Storage refused the credentials or the signature.
+    #[error("object storage refused the request: {0}")]
+    Forbidden(String),
+    /// The body is larger than storage accepts.
+    #[error("object too large")]
+    TooLarge,
+    /// A network failure or a 5xx: worth retrying.
+    #[error("object storage is unavailable: {0}")]
+    Transient(String),
+    /// Anything else. The message never contains a credential or a signed
+    /// URL.
+    #[error("object storage error: {0}")]
+    Other(String),
+}
+
+/// What storage says about one object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectInfo {
+    /// The full key.
+    pub key: String,
+    /// Its size in bytes, as storage reports it.
+    pub bytes: u64,
+}
+
+/// One page of a listing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ListPage {
+    /// The objects, in key order.
+    pub objects: Vec<ObjectInfo>,
+    /// Pass to the next `list` call; `None` on the last page.
+    pub next: Option<String>,
+}
+
+/// An object's bytes, as they arrive.
+pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, ObjectError>> + Send>>;
+
+/// A bucket. Keys are full object keys (`capsules/{user}/{thread}/…`).
+#[async_trait]
+pub trait ObjectStore: Send + Sync {
+    /// Size of the object, or `None` when it does not exist.
+    async fn head(&self, key: &str) -> Result<Option<ObjectInfo>, ObjectError>;
+
+    /// The object's bytes as a stream. Callers hash or forward the chunks;
+    /// none holds a whole blob in memory.
+    async fn get(&self, key: &str) -> Result<ByteStream, ObjectError>;
+
+    /// Store a small object (a manifest). Blobs are uploaded by the daemon
+    /// through [`ObjectStore::presign_put`], never through here.
+    async fn put(&self, key: &str, body: Bytes, content_type: &str) -> Result<(), ObjectError>;
+
+    /// Delete the object. Deleting one that does not exist succeeds.
+    async fn delete(&self, key: &str) -> Result<(), ObjectError>;
+
+    /// List keys under `prefix`, one page at a time.
+    async fn list(&self, prefix: &str, continuation: Option<String>) -> Result<ListPage, ObjectError>;
+
+    /// A URL that lets its bearer GET this one key until `ttl` passes.
+    fn presign_get(&self, key: &str, ttl: Duration) -> Result<String, ObjectError>;
+
+    /// A URL that lets its bearer PUT this one key until `ttl` passes.
+    fn presign_put(&self, key: &str, ttl: Duration) -> Result<String, ObjectError>;
+}
+
+/// The key of a capsule blob.
+pub fn blob_key(user_id: uuid::Uuid, thread_id: uuid::Uuid, sha256: &str) -> String {
+    format!("{}blobs/{sha256}", thread_prefix(user_id, thread_id))
+}
+
+/// The key of capsule `n`'s manifest.
+pub fn manifest_key(user_id: uuid::Uuid, thread_id: uuid::Uuid, n: i64) -> String {
+    format!("{}manifests/{n}.json", thread_prefix(user_id, thread_id))
+}
+
+/// The prefix every object of a thread's capsules is under, with its
+/// trailing slash.
+pub fn thread_prefix(user_id: uuid::Uuid, thread_id: uuid::Uuid) -> String {
+    format!("capsules/{user_id}/{thread_id}/")
+}
+
+/// A store for a service with no bucket configured: every call fails with
+/// [`ObjectError::NotConfigured`].
+pub fn unconfigured() -> Arc<dyn ObjectStore> {
+    Arc::new(Unconfigured)
+}
+
+/// The store the settings describe: the S3 client when `Config::s3` is set,
+/// otherwise [`unconfigured`].
+///
+/// Seat (phase 3, storage implementer): build the S3 client here.
+pub fn from_config(
+    config: &crate::config::Config,
+    http: &reqwest::Client,
+) -> Result<Arc<dyn ObjectStore>, ObjectError> {
+    let _ = http;
+    match &config.s3 {
+        None => Ok(unconfigured()),
+        Some(_) => Err(ObjectError::Other("the S3 client is not built yet".to_owned())),
+    }
+}
+
+struct Unconfigured;
+
+#[async_trait]
+impl ObjectStore for Unconfigured {
+    async fn head(&self, _key: &str) -> Result<Option<ObjectInfo>, ObjectError> {
+        Err(ObjectError::NotConfigured)
+    }
+    async fn get(&self, _key: &str) -> Result<ByteStream, ObjectError> {
+        Err(ObjectError::NotConfigured)
+    }
+    async fn put(&self, _key: &str, _body: Bytes, _content_type: &str) -> Result<(), ObjectError> {
+        Err(ObjectError::NotConfigured)
+    }
+    async fn delete(&self, _key: &str) -> Result<(), ObjectError> {
+        Err(ObjectError::NotConfigured)
+    }
+    async fn list(&self, _prefix: &str, _continuation: Option<String>) -> Result<ListPage, ObjectError> {
+        Err(ObjectError::NotConfigured)
+    }
+    fn presign_get(&self, _key: &str, _ttl: Duration) -> Result<String, ObjectError> {
+        Err(ObjectError::NotConfigured)
+    }
+    fn presign_put(&self, _key: &str, _ttl: Duration) -> Result<String, ObjectError> {
+        Err(ObjectError::NotConfigured)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_follow_the_storage_layout() {
+        let user = uuid::Uuid::from_u128(1);
+        let thread = uuid::Uuid::from_u128(2);
+        assert_eq!(
+            blob_key(user, thread, "ab12"),
+            format!("capsules/{user}/{thread}/blobs/ab12")
+        );
+        assert_eq!(
+            manifest_key(user, thread, 7),
+            format!("capsules/{user}/{thread}/manifests/7.json")
+        );
+        assert!(blob_key(user, thread, "ab12").starts_with(&thread_prefix(user, thread)));
+    }
+
+    #[tokio::test]
+    async fn an_unconfigured_store_refuses_everything() {
+        let store = unconfigured();
+        assert_eq!(store.head("k").await, Err(ObjectError::NotConfigured));
+        assert_eq!(
+            store.presign_put("k", Duration::from_secs(1)),
+            Err(ObjectError::NotConfigured)
+        );
+    }
+}
