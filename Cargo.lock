@@ -1467,17 +1467,14 @@ name = "nanode-e2e"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "futures-util",
  "nanode-control",
  "nanode-fakes",
  "nanode-proto",
  "nanode-sandbox",
- "reqwest",
  "serde_json",
  "sqlx",
  "tempfile",
  "tokio",
- "tokio-tungstenite 0.30.0",
  "tracing",
  "tracing-subscriber",
  "url",
