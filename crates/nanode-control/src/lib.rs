@@ -14,6 +14,7 @@ pub mod artifacts;
 pub mod auth;
 pub mod backend;
 pub mod capsule;
+pub mod check;
 pub mod client_ws;
 pub mod config;
 pub mod core;

@@ -2,7 +2,10 @@
 //!
 //! [`Config::from_env`] is called once by the binary. Tests never touch the
 //! process environment: they start from [`Config::for_tests`] and set fields.
-//! Names and meanings are listed in `.env.example`.
+//! Names and meanings are listed in `.env.example`; [`vars::VARS`] is the
+//! same list in code, which `--check-config` and the tests use.
+
+pub mod vars;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -172,7 +175,8 @@ pub struct Config {
     pub daemon_token_key: Secret,
     /// Signs proxy and git tokens (`PROXY_TOKEN_SIGNING_KEY`).
     pub proxy_token_key: Secret,
-    /// Bearer the cron endpoints require (`CRON_SHARED_SECRET`).
+    /// Bearer the cron endpoints require (`CRON_SHARED_SECRET`), at least
+    /// [`crate::tokens::MIN_KEY_BYTES`] long. `None`: they refuse every call.
     pub cron_shared_secret: Option<Secret>,
     /// GitHub REST base (`GITHUB_API_URL`).
     pub github_api_url: Url,
@@ -229,6 +233,15 @@ const DEFAULT_MODEL: &str = "claude-opus-5-5";
 /// The `anthropic-beta` values the pinned harness sends
 /// (`docs/research/pi.md`).
 const DEFAULT_BETAS: &str = "interleaved-thinking-2025-05-14";
+
+impl ConfigError {
+    /// The variable the error is about.
+    pub fn name(&self) -> &'static str {
+        match self {
+            ConfigError::Missing(name) | ConfigError::Invalid { name, .. } => name,
+        }
+    }
+}
 
 impl Config {
     /// Read the settings from the process environment.
@@ -392,7 +405,11 @@ impl Config {
             },
             daemon_token_key: key("DAEMON_TOKEN_SIGNING_KEY")?,
             proxy_token_key: key("PROXY_TOKEN_SIGNING_KEY")?,
-            cron_shared_secret: opt("CRON_SHARED_SECRET").map(Secret::new),
+            // When set, as long as a signing key: it is a bearer anyone may
+            // try against the public cron routes.
+            cron_shared_secret: opt("CRON_SHARED_SECRET")
+                .map(|_| key("CRON_SHARED_SECRET"))
+                .transpose()?,
             github_api_url: url(
                 "GITHUB_API_URL",
                 opt("GITHUB_API_URL").unwrap_or_else(|| "https://api.github.com".to_owned()),
@@ -591,6 +608,40 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn the_cron_secret_is_as_long_as_a_signing_key() {
+        let with = |secret: Option<String>| {
+            move |name: &str| match name {
+                "CRON_SHARED_SECRET" => secret.clone(),
+                "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                _ => None,
+            }
+        };
+        assert!(
+            Config::from_lookup(with(None))
+                .unwrap()
+                .cron_shared_secret
+                .is_none()
+        );
+        assert!(
+            Config::from_lookup(with(Some(" ".to_owned())))
+                .unwrap()
+                .cron_shared_secret
+                .is_none()
+        );
+        assert!(matches!(
+            Config::from_lookup(with(Some("c".repeat(31)))),
+            Err(ConfigError::Invalid {
+                name: "CRON_SHARED_SECRET",
+                ..
+            })
+        ));
+        let config = Config::from_lookup(with(Some("c".repeat(32)))).unwrap();
+        assert_eq!(config.cron_shared_secret.unwrap().expose(), "c".repeat(32));
     }
 
     #[test]
