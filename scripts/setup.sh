@@ -16,6 +16,20 @@
 # It installs nothing system-wide: for each missing program it says how to
 # install it. It never prints or writes a secret.
 #
+# .env is read, never run as shell. Each line is blank, a comment (its
+# first character other than a space is #) or NAME=value: NAME is
+# letters, digits and _, not starting with a digit, with nothing before it
+# (no `export`) and nothing around the =. The value is either written as
+# it is, with no space, tab, quote or # in it, or wrapped in one pair of
+# double or single quotes on that line, with no quote of the same kind
+# inside. Nothing in a value is expanded or unescaped: $ stays $, and \n
+# stays two characters (the control plane reads \n in its PEM keys as a
+# newline). A value never spans lines; a carriage return at a line's end
+# is ignored. The control plane gets exactly these values, and the same
+# lines pasted into Railway's raw editor give the same ones (it removes
+# one pair of quotes too). A line that is none of these stops the script,
+# which names it by its number, never its content.
+#
 # Environment:
 #   NANODE_DEV_PORT     the fake stack's port (default 8080; --port wins)
 #   NANODE_DEV_RUN, NANODE_DEV_DB
@@ -37,7 +51,7 @@ while [ $# -gt 0 ]; do
     --start) start=1 ;;
     --port) PORT="${2:?--port needs a number}"; shift ;;
     --port=*) PORT="${1#--port=}" ;;
-    -h | --help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h | --help) awk 'NR > 1 && /^set -euo/ { exit } NR > 1' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown argument: $1 (see scripts/setup.sh --help)" >&2; exit 2 ;;
   esac
   shift
@@ -149,6 +163,51 @@ check_fake_stack() {
 
 # ---- With a .env: check it, and start the control plane only on --start --
 
+# dotenv_read <file>: reads <file> as the comment at the top says, into
+# DOTENV_NAMES and DOTENV_VALUES. Fails, naming each line that is not
+# NAME=value by its number only, when there is one.
+dotenv_read() {
+  local line n=0 name value bad=()
+  local re_line='^([A-Za-z_][A-Za-z0-9_]*)=(.*)$'
+  local re_double='^"([^"]*)"$'
+  local re_single="^'([^']*)'\$"
+  local re_unsafe="[[:space:]\"'#]"
+  DOTENV_NAMES=()
+  DOTENV_VALUES=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    line="${line%$'\r'}"
+    [[ "$line" =~ ^[[:space:]]*(#.*)?$ ]] && continue
+    if ! [[ "$line" =~ $re_line ]]; then
+      bad+=("$n")
+      continue
+    fi
+    name="${BASH_REMATCH[1]}"
+    value="${BASH_REMATCH[2]}"
+    if [[ "$value" =~ $re_double ]] || [[ "$value" =~ $re_single ]]; then
+      value="${BASH_REMATCH[1]}"
+    elif [[ "$value" =~ $re_unsafe ]]; then
+      bad+=("$n")
+      continue
+    fi
+    DOTENV_NAMES+=("$name")
+    DOTENV_VALUES+=("$value")
+  done <"$1"
+  [ ${#bad[@]} = 0 ] && return 0
+  for n in "${bad[@]}"; do
+    echo "line $n of .env is not NAME=value as scripts/setup.sh reads it (see the comment at its top)" >&2
+  done
+  return 1
+}
+
+# Exports what dotenv_read read.
+dotenv_export() {
+  local i
+  for i in "${!DOTENV_NAMES[@]}"; do
+    export "${DOTENV_NAMES[$i]}=${DOTENV_VALUES[$i]}"
+  done
+}
+
 env_file_path() { [ "$mode" != fake ] && [ -f .env ]; }
 
 # The NEEDS_FROM_OWNER.md item that supplies a variable.
@@ -200,11 +259,15 @@ check_env_file() {
     exit 1
   fi
 
-  # .env is read as shell (NAME=value lines, quotes for values with spaces
-  # or newlines) in a subshell, so nothing from it stays in this shell.
+  # .env is read as the comment at the top says, and its values are given
+  # to the check in a subshell, so nothing from it stays in this shell.
   echo "Checking .env with nanode-control --check-config:"
+  if ! dotenv_read .env; then
+    echo "Fix those lines of .env, then run scripts/setup.sh again." >&2
+    exit 1
+  fi
   local out status=0
-  out="$(set -a && . ./.env && set +a && "$bin" --check-config 2>&1)" || status=$?
+  out="$(dotenv_export && "$bin" --check-config 2>&1)" || status=$?
   printf '%s\n' "$out" | sed 's/^/  /'
 
   # For every variable a line calls missing or malformed, the item of
@@ -240,17 +303,13 @@ check_env_file() {
   echo
   echo "  scripts/setup.sh --start"
   echo
-  echo "which runs:"
-  echo
-  echo "  (set -a && . ./.env && set +a && exec $bin)"
+  echo "which reads .env as the comment at the top of scripts/setup.sh says and runs"
+  echo "$bin with those values."
 
   if [ "$start" = 1 ]; then
     echo
     echo "Starting the control plane."
-    set -a
-    # shellcheck disable=SC1091
-    . ./.env
-    set +a
+    dotenv_export
     exec "$bin"
   fi
 }

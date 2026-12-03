@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Checks what the development scripts promise about the files and
 # processes around them: scripts/dev-up.sh (its run directory, the wait for
-# the fakes, what it stops and when) and scripts/setup.sh (`env`). Each runs in a
+# the fakes, what it stops and when) and scripts/setup.sh (`env`, and how
+# it reads .env). Each runs in a
 # copy of the repository under a temporary directory, with stand-ins for
 # cargo, psql, curl, the dev database and the fakes, so nothing here
 # builds, starts a database or touches this checkout. Takes a few seconds.
@@ -206,6 +207,81 @@ ln -s "$TMP/e3" "$TMP/e4"
 setup_env "$TMP/e4"
 check "env refuses a run directory that is a symbolic link" failed_quickly
 check "  and prints nothing from it" lacks "$d/out" "from linked"
+
+# ---- setup.sh and .env ------------------------------------------------
+
+echo "== setup.sh and .env"
+
+# A repository of its own, where git ignores .env, with stand-ins for the
+# toolchain and a control plane that prints what it was given.
+d="$TMP/s2"
+mkdir -p "$d/scripts" "$d/stubs"
+cp "$REPO/scripts/setup.sh" "$d/scripts/setup.sh"
+cp "$REPO/rust-toolchain.toml" "$d/"
+echo .env >"$d/.gitignore"
+git -C "$d" init -q
+channel="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$REPO/rust-toolchain.toml")"
+printf '#!/bin/sh\nexit 0\n' >"$d/stubs/cargo"
+printf '#!/bin/sh\necho "rustc %s (stand-in)"\n' "$channel" >"$d/stubs/rustc"
+printf '#!/bin/sh\nexit 0\n' >"$d/stubs/cc"
+printf '#!/bin/sh\nexit 0\n' >"$d/stubs/curl"
+cat >"$d/control" <<'EOF'
+#!/usr/bin/env bash
+# A stand-in for nanode-control --check-config: prints what it was given.
+for name in PLAIN EMPTY DOUBLE SINGLE DOLLAR PEM CMD SPACED; do
+  printf '%s=[%s]\n' "$name" "${!name-unset}"
+done
+echo "stand-in: checked"
+EOF
+chmod 755 "$d/stubs/"* "$d/control"
+setup_dotenv() {
+  status=0
+  (cd "$d" && NANODE_CONTROL_BIN="$d/control" PATH="$d/stubs:$PATH" timeout 30 bash scripts/setup.sh) \
+    >"$d/out" 2>&1 </dev/null || status=$?
+}
+
+cat >"$d/.env" <<EOF
+# A comment, and a blank line.
+
+PLAIN=nanode-dummy-plain
+EMPTY=
+DOUBLE="nanode-dummy with spaces"
+SINGLE='nanode-dummy \$HOME \`id\`'
+DOLLAR=nanode-dummy-\$HOME
+PEM=-----BEGIN-----\\nnanode-dummy\\n-----END-----
+CMD=\$(touch\${IFS}$d/ran)
+EOF
+chmod 600 "$d/.env"
+setup_dotenv
+check "a well-formed .env reaches the control plane" has "$d/out" "stand-in: checked"
+check "  a plain value as written" has "$d/out" "PLAIN=[nanode-dummy-plain]"
+check "  an empty value as empty" has "$d/out" "EMPTY=[]"
+check "  a double-quoted value without its quotes" has "$d/out" "DOUBLE=[nanode-dummy with spaces]"
+check "  a single-quoted value without its quotes" has "$d/out" "SINGLE=[nanode-dummy \$HOME \`id\`]"
+check "  \$ not expanded" has "$d/out" "DOLLAR=[nanode-dummy-\$HOME]"
+check "  \\n kept as written" has "$d/out" 'PEM=[-----BEGIN-----\nnanode-dummy\n-----END-----]'
+check "  \$(...) not run" test ! -e "$d/ran"
+check "  and kept as written" has "$d/out" "CMD=[\$(touch\${IFS}$d/ran)]"
+
+cat >"$d/.env" <<EOF
+PLAIN=nanode-dummy-plain
+SPACED=nanode-dummy-shown nanode-dummy-hidden
+DOUBLE="nanode-dummy-open
+nanode-dummy-second-line"
+export SINGLE=nanode-dummy-exported
+lower-case=nanode-dummy-name
+PEM='nanode-dummy-mixed"
+CMD=\$(touch\${IFS}$d/ran)
+EOF
+setup_dotenv
+check "a malformed .env stops it" failed_quickly
+check "  before the control plane runs" lacks "$d/out" "stand-in: checked"
+for n in 2 3 4 5 6 7; do
+  check "  line $n is named" has "$d/out" "line $n "
+done
+check "  line 1 and 8 are not" bash -c "! grep -qE 'line (1|8) ' '$d/out'"
+check "  no value is printed" lacks "$d/out" "nanode-dummy"
+check "  nothing is run" test ! -e "$d/ran"
 
 echo
 echo "$passes passed, $fails failed"
