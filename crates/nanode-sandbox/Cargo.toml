@@ -12,7 +12,11 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
+bytes.workspace = true
 chrono.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 nix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -25,5 +29,7 @@ reqwest.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+futures-util.workspace = true
 nanode-fakes = { path = "../nanode-fakes" }
 tempfile.workspace = true
+tokio-tungstenite.workspace = true

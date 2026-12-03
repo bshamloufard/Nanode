@@ -4,8 +4,9 @@
 //! it exists for development and tests.
 //!
 //! A machine is `<root>/<key>/`, holding `meta.json` (key, labels, state,
-//! created time, process group id). The provider keeps nothing in memory, so
-//! a second provider value over the same root sees the same machines. The
+//! created time, process group id). The provider keeps nothing in memory but
+//! its exposed ports (see [`proxy`]), so a second provider value over the
+//! same root sees the same machines. The
 //! contract's absolute paths are mapped under the machine directory:
 //!
 //! | Contract path | Here |
@@ -214,6 +215,7 @@ impl LocalConfig {
 pub struct LocalProvider {
     config: LocalConfig,
     capabilities: Capabilities,
+    proxies: proxy::Proxies,
 }
 
 impl LocalProvider {
@@ -222,7 +224,8 @@ impl LocalProvider {
         let capabilities = Capabilities {
             pause: Some(PauseKind::Memory),
             isolation: Isolation::Process,
-            // The desktop's web port, exposed as is, serves the noVNC page.
+            // The desktop's web port, exposed through the proxy, serves the
+            // noVNC page.
             live_view_kind: Some(LiveViewKind::NoVncPage),
             blocks_metadata: false,
             sizes: vec![SizeClass {
@@ -236,7 +239,11 @@ impl LocalProvider {
             rates: Rates::default(),
             max_run: None,
         };
-        Self { config, capabilities }
+        Self {
+            config,
+            capabilities,
+            proxies: proxy::Proxies::default(),
+        }
     }
 
     /// The configuration this provider was made with.
@@ -581,6 +588,8 @@ impl SandboxProvider for LocalProvider {
 
     async fn pause(&self, sandbox: &SandboxRef) -> Result<PauseKind, ProviderError> {
         let machine = self.machine(sandbox)?;
+        // Nothing of a paused machine answers, so neither do its URLs.
+        self.proxies.revoke_machine(&sandbox.id);
         let lock = machine.lock().await?;
         let mut meta = machine.read_meta().await?;
 
@@ -667,6 +676,7 @@ impl SandboxProvider for LocalProvider {
 
     async fn destroy(&self, sandbox: &SandboxRef) -> Result<(), ProviderError> {
         let machine = self.machine(sandbox)?;
+        self.proxies.revoke_machine(&sandbox.id);
         let _lock = match machine.lock().await {
             Ok(lock) => lock,
             Err(ProviderError::NotFound) => return Ok(()),
@@ -757,21 +767,25 @@ impl SandboxProvider for LocalProvider {
     ) -> Result<ExposedPort, ProviderError> {
         let machine = self.machine(sandbox)?;
         machine.read_meta().await?;
-        let url = Url::parse(&format!("http://127.0.0.1:{port}/"))
+        let exposed = self
+            .proxies
+            .expose(&sandbox.id, port, ttl)
+            .await
+            .map_err(|e| io_fatal("starting the port proxy", e))?;
+        let url = Url::parse(&exposed.url)
             .map_err(|e| ProviderError::fatal(format!("building the port URL: {e}")))?;
-        let ttl = chrono::Duration::from_std(ttl).unwrap_or(chrono::Duration::MAX);
         Ok(ExposedPort {
             url,
-            expires_at: Utc::now()
-                .checked_add_signed(ttl)
-                .unwrap_or(DateTime::<Utc>::MAX_UTC),
-            handle: port.to_string(),
+            expires_at: exposed.expires_at,
+            handle: exposed.handle,
         })
     }
 
-    /// Does nothing: a local port cannot be closed from outside the program
-    /// that listens on it.
-    async fn revoke_port(&self, _sandbox: &SandboxRef, _exposed: &ExposedPort) -> Result<(), ProviderError> {
+    /// Stops the proxy behind `exposed`: its URL stops answering at once
+    /// and open connections are cut. Idempotent.
+    async fn revoke_port(&self, sandbox: &SandboxRef, exposed: &ExposedPort) -> Result<(), ProviderError> {
+        self.machine(sandbox)?;
+        self.proxies.revoke(&sandbox.id, &exposed.handle);
         Ok(())
     }
 }
@@ -787,6 +801,7 @@ impl ProviderCheckHooks for LocalProvider {
     /// Kills the machine's process group and keeps its directory.
     async fn force_stop(&self, sandbox: &SandboxRef) -> Result<(), ProviderError> {
         let machine = self.machine(sandbox)?;
+        self.proxies.revoke_machine(&sandbox.id);
         let _lock = machine.lock().await?;
         let mut meta = machine.read_meta().await?;
         if let Some(pgid) = our_group(&meta).await {
@@ -1259,6 +1274,8 @@ async fn collect(mut stream: impl AsyncRead + Unpin, collected: Arc<Mutex<Collec
         c.output.extend_from_slice(&buf[..take]);
     }
 }
+
+mod proxy;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
