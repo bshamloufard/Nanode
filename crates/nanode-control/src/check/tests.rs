@@ -144,7 +144,9 @@ fn the_minimum_starts_with_the_optional_features_off() {
     assert!(report.would_start(), "{text}");
     assert_eq!(
         text.lines().last(),
-        Some("nanode-control would start, with these off: storage, github, push, secrets, cron.")
+        Some(
+            "nanode-control would start, with these off: storage, github, push, secrets, cron, account deletion."
+        )
     );
     assert_eq!(line(&report, Feature::Database), "database (required): ok");
     assert_eq!(
@@ -175,6 +177,7 @@ fn every_optional_feature_on() {
         ),
         ("GITHUB_APP_ID", "12345"),
         ("GITHUB_APP_SLUG", "nanode-test"),
+        ("SUPABASE_SECRET_KEY", "nanode-dummy-supabase-secret"),
     ]);
     vars.push(("SECRETS_ENCRYPTION_KEY", sealing.as_str()));
     // A GitHub App key, made here: the check parses it.
@@ -585,6 +588,16 @@ fn no_value_is_printed_when_every_variable_is_wrong() {
     assert_no_marker(&vars, &text);
 }
 
+/// The line of the feature named `name`, from the printed report.
+fn named_line(report: &Report, name: &str) -> Option<String> {
+    let prefix = format!("{name} (");
+    report
+        .render()
+        .lines()
+        .find(|l| l.starts_with(&prefix))
+        .map(str::to_owned)
+}
+
 /// Newcomer (1): with Daytona, the service needs a snapshot of Nanode's
 /// sandbox image. Daytona's stock snapshots have no Nanode daemon in them,
 /// so there is no default to fall back on.
@@ -615,4 +628,27 @@ fn daytona_needs_a_snapshot_of_nanodes_image() {
         ("NANODE_SANDBOX_SIZE", "local"),
     ])));
     assert!(report.would_start(), "{}", report.render());
+}
+
+/// Newcomer (4): whether deleting an account also deletes its sign-in.
+#[test]
+fn account_deletion_says_what_a_deletion_leaves() {
+    let off = check(&env(MINIMUM));
+    let line = named_line(&off, "account deletion").expect("an account deletion line");
+    assert!(
+        line.starts_with("account deletion (optional): missing SUPABASE_SECRET_KEY. "),
+        "{line}"
+    );
+    assert!(line.contains("the sign-in user stays"), "{line}");
+    let last = off.render().lines().last().unwrap_or_default().to_owned();
+    assert!(last.contains("account deletion"), "{last}");
+    let on = check(&env(&with(&[(
+        "SUPABASE_SECRET_KEY",
+        "nanode-dummy-supabase-secret",
+    )])));
+    assert_eq!(
+        named_line(&on, "account deletion").as_deref(),
+        Some("account deletion (optional): ok (deleting an account also deletes the sign-in)")
+    );
+    assert!(!on.render().contains("nanode-dummy-supabase-secret"));
 }

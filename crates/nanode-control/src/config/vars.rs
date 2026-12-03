@@ -32,11 +32,13 @@ pub enum Feature {
     Secrets,
     /// The cron endpoints.
     Cron,
+    /// Deleting an account's sign-in user with the account.
+    AccountDeletion,
 }
 
 impl Feature {
     /// Every feature, in the order they are reported.
-    pub const ALL: [Feature; 10] = [
+    pub const ALL: [Feature; 11] = [
         Feature::Service,
         Feature::Database,
         Feature::SignIn,
@@ -47,6 +49,7 @@ impl Feature {
         Feature::Push,
         Feature::Secrets,
         Feature::Cron,
+        Feature::AccountDeletion,
     ];
 
     /// The name printed at the start of its line.
@@ -62,6 +65,7 @@ impl Feature {
             Feature::Push => "push",
             Feature::Secrets => "secrets",
             Feature::Cron => "cron",
+            Feature::AccountDeletion => "account deletion",
         }
     }
 
@@ -107,6 +111,9 @@ impl Feature {
             Feature::Cron => {
                 "The bearer (32 bytes or more) Supabase Cron calls /internal/cron/tick and /internal/cron/sweep with. Off without it: the cron routes are refused, so the reaper and the hourly sweep run only on the service's own timers, and not while the service sleeps."
             }
+            Feature::AccountDeletion => {
+                "Supabase's admin API, used only to delete an account's sign-in user when the account is deleted. Off without it: deleting an account deletes its data, but the sign-in user stays and can sign in again to an empty account."
+            }
         }
     }
 
@@ -125,6 +132,7 @@ impl Feature {
             Feature::Push => "See NEEDS_FROM_OWNER.md item 9.",
             Feature::Secrets => "See NEEDS_FROM_OWNER.md item 13.",
             Feature::Cron => "Make one with openssl rand -base64 32, then run scripts/install-cron.sh once.",
+            Feature::AccountDeletion => "See NEEDS_FROM_OWNER.md item 17.",
         }
     }
 }
@@ -245,7 +253,8 @@ pub const VARS: &[Var] = &[
     var("SUPABASE_JWKS_URL", F::SignIn, Optional),
     var("SUPABASE_JWT_AUDIENCE", F::SignIn, Optional),
     var("SUPABASE_JWT_SECRET", F::SignIn, Optional).secret(),
-    var("SUPABASE_SECRET_KEY", F::SignIn, Optional).secret(),
+    // Account deletion
+    var("SUPABASE_SECRET_KEY", F::AccountDeletion, Required).secret(),
     // Model
     var("ANTHROPIC_BASE_URL", F::Model, Optional),
     var("ANTHROPIC_API_KEY", F::Model, Required)
@@ -435,6 +444,7 @@ mod tests {
             Feature::Push => config.apns.is_some(),
             Feature::Secrets => config.secrets_keys.is_some(),
             Feature::Cron => config.cron_shared_secret.is_some(),
+            Feature::AccountDeletion => config.sign_in_admin.is_some(),
             other => unreachable!("{other:?} is required"),
         };
         let base: BTreeMap<&'static str, String> = VARS

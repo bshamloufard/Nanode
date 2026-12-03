@@ -451,6 +451,10 @@ fn detail(feature: Feature, config: &Config, get: &dyn Fn(&str) -> Option<String
             config.cron_shared_secret.as_ref()?;
             String::new()
         }
+        Feature::AccountDeletion => {
+            config.sign_in_admin.as_ref()?;
+            "deleting an account also deletes the sign-in".to_owned()
+        }
     };
     Some(text)
 }

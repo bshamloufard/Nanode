@@ -82,7 +82,7 @@ set +e
 out="$(docker run --rm --network none "$TAG" --check-config)"
 code=$?
 set -e
-[ "$code" = 1 ] && for v in PUBLIC_BASE_URL NANODE_ALLOWED_USERS DAEMON_TOKEN_SIGNING_KEY DATABASE_URL SUPABASE_URL ANTHROPIC_API_KEY DAYTONA_API_KEY DAYTONA_SNAPSHOTS S3_ENDPOINT GITHUB_APP_ID APNS_TEAM_ID SECRETS_ENCRYPTION_KEY CRON_SHARED_SECRET; do
+[ "$code" = 1 ] && for v in PUBLIC_BASE_URL NANODE_ALLOWED_USERS DAEMON_TOKEN_SIGNING_KEY DATABASE_URL SUPABASE_URL ANTHROPIC_API_KEY DAYTONA_API_KEY DAYTONA_SNAPSHOTS S3_ENDPOINT GITHUB_APP_ID APNS_TEAM_ID SECRETS_ENCRYPTION_KEY CRON_SHARED_SECRET SUPABASE_SECRET_KEY; do
   printf '%s' "$out" | grep -q "$v" || { echo "      --check-config did not name $v"; code=99; }
 done
 printf '%s' "$out" | grep -q '^nanode-control would not start' || code=98
