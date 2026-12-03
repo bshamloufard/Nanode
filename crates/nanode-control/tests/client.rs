@@ -382,6 +382,61 @@ async fn a_settings_patch_keeps_following_the_server_default_model() {
 }
 
 #[tokio::test]
+async fn deleting_a_user_removes_their_rows_and_keeps_their_spend() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let user = app.user_of(&token).await;
+    let thread = app.thread(&token).await;
+    app.message(&token, thread, "c-1", "hello").await;
+    app.link(&token, 42).await;
+    let pool = &app.db.pool;
+    for sql in [
+        "INSERT INTO devices (user_id, device_id) VALUES ($1, gen_random_uuid())",
+        "INSERT INTO user_secrets (user_id, name, ciphertext, nonce, key_version)
+         VALUES ($1, 'gh', '\\x00', '\\x00', 1)",
+        "INSERT INTO usage_ledger (user_id, kind, cost_usd_micros) VALUES ($1, 'model', 5)",
+    ] {
+        sqlx::query(sql).bind(user).execute(pool).await.unwrap();
+    }
+    // A row for a user who does not exist is refused.
+    let orphan = sqlx::query("INSERT INTO devices (user_id, device_id) VALUES ($1, gen_random_uuid())")
+        .bind(Uuid::new_v4())
+        .execute(pool)
+        .await;
+    assert!(orphan.is_err(), "a device of no user was stored");
+
+    sqlx::query("DELETE FROM auth.users WHERE id = $1")
+        .bind(user)
+        .execute(pool)
+        .await
+        .unwrap();
+    for table in [
+        "events",
+        "client_messages",
+        "devices",
+        "user_secrets",
+        "github_installations",
+        "usage_ledger",
+    ] {
+        let left: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM {table} WHERE user_id = $1"
+        )))
+        .bind(user)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(left, 0, "{table} kept rows of a deleted user");
+    }
+    let kept: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM usage_ledger WHERE user_id IS NULL AND cost_usd_micros = 5")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, 1, "spend is kept");
+}
+
+#[tokio::test]
 async fn messages_are_idempotent_by_client_msg_id() {
     let db = need_db!();
     let app = TestApp::start(db).await;

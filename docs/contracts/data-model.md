@@ -18,6 +18,10 @@ devices and everything else change through the control plane's API, which
 validates them. The control plane connects with a role that bypasses
 row-level security and is the only writer.
 
+Every `user_id` column refers to `auth.users`. Deleting a user deletes their
+rows in every table, except `usage_ledger`, which keeps the rows, so spend is
+kept, and sets their `user_id` to null.
+
 | Table | One row per | Key columns |
 |---|---|---|
 | `user_settings` | user | `user_id`, `idle_to_warm_secs` (600), `warm_to_cold_secs` (259200), `max_active_threads` (5), `max_turn_secs` (7200), `thread_budget_usd_micros` (0), `monthly_budget_usd_micros` (0), `default_model`, `notify` |
@@ -30,7 +34,7 @@ row-level security and is the only writer.
 | `capsule_blobs` | stored capsule blob | `(thread_id, sha256)` primary key, `bytes` (as storage reports it; empty until the first commit that uses it), `created_at`, `verified_at`, `unreferenced_since` |
 | `artifacts` | artifact | `id`, `thread_id`, `user_id`, `kind`, `title`, `mime`, `bytes`, `storage_key`, `url`, `seq`, `expires_at` |
 | `approvals` | approval request | `id`, `thread_id`, `user_id`, `turn_id`, `item_id`, `kind`, `summary`, `details`, `decision` (empty while pending), `resolved_by`, `requested_seq`, `expires_at`, `resolved_at`, `used_at` (when an approved `push_default_branch` authorised its one push) |
-| `usage_ledger` | metered amount | `id`, `user_id`, `thread_id` (cleared when the thread is deleted), `turn_id`, `kind` (`model`, `sandbox`, `storage`), quantity fields, `cost_usd_micros`, `ts`, `meta` |
+| `usage_ledger` | metered amount | `id`, `user_id` (cleared when the user is deleted), `thread_id` (cleared when the thread is deleted), `turn_id`, `kind` (`model`, `sandbox`, `storage`), quantity fields, `cost_usd_micros`, `ts`, `meta` |
 | `devices` | client device | `(user_id, device_id)` primary key, `apns_token` (unique across all rows, empty when none), `environment`, `bundle_id`, `updated_at`, `disabled_at` |
 | `user_secrets` | user secret | `(user_id, name)`, `ciphertext`, `nonce`, `key_version` |
 | `github_installations` | GitHub App installation linked to a user | `installation_id`, `user_id`, `account_login`. A thread may use a repository only when the installation GitHub reports for it has a row here for the thread's user; that the App is installed on the repository is not enough. Rows are written by the linking flow (phase 6), which proves the user controls the installation. |
