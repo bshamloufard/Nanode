@@ -19,7 +19,11 @@
 //! - output to a client goes through the socket's queue, which closes the
 //!   socket with 4408 past [`crate::hub::MAX_QUEUED_BINARY_BYTES`];
 //! - while an attach is being answered, a connection holds at most
-//!   [`EARLY_OUTPUT_BYTES`] of output for numbers it has no route for.
+//!   [`EARLY_OUTPUT_BYTES`] of output for numbers it has no route for, and
+//!   it leaves at most [`MAX_OPENS_IN_FLIGHT`] `term.open` unanswered.
+//!
+//! Nothing here outlives the process: after a restart clients and daemons
+//! reconnect, and a client attaches again.
 
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
@@ -62,6 +66,9 @@ pub const OUTPUT_CHUNK_BYTES: usize = 64 * 1024;
 /// for numbers it has no route for yet (the daemon may send an attach's
 /// scrollback before its answer).
 pub const EARLY_OUTPUT_BYTES: usize = 1024 * 1024;
+
+/// `term.open` requests one daemon connection may leave unanswered.
+pub const MAX_OPENS_IN_FLIGHT: usize = 64;
 
 /// `cols` a terminal may have.
 pub const COLS: RangeInclusive<u16> = 2..=500;
@@ -673,6 +680,7 @@ async fn open_inner(core: &Core, sink: &ClientSink, user_id: Uuid, op: client::T
         if !sent {
             // The connection ended before it took the request: nothing was
             // asked of the daemon, so ask the next one.
+            tokio::time::sleep(POLL).await;
             continue;
         }
         let timeout = Duration::from_secs(nanode_proto::daemon::REQUEST_TIMEOUT_SECS);
@@ -750,5 +758,127 @@ fn daemon_refusal(info: ErrorInfo) -> ApiError {
             ApiError::new(info.code, info.message)
         }
         _ => ApiError::new(ErrorCode::Unavailable, "The terminal could not be opened."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub::{ClientQueue, Outbound};
+
+    fn result(number: u32) -> TermOpenResult {
+        TermOpenResult {
+            terminal_id: "u1".to_owned(),
+            number,
+            cols: 80,
+            rows: 24,
+            created: true,
+        }
+    }
+
+    async fn next_msg(queue: &mut ClientQueue) -> ServerMsg {
+        match queue.recv().await {
+            Some(Outbound::Text(t)) => serde_json::from_str(&t).unwrap(),
+            other => panic!("expected a message, got {other:?}"),
+        }
+    }
+
+    fn setup() -> (
+        Relay,
+        ClientSink,
+        ClientQueue,
+        Uuid,
+        mpsc::UnboundedReceiver<DaemonCmd>,
+        mpsc::Receiver<Bytes>,
+    ) {
+        let relay = Relay::default();
+        let (sink, queue, _) = ClientSink::new(Uuid::new_v4(), 64);
+        relay.socket_opened(&sink);
+        let thread = Uuid::new_v4();
+        let (cmd, cmds) = mpsc::unbounded_channel();
+        let input = relay.daemon_connected(thread, sink.user_id, 1, 1, cmd);
+        (relay, sink, queue, thread, cmds, input)
+    }
+
+    #[tokio::test]
+    async fn an_answer_nobody_can_take_is_refused() {
+        let (relay, sink, mut queue, thread, _cmds, _input) = setup();
+        let t = relay.reserve(sink.id, thread, "r").unwrap();
+        assert_eq!(
+            relay.attached(t, thread, 2, &result(5)),
+            Err(Orphan::StaleConnection)
+        );
+        let t = relay.reserve(sink.id, thread, "r").unwrap();
+        assert_eq!(relay.attached(t, thread, 1, &result(5)), Ok(1));
+        assert!(matches!(next_msg(&mut queue).await, ServerMsg::TermAttached(a) if a.channel == 1));
+        let t = relay.reserve(sink.id, thread, "r").unwrap();
+        assert_eq!(relay.attached(t, thread, 1, &result(5)), Err(Orphan::NumberInUse));
+        let t = relay.reserve(sink.id, thread, "r").unwrap();
+        assert!(relay.give_up(t));
+        assert!(!relay.give_up(t));
+        assert_eq!(relay.attached(t, thread, 1, &result(6)), Err(Orphan::GivenUp));
+        relay.lock().sockets.get_mut(&sink.id).unwrap().next_channel = u32::from(u16::MAX) + 1;
+        let t = relay.reserve(sink.id, thread, "r").unwrap();
+        assert_eq!(relay.attached(t, thread, 1, &result(7)), Err(Orphan::NoChannel));
+        // Every refused or given-up opening released its place.
+        assert_eq!(relay.lock().openings.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn limits_count_openings() {
+        let (relay, sink, _queue, thread, _cmds, _input) = setup();
+        let tickets: Vec<u64> = (0..MAX_CHANNELS_PER_SOCKET)
+            .map(|_| relay.reserve(sink.id, thread, "r").unwrap())
+            .collect();
+        let e = relay.reserve(sink.id, thread, "r").unwrap_err();
+        assert_eq!(e.code, ErrorCode::TerminalLimit);
+        relay.give_up(tickets[0]);
+        assert!(relay.reserve(sink.id, thread, "r").is_ok());
+        relay.socket_closed(sink.id);
+        assert_eq!(relay.lock().openings.len(), 0);
+        assert_eq!(
+            relay.reserve(sink.id, thread, "r").unwrap_err().code,
+            ErrorCode::Unavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn ends_and_detaches() {
+        let (relay, sink, mut queue, thread, mut cmds, _input) = setup();
+        let t = relay.reserve(sink.id, thread, "r").unwrap();
+        relay.attached(t, thread, 1, &result(5)).unwrap();
+        let _ = next_msg(&mut queue).await;
+        // A newer connection ends the older one's attaches.
+        let (cmd, _cmds2) = mpsc::unbounded_channel();
+        let _input2 = relay.daemon_connected(thread, sink.user_id, 2, 1, cmd);
+        assert!(matches!(
+            next_msg(&mut queue).await,
+            ServerMsg::TermClosed(TermClosed {
+                channel: 1,
+                exit_code: None
+            })
+        ));
+        assert_eq!(relay.channels_of(sink.id), 0);
+        // The older connection going now changes nothing.
+        relay.daemon_gone(thread, 1);
+        assert!(relay.link(thread).is_some());
+        // A socket's close detaches at the connection it attached through.
+        let t = relay.reserve(sink.id, thread, "r").unwrap();
+        relay.attached(t, thread, 2, &result(9)).unwrap();
+        relay.socket_closed(sink.id);
+        assert!(cmds.try_recv().is_err(), "nothing for the old connection");
+        relay.daemon_gone(thread, 2);
+        assert!(relay.link(thread).is_none());
+        assert!(relay.lock().links.is_empty() && relay.lock().sockets.is_empty());
+    }
+
+    #[test]
+    fn headers() {
+        assert_eq!(client_header(&[1, 0, 7, 9]), Some((1, 7)));
+        assert_eq!(client_header(&[1, 0]), None);
+        assert_eq!(daemon_header(&[2, 0, 0, 1, 2, 9]), Some((2, 258)));
+        assert_eq!(daemon_header(&[2, 0, 0, 1]), None);
+        assert_eq!(&daemon_input_frame(258, b"x")[..], &[1, 0, 0, 1, 2, b'x']);
+        assert_eq!(&client_frame(7, b"x")[..], &[2, 0, 7, b'x']);
     }
 }

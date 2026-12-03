@@ -162,7 +162,16 @@ async fn names_sizes_and_counts_are_checked() {
         assert_eq!(status, 400, "{bad}: {body}");
         assert_eq!(body["error"]["code"], "invalid_request");
     }
-    for reserved in ["PATH", "HOME", "USER", "SHELL", "TERM", "NANODE_X", "PI_HOME", "LD_PRELOAD"] {
+    for reserved in [
+        "PATH",
+        "HOME",
+        "USER",
+        "SHELL",
+        "TERM",
+        "NANODE_X",
+        "PI_HOME",
+        "LD_PRELOAD",
+    ] {
         let (status, body) = put(&app, &token, reserved, &v).await;
         assert_eq!(status, 400, "{reserved}: {body}");
     }
@@ -387,7 +396,10 @@ async fn secrets_list_is_the_owners_and_is_never_stored() {
         .unwrap();
     assert_eq!(stored, 0);
     for v in [&a, &b, &fresh] {
-        assert!(rows_holding(&app.db.pool, v).await.is_empty(), "a value is stored");
+        assert!(
+            rows_holding(&app.db.pool, v).await.is_empty(),
+            "a value is stored"
+        );
         assert!(!log.contains(v), "a value reached the log");
     }
 }

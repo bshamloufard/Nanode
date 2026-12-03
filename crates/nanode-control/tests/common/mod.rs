@@ -1646,7 +1646,9 @@ pub fn capture_log() -> CapturedLog {
         let writer = buf.clone();
         // Everything this crate logs; the WebSocket library's own frame
         // tracing is left out (it is off in any deployment).
-        let filter = tracing_subscriber::EnvFilter::new("debug,tungstenite=info,tokio_tungstenite=info,nanode_control=trace");
+        let filter = tracing_subscriber::EnvFilter::new(
+            "debug,tungstenite=info,tokio_tungstenite=info,nanode_control=trace",
+        );
         let _ = tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_ansi(false)

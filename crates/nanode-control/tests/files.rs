@@ -49,7 +49,11 @@ async fn files_and_diff_are_forwarded() {
     let (mut d, _) = app.running_daemon(&token, thread).await;
 
     let file = json!({ "path": "src/main.rs", "bytes": 12, "text": "fn main() {}", "truncated": false });
-    let call = get_later(&app, &token, &format!("/v1/threads/{thread}/files?path=src/main.rs"));
+    let call = get_later(
+        &app,
+        &token,
+        &format!("/v1/threads/{thread}/files?path=src/main.rs"),
+    );
     let (id, c) = next_call(&mut d).await;
     match c {
         ControlCall::FsRead(r) => {
@@ -66,7 +70,10 @@ async fn files_and_diff_are_forwarded() {
     let listing = json!({ "entries": [{ "name": "src", "kind": "directory" }], "truncated": false });
     let call = get_later(&app, &token, &format!("/v1/threads/{thread}/files?path=../etc"));
     let (id, c) = next_call(&mut d).await;
-    assert!(matches!(&c, ControlCall::FsRead(r) if r.path == "../etc"), "{c:?}");
+    assert!(
+        matches!(&c, ControlCall::FsRead(r) if r.path == "../etc"),
+        "{c:?}"
+    );
     d.send(&DaemonToControl::Res(Response::failure(
         id,
         ErrorInfo::new("path_not_found", "No such path."),

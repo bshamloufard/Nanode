@@ -205,7 +205,16 @@ impl Conn {
                     return;
                 }
                 frame = ws.next() => {
-                    let Some(Ok(frame)) = frame else { return };
+                    let frame = match frame {
+                        Some(Ok(frame)) => frame,
+                        // Over the socket's 1 MiB cap, so over 64 KiB too.
+                        // The library says so only in its error's text.
+                        Some(Err(e)) if e.to_string().contains("Message too long") => {
+                            closer.close(MESSAGE_TOO_BIG);
+                            return;
+                        }
+                        _ => return,
+                    };
                     match frame {
                         Message::Text(text) => {
                             if let Err(code) = self.on_text(text.as_str()).await {

@@ -777,6 +777,19 @@ impl Session {
                 send(sink, &ControlToDaemon::Req(ControlRequest { id, call })).await
             }
             DaemonCmd::TermOpen { open, ticket, reply } => {
+                if self.attaching.len() >= crate::terminals::MAX_OPENS_IN_FLIGHT {
+                    // A daemon that leaves answers owed: forget those nobody
+                    // waits for any more (should one come, the attach stays
+                    // until the connection ends), and refuse past the cap.
+                    self.attaching.retain(|_, (_, r)| !r.is_closed());
+                    if self.attaching.len() >= crate::terminals::MAX_OPENS_IN_FLIGHT {
+                        let _ = reply.send(Err(ErrorInfo::new(
+                            ErrorCode::Unavailable,
+                            "Too many terminals are being opened.",
+                        )));
+                        return Ok(());
+                    }
+                }
                 self.next_request += 1;
                 let id = self.next_request;
                 self.attaching.insert(id, (ticket, reply));
@@ -1096,6 +1109,11 @@ impl Session {
         }
     }
 
+    /// Some `term.open` is being answered for someone still waiting.
+    fn awaiting_attach(&self) -> bool {
+        self.attaching.values().any(|(_, reply)| !reply.is_closed())
+    }
+
     fn route_output(&mut self, number: u32, data: bytes::Bytes) {
         let relay = &self.core.terminals;
         match relay.output(self.thread_id, self.conn, number, &data) {
@@ -1110,7 +1128,7 @@ impl Session {
                 }
             }
             crate::terminals::Output::NoRoute
-                if !self.attaching.is_empty()
+                if self.awaiting_attach()
                     && self.early_bytes + data.len() <= crate::terminals::EARLY_OUTPUT_BYTES =>
             {
                 // Possibly an attach's scrollback sent before its answer.
@@ -1159,6 +1177,13 @@ impl Session {
                             });
                             self.notify(sink, call).await?;
                         }
+                        if orphan == crate::terminals::Orphan::StaleConnection {
+                            // As if this connection had ended unanswered: a
+                            // named terminal is asked of the newer one.
+                            drop(reply);
+                            self.drop_early_unless_awaiting();
+                            return Ok(());
+                        }
                         Err(ErrorInfo::new(
                             ErrorCode::Unavailable,
                             "The attach was not taken.",
@@ -1178,13 +1203,18 @@ impl Session {
                 .unwrap_or_else(|| ErrorInfo::new(ErrorCode::Internal, "No error given.")))
         };
         let _ = reply.send(outcome);
-        if self.attaching.is_empty() {
+        self.drop_early_unless_awaiting();
+        Ok(())
+    }
+
+    /// Output held for an attach is dropped once no attach is awaited.
+    fn drop_early_unless_awaiting(&mut self) {
+        if !self.awaiting_attach() {
             for _ in self.early.drain(..) {
                 self.core.terminals.count_dropped();
             }
             self.early_bytes = 0;
         }
-        Ok(())
     }
 
     fn on_request(&self, req: DaemonRequest, res_tx: mpsc::UnboundedSender<Response>) {
