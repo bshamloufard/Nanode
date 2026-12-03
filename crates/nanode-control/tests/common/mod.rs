@@ -24,6 +24,7 @@ use nanode_control::capsule::{
     CapsuleError, CapsuleThread, Capsules, CommitOutcome, RestorePlan, VerifyOutcome,
 };
 use nanode_control::config::Config;
+use nanode_control::objects::ObjectStore;
 use nanode_control::objects::memory::MemoryStore;
 use nanode_control::seams::{
     Collaborator, GitHubApi, GitHubError, InstallationToken, Job, NewPullRequest, PullRequest, RepoMeta,
@@ -1020,6 +1021,9 @@ pub struct TestApp {
     pub http: reqwest::Client,
 }
 
+/// What [`TestApp::start_wrapping_objects`] puts around the bucket.
+type WrapObjects<'a> = Box<dyn FnOnce(Arc<MemoryStore>) -> Arc<dyn ObjectStore> + 'a>;
+
 /// The cron endpoints' bearer in tests.
 pub const CRON_SECRET: &str = "nanode-dummy-cron";
 
@@ -1063,7 +1067,19 @@ impl TestApp {
         configure: impl FnOnce(&mut Config),
         pool: Option<PgPool>,
     ) -> Self {
-        Self::start_inner(db, tune, configure, pool, true).await
+        Self::start_inner(db, tune, configure, pool, true, None).await
+    }
+
+    /// Like [`TestApp::start_full`], with the control plane's bucket the one
+    /// `wrap` makes around [`TestApp::objects`] (a store that hangs or
+    /// misbehaves for some keys).
+    pub async fn start_wrapping_objects(
+        db: TestDb,
+        tune: impl FnOnce(&mut Tunables),
+        configure: impl FnOnce(&mut Config),
+        wrap: impl FnOnce(Arc<MemoryStore>) -> Arc<dyn ObjectStore>,
+    ) -> Self {
+        Self::start_inner(db, tune, configure, None, true, Some(Box::new(wrap))).await
     }
 
     /// With the real GitHub client, which `configure` points at a fake
@@ -1074,7 +1090,7 @@ impl TestApp {
         tune: impl FnOnce(&mut Tunables),
         configure: impl FnOnce(&mut Config),
     ) -> Self {
-        Self::start_inner(db, tune, configure, None, false).await
+        Self::start_inner(db, tune, configure, None, false, None).await
     }
 
     async fn start_inner(
@@ -1083,6 +1099,7 @@ impl TestApp {
         configure: impl FnOnce(&mut Config),
         pool: Option<PgPool>,
         mem_github: bool,
+        wrap: Option<WrapObjects<'_>>,
     ) -> Self {
         let jwks = Jwks::start().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1120,7 +1137,10 @@ impl TestApp {
                 http: Some(http.clone()),
                 tunables: Some(tunables),
                 capsules: Some(capsules.clone()),
-                objects: Some(objects.clone()),
+                objects: Some(match wrap {
+                    Some(wrap) => wrap(objects.clone()),
+                    None => objects.clone(),
+                }),
                 ..Deps::default()
             },
         )

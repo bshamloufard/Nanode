@@ -1442,7 +1442,13 @@ impl Core {
     /// with a compare-and-swap or a claim in the database. When nothing is
     /// due it is one query.
     pub async fn tick(&self) -> StoreResult<DueThreads> {
-        let mut due = self.store.due_threads().await?;
+        // Accounts waiting to try their deletion again are not work now;
+        // the soonest try keeps an idle timer from sleeping past it.
+        let (waiting, retry_at) = crate::account::waiting(self);
+        let mut due = self.store.due_threads_besides(&waiting).await?;
+        if let Some(at) = retry_at {
+            due.next_at = Some(due.next_at.map_or(at, |n| n.min(at)));
+        }
         // GitHub webhooks' work left undone (webhooks.md); its next time
         // keeps an idle timer from sleeping past it.
         if let Some(at) = crate::webhooks::tick(self).await {
@@ -1522,7 +1528,7 @@ impl Core {
         // 8. The queue, for every user with a free slot: starts that a lost
         //    task missed, and threads whose provider backoff has passed.
         self.promote(None).await?;
-        // 9. Accounts being deleted.
+        // 9. Accounts being deleted: each in the background.
         crate::account::tick(self).await?;
         self.prune_locks();
         Ok(due)
