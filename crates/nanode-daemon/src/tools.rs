@@ -36,6 +36,8 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use base64::Engine as _;
 use nanode_proto::{ControlHolder, ErrorInfo, codes};
@@ -55,6 +57,13 @@ pub const USER_HAS_CONTROL: &str = "user_has_control";
 /// The longest text `screen.type` takes.
 const MAX_TYPED: usize = 10_000;
 
+/// The most `screen.screenshot` calls at a time: each holds a PNG of up to
+/// 32 MiB and its base64 in the daemon's memory.
+const MAX_SHOTS: usize = 2;
+
+/// How long a screenshot waits for its turn before it is refused.
+const SHOT_WAIT: Duration = Duration::from_secs(20);
+
 /// Whether `method` is one of the screen tools'.
 pub fn serves(method: &str) -> bool {
     method.starts_with("browser.") || method.starts_with("screen.") || method.starts_with("record.")
@@ -72,6 +81,10 @@ struct Inner {
     cwd: PathBuf,
     browser: Browser,
     recorder: Recorder,
+    /// Turns for `screen.screenshot` ([`MAX_SHOTS`]).
+    shots: tokio::sync::Semaphore,
+    /// [`SHOT_WAIT`], in milliseconds; shorter in tests.
+    shot_wait_ms: AtomicU64,
 }
 
 impl Tools {
@@ -122,6 +135,8 @@ impl Tools {
                 cwd: recorder.cwd.clone(),
                 browser: Browser::new(browser),
                 recorder: Recorder::new(recorder, control, open_run),
+                shots: tokio::sync::Semaphore::new(MAX_SHOTS),
+                shot_wait_ms: AtomicU64::new(SHOT_WAIT.as_millis() as u64),
             }),
         }
     }
@@ -202,6 +217,20 @@ impl Tools {
                 inner.browser.close().await
             }
             "screen.screenshot" => {
+                let wait = Duration::from_millis(inner.shot_wait_ms.load(Ordering::Relaxed));
+                let _turn = tokio::time::timeout(wait, inner.shots.acquire())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .ok_or_else(|| {
+                        ErrorInfo::new(
+                            codes::RATE_LIMITED,
+                            format!(
+                                "{MAX_SHOTS} screenshots were already being taken for {} s; try again",
+                                wait.as_secs()
+                            ),
+                        )
+                    })?;
                 let screen = self.screen().await?;
                 let shot = screen::screenshot(&inner.runner, &inner.cwd, &screen)
                     .await
@@ -341,6 +370,20 @@ impl Tools {
             self.inner.browser.process_group().await,
             self.inner.recorder.pid().await,
         )
+    }
+
+    /// For tests: holds `n` screenshot turns.
+    #[cfg(test)]
+    pub async fn hold_shots(&self, n: u32) -> tokio::sync::SemaphorePermit<'_> {
+        self.inner.shots.acquire_many(n).await.expect("open")
+    }
+
+    /// For tests: how long a screenshot waits for its turn.
+    #[cfg(test)]
+    pub fn set_shot_wait(&self, wait: Duration) {
+        self.inner
+            .shot_wait_ms
+            .store(wait.as_millis() as u64, Ordering::Relaxed);
     }
 
     async fn screen(&self) -> Result<Screen, ErrorInfo> {

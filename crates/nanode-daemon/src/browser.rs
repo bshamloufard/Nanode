@@ -78,6 +78,9 @@ const LOAD_WAIT: Duration = Duration::from_secs(20);
 const NAVIGATION_START_WAIT: Duration = Duration::from_millis(400);
 const NAVIGATION_WAIT: Duration = Duration::from_secs(10);
 
+/// The most notes kept for the next answer; older ones are counted.
+const MAX_NOTES: usize = 10;
+
 /// How long a starting browser has to answer its first command.
 const START_WAIT: Duration = Duration::from_secs(20);
 
@@ -120,7 +123,7 @@ struct Running {
     page: String,
     /// What the daemon did by itself since the last answer (dialogs
     /// closed), for the next answer.
-    notes: Arc<Mutex<Vec<String>>>,
+    notes: Arc<Mutex<Notes>>,
     watcher: tokio::task::JoinHandle<()>,
     /// The end of the browser's standard error, for a failed start.
     stderr: Arc<Mutex<String>>,
@@ -698,14 +701,44 @@ impl State {
     }
 }
 
+/// The notes for the next answer: the last [`MAX_NOTES`], and a count of
+/// the ones before them. A page that loops `alert()` costs the daemon no
+/// more than that.
+#[derive(Default)]
+struct Notes {
+    kept: std::collections::VecDeque<String>,
+    dropped: u64,
+}
+
+impl Notes {
+    fn push(&mut self, note: String) {
+        if self.kept.len() == MAX_NOTES {
+            self.kept.pop_front();
+            self.dropped += 1;
+        }
+        self.kept.push_back(note);
+    }
+
+    fn take(&mut self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.kept.len() + 1);
+        if self.dropped > 0 {
+            out.push(format!(
+                "the page opened {} more dialogs before these; each was closed the same way.",
+                self.dropped
+            ));
+            self.dropped = 0;
+        }
+        out.extend(self.kept.drain(..));
+        out
+    }
+}
+
 impl Running {
     fn take_notes(&self) -> Vec<String> {
-        std::mem::take(
-            &mut *self
-                .notes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        self.notes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     fn stderr_tail(&self) -> String {
@@ -781,7 +814,7 @@ async fn attach_page(running: &mut Running) -> Result<(), String> {
 }
 
 /// Closes the page's dialogs as they open, noting what each said.
-async fn watch_dialogs(cdp: Cdp, session: String, notes: Arc<Mutex<Vec<String>>>) {
+async fn watch_dialogs(cdp: Cdp, session: String, notes: Arc<Mutex<Notes>>) {
     let mut events = cdp.subscribe();
     loop {
         let event = match events.recv().await {
