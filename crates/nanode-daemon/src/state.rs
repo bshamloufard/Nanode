@@ -39,6 +39,11 @@ pub struct Persisted {
     /// starts again does not restore it twice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_n: Option<i64>,
+    /// A restore started and not finished: set before the restore writes
+    /// anything, cleared when it succeeds. A daemon that finds it set
+    /// clears what that restore left before restoring again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restoring_n: Option<i64>,
 }
 
 /// An input's fate, as the event that carries it says.
@@ -74,6 +79,7 @@ pub struct InputMark {
     outcomes: Vec<Kept>,
     setup_steps: Vec<String>,
     restored_n: Option<i64>,
+    restoring_n: Option<i64>,
 }
 
 impl InputMark {
@@ -104,6 +110,7 @@ impl InputMark {
                 .collect(),
             setup_steps: persisted.setup_steps,
             restored_n: persisted.restored_n,
+            restoring_n: persisted.restoring_n,
         }
     }
 
@@ -132,9 +139,21 @@ impl InputMark {
         self.restored_n
     }
 
+    /// A restore started and not finished, by this daemon or an earlier one.
+    pub fn restoring_n(&self) -> Option<i64> {
+        self.restoring_n
+    }
+
+    /// Records that the restore of capsule `n` starts, before it writes
+    /// anything.
+    pub fn begin_restore(&mut self, n: i64) -> std::io::Result<()> {
+        self.restoring_n = Some(n);
+        self.save()
+    }
+
     /// Takes the marks and steps of a restored capsule (capsule.md,
     /// Restoring step 4): inputs at or below `mark` and those in
-    /// `consumed` are settled.
+    /// `consumed` are settled. The restore is over.
     pub fn restore(&mut self, n: i64, mark: i64, consumed: &[i64], steps: &[String]) -> std::io::Result<()> {
         self.mark = mark;
         self.settled_above = consumed.iter().copied().filter(|s| *s > mark).collect();
@@ -142,6 +161,7 @@ impl InputMark {
         self.outcomes.clear();
         self.setup_steps = steps.to_vec();
         self.restored_n = Some(n);
+        self.restoring_n = None;
         self.save()
     }
 
@@ -230,6 +250,7 @@ impl InputMark {
             outcomes: self.outcomes.iter().map(|k| k.outcome.clone()).collect(),
             setup_steps: self.setup_steps.clone(),
             restored_n: self.restored_n,
+            restoring_n: self.restoring_n,
         };
         let bytes = serde_json::to_vec(&persisted).map_err(std::io::Error::other)?;
         crate::files::write_atomic(&self.path, &bytes, 0o600)
@@ -305,6 +326,8 @@ mod tests {
         let mut m = InputMark::load(home.path());
         assert!(m.record_step("npm i -g pnpm").expect("save"));
         assert!(!m.record_step("npm i -g pnpm").expect("save"));
+        m.begin_restore(7).expect("save");
+        assert_eq!(InputMark::load(home.path()).restoring_n(), Some(7));
         m.restore(7, 20, &[22, 3], &["make".to_owned()]).expect("save");
         let again = InputMark::load(home.path());
         assert_eq!(again.mark(), 20);
@@ -312,6 +335,7 @@ mod tests {
         assert!(again.knows(22) && !again.knows(21));
         assert_eq!(again.setup_steps(), ["make"]);
         assert_eq!(again.restored_n(), Some(7));
+        assert_eq!(again.restoring_n(), None, "the restore is over");
     }
 
     #[test]

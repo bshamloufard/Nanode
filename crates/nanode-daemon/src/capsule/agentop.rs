@@ -53,6 +53,10 @@ pub enum Op {
     Copy { from: PathBuf, to: PathBuf },
     /// Removes a file; nothing when it is absent.
     Remove { path: PathBuf },
+    /// Removes everything in the directory `dir` (not `dir` itself) except
+    /// the paths in `keep` and the directories on their way. Symbolic
+    /// links are removed, never followed. Nothing when `dir` is absent.
+    Clear { dir: PathBuf, keep: Vec<PathBuf> },
     /// Answers `{"repos": [...]}`: the directories under `root` (relative)
     /// that hold a `.git`, not looking inside them, in cache directories,
     /// or in `skip_abs`.
@@ -368,6 +372,10 @@ pub fn perform(op: &Op, input: &mut impl Read, out: &mut impl Write) -> io::Resu
             }
             answer(out, &json!({}))
         }
+        Op::Clear { dir, keep } => {
+            clear(dir, keep)?;
+            answer(out, &json!({}))
+        }
         Op::FindRepos { root, skip_abs } => {
             let mut repos = Vec::new();
             find_repos(root, "", skip_abs, &mut repos);
@@ -376,6 +384,32 @@ pub fn perform(op: &Op, input: &mut impl Read, out: &mut impl Write) -> io::Resu
         }
         Op::FindSession { dir, id } => answer(out, &json!({ "name": find_session(dir, id) })),
     }
+}
+
+/// Removes what is in `dir` except `keep` (see [`Op::Clear`]).
+fn clear(dir: &Path, keep: &[PathBuf]) -> io::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if keep.contains(&path) {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            if keep.iter().any(|k| k.starts_with(&path)) {
+                clear(&path, keep)?;
+            } else {
+                std::fs::remove_dir_all(&path)?;
+            }
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
 }
 
 /// The repositories under `root/rel`: directories holding `.git`.
@@ -524,6 +558,71 @@ mod tests {
             .is_err()
         );
         assert_eq!(std::fs::read(&file).expect("read"), b"hello\nworld");
+    }
+
+    #[test]
+    fn a_clear_removes_all_but_what_is_kept_and_follows_no_link() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let ws = dir.path().join("ws");
+        let outside = dir.path().join("outside");
+        for d in ["ws/repo/.git", "ws/deep/home/run", "ws/deep/other", "outside"] {
+            std::fs::create_dir_all(dir.path().join(d)).expect("dirs");
+        }
+        std::fs::write(outside.join("keep.txt"), "keep").expect("write");
+        std::fs::write(ws.join("a.txt"), "a").expect("write");
+        std::fs::write(ws.join("deep/home/run/token"), "t").expect("write");
+        std::fs::write(ws.join("deep/other/b.txt"), "b").expect("write");
+        std::os::unix::fs::symlink(&outside, ws.join("link")).expect("symlink");
+        std::os::unix::fs::symlink(&outside, ws.join("repo/link")).expect("symlink");
+        perform(
+            &Op::Clear {
+                dir: ws.clone(),
+                keep: vec![ws.join("deep/home")],
+            },
+            &mut io::empty(),
+            &mut Vec::new(),
+        )
+        .expect("clear");
+        let mut left: Vec<String> = walk_all(&ws)
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&ws)
+                    .expect("inside")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["deep", "deep/home", "deep/home/run", "deep/home/run/token"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("keep.txt")).expect("kept"),
+            "keep"
+        );
+        // An absent directory is nothing to clear.
+        perform(
+            &Op::Clear {
+                dir: dir.path().join("none"),
+                keep: vec![],
+            },
+            &mut io::empty(),
+            &mut Vec::new(),
+        )
+        .expect("clear");
+    }
+
+    fn walk_all(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).expect("dir").flatten() {
+            let p = e.path();
+            out.push(p.clone());
+            if std::fs::symlink_metadata(&p).expect("meta").is_dir() {
+                out.extend(walk_all(&p));
+            }
+        }
+        out
     }
 
     #[test]

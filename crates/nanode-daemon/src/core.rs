@@ -1020,7 +1020,16 @@ impl Core {
         let internal = self.internal_tx.clone();
         let base_env = self.base_env();
         let restore = match (self.pending_restore.take(), self.capsule_ctx()) {
-            (Some(restore), Some(ctx)) => Some((restore, ctx, self.http.clone())),
+            (Some(restore), Some(ctx)) => {
+                // A restore an earlier daemon started and did not finish
+                // left files behind. This one is recorded before it writes
+                // anything.
+                let clear = self.mark.restoring_n().is_some();
+                if let Err(e) = self.mark.begin_restore(restore.manifest.n.unwrap_or(0)) {
+                    tracing::error!(error = %e, "cannot write state.json");
+                }
+                Some((restore, ctx, self.http.clone(), clear))
+            }
             _ => None,
         };
         self.restoring = restore.is_some();
@@ -2567,7 +2576,7 @@ async fn setup(
     forwarder: std::net::SocketAddr,
     base_env: Vec<(String, String)>,
     problems: &mpsc::UnboundedSender<Internal>,
-    restore: Option<(Restore, capsule::Ctx, reqwest::Client)>,
+    restore: Option<(Restore, capsule::Ctx, reqwest::Client, bool)>,
 ) -> (PathBuf, Option<RestoreOutcome>) {
     let report = |message: String| {
         tracing::error!(%message, "set-up");
@@ -2622,7 +2631,7 @@ async fn setup(
         report(format!("writing Pi's configuration: {e:#}"));
     }
 
-    if let Some((restore, ctx, client)) = restore {
+    if let Some((restore, ctx, client, clear)) = restore {
         // The repositories come from the capsule, not from a clone. Pi
         // starts in the thread's repository when the capsule had it.
         let repo_dir = config
@@ -2638,7 +2647,7 @@ async fn setup(
         };
         let manifest = &restore.manifest;
         tracing::info!(n = ?manifest.n, "restoring a capsule");
-        let result = capsule::restore::restore(&ctx, manifest, &restore.blobs, &pi_cwd, &client).await;
+        let result = capsule::restore::restore(&ctx, manifest, &restore.blobs, &pi_cwd, &client, clear).await;
         let outcome = RestoreOutcome {
             n: manifest.n.unwrap_or(0),
             last_input_seq: manifest.last_input_seq,

@@ -349,6 +349,54 @@ async fn a_restore_offered_again_runs_once_and_its_result_is_sent_again() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_that_died_during_a_restore_restores_again_over_what_it_left() {
+    let pi = pi_or_skip!("a_daemon_that_died_during_a_restore_restores_again_over_what_it_left");
+    let s = Setup::start(pi.clone(), true, &[ROOT_AGENT]).await;
+    let repo = s.sb.workspace.join("r");
+    std::fs::write(repo.join("untracked.txt"), "new\n").expect("write");
+    let n = written(&s.cp, s.cp.capsule_write()).await.capsule_n;
+    let before = repo_state(&repo);
+    let mut daemon = s.daemon;
+    daemon.kill().await;
+
+    // A restore that got as far as the repositories, then the daemon died:
+    // its state says the restore started and did not finish.
+    let (mut sb2, mut daemon2) = restored_sandbox(&s.cp, pi, n, &[ROOT_AGENT]);
+    s.cp.wait("restore.done", |cp| cp.restore_dones().first().cloned())
+        .await;
+    daemon2.kill().await;
+    let state_path = sb2.home.join("state.json");
+    let mut state: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).expect("state")).expect("json");
+    let object = state.as_object_mut().expect("an object");
+    assert_eq!(object.remove("restored_n"), Some(json!(n)));
+    object.insert("restoring_n".into(), json!(n));
+    std::fs::write(&state_path, state.to_string()).expect("write");
+    std::fs::write(sb2.workspace.join("r/stray.txt"), "stray").expect("write");
+
+    // The control plane offers the restore again.
+    s.cp.set_next_welcome(NextWelcome {
+        restore: Some(s.cp.restore_of(n)),
+        ..NextWelcome::default()
+    });
+    let _daemon3 = sb2.spawn(&[ROOT_AGENT]);
+    let done =
+        s.cp.wait("a second restore.done", |cp| cp.restore_dones().get(1).cloned())
+            .await;
+    assert!(done.ok, "{:?}", done.error);
+    assert_eq!(done.capsule_n, n);
+    assert_eq!(s.cp.hellos().last().expect("hello").start, StartKind::Restarted);
+    let repo2 = sb2.workspace.join("r");
+    assert_eq!(repo_state(&repo2), before);
+    assert!(!repo2.join("stray.txt").exists());
+    let state = std::fs::read_to_string(&state_path).expect("state");
+    assert!(
+        state.contains("\"restored_n\"") && !state.contains("restoring_n"),
+        "{state}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_write_in_progress_survives_a_new_turn() {
     let pi = pi_or_skip!("a_write_in_progress_survives_a_new_turn");
     let s = Setup::start(pi, false, &[ROOT_AGENT]).await;

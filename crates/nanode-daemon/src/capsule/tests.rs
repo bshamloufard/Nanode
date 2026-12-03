@@ -252,6 +252,11 @@ impl World {
     }
 
     async fn restore_from(&self, cloud: &Cloud) -> Result<restore::Restored, String> {
+        self.restore_cleared(cloud, false).await
+    }
+
+    /// A restore; with `clear`, over an earlier one that did not finish.
+    async fn restore_cleared(&self, cloud: &Cloud, clear: bool) -> Result<restore::Restored, String> {
         let manifest = cloud.last_manifest();
         let ws = self.ws();
         restore::restore(
@@ -260,6 +265,7 @@ impl World {
             &cloud.urls(),
             move || ws.clone(),
             &transfer::client(),
+            clear,
         )
         .await
     }
@@ -704,4 +710,39 @@ async fn a_repair_write_never_skips_and_uploads_what_storage_lacks() {
     // And the next ordinary write skips again.
     let (again, _) = world.write(last, &cloud).await;
     assert_eq!(again, Ok(Written::Skipped { n: Some(2) }));
+}
+
+#[tokio::test]
+async fn a_restore_after_an_unfinished_one_clears_what_it_left() {
+    let cloud = Cloud::start().await;
+    let world = World::new();
+    build_main_world(&world);
+    std::fs::write(&world.ctx.notes, "notes").expect("notes");
+    let (written, _) = world.write(Last::default(), &cloud).await;
+    assert!(written.is_ok(), "{written:?}");
+
+    // An earlier restore got this far, and more was written meanwhile.
+    let there = World::new();
+    there.restore_from(&cloud).await.expect("restore");
+    std::fs::write(there.ws().join("web/stray.txt"), "stray").expect("write");
+    std::fs::write(there.ctx.sessions_dir.join("other.jsonl"), "{}\n").expect("write");
+    std::fs::write(&there.ctx.notes, "half written").expect("write");
+    ensure_dirs(&there.ctx).expect("dirs");
+    let own = there.ctx.dir().join("kept");
+    std::fs::write(&own, "the daemon's own").expect("write");
+
+    // Restoring over it as it is fails.
+    let err = there.restore_from(&cloud).await.expect_err("not empty");
+    assert!(err.contains("already exists"), "{err}");
+    // Cleared first, it works and matches a fresh restore.
+    there.restore_cleared(&cloud, true).await.expect("restore");
+    let fresh = World::new();
+    fresh.restore_from(&cloud).await.expect("restore");
+    for repo in ["web", "tools/api"] {
+        assert_eq!(snap(&there, repo, &[]), snap(&fresh, repo, &[]), "{repo}");
+    }
+    assert!(!there.ws().join("web/stray.txt").exists());
+    assert!(!there.ctx.sessions_dir.join("other.jsonl").exists());
+    assert_eq!(std::fs::read_to_string(&there.ctx.notes).expect("notes"), "notes");
+    assert!(own.is_file(), "the daemon's directory is not touched");
 }
