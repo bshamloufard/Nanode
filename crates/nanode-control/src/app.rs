@@ -76,13 +76,10 @@ impl std::fmt::Debug for Service {
     }
 }
 
-/// An HTTP client that never follows redirects.
+/// An HTTP client that never follows redirects and names itself in
+/// `User-Agent` (GitHub refuses REST calls without one, with 403).
 pub fn http_client() -> anyhow::Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-        .context("building the HTTP client")
+    crate::model_proxy::upstream_http_client().context("building the HTTP client")
 }
 
 /// The provider `Config::sandbox` names.
@@ -233,5 +230,39 @@ pub async fn shutdown(core: &Core) {
         && (!core.hub.all_sockets().is_empty() || !core.hub.connected_threads().is_empty())
     {
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::HeaderMap;
+
+    #[tokio::test]
+    async fn the_default_client_sends_a_user_agent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(|headers: HeaderMap| async move {
+                headers
+                    .get("user-agent")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned()
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = super::http_client().unwrap();
+        let ua = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!ua.is_empty(), "no User-Agent sent");
     }
 }
