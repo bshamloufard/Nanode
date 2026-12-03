@@ -43,6 +43,12 @@ pub const DEADLINE: Duration = Duration::from_secs(60);
 /// The model id the control plane configures.
 pub const MODEL: &str = "nanode-test-model";
 
+/// Lets a daemon that runs as root with no agent user run Pi as root, as
+/// the local development provider does. Tests that run Pi as the test
+/// process's own user pass it; it means nothing to a daemon that is not
+/// root.
+pub const ROOT_AGENT: (&str, &str) = ("NANODE_ALLOW_ROOT_AGENT", "1");
+
 /// The repository root.
 pub fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -280,6 +286,8 @@ struct Inner {
     boot_id: Option<Uuid>,
     acked: i64,
     auto_ack: bool,
+    /// Daemon connections are refused with 503 (the control plane is away).
+    refuse: bool,
     next_welcome: NextWelcome,
     token_n: u32,
     proxy_token: String,
@@ -288,6 +296,9 @@ struct Inner {
     bearers: Vec<String>,
     /// `(connection, event)`, every event received, resends included.
     events: Vec<(usize, DaemonEvent)>,
+    /// The events acknowledged, each once: what a real control plane
+    /// would have stored.
+    taken: Vec<DaemonEvent>,
     deltas: Vec<(usize, DaemonDelta)>,
     statuses: Vec<(usize, Status)>,
     requests: Vec<DaemonRequest>,
@@ -330,6 +341,7 @@ impl Cp {
                 boot_id: None,
                 acked: 0,
                 auto_ack: true,
+                refuse: false,
                 next_welcome: NextWelcome::default(),
                 token_n: 0,
                 proxy_token: String::new(),
@@ -337,6 +349,7 @@ impl Cp {
                 hellos: Vec::new(),
                 bearers: Vec::new(),
                 events: Vec::new(),
+                taken: Vec::new(),
                 deltas: Vec::new(),
                 statuses: Vec::new(),
                 requests: Vec::new(),
@@ -381,6 +394,39 @@ impl Cp {
 
     pub fn set_auto_ack(&self, on: bool) {
         lock(&self.inner).auto_ack = on;
+    }
+
+    /// Acknowledges every event of this boot received on the current
+    /// connection so far, as taken.
+    pub fn ack_all(&self) {
+        let mut inner = lock(&self.inner);
+        let conn = inner.connections;
+        let fresh: Vec<DaemonEvent> = inner
+            .events
+            .iter()
+            .filter(|(c, e)| *c == conn && e.n > inner.acked)
+            .map(|(_, e)| e.clone())
+            .collect();
+        let Some(n) = fresh.iter().map(|e| e.n).max() else {
+            return;
+        };
+        let mut by_n = std::collections::BTreeMap::new();
+        for e in fresh {
+            by_n.insert(e.n, e);
+        }
+        inner.taken.extend(by_n.into_values());
+        inner.acked = n;
+        if let Some(link) = &inner.link {
+            let _ = link.send(Out::Msg(Box::new(ControlToDaemon::EventAck(EventAck {
+                n,
+                seq: Some(n),
+            }))));
+        }
+    }
+
+    /// While on, daemon connections are refused with 503.
+    pub fn set_refuse(&self, on: bool) {
+        lock(&self.inner).refuse = on;
     }
 
     pub fn set_next_welcome(&self, next: NextWelcome) {
@@ -481,6 +527,11 @@ impl Cp {
             .collect()
     }
 
+    /// The events the control plane acknowledged, each once, in order.
+    pub fn taken(&self) -> Vec<DaemonEvent> {
+        lock(&self.inner).taken.clone()
+    }
+
     pub fn deltas(&self) -> Vec<DaemonDelta> {
         lock(&self.inner).deltas.iter().map(|(_, d)| d.clone()).collect()
     }
@@ -498,6 +549,15 @@ impl Cp {
         lock(&self.inner)
             .statuses
             .iter()
+            .map(|(_, s)| s.clone())
+            .collect()
+    }
+
+    pub fn statuses_on(&self, connection: usize) -> Vec<Status> {
+        lock(&self.inner)
+            .statuses
+            .iter()
+            .filter(|(c, _)| *c == connection)
             .map(|(_, s)| s.clone())
             .collect()
     }
@@ -590,6 +650,9 @@ pub fn unique(events: Vec<DaemonEvent>) -> Vec<DaemonEvent> {
 }
 
 async fn upgrade(State(cp): State<Cp>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+    if lock(&cp.inner).refuse {
+        return (StatusCode::SERVICE_UNAVAILABLE, "away").into_response();
+    }
     let bearer = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -700,8 +763,11 @@ async fn serve(cp: Cp, socket: WebSocket, bearer: String) {
                     inner.unparsed.push(text.to_string());
                 }
                 let n = event.n;
-                inner.events.push((conn, event));
+                inner.events.push((conn, event.clone()));
                 if inner.auto_ack {
+                    if n > inner.acked {
+                        inner.taken.push(event);
+                    }
                     inner.acked = inner.acked.max(n);
                     let _ = tx.send(Out::Msg(Box::new(ControlToDaemon::EventAck(EventAck {
                         n,
@@ -982,11 +1048,27 @@ impl Sandbox {
     }
 
     pub fn spawn(&mut self, extra_env: &[(&str, &str)]) -> Daemon {
+        self.spawn_with(None, extra_env)
+    }
+
+    /// [`Sandbox::spawn`], with descriptor 9 open on `leak` (not
+    /// close-on-exec) when the daemon starts.
+    pub fn spawn_with(&mut self, leak: Option<&Path>, extra_env: &[(&str, &str)]) -> Daemon {
         self.spawned += 1;
         let log_path = self.tmp.path().join(format!("daemon-{}.log", self.spawned));
         let log = std::fs::File::create(&log_path).expect("log file");
         let log_err = log.try_clone().expect("log file");
-        let child = Command::new(env!("CARGO_BIN_EXE_nanoded"))
+        let mut cmd = match leak {
+            None => Command::new(env!("CARGO_BIN_EXE_nanoded")),
+            Some(path) => {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", "exec 9<\"$1\"; shift; exec \"$@\"", "sh"])
+                    .arg(path)
+                    .arg(env!("CARGO_BIN_EXE_nanoded"));
+                cmd
+            }
+        };
+        let child = cmd
             .arg("--boot-file")
             .arg(&self.boot)
             .env_clear()

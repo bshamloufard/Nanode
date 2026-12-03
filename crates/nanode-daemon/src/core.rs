@@ -19,8 +19,8 @@ use nanode_proto::daemon::{
     HarnessStatus, InputKind, PrOpen, PrOpenResult, Response, Welcome,
 };
 use nanode_proto::events::{
-    ContextCompacted, EventData, InputCancelled, InputConsumed, Notice, NoticeLevel,
-    PushDefaultBranchDetails, TurnCompleted, TurnStarted, TurnTrigger,
+    ContextCompacted, EventData, InputCancelled, InputConsumed, Notice, NoticeLevel, TurnCompleted,
+    TurnStarted, TurnTrigger,
 };
 use nanode_proto::{
     AbortReason, ApprovalDecision, ApprovalKind, CancelReason, ErrorInfo, HarnessUsage, MessageMode, Secret,
@@ -31,6 +31,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use url::Url;
 use uuid::Uuid;
 
+use crate::agentfs;
 use crate::forwarder::Target;
 use crate::gitsetup::{self, GitContext};
 use crate::harness::{self, Launch, Output, Pi};
@@ -41,7 +42,7 @@ use crate::piconfig::PiFiles;
 use crate::redact::Redactor;
 use crate::settings::Settings;
 use crate::socket::{self, LocalReply};
-use crate::state::InputMark;
+use crate::state::{InputMark, Outcome};
 use crate::users::{Resolution, Runner};
 
 /// Messages from the connection to the core.
@@ -75,6 +76,8 @@ enum Internal {
         call: PrOpen,
         reply: oneshot::Sender<LocalReply>,
     },
+    /// `bash.check` let pushes through on these approvals.
+    PushApprovalsUsed(Vec<PushApproval>),
 }
 
 /// Timing the contract fixes; tests of the core may shorten it.
@@ -101,6 +104,10 @@ impl Default for Timing {
     }
 }
 
+/// Records from Pi waiting for the core. Bounded, so that Pi stalls on its
+/// output while the core does not read it (the outbox is full).
+const PI_OUTPUT_QUEUE: usize = 64;
+
 /// How long a git token is taken to be good for after it arrives. Tokens
 /// are opaque to the sandbox; they live an hour and are refreshed before
 /// they expire.
@@ -122,7 +129,7 @@ pub fn start(
     forwarder: std::net::SocketAddr,
 ) -> (mpsc::UnboundedSender<Msg>, tokio::task::JoinHandle<()>) {
     let (tx, rx) = mpsc::unbounded_channel();
-    let (pi_tx, pi_rx) = mpsc::unbounded_channel();
+    let (pi_tx, pi_rx) = mpsc::channel(PI_OUTPUT_QUEUE);
     let (local_tx, local_rx) = mpsc::unbounded_channel();
     let (internal_tx, internal_rx) = mpsc::unbounded_channel();
     let (runner, user_problem) = match users {
@@ -132,13 +139,24 @@ pub fn start(
         Resolution::Fatal(e) => (Runner::new(None), Some((NoticeLevel::Error, e))),
     };
     let fatal = matches!(user_problem, Some((NoticeLevel::Error, _)));
+    let mut timing = Timing::default();
+    if let Some(ms) = settings.test.offline_abort_ms {
+        timing.offline_abort = Duration::from_millis(ms);
+    }
+    let outbox = Outbox::with_limits(
+        settings
+            .test
+            .outbox_max_events
+            .unwrap_or(crate::outbox::MAX_EVENTS),
+        crate::outbox::MAX_BYTES,
+    );
     let mut core = Core {
         harness_version: harness::version(&settings.pi_bin),
         mark: InputMark::load(&settings.home),
         settings,
         runner,
         boot_id,
-        timing: Timing::default(),
+        timing,
         stop,
         target,
         forwarder,
@@ -149,12 +167,13 @@ pub fn start(
         link_ready: false,
         disconnected_since: Some(Instant::now()),
         offline_aborted: false,
+        full_aborted: false,
         thread_id: None,
         config: None,
         git_token: None,
         git_token_until: None,
         redactor: Redactor::default(),
-        outbox: Outbox::default(),
+        outbox,
         last_activity: Utc::now(),
         last_status: None,
         last_status_at: Instant::now(),
@@ -173,6 +192,7 @@ pub fn start(
         crashes: VecDeque::new(),
         cmd_queue: VecDeque::new(),
         in_flight: None,
+        direct: Vec::new(),
         next_cmd: 0,
         waiting: BTreeMap::new(),
         handed: Vec::new(),
@@ -189,6 +209,12 @@ pub fn start(
         next_key: 0,
         stopping: false,
     };
+    // Fates an earlier daemon saved and the control plane did not take go
+    // out first, without a turn (that daemon's turn is closed by now).
+    core.resend_fates(&[]);
+    // A Pi the previous daemon left running (it was killed with SIGKILL)
+    // would run beside the one this daemon starts.
+    harness::end_leftover(&core.settings.home);
     if let Some((level, message)) = user_problem {
         tracing::warn!(%message, "agent user");
         if fatal {
@@ -224,6 +250,21 @@ struct Held {
     started: bool,
     /// Its `turn.started` was emitted.
     in_turn_started: bool,
+    /// Pi wrote it to the session before its `turn.started` was emitted:
+    /// settled when that is.
+    seen: bool,
+}
+
+/// What became of the `turn.started` that records the fate of the inputs
+/// that started the turn.
+enum StartedFate {
+    /// Not acknowledged yet: the event with this tag carries the fates.
+    Held(u64),
+    /// The control plane took it.
+    Taken,
+    /// It was dropped unacknowledged (or never emitted): the fates must go
+    /// out as `input.consumed`.
+    Dropped,
 }
 
 /// A command to Pi that expects a response.
@@ -245,6 +286,10 @@ struct Turn {
     /// The control plane closed it (`welcome.closed_turn_id`): its events
     /// are not sent.
     closed_by_control: bool,
+    /// The outbox tag of its `turn.started`.
+    started_tag: Option<u64>,
+    /// That event was dropped unacknowledged.
+    started_dropped: bool,
 }
 
 /// Who waits for an approval's decision.
@@ -264,6 +309,39 @@ struct Approval {
     details: serde_json::Map<String, Value>,
     waiter: Waiter,
 }
+
+/// An approved `push_default_branch`: lets one push of `ref` from `old_sha`
+/// to `new_sha` through (events.md, approval details).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PushApproval {
+    repo: String,
+    git_ref: String,
+    old_sha: String,
+    new_sha: String,
+}
+
+impl PushApproval {
+    /// From an approval's `details`; `None` unless all four are strings.
+    fn from_details(details: &serde_json::Map<String, Value>) -> Option<Self> {
+        let field = |name: &str| details.get(name)?.as_str().map(str::to_owned);
+        Some(Self {
+            repo: field("repo")?,
+            git_ref: field("ref")?,
+            old_sha: field("old_sha")?.to_ascii_lowercase(),
+            new_sha: field("new_sha")?.to_ascii_lowercase(),
+        })
+    }
+
+    fn allows(&self, repo: &str, git_ref: &str, old_sha: &str, new_sha: &str) -> bool {
+        self.repo.eq_ignore_ascii_case(repo)
+            && self.git_ref == git_ref
+            && self.old_sha == old_sha
+            && self.new_sha == new_sha
+    }
+}
+
+/// `old_sha` of a branch that does not exist.
+const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
 
 /// What a daemon request's answer is for.
 enum Purpose {
@@ -290,7 +368,7 @@ struct Core {
     stop: watch::Sender<bool>,
     target: watch::Sender<Target>,
     forwarder: std::net::SocketAddr,
-    pi_tx: mpsc::UnboundedSender<(u64, Output)>,
+    pi_tx: mpsc::Sender<(u64, Output)>,
     local_tx: mpsc::UnboundedSender<socket::Incoming>,
     internal_tx: mpsc::UnboundedSender<Internal>,
 
@@ -299,6 +377,8 @@ struct Core {
     link_ready: bool,
     disconnected_since: Option<Instant>,
     offline_aborted: bool,
+    /// The run was aborted because the outbox is full (until it has room).
+    full_aborted: bool,
     thread_id: Option<Uuid>,
     config: Option<DaemonConfig>,
     git_token: Option<Secret>,
@@ -324,6 +404,8 @@ struct Core {
     crashes: VecDeque<Instant>,
     cmd_queue: VecDeque<Cmd>,
     in_flight: Option<(String, Cmd)>,
+    /// Commands written outside that order (a full outbox's abort).
+    direct: Vec<(String, Cmd)>,
     next_cmd: u64,
 
     waiting: BTreeMap<i64, Waiting>,
@@ -340,7 +422,7 @@ struct Core {
     items: Items,
 
     approvals: Vec<Approval>,
-    approved_pushes: Vec<PushDefaultBranchDetails>,
+    approved_pushes: Vec<PushApproval>,
     requests: Vec<PendingRequest>,
     next_req_id: u64,
     next_key: u64,
@@ -351,7 +433,7 @@ impl Core {
     async fn run(
         mut self,
         mut rx: mpsc::UnboundedReceiver<Msg>,
-        mut pi_rx: mpsc::UnboundedReceiver<(u64, Output)>,
+        mut pi_rx: mpsc::Receiver<(u64, Output)>,
         mut local_rx: mpsc::UnboundedReceiver<socket::Incoming>,
         mut internal_rx: mpsc::UnboundedReceiver<Internal>,
     ) {
@@ -361,21 +443,29 @@ impl Core {
             tokio::select! {
                 msg = rx.recv() => match msg {
                     Some(Msg::Stop(done)) => {
+                        // Pi's reader stops waiting on a core that is gone.
+                        pi_rx.close();
                         self.shut_down().await;
                         let _ = done.send(());
                         return;
                     }
                     Some(msg) => self.on_msg(msg),
                     None => {
+                        pi_rx.close();
                         self.shut_down().await;
                         return;
                     }
                 },
-                Some((generation, output)) = pi_rx.recv() => self.on_pi(generation, output),
+                // Pi's output is not read while the outbox is full: Pi
+                // stalls until the control plane takes events again.
+                Some((generation, output)) = pi_rx.recv(), if !self.outbox.is_full() => {
+                    self.on_pi(generation, output);
+                }
                 Some(incoming) = local_rx.recv() => self.on_local(incoming),
                 Some(internal) = internal_rx.recv() => self.on_internal(internal),
                 _ = tick.tick() => self.on_tick(),
             }
+            self.check_outbox();
             self.pump();
             self.maybe_status(false);
         }
@@ -442,7 +532,15 @@ impl Core {
         let closed = welcome
             .closed_turn_id
             .filter(|t| self.turn.as_ref().is_some_and(|turn| turn.id == *t));
-        let _ = self.outbox.rebase(welcome.acked_event_n, welcome.closed_turn_id);
+        let rebased = self.outbox.rebase(welcome.acked_event_n, welcome.closed_turn_id);
+        self.acknowledge(&rebased.acked);
+        if let Some(turn) = self.turn.as_mut()
+            && turn.started_tag.is_some_and(|t| rebased.dropped.contains(&t))
+        {
+            turn.started_dropped = true;
+        }
+        // Fates carried by dropped events go out again, without the turn.
+        self.resend_fates(&rebased.dropped);
         if let Some(turn) = closed.and(self.turn.as_mut()) {
             turn.closed_by_control = true;
             self.closed_turn = Some(turn.id);
@@ -483,7 +581,10 @@ impl Core {
 
     fn on_control(&mut self, msg: ControlToDaemon) {
         match msg {
-            ControlToDaemon::EventAck(ack) => self.outbox.ack(ack.n),
+            ControlToDaemon::EventAck(ack) => {
+                let tags = self.outbox.ack(ack.n);
+                self.acknowledge(&tags);
+            }
             ControlToDaemon::Input(input) => self.on_input(Waiting {
                 seq: input.seq,
                 kind: input.kind,
@@ -562,12 +663,21 @@ impl Core {
 
     // ---- Events --------------------------------------------------------
 
-    fn emit(&mut self, mut turn_id: Option<Uuid>, data: EventData) {
+    /// Emits an event: kept in the outbox and sent. Returns its outbox tag
+    /// (`None` when it is not sent at all).
+    fn emit(&mut self, turn_id: Option<Uuid>, data: EventData) -> Option<u64> {
+        let (event, tag) = self.stage(turn_id, data)?;
+        self.transmit(event);
+        Some(tag)
+    }
+
+    /// Puts an event in the outbox without sending it.
+    fn stage(&mut self, mut turn_id: Option<Uuid>, data: EventData) -> Option<(DaemonEvent, u64)> {
         if turn_id.is_some() && turn_id == self.closed_turn {
             // The control plane closed this turn: its events are not sent,
             // but an input's fate still is, without the turn.
             if !matches!(data, EventData::InputConsumed(_)) {
-                return;
+                return None;
             }
             turn_id = None;
         }
@@ -575,12 +685,16 @@ impl Core {
             Ok(event) => event,
             Err(e) => {
                 tracing::error!(error = %e, "cannot encode an event");
-                return;
+                return None;
             }
         };
         event.data = self.redactor.json(&event.data);
-        let event = self.outbox.push(event);
         self.last_activity = Utc::now();
+        Some(self.outbox.push(event))
+    }
+
+    /// Sends a staged event, when events may be sent.
+    fn transmit(&mut self, event: DaemonEvent) {
         if self.link_ready {
             self.send(DaemonToControl::Event(event));
         }
@@ -593,7 +707,9 @@ impl Core {
         let visible = self.visible_turn().is_some();
         for out in outs {
             match out {
-                Out::Event(data) => self.emit(Some(turn), data),
+                Out::Event(data) => {
+                    self.emit(Some(turn), data);
+                }
                 Out::Delta(delta) if visible && self.link_ready => self.send(DaemonToControl::Delta(delta)),
                 Out::Delta(_) => {}
             }
@@ -613,11 +729,81 @@ impl Core {
         );
     }
 
-    /// Records inputs as settled in `state.json`, before the event that
-    /// says so is emitted.
-    fn settle(&mut self, seqs: &[i64]) {
-        if let Err(e) = self.mark.settle(seqs) {
+    /// Records inputs as settled in `state.json`, with the fates that are
+    /// not yet acknowledged, before an event that says so is sent.
+    fn settle(&mut self, seqs: &[i64], outcomes: Vec<(u64, Outcome)>) {
+        if let Err(e) = self.mark.settle(seqs, outcomes) {
             tracing::error!(error = %e, "cannot write state.json");
+        }
+    }
+
+    /// Settles the inputs `outcome` names and emits the event that carries
+    /// it: staged first, saved with the mark, then sent.
+    fn settle_with(&mut self, turn_id: Option<Uuid>, outcome: Outcome) {
+        let seqs = match &outcome {
+            Outcome::Consumed { input_seq } => vec![*input_seq],
+            Outcome::Cancelled { input_seqs, .. } => input_seqs.clone(),
+        };
+        let staged = self.stage(turn_id, outcome_event(&outcome));
+        let kept = staged
+            .as_ref()
+            .map(|(_, tag)| vec![(*tag, outcome)])
+            .unwrap_or_default();
+        self.settle(&seqs, kept);
+        if let Some((event, _)) = staged {
+            self.transmit(event);
+        }
+    }
+
+    /// What became of the open turn's `turn.started`.
+    fn started_fate(&self) -> StartedFate {
+        match &self.turn {
+            Some(turn) if !turn.started_dropped => match turn.started_tag {
+                Some(tag) if self.outbox.holds(tag) => StartedFate::Held(tag),
+                Some(_) => StartedFate::Taken,
+                None => StartedFate::Dropped,
+            },
+            _ => StartedFate::Dropped,
+        }
+    }
+
+    /// Settles inputs whose fate `turn.started` recorded.
+    fn settle_started(&mut self, fate: StartedFate, seqs: Vec<i64>) {
+        match fate {
+            StartedFate::Held(tag) => {
+                let outcomes = seqs
+                    .iter()
+                    .map(|&input_seq| (tag, Outcome::Consumed { input_seq }))
+                    .collect();
+                self.settle(&seqs, outcomes);
+            }
+            StartedFate::Taken => self.settle(&seqs, Vec::new()),
+            StartedFate::Dropped => {
+                for input_seq in seqs {
+                    self.settle_with(None, Outcome::Consumed { input_seq });
+                }
+            }
+        }
+    }
+
+    /// The control plane took the events with these tags.
+    fn acknowledge(&mut self, tags: &[u64]) {
+        if tags.is_empty() {
+            return;
+        }
+        if let Err(e) = self.mark.acknowledge(tags) {
+            tracing::error!(error = %e, "cannot write state.json");
+        }
+    }
+
+    /// Sends again, without a turn, the kept fates whose events are gone
+    /// (tags in `gone`) or were never sent by this daemon (read at start).
+    fn resend_fates(&mut self, gone: &[u64]) {
+        for (index, outcome) in self.mark.unsent(gone) {
+            if let Some((event, tag)) = self.stage(None, outcome_event(&outcome)) {
+                self.mark.resent(index, tag);
+                self.transmit(event);
+            }
         }
     }
 
@@ -625,13 +811,12 @@ impl Core {
         if seqs.is_empty() {
             return;
         }
-        self.settle(&seqs);
-        self.emit(
+        self.settle_with(
             None,
-            EventData::InputCancelled(InputCancelled {
+            Outcome::Cancelled {
                 input_seqs: seqs,
                 reason,
-            }),
+            },
         );
     }
 
@@ -793,6 +978,9 @@ impl Core {
             self.pi_tx.clone(),
         ) {
             Ok(pi) => {
+                if let Some(pgid) = pi.pgid() {
+                    harness::record(&self.settings.home, pgid);
+                }
                 self.pi = Some(pi);
                 self.pi_ready = false;
                 self.cmd_queue.push_front(Cmd::GetState);
@@ -830,14 +1018,14 @@ impl Core {
         if self.in_flight.is_some() {
             return;
         }
-        let Some(pi) = &self.pi else {
+        if self.pi.is_none() {
             return;
-        };
+        }
         let cmd = match self.cmd_queue.pop_front() {
             Some(cmd) => cmd,
             None => {
                 // An agent that cannot report may not start new work.
-                if !self.pi_ready || self.offline_aborted {
+                if !self.pi_ready || self.offline_aborted || self.outbox.is_full() {
                     return;
                 }
                 let Some((_, input)) = self.waiting.pop_first() else {
@@ -846,9 +1034,17 @@ impl Core {
                 Cmd::Prompt(input)
             }
         };
+        if let Some(id) = self.write_cmd(&cmd) {
+            self.in_flight = Some((id, cmd));
+        }
+    }
+
+    /// Writes a command to Pi with a new id. Returns the id.
+    fn write_cmd(&mut self, cmd: &Cmd) -> Option<String> {
+        let pi = self.pi.as_ref()?;
         self.next_cmd += 1;
         let id = format!("c{}", self.next_cmd);
-        let body = match &cmd {
+        let body = match cmd {
             Cmd::GetState => json!({"type": "get_state", "id": id}),
             Cmd::ClearQueue(_) => json!({"type": "clear_queue", "id": id}),
             Cmd::Abort => json!({"type": "abort", "id": id}),
@@ -863,7 +1059,7 @@ impl Core {
             }),
         };
         pi.send(&body);
-        self.in_flight = Some((id, cmd));
+        Some(id)
     }
 
     fn on_pi(&mut self, generation: u64, output: Output) {
@@ -967,6 +1163,11 @@ impl Core {
 
     fn on_pi_response(&mut self, r: &Value) {
         let id = r.get("id").and_then(Value::as_str);
+        if let Some(i) = self.direct.iter().position(|(d, _)| Some(d.as_str()) == id) {
+            let (_, cmd) = self.direct.remove(i);
+            self.on_cmd_response(cmd, r);
+            return;
+        }
         let Some((expected, cmd)) = self.in_flight.take() else {
             tracing::debug!(?id, "a response with no command in flight");
             return;
@@ -976,6 +1177,10 @@ impl Core {
             self.in_flight = Some((expected, cmd));
             return;
         }
+        self.on_cmd_response(cmd, r);
+    }
+
+    fn on_cmd_response(&mut self, cmd: Cmd, r: &Value) {
         let success = r.get("success").and_then(Value::as_bool).unwrap_or(false);
         match cmd {
             Cmd::GetState => {
@@ -1037,11 +1242,11 @@ impl Core {
                     sent,
                     started: true,
                     in_turn_started: false,
+                    seen: false,
                 });
             }
             "handled" => {
-                self.settle(&[seq]);
-                self.emit(None, EventData::InputConsumed(InputConsumed { input_seq: seq }));
+                self.settle_with(None, Outcome::Consumed { input_seq: seq });
                 self.notice(
                     NoticeLevel::Info,
                     codes::INPUT_HANDLED,
@@ -1053,6 +1258,7 @@ impl Core {
                 sent,
                 started: false,
                 in_turn_started: false,
+                seen: false,
             }),
         }
     }
@@ -1079,16 +1285,34 @@ impl Core {
             usage: HarnessUsage::default(),
             last_error: None,
             closed_by_control: false,
+            started_tag: None,
+            started_dropped: false,
         });
         self.items = Items::default();
         self.target.send_modify(|t| t.turn_id = Some(id));
-        self.emit(
+        let tag = self.emit(
             Some(id),
             EventData::TurnStarted(TurnStarted {
                 trigger,
                 input_seqs: seqs,
             }),
         );
+        if let Some(turn) = self.turn.as_mut() {
+            turn.started_tag = tag;
+        }
+        // Inputs Pi wrote to the session before this point are settled now
+        // that the event recording their fate exists.
+        let seen: Vec<i64> = self
+            .handed
+            .iter()
+            .filter(|h| h.seen && h.in_turn_started)
+            .map(|h| h.input.seq)
+            .collect();
+        if !seen.is_empty() {
+            self.handed.retain(|h| !(h.seen && h.in_turn_started));
+            let fate = self.started_fate();
+            self.settle_started(fate, seen);
+        }
     }
 
     fn on_assistant_end(&mut self, message: &Value) {
@@ -1124,19 +1348,22 @@ impl Core {
                 .join(""),
             _ => return,
         };
-        let Some(i) = self.handed.iter().position(|h| h.sent == text) else {
+        let Some(i) = self.handed.iter().position(|h| !h.seen && h.sent == text) else {
             return;
         };
+        if self.handed[i].started && !self.handed[i].in_turn_started {
+            // Its fate is the `turn.started` still to come.
+            self.handed[i].seen = true;
+            return;
+        }
         let held = self.handed.remove(i);
         let seq = held.input.seq;
-        self.settle(&[seq]);
-        if !held.started
-            && let Some(turn) = self.turn.as_ref().map(|t| t.id)
-        {
-            self.emit(
-                Some(turn),
-                EventData::InputConsumed(InputConsumed { input_seq: seq }),
-            );
+        if held.in_turn_started {
+            let fate = self.started_fate();
+            self.settle_started(fate, vec![seq]);
+        } else {
+            let turn = self.turn.as_ref().map(|t| t.id);
+            self.settle_with(turn, Outcome::Consumed { input_seq: seq });
         }
     }
 
@@ -1145,6 +1372,7 @@ impl Core {
         let outs = self.items.close_all();
         self.emit_outs(outs);
         let by = self.run_abort.take();
+        let fate = self.started_fate();
         let Some(turn) = self.turn.take() else {
             return;
         };
@@ -1175,7 +1403,7 @@ impl Core {
             .collect();
         self.handed.retain(|h| !h.in_turn_started);
         if !recorded.is_empty() {
-            self.settle(&recorded);
+            self.settle_started(fate, recorded);
         }
     }
 
@@ -1187,12 +1415,14 @@ impl Core {
             self.waiting.insert(input.seq, input);
         }
         self.cmd_queue.clear();
+        self.direct.clear();
         self.cancel_approvals();
         if self.stopping {
             return;
         }
         let outs = self.items.close_all();
         self.emit_outs(outs);
+        let fate = self.started_fate();
         if let Some(turn) = self.turn.take() {
             self.target.send_modify(|t| t.turn_id = None);
             let data = EventData::TurnCompleted(TurnCompleted {
@@ -1221,7 +1451,7 @@ impl Core {
             }
         }
         if !recorded.is_empty() {
-            self.settle(&recorded);
+            self.settle_started(fate, recorded);
         }
 
         let now = Instant::now();
@@ -1336,7 +1566,7 @@ impl Core {
         let approval = self.approvals.remove(i);
         if approval.kind == ApprovalKind::PushDefaultBranch
             && resolution.decision == ApprovalDecision::Approved
-            && let Ok(details) = PushDefaultBranchDetails::from_details(&approval.details)
+            && let Some(details) = PushApproval::from_details(&approval.details)
         {
             self.approved_pushes.push(details);
         }
@@ -1611,9 +1841,10 @@ impl Core {
         });
     }
 
-    /// The extension's `tool_call` hook: does this shell command push to
-    /// the default branch without an approved `push_default_branch`
-    /// approval for that commit?
+    /// The extension's `tool_call` hook: does this shell command push a tag
+    /// (which the git proxy refuses), or push to the default branch without
+    /// an approved `push_default_branch` approval for exactly that update?
+    /// An approval that lets a push through here is used up.
     fn check_bash(&mut self, params: Value, reply: oneshot::Sender<LocalReply>) {
         let command = params["command"].as_str().unwrap_or("").to_owned();
         let targets = gitsetup::push_targets(&command);
@@ -1628,54 +1859,19 @@ impl Core {
         }
         let approved = self.approved_pushes.clone();
         let git = self.git_context();
+        let internal = self.internal_tx.clone();
         tokio::spawn(async move {
-            let default = default_branch(&git, &dir)
-                .await
-                .or_else(|| repo.base_branch.clone())
-                .unwrap_or_else(|| "main".to_owned());
-            let current = git.output(&dir, &["symbolic-ref", "--short", "HEAD"]).await.ok();
-            for target in targets {
-                let dst = if target.dst.as_deref() == Some("@all") {
-                    Some(default.clone())
-                } else {
-                    target.dst.clone().or_else(|| current.clone())
-                };
-                if dst.as_deref() != Some(default.as_str()) {
-                    continue;
+            let answer = check_pushes(&git, &dir, &repo, targets, approved).await;
+            let reply_value = match answer {
+                Ok(used) => {
+                    if !used.is_empty() {
+                        let _ = internal.send(Internal::PushApprovalsUsed(used));
+                    }
+                    json!({"block": false})
                 }
-                let src = match target.src.as_deref() {
-                    None | Some("@all") => "HEAD".to_owned(),
-                    Some(src) => src.to_owned(),
-                };
-                let sha = git
-                    .output(&dir, &["rev-parse", "--verify", &format!("{src}^{{commit}}")])
-                    .await
-                    .ok();
-                let git_ref = format!("refs/heads/{default}");
-                let ok = sha.as_ref().is_some_and(|sha| {
-                    approved.iter().any(|a| {
-                        a.repo.eq_ignore_ascii_case(&repo.full_name())
-                            && a.git_ref == git_ref
-                            && &a.new_sha == sha
-                    })
-                });
-                if !ok {
-                    let details = json!({
-                        "repo": repo.full_name(),
-                        "ref": git_ref,
-                        "new_sha": sha.unwrap_or_else(|| "<the commit you push>".to_owned()),
-                    });
-                    let reason = format!(
-                        "{}: pushing to {default} needs approval (push_default_branch). Push a branch of \
-                         your own and call open_pull_request, or call request_approval with kind \
-                         \"push_default_branch\" and details {details} first.",
-                        codes::APPROVAL_REQUIRED
-                    );
-                    let _ = reply.send(Ok(json!({"block": true, "reason": reason})));
-                    return;
-                }
-            }
-            let _ = reply.send(Ok(json!({"block": false})));
+                Err(reason) => json!({"block": true, "reason": reason}),
+            };
+            let _ = reply.send(Ok(reply_value));
         });
     }
 
@@ -1693,10 +1889,48 @@ impl Core {
                 let key = self.new_key("pr");
                 self.add_request(key, DaemonCall::PrOpen(call), Purpose::PrOpen(reply));
             }
+            Internal::PushApprovalsUsed(used) => {
+                for approval in used {
+                    if let Some(i) = self.approved_pushes.iter().position(|a| *a == approval) {
+                        self.approved_pushes.remove(i);
+                    }
+                }
+            }
         }
     }
 
     // ---- Time ----------------------------------------------------------
+
+    /// A full outbox aborts the run at once (daemon-protocol.md, Liveness).
+    /// Until it has room, Pi's output is not read, so Pi stalls, and no new
+    /// input is prompted; the abort reaches Pi when the control plane takes
+    /// events again.
+    fn check_outbox(&mut self) {
+        if !self.outbox.is_full() {
+            self.full_aborted = false;
+            return;
+        }
+        if self.full_aborted {
+            return;
+        }
+        self.full_aborted = true;
+        let running = self.turn.is_some() || !self.pending_starts.is_empty() || self.prompt_in_flight();
+        if !running || self.pi.is_none() {
+            return;
+        }
+        tracing::warn!("the outbox is full; aborting the run");
+        if self.run_abort.is_none() {
+            self.run_abort = Some(AbortReason::Offline);
+        }
+        self.cancel_approvals();
+        // Written now, beside whatever command is in flight: its response
+        // is not read until the outbox has room.
+        for cmd in [Cmd::ClearQueue(CancelReason::Offline), Cmd::Abort] {
+            if let Some(id) = self.write_cmd(&cmd) {
+                self.direct.push((id, cmd));
+            }
+        }
+    }
 
     fn on_tick(&mut self) {
         let now = Instant::now();
@@ -1706,19 +1940,11 @@ impl Core {
         let offline = self
             .disconnected_since
             .is_some_and(|since| now.duration_since(since) >= self.timing.offline_abort);
-        if (offline || self.outbox.is_full()) && !self.offline_aborted {
-            let running = self.turn.is_some() || !self.pending_starts.is_empty();
-            if running {
-                tracing::warn!(
-                    full = self.outbox.is_full(),
-                    "aborting the run: the control plane is out of reach"
-                );
-                self.offline_aborted = true;
-                self.abort_run(Some(AbortReason::Offline), CancelReason::Offline);
-            } else if offline {
-                // Hold new work until the control plane is back.
-                self.offline_aborted = true;
-            }
+        if offline && !self.offline_aborted {
+            tracing::warn!("the control plane is out of reach; aborting the run and holding new work");
+            // Held until the next `welcome`.
+            self.offline_aborted = true;
+            self.abort_run(Some(AbortReason::Offline), CancelReason::Offline);
         }
         let expired: Vec<usize> = self
             .requests
@@ -1760,6 +1986,19 @@ fn prompt_text(text: &str) -> String {
     }
 }
 
+/// The event that carries an input's fate.
+fn outcome_event(outcome: &Outcome) -> EventData {
+    match outcome {
+        Outcome::Consumed { input_seq } => EventData::InputConsumed(InputConsumed {
+            input_seq: *input_seq,
+        }),
+        Outcome::Cancelled { input_seqs, reason } => EventData::InputCancelled(InputCancelled {
+            input_seqs: input_seqs.clone(),
+            reason: reason.clone(),
+        }),
+    }
+}
+
 fn role(r: &Value) -> &str {
     r.pointer("/message/role").and_then(Value::as_str).unwrap_or("")
 }
@@ -1792,9 +2031,119 @@ async fn default_branch(git: &GitContext, dir: &std::path::Path) -> Option<Strin
     full.strip_prefix("origin/").map(str::to_owned)
 }
 
+/// The code the git proxy refuses a push of anything but a branch with.
+const REF_NOT_ALLOWED: &str = "ref_not_allowed";
+
+/// `bash.check` for the pushes of one command: `Ok` with the approvals
+/// they use up, or `Err` with the reason to give the agent.
+async fn check_pushes(
+    git: &GitContext,
+    dir: &std::path::Path,
+    repo: &nanode_proto::RepoRef,
+    targets: Vec<gitsetup::PushTarget>,
+    mut approved: Vec<PushApproval>,
+) -> Result<Vec<PushApproval>, String> {
+    let not_a_branch = |what: &str| {
+        format!(
+            "{REF_NOT_ALLOWED}: only branches can be pushed; the git proxy refuses {what}. Push your \
+             work to a branch."
+        )
+    };
+    let default = default_branch(git, dir)
+        .await
+        .or_else(|| repo.base_branch.clone())
+        .unwrap_or_else(|| "main".to_owned());
+    let current = git.output(dir, &["symbolic-ref", "--short", "HEAD"]).await.ok();
+    let mut used = Vec::new();
+    for target in targets {
+        if target.dst.as_deref() == Some(gitsetup::TAGS) {
+            return Err(not_a_branch("tags"));
+        }
+        if let Some(dst) = target.dst.as_deref().filter(|d| d.starts_with("refs/")) {
+            return Err(not_a_branch(dst));
+        }
+        if let Some(src) = target.src.as_deref().filter(|s| !s.starts_with('@'))
+            && git
+                .output(
+                    dir,
+                    &["rev-parse", "--verify", "--quiet", &format!("refs/tags/{src}")],
+                )
+                .await
+                .is_ok()
+            && git
+                .output(
+                    dir,
+                    &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{src}")],
+                )
+                .await
+                .is_err()
+        {
+            return Err(not_a_branch(&format!("the tag {src}")));
+        }
+        let dst = if target.dst.as_deref() == Some("@all") {
+            Some(default.clone())
+        } else {
+            target.dst.clone().or_else(|| current.clone())
+        };
+        if dst.as_deref() != Some(default.as_str()) {
+            continue;
+        }
+        let src = match target.src.as_deref() {
+            None | Some("@all") => "HEAD".to_owned(),
+            Some(src) => src.to_owned(),
+        };
+        let git_ref = format!("refs/heads/{default}");
+        let new_sha = git
+            .output(dir, &["rev-parse", "--verify", &format!("{src}^{{commit}}")])
+            .await
+            .ok()
+            .map(|s| s.to_ascii_lowercase());
+        // Where the branch is on the remote now, as the push will state it.
+        let old_sha = git
+            .output(dir, &["ls-remote", "origin", &git_ref])
+            .await
+            .ok()
+            .map(|out| {
+                out.split_whitespace()
+                    .next()
+                    .map_or_else(|| ZERO_SHA.to_owned(), str::to_ascii_lowercase)
+            });
+        let full_name = repo.full_name();
+        let found = match (&old_sha, &new_sha) {
+            (Some(old), Some(new)) => approved
+                .iter()
+                .position(|a| a.allows(&full_name, &git_ref, old, new)),
+            _ => None,
+        };
+        let Some(i) = found else {
+            let details = json!({
+                "repo": full_name,
+                "ref": git_ref,
+                "old_sha": old_sha.unwrap_or_else(|| format!("<the commit {git_ref} is at on the remote now>")),
+                "new_sha": new_sha.unwrap_or_else(|| "<the commit you push>".to_owned()),
+            });
+            return Err(format!(
+                "{}: pushing to {default} needs approval (push_default_branch). Push a branch of your \
+                 own and call open_pull_request, or call request_approval with kind \
+                 \"push_default_branch\" and details {details} first. old_sha is the commit {git_ref} \
+                 is at on the remote now (git ls-remote origin {git_ref}; forty zeros if it does not \
+                 exist) and new_sha the commit you push. An approval lets exactly one push through.",
+                codes::APPROVAL_REQUIRED
+            ));
+        };
+        used.push(approved.remove(i));
+    }
+    Ok(used)
+}
+
 /// Lays out the directories, writes the agent's git configuration, clones
 /// the repository and writes Pi's files. Returns Pi's working directory.
 /// Problems are reported on `problems` and do not stop the harness.
+///
+/// Root never acts on a path the agent can change (see `agentfs`):
+/// `$NANODE_HOME` and the workspace's parent are root's, so root creates
+/// entries there and hands single entries over; what goes into the
+/// directories the agent owns is written by the agent user.
 async fn setup(
     settings: &Settings,
     runner: &Runner,
@@ -1807,32 +2156,42 @@ async fn setup(
         tracing::error!(%message, "set-up");
         let _ = problems.send(Internal::SetupProblem(message));
     };
-    let dirs = [
-        settings.workspace.clone(),
-        settings.pi_agent_dir(),
-        settings.pi_sessions_dir(),
-    ];
-    for dir in &dirs {
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            report(format!("creating {}: {e}", dir.display()));
-        }
+    // The workspace itself only, never what is in it.
+    if let Err(e) = std::fs::create_dir_all(&settings.workspace)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| runner.give(&settings.workspace))
+    {
+        report(format!("preparing {}: {e:#}", settings.workspace.display()));
     }
+    let mut dirs = vec![settings.pi_agent_dir(), settings.pi_sessions_dir()];
     if runner.user().is_some_and(|u| u.home.is_none()) || std::env::var_os("HOME").is_none() {
-        let home = settings.fallback_agent_home();
-        if let Err(e) = std::fs::create_dir_all(&home)
-            .map_err(anyhow::Error::from)
-            .and_then(|()| runner.chown(&home))
-        {
-            report(format!("preparing {}: {e:#}", home.display()));
+        dirs.push(settings.fallback_agent_home());
+    }
+    for dir in &dirs {
+        if let Err(e) = agentfs::fresh_dir(runner, dir) {
+            report(format!("preparing {}: {e:#}", dir.display()));
         }
     }
-    if !settings.notes().exists() {
-        let _ = std::fs::write(settings.notes(), "");
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(settings.notes())
+    {
+        Ok(_) => {
+            if let Err(e) = runner.give(&settings.notes()) {
+                report(format!("{e:#}"));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => report(format!("creating {}: {e}", settings.notes().display())),
     }
     let helper = gitsetup::helper_command(&settings.exe, &socket::path(&settings.home));
     let git_config = gitsetup::config_text(&config.git_user, &config.git_proxy_url, &helper);
-    if let Err(e) = std::fs::write(settings.git_config(), git_config) {
-        report(format!("writing the git configuration: {e}"));
+    if let Err(e) = crate::files::write_atomic(&settings.git_config(), git_config.as_bytes(), 0o644)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| runner.give(&settings.git_config()))
+    {
+        report(format!("writing the git configuration: {e:#}"));
     }
     let socket_path = socket::path(&settings.home);
     let files = PiFiles {
@@ -1842,22 +2201,8 @@ async fn setup(
         socket: &socket_path,
         notes: &settings.notes(),
     };
-    if let Err(e) = files.write() {
-        report(format!("writing Pi's configuration: {e}"));
-    }
-    for path in [
-        settings.workspace.clone(),
-        settings.git_config(),
-        settings.notes(),
-    ] {
-        if let Err(e) = runner.chown(&path) {
-            report(format!("{e:#}"));
-        }
-    }
-    for path in [settings.pi_agent_dir(), settings.pi_sessions_dir()] {
-        if let Err(e) = runner.chown_tree(&path) {
-            report(format!("giving {} to the agent user: {e:#}", path.display()));
-        }
+    if let Err(e) = agentfs::write_as_agent(runner, &settings.exe, files.files()).await {
+        report(format!("writing Pi's configuration: {e:#}"));
     }
 
     let Some(repo) = &config.repo else {

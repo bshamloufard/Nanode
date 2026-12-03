@@ -63,7 +63,7 @@ pub fn serve(home: &Path, runner: &Runner, to_core: mpsc::UnboundedSender<Incomi
     }
     let listener = UnixListener::bind(&path)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    runner.chown(&path)?;
+    runner.give(&path)?;
     tokio::spawn(async move {
         loop {
             match listener.accept().await {

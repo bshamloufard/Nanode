@@ -2,7 +2,7 @@
 //! scrubbed environment, JSON lines on stdin and stdout split on LF only
 //! with no length limit, stderr to the log and never parsed.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -46,11 +46,10 @@ impl Pi {
         runner: &Runner,
         launch: &Launch,
         generation: u64,
-        out: mpsc::UnboundedSender<(u64, Output)>,
+        out: mpsc::Sender<(u64, Output)>,
     ) -> anyhow::Result<Self> {
-        let mut cmd = runner.command(&launch.program);
+        let mut cmd = runner.command(&launch.program, &launch.cwd);
         cmd.args(&launch.args)
-            .current_dir(&launch.cwd)
             .envs(launch.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -88,6 +87,10 @@ impl Pi {
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             let mut buf = Vec::new();
+            // `out` is bounded: while the core does not take records (its
+            // outbox is full), this waits and Pi stalls on its output. Once
+            // the core is gone, the rest is read and dropped.
+            let mut discard = false;
             loop {
                 buf.clear();
                 match reader.read_until(b'\n', &mut buf).await {
@@ -101,13 +104,13 @@ impl Pi {
                 if let Some(rest) = line.strip_suffix(b"\r") {
                     line = rest;
                 }
-                if line.is_empty() {
+                if line.is_empty() || discard {
                     continue;
                 }
                 match serde_json::from_slice::<Value>(line) {
                     Ok(record) => {
-                        if out.send((generation, Output::Record(record))).is_err() {
-                            break;
+                        if out.send((generation, Output::Record(record))).await.is_err() {
+                            discard = true;
                         }
                     }
                     // serde_json's message names a position, never content.
@@ -124,7 +127,7 @@ impl Pi {
                 let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
             }
             let _ = exited_tx.send(true);
-            let _ = out.send((generation, Output::Exited(how)));
+            let _ = out.send((generation, Output::Exited(how))).await;
         });
 
         Ok(Self {
@@ -132,6 +135,11 @@ impl Pi {
             pgid,
             exited,
         })
+    }
+
+    /// Its process group (Pi's own pid).
+    pub fn pgid(&self) -> Option<i32> {
+        self.pgid
     }
 
     /// Writes one command.
@@ -163,6 +171,115 @@ impl Pi {
     }
 }
 
+/// `run/harness.pid`: the running Pi's process group and its start time, so
+/// that a daemon starting after a `SIGKILL` of the last one can end what
+/// that one left running. In root's `run/`, which the agent cannot write.
+pub fn pid_file(home: &Path) -> PathBuf {
+    crate::files::run_dir(home).join("harness.pid")
+}
+
+/// Records Pi's process group in [`pid_file`].
+pub fn record(home: &Path, pgid: i32) {
+    let Some(start) = start_time(pgid) else {
+        return;
+    };
+    if let Err(e) = crate::files::write_atomic(&pid_file(home), format!("{pgid} {start}\n").as_bytes(), 0o600)
+    {
+        tracing::warn!(error = %e, "cannot record the harness's process group");
+    }
+}
+
+/// Ends the process group a previous daemon recorded, if it is still that
+/// group: its leader runs with the recorded start time, or the leader is
+/// gone and members are left (a group id is not reused while it has
+/// members). A leader with another start time is someone else's process.
+/// The leader's descendants go too: Pi starts its tools in sessions of
+/// their own.
+pub fn end_leftover(home: &Path) {
+    let path = pid_file(home);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let _ = std::fs::remove_file(&path);
+    let mut parts = text.split_whitespace().map(str::parse::<u64>);
+    let (Some(Ok(pgid)), Some(Ok(start))) = (parts.next(), parts.next()) else {
+        return;
+    };
+    let Ok(pgid) = i32::try_from(pgid) else {
+        return;
+    };
+    if pgid <= 1 {
+        return;
+    }
+    let leader_runs = match start_time(pgid) {
+        Some(now) if now != start => return,
+        Some(_) => true,
+        None => false,
+    };
+    // Found before anything is killed, while they are still the leader's.
+    let below = if leader_runs {
+        descendants(pgid)
+    } else {
+        Vec::new()
+    };
+    let mut ended = killpg(Pid::from_raw(pgid), Signal::SIGKILL).is_ok();
+    for pid in below {
+        ended |= killpg(Pid::from_raw(pid), Signal::SIGKILL).is_ok();
+        ended |= nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGKILL).is_ok();
+    }
+    if ended {
+        tracing::warn!(pgid, "ended the harness a previous daemon left running");
+    }
+}
+
+/// The fields of `/proc/<pid>/stat` from field 3 (the state) on, or `None`
+/// when there is no such process.
+fn stat_fields(pid: i32) -> Option<Vec<String>> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name may hold spaces and parentheses; fields resume after
+    // the last `)`.
+    let rest = &stat[stat.rfind(')')? + 1..];
+    Some(rest.split_whitespace().map(str::to_owned).collect())
+}
+
+/// A process's start time in clock ticks since boot (field 22), or `None`
+/// when it does not exist or is a zombie.
+fn start_time(pid: i32) -> Option<u64> {
+    let fields = stat_fields(pid)?;
+    if fields.first().map(String::as_str) == Some("Z") {
+        return None;
+    }
+    fields.get(22 - 3)?.parse().ok()
+}
+
+/// Every process below `root`, by parent pid.
+fn descendants(root: i32) -> Vec<i32> {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut children: std::collections::HashMap<i32, Vec<i32>> = std::collections::HashMap::new();
+    for pid in dir
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+    {
+        // Field 4: the parent.
+        if let Some(ppid) = stat_fields(pid).and_then(|f| f.get(1)?.parse::<i32>().ok()) {
+            children.entry(ppid).or_default().push(pid);
+        }
+    }
+    let mut out = Vec::new();
+    let mut todo = vec![root];
+    while let Some(pid) = todo.pop() {
+        for &child in children.get(&pid).into_iter().flatten() {
+            if !out.contains(&child) {
+                out.push(child);
+                todo.push(child);
+            }
+        }
+    }
+    out
+}
+
 /// Pi's version, from the `package.json` of the package its binary belongs
 /// to; empty when it cannot be found.
 pub fn version(program: &std::path::Path) -> String {
@@ -185,4 +302,44 @@ pub fn version(program: &std::path::Path) -> String {
         }
     }
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+    use std::os::unix::process::ExitStatusExt;
+
+    fn group_leader() -> std::process::Child {
+        std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("sleep")
+    }
+
+    #[test]
+    fn a_recorded_group_is_ended_and_someone_elses_is_not() {
+        let home = tempfile::tempdir().expect("tmp");
+        crate::files::ensure_run_dir(home.path()).expect("run dir");
+
+        let mut left = group_leader();
+        record(home.path(), left.id() as i32);
+        end_leftover(home.path());
+        let status = left.wait().expect("wait");
+        assert_eq!(status.signal(), Some(Signal::SIGKILL as i32));
+        assert!(!pid_file(home.path()).exists());
+
+        // The pid now belongs to a process that started at another time.
+        let mut other = group_leader();
+        std::fs::write(pid_file(home.path()), format!("{} 1\n", other.id())).expect("write");
+        end_leftover(home.path());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            other.try_wait().expect("try_wait").is_none(),
+            "someone else's group was killed"
+        );
+        let _ = other.kill();
+        let _ = other.wait();
+    }
 }

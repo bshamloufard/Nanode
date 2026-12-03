@@ -3,6 +3,7 @@
 //! its environment, keeps a single instance per `NANODE_HOME`, dials the
 //! control plane and stays connected, and drives Pi for the agent.
 
+mod agentfs;
 mod conn;
 mod core;
 mod files;
@@ -33,7 +34,8 @@ use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
 use crate::settings::{
-    DEFAULT_EXTENSION_DIR, DEFAULT_HOME, DEFAULT_PI_BIN, DEFAULT_WORKSPACE, Settings, path_setting,
+    DEFAULT_EXTENSION_DIR, DEFAULT_HOME, DEFAULT_PI_BIN, DEFAULT_WORKSPACE, Settings, TestLimits,
+    path_setting,
 };
 
 /// Prefix of the variables the daemon removes from its own environment.
@@ -64,6 +66,12 @@ struct Args {
     extension_dir: Option<PathBuf>,
     #[arg(long, hide = true)]
     agent_user: Option<String>,
+    #[arg(long, hide = true)]
+    allow_root_agent: bool,
+    #[arg(long, hide = true)]
+    test_outbox_max_events: Option<usize>,
+    #[arg(long, hide = true)]
+    test_offline_abort_ms: Option<u64>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -79,17 +87,26 @@ enum Command {
         /// `get`, `store` or `erase`.
         action: String,
     },
+    /// Writes files into a directory the agent owns, as the agent user: the
+    /// daemon runs it so that root never writes there itself.
+    #[command(hide = true)]
+    WriteFiles,
 }
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    if let Some(Command::GitCredential { socket, action }) = &args.command {
-        return git_credential(socket, action);
+    match &args.command {
+        Some(Command::GitCredential { socket, action }) => return git_credential(socket, action),
+        Some(Command::WriteFiles) => return agentfs::write_files_command(),
+        None => {}
     }
     let Some(boot_file) = args.boot_file.clone() else {
         eprintln!("nanoded: --boot-file is required");
         return ExitCode::from(2);
     };
+    // Before anything is opened: what the daemon's parent left open must
+    // not reach the agent's processes.
+    close_inherited_fds();
     // Read what is needed from the environment before scrubbing it.
     let settings = Settings {
         home: path_setting(args.home.clone(), "NANODE_HOME", DEFAULT_HOME),
@@ -105,7 +122,17 @@ fn main() -> ExitCode {
             .clone()
             .or_else(|| std::env::var("NANODE_AGENT_USER").ok())
             .filter(|u| !u.is_empty()),
+        allow_root_agent: args.allow_root_agent
+            || std::env::var("NANODE_ALLOW_ROOT_AGENT").is_ok_and(|v| v == "1"),
         exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("nanoded")),
+        test: TestLimits {
+            outbox_max_events: args
+                .test_outbox_max_events
+                .or_else(|| number_setting("NANODE_TEST_OUTBOX_MAX_EVENTS")),
+            offline_abort_ms: args
+                .test_offline_abort_ms
+                .or_else(|| number_setting("NANODE_TEST_OFFLINE_ABORT_MS")),
+        },
     };
     init_tracing();
 
@@ -151,6 +178,7 @@ fn run(boot_file: PathBuf, settings: Settings) -> anyhow::Result<()> {
         users::is_root(),
         settings.agent_user.as_deref(),
         Path::new(users::AGENT_USER_FILE),
+        settings.allow_root_agent,
     );
     if let users::Resolution::Switch(user) = &users {
         tracing::info!(user = %user.name, uid = user.uid, "the agent's processes run as the agent user");
@@ -235,8 +263,41 @@ fn scrub_environment(boot_file: &Path, settings: &Settings) -> Option<String> {
     if let Some(user) = &settings.agent_user {
         command.arg("--agent-user").arg(user);
     }
+    if settings.allow_root_agent {
+        command.arg("--allow-root-agent");
+    }
+    if let Some(n) = settings.test.outbox_max_events {
+        command.arg("--test-outbox-max-events").arg(n.to_string());
+    }
+    if let Some(ms) = settings.test.offline_abort_ms {
+        command.arg("--test-offline-abort-ms").arg(ms.to_string());
+    }
     let error = command.env_clear().envs(kept).exec();
     Some(error.to_string())
+}
+
+/// Closes every file descriptor above stderr that this process inherited.
+/// Everything the daemon opens itself is close-on-exec (Rust's default), so
+/// after this a child gets only the three standard ones. Runs first thing in
+/// `main`, while nothing in this process owns a descriptor above 2.
+fn close_inherited_fds() {
+    let Ok(dir) = std::fs::read_dir("/proc/self/fd") else {
+        return;
+    };
+    let fds: Vec<i32> = dir
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .filter(|fd| *fd > 2)
+        .collect();
+    // The directory's own descriptor is in the list and already closed.
+    for fd in fds {
+        let _ = nix::unistd::close(fd);
+    }
+}
+
+/// A number from the environment; `None` when unset or not a number.
+fn number_setting<T: std::str::FromStr>(name: &str) -> Option<T> {
+    std::env::var(name).ok()?.parse().ok()
 }
 
 fn is_scrubbed(name: &std::ffi::OsStr) -> bool {

@@ -89,8 +89,11 @@ export default function (pi: ExtensionAPI) {
     name: "request_approval",
     label: "Request approval",
     description:
-      "Ask the user to approve something and wait for the decision. Use kind push_default_branch, " +
-      "with details {repo, ref, new_sha}, before pushing to the repository's default branch.",
+      "Ask the user to approve something and wait for the decision. Before pushing to the repository's " +
+      "default branch, use kind push_default_branch with details {repo, ref, old_sha, new_sha}: repo as " +
+      "owner/name, ref as refs/heads/<branch>, old_sha the commit that branch is at on the remote now " +
+      "(git ls-remote origin refs/heads/<branch>; forty zeros if the branch does not exist), new_sha the " +
+      "commit you push. An approval lets exactly one push through. Tags cannot be pushed at all.",
     promptSnippet: "Ask the user to approve an action and wait",
     parameters: Type.Object({
       kind: Type.Union([
@@ -116,7 +119,9 @@ export default function (pi: ExtensionAPI) {
   });
 
   // Tells the agent early that a push to the default branch needs an
-  // approval; the git proxy enforces it either way.
+  // approval with these exact details and that tags cannot be pushed; the
+  // daemon's answer says which, and how. The git proxy enforces both either
+  // way.
   pi.on("tool_call", async (event) => {
     if (!isToolCallEventType("bash", event)) {
       return undefined;
@@ -128,7 +133,14 @@ export default function (pi: ExtensionAPI) {
       return undefined;
     }
     if (answer.block === true) {
-      return { block: true, reason: String(answer.reason ?? "approval_required") };
+      return {
+        block: true,
+        reason: String(
+          answer.reason ??
+            "approval_required: this push needs a push_default_branch approval with details " +
+              "{repo, ref, old_sha, new_sha}, used once",
+        ),
+      };
     }
     return undefined;
   });

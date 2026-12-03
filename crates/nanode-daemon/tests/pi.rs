@@ -6,7 +6,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Cp, NextWelcome, Reply, Setup, environ, rebuild, unique, wait_pi};
+use common::{Cp, NextWelcome, ROOT_AGENT, Reply, Setup, environ, rebuild, unique, wait_pi};
 use nanode_proto::daemon::{DaemonCall, HarnessStatus};
 use nanode_proto::{ApprovalDecision, MessageMode};
 use nix::sys::signal::{Signal, kill};
@@ -42,7 +42,7 @@ async fn completed(cp: &Cp, turn: uuid::Uuid) -> nanode_proto::daemon::DaemonEve
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prompt_streams_a_text_item_and_completes_with_harness_usage() {
     let pi = pi_or_skip!("a_prompt_streams_a_text_item_and_completes_with_harness_usage");
-    let s = Setup::start(pi, false, &[]).await;
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     let hello = &s.cp.hellos()[0];
     assert_eq!(hello.harness.name, "pi");
     assert_eq!(hello.harness.version, "1.7.0");
@@ -95,7 +95,7 @@ async fn a_prompt_streams_a_text_item_and_completes_with_harness_usage() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bash_call_becomes_a_tool_item_with_suffix_deltas_and_an_exit_code() {
     let pi = pi_or_skip!("a_bash_call_becomes_a_tool_item_with_suffix_deltas_and_an_exit_code");
-    let s = Setup::start(pi, false, &[]).await;
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.input(
         1,
         MessageMode::Queue,
@@ -146,7 +146,7 @@ async fn a_bash_call_becomes_a_tool_item_with_suffix_deltas_and_an_exit_code() {
 #[tokio::test(flavor = "multi_thread")]
 async fn queue_and_steer_join_the_running_turn_and_an_input_after_idle_starts_a_new_one() {
     let pi = pi_or_skip!("queue_and_steer_join_the_running_turn_and_an_input_after_idle_starts_a_new_one");
-    let s = Setup::start(pi, false, &[]).await;
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.input(1, MessageMode::Queue, "BASH:sleep 2; echo slept");
     let turn =
         s.cp.wait_event("turn.started", |_| true)
@@ -191,7 +191,7 @@ async fn queue_and_steer_join_the_running_turn_and_an_input_after_idle_starts_a_
 #[tokio::test(flavor = "multi_thread")]
 async fn a_text_starting_with_a_slash_reaches_the_model_and_is_not_a_command() {
     let pi = pi_or_skip!("a_text_starting_with_a_slash_reaches_the_model_and_is_not_a_command");
-    let s = Setup::start(pi, false, &[]).await;
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     // `/model` is one of Pi's own commands.
     s.cp.input(1, MessageMode::Queue, "/model something");
     let started = s.cp.wait_event("turn.started", |_| true).await;
@@ -204,7 +204,7 @@ async fn a_text_starting_with_a_slash_reaches_the_model_and_is_not_a_command() {
 #[tokio::test(flavor = "multi_thread")]
 async fn abort_cancels_queued_inputs_ends_the_turn_aborted_and_cancels_late_inputs() {
     let pi = pi_or_skip!("abort_cancels_queued_inputs_ends_the_turn_aborted_and_cancels_late_inputs");
-    let s = Setup::start(pi, false, &[]).await;
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.input(1, MessageMode::Queue, "BASH:sleep 30");
     let turn =
         s.cp.wait_event("turn.started", |_| true)
@@ -245,10 +245,51 @@ async fn abort_cancels_queued_inputs_ends_the_turn_aborted_and_cancels_late_inpu
     s.cp.wait_status(|st| st.last_input_seq == 4).await;
 }
 
+/// An input that arrives while an abort is on its way is prompted only
+/// after Pi answers the abort, and Pi answers it only once the aborted run
+/// has settled (Pi 1.7.0: the RPC `abort` awaits `session.abort()`, which
+/// waits for idle; `agent_settled` comes before the response). So it starts
+/// a turn of its own and is neither swallowed by nor aborted with the old
+/// run.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_input_sent_with_an_abort_runs_in_a_turn_of_its_own() {
+    let pi = pi_or_skip!("an_input_sent_with_an_abort_runs_in_a_turn_of_its_own");
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
+    s.cp.input(1, MessageMode::Queue, "BASH:sleep 30");
+    let first =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    s.cp.wait_event("item.started", |e| item(e)["tool"] == "bash")
+        .await;
+    s.cp.abort(1);
+    s.cp.input(2, MessageMode::Queue, "say hello");
+    let done = completed(&s.cp, first).await;
+    assert_eq!(done.data["status"], "aborted");
+    let next =
+        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([2]))
+            .await;
+    let done = completed(&s.cp, next.turn_id.expect("turn")).await;
+    assert_eq!(done.data["status"], "completed");
+    let message =
+        s.cp.wait_event("item.completed", |e| {
+            e.turn_id == next.turn_id && item(e)["kind"] == "agent_message"
+        })
+        .await;
+    assert_eq!(item(&message)["text"], "Hello there.");
+    assert!(
+        s.cp.events()
+            .iter()
+            .all(|e| !(e.event_type == "input.cancelled" && e.data["input_seqs"] == json!([2]))),
+        "input 2 was cancelled"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_approval_is_asked_for_and_its_decision_reaches_the_tool() {
     let pi = pi_or_skip!("an_approval_is_asked_for_and_its_decision_reaches_the_tool");
-    let s = Setup::start(pi, false, &[]).await;
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.input(1, MessageMode::Queue, "APPROVE:Deploy the thing");
     let turn =
         s.cp.wait_event("turn.started", |_| true)
@@ -280,7 +321,7 @@ async fn an_approval_is_asked_for_and_its_decision_reaches_the_tool() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_open_approval_does_not_keep_an_aborted_run_alive() {
     let pi = pi_or_skip!("an_open_approval_does_not_keep_an_aborted_run_alive");
-    let s = Setup::start(pi, false, &[]).await;
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.input(1, MessageMode::Queue, "APPROVE:Spend money");
     let turn =
         s.cp.wait_event("turn.started", |_| true)
@@ -304,7 +345,7 @@ async fn an_open_approval_does_not_keep_an_aborted_run_alive() {
 #[tokio::test(flavor = "multi_thread")]
 async fn after_a_reconnect_unacknowledged_events_come_again_with_the_same_n() {
     let pi = pi_or_skip!("after_a_reconnect_unacknowledged_events_come_again_with_the_same_n");
-    let s = Setup::start(pi, false, &[]).await;
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.set_auto_ack(false);
     s.cp.input(1, MessageMode::Queue, "say hello");
     let turn =
@@ -343,7 +384,7 @@ async fn after_a_reconnect_unacknowledged_events_come_again_with_the_same_n() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_turn_is_dropped_and_repair_deltas_follow_welcome() {
     let pi = pi_or_skip!("a_closed_turn_is_dropped_and_repair_deltas_follow_welcome");
-    let s = Setup::start(pi, false, &[]).await;
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     // Repair: a slow text item is open across a reconnect.
     s.cp.input(1, MessageMode::Queue, "SLOW");
     let turn =
@@ -371,11 +412,15 @@ async fn a_closed_turn_is_dropped_and_repair_deltas_follow_welcome() {
         item(&message)["text"].as_str().expect("text")
     );
 
-    // `closed_turn_id`: the control plane closed the open turn while away.
+    // `closed_turn_id`: the control plane closed the open turn while away,
+    // without taking its events. Input 2 started it and input 3 was
+    // consumed into it.
     s.cp.set_auto_ack(false);
-    s.cp.input(2, MessageMode::Queue, "BASH:sleep 30");
+    s.cp.input(2, MessageMode::Queue, "BASH:sleep 1");
     let open = s.cp.wait_nth("turn.started", 1).await.turn_id.expect("turn");
-    s.cp.wait_event("item.started", |e| e.turn_id == Some(open)).await;
+    s.cp.input(3, MessageMode::Queue, "SLOW");
+    s.cp.wait_event("input.consumed", |e| e.data["input_seq"] == 3)
+        .await;
     s.cp.set_next_welcome(NextWelcome {
         closed_turn_id: Some(open),
         ..NextWelcome::default()
@@ -385,23 +430,33 @@ async fn a_closed_turn_is_dropped_and_repair_deltas_follow_welcome() {
         .await;
     s.cp.set_auto_ack(true);
     // The daemon stops the run; nothing of that turn comes again.
-    s.cp.wait_status(|st| st.turn_id.is_none() && st.last_input_seq == 2)
+    s.cp.wait_status(|st| st.turn_id.is_none() && st.last_input_seq == 3)
         .await;
-    s.cp.input(3, MessageMode::Queue, "next");
+    s.cp.input(4, MessageMode::Queue, "next");
     let next =
-        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([3]))
+        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([4]))
             .await;
     completed(&s.cp, next.turn_id.expect("turn")).await;
+    let after = s.cp.events_on(3);
     assert!(
-        s.cp.events_on(3).iter().all(|e| e.turn_id != Some(open)),
+        after.iter().all(|e| e.turn_id != Some(open)),
         "no event of the closed turn after welcome"
     );
+    // But the fates of its inputs come, without the turn.
+    for seq in [2, 3] {
+        assert!(
+            after.iter().any(|e| e.event_type == "input.consumed"
+                && e.data["input_seq"] == seq
+                && e.turn_id.is_none()),
+            "input {seq} has its fate: {after:#?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn killing_pi_fails_the_turn_restarts_it_and_three_crashes_stop_the_restarts() {
     let pi = pi_or_skip!("killing_pi_fails_the_turn_restarts_it_and_three_crashes_stop_the_restarts");
-    let s = Setup::start(pi, false, &[]).await;
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     let first = wait_pi(s.daemon.pid, &[]).await;
     s.cp.input(1, MessageMode::Queue, "BASH:sleep 30");
     let turn =
@@ -453,7 +508,7 @@ async fn killing_pi_fails_the_turn_restarts_it_and_three_crashes_stop_the_restar
 #[tokio::test(flavor = "multi_thread")]
 async fn the_repository_is_cloned_through_the_git_proxy_with_the_credential_helper() {
     let pi = pi_or_skip!("the_repository_is_cloned_through_the_git_proxy_with_the_credential_helper");
-    let s = Setup::start(pi, true, &[]).await;
+    let s = Setup::start(pi, true, &[ROOT_AGENT]).await;
     let readme = s.sb.workspace.join("r/README.md");
     assert_eq!(
         std::fs::read_to_string(&readme).expect("cloned"),
@@ -513,7 +568,7 @@ async fn the_repository_is_cloned_through_the_git_proxy_with_the_credential_help
 #[tokio::test(flavor = "multi_thread")]
 async fn open_pull_request_reaches_the_control_plane_and_returns_its_url() {
     let pi = pi_or_skip!("open_pull_request_reaches_the_control_plane_and_returns_its_url");
-    let s = Setup::start(pi, true, &[]).await;
+    let s = Setup::start(pi, true, &[ROOT_AGENT]).await;
     s.cp.input(1, MessageMode::Queue, "PR:Fix the thing");
     let turn =
         s.cp.wait_event("turn.started", |_| true)
@@ -545,7 +600,7 @@ async fn open_pull_request_reaches_the_control_plane_and_returns_its_url() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_push_to_the_default_branch_is_blocked_until_approved() {
     let pi = pi_or_skip!("a_push_to_the_default_branch_is_blocked_until_approved");
-    let s = Setup::start(pi, true, &[]).await;
+    let s = Setup::start(pi, true, &[ROOT_AGENT]).await;
     s.cp.input(1, MessageMode::Queue, "BASH:git push origin main");
     let turn =
         s.cp.wait_event("turn.started", |_| true)
@@ -576,10 +631,99 @@ async fn a_push_to_the_default_branch_is_blocked_until_approved() {
     assert!(!output.contains("approval_required"), "{output}");
 }
 
+/// The output of the `nth` (from 0) completed bash item.
+async fn bash_output(cp: &Cp, nth: usize) -> String {
+    let tool = cp
+        .wait(&format!("bash item #{nth}"), |cp| {
+            unique(cp.events())
+                .into_iter()
+                .filter(|e| e.event_type == "item.completed" && item(e)["tool"] == "bash")
+                .nth(nth)
+        })
+        .await;
+    item(&tool)["output"]["text"].as_str().unwrap_or("").to_owned()
+}
+
+/// Runs `text` as the next input and waits for its turn to complete.
+async fn run_input(cp: &Cp, seq: i64, text: &str) {
+    cp.input(seq, MessageMode::Queue, text);
+    let started = cp
+        .wait_event("turn.started", |e| e.data["input_seqs"] == json!([seq]))
+        .await;
+    completed(cp, started.turn_id.expect("turn")).await;
+}
+
+/// Input `seq` asks for a push approval with `details`; the user approves
+/// it (the `nth` approval request) and the turn completes.
+async fn approve_push(cp: &Cp, seq: i64, details: &Value, nth: usize) {
+    cp.input(seq, MessageMode::Queue, &format!("PUSH:{details}"));
+    let started = cp
+        .wait_event("turn.started", |e| e.data["input_seqs"] == json!([seq]))
+        .await;
+    let req = cp.wait_request("approval.request", nth).await;
+    cp.resolve(cp.approval_id(&req), ApprovalDecision::Approved);
+    completed(cp, started.turn_id.expect("turn")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_approval_names_the_old_commit_and_lets_one_push_through_and_tags_are_refused() {
+    let pi =
+        pi_or_skip!("a_push_approval_names_the_old_commit_and_lets_one_push_through_and_tags_are_refused");
+    let s = Setup::start(pi, true, &[ROOT_AGENT]).await;
+    let clone = s.sb.workspace.join("r");
+    let head = std::process::Command::new("git")
+        .args(["-C", &clone.to_string_lossy(), "rev-parse", "HEAD"])
+        .output()
+        .expect("git");
+    let head = String::from_utf8_lossy(&head.stdout).trim().to_owned();
+    assert_eq!(head.len(), 40);
+    // The remote's main is where the clone is: old_sha and new_sha agree.
+    let details = json!({"repo": "o/r", "ref": "refs/heads/main", "old_sha": head, "new_sha": head});
+
+    run_input(&s.cp, 1, "BASH:git push origin main").await;
+    let blocked = bash_output(&s.cp, 0).await;
+    assert!(blocked.contains("approval_required"), "{blocked}");
+    assert!(blocked.contains(&format!("\"old_sha\":\"{head}\"")), "{blocked}");
+    assert!(
+        blocked.contains("git ls-remote origin refs/heads/main"),
+        "{blocked}"
+    );
+    assert!(blocked.contains("exactly one push"), "{blocked}");
+
+    // An approval for another old commit does not do.
+    let wrong = json!({"repo": "o/r", "ref": "refs/heads/main", "old_sha": "1".repeat(40), "new_sha": head});
+    approve_push(&s.cp, 2, &wrong, 0).await;
+    run_input(&s.cp, 3, "BASH:git push origin main").await;
+    let output = bash_output(&s.cp, 1).await;
+    assert!(output.contains("approval_required"), "{output}");
+
+    // The right one lets one push through, and only one.
+    approve_push(&s.cp, 4, &details, 1).await;
+    run_input(&s.cp, 5, "BASH:git push origin main").await;
+    let output = bash_output(&s.cp, 2).await;
+    assert!(!output.contains("approval_required"), "{output}");
+    run_input(&s.cp, 6, "BASH:git push origin main").await;
+    let output = bash_output(&s.cp, 3).await;
+    assert!(output.contains("approval_required"), "used once: {output}");
+
+    // Tags are not pushed at all. (The hook reads the repository before
+    // the command runs, so the tag is made first.)
+    run_input(&s.cp, 7, "BASH:git tag v1").await;
+    for (seq, command) in [
+        (8, "git push origin v1"),
+        (9, "git push --tags origin"),
+        (10, "git push origin HEAD:refs/tags/v2"),
+    ] {
+        run_input(&s.cp, seq, &format!("BASH:{command}")).await;
+        let output = bash_output(&s.cp, seq as usize - 3).await;
+        assert!(output.contains("ref_not_allowed"), "{command}: {output}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn no_token_reaches_the_daemons_or_pis_environment_and_pi_holds_only_the_dummy_key() {
     let pi = pi_or_skip!("no_token_reaches_the_daemons_or_pis_environment_and_pi_holds_only_the_dummy_key");
-    let s = Setup::start(pi, true, &[]).await;
+    let s = Setup::start(pi, true, &[ROOT_AGENT]).await;
     let pi_pid = wait_pi(s.daemon.pid, &[]).await;
     for (who, pid) in [("daemon", s.daemon.pid), ("Pi", pi_pid)] {
         let env = environ(pid);
@@ -647,7 +791,7 @@ async fn no_token_reaches_the_daemons_or_pis_environment_and_pi_holds_only_the_d
 #[tokio::test(flavor = "multi_thread")]
 async fn the_input_mark_survives_sigkill_of_the_daemon() {
     let pi = pi_or_skip!("the_input_mark_survives_sigkill_of_the_daemon");
-    let mut s = Setup::start(pi, false, &[]).await;
+    let mut s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.input(1, MessageMode::Queue, "say hello");
     let turn =
         s.cp.wait_event("turn.started", |_| true)
@@ -665,7 +809,7 @@ async fn the_input_mark_survives_sigkill_of_the_daemon() {
         serde_json::from_str(&std::fs::read_to_string(s.sb.home.join("state.json")).expect("state.json"))
             .expect("json");
     assert_eq!(state["last_input_seq"], 2);
-    let _again = s.sb.spawn(&[]);
+    let _again = s.sb.spawn(&[ROOT_AGENT]);
     let hello =
         s.cp.wait("a hello from the new daemon", |cp| cp.hellos().get(1).cloned())
             .await;
@@ -682,6 +826,295 @@ async fn the_input_mark_survives_sigkill_of_the_daemon() {
             .all(|e| e.event_type != "turn.started"),
         "input 2 is not run twice"
     );
+}
+
+/// The mark in `state.json` (0 when there is none yet).
+fn saved_mark(sb: &common::Sandbox) -> i64 {
+    std::fs::read_to_string(sb.home.join("state.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|v| v["last_input_seq"].as_i64())
+        .unwrap_or(0)
+}
+
+async fn wait_saved_mark(cp: &Cp, sb: &common::Sandbox, at: i64) {
+    cp.wait(&format!("mark {at} in state.json"), |_| {
+        (saved_mark(sb) >= at).then_some(())
+    })
+    .await;
+}
+
+/// Every input's fates in the events the control plane took, in order:
+/// `turn.started` and `input.consumed` say consumed, `input.cancelled`
+/// cancelled.
+fn fates(cp: &Cp) -> std::collections::BTreeMap<i64, Vec<&'static str>> {
+    let mut fates = std::collections::BTreeMap::<i64, Vec<&'static str>>::new();
+    for e in cp.taken() {
+        let (seqs, fate) = match e.event_type.as_str() {
+            "turn.started" => (e.data["input_seqs"].clone(), "consumed"),
+            "input.consumed" => (json!([e.data["input_seq"]]), "consumed"),
+            "input.cancelled" => (e.data["input_seqs"].clone(), "cancelled"),
+            _ => continue,
+        };
+        for seq in seqs.as_array().into_iter().flatten().filter_map(Value::as_i64) {
+            fates.entry(seq).or_default().push(fate);
+        }
+    }
+    fates
+}
+
+/// Starts the daemon again and waits until Pi runs under it.
+async fn restart(s: &mut Setup, env: &[(&str, &str)]) {
+    let conn = s.cp.connections() + 1;
+    s.daemon = s.sb.spawn(env);
+    s.cp.wait("Pi running under the restarted daemon", |cp| {
+        cp.statuses_on(conn)
+            .into_iter()
+            .find(|st| st.harness == HarnessStatus::Running)
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_input_keeps_one_fate_when_the_daemon_dies_before_the_control_plane_takes_it() {
+    let pi = pi_or_skip!("every_input_keeps_one_fate_when_the_daemon_dies_before_the_control_plane_takes_it");
+    let mut s = Setup::start(pi, false, &[ROOT_AGENT]).await;
+    // Nothing is taken until the last daemon: each one dies after the
+    // mark passed an input and before its fate was acknowledged.
+    s.cp.set_auto_ack(false);
+
+    // 1: an input that started a turn (its fate is `turn.started`).
+    s.cp.input(1, MessageMode::Queue, "say hello");
+    let turn =
+        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([1]))
+            .await
+            .turn_id
+            .expect("turn");
+    completed(&s.cp, turn).await;
+    wait_saved_mark(&s.cp, &s.sb, 1).await;
+    s.daemon.kill().await;
+
+    // 2 starts a turn and 3, queued behind it, is cancelled by an abort.
+    restart(&mut s, &[ROOT_AGENT]).await;
+    s.cp.input(2, MessageMode::Queue, "BASH:sleep 30");
+    let turn =
+        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([2]))
+            .await
+            .turn_id
+            .expect("turn");
+    s.cp.input(3, MessageMode::Queue, "say later");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    s.cp.abort(3);
+    completed(&s.cp, turn).await;
+    wait_saved_mark(&s.cp, &s.sb, 3).await;
+    s.daemon.kill().await;
+
+    // 4 starts a turn and 5, queued behind it, is consumed into it.
+    restart(&mut s, &[ROOT_AGENT]).await;
+    s.cp.input(4, MessageMode::Queue, "BASH:sleep 1");
+    let turn =
+        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([4]))
+            .await
+            .turn_id
+            .expect("turn");
+    s.cp.input(5, MessageMode::Queue, "say hi");
+    s.cp.wait_event("input.consumed", |e| e.data["input_seq"] == 5)
+        .await;
+    completed(&s.cp, turn).await;
+    wait_saved_mark(&s.cp, &s.sb, 5).await;
+    s.daemon.kill().await;
+
+    s.cp.set_auto_ack(true);
+    restart(&mut s, &[ROOT_AGENT]).await;
+    assert_eq!(s.cp.hellos().last().expect("hello").last_input_seq, 5);
+    s.cp.wait("a fate for every input", |cp| {
+        (fates(cp).len() == 5).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let fates = fates(&s.cp);
+    let expected: Vec<(i64, Vec<&str>)> = vec![
+        (1, vec!["consumed"]),
+        (2, vec!["consumed"]),
+        (3, vec!["cancelled"]),
+        (4, vec!["consumed"]),
+        (5, vec!["consumed"]),
+    ];
+    assert_eq!(fates.into_iter().collect::<Vec<_>>(), expected);
+    // Taken, they are forgotten.
+    s.cp.wait("state.json without fates", |_| {
+        let text = std::fs::read_to_string(s.sb.home.join("state.json")).ok()?;
+        let v: Value = serde_json::from_str(&text).ok()?;
+        v["outcomes"].as_array().is_some_and(Vec::is_empty).then_some(())
+    })
+    .await;
+}
+
+/// The highest `n` received in this boot.
+fn highest_n(cp: &Cp) -> i64 {
+    cp.events().iter().map(|e| e.n).max().unwrap_or(0)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_outbox_stops_the_run_and_holds_no_more_than_its_limit() {
+    let pi = pi_or_skip!("a_full_outbox_stops_the_run_and_holds_no_more_than_its_limit");
+    const LIMIT: i64 = 8;
+    let s = Setup::start(pi, false, &[ROOT_AGENT, ("NANODE_TEST_OUTBOX_MAX_EVENTS", "8")]).await;
+    // Everything so far is taken; from here nothing is.
+    s.cp.wait("the start acknowledged", |cp| {
+        (cp.taken().len() == cp.events().len()).then_some(())
+    })
+    .await;
+    let base = highest_n(&s.cp);
+    s.cp.set_auto_ack(false);
+    // A run that would go on calling tools for a long time.
+    s.cp.push_replies((0..40).map(|i| Reply::Tool {
+        name: "bash".into(),
+        input: json!({ "command": format!("echo {i}") }),
+    }));
+    s.cp.input(1, MessageMode::Queue, "go");
+    s.cp.wait("a full outbox", |cp| {
+        (highest_n(cp) >= base + LIMIT).then_some(())
+    })
+    .await;
+    let calls = s.cp.model_requests().len();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(highest_n(&s.cp), base + LIMIT, "events past the limit were sent");
+    assert!(
+        s.cp.model_requests().len() <= calls + 1,
+        "the agent kept working: {calls} model calls, then {}",
+        s.cp.model_requests().len()
+    );
+
+    // Once the control plane takes the events, the run ends aborted.
+    s.cp.set_auto_ack(true);
+    s.cp.ack_all();
+    let done =
+        s.cp.wait_event("turn.completed", |e| e.data["status"] == "aborted")
+            .await;
+    assert_eq!(done.data["aborted_by"], "offline");
+    assert!(s.cp.model_requests().len() < 20, "the run was not stopped");
+    // And new work runs again.
+    s.cp.input(2, MessageMode::Queue, "say hello");
+    let next =
+        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([2]))
+            .await;
+    let done = completed(&s.cp, next.turn_id.expect("turn")).await;
+    assert_eq!(done.data["status"], "completed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_away_from_the_control_plane_aborts_its_run() {
+    let pi = pi_or_skip!("a_daemon_away_from_the_control_plane_aborts_its_run");
+    let s = Setup::start(pi, false, &[ROOT_AGENT, ("NANODE_TEST_OFFLINE_ABORT_MS", "1500")]).await;
+    s.cp.input(1, MessageMode::Queue, "BASH:sleep 30");
+    let turn =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    s.cp.wait_event("item.started", |e| item(e)["tool"] == "bash")
+        .await;
+    s.cp.set_refuse(true);
+    s.cp.close(1001);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    s.cp.set_refuse(false);
+    let done = completed(&s.cp, turn).await;
+    assert_eq!(done.data["status"], "aborted");
+    assert_eq!(done.data["aborted_by"], "offline");
+    let took = done.data["duration_ms"].as_u64().expect("duration");
+    assert!(took < 10_000, "aborted only after {took} ms");
+}
+
+/// `/proc/<pid>/stat` from field 3 (the state) on; `None` for a process
+/// that is gone or a zombie.
+fn live_stat(pid: i32) -> Option<Vec<String>> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let fields: Vec<String> = stat[stat.rfind(')')? + 1..]
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    (fields.first().map(String::as_str) != Some("Z")).then_some(fields)
+}
+
+/// The live processes below `root`.
+fn live_descendants(root: i32) -> Vec<i32> {
+    let all: Vec<(i32, i32)> = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+        .filter_map(|pid| Some((pid, live_stat(pid)?.get(1)?.parse().ok()?)))
+        .collect();
+    let mut out = Vec::new();
+    let mut todo = vec![root];
+    while let Some(parent) = todo.pop() {
+        for &(pid, ppid) in &all {
+            if ppid == parent && !out.contains(&pid) {
+                out.push(pid);
+                todo.push(pid);
+            }
+        }
+    }
+    out
+}
+
+/// The pinned Pi exits when its stdin closes and takes its tools along, so
+/// a daemon's SIGKILL leaves nothing of a Pi that is well (checked by
+/// running it). A harness that hangs notices neither that nor the SIGHUP
+/// an orphaned stopped group gets; this stand-in does neither, and keeps
+/// children as tools: one in its group, one in a session of its own (as
+/// Pi starts its tools).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_harness_a_killed_daemon_left_running_is_ended_by_the_next() {
+    let fakes = tempfile::tempdir().expect("tmp");
+    let hung = fakes.path().join("hung-harness");
+    std::fs::write(
+        &hung,
+        "#!/bin/sh\ntrap '' HUP TERM\nsleep 1000 &\nif command -v setsid >/dev/null; then setsid sleep 1001 & fi\nwait\n",
+    )
+    .expect("write");
+    std::fs::set_permissions(&hung, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("chmod");
+    let mut sb = common::Sandbox::new(hung);
+    let cp = Cp::start(&sb.git_root).await;
+    sb.write_boot(&cp, "tok-boot-1");
+    let mut daemon = sb.spawn(&[ROOT_AGENT]);
+    let old = wait_pi(daemon.pid, &[]).await;
+    let has_setsid = std::process::Command::new("sh")
+        .args(["-c", "command -v setsid >/dev/null"])
+        .status()
+        .is_ok_and(|s| s.success());
+    let children = if has_setsid { 2 } else { 1 };
+    let tools = cp
+        .wait("the harness's children", |_| {
+            let below = live_descendants(old);
+            (below.len() >= children).then_some(below)
+        })
+        .await;
+
+    // Only the daemon dies.
+    kill(Pid::from_raw(daemon.pid), Signal::SIGKILL).expect("kill");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(live_stat(old).is_some(), "the harness went with the daemon");
+    assert!(tools.iter().all(|pid| live_stat(*pid).is_some()));
+
+    daemon = sb.spawn(&[ROOT_AGENT]);
+    let new = wait_pi(daemon.pid, &[old]).await;
+    cp.wait("the old harness and its child gone", |_| {
+        std::iter::once(&old)
+            .chain(&tools)
+            .all(|pid| live_stat(*pid).is_none())
+            .then_some(())
+    })
+    .await;
+    assert_eq!(common::pi_pids(daemon.pid), vec![new]);
+    // The new stand-in's child in a session of its own is out of reach of
+    // `Daemon::kill`.
+    let left = live_descendants(new);
+    daemon.kill().await;
+    for pid in left {
+        let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -746,9 +1179,94 @@ async fn pi_and_its_tools_run_as_the_agent_user() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn links_the_agent_plants_where_the_daemon_writes_reach_nothing_of_roots() {
+    let name = "links_the_agent_plants_where_the_daemon_writes_reach_nothing_of_roots";
+    let pi = pi_or_skip!(name);
+    if !nix::unistd::Uid::effective().is_root() {
+        eprintln!("SKIPPED {name}: the test process is not root");
+        return;
+    }
+    let Ok(Some(nobody)) = nix::unistd::User::from_name("nobody") else {
+        eprintln!("SKIPPED {name}: there is no user nobody");
+        return;
+    };
+    let agent = [("NANODE_AGENT_USER", "nobody")];
+    let mut s = Setup::start(pi, false, &agent).await;
+    s.cp.wait_status(|st| st.harness == HarnessStatus::Running).await;
+    s.daemon.kill().await;
+
+    // What the agent user could do between two starts of the daemon: put
+    // links to root's files where the daemon writes.
+    let victims = s.sb.tmp.path().join("root-only");
+    std::fs::create_dir(&victims).expect("dir");
+    let agent_dir = s.sb.home.join("pi-agent");
+    let plants = [
+        agent_dir.join("nanode.json"),
+        agent_dir.join("models.json"),
+        agent_dir.join("skills/nanode/SKILL.md"),
+        s.sb.home.join("pi-sessions/planted"),
+    ];
+    let mut targets = Vec::new();
+    for (i, plant) in plants.iter().enumerate() {
+        let victim = victims.join(format!("victim-{i}"));
+        std::fs::write(&victim, "untouched\n").expect("victim");
+        let _ = std::fs::remove_file(plant);
+        std::os::unix::fs::symlink(&victim, plant).expect("symlink");
+        std::os::unix::fs::lchown(plant, Some(nobody.uid.as_raw()), Some(nobody.gid.as_raw()))
+            .expect("lchown");
+        targets.push(victim);
+    }
+    // The agent's directory itself swapped for a link to a directory of
+    // root's.
+    let sessions = s.sb.home.join("pi-sessions");
+    let moved = s.sb.home.join("pi-sessions-moved");
+    std::fs::rename(&sessions, &moved).expect("rename");
+    let root_dir = victims.join("root-dir");
+    std::fs::create_dir(&root_dir).expect("dir");
+    std::os::unix::fs::symlink(&root_dir, &sessions).expect("symlink");
+
+    let before = s.cp.connections();
+    s.daemon = s.sb.spawn(&agent);
+    // Pi runs again only once the set-up is done.
+    s.cp.wait("Pi running under the restarted daemon", |cp| {
+        cp.statuses_on(before + 1)
+            .into_iter()
+            .find(|st| st.harness == HarnessStatus::Running)
+    })
+    .await;
+
+    for victim in targets.iter().chain(std::iter::once(&root_dir)) {
+        let meta = std::fs::metadata(victim).expect("victim");
+        assert_eq!(
+            std::os::unix::fs::MetadataExt::uid(&meta),
+            0,
+            "{} was given away",
+            victim.display()
+        );
+        if meta.is_file() {
+            assert_eq!(
+                std::fs::read_to_string(victim).expect("read"),
+                "untouched\n",
+                "{} was written",
+                victim.display()
+            );
+        }
+    }
+    assert_eq!(
+        std::fs::read_dir(&root_dir).expect("dir").count(),
+        0,
+        "something was written into root's directory"
+    );
+    // The daemon's files are in place again, as the agent's.
+    let config = std::fs::symlink_metadata(agent_dir.join("nanode.json")).expect("nanode.json");
+    assert!(config.file_type().is_file());
+    assert_eq!(std::os::unix::fs::MetadataExt::uid(&config), nobody.uid.as_raw());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_failed_model_call_fails_the_turn_with_the_code_of_its_status() {
     let pi = pi_or_skip!("a_failed_model_call_fails_the_turn_with_the_code_of_its_status");
-    let s = Setup::start(pi, false, &[]).await;
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     let body = json!({"type": "error", "error": {"type": "budget_exceeded", "message": "the thread's budget is spent"}});
     s.cp.push_replies((0..4).map(|_| Reply::Error(402, body.to_string())));
     s.cp.input(1, MessageMode::Queue, "say hello");
@@ -760,4 +1278,56 @@ async fn a_failed_model_call_fails_the_turn_with_the_code_of_its_status() {
     let done = completed(&s.cp, turn).await;
     assert_eq!(done.data["status"], "failed");
     assert_eq!(done.data["error"]["code"], "budget_exceeded");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_daemon_with_no_agent_user_does_not_run_pi_as_root() {
+    let pi = pi_or_skip!("a_root_daemon_with_no_agent_user_does_not_run_pi_as_root");
+    if !nix::unistd::Uid::effective().is_root() {
+        eprintln!(
+            "SKIPPED a_root_daemon_with_no_agent_user_does_not_run_pi_as_root: the test process is not root"
+        );
+        return;
+    }
+    let mut sb = common::Sandbox::new(pi);
+    let cp = Cp::start(&sb.git_root).await;
+    sb.write_boot(&cp, "tok-boot-1");
+    let daemon = sb.spawn(&[]);
+    let notice = cp
+        .wait_event("notice", |e| e.data["code"] == "harness_unavailable")
+        .await;
+    let message = notice.data["message"].as_str().expect("message");
+    assert!(message.contains("NANODE_ALLOW_ROOT_AGENT"), "{message}");
+    cp.wait_status(|st| st.harness == HarnessStatus::Unavailable)
+        .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(common::pi_pids(daemon.pid).is_empty(), "Pi was started");
+    assert!(
+        !sb.home.join("pi-agent").exists(),
+        "nothing is set up for an agent that will not run"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_descriptor_the_daemon_inherited_reaches_pi() {
+    let pi = pi_or_skip!("no_descriptor_the_daemon_inherited_reaches_pi");
+    let mut sb = common::Sandbox::new(pi);
+    let cp = Cp::start(&sb.git_root).await;
+    let canary = sb.tmp.path().join("inherited-canary");
+    std::fs::write(&canary, "x").expect("canary");
+    sb.write_boot(&cp, "tok-boot-1");
+    let daemon = sb.spawn_with(Some(&canary), &[ROOT_AGENT]);
+    cp.wait_status(|st| st.harness == HarnessStatus::Running).await;
+    let pi_pid = wait_pi(daemon.pid, &[]).await;
+    for (who, pid) in [("daemon", daemon.pid), ("Pi", pi_pid)] {
+        let open: Vec<std::path::PathBuf> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .expect("fd dir")
+            .flatten()
+            .filter_map(|e| std::fs::read_link(e.path()).ok())
+            .collect();
+        assert!(
+            !open.contains(&canary),
+            "{who} holds the inherited descriptor: {open:?}"
+        );
+    }
 }

@@ -1,26 +1,35 @@
 //! Who the agent's processes run as (`docs/specs/p1-daemon.md`, Users).
 //!
 //! When the daemon is root, the agent user is `NANODE_AGENT_USER`, else the
-//! single name in the root-owned file [`AGENT_USER_FILE`], else there is
-//! none: the daemon warns and runs its children as itself. A named user that
-//! does not exist, or is root, is a start-up error. When the daemon is not
-//! root, both are ignored and children run as the daemon's own user.
+//! single name in the root-owned file [`AGENT_USER_FILE`]. With neither, a
+//! root daemon does not start the harness (the agent would run as root),
+//! unless `NANODE_ALLOW_ROOT_AGENT=1` allows it for local development. A
+//! named user that does not exist, or is root, is a start-up error. When the
+//! daemon is not root, all three are ignored and children run as the
+//! daemon's own user.
 //!
-//! Children of a switched daemon are started through `setpriv`, which sets
-//! the user's uid, gid and supplementary groups and nothing of root's
-//! (`unsafe` is forbidden here, and std cannot set groups).
+//! Children of a switched daemon are started through [`SETPRIV`], by its
+//! fixed path, which gives them the user's uid, gid and own supplementary
+//! groups, no-new-privileges, no capabilities, and a parent-death signal
+//! (`unsafe` is forbidden here, and std cannot set groups). The child then
+//! changes into its working directory through `env --chdir`, as the agent
+//! user, so root never follows a path the agent can change.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use nix::unistd::{Gid, Uid, User};
+use nix::unistd::{Uid, User};
 
 /// The file the sandbox image provides to name the agent user.
 pub const AGENT_USER_FILE: &str = "/etc/nanode/agent-user";
 
-/// The program that starts a child as the agent user.
-const SETPRIV: &str = "setpriv";
+/// The program that starts a child as the agent user. A fixed path: a
+/// `PATH` lookup by the root daemon could find a program the agent wrote.
+pub const SETPRIV: &str = "/usr/bin/setpriv";
+
+/// Changes into the child's working directory after the switch.
+const ENV: &str = "/usr/bin/env";
 
 /// An unprivileged user the agent's processes run as.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,18 +46,20 @@ pub struct AgentUser {
 pub enum Resolution {
     /// Children run as the daemon's own user; nothing to say.
     Same,
-    /// The daemon is root and no agent user is configured: children run as
-    /// root. The string is the warning for the log and the notice.
+    /// The daemon is root, no agent user is configured, and running the
+    /// agent as root is allowed: children run as root. The string is the
+    /// warning for the log and the notice.
     SameWithWarning(String),
     /// Children run as this user.
     Switch(AgentUser),
-    /// A configured agent user cannot be used. The harness is not started.
+    /// The agent cannot be run safely. The harness is not started.
     Fatal(String),
 }
 
 /// Decides who children run as. `env_name` is `NANODE_AGENT_USER`; `file`
-/// is [`AGENT_USER_FILE`] except in tests.
-pub fn resolve(is_root: bool, env_name: Option<&str>, file: &Path) -> Resolution {
+/// is [`AGENT_USER_FILE`] except in tests; `allow_root` is
+/// `NANODE_ALLOW_ROOT_AGENT=1`.
+pub fn resolve(is_root: bool, env_name: Option<&str>, file: &Path, allow_root: bool) -> Resolution {
     if !is_root {
         return Resolution::Same;
     }
@@ -56,16 +67,29 @@ pub fn resolve(is_root: bool, env_name: Option<&str>, file: &Path) -> Resolution
         Some(name) => name.to_owned(),
         None => match read_user_file(file) {
             Ok(Some(name)) => name,
-            Ok(None) => {
+            Ok(None) if allow_root => {
                 return Resolution::SameWithWarning(format!(
                     "the daemon runs as root and no agent user is configured (NANODE_AGENT_USER or {}); \
-                     the agent's processes run as root",
+                     NANODE_ALLOW_ROOT_AGENT=1, so the agent's processes run as root",
+                    file.display()
+                ));
+            }
+            Ok(None) => {
+                return Resolution::Fatal(format!(
+                    "the daemon runs as root and no agent user is configured (NANODE_AGENT_USER or {}); \
+                     the agent is not run as root (NANODE_ALLOW_ROOT_AGENT=1 allows that, for local \
+                     development only)",
                     file.display()
                 ));
             }
             Err(e) => return Resolution::Fatal(e),
         },
     };
+    if !Path::new(SETPRIV).is_file() {
+        return Resolution::Fatal(format!(
+            "{SETPRIV} is missing, so the daemon cannot switch to the agent user {name:?}"
+        ));
+    }
     match User::from_name(&name) {
         Ok(Some(user)) if user.uid.is_root() => Resolution::Fatal(format!("the agent user {name:?} is root")),
         Ok(Some(user)) => Resolution::Switch(AgentUser {
@@ -126,18 +150,36 @@ impl Runner {
         self.user.as_ref()
     }
 
-    /// A command for `program` that runs as the agent user. The caller sets
-    /// the environment (cleared here), the working directory and stdio.
-    pub fn command(&self, program: impl AsRef<OsStr>) -> tokio::process::Command {
+    /// A command for `program` that runs as the agent user in `cwd`. The
+    /// caller sets the environment (cleared here) and stdio. When switching,
+    /// a bare `program` is looked up in the `PATH` the caller gives the
+    /// child, by the agent user.
+    pub fn command(&self, program: impl AsRef<OsStr>, cwd: &Path) -> tokio::process::Command {
         let mut cmd = match &self.user {
-            None => tokio::process::Command::new(program),
+            None => {
+                let mut cmd = tokio::process::Command::new(program);
+                cmd.current_dir(cwd);
+                cmd
+            }
             Some(user) => {
+                let mut chdir = OsString::from("--chdir=");
+                chdir.push(cwd);
                 let mut cmd = tokio::process::Command::new(SETPRIV);
                 cmd.arg(format!("--reuid={}", user.uid))
                     .arg(format!("--regid={}", user.gid))
                     .arg("--init-groups")
+                    .arg("--no-new-privs")
+                    .arg("--inh-caps=-all")
+                    .arg("--bounding-set=-all")
+                    // A daemon that dies takes the child with it.
+                    .arg("--pdeathsig=KILL")
                     .arg("--")
-                    .arg(program);
+                    .arg(ENV)
+                    .arg(chdir)
+                    .arg("--")
+                    .arg(program)
+                    // Root starts `setpriv` where the agent can change nothing.
+                    .current_dir("/");
                 cmd
             }
         };
@@ -145,30 +187,13 @@ impl Runner {
         cmd
     }
 
-    /// Gives `path` to the agent user (nothing when children do not switch).
-    pub fn chown(&self, path: &Path) -> anyhow::Result<()> {
+    /// Gives `path` itself to the agent user, never following a symbolic
+    /// link (nothing when children do not switch). Only for a path in a
+    /// directory the agent cannot write, so that it cannot swap the entry.
+    pub fn give(&self, path: &Path) -> anyhow::Result<()> {
         if let Some(user) = &self.user {
-            nix::unistd::chown(path, Some(Uid::from_raw(user.uid)), Some(Gid::from_raw(user.gid)))
+            std::os::unix::fs::lchown(path, Some(user.uid), Some(user.gid))
                 .map_err(|e| anyhow::anyhow!("giving {} to {}: {e}", path.display(), user.name))?;
-        }
-        Ok(())
-    }
-
-    /// [`Runner::chown`] for `path` and everything under it, without
-    /// following symbolic links.
-    pub fn chown_tree(&self, path: &Path) -> anyhow::Result<()> {
-        if self.user.is_none() {
-            return Ok(());
-        }
-        let meta = std::fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
-            return Ok(());
-        }
-        self.chown(path)?;
-        if meta.is_dir() {
-            for entry in std::fs::read_dir(path)? {
-                self.chown_tree(&entry?.path())?;
-            }
         }
         Ok(())
     }
@@ -180,18 +205,20 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn a_daemon_that_is_not_root_ignores_both_settings() {
+    fn a_daemon_that_is_not_root_ignores_the_settings() {
         assert_eq!(
-            resolve(false, Some("nobody"), Path::new("/nonexistent")),
+            resolve(false, Some("nobody"), Path::new("/nonexistent"), false),
             Resolution::Same
         );
     }
 
     #[test]
-    fn root_without_settings_warns_and_runs_children_as_itself() {
+    fn root_without_settings_does_not_run_the_agent_unless_allowed() {
         let dir = tempfile::tempdir().expect("tmp");
+        let file = dir.path().join("agent-user");
+        assert!(matches!(resolve(true, None, &file, false), Resolution::Fatal(_)));
         assert!(matches!(
-            resolve(true, None, &dir.path().join("agent-user")),
+            resolve(true, None, &file, true),
             Resolution::SameWithWarning(_)
         ));
     }
@@ -201,19 +228,26 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmp");
         let file = dir.path().join("agent-user");
         assert!(matches!(
-            resolve(true, Some("no-such-user-for-nanode"), &file),
+            resolve(true, Some("no-such-user-for-nanode"), &file, true),
             Resolution::Fatal(_)
         ));
-        assert!(matches!(resolve(true, Some("root"), &file), Resolution::Fatal(_)));
+        assert!(matches!(
+            resolve(true, Some("root"), &file, true),
+            Resolution::Fatal(_)
+        ));
     }
 
     #[test]
     fn the_variable_wins_over_the_file() {
+        if !Path::new(SETPRIV).is_file() {
+            eprintln!("SKIPPED the_variable_wins_over_the_file: {SETPRIV} is missing");
+            return;
+        }
         let dir = tempfile::tempdir().expect("tmp");
         let file = dir.path().join("agent-user");
         std::fs::write(&file, "root\n").expect("write");
         assert!(matches!(
-            resolve(true, Some("nobody"), &file),
+            resolve(true, Some("nobody"), &file, false),
             Resolution::Switch(AgentUser { ref name, .. }) if name == "nobody"
         ));
     }
@@ -221,8 +255,11 @@ mod tests {
     /// Needs root to own the file, and a user `nobody`.
     #[test]
     fn the_file_is_read_only_when_root_owns_it_and_nobody_else_can_write_it() {
-        if !is_root() || User::from_name("nobody").ok().flatten().is_none() {
-            eprintln!("skipped: needs root and a user `nobody`");
+        if !is_root() || User::from_name("nobody").ok().flatten().is_none() || !Path::new(SETPRIV).is_file() {
+            eprintln!(
+                "SKIPPED the_file_is_read_only_when_root_owns_it_and_nobody_else_can_write_it: \
+                 needs root, a user `nobody` and {SETPRIV}"
+            );
             return;
         }
         let dir = tempfile::tempdir().expect("tmp");
@@ -230,16 +267,69 @@ mod tests {
         std::fs::write(&file, "  nobody \n").expect("write");
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("mode");
         assert!(matches!(
-            resolve(true, None, &file),
+            resolve(true, None, &file, false),
             Resolution::Switch(AgentUser { ref name, .. }) if name == "nobody"
         ));
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o664)).expect("mode");
-        assert!(matches!(resolve(true, None, &file), Resolution::Fatal(_)));
+        assert!(matches!(resolve(true, None, &file, true), Resolution::Fatal(_)));
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("mode");
         nix::unistd::chown(&file, Some(Uid::from_raw(65534)), None).expect("chown");
-        assert!(matches!(resolve(true, None, &file), Resolution::Fatal(_)));
+        assert!(matches!(resolve(true, None, &file, true), Resolution::Fatal(_)));
         nix::unistd::chown(&file, Some(Uid::from_raw(0)), None).expect("chown");
         std::fs::write(&file, "two names\n").expect("write");
-        assert!(matches!(resolve(true, None, &file), Resolution::Fatal(_)));
+        assert!(matches!(resolve(true, None, &file, true), Resolution::Fatal(_)));
+    }
+
+    /// Runs a child through the switch and reads back what it got.
+    #[tokio::test]
+    async fn a_switched_child_has_no_privileges_left_and_starts_in_its_directory() {
+        let Ok(Some(nobody)) = User::from_name("nobody") else {
+            eprintln!(
+                "SKIPPED a_switched_child_has_no_privileges_left_and_starts_in_its_directory: no user nobody"
+            );
+            return;
+        };
+        if !is_root() || !Path::new(SETPRIV).is_file() {
+            eprintln!(
+                "SKIPPED a_switched_child_has_no_privileges_left_and_starts_in_its_directory: needs root and {SETPRIV}"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tmp");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let runner = Runner::new(Some(AgentUser {
+            name: "nobody".into(),
+            uid: nobody.uid.as_raw(),
+            gid: nobody.gid.as_raw(),
+            home: None,
+        }));
+        let out = runner
+            .command("sh", dir.path())
+            .env("PATH", "/usr/bin:/bin")
+            .args([
+                "-c",
+                "pwd; grep -E '^(Uid|Groups|NoNewPrivs|CapEff|CapBnd)' /proc/self/status",
+            ])
+            .output()
+            .await
+            .expect("run");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let line = |name: &str| {
+            text.lines()
+                .find(|l| l.starts_with(name))
+                .map(|l| l.split_whitespace().skip(1).collect::<Vec<_>>().join(" "))
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            text.lines().next(),
+            Some(dir.path().to_str().expect("utf-8")),
+            "{text}"
+        );
+        let uid = nobody.uid.to_string();
+        assert_eq!(line("Uid:"), [uid.as_str(); 4].join(" "), "{text}");
+        assert!(!line("Groups:").split(' ').any(|g| g == "0"), "{text}");
+        assert_eq!(line("NoNewPrivs:"), "1", "{text}");
+        assert_eq!(line("CapEff:"), "0000000000000000", "{text}");
+        assert_eq!(line("CapBnd:"), "0000000000000000", "{text}");
     }
 }
