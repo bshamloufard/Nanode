@@ -174,13 +174,21 @@ A terminal: \`nanode term <thread> --terminal agent\` attaches to the shell
 the agent's commands run in (you see them as they run, and what you type
 there the agent's next command sees); \`nanode term <thread>\` opens a
 terminal of your own. Ctrl-] leaves it running; \`nanode term <thread>
---terminal u1\` attaches again. \`nanode files <thread> [path]\` and
-\`nanode diff <thread>\` read the workspace of an active thread.
+--terminal u1\` attaches again, and \`nanode term <thread> --terminal u1
+--exec 'ls'\` types one line, prints until the output is quiet and leaves.
+\`nanode files <thread> [path]\` and \`nanode diff <thread>\` read the
+workspace of an active thread.
 
 A secret: \`echo sk-ant-fake-123 | nanode secrets set DEMO_KEY\`, then a
 thread's agent has \$DEMO_KEY when its machine next starts (a terminal opened
-from now on has it at once). Ask it to run \`echo \$DEMO_KEY\`: the thread's
-events show [redacted:DEMO_KEY]. \`nanode secrets\` lists the names.
+from now on has it at once). The fake model runs what a script in the
+prompt says:
+
+  target/debug/nanode run --repo acme/web "\$(printf 'Show it.\n[[nanode-fake-script\n1:\nbash: echo \$DEMO_KEY\n]]\n')"
+
+The thread's events show [redacted:DEMO_KEY]; the agent terminal shows the
+value itself (terminals are not scrubbed). \`nanode secrets\` lists the
+names.
 
 GitHub: $EMAIL is linked to the fake GitHub user acme (\`nanode github
 repos\`). A CI failure: have a thread push a branch (for example
