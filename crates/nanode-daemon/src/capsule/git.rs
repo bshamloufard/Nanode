@@ -370,8 +370,11 @@ pub async fn capture(
                 None,
             )
             .await;
-        git.text_env(&dir, &["add", "--update", "--", "."], &with_copy)
-            .await?;
+        // No pathspec: with one, a newer git (seen with 2.56) fails a
+        // repository that has no tracked file yet ("pathspec '.' did not
+        // match any file(s) known to git"), and the repository would not
+        // be captured. Without one, `--update` takes the whole work tree.
+        git.text_env(&dir, &["add", "--update"], &with_copy).await?;
         let worktree_tree = git.text_env(&dir, &["write-tree"], &with_copy).await?;
         Ok::<_, String>((index_tree, worktree_tree))
     }
