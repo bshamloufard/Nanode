@@ -1,0 +1,367 @@
+//! The screen tools' methods on the local socket (`docs/specs/p5-tools.md`):
+//! `browser.*`, `screen.*` and `record.*`. Each call runs in a task of its
+//! own, off the core's loop; the core only hands it over ([`serves`],
+//! [`Tools::call`]).
+//!
+//! Every answer is `{text}` and, for a screenshot, `{image: {data,
+//! mime_type, width, height}}` with `data` in base64. Nothing runs until a
+//! tool asks: the desktop is started by [`Desktop::ensure`], the browser by
+//! the first `browser.open`, `ffmpeg` per screenshot or recording.
+//!
+//! | `method` | `params` |
+//! |---|---|
+//! | `browser.open` | `url` |
+//! | `browser.snapshot` | none |
+//! | `browser.click` | `ref` |
+//! | `browser.type` | `ref`, `text`, `clear?` (default true), `submit?` |
+//! | `browser.press` | `key` (`Enter`, `Control+a`) |
+//! | `browser.eval` | `expression` |
+//! | `browser.screenshot` | none |
+//! | `browser.close` | none |
+//! | `screen.screenshot` | none |
+//! | `screen.click` | `x`, `y`, `button?` (`left`, `middle`, `right`), `count?` |
+//! | `screen.move` | `x`, `y` |
+//! | `screen.drag` | `from_x`, `from_y`, `to_x`, `to_y` |
+//! | `screen.type` | `text` |
+//! | `screen.key` | `keys` (X key names joined by `+`: `Return`, `ctrl+a`) |
+//! | `screen.scroll` | `x`, `y`, `dx?`, `dy?` (wheel steps; positive is right and down) |
+//! | `record.start` | `title?` |
+//! | `record.stop` | `title?` |
+//!
+//! While the user holds the desktop, every method that sends input (the
+//! browser's included, as it acts on the screen the user is using) is
+//! refused with `user_has_control`; screenshots, snapshots and recording
+//! still work.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use nanode_proto::{ControlHolder, ErrorInfo, codes};
+use serde_json::{Value, json};
+
+use crate::browser::{Browser, BrowserConfig};
+use crate::desktop::{Button, Desktop, DesktopError, Input, Screen};
+use crate::record::{ControlFn, Recorder, RecorderConfig};
+use crate::screen::{self, MAX_SHOT};
+use crate::settings::Settings;
+use crate::socket::LocalReply;
+use crate::users::Runner;
+
+/// The code of a refusal while the user holds the desktop.
+pub const USER_HAS_CONTROL: &str = "user_has_control";
+
+/// The longest text `screen.type` takes.
+const MAX_TYPED: usize = 10_000;
+
+/// Whether `method` is one of the screen tools'.
+pub fn serves(method: &str) -> bool {
+    method.starts_with("browser.") || method.starts_with("screen.") || method.starts_with("record.")
+}
+
+/// The screen tools. Cheap to clone.
+#[derive(Clone)]
+pub struct Tools {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    desktop: Desktop,
+    runner: Runner,
+    cwd: PathBuf,
+    browser: Browser,
+    recorder: Recorder,
+}
+
+impl Tools {
+    /// The tools for the agent run by `runner`, on `desktop`, asking the
+    /// control plane through `control`.
+    pub fn new(desktop: Desktop, runner: Runner, settings: &Settings, control: ControlFn) -> Self {
+        let home = agent_home(&runner, settings);
+        let cwd = settings.workspace.clone();
+        Self::with(
+            desktop,
+            BrowserConfig {
+                bin: settings.chromium_bin.clone(),
+                runner: runner.clone(),
+                home,
+                cwd: cwd.clone(),
+            },
+            RecorderConfig {
+                runner,
+                cwd,
+                dir: crate::files::run_dir(&settings.home).join("record"),
+                max_duration: crate::record::MAX_DURATION,
+                max_bytes: crate::record::MAX_BYTES,
+                http: crate::capsule::transfer::client(),
+            },
+            control,
+        )
+    }
+
+    /// The tools with every setting given; for tests.
+    pub fn with(
+        desktop: Desktop,
+        browser: BrowserConfig,
+        recorder: RecorderConfig,
+        control: ControlFn,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                desktop,
+                runner: recorder.runner.clone(),
+                cwd: recorder.cwd.clone(),
+                browser: Browser::new(browser),
+                recorder: Recorder::new(recorder, control),
+            }),
+        }
+    }
+
+    /// Answers one call.
+    pub async fn call(&self, method: &str, params: &Value) -> LocalReply {
+        let inner = &self.inner;
+        let text = |name: &str| params.get(name).and_then(Value::as_str);
+        let required = |name: &str| {
+            text(name).ok_or_else(|| ErrorInfo::new(codes::INVALID_REQUEST, format!("{name} is required")))
+        };
+        match method {
+            "browser.open" => {
+                self.agent_holds()?;
+                let url = required("url")?;
+                crate::browser::allowed_url(url)?;
+                inner.browser.check_installed().await?;
+                let screen = self.screen().await?;
+                inner.browser.open(&screen, url).await
+            }
+            "browser.snapshot" => inner.browser.snapshot().await,
+            "browser.click" => {
+                self.agent_holds()?;
+                inner.browser.click(required("ref")?).await
+            }
+            "browser.type" => {
+                self.agent_holds()?;
+                let clear = params.get("clear").and_then(Value::as_bool).unwrap_or(true);
+                let submit = params.get("submit").and_then(Value::as_bool).unwrap_or(false);
+                inner
+                    .browser
+                    .type_text(required("ref")?, required("text")?, clear, submit)
+                    .await
+            }
+            "browser.press" => {
+                self.agent_holds()?;
+                inner.browser.press_key(required("key")?).await
+            }
+            "browser.eval" => {
+                self.agent_holds()?;
+                inner.browser.eval(required("expression")?).await
+            }
+            "browser.screenshot" => {
+                let (png, width, height, notes) = inner.browser.screenshot(MAX_SHOT).await?;
+                let mut said = format!("The browser's page as it shows now, {width}×{height} pixels.");
+                for note in notes {
+                    said.push_str("\nNote: ");
+                    said.push_str(&note);
+                }
+                Ok(image(said, &png, width, height))
+            }
+            "browser.close" => {
+                self.agent_holds()?;
+                inner.browser.close().await
+            }
+            "screen.screenshot" => {
+                let screen = self.screen().await?;
+                let shot = screen::screenshot(&inner.runner, &inner.cwd, &screen)
+                    .await
+                    .map_err(|e| ErrorInfo::new(codes::DESKTOP_UNAVAILABLE, e))?;
+                let said = if shot.scale > 1.0 {
+                    format!(
+                        "The screen, {}×{} pixels, shrunk from {}×{} (each pixel here is {:.3} on the display). \
+                         Give the screen tools coordinates in this image; they are scaled for you.",
+                        shot.width, shot.height, screen.width, screen.height, shot.scale
+                    )
+                } else {
+                    format!(
+                        "The screen, {}×{} pixels at full size (scale 1). Give the screen tools coordinates in \
+                         this image.",
+                        shot.width, shot.height
+                    )
+                };
+                Ok(image(said, &shot.png, shot.width, shot.height))
+            }
+            "screen.click" => {
+                let screen = self.screen().await?;
+                let (x, y) = point(&screen, params, "x", "y")?;
+                let button = match text("button").unwrap_or("left") {
+                    "left" => Button::Left,
+                    "middle" => Button::Middle,
+                    "right" => Button::Right,
+                    other => {
+                        return Err(ErrorInfo::new(
+                            codes::INVALID_REQUEST,
+                            format!("button {other:?} is not left, middle or right"),
+                        ));
+                    }
+                };
+                let count = params
+                    .get("count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+                    .clamp(1, 3) as u8;
+                self.input(Input::Click { x, y, button, count }).await?;
+                Ok(json!({"text": format!("Clicked at ({x}, {y}) on the display.")}))
+            }
+            "screen.move" => {
+                let screen = self.screen().await?;
+                let (x, y) = point(&screen, params, "x", "y")?;
+                self.input(Input::Move { x, y }).await?;
+                Ok(json!({"text": format!("Moved the pointer to ({x}, {y}) on the display.")}))
+            }
+            "screen.drag" => {
+                let screen = self.screen().await?;
+                let from = point(&screen, params, "from_x", "from_y")?;
+                let to = point(&screen, params, "to_x", "to_y")?;
+                self.input(Input::Drag {
+                    from,
+                    to,
+                    button: Button::Left,
+                })
+                .await?;
+                Ok(json!({"text": "Dragged."}))
+            }
+            "screen.type" => {
+                let typed = required("text")?;
+                if typed.chars().count() > MAX_TYPED {
+                    return Err(ErrorInfo::new(
+                        codes::INVALID_REQUEST,
+                        format!("text is longer than {MAX_TYPED} characters"),
+                    ));
+                }
+                self.screen().await?;
+                self.input(Input::Type {
+                    text: typed.to_owned(),
+                })
+                .await?;
+                Ok(json!({"text": format!("Typed {} characters.", typed.chars().count())}))
+            }
+            "screen.key" => {
+                let keys = required("keys")?;
+                self.screen().await?;
+                self.input(Input::Key {
+                    keys: keys.to_owned(),
+                })
+                .await?;
+                Ok(json!({"text": format!("Pressed {keys}.")}))
+            }
+            "screen.scroll" => {
+                let screen = self.screen().await?;
+                let (x, y) = point(&screen, params, "x", "y")?;
+                let steps = |name: &str| {
+                    params
+                        .get(name)
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .clamp(-50, 50) as i32
+                };
+                let (dx, dy) = (steps("dx"), steps("dy"));
+                self.input(Input::Scroll { x, y, dx, dy }).await?;
+                Ok(json!({"text": format!("Scrolled {dx} right and {dy} down at ({x}, {y}).")}))
+            }
+            "record.start" => {
+                let screen = self.screen().await?;
+                inner.recorder.start(&screen, text("title")).await
+            }
+            "record.stop" => inner.recorder.stop(text("title")).await,
+            other => Err(ErrorInfo::new(
+                codes::UNKNOWN_METHOD,
+                format!("unknown method {other}"),
+            )),
+        }
+    }
+
+    /// The run ended: a recording that was not stopped is discarded.
+    pub async fn run_ended(&self) {
+        self.inner.recorder.discard().await;
+    }
+
+    /// The harness stopped or the daemon is exiting: the browser and any
+    /// recording end.
+    pub async fn stop(&self) {
+        let inner = &self.inner;
+        tokio::join!(inner.recorder.discard(), async {
+            let _ = inner.browser.close().await;
+        });
+    }
+
+    /// For tests: the browser's process group and the recorder's process.
+    #[cfg(test)]
+    pub async fn processes(&self) -> (Option<i32>, Option<u32>) {
+        (
+            self.inner.browser.process_group().await,
+            self.inner.recorder.pid().await,
+        )
+    }
+
+    async fn screen(&self) -> Result<Screen, ErrorInfo> {
+        self.inner.desktop.ensure(None).await.map_err(desktop_error)
+    }
+
+    async fn input(&self, input: Input) -> Result<(), ErrorInfo> {
+        self.inner.desktop.input(input).await.map_err(desktop_error)
+    }
+
+    fn agent_holds(&self) -> Result<(), ErrorInfo> {
+        if self.inner.desktop.holder() == ControlHolder::User {
+            Err(desktop_error(DesktopError::UserHasControl))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn desktop_error(e: DesktopError) -> ErrorInfo {
+    let code = match e {
+        DesktopError::Unavailable(_) => codes::DESKTOP_UNAVAILABLE,
+        DesktopError::UserHasControl => USER_HAS_CONTROL,
+        DesktopError::Failed(_) => codes::INTERNAL,
+    };
+    ErrorInfo::new(code, e.to_string())
+}
+
+/// A point given in screenshot coordinates, on the display.
+fn point(screen: &Screen, params: &Value, x: &str, y: &str) -> Result<(i32, i32), ErrorInfo> {
+    let number = |name: &str| {
+        params
+            .get(name)
+            .and_then(Value::as_f64)
+            .ok_or_else(|| ErrorInfo::new(codes::INVALID_REQUEST, format!("{name} is required (a number)")))
+    };
+    Ok(screen::to_display(screen, number(x)?, number(y)?))
+}
+
+fn image(text: String, png: &[u8], width: u32, height: u32) -> Value {
+    json!({
+        "text": text,
+        "image": {
+            "data": base64::engine::general_purpose::STANDARD.encode(png),
+            "mime_type": "image/png",
+            "width": width,
+            "height": height,
+        }
+    })
+}
+
+/// The agent's home, as `HOME` is set for its processes.
+fn agent_home(runner: &Runner, settings: &Settings) -> PathBuf {
+    match runner.user() {
+        Some(user) => user
+            .home
+            .clone()
+            .unwrap_or_else(|| settings.fallback_agent_home()),
+        None => std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map_or_else(|| settings.fallback_agent_home(), PathBuf::from),
+    }
+}
+
+#[cfg(test)]
+mod tests;
