@@ -820,6 +820,82 @@ async fn every_input_keeps_one_fate_when_the_daemon_dies_before_the_control_plan
     .await;
 }
 
+/// The highest `n` received in this boot.
+fn highest_n(cp: &Cp) -> i64 {
+    cp.events().iter().map(|e| e.n).max().unwrap_or(0)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_outbox_stops_the_run_and_holds_no_more_than_its_limit() {
+    let pi = pi_or_skip!("a_full_outbox_stops_the_run_and_holds_no_more_than_its_limit");
+    const LIMIT: i64 = 8;
+    let s = Setup::start(pi, false, &[ROOT_AGENT, ("NANODE_TEST_OUTBOX_MAX_EVENTS", "8")]).await;
+    // Everything so far is taken; from here nothing is.
+    s.cp.wait("the start acknowledged", |cp| {
+        (cp.taken().len() == cp.events().len()).then_some(())
+    })
+    .await;
+    let base = highest_n(&s.cp);
+    s.cp.set_auto_ack(false);
+    // A run that would go on calling tools for a long time.
+    s.cp.push_replies((0..40).map(|i| Reply::Tool {
+        name: "bash".into(),
+        input: json!({ "command": format!("echo {i}") }),
+    }));
+    s.cp.input(1, MessageMode::Queue, "go");
+    s.cp.wait("a full outbox", |cp| {
+        (highest_n(cp) >= base + LIMIT).then_some(())
+    })
+    .await;
+    let calls = s.cp.model_requests().len();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(highest_n(&s.cp), base + LIMIT, "events past the limit were sent");
+    assert!(
+        s.cp.model_requests().len() <= calls + 1,
+        "the agent kept working: {calls} model calls, then {}",
+        s.cp.model_requests().len()
+    );
+
+    // Once the control plane takes the events, the run ends aborted.
+    s.cp.set_auto_ack(true);
+    s.cp.ack_all();
+    let done =
+        s.cp.wait_event("turn.completed", |e| e.data["status"] == "aborted")
+            .await;
+    assert_eq!(done.data["aborted_by"], "offline");
+    assert!(s.cp.model_requests().len() < 20, "the run was not stopped");
+    // And new work runs again.
+    s.cp.input(2, MessageMode::Queue, "say hello");
+    let next =
+        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([2]))
+            .await;
+    let done = completed(&s.cp, next.turn_id.expect("turn")).await;
+    assert_eq!(done.data["status"], "completed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_away_from_the_control_plane_aborts_its_run() {
+    let pi = pi_or_skip!("a_daemon_away_from_the_control_plane_aborts_its_run");
+    let s = Setup::start(pi, false, &[ROOT_AGENT, ("NANODE_TEST_OFFLINE_ABORT_MS", "1500")]).await;
+    s.cp.input(1, MessageMode::Queue, "BASH:sleep 30");
+    let turn =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    s.cp.wait_event("item.started", |e| item(e)["tool"] == "bash")
+        .await;
+    s.cp.set_refuse(true);
+    s.cp.close(1001);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    s.cp.set_refuse(false);
+    let done = completed(&s.cp, turn).await;
+    assert_eq!(done.data["status"], "aborted");
+    assert_eq!(done.data["aborted_by"], "offline");
+    let took = done.data["duration_ms"].as_u64().expect("duration");
+    assert!(took < 10_000, "aborted only after {took} ms");
+}
+
 /// `/proc/<pid>/stat` from field 3 (the state) on; `None` for a process
 /// that is gone or a zombie.
 fn live_stat(pid: i32) -> Option<Vec<String>> {

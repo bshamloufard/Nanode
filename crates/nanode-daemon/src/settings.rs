@@ -26,6 +26,20 @@ pub struct Settings {
     pub allow_root_agent: bool,
     /// The daemon's own binary, for the git credential helper.
     pub exe: PathBuf,
+    /// Limits that tests shorten; the contract's values otherwise.
+    pub test: TestLimits,
+}
+
+/// `NANODE_TEST_OUTBOX_MAX_EVENTS` and `NANODE_TEST_OFFLINE_ABORT_MS`: for
+/// tests only, so that a full outbox and the offline abort can be reached
+/// in seconds. Unset in every real sandbox.
+#[derive(Clone, Debug, Default)]
+pub struct TestLimits {
+    /// The most events the outbox holds (10,000 otherwise).
+    pub outbox_max_events: Option<usize>,
+    /// How long without the control plane before the run is aborted (90
+    /// seconds otherwise).
+    pub offline_abort_ms: Option<u64>,
 }
 
 impl Settings {

@@ -31,22 +31,24 @@ pub struct Rebased {
 }
 
 /// The unacknowledged events and the next `n`.
+///
+/// The limits are kept by the core, which stops reading the harness while
+/// the outbox is full (so Pi stalls on its output) and aborts the run. A
+/// few events from elsewhere (the fates of inputs, notices) may still go
+/// past the limit; none is ever dropped.
 #[derive(Debug)]
 pub struct Outbox {
     events: VecDeque<Entry>,
     bytes: usize,
     next_n: i64,
     next_tag: u64,
+    max_events: usize,
+    max_bytes: usize,
 }
 
 impl Default for Outbox {
     fn default() -> Self {
-        Self {
-            events: VecDeque::new(),
-            bytes: 0,
-            next_n: 1,
-            next_tag: 1,
-        }
+        Self::with_limits(MAX_EVENTS, MAX_BYTES)
     }
 }
 
@@ -57,6 +59,19 @@ fn is_fate(event: &DaemonEvent) -> bool {
 }
 
 impl Outbox {
+    /// An empty outbox that is full at `max_events` events or `max_bytes`
+    /// bytes.
+    pub fn with_limits(max_events: usize, max_bytes: usize) -> Self {
+        Self {
+            events: VecDeque::new(),
+            bytes: 0,
+            next_n: 1,
+            next_tag: 1,
+            max_events,
+            max_bytes,
+        }
+    }
+
     /// The `n` the next event gets (`hello.next_event_n`).
     pub fn next_n(&self) -> i64 {
         self.next_n
@@ -81,7 +96,7 @@ impl Outbox {
 
     /// Whether the buffer has reached either limit.
     pub fn is_full(&self) -> bool {
-        self.events.len() >= MAX_EVENTS || self.bytes >= MAX_BYTES
+        self.events.len() >= self.max_events || self.bytes >= self.max_bytes
     }
 
     /// Whether the event tagged `tag` is still held.
@@ -191,6 +206,30 @@ mod tests {
         fresh.push(ev(None));
         fresh.rebase(0, None);
         assert_eq!(fresh.held()[0].n, 1);
+    }
+
+    #[test]
+    fn full_at_either_limit_and_not_once_acknowledged() {
+        let mut o = Outbox::with_limits(3, usize::MAX);
+        o.push(ev(None));
+        o.push(ev(None));
+        assert!(!o.is_full());
+        o.push(ev(None));
+        assert!(o.is_full(), "at the event limit");
+        o.ack(1);
+        assert!(!o.is_full());
+
+        let size = serde_json::to_vec(&o.held()[0]).unwrap().len();
+        let mut o = Outbox::with_limits(usize::MAX, 2 * size);
+        o.push(ev(None));
+        assert!(!o.is_full());
+        o.push(ev(None));
+        assert!(o.is_full(), "at the byte limit");
+        o.rebase(1, None);
+        assert!(!o.is_full());
+
+        let d = Outbox::default();
+        assert_eq!((d.max_events, d.max_bytes), (10_000, 64 * 1024 * 1024));
     }
 
     #[test]

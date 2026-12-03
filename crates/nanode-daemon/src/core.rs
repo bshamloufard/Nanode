@@ -102,6 +102,10 @@ impl Default for Timing {
     }
 }
 
+/// Records from Pi waiting for the core. Bounded, so that Pi stalls on its
+/// output while the core does not read it (the outbox is full).
+const PI_OUTPUT_QUEUE: usize = 64;
+
 /// How long a git token is taken to be good for after it arrives. Tokens
 /// are opaque to the sandbox; they live an hour and are refreshed before
 /// they expire.
@@ -123,7 +127,7 @@ pub fn start(
     forwarder: std::net::SocketAddr,
 ) -> (mpsc::UnboundedSender<Msg>, tokio::task::JoinHandle<()>) {
     let (tx, rx) = mpsc::unbounded_channel();
-    let (pi_tx, pi_rx) = mpsc::unbounded_channel();
+    let (pi_tx, pi_rx) = mpsc::channel(PI_OUTPUT_QUEUE);
     let (local_tx, local_rx) = mpsc::unbounded_channel();
     let (internal_tx, internal_rx) = mpsc::unbounded_channel();
     let (runner, user_problem) = match users {
@@ -133,13 +137,24 @@ pub fn start(
         Resolution::Fatal(e) => (Runner::new(None), Some((NoticeLevel::Error, e))),
     };
     let fatal = matches!(user_problem, Some((NoticeLevel::Error, _)));
+    let mut timing = Timing::default();
+    if let Some(ms) = settings.test.offline_abort_ms {
+        timing.offline_abort = Duration::from_millis(ms);
+    }
+    let outbox = Outbox::with_limits(
+        settings
+            .test
+            .outbox_max_events
+            .unwrap_or(crate::outbox::MAX_EVENTS),
+        crate::outbox::MAX_BYTES,
+    );
     let mut core = Core {
         harness_version: harness::version(&settings.pi_bin),
         mark: InputMark::load(&settings.home),
         settings,
         runner,
         boot_id,
-        timing: Timing::default(),
+        timing,
         stop,
         target,
         forwarder,
@@ -150,12 +165,13 @@ pub fn start(
         link_ready: false,
         disconnected_since: Some(Instant::now()),
         offline_aborted: false,
+        full_aborted: false,
         thread_id: None,
         config: None,
         git_token: None,
         git_token_until: None,
         redactor: Redactor::default(),
-        outbox: Outbox::default(),
+        outbox,
         last_activity: Utc::now(),
         last_status: None,
         last_status_at: Instant::now(),
@@ -174,6 +190,7 @@ pub fn start(
         crashes: VecDeque::new(),
         cmd_queue: VecDeque::new(),
         in_flight: None,
+        direct: Vec::new(),
         next_cmd: 0,
         waiting: BTreeMap::new(),
         handed: Vec::new(),
@@ -316,7 +333,7 @@ struct Core {
     stop: watch::Sender<bool>,
     target: watch::Sender<Target>,
     forwarder: std::net::SocketAddr,
-    pi_tx: mpsc::UnboundedSender<(u64, Output)>,
+    pi_tx: mpsc::Sender<(u64, Output)>,
     local_tx: mpsc::UnboundedSender<socket::Incoming>,
     internal_tx: mpsc::UnboundedSender<Internal>,
 
@@ -325,6 +342,8 @@ struct Core {
     link_ready: bool,
     disconnected_since: Option<Instant>,
     offline_aborted: bool,
+    /// The run was aborted because the outbox is full (until it has room).
+    full_aborted: bool,
     thread_id: Option<Uuid>,
     config: Option<DaemonConfig>,
     git_token: Option<Secret>,
@@ -350,6 +369,8 @@ struct Core {
     crashes: VecDeque<Instant>,
     cmd_queue: VecDeque<Cmd>,
     in_flight: Option<(String, Cmd)>,
+    /// Commands written outside that order (a full outbox's abort).
+    direct: Vec<(String, Cmd)>,
     next_cmd: u64,
 
     waiting: BTreeMap<i64, Waiting>,
@@ -377,7 +398,7 @@ impl Core {
     async fn run(
         mut self,
         mut rx: mpsc::UnboundedReceiver<Msg>,
-        mut pi_rx: mpsc::UnboundedReceiver<(u64, Output)>,
+        mut pi_rx: mpsc::Receiver<(u64, Output)>,
         mut local_rx: mpsc::UnboundedReceiver<socket::Incoming>,
         mut internal_rx: mpsc::UnboundedReceiver<Internal>,
     ) {
@@ -387,21 +408,29 @@ impl Core {
             tokio::select! {
                 msg = rx.recv() => match msg {
                     Some(Msg::Stop(done)) => {
+                        // Pi's reader stops waiting on a core that is gone.
+                        pi_rx.close();
                         self.shut_down().await;
                         let _ = done.send(());
                         return;
                     }
                     Some(msg) => self.on_msg(msg),
                     None => {
+                        pi_rx.close();
                         self.shut_down().await;
                         return;
                     }
                 },
-                Some((generation, output)) = pi_rx.recv() => self.on_pi(generation, output),
+                // Pi's output is not read while the outbox is full: Pi
+                // stalls until the control plane takes events again.
+                Some((generation, output)) = pi_rx.recv(), if !self.outbox.is_full() => {
+                    self.on_pi(generation, output);
+                }
                 Some(incoming) = local_rx.recv() => self.on_local(incoming),
                 Some(internal) = internal_rx.recv() => self.on_internal(internal),
                 _ = tick.tick() => self.on_tick(),
             }
+            self.check_outbox();
             self.pump();
             self.maybe_status(false);
         }
@@ -954,14 +983,14 @@ impl Core {
         if self.in_flight.is_some() {
             return;
         }
-        let Some(pi) = &self.pi else {
+        if self.pi.is_none() {
             return;
-        };
+        }
         let cmd = match self.cmd_queue.pop_front() {
             Some(cmd) => cmd,
             None => {
                 // An agent that cannot report may not start new work.
-                if !self.pi_ready || self.offline_aborted {
+                if !self.pi_ready || self.offline_aborted || self.outbox.is_full() {
                     return;
                 }
                 let Some((_, input)) = self.waiting.pop_first() else {
@@ -970,9 +999,17 @@ impl Core {
                 Cmd::Prompt(input)
             }
         };
+        if let Some(id) = self.write_cmd(&cmd) {
+            self.in_flight = Some((id, cmd));
+        }
+    }
+
+    /// Writes a command to Pi with a new id. Returns the id.
+    fn write_cmd(&mut self, cmd: &Cmd) -> Option<String> {
+        let pi = self.pi.as_ref()?;
         self.next_cmd += 1;
         let id = format!("c{}", self.next_cmd);
-        let body = match &cmd {
+        let body = match cmd {
             Cmd::GetState => json!({"type": "get_state", "id": id}),
             Cmd::ClearQueue(_) => json!({"type": "clear_queue", "id": id}),
             Cmd::Abort => json!({"type": "abort", "id": id}),
@@ -987,7 +1024,7 @@ impl Core {
             }),
         };
         pi.send(&body);
-        self.in_flight = Some((id, cmd));
+        Some(id)
     }
 
     fn on_pi(&mut self, generation: u64, output: Output) {
@@ -1091,6 +1128,11 @@ impl Core {
 
     fn on_pi_response(&mut self, r: &Value) {
         let id = r.get("id").and_then(Value::as_str);
+        if let Some(i) = self.direct.iter().position(|(d, _)| Some(d.as_str()) == id) {
+            let (_, cmd) = self.direct.remove(i);
+            self.on_cmd_response(cmd, r);
+            return;
+        }
         let Some((expected, cmd)) = self.in_flight.take() else {
             tracing::debug!(?id, "a response with no command in flight");
             return;
@@ -1100,6 +1142,10 @@ impl Core {
             self.in_flight = Some((expected, cmd));
             return;
         }
+        self.on_cmd_response(cmd, r);
+    }
+
+    fn on_cmd_response(&mut self, cmd: Cmd, r: &Value) {
         let success = r.get("success").and_then(Value::as_bool).unwrap_or(false);
         match cmd {
             Cmd::GetState => {
@@ -1334,6 +1380,7 @@ impl Core {
             self.waiting.insert(input.seq, input);
         }
         self.cmd_queue.clear();
+        self.direct.clear();
         self.cancel_approvals();
         if self.stopping {
             return;
@@ -1846,6 +1893,37 @@ impl Core {
 
     // ---- Time ----------------------------------------------------------
 
+    /// A full outbox aborts the run at once (daemon-protocol.md, Liveness).
+    /// Until it has room, Pi's output is not read, so Pi stalls, and no new
+    /// input is prompted; the abort reaches Pi when the control plane takes
+    /// events again.
+    fn check_outbox(&mut self) {
+        if !self.outbox.is_full() {
+            self.full_aborted = false;
+            return;
+        }
+        if self.full_aborted {
+            return;
+        }
+        self.full_aborted = true;
+        let running = self.turn.is_some() || !self.pending_starts.is_empty() || self.prompt_in_flight();
+        if !running || self.pi.is_none() {
+            return;
+        }
+        tracing::warn!("the outbox is full; aborting the run");
+        if self.run_abort.is_none() {
+            self.run_abort = Some(AbortReason::Offline);
+        }
+        self.cancel_approvals();
+        // Written now, beside whatever command is in flight: its response
+        // is not read until the outbox has room.
+        for cmd in [Cmd::ClearQueue(CancelReason::Offline), Cmd::Abort] {
+            if let Some(id) = self.write_cmd(&cmd) {
+                self.direct.push((id, cmd));
+            }
+        }
+    }
+
     fn on_tick(&mut self) {
         let now = Instant::now();
         if self.restart_at.is_some_and(|at| now >= at) {
@@ -1854,19 +1932,11 @@ impl Core {
         let offline = self
             .disconnected_since
             .is_some_and(|since| now.duration_since(since) >= self.timing.offline_abort);
-        if (offline || self.outbox.is_full()) && !self.offline_aborted {
-            let running = self.turn.is_some() || !self.pending_starts.is_empty();
-            if running {
-                tracing::warn!(
-                    full = self.outbox.is_full(),
-                    "aborting the run: the control plane is out of reach"
-                );
-                self.offline_aborted = true;
-                self.abort_run(Some(AbortReason::Offline), CancelReason::Offline);
-            } else if offline {
-                // Hold new work until the control plane is back.
-                self.offline_aborted = true;
-            }
+        if offline && !self.offline_aborted {
+            tracing::warn!("the control plane is out of reach; aborting the run and holding new work");
+            // Held until the next `welcome`.
+            self.offline_aborted = true;
+            self.abort_run(Some(AbortReason::Offline), CancelReason::Offline);
         }
         let expired: Vec<usize> = self
             .requests

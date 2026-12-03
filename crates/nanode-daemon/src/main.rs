@@ -34,7 +34,8 @@ use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
 use crate::settings::{
-    DEFAULT_EXTENSION_DIR, DEFAULT_HOME, DEFAULT_PI_BIN, DEFAULT_WORKSPACE, Settings, path_setting,
+    DEFAULT_EXTENSION_DIR, DEFAULT_HOME, DEFAULT_PI_BIN, DEFAULT_WORKSPACE, Settings, TestLimits,
+    path_setting,
 };
 
 /// Prefix of the variables the daemon removes from its own environment.
@@ -67,6 +68,10 @@ struct Args {
     agent_user: Option<String>,
     #[arg(long, hide = true)]
     allow_root_agent: bool,
+    #[arg(long, hide = true)]
+    test_outbox_max_events: Option<usize>,
+    #[arg(long, hide = true)]
+    test_offline_abort_ms: Option<u64>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -120,6 +125,14 @@ fn main() -> ExitCode {
         allow_root_agent: args.allow_root_agent
             || std::env::var("NANODE_ALLOW_ROOT_AGENT").is_ok_and(|v| v == "1"),
         exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("nanoded")),
+        test: TestLimits {
+            outbox_max_events: args
+                .test_outbox_max_events
+                .or_else(|| number_setting("NANODE_TEST_OUTBOX_MAX_EVENTS")),
+            offline_abort_ms: args
+                .test_offline_abort_ms
+                .or_else(|| number_setting("NANODE_TEST_OFFLINE_ABORT_MS")),
+        },
     };
     init_tracing();
 
@@ -253,6 +266,12 @@ fn scrub_environment(boot_file: &Path, settings: &Settings) -> Option<String> {
     if settings.allow_root_agent {
         command.arg("--allow-root-agent");
     }
+    if let Some(n) = settings.test.outbox_max_events {
+        command.arg("--test-outbox-max-events").arg(n.to_string());
+    }
+    if let Some(ms) = settings.test.offline_abort_ms {
+        command.arg("--test-offline-abort-ms").arg(ms.to_string());
+    }
     let error = command.env_clear().envs(kept).exec();
     Some(error.to_string())
 }
@@ -274,6 +293,11 @@ fn close_inherited_fds() {
     for fd in fds {
         let _ = nix::unistd::close(fd);
     }
+}
+
+/// A number from the environment; `None` when unset or not a number.
+fn number_setting<T: std::str::FromStr>(name: &str) -> Option<T> {
+    std::env::var(name).ok()?.parse().ok()
 }
 
 fn is_scrubbed(name: &std::ffi::OsStr) -> bool {

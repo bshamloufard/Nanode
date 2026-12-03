@@ -46,7 +46,7 @@ impl Pi {
         runner: &Runner,
         launch: &Launch,
         generation: u64,
-        out: mpsc::UnboundedSender<(u64, Output)>,
+        out: mpsc::Sender<(u64, Output)>,
     ) -> anyhow::Result<Self> {
         let mut cmd = runner.command(&launch.program, &launch.cwd);
         cmd.args(&launch.args)
@@ -87,6 +87,10 @@ impl Pi {
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             let mut buf = Vec::new();
+            // `out` is bounded: while the core does not take records (its
+            // outbox is full), this waits and Pi stalls on its output. Once
+            // the core is gone, the rest is read and dropped.
+            let mut discard = false;
             loop {
                 buf.clear();
                 match reader.read_until(b'\n', &mut buf).await {
@@ -100,13 +104,13 @@ impl Pi {
                 if let Some(rest) = line.strip_suffix(b"\r") {
                     line = rest;
                 }
-                if line.is_empty() {
+                if line.is_empty() || discard {
                     continue;
                 }
                 match serde_json::from_slice::<Value>(line) {
                     Ok(record) => {
-                        if out.send((generation, Output::Record(record))).is_err() {
-                            break;
+                        if out.send((generation, Output::Record(record))).await.is_err() {
+                            discard = true;
                         }
                     }
                     // serde_json's message names a position, never content.
@@ -123,7 +127,7 @@ impl Pi {
                 let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
             }
             let _ = exited_tx.send(true);
-            let _ = out.send((generation, Output::Exited(how)));
+            let _ = out.send((generation, Output::Exited(how))).await;
         });
 
         Ok(Self {

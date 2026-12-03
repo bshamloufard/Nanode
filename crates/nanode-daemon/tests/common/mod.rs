@@ -286,6 +286,8 @@ struct Inner {
     boot_id: Option<Uuid>,
     acked: i64,
     auto_ack: bool,
+    /// Daemon connections are refused with 503 (the control plane is away).
+    refuse: bool,
     next_welcome: NextWelcome,
     token_n: u32,
     proxy_token: String,
@@ -339,6 +341,7 @@ impl Cp {
                 boot_id: None,
                 acked: 0,
                 auto_ack: true,
+                refuse: false,
                 next_welcome: NextWelcome::default(),
                 token_n: 0,
                 proxy_token: String::new(),
@@ -391,6 +394,39 @@ impl Cp {
 
     pub fn set_auto_ack(&self, on: bool) {
         lock(&self.inner).auto_ack = on;
+    }
+
+    /// Acknowledges every event of this boot received on the current
+    /// connection so far, as taken.
+    pub fn ack_all(&self) {
+        let mut inner = lock(&self.inner);
+        let conn = inner.connections;
+        let fresh: Vec<DaemonEvent> = inner
+            .events
+            .iter()
+            .filter(|(c, e)| *c == conn && e.n > inner.acked)
+            .map(|(_, e)| e.clone())
+            .collect();
+        let Some(n) = fresh.iter().map(|e| e.n).max() else {
+            return;
+        };
+        let mut by_n = std::collections::BTreeMap::new();
+        for e in fresh {
+            by_n.insert(e.n, e);
+        }
+        inner.taken.extend(by_n.into_values());
+        inner.acked = n;
+        if let Some(link) = &inner.link {
+            let _ = link.send(Out::Msg(Box::new(ControlToDaemon::EventAck(EventAck {
+                n,
+                seq: Some(n),
+            }))));
+        }
+    }
+
+    /// While on, daemon connections are refused with 503.
+    pub fn set_refuse(&self, on: bool) {
+        lock(&self.inner).refuse = on;
     }
 
     pub fn set_next_welcome(&self, next: NextWelcome) {
@@ -614,6 +650,9 @@ pub fn unique(events: Vec<DaemonEvent>) -> Vec<DaemonEvent> {
 }
 
 async fn upgrade(State(cp): State<Cp>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+    if lock(&cp.inner).refuse {
+        return (StatusCode::SERVICE_UNAVAILABLE, "away").into_response();
+    }
     let bearer = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
