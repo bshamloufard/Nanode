@@ -208,7 +208,12 @@ Three crashes inside five minutes stop the restarts. The daemon posts a
 
 Nanode's one extension (`extensions/`, TypeScript) is a thin layer over a
 Unix socket the daemon serves at `$NANODE_HOME/run/daemon.sock`. Logic lives
-in the daemon, in Rust; the extension declares tools and forwards.
+in the daemon, in Rust; the extension declares tools and forwards. The
+socket speaks JSON lines, one request and one answer per connection, with
+four methods in phase 1: `git.credential`, `pr.open`, `approval.request`
+and `bash.check` (the question the `tool_call` hook below asks: would this
+command push to the default branch without an approval). The daemon writes
+the socket's path to `pi-agent/nanode.json`, where the extension reads it.
 
 | Tool | Phase | Does |
 |---|---|---|
@@ -219,6 +224,11 @@ in the daemon, in Rust; the extension declares tools and forwards.
 | `browser_*` | 5 | Chrome DevTools Protocol against a visible Chromium, acting on elements by reference |
 | `screen_*` | 5 | Screenshot, mouse and keyboard: the pixel fallback |
 | `record_screen` | 5 | Records the display to H.264 MP4 and publishes it as a video artifact |
+
+If a run is aborted while a dialog of the extension is open (an approval
+being waited for), Pi does not cancel the dialog itself and the run stays
+blocked: the daemon answers every open dialog as cancelled and sends
+`approval.cancel` before it tells Pi to abort (seen on Pi 1.7.0).
 
 A `tool_call` hook in the extension recognises a `bash` command that pushes
 to the repository's default branch and, when the thread has no approved

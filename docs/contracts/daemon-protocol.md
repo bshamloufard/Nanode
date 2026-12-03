@@ -148,15 +148,17 @@ capsule records the canonical remote (`https://github.com/<owner>/<repo>.git`):
     insteadOf = git@github.com:
     insteadOf = ssh://git@github.com/
 [credential "https://cp.example/v1/git/github/"]
-    helper = "/opt/nanode/bin/nanoded git-credential"
+    helper = "/opt/nanode/bin/nanoded git-credential --socket /var/lib/nanode/run/daemon.sock"
 ```
 
 The URL is `config.git_proxy_url` from `welcome`. The credential helper asks
 the running daemon over its local socket (`$NANODE_HOME/run/daemon.sock`,
 method `git.credential`), which answers `username` `x-nanode`, `password`
 the current git token and `expires_at`, and answers nothing for any other
-host. The git token is therefore readable by processes in the sandbox; it
-reaches only the git proxy, which enforces the rules above.
+host. The helper is given the socket's path on its command line, because
+git runs it with none of the daemon's settings. The git token is therefore
+readable by processes in the sandbox; it reaches only the git proxy, which
+enforces the rules above.
 
 `pr.open` is carried out by the control plane with its own GitHub
 credentials. Opening a pull request against the default branch needs no
