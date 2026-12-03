@@ -56,6 +56,8 @@ jobs:
         run: cd harness && npm ci --ignore-scripts --no-audit --no-fund
       - name: Type-check the extension
         run: scripts/check-extension.sh
+      - name: Test the scripts
+        run: scripts/test-scripts.sh
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy

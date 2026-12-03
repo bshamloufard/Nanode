@@ -252,7 +252,8 @@ daemon, the file and every program belong to the user running the provider.
   either (an SSH server on 22222, say); and it closes the agent's own
   connections to those ports, not another route to the same services
   that the provider may offer from outside the machine. The daemon reads
-  its rules again while it runs and stops the agent when they are gone.
+  its rules again every 30 seconds while it runs; when they are gone and
+  cannot be put back it stops the agent and its terminals.
 - **The image decides the isolation class** on vendors where that is how it
   works. The adapter checks at startup that the configured template yields
   the isolation it reports, and refuses to start otherwise.
