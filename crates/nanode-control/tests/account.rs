@@ -23,7 +23,7 @@ use nanode_control::store::{FoundInstallation, FoundLink, FoundRepo};
 use nanode_control::tokens::{Claims, TokenKind};
 use nanode_proto::Empty;
 use nanode_proto::Secret;
-use nanode_proto::client::{ClientOp, Ping, ServerMsg, close};
+use nanode_proto::client::{Auth, ClientOp, Ping, ServerMsg, close};
 use nanode_proto::daemon::{ControlToDaemon, DaemonCall, DaemonRequest, DaemonToControl};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -1055,6 +1055,84 @@ async fn a_link_being_written_cannot_land_after_the_last_step() {
     linking.commit().await.unwrap();
     assert!(last.await.unwrap().unwrap());
     assert_eq!(rows_of(&app, user).await, vec![], "the link did not outlive it");
+}
+
+/// A3: the request's sockets are closed, and the rest of the deletion
+/// starts, also when the caller hangs up before the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sockets_are_closed_when_the_caller_hangs_up_before_the_answer() {
+    let db = need_db!();
+    let app = start(db, None, |_| {}).await;
+    let (user, token) = app.user();
+    let thread = app.thread(&token).await;
+    let mut socket = ClientConn::open(&app, &token).await;
+    // The request's step waits for the thread's row.
+    let mut holding = app.db.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM threads WHERE id = $1 FOR UPDATE")
+        .bind(thread)
+        .execute(&mut *holding)
+        .await
+        .unwrap();
+    let hung_up = app
+        .http
+        .delete(app.url("/v1/me"))
+        .bearer_auth(&token)
+        .timeout(Duration::from_millis(300))
+        .send()
+        .await;
+    assert!(hung_up.is_err(), "answered while the row was held");
+    // Give the server time to see the connection go.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    holding.rollback().await.unwrap();
+
+    assert_eq!(socket.closed().await, close::ACCOUNT_DELETING);
+    // The rest went on without a tick.
+    wait_done(&app, user).await;
+    assert!(app.core.store.thread(thread).await.unwrap().is_none());
+}
+
+/// A3: a socket's `auth` op is refused with 4403 while the account is
+/// being deleted, and with a token a finished deletion refuses.
+#[tokio::test]
+async fn the_auth_op_is_refused_while_the_account_is_being_deleted() {
+    let db = need_db!();
+    let app = start(db, None, |_| {}).await;
+    let (user, token) = app.user();
+    let mut socket = ClientConn::open(&app, &token).await;
+    // A socket the request's closing missed.
+    deletion_requested(&app, user, 0).await;
+    socket
+        .send(&ClientOp::Auth(Auth {
+            token: Secret::new(app.jwks.token(user)),
+        }))
+        .await;
+    assert_eq!(socket.closed().await, close::ACCOUNT_DELETING);
+
+    // Completed: a token issued before then is refused, one issued after
+    // is not.
+    sqlx::query("UPDATE account_deletions SET completed_at = now() WHERE user_id = $1")
+        .bind(user)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    let fresh = app.jwks.token_issued(user, Utc::now().timestamp() + 2, 3600);
+    let mut socket = ClientConn::open(&app, &fresh).await;
+    let old = app.jwks.token_issued(user, Utc::now().timestamp() - 60, 3600);
+    socket
+        .send(&ClientOp::Auth(Auth {
+            token: Secret::new(fresh.clone()),
+        }))
+        .await;
+    let ok = socket
+        .until(|m| matches!(m, ServerMsg::AuthOk(_)).then_some(()))
+        .await;
+    assert_eq!(ok, ());
+    socket
+        .send(&ClientOp::Auth(Auth {
+            token: Secret::new(old),
+        }))
+        .await;
+    assert_eq!(socket.closed().await, close::ACCOUNT_DELETING);
 }
 
 // ---- The request limit ---------------------------------------------------------

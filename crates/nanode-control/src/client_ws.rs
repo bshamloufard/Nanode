@@ -358,6 +358,13 @@ impl Conn {
             ClientOp::TermDetach(d) => core.terminals.detach(self.sink.id, d.channel),
             ClientOp::Auth(a) => match core.verifier.verify(a.token.expose()).await {
                 Ok(user) if user.user_id == self.user_id => {
+                    // A socket the deletion's closing missed, or a token
+                    // a finished deletion refuses.
+                    match core.store.account_deletion(user.user_id).await {
+                        Ok(d) if d.refuses(user.issued_at) => return Err(close::ACCOUNT_DELETING),
+                        Ok(_) => {}
+                        Err(_) => return Err(1011),
+                    }
                     self.expires_at = user.expires_at;
                     self.sink.send(&ServerMsg::AuthOk(AuthOk {
                         user_id: user.user_id,

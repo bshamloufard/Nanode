@@ -59,25 +59,20 @@ pub async fn delete_me(State(core): State<Core>, Deleter(auth): Deleter) -> ApiR
             "Sign in again, then delete the account within 5 minutes.",
         ));
     }
-    let user = auth.user_id;
-    start(&core, user).await?;
-    tracing::info!(user_id = %user, "account deletion requested");
-    for sink in core.hub.user_sockets(user) {
-        sink.close(close::ACCOUNT_DELETING);
-    }
-    core.forget_user(user);
-    carry_soon(&core, user);
+    start(&core, auth.user_id).await?;
     Ok(StatusCode::ACCEPTED)
 }
 
 /// The request's step, in one transaction (`Store::start_account_deletion`),
 /// holding the locks of the user's threads so their events go out in
-/// order. Its own task, so a caller that goes away cannot leave it half
-/// published. Each thread moved deletes itself in the background.
+/// order, then what follows it at once: the user's sockets closed, what
+/// this process remembers of them forgotten, each moved thread's deletion
+/// and the account's pass started. All of it in its own task, so a caller
+/// that hangs up, or the API's timeout, cannot cut it off after the commit.
 async fn start(core: &Core, user: Uuid) -> StoreResult<()> {
     let threads = core.store.user_thread_ids(user).await?;
     let c = core.clone();
-    let moved = tokio::spawn(async move {
+    tokio::spawn(async move {
         // In id order, so two of these cannot wait on each other.
         let mut held = Vec::with_capacity(threads.len());
         for &id in &threads {
@@ -89,14 +84,19 @@ async fn start(core: &Core, user: Uuid) -> StoreResult<()> {
             c.publish(*thread_id, committed);
         }
         drop(held);
-        StoreResult::Ok(moved)
+        tracing::info!(user_id = %user, "account deletion requested");
+        for sink in c.hub.user_sockets(user) {
+            sink.close(close::ACCOUNT_DELETING);
+        }
+        c.forget_user(user);
+        for (thread_id, _) in moved {
+            c.delete_soon(thread_id);
+        }
+        carry_soon(&c, user);
+        StoreResult::Ok(())
     })
     .await
-    .map_err(|e| crate::store::StoreError::Corrupt(format!("account deletion task: {e}")))??;
-    for (thread_id, _) in moved {
-        core.delete_soon(thread_id);
-    }
-    Ok(())
+    .map_err(|e| crate::store::StoreError::Corrupt(format!("account deletion task: {e}")))?
 }
 
 /// Carry the deletion on in the background now, whether or not its last
