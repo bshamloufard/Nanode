@@ -35,8 +35,21 @@ pub const TOKEN_FD: i32 = 3;
 /// - a first `PROMPT_COMMAND` hook: `p;<id>;<nonce>;<status>`, the id and
 ///   nonce empty for a command the daemon did not send. The nonce is a
 ///   value the daemon made for that one command;
-/// - `r` at the start of `PS1`, printed once the line editor reads keys.
+/// - `r` at the start of `PS1`, printed once the line editor reads keys;
+/// - a second key binding (`C-x C-p`), which the daemon sends when a
+///   command of its own has printed no end mark and the shell waits in the
+///   line editor: `u;<id>;<nonce>` when the shell has read a line since the
+///   command (it is at a new prompt, not in the command's `read -e`). It
+///   ends a command that replaced the shell's prompt settings, its status
+///   unknown.
 ///
+/// The bound function puts the `PROMPT_COMMAND` hooks back before each of
+/// the daemon's commands if something replaced them, and the hooks put
+/// `PS0` and `PS1` back. Bash holds on to `PS0` and `PS1` while the line
+/// editor runs, so the bound function must not change them: when `PS0`
+/// lacks its mark, it runs an empty line instead of the command, so that
+/// the hooks put it back, and prints `w;<id>`, and the daemon sends the
+/// command again.
 /// Each mark is `ESC ] 6973 ; <terminal value> ; … BEL`, which a terminal
 /// does not show. `BASH_ENV` (the desktop's `DISPLAY`) is read before each
 /// of the daemon's commands, since an interactive shell does not read it.
@@ -47,8 +60,18 @@ if [[ -r ~/.bashrc ]]; then . ~/.bashrc; fi
 if [[ -z ${PS1-} || $PS1 == '\s-\v\$ ' ]]; then PS1='\w\$ '; fi
 __nanode_id=
 __nanode_n=
+__nanode_l=0
 __nanode_r="\[\e]6973;${__nanode_t};r\a\]"
 __nanode_s="\e]6973;${__nanode_t};s\a"
+__nanode_hooks() {
+  if [[ ${PROMPT_COMMAND@a} == *a* ]]; then
+    [[ ${PROMPT_COMMAND[0]-} == __nanode_status ]] || PROMPT_COMMAND=(__nanode_status "${PROMPT_COMMAND[@]}")
+    [[ ${PROMPT_COMMAND[*]: -1} == __nanode_marks ]] || PROMPT_COMMAND+=(__nanode_marks)
+  else
+    [[ ${PROMPT_COMMAND-} == __nanode_status$'\n'* ]] || PROMPT_COMMAND=__nanode_status$'\n'${PROMPT_COMMAND-}
+    [[ $PROMPT_COMMAND == *$'\n'__nanode_marks ]] || PROMPT_COMMAND+=$'\n'__nanode_marks
+  fi
+} 2>/dev/null
 __nanode_check() {
   local err
   if ! err=$(BASH_ENV= exec -a bash "$BASH" --norc --noprofile -O extglob -n 2>&1 <<<"$1"); then
@@ -65,8 +88,16 @@ __nanode_take() {
   IFS=' ' read -r -d $'\x1e' id n hex || return
   printf -v cmd '%b' "$hex"
   if [[ -n $READLINE_LINE ]]; then history -s -- "$READLINE_LINE"; fi
+  __nanode_hooks
+  if [[ ${PS0-} != *"$__nanode_s" ]]; then
+    READLINE_LINE=
+    READLINE_POINT=0
+    printf '\e]6973;%s;w;%s\a' "$__nanode_t" "$id"
+    return
+  fi
   __nanode_id=$id
   __nanode_n=$n
+  __nanode_l=${BASH_LINENO[-1]}
   if [[ -n ${BASH_ENV-} && -r $BASH_ENV ]]; then unset DISPLAY; . "$BASH_ENV"; fi
   if err=$(__nanode_check "$cmd"); then
     READLINE_LINE=$cmd
@@ -80,6 +111,12 @@ __nanode_take() {
   fi
   READLINE_POINT=${#READLINE_LINE}
 }
+__nanode_probe() {
+  if [[ -n $__nanode_id ]] && (( ${BASH_LINENO[-1]} > __nanode_l )); then
+    printf '\e]6973;%s;u;%s;%s\a' "$__nanode_t" "$__nanode_id" "$__nanode_n"
+    __nanode_id= __nanode_n=
+  fi
+}
 __nanode_status() {
   local s=$?
   printf '\e]6973;%s;p;%s;%s;%s\a' "$__nanode_t" "$__nanode_id" "$__nanode_n" "$s"
@@ -88,20 +125,21 @@ __nanode_status() {
 }
 __nanode_marks() {
   local s=$?
-  [[ $PS1 == "$__nanode_r"* ]] || PS1=$__nanode_r$PS1
-  [[ $PS0 == *"$__nanode_s" ]] || PS0+=$__nanode_s
+  [[ ${PS1-} == "$__nanode_r"* ]] || PS1=$__nanode_r${PS1-}
+  [[ ${PS0-} == *"$__nanode_s" ]] || PS0+=$__nanode_s
   return $s
-}
+} 2>/dev/null
 for __nanode_m in emacs vi-insert vi-command; do
   bind -m "$__nanode_m" -x '"\C-x\C-n": __nanode_take'
+  bind -m "$__nanode_m" -x '"\C-x\C-p": __nanode_probe'
 done
 unset __nanode_m
-if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a'* ]]; then
-  PROMPT_COMMAND=(__nanode_status "${PROMPT_COMMAND[@]}" __nanode_marks)
-else
-  PROMPT_COMMAND=$'__nanode_status\n'"${PROMPT_COMMAND:+$PROMPT_COMMAND$'\n'}__nanode_marks"
-fi
+__nanode_hooks
+__nanode_marks
 "#;
+
+/// The keys that ask the `agent` shell whether it is at a new prompt.
+pub const PROBE: &[u8] = b"\x18\x10";
 
 /// The keys that hand the `agent` shell command `id`, whose end mark
 /// will carry `nonce`.

@@ -318,9 +318,21 @@ async fn the_terminals_value_is_in_no_environment_and_a_forged_end_is_output() {
         !String::from_utf8_lossy(&environ).contains(&token),
         "the shell's environment holds the terminal's value"
     );
+    // The descriptor it came on is closed. Bash opens others for a moment
+    // (the lowest free number is that one): found free once, it was closed.
+    let fd = format!("/proc/{}/fd/{}", term.pid, shell::TOKEN_FD);
+    let mut free = false;
+    for _ in 0..50 {
+        if !Path::new(&fd).exists() {
+            free = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(
-        !Path::new(&format!("/proc/{}/fd/{}", term.pid, shell::TOKEN_FD)).exists(),
-        "the descriptor it came on is closed"
+        free,
+        "the descriptor it came on is open: {:?}",
+        std::fs::read_link(&fd)
     );
     let r = run(
         &terms,
@@ -386,5 +398,46 @@ async fn an_empty_command_or_a_comment_exits_0() {
         let r = run(&terms, command, None).await;
         assert_eq!((r.exit_code, r.output.as_str()), (0, ""), "{command:?}: {r:?}");
     }
+    terms.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_that_replaces_the_prompt_settings_still_ends_and_the_next_has_its_status() {
+    let Some((_dir, terms)) =
+        agent_terminals("a_command_that_replaces_the_prompt_settings_still_ends_and_the_next_has_its_status")
+    else {
+        return;
+    };
+    for replace in [
+        // The prompt hook replaced, as many tools and dotfiles do.
+        "PROMPT_COMMAND='history -a'",
+        "PROMPT_COMMAND=(true)",
+        // The hook and PS0: the next command is sent twice.
+        "PROMPT_COMMAND=; PS0=",
+        // The hook, PS0 and PS1 all gone.
+        "unset PROMPT_COMMAND; PS0=; PS1='$ '",
+    ] {
+        // Without a timeout: before, the command never ended.
+        let r = run(&terms, &format!("{replace}; echo replaced; false"), None).await;
+        assert_eq!(r.exit_code, 0, "{replace:?}: {r:?}");
+        assert!(!r.timed_out && !r.state_lost, "{replace:?}: {r:?}");
+        assert!(
+            r.output.starts_with("replaced\n") && r.output.contains("exit status is unknown"),
+            "{replace:?}: {r:?}"
+        );
+        // The next command finds its marks back.
+        let r = run(&terms, "echo next; (exit 4)", None).await;
+        assert_eq!(
+            (r.exit_code, r.output.as_str()),
+            (4, "next\n"),
+            "after {replace:?}"
+        );
+    }
+    // A command that reads a line with the line editor is still running:
+    // it is not taken for the prompt.
+    let started = std::time::Instant::now();
+    let r = run(&terms, "read -e -t 2 x; echo waited", None).await;
+    assert!(started.elapsed() >= Duration::from_secs(2), "{r:?}");
+    assert_eq!((r.exit_code, r.output.trim_start()), (0, "waited\n"), "{r:?}");
     terms.shutdown().await;
 }

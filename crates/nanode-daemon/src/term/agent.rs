@@ -30,6 +30,12 @@ const ACK_WAIT: Duration = Duration::from_secs(5);
 /// that, how long before the shell is given up.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(2);
 
+/// While a command runs, how often the shell is looked at; and how many
+/// looks in a row must find it in its line editor before it is asked
+/// whether it is at a new prompt.
+const PROBE_TICK: Duration = Duration::from_millis(250);
+const PROBE_AFTER: u32 = 2;
+
 /// A prompt without the line editor's mark (a `PS1` the user's own
 /// configuration rebuilt) counts as ready after this long.
 const PROMPT_SETTLE: Duration = Duration::from_millis(300);
@@ -72,6 +78,8 @@ struct Capture {
     /// must carry.
     nonce: String,
     acked: bool,
+    /// The shell asked for the command again.
+    again: bool,
     syntax: Option<String>,
     started: bool,
     status: Option<i32>,
@@ -93,7 +101,22 @@ impl Capture {
         self.tail.push(&s);
         let _ = self.deltas.send(s);
     }
+
+    /// The shell is back at its prompt without the command's end mark.
+    fn end_unknown(&mut self) {
+        let rest = self.utf8.finish();
+        self.emit(rest);
+        if !self.tail.ends_with_newline() {
+            self.emit("\n".to_owned());
+        }
+        self.emit(UNKNOWN_STATUS.to_owned());
+        self.status = Some(0);
+    }
 }
+
+/// The line a command that replaced the shell's prompt settings ends with.
+pub const UNKNOWN_STATUS: &str = "[nanode: the exit status is unknown: the command replaced the shell's \
+                                  prompt settings (PROMPT_COMMAND, PS0 or PS1); reported as 0]\n";
 
 impl Shell {
     pub fn new() -> Self {
@@ -263,6 +286,36 @@ fn apply(st: &mut St, piece: Piece) {
             if st.phase != Phase::Gone {
                 st.phase = Phase::Ready;
             }
+            // A prompt after the command started and before its end mark:
+            // the command replaced the hook that prints the end mark.
+            if let Some(c) = st.capture.as_mut()
+                && c.acked
+                && c.started
+                && c.status.is_none()
+            {
+                c.end_unknown();
+            }
+        }
+        Piece::Mark(Mark::Again { id }) => {
+            if let Some(c) = st.capture.as_mut()
+                && c.id == id
+                && !c.acked
+            {
+                c.again = true;
+            }
+        }
+        Piece::Mark(Mark::Unknown { id, nonce }) => {
+            if let Some(c) = st.capture.as_mut()
+                && c.acked
+                && c.id == id
+                && c.nonce == nonce
+                && c.status.is_none()
+            {
+                c.end_unknown();
+                if st.phase != Phase::Gone {
+                    st.phase = Phase::Ready;
+                }
+            }
         }
     }
 }
@@ -329,34 +382,7 @@ impl Terminals {
             return Err(ErrorInfo::new("internal", "the agent terminal has no marks"));
         };
 
-        // The prompt: a new shell gets time to start; a busy one, the
-        // busy wait.
-        let started_at = Instant::now();
-        let busy_wait = self.inner.busy_wait;
-        let mut check = |st: &mut St| match st.phase {
-            Phase::Ready => Some(Ok(())),
-            Phase::Prompt(at) if at.elapsed() >= PROMPT_SETTLE => Some(Ok(())),
-            Phase::Gone => Some(Err(ErrorInfo::new(
-                "internal",
-                "the agent's shell exited before it could run the command",
-            ))),
-            Phase::Starting if started_at.elapsed() >= START_WAIT => {
-                Some(Err(ErrorInfo::new("internal", "the agent's shell did not start")))
-            }
-            Phase::Busy | Phase::Prompt(_) if started_at.elapsed() >= busy_wait => Some(Err(busy())),
-            _ => None,
-        };
-        // Looked at again on a timer too: a busy shell may print nothing.
-        let ready = loop {
-            let tick = Some(Instant::now() + Duration::from_millis(100));
-            if let Some(r) = shell.wait(tick, &mut cancel, &mut check).await {
-                break r;
-            }
-            if *cancel.borrow() {
-                return Err(cancelled());
-            }
-        };
-        ready?;
+        self.wait_ready(&shell, &mut cancel).await?;
 
         let nonce = hex::encode(rand::random::<[u8; 8]>());
         let id = {
@@ -367,6 +393,7 @@ impl Terminals {
                 id,
                 nonce: nonce.clone(),
                 acked: false,
+                again: false,
                 syntax: None,
                 started: false,
                 status: None,
@@ -376,36 +403,78 @@ impl Terminals {
             });
             id
         };
-        let _ = term.write(super::shell::payload(id, &nonce, &params.command));
-        let acked = shell
-            .wait(Some(Instant::now() + ACK_WAIT), &mut cancel, |st| {
-                match (st.phase, st.capture.as_ref()) {
-                    (_, Some(c)) if c.acked => Some(true),
-                    (Phase::Gone, _) => Some(false),
-                    _ => None,
+        let mut again = false;
+        loop {
+            let _ = term.write(super::shell::payload(id, &nonce, &params.command));
+            let acked = shell
+                .wait(Some(Instant::now() + ACK_WAIT), &mut cancel, |st| {
+                    match (st.phase, st.capture.as_mut()) {
+                        (_, Some(c)) if c.acked => Some(Ok(())),
+                        (_, Some(c)) if c.again => {
+                            c.again = false;
+                            Some(Err(true))
+                        }
+                        (Phase::Gone, _) => Some(Err(false)),
+                        _ => None,
+                    }
+                })
+                .await;
+            match acked {
+                Some(Ok(())) => break,
+                // The shell ran an empty line, so that its prompt hook puts
+                // PS0 back, and asks for the command again: once.
+                Some(Err(true)) if !again => {
+                    again = true;
+                    if let Err(e) = self.wait_ready(&shell, &mut cancel).await {
+                        shell.lock().capture = None;
+                        return Err(e);
+                    }
                 }
-            })
-            .await;
-        if acked != Some(true) {
-            shell.lock().capture = None;
-            if *cancel.borrow() {
-                return Err(cancelled());
+                _ => {
+                    shell.lock().capture = None;
+                    if *cancel.borrow() {
+                        return Err(cancelled());
+                    }
+                    return Err(ErrorInfo::new(
+                        "internal",
+                        "the agent's shell did not take the command",
+                    ));
+                }
             }
-            return Err(ErrorInfo::new(
-                "internal",
-                "the agent's shell did not take the command",
-            ));
         }
 
         let deadline = timeout.map(|t| Instant::now() + t);
-        let ended = shell
-            .wait(deadline, &mut cancel, |st| {
-                if let Some(status) = st.capture.as_ref().and_then(|c| c.status) {
-                    return Some(Ok(status));
+        let mut idle = 0;
+        let ended = loop {
+            // Looked at again on a timer too: a command that replaced the
+            // prompt settings ends with no mark at all.
+            let tick = Instant::now() + PROBE_TICK;
+            let until = deadline.map_or(tick, |d| d.min(tick));
+            let got = shell
+                .wait(Some(until), &mut cancel, |st| {
+                    if let Some(status) = st.capture.as_ref().and_then(|c| c.status) {
+                        return Some(Ok(status));
+                    }
+                    st.exit.map(Err)
+                })
+                .await;
+            if got.is_some() || *cancel.borrow() || deadline.is_some_and(|d| Instant::now() >= d) {
+                break got;
+            }
+            // The command started, its end mark has not come, and the shell
+            // waits in its line editor: ask it, once each time it is found
+            // so, whether it is at a new prompt. The answer comes after
+            // anything the shell printed before, its end mark among them.
+            let started = shell.lock().capture.as_ref().is_some_and(|c| c.started);
+            if started && super::procs::in_line_editor(term.pid) {
+                idle += 1;
+                if idle == PROBE_AFTER {
+                    let _ = term.write(super::shell::PROBE.to_vec());
                 }
-                st.exit.map(Err)
-            })
-            .await;
+            } else {
+                idle = 0;
+            }
+        };
         let (exit_code, timed_out) = match ended {
             Some(Ok(status)) => (status, false),
             Some(Err(shell_exit)) => {
@@ -445,6 +514,36 @@ impl Terminals {
             timed_out,
             state_lost,
         })
+    }
+
+    /// Waits for the shell's prompt: a new shell gets time to start; a busy
+    /// one, the busy wait.
+    async fn wait_ready(&self, shell: &Shell, cancel: &mut watch::Receiver<bool>) -> Result<(), ErrorInfo> {
+        let started_at = Instant::now();
+        let busy_wait = self.inner.busy_wait;
+        let mut check = |st: &mut St| match st.phase {
+            Phase::Ready => Some(Ok(())),
+            Phase::Prompt(at) if at.elapsed() >= PROMPT_SETTLE => Some(Ok(())),
+            Phase::Gone => Some(Err(ErrorInfo::new(
+                "internal",
+                "the agent's shell exited before it could run the command",
+            ))),
+            Phase::Starting if started_at.elapsed() >= START_WAIT => {
+                Some(Err(ErrorInfo::new("internal", "the agent's shell did not start")))
+            }
+            Phase::Busy | Phase::Prompt(_) if started_at.elapsed() >= busy_wait => Some(Err(busy())),
+            _ => None,
+        };
+        // Looked at again on a timer too: a busy shell may print nothing.
+        loop {
+            let tick = Some(Instant::now() + Duration::from_millis(100));
+            if let Some(r) = shell.wait(tick, cancel, &mut check).await {
+                return r;
+            }
+            if *cancel.borrow() {
+                return Err(cancelled());
+            }
+        }
     }
 
     /// Stops the running command as Ctrl-C would, then kills what is left
@@ -565,6 +664,7 @@ mod tests {
             id: 3,
             nonce: "n3".to_owned(),
             acked: false,
+            again: false,
             syntax: None,
             started: false,
             status: None,
@@ -654,5 +754,48 @@ mod tests {
             got.push_str(&d);
         }
         assert_eq!(got, "one\ntwo\n");
+    }
+
+    #[test]
+    fn a_prompt_without_the_end_mark_ends_the_command_with_its_status_unknown() {
+        // The prompt's own mark, after the command started.
+        let (shell, _rx) = shell_with_capture();
+        shell.feed(&mark(&shell, "a;3"));
+        // The line editor's redraw before the command starts is not it.
+        shell.feed(&mark(&shell, "r"));
+        assert_eq!(shell.lock().capture.as_ref().and_then(|c| c.status), None);
+        shell.feed(&mark(&shell, "s"));
+        shell.feed(b"out");
+        shell.feed(&mark(&shell, "r"));
+        let st = shell.lock();
+        let c = st.capture.as_ref().expect("capture");
+        assert_eq!(c.status, Some(0));
+        assert_eq!(c.tail.clone_text(), format!("out\n{UNKNOWN_STATUS}"));
+        drop(st);
+
+        // The answer to the daemon's question, with the command's value
+        // only.
+        let (shell, _rx) = shell_with_capture();
+        shell.feed(&mark(&shell, "a;3"));
+        shell.feed(&mark(&shell, "s"));
+        shell.feed(b"out\r\n");
+        shell.feed(&mark(&shell, "u;3;n4"));
+        shell.feed(&mark(&shell, "u;2;n3"));
+        assert_eq!(shell.lock().capture.as_ref().and_then(|c| c.status), None);
+        shell.feed(&mark(&shell, "u;3;n3"));
+        let st = shell.lock();
+        let c = st.capture.as_ref().expect("capture");
+        assert_eq!(c.status, Some(0));
+        assert_eq!(c.tail.clone_text(), format!("out\n{UNKNOWN_STATUS}"));
+        assert_eq!(st.phase, Phase::Ready);
+    }
+
+    #[test]
+    fn the_shell_asks_again_only_for_a_command_it_did_not_take() {
+        let (shell, _rx) = shell_with_capture();
+        shell.feed(&mark(&shell, "w;2"));
+        assert!(!shell.lock().capture.as_ref().expect("capture").again);
+        shell.feed(&mark(&shell, "w;3"));
+        assert!(shell.lock().capture.as_ref().expect("capture").again);
     }
 }

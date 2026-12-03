@@ -38,6 +38,12 @@ pub enum Mark {
     },
     /// The prompt is on the screen and the line editor reads keys.
     Ready,
+    /// The shell did not take command `id`, and asks for it again once its
+    /// next prompt is drawn.
+    Again { id: u64 },
+    /// The daemon asked, and the shell is at a new prompt since command
+    /// `id` (with its value): that command ended without its end mark.
+    Unknown { id: u64, nonce: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,7 +196,7 @@ impl Parser {
 }
 
 /// `a;<id>[;<syntax>]`, `s`, `p;<id or empty>;<nonce or empty>;<status>`,
-/// `r`.
+/// `r`, `u;<id>;<nonce>`, `w;<id>`.
 fn parse_mark(rest: &str) -> Option<Mark> {
     let (kind, rest) = rest.split_once(';').unwrap_or((rest, ""));
     match kind {
@@ -214,6 +220,16 @@ fn parse_mark(rest: &str) -> Option<Mark> {
             Some(Mark::Prompt { id, nonce, status })
         }
         "r" => Some(Mark::Ready),
+        "w" => Some(Mark::Again {
+            id: rest.parse().ok()?,
+        }),
+        "u" => {
+            let (id, nonce) = rest.split_once(';')?;
+            Some(Mark::Unknown {
+                id: id.parse().ok()?,
+                nonce: nonce.to_owned(),
+            })
+        }
         _ => None,
     }
 }
@@ -307,6 +323,17 @@ impl Tail {
             from += 1;
         }
         self.text.drain(..from);
+    }
+
+    /// The kept text, for a test.
+    #[cfg(test)]
+    pub fn clone_text(&self) -> String {
+        self.text.clone()
+    }
+
+    /// Whether the text is empty or ends a line.
+    pub fn ends_with_newline(&self) -> bool {
+        self.text.is_empty() || self.text.ends_with('\n')
     }
 
     /// The kept text and whether anything was cut from its front.
@@ -446,6 +473,17 @@ mod tests {
                 "{cut:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_unknown_end_carries_the_id_and_the_value() {
+        assert_eq!(
+            parse("T", &[b"\x1b]6973;T;u;5;ab12\x07\x1b]6973;T;u;;\x07"]),
+            vec![Piece::Mark(Mark::Unknown {
+                id: 5,
+                nonce: "ab12".to_owned()
+            })]
+        );
     }
 
     #[test]

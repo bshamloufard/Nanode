@@ -279,6 +279,28 @@ pub fn signal_foreground(shell: i32, signal: Signal) -> Option<i32> {
     Some(group)
 }
 
+/// The number of `pselect6`, in which bash's line editor waits for keys.
+#[cfg(target_arch = "x86_64")]
+const PSELECT6: Option<&str> = Some("270");
+#[cfg(target_arch = "aarch64")]
+const PSELECT6: Option<&str> = Some("72");
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+const PSELECT6: Option<&str> = None;
+
+/// Whether `shell` waits in its line editor: no job of its own in the
+/// foreground and blocked where the line editor waits (`read` and
+/// `select` wait elsewhere; a child, in `wait4`).
+pub fn in_line_editor(shell: i32) -> bool {
+    let Some(pselect) = PSELECT6 else {
+        return false;
+    };
+    if stat(shell).is_none_or(|p| p.tpgid != shell) {
+        return false;
+    }
+    std::fs::read_to_string(format!("/proc/{shell}/syscall"))
+        .is_ok_and(|s| s.split_whitespace().next() == Some(pselect))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
