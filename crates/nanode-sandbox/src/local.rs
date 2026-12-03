@@ -99,6 +99,9 @@ pub const DAEMON_LOCK_FILE: &str = "run/nanoded.lock";
 
 /// How long an operation waits for processes to stop, die or appear.
 const SETTLE_DEADLINE: Duration = Duration::from_secs(20);
+/// How long one stop signal is given before the group is let run and
+/// stopped again.
+const STOP_ATTEMPT: Duration = Duration::from_millis(500);
 
 /// How long `create` waits for a concurrent `create` of the same key.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -623,8 +626,7 @@ impl SandboxProvider for LocalProvider {
         }
         // Repeated on a paused machine too, to catch a process that joined
         // the group after the first signal.
-        signal_group(pgid, Signal::SIGSTOP)?;
-        if !wait_until(SETTLE_DEADLINE, || group_stopped(pgid)).await {
+        if !stop_group(pgid).await? {
             tracing::warn!(machine = %machine.name(), pgid, "processes did not all stop in time");
             return Err(ProviderError::transient());
         }
@@ -1108,6 +1110,28 @@ fn signal_group(pgid: i32, signal: Signal) -> Result<(), ProviderError> {
     match killpg(Pid::from_raw(pgid), signal) {
         Ok(()) | Err(Errno::ESRCH) => Ok(()),
         Err(errno) => Err(ProviderError::fatal(format!("signalling the machine: {errno}"))),
+    }
+}
+
+/// Stops every process of the group and waits until all are stopped.
+///
+/// One signal is not always enough. A process that has just made a child
+/// with `vfork` waits for the child to start its program, and cannot be
+/// stopped while it waits; if the signal stops the child first, the parent
+/// waits for ever and never shows as stopped. So when the group has not
+/// settled after a moment it is let run for an instant and stopped again.
+async fn stop_group(pgid: i32) -> Result<bool, ProviderError> {
+    let until = Instant::now() + SETTLE_DEADLINE;
+    loop {
+        signal_group(pgid, Signal::SIGSTOP)?;
+        if wait_until(STOP_ATTEMPT, || group_stopped(pgid)).await {
+            return Ok(true);
+        }
+        if Instant::now() >= until {
+            return Ok(false);
+        }
+        signal_group(pgid, Signal::SIGCONT)?;
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 
