@@ -135,9 +135,8 @@ None hides a test that fails today.
    guarantee 12).
 7. A crash between two storage calls can leave one unreferenced object
    behind. The sweep removes it later.
-8. Of the phase 1 report's gaps, 1, 2, 6 and 7 are closed. Still open: 3
-   (the account usage endpoint, phase 4), 4 (the control plane does not
-   refuse a sandbox size its provider lacks) and 5 (the local provider's
+8. Of the phase 1 report's gaps, 1, 2, 4, 6 and 7 are closed. Still open:
+   3 (the account usage endpoint, phase 4) and 5 (the local provider's
    path length).
 
 ## What a real account must confirm
