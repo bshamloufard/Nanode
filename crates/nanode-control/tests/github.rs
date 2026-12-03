@@ -313,6 +313,7 @@ impl Gh {
                     branch: branch.to_owned(),
                     head_sha: sha.map(str::to_owned),
                 }],
+                chrono::Utc::now(),
             )
             .await
             .unwrap();
@@ -1047,6 +1048,7 @@ async fn installations_and_repositories_removed_on_github_are_unlinked() {
                 branch: "nanode/b".to_owned(),
                 head_sha: Some("2222222222222222222222222222222222222222".to_owned()),
             }],
+            chrono::Utc::now(),
         )
         .await
         .unwrap();
@@ -1126,11 +1128,11 @@ async fn a_watch_holds_the_repository_name_as_github_spells_it() {
     // Pushes and a pull request naming the repository in other cases make
     // one watch, under GitHub's spelling.
     store
-        .record_pushed_branches(thread, "ACME/Web", &push(Some(one)))
+        .record_pushed_branches(thread, "ACME/Web", &push(Some(one)), chrono::Utc::now())
         .await
         .unwrap();
     store
-        .record_pushed_branches(thread, "acme/WEB", &push(Some(two)))
+        .record_pushed_branches(thread, "acme/WEB", &push(Some(two)), chrono::Utc::now())
         .await
         .unwrap();
     store
@@ -1149,10 +1151,59 @@ async fn a_watch_holds_the_repository_name_as_github_spells_it() {
     );
     // A deletion in yet another spelling removes it.
     store
-        .record_pushed_branches(thread, "ACME/WEB", &push(None))
+        .record_pushed_branches(thread, "ACME/WEB", &push(None), chrono::Utc::now())
         .await
         .unwrap();
     assert!(gh.watches(thread).await.is_empty());
+    gh.fake.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_watch_moves_only_in_the_order_github_answered_the_pushes() {
+    let db = need_db!();
+    let gh = Gh::start(db).await;
+    let octo = gh.octo("octo");
+    let (_, token) = gh.app.user();
+    gh.link(&token, &octo).await;
+    let thread = gh.thread_on_web(&token).await;
+    let store = &gh.app.core.store;
+    let push = |sha: Option<&str>| {
+        [PushedBranch {
+            branch: "nanode/a".to_owned(),
+            head_sha: sha.map(str::to_owned),
+        }]
+    };
+    let (older, newer) = (
+        "1111111111111111111111111111111111111111",
+        "2222222222222222222222222222222222222222",
+    );
+    let first = chrono::Utc::now();
+    let second = first + chrono::Duration::milliseconds(5);
+    // GitHub answered the push of `older` first, but its record arrives
+    // last: the watch keeps `newer`.
+    store
+        .record_pushed_branches(thread, "acme/web", &push(Some(newer)), second)
+        .await
+        .unwrap();
+    store
+        .record_pushed_branches(thread, "acme/web", &push(Some(older)), first)
+        .await
+        .unwrap();
+    let sha = |w: &[(String, String, Option<i64>, Option<String>, i32)]| w[0].3.clone();
+    assert_eq!(sha(&gh.watches(thread).await), Some(newer.to_owned()));
+    // An older deletion does not remove a newer push's watch.
+    store
+        .record_pushed_branches(thread, "acme/web", &push(None), first)
+        .await
+        .unwrap();
+    assert_eq!(sha(&gh.watches(thread).await), Some(newer.to_owned()));
+    // A later push moves it on.
+    let third = second + chrono::Duration::milliseconds(5);
+    store
+        .record_pushed_branches(thread, "acme/web", &push(Some(older)), third)
+        .await
+        .unwrap();
+    assert_eq!(sha(&gh.watches(thread).await), Some(older.to_owned()));
     gh.fake.shutdown().await;
 }
 

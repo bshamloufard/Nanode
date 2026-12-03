@@ -119,6 +119,7 @@ impl ProxyBackend for MemBackend {
         thread_id: Uuid,
         repo: &RepoName,
         branches: &[PushedBranch],
+        _answered_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), GateError> {
         self.pushed
             .lock()

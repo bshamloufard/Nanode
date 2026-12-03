@@ -1,6 +1,7 @@
 //! `thread_watches`: the branches a thread cares about (webhooks.md,
 //! Watches), and what a CI run on one of them does to the thread.
 
+use chrono::{DateTime, Utc};
 use nanode_proto::EventData;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -133,38 +134,47 @@ pub(crate) async fn watches_for_run(
 impl Store {
     /// Record the branches a push through the git proxy updated: one watch
     /// per branch, at the pushed commit; a deleted branch loses its watch.
+    /// `answered_at` is when GitHub answered the push: a watch already set
+    /// by a push answered later is left as it is, so records arriving out
+    /// of order cannot move it back.
     pub async fn record_pushed_branches(
         &self,
         thread_id: Uuid,
         repo_full_name: &str,
         pushed: &[PushedBranch],
+        answered_at: DateTime<Utc>,
     ) -> StoreResult<()> {
         let mut tx = self.pool.begin().await?;
         for p in pushed {
             match &p.head_sha {
                 Some(sha) => {
                     let sql = format!(
-                        "INSERT INTO thread_watches (thread_id, repo_full_name, branch, head_sha)
-                         SELECT $1, {LINKED_NAME}, $3, $4 WHERE EXISTS (SELECT 1 FROM threads WHERE id = $1)
+                        "INSERT INTO thread_watches (thread_id, repo_full_name, branch, head_sha, head_at)
+                         SELECT $1, {LINKED_NAME}, $3, $4, $5 WHERE EXISTS (SELECT 1 FROM threads WHERE id = $1)
                          ON CONFLICT (thread_id, repo_full_name, branch)
-                         DO UPDATE SET head_sha = excluded.head_sha, updated_at = now()"
+                         DO UPDATE SET head_sha = excluded.head_sha, head_at = excluded.head_at,
+                           updated_at = now()
+                         WHERE thread_watches.head_at IS NULL OR thread_watches.head_at < excluded.head_at"
                     );
                     sqlx::query(sqlx::AssertSqlSafe(sql))
                         .bind(thread_id)
                         .bind(repo_full_name)
                         .bind(&p.branch)
                         .bind(sha)
+                        .bind(answered_at)
                         .execute(&mut *tx)
                         .await?;
                 }
                 None => {
                     sqlx::query(
                         "DELETE FROM thread_watches
-                         WHERE thread_id = $1 AND lower(repo_full_name) = lower($2) AND branch = $3",
+                         WHERE thread_id = $1 AND lower(repo_full_name) = lower($2) AND branch = $3
+                           AND (head_at IS NULL OR head_at < $4)",
                     )
                     .bind(thread_id)
                     .bind(repo_full_name)
                     .bind(&p.branch)
+                    .bind(answered_at)
                     .execute(&mut *tx)
                     .await?;
                 }

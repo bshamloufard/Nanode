@@ -49,9 +49,12 @@ create table public.github_link_attempts (
 
 create index github_link_attempts_expires on public.github_link_attempts (expires_at);
 
+-- head_at: when GitHub answered the push that set head_sha; a record of
+-- an earlier answer arriving later does not move the watch back.
 alter table public.thread_watches
   add column ci_failures integer not null default 0,
-  add column updated_at timestamptz not null default now();
+  add column updated_at timestamptz not null default now(),
+  add column head_at timestamptz;
 
 create index thread_watches_branch on public.thread_watches (lower(repo_full_name), branch);
 

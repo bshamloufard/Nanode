@@ -133,11 +133,14 @@ pub trait ProxyBackend: Send + Sync {
 
     /// GitHub accepted a push of the thread's: record the branches it
     /// updated as the thread's watches (webhooks.md, Watches).
+    /// `answered_at` is when GitHub's answer was read; a watch moves only
+    /// in that order.
     async fn pushed(
         &self,
         thread_id: Uuid,
         repo: &RepoName,
         branches: &[PushedBranch],
+        answered_at: DateTime<Utc>,
     ) -> Result<(), GateError>;
 
     /// Use an approved, unused `push_default_branch` approval of the thread

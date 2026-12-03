@@ -165,6 +165,9 @@ impl Drop for OnEnd {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .accepted();
         let Some(accepted) = accepted else { return };
+        // Taken here, in the order the answers ended, not when the spawned
+        // task gets to run: two quick pushes' tasks may run either way.
+        let answered_at = chrono::Utc::now();
         let branches = pushed_branches(&self.commands, &accepted);
         if branches.is_empty() {
             return;
@@ -174,7 +177,11 @@ impl Drop for OnEnd {
         };
         let (backend, thread_id, repo) = (self.backend.clone(), self.thread_id, self.repo.clone());
         rt.spawn(async move {
-            if backend.pushed(thread_id, &repo, &branches).await.is_err() {
+            if backend
+                .pushed(thread_id, &repo, &branches, answered_at)
+                .await
+                .is_err()
+            {
                 tracing::warn!(%thread_id, "git proxy: recording the pushed branches failed");
             }
         });
