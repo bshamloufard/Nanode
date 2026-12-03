@@ -1,0 +1,368 @@
+//! The capsule service over Postgres and a bucket.
+//!
+//! Begin, commit and the sweep run under the thread's capsule lock
+//! ([`Store::capsule_tx`]) and make their storage calls while holding it.
+//! Verify, restore and delete read without it: the blobs they touch belong
+//! to a retained manifest, which the sweep never takes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures_util::StreamExt as _;
+use nanode_proto::Secret;
+use nanode_proto::capsule::{BlobRef, Manifest};
+use nanode_proto::daemon::{CapsuleBegin, CapsuleBeginResult, CapsuleCommit, MissingBlob, Restore};
+use sha2::{Digest as _, Sha256};
+
+use super::{
+    CapsuleError, CapsuleLimits, CapsuleThread, Capsules, CommitOutcome, RestorePlan, VerifyOutcome,
+};
+use crate::objects::{ObjectError, ObjectStore, blob_key, manifest_key, thread_prefix};
+use crate::store::{CapsuleRecord, Store, StoreError};
+
+/// The real [`Capsules`].
+pub(super) struct CapsuleService {
+    pub(super) store: Store,
+    pub(super) objects: Arc<dyn ObjectStore>,
+    pub(super) limits: CapsuleLimits,
+}
+
+/// Every blob part of a manifest with the size it claims, in manifest order.
+fn parts(manifest: &Manifest) -> Vec<(&BlobRef, u64)> {
+    let mut parts = vec![(&manifest.harness.session.blob, manifest.harness.session.bytes)];
+    for repo in &manifest.repos {
+        parts.push((&repo.bundle.blob, repo.bundle.bytes));
+        if let Some(untracked) = &repo.untracked {
+            parts.push((&untracked.blob, untracked.bytes));
+        }
+    }
+    if let Some(loose) = &manifest.loose_files {
+        parts.push((&loose.blob, loose.bytes));
+    }
+    if let Some(script) = &manifest.env.setup_script {
+        parts.push((&script.blob, script.bytes));
+    }
+    if let Some(notes) = &manifest.notes {
+        parts.push((&notes.blob, notes.bytes));
+    }
+    parts
+}
+
+/// The distinct digests of a manifest's blobs, in order.
+fn digests(manifest: &Manifest) -> Vec<String> {
+    let set: BTreeSet<String> = manifest
+        .blob_refs()
+        .into_iter()
+        .map(|b| b.digest().as_str().to_owned())
+        .collect();
+    set.into_iter().collect()
+}
+
+fn missing_thread() -> CapsuleError {
+    CapsuleError::ManifestInvalid("not this thread".into())
+}
+
+impl CapsuleService {
+    /// The manifest of capsule `n`, with its `n` set.
+    async fn stored_manifest(&self, thread: CapsuleThread, n: i64) -> Result<Option<Manifest>, CapsuleError> {
+        let manifest = self.store.capsule_manifest(thread.thread_id, n).await?;
+        Ok(manifest.map(|mut m| {
+            m.n = Some(n);
+            m
+        }))
+    }
+
+    /// Hash one blob as it streams out of storage.
+    async fn read_back(&self, key: &str) -> Result<Option<String>, ObjectError> {
+        let mut stream = match self.objects.get(key).await {
+            Ok(s) => s,
+            Err(ObjectError::NotFound) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut hash = Sha256::new();
+        while let Some(chunk) = stream.next().await {
+            hash.update(chunk?);
+        }
+        Ok(Some(hex::encode(hash.finalize())))
+    }
+}
+
+#[async_trait]
+impl Capsules for CapsuleService {
+    async fn begin(
+        &self,
+        thread: CapsuleThread,
+        request: CapsuleBegin,
+    ) -> Result<CapsuleBeginResult, CapsuleError> {
+        // Digests are checked when the request is read (`Sha256Hex`).
+        let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
+        let mut order = Vec::new();
+        for blob in &request.blobs {
+            let digest = blob.sha256.as_str().to_owned();
+            if blob.bytes > self.limits.blob_max_bytes {
+                return Err(CapsuleError::BlobTooLarge(digest));
+            }
+            match sizes.get(&digest) {
+                Some(&seen) if seen != blob.bytes => {
+                    return Err(CapsuleError::ManifestInvalid(format!(
+                        "blob {digest} is named with two sizes"
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    sizes.insert(digest.clone(), blob.bytes);
+                    order.push(blob.sha256.clone());
+                }
+            }
+        }
+        let total: u64 = sizes.values().fold(0u64, |a, b| a.saturating_add(*b));
+        if total > self.limits.capsule_max_bytes {
+            return Err(CapsuleError::QuotaExceeded);
+        }
+
+        let names: Vec<String> = sizes.keys().cloned().collect();
+        let mut tx = self.store.capsule_tx(thread.thread_id).await?;
+        match tx.thread().await? {
+            Some(row) if row.user_id == thread.user_id => {}
+            _ => return Err(missing_thread()),
+        }
+        tx.note_begin(&names).await?;
+        let held = tx.committed_blobs(&names).await?;
+        let mut missing = Vec::new();
+        for sha in order {
+            if held.contains(sha.as_str()) {
+                continue;
+            }
+            let key = blob_key(thread.user_id, thread.thread_id, sha.as_str());
+            if self.objects.head(&key).await?.is_some() {
+                continue;
+            }
+            let put_url = self.objects.presign_put(&key, self.limits.put_url_ttl)?;
+            missing.push(MissingBlob {
+                sha256: sha,
+                put_url: Secret::new(put_url),
+            });
+        }
+        tx.commit().await?;
+        Ok(CapsuleBeginResult { missing })
+    }
+
+    async fn commit(
+        &self,
+        thread: CapsuleThread,
+        request: CapsuleCommit,
+    ) -> Result<CommitOutcome, CapsuleError> {
+        let mut manifest = request.manifest;
+        if manifest.thread_id != thread.thread_id {
+            return Err(CapsuleError::ManifestInvalid(
+                "thread_id is not this thread".into(),
+            ));
+        }
+        if !manifest.schema_is_known() {
+            return Err(CapsuleError::ManifestInvalid(format!(
+                "schema {} is not known",
+                manifest.schema
+            )));
+        }
+
+        let mut tx = self.store.capsule_tx(thread.thread_id).await?;
+        let row = match tx.thread().await? {
+            Some(row) if row.user_id == thread.user_id => row,
+            _ => return Err(missing_thread()),
+        };
+
+        // Sizes come from storage; the manifest must agree with them.
+        let mut stored: BTreeMap<String, u64> = BTreeMap::new();
+        for (blob, claimed) in parts(&manifest) {
+            let digest = blob.digest().as_str().to_owned();
+            let size = match stored.get(&digest) {
+                Some(&size) => size,
+                None => {
+                    let key = blob_key(thread.user_id, thread.thread_id, &digest);
+                    let Some(info) = self.objects.head(&key).await? else {
+                        // Whatever the records said, the next begin asks for it.
+                        tx.forget_blob(&digest).await?;
+                        tx.commit().await?;
+                        return Err(CapsuleError::BlobMissing(digest));
+                    };
+                    if info.bytes > self.limits.blob_max_bytes {
+                        return Err(CapsuleError::BlobTooLarge(digest));
+                    }
+                    stored.insert(digest.clone(), info.bytes);
+                    info.bytes
+                }
+            };
+            if size != claimed {
+                return Err(CapsuleError::ManifestInvalid(format!(
+                    "blob {digest} is {size} bytes in storage, not {claimed}"
+                )));
+            }
+        }
+        let total = stored.values().fold(0u64, |a, b| a.saturating_add(*b));
+        if total > self.limits.capsule_max_bytes {
+            return Err(CapsuleError::QuotaExceeded);
+        }
+
+        let n = row.capsule_n.unwrap_or(0) + 1;
+        manifest.n = Some(n);
+        manifest.total_bytes = total;
+        let body =
+            serde_json::to_vec(&manifest).map_err(|e| StoreError::Corrupt(format!("manifest: {e}")))?;
+        self.objects
+            .put(
+                &manifest_key(thread.user_id, thread.thread_id, n),
+                Bytes::from(body),
+                "application/json",
+            )
+            .await?;
+
+        let recorded = tx
+            .record_commit(&CapsuleRecord {
+                n,
+                manifest,
+                blobs: stored.into_iter().collect(),
+                keep: self.limits.manifests_kept,
+            })
+            .await?;
+        tx.commit().await?;
+
+        for old in recorded.dropped {
+            let key = manifest_key(thread.user_id, thread.thread_id, old);
+            if let Err(e) = self.objects.delete(&key).await {
+                tracing::warn!(thread_id = %thread.thread_id, n = old, error = %e,
+                    "could not delete a manifest no longer retained");
+            }
+        }
+        Ok(CommitOutcome {
+            capsule_n: n,
+            committed: recorded.committed,
+        })
+    }
+
+    async fn verify_latest(&self, thread: CapsuleThread) -> Result<VerifyOutcome, CapsuleError> {
+        let Some(row) = self.store.capsule_thread(thread.thread_id).await? else {
+            return Err(missing_thread());
+        };
+        let Some(n) = row.capsule_n else {
+            return Ok(VerifyOutcome::NoCapsule);
+        };
+        // A thread that names a capsule whose record is gone must not read as
+        // one with nothing to lose.
+        let manifest = self.stored_manifest(thread, n).await?.ok_or_else(|| {
+            StoreError::Corrupt(format!(
+                "thread {} names capsule {n}, which is not stored",
+                thread.thread_id
+            ))
+        })?;
+        let digests = digests(&manifest);
+        let unverified = self.store.unverified_blobs(thread.thread_id, &digests).await?;
+        for sha256 in digests.into_iter().filter(|d| unverified.contains(d)) {
+            let key = blob_key(thread.user_id, thread.thread_id, &sha256);
+            let why = match self.read_back(&key).await? {
+                None => "missing",
+                Some(actual) if actual != sha256 => "mismatch",
+                Some(_) => {
+                    self.store.mark_blob_verified(thread.thread_id, &sha256).await?;
+                    continue;
+                }
+            };
+            return Ok(VerifyOutcome::Bad {
+                capsule_n: n,
+                sha256,
+                why,
+            });
+        }
+        Ok(VerifyOutcome::Verified { capsule_n: n })
+    }
+
+    async fn restore_plan(&self, thread: CapsuleThread, n: Option<i64>) -> Result<RestorePlan, CapsuleError> {
+        let n = match n {
+            Some(n) => n,
+            None => {
+                let row = self.store.capsule_thread(thread.thread_id).await?;
+                match row {
+                    Some(row) if row.user_id == thread.user_id => {
+                        row.capsule_n.ok_or(CapsuleError::NoCapsule)?
+                    }
+                    _ => return Err(CapsuleError::NoCapsule),
+                }
+            }
+        };
+        let manifest = self
+            .stored_manifest(thread, n)
+            .await?
+            .ok_or(CapsuleError::NoCapsule)?;
+        let mut blobs = BTreeMap::new();
+        for blob in manifest.blob_refs() {
+            if blobs.contains_key(blob) {
+                continue;
+            }
+            let key = blob_key(thread.user_id, thread.thread_id, blob.digest().as_str());
+            let url = self.objects.presign_get(&key, self.limits.get_url_ttl)?;
+            blobs.insert(blob.clone(), Secret::new(url));
+        }
+        let fallback_n = self.store.capsule_before(thread.thread_id, n).await?;
+        Ok(RestorePlan {
+            restore: Restore { manifest, blobs },
+            fallback_n,
+        })
+    }
+
+    async fn sweep_blobs(&self) -> Result<u64, CapsuleError> {
+        let ttl = self.limits.unreferenced_blob_ttl;
+        let threads = self.store.threads_with_old_blobs(ttl).await?;
+        let mut deleted = 0u64;
+        for (thread_id, user_id) in threads {
+            let swept: Result<u64, CapsuleError> = async {
+                let mut tx = self.store.capsule_tx(thread_id).await?;
+                // Read again under the lock: a commit since may have taken
+                // some of them back.
+                let old = tx.old_blobs(ttl).await?;
+                let mut gone = Vec::new();
+                for sha256 in old {
+                    match self.objects.delete(&blob_key(user_id, thread_id, &sha256)).await {
+                        Ok(()) => gone.push(sha256),
+                        Err(e) => {
+                            tracing::warn!(%thread_id, %sha256, error = %e, "could not delete an unreferenced blob");
+                        }
+                    }
+                }
+                let n = tx.delete_blob_rows(&gone).await?;
+                tx.commit().await?;
+                Ok(n)
+            }
+            .await;
+            match swept {
+                Ok(n) => deleted += n,
+                Err(e) => tracing::warn!(%thread_id, error = %e, "blob sweep of a thread failed"),
+            }
+        }
+        Ok(deleted)
+    }
+
+    async fn delete_all(&self, thread: CapsuleThread) -> Result<(), CapsuleError> {
+        let prefix = thread_prefix(thread.user_id, thread.thread_id);
+        let mut next = None;
+        loop {
+            let page = self.objects.list(&prefix, next).await?;
+            for object in &page.objects {
+                self.objects.delete(&object.key).await?;
+            }
+            next = page.next;
+            if next.is_none() {
+                break;
+            }
+        }
+        let left = self.objects.list(&prefix, None).await?;
+        if !left.objects.is_empty() {
+            return Err(ObjectError::Other(format!(
+                "{} objects remain under the thread's prefix",
+                left.objects.len()
+            ))
+            .into());
+        }
+        Ok(())
+    }
+}
