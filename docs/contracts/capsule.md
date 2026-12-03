@@ -117,7 +117,11 @@ Field notes:
 - `base_commit` is the merge base of `head_commit` with the remote's
   `base_branch`. It is omitted, with `base_branch`, when there is no remote
   or no merge base can be found.
-- `branch` is omitted when HEAD is detached.
+- `branch` is omitted when HEAD is detached. `head_commit` is omitted when
+  the repository has no commits.
+- `warnings`, on a repository, lists what could not be carried
+  (`merge_state_dropped`); it is omitted when empty. A restore repeats them
+  in `restore.done.warnings`.
 - `pushed` records whether `head_commit` was on the remote under `branch`
   at capture. It is informational; a restore never depends on it.
 - `bundle` is always present. It holds the refs `refs/nanode/head`
@@ -172,13 +176,19 @@ Steps:
       and compute `base_commit` (if the fetch fails, use the remote-tracking
       ref already there; if there is none, omit `base_commit`).
    2. `wip_index_commit`: `git write-tree`, then `git commit-tree` with
-      parent `head_commit`.
+      parent `head_commit`. An index with unmerged entries (a merge, rebase
+      or cherry-pick stopped on conflicts) has no tree: the daemon then uses
+      the tree of step 3 for this commit too and records the warning
+      `merge_state_dropped` for the repository. The files keep their
+      conflict markers; the in-progress operation itself is not carried.
    3. `wip_worktree_commit`: copy the index to a temporary file, and with
       `GIT_INDEX_FILE` pointing at it run `git add -u` and `git write-tree`,
       then `git commit-tree` with parent `wip_index_commit`.
    4. Both commits use author and committer `nanode <nanode@invalid>` and
       the committer date of `head_commit`, so an unchanged workspace yields
-      the same commit ids.
+      the same commit ids. In a repository with no commits yet there is no
+      `head_commit`: it is omitted, `wip_index_commit` has no parent, the
+      date is the Unix epoch, and the bundle holds the two wip refs only.
    5. Point the three `refs/nanode/*` refs at their commits and
       `git bundle create` with them, excluding `base_commit` when there is
       one. If the three commits are the same as in the last capsule, reuse
@@ -222,7 +232,9 @@ that has just connected (`welcome.restore`):
    2. `git bundle verify`, then
       `git fetch <bundle> 'refs/nanode/*:refs/nanode/*'`.
    3. With a `branch`: `git checkout -B <branch> <head_commit>`. Without:
-      `git checkout --detach <head_commit>`.
+      `git checkout --detach <head_commit>`. Without a `head_commit`:
+      `git symbolic-ref HEAD refs/heads/<branch>`, leaving the branch
+      unborn.
    4. `git read-tree <wip_index_commit>`: the index is as it was.
    5. `git restore --source=<wip_worktree_commit> --worktree -- .`: tracked
       files on disk are as they were, including deletions, and the index is

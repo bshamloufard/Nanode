@@ -180,7 +180,9 @@ path is inside the machine's temporary directory.
 - **Nanode owns the clocks.** The adapter turns off the vendor's own
   auto-stop, auto-pause and auto-delete timers at create. Idle and age are
   decided by the control plane alone. A vendor that caps run time regardless
-  reports it in `max_run`.
+  reports it in `max_run`. No provider here reports a cap; until one does
+  the control plane only logs the value at startup, and a machine its
+  vendor stops is handled like any lost daemon.
 - **Warm can be lost.** A vendor may drop a paused machine. `resume` on a
   machine that is gone returns `NotFound`, and the control plane falls back
   to a cold restore. A thread is never warm without a committed capsule.

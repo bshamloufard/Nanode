@@ -46,10 +46,12 @@ Notes on `threads`:
   terminal traffic (at most once a minute) and on live-view requests.
 - `open_turn_id` and `turn_started_at` are set by `turn.started` and
   cleared by `turn.completed`. `last_daemon_output_at` moves on every event
-  or delta the daemon sends for the open turn. Together they drive the turn
+  or delta the daemon sends for the open turn, and on a `status` whose
+  `last_activity_at` has moved. Together they drive the turn
   limits.
-- `pending_abort` holds the reason of an abort that could not be sent
-  because the daemon was not connected; it goes out in the next `welcome`.
+- `pending_abort` holds the reason and `through_input_seq` of an abort that
+  could not be sent because the daemon was not connected; it goes out in
+  the next `welcome`.
 - `daemon_boot_id` and `acked_event_n` are the last daemon boot seen and the
   highest `n` taken from it.
 - `delivered_input_seq` mirrors the daemon's input mark (from `status`,

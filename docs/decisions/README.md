@@ -19,3 +19,4 @@ decision always overrides. Newest last.
 | [0011](0011-daytona-v0-and-desktop.md) | Target Daytona v0; the daemon runs the desktop, the provider signs the URL | Provisional |
 | [0012](0012-hosting-notes.md) | Hosting facts that shape the control plane | Provisional |
 | [0013](0013-contract-review-outcomes.md) | Outcomes of the contract reviews | Provisional |
+| [0014](0014-contract-holes.md) | Eight holes found while revising the contracts | Provisional |

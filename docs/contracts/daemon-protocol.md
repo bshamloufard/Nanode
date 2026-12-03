@@ -41,9 +41,13 @@ Rules:
   4410), so a stale or cloned VM cannot speak for the thread. When the
   control plane destroys or replaces a sandbox it bumps the generation.
 - The session token rotates on every connect: each `welcome` carries a new
-  one, and the one used to connect is revoked at that moment. The daemon
-  writes the new token to its file before it acts on anything else in
-  `welcome`. A connection that presents a revoked session token means two
+  one. The daemon writes the new token to its file before it acts on
+  anything else in `welcome`, and its first message after that (a `status`)
+  confirms the save. The token used to connect is revoked when that
+  confirmation arrives, not before, so a daemon that dies between `welcome`
+  and the save can still reconnect with the old one; such a connection
+  replaces the unconfirmed one (4409) and the token issued to it is
+  discarded. A connection that presents a revoked session token means two
   VMs hold the thread's credentials; the control plane bumps the generation,
   closes every connection for the thread with 4410, and re-drives the thread
   (data-model.md).
@@ -176,7 +180,7 @@ seconds to 10 seconds, with jitter, forever.
     "acked_event_n": 0,
     "closed_turn_id": "…",
     "resolved_approvals": [ { "approval_id": "…", "decision": "approved" } ],
-    "abort": { "reason": "user" },
+    "abort": { "reason": "user", "through_input_seq": 41 },
     "config": { "model": "claude-opus-5-5", "repo": { }, "limits": { },
                 "git_user": { "name": "…", "email": "…" },
                 "git_proxy_url": "https://cp.example/v1/git/github/" },
@@ -207,8 +211,8 @@ seconds to 10 seconds, with jitter, forever.
 - `resolved_approvals` gives the decision for each of `open_approvals` that
   was resolved while the daemon was away (including `cancelled`).
 - `abort`, when present, is an abort of the daemon's open turn that the
-  control plane could not deliver while the daemon was away, with its
-  `reason` as in the `abort` message.
+  control plane could not deliver while the daemon was away, with the
+  fields of the `abort` message.
 - `restore`, when present, is a capsule to restore: the daemon must restore
   it before it accepts input, and report the result with `restore.done`.
 - Optional fields are omitted when they have no value.
@@ -273,7 +277,7 @@ without acting again.
 | `welcome` | above | Reply to `hello` |
 | `event.ack` | `n`, `seq` | Everything up to `n` is taken; `seq` is what `n` became, omitted when the event was dropped |
 | `input` | `seq`, `kind` (`message`, `trigger`), `mode` (`queue`, `steer`; always `queue` for a trigger), `text`, `source?` | Deliver to the harness |
-| `abort` | `reason` (`user`, `max_turn`, `no_events`) | Stop the open turn |
+| `abort` | `reason` (`user`, `max_turn`, `no_events`), `through_input_seq` | Stop the open turn. `through_input_seq` is the thread's newest input when the abort was asked for. |
 | `approval.resolved` | `approval_id`, `decision` (`approved`, `denied`, `cancelled`) | Answer to an earlier `approval.request` |
 | `token` | `proxy_token`, `git_token` | Fresh tokens, sent before the old ones expire |
 | `req` | `id`, `method`, `params` | A request to the daemon (table below) |
@@ -321,7 +325,10 @@ in 60 seconds (300 for `capsule.write`) has failed.
 - On `abort` the daemon cancels the inputs queued in the harness
   (`input.cancelled` with the abort's `reason`), stops the harness's current
   work, and emits `turn.completed` with `status: aborted` and `aborted_by`
-  set to the reason. With no turn open, `abort` does nothing.
+  set to the reason. An input at or below `through_input_seq` that reaches
+  the daemon afterwards is cancelled the same way and never starts a turn;
+  an input above it is new work and does. With no turn open, `abort` only
+  cancels such late inputs.
 - If the harness process dies, the daemon emits `turn.completed` with
   `status: failed` and code `harness_crashed` for any open turn, restarts
   the harness resuming its session, posts a `notice` (`harness_restarted`),
@@ -331,9 +338,13 @@ in 60 seconds (300 for `capsule.write`) has failed.
 ### Turn limits
 
 The control plane watches the open turn. When it has been open for the
-user's `max_turn_secs`, or the daemon has sent no event and no delta for it
-for 15 minutes, the control plane sends `abort` with reason `max_turn` or
-`no_events`. If no `turn.completed` arrives within 60 seconds it treats the
+user's `max_turn_secs`, or the daemon has shown no activity for it for 15
+minutes, the control plane sends `abort` with reason `max_turn` or
+`no_events`. Activity is an event, a delta, or a `status` whose
+`last_activity_at` has moved. The daemon moves `last_activity_at` on every
+harness event and, while a tool call is executing and its process is alive,
+at least once a minute, so a long silent build is not mistaken for a hung
+run; a tool that never returns is bounded by `max_turn_secs`. If no `turn.completed` arrives within 60 seconds it treats the
 daemon as lost at once: it bumps the generation (closing the socket with
 4410), closes the turn with code `daemon_lost`, and re-drives the thread.
 

@@ -33,7 +33,7 @@ harness's own protocol.
 
 | Type | `data` | Written by |
 |---|---|---|
-| `message.user` | `message_id`, `client_msg_id`, `text`, `mode` (`queue`, `steer`) | Control plane, when it accepts a message |
+| `message.user` | `client_msg_id`, `text`, `mode` (`queue`, `steer`) | Control plane, when it accepts a message |
 | `trigger.received` | `trigger_id`, `source` (`github_ci`, `schedule`, `webhook`, `recovery`), `text` (the prompt the agent will see), `summary`, `ref` (free-form object: repository, branch, run URL) | Control plane, when a webhook or schedule wakes a thread, or after an interrupted turn |
 | `turn.started` | `trigger` (`user`, `trigger`), `input_seqs` (the inputs that started the turn) | Daemon |
 | `input.consumed` | `input_seq` | Daemon, when the harness takes an input into its context during a turn, or handles it without starting one |
@@ -207,8 +207,9 @@ fail loudly instead of weakening it.
    code `daemon_restarted` when a daemon connects with a new `boot_id`. Open
    approvals of that turn are resolved `cancelled`, by `turn_closed`.
 6. A turn ends within `max_turn_secs` (a user setting, default 7200) of its
-   `turn.started`, or 15 minutes after the daemon last sent anything for it
-   (event or delta), whichever comes first: the control plane aborts it and
+   `turn.started`, or 15 minutes after the daemon last showed activity for
+   it (an event, a delta, or the progress of a running tool call;
+   daemon-protocol.md, Turn limits), whichever comes first: the control plane aborts it and
    it ends with `status: aborted` and `aborted_by` `max_turn` or `no_events`,
    or, if the daemon does not close it within 60 seconds of the abort, with
    `status: failed` and code `daemon_lost`.
