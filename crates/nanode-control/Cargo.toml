@@ -19,6 +19,7 @@ nanode-proto = { path = "../nanode-proto" }
 nanode-sandbox = { path = "../nanode-sandbox" }
 anyhow.workspace = true
 async-trait.workspace = true
+aws-lc-rs.workspace = true
 axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
@@ -46,6 +47,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 nanode-fakes = { path = "../nanode-fakes" }
-aws-lc-rs.workspace = true
 tempfile.workspace = true
 tokio-tungstenite.workspace = true

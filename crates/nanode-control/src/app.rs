@@ -187,6 +187,7 @@ pub fn configured_provider(config: &Config) -> anyhow::Result<ProviderHandle> {
 /// background tick. Nothing listens until [`Service::serve`].
 pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
     let config = Arc::new(config);
+    crate::secrets::warn_if_unconfigured(&config);
     let http = match deps.http {
         Some(http) => http,
         None => http_client()?,

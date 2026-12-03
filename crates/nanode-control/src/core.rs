@@ -114,6 +114,11 @@ pub struct Tunables {
     pub desktop_timeout: Duration,
     /// Live-view requests one user may make a minute (6).
     pub live_view_requests_per_minute: usize,
+    /// How long `term.open` waits for the thread to be `active` with its
+    /// daemon connected (90 seconds).
+    pub terminal_open_wait: Duration,
+    /// How long `fs.read` and `git.diff` are waited for (10 seconds).
+    pub workspace_timeout: Duration,
 }
 
 impl Default for Tunables {
@@ -161,6 +166,8 @@ impl Default for Tunables {
             live_view_ttl: Duration::from_secs(15 * 60),
             desktop_timeout: Duration::from_secs(nanode_proto::daemon::REQUEST_TIMEOUT_SECS),
             live_view_requests_per_minute: 6,
+            terminal_open_wait: Duration::from_secs(90),
+            workspace_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -212,6 +219,8 @@ pub struct CoreInner {
     pub live_views: crate::desktop::LiveViews,
     /// Push notifications.
     pub push: Arc<dyn crate::push::Pusher>,
+    /// Terminal attaches and the routes of their frames.
+    pub terminals: crate::terminals::Relay,
     /// Model calls in flight, shared with the model proxy.
     pub in_flight: InFlight,
     /// Serialises append and fan-out per thread.
@@ -286,6 +295,7 @@ impl Core {
             live_views: crate::desktop::LiveViews::default(),
             push: parts.push,
             in_flight: parts.in_flight,
+            terminals: crate::terminals::Relay::default(),
             thread_locks: Mutex::new(HashMap::new()),
             seen_users: Mutex::new(std::collections::HashSet::new()),
             shutdown: tokio_util::sync::CancellationToken::new(),

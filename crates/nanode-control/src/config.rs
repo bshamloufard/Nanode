@@ -207,6 +207,10 @@ pub struct Config {
     /// Apple's push service. `None` when `APNS_TEAM_ID` is unset: no push
     /// is sent.
     pub apns: Option<ApnsConfig>,
+    /// The keys users' secrets are sealed with (`SECRETS_ENCRYPTION_KEY`,
+    /// or `SECRETS_ENCRYPTION_KEYS` = `version:key,…`). `None` when neither
+    /// is set: the secrets routes answer `unavailable`.
+    pub secrets_keys: Option<crate::secrets::KeyRing>,
 }
 
 const DEFAULT_MODEL: &str = "claude-opus-5-5";
@@ -398,6 +402,10 @@ impl Config {
             max_sandboxes: u32::try_from(number("NANODE_MAX_SANDBOXES", 0)?).unwrap_or(u32::MAX),
             rates_path: opt("NANODE_RATES_FILE").map(Into::into),
             apns,
+            secrets_keys: crate::secrets::KeyRing::from_settings(
+                opt("SECRETS_ENCRYPTION_KEY"),
+                opt("SECRETS_ENCRYPTION_KEYS"),
+            )?,
         })
     }
 
