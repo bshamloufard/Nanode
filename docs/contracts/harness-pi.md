@@ -278,13 +278,22 @@ keeps:
   that asks for input waits for the user to type it, or for the timeout.
 - The marks hang on the shell's prompt settings. Before each of the
   agent's commands the shell puts its part of `PROMPT_COMMAND`, `PS0` and
-  `PS1` back if something replaced it; a command that itself replaces
-  them still ends, when the shell is next ready for input, with the exit
-  status unknown (reported as 0 with a line saying so).
+  `PS1` back if something replaced it (when `PS0` was replaced it first
+  runs an empty line, so the user sees one more prompt); a command that
+  itself replaces them still ends, when the shell is next ready for
+  input, with the exit status unknown (reported as 0 with a line saying
+  so). A command that replaces the shell itself (`exec bash`) loses the
+  marks: it ends by its timeout and the terminal is ended.
+- The agent's commands run with job control off, as under `bash -c`:
+  bash's job notices are not in their output (the user's screen may show
+  `[1] <pid>`), and a background job they start ignores Ctrl-C and reads
+  no input.
 - A command that is not complete (an open quote, a missing `fi` or
-  `done`, a here-document without its end word) fails at once with exit
-  status 2 and bash's complaint, as `bash -c` would; it is never left
-  waiting for more input. An empty command or a comment exits 0.
+  `done`, a here-document without its end word, a final backslash) fails
+  at once with exit status 2 and bash's complaint; it is never left
+  waiting for more input. (`bash -c` fails the first three the same way
+  and runs the last two with a warning; the shared shell fails all
+  five.) An empty command or a comment exits 0.
 - What ends a command is a mark carrying a value the daemon made for that
   one command and a value of the terminal's that is in no process's
   environment. A program left running in the shell (a server started

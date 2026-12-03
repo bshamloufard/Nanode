@@ -628,9 +628,11 @@ that were removed or replaced stay on it for the life of the daemon.
 Before anything leaves the sandbox the daemon replaces each exact secret
 value of at least 8 characters, and each of its own tokens, with
 `[redacted:<name>]` in events, in deltas, and in the capsule's copy of the
-harness session log. This is best effort: a value that was encoded, split
-across deltas or printed in part passes through. Terminal bytes are not
-scrubbed.
+harness session log. This is best effort: a value that was encoded or
+printed in part passes through. A value split across the deltas of one
+item is still replaced whole: the end of an item's stream that could be
+the start of a value (at most the longest value less one byte) waits for
+the next delta or the item's end. Terminal bytes are not scrubbed.
 
 A secret's value is held in the daemon's memory and in the environment of
 the processes it starts. The daemon writes it to no file: not to
