@@ -720,10 +720,10 @@ async fn the_browser_acts_by_reference_and_refuses_what_it_should() {
     );
 
     // A page that loops dialogs: the last ten are kept, and a count of the
-    // others.
+    // others. The loop starts after the eval has answered.
     rig.ok(
         "browser.eval",
-        json!({ "expression": "setTimeout(() => { for (let i = 0; i < 30; i++) alert('loop ' + i); }, 0); 1" }),
+        json!({ "expression": "setTimeout(() => { for (let i = 0; i < 30; i++) alert('loop ' + i); }, 500); 1" }),
     )
     .await;
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -822,10 +822,14 @@ async fn a_killed_browser_leaves_nothing_in_tmp() {
             nix::unistd::Pid::from_raw(pgid),
             nix::sys::signal::Signal::SIGKILL,
         );
-        eventually("the browser to end", Duration::from_secs(10), || {
-            group_members(pgid).is_empty()
-        })
-        .await;
+        // Until the daemon sees it gone: a leader shows as a zombie while
+        // its other threads still exit, and cannot be waited for yet.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while rig.tools.processes().await.0.is_some() {
+            assert!(Instant::now() < deadline, "the browser did not end");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(group_members(pgid).is_empty());
     }
     // The next start removed what the killed browser left.
     assert_ne!(dirs[0], dirs[1]);
