@@ -3,10 +3,11 @@
 //! `status`), and the reading of incoming frames.
 
 use chrono::{DateTime, Utc};
+use nanode_proto::DesktopInfo;
 use nanode_proto::daemon::{
-    ControlToDaemon, DaemonToControl, HarnessInfo, HarnessStatus, Hello, StartKind, Status, Welcome,
+    Capability, ControlToDaemon, DaemonToControl, HarnessInfo, HarnessStatus, Hello, StartKind, Status,
+    Welcome,
 };
-use nanode_proto::{ControlHolder, DesktopInfo};
 use uuid::Uuid;
 
 /// Protocol version spoken here.
@@ -23,6 +24,8 @@ pub struct HelloState {
     pub next_event_n: i64,
     pub turn_id: Option<Uuid>,
     pub open_approvals: Vec<Uuid>,
+    /// What this machine can do.
+    pub capabilities: Vec<Capability>,
 }
 
 /// First message on every connection.
@@ -40,7 +43,7 @@ pub fn hello(boot_id: Uuid, start: StartKind, state: HelloState) -> DaemonToCont
         next_event_n: state.next_event_n,
         turn_id: state.turn_id,
         open_approvals: state.open_approvals,
-        capabilities: Vec::new(),
+        capabilities: state.capabilities,
     })
 }
 
@@ -51,16 +54,14 @@ pub fn status(
     last_activity_at: DateTime<Utc>,
     harness: HarnessStatus,
     dirty: bool,
+    desktop: DesktopInfo,
 ) -> DaemonToControl {
     DaemonToControl::Status(Status {
         turn_id,
         last_input_seq,
         last_activity_at,
         terminals: Vec::new(),
-        desktop: DesktopInfo {
-            running: false,
-            control: ControlHolder::Agent,
-        },
+        desktop,
         dirty,
         harness,
     })
@@ -99,6 +100,7 @@ pub fn read(text: &str) -> Incoming {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nanode_proto::ControlHolder;
 
     #[test]
     fn hello_and_status_read_back_as_nanode_proto_and_hold_no_null() {
@@ -110,10 +112,19 @@ mod tests {
             next_event_n: 3,
             turn_id: None,
             open_approvals: vec![],
+            capabilities: vec![Capability::Desktop],
         };
+        let desktop = |running, control| DesktopInfo { running, control };
         for msg in [
             hello(Uuid::new_v4(), StartKind::Restarted, state.clone()),
-            status(None, 7, at, HarnessStatus::Running, true),
+            status(
+                None,
+                7,
+                at,
+                HarnessStatus::Running,
+                true,
+                desktop(true, ControlHolder::User),
+            ),
         ] {
             let text = serde_json::to_string(&msg).expect("json");
             assert!(!text.contains("null"), "{text}");
@@ -124,12 +135,20 @@ mod tests {
         assert_eq!(v["t"], "hello");
         assert_eq!(v["start"], "fresh");
         assert_eq!(v["last_input_seq"], 7);
+        assert_eq!(v["capabilities"], serde_json::json!(["desktop"]));
         assert_eq!(
             v["harness"],
             serde_json::json!({"name": "pi", "version": "1.7.0"})
         );
-        let v = serde_json::to_value(status(None, 0, Utc::now(), HarnessStatus::Unavailable, false))
-            .expect("json");
+        let v = serde_json::to_value(status(
+            None,
+            0,
+            Utc::now(),
+            HarnessStatus::Unavailable,
+            false,
+            desktop(false, ControlHolder::Agent),
+        ))
+        .expect("json");
         assert_eq!(v["dirty"], false);
         assert_eq!(v["harness"], "unavailable");
         assert_eq!(
