@@ -716,3 +716,68 @@ async fn begin_refuses_floods_empty_claims_and_too_much_in_flight() {
     assert_eq!(fx.commit(&[&x]).await.unwrap(), 1);
     fx.caps.begin(fx.thread, begin_of(&[&y])).await.unwrap();
 }
+
+/// Connections of this test database that have sat in an open
+/// transaction, between statements, for longer than a statement takes:
+/// they wait on something else.
+async fn in_transaction(pool: &sqlx::PgPool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity
+         WHERE datname = current_database() AND state LIKE 'idle in transaction%'
+           AND state_change < clock_timestamp() - interval '80 milliseconds'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Run `work` with slow storage and check, while it waits on storage, that
+/// no database transaction is held open.
+async fn holds_no_transaction<F>(fx: &Arc<Fx>, what: &str, work: F)
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    fx.mem.set_latency(Duration::from_millis(150));
+    let task = tokio::spawn(work);
+    let mut seen = 0;
+    while !task.is_finished() {
+        seen = seen.max(in_transaction(&fx.db.pool).await);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    task.await.unwrap();
+    fx.mem.set_latency(Duration::ZERO);
+    assert_eq!(seen, 0, "{what} held a transaction open across a storage call");
+}
+
+#[tokio::test]
+async fn no_storage_call_runs_inside_a_database_transaction() {
+    let db = need_db!();
+    let fx = Arc::new(Fx::new(db, CapsuleLimits::default()).await);
+    let (a, b, c) = (blob("a"), blob("b"), blob("c"));
+
+    let f = fx.clone();
+    let (a2, b2) = (a.clone(), b.clone());
+    holds_no_transaction(&fx, "begin", async move {
+        f.caps.begin(f.thread, begin_of(&[&a2, &b2])).await.unwrap();
+    })
+    .await;
+    fx.upload(&[&a, &b]);
+    let f = fx.clone();
+    let (a2, b2) = (a.clone(), b.clone());
+    holds_no_transaction(&fx, "commit", async move {
+        f.commit(&[&a2, &b2]).await.unwrap();
+    })
+    .await;
+
+    // Three more capsules leave `b` unreferenced; a day later it is swept.
+    fx.write(0, &[&a, &c]).await.unwrap();
+    fx.write(0, &[&a]).await.unwrap();
+    fx.backdate(&b, 25).await;
+    let f = fx.clone();
+    holds_no_transaction(&fx, "the sweep", async move {
+        assert_eq!(f.caps.sweep_blobs().await.unwrap(), 1);
+    })
+    .await;
+    assert!(fx.mem.object(&fx.key(&b)).is_none());
+}

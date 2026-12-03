@@ -49,8 +49,13 @@ data-model.md): which exist, their size as storage reports it, whether their
 checksum has been verified, and since when no retained manifest refers to
 them. It keeps the two newest manifests per thread. A blob that no retained
 manifest refers to is deleted by the sweep once it has been unreferenced for
-24 hours, which leaves any capsule write in progress time to finish. Commit
-and sweep each take the thread's advisory lock, so they never interleave.
+24 hours, which leaves any capsule write in progress time to finish. Begin,
+commit and sweep each record what they do under the thread's advisory lock,
+so their records never interleave, and none holds a database transaction
+across a storage call. The sweep marks the blobs it will delete under the
+lock, deletes them outside it, then removes their rows; a commit reads
+storage first and refuses (`blob_missing`) a blob marked for deletion, or
+reads again if a sweep step ran in the meantime.
 
 ## Manifest
 
@@ -211,12 +216,12 @@ A capsule exists only once step 5 succeeds. A failure at any step leaves the
 previous capsule in force. The daemon skips the write when nothing changed
 since the last capsule (same commits, same part hashes, same input mark).
 
-**Validation on commit.** Under the thread's advisory lock the control
-plane checks that `thread_id` is the thread of the daemon's token; that
+**Validation on commit.** The control plane checks that `thread_id` is the thread of the daemon's token; that
 `schema` is known; that every blob reference has the form above; and that
 every referenced blob exists in storage under this thread's prefix, taking
-its size from storage, not from the manifest, which must agree. It enforces
-the per-blob and per-capsule caps on those sizes. It never fetches a URL
+its size from storage, not from the manifest, which must agree (read before
+it takes the thread's advisory lock, and checked against the sweep under
+it). It enforces the per-blob and per-capsule caps on those sizes. It never fetches a URL
 found in a manifest. A failed check is `manifest_invalid`, `blob_missing`,
 `blob_too_large` or `quota_exceeded`.
 
