@@ -93,11 +93,7 @@ pub async fn upload_as(
         if let Some(content_type) = content_type {
             put = put.header(reqwest::header::CONTENT_TYPE, content_type);
         }
-        let sent = put
-            .body(body)
-            .timeout(TRANSFER_TIMEOUT)
-            .send()
-            .await;
+        let sent = put.body(body).timeout(TRANSFER_TIMEOUT).send().await;
         match sent {
             Ok(res) if res.status().is_success() => return Ok(()),
             Ok(res) => {
