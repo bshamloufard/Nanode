@@ -965,3 +965,30 @@ async fn a_reconnect_during_a_restore_gets_the_restore_again() {
     restored(&mut d, 1, mark).await;
     app.wait_state(thread, "active").await;
 }
+
+#[tokio::test]
+async fn a_restore_plan_that_fails_leaves_the_boot_token_usable() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+    assert_eq!(pause(&app, &mut d, thread, true, mark).await, Some(1));
+    archive(&app, &token, thread).await;
+    app.message(&token, thread, "m-again", "again").await;
+
+    // Storage is down when the new machine's daemon says hello.
+    app.capsules.with(|s| s.plan_fails = true);
+    let boot = app.provider.boot(2).await;
+    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token)).await.unwrap();
+    d.send(&DaemonToControl::Hello(hello(Uuid::new_v4(), 0, 1, None)))
+        .await;
+    assert_eq!(d.closed().await, 1011);
+
+    // It retries with the same boot token once storage is back.
+    app.capsules.with(|s| s.plan_fails = false);
+    let (mut d, w) = fresh_daemon(&app, 2).await;
+    assert_eq!(w.restore.expect("a restore").manifest.n, Some(1));
+    restored(&mut d, 1, mark).await;
+    app.wait_state(thread, "active").await;
+}

@@ -492,6 +492,8 @@ pub struct CapsuleScript {
     pub verify_fails: bool,
     /// `delete_all` fails as storage would.
     pub delete_all_fails: bool,
+    /// `restore_plan` fails as storage would.
+    pub plan_fails: bool,
     /// Calls per method.
     pub calls: BTreeMap<&'static str, u32>,
     /// Threads `delete_all` succeeded for.
@@ -622,6 +624,11 @@ impl Capsules for ScriptedCapsules {
 
     async fn restore_plan(&self, thread: CapsuleThread, n: Option<i64>) -> Result<RestorePlan, CapsuleError> {
         self.count("restore_plan");
+        if self.with(|s| s.plan_fails) {
+            return Err(CapsuleError::Storage(
+                nanode_control::objects::ObjectError::NotConfigured,
+            ));
+        }
         let Some(found) = self.latest(thread.thread_id, n).await? else {
             return Err(CapsuleError::NoCapsule);
         };

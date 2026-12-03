@@ -158,9 +158,10 @@ async fn admit(core: &Core, token: Option<Secret>) -> Result<(Claims, ThreadRow)
     }
     match claims.kind {
         TokenKind::Boot => {
+            // Spent by the welcome, once the restore plan is in hand.
             if !core
                 .store
-                .use_boot_token(thread.id, claims.generation, claims.jti)
+                .boot_token_unused(thread.id, claims.generation, claims.jti)
                 .await?
             {
                 return Err(Close(close::UNAUTHORIZED, "boot token used"));
@@ -221,6 +222,7 @@ async fn run(core: Core, mut socket: WebSocket, token: Option<Secret>) {
         thread_id: thread.id,
         user_id: thread.user_id,
         generation: claims.generation,
+        boot_jti: (claims.kind == TokenKind::Boot).then_some(claims.jti),
         boot_id: hello.boot_id,
         acked: 0,
         last_input_sent: hello.last_input_seq,
@@ -284,6 +286,8 @@ struct Session {
     thread_id: Uuid,
     user_id: Uuid,
     generation: i64,
+    /// The boot token this connection came with, spent by the welcome.
+    boot_jti: Option<Uuid>,
     boot_id: Uuid,
     /// The highest `n` taken for `boot_id`.
     acked: i64,
@@ -457,6 +461,11 @@ impl Session {
             return Err(Close(close::STALE_GENERATION, "stale generation"));
         }
         let restore = self.restore_for(&thread).await?;
+        if let Some(jti) = self.boot_jti.take()
+            && !core.store.use_boot_token(thread_id, self.generation, jti).await?
+        {
+            return Err(Close(close::UNAUTHORIZED, "boot token used"));
+        }
         self.hold = self.restoring || thread.state() == ThreadState::Pausing;
         self.acked = thread.acked_event_n;
         let closed_turn_id = match hello.turn_id {

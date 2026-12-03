@@ -43,6 +43,11 @@ Rules:
 - A token for an older generation of the thread's sandbox is refused (close
   4410), so a stale or cloned VM cannot speak for the thread. When the
   control plane destroys or replaces a sandbox it bumps the generation.
+- The boot token is spent when the control plane sends the `welcome`, not
+  when the socket opens. A connection closed before its `welcome` (1011
+  when the restore plan cannot be built, for example) leaves it unspent,
+  and the daemon retries with the same boot token, which it keeps in
+  memory until a `welcome` arrives.
 - The session token rotates on every connect: each `welcome` carries a new
   one. The daemon writes the new token to its file before it acts on
   anything else in `welcome`, and its first message after that (a `status`)
