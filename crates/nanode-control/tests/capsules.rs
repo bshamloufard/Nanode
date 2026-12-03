@@ -483,6 +483,43 @@ async fn retention_keeps_two_manifests_and_stamps_the_right_blobs() {
     assert_eq!(fx.stamped().await, shas(&[&c]));
 }
 
+/// A manifest copy whose delete failed is not left behind: the sweep
+/// deletes it.
+#[tokio::test]
+async fn a_manifest_copy_that_could_not_be_deleted_is_swept() {
+    let db = need_db!();
+    let fx = Fx::new(db, CapsuleLimits::default()).await;
+    let (a, b, c, d) = (blob("a"), blob("b"), blob("c"), blob("d"));
+    fx.write(0, &[&a, &b]).await.unwrap();
+    fx.write(0, &[&a, &c]).await.unwrap();
+    fx.mem.fail_deletes(true);
+    fx.write(0, &[&a, &d]).await.unwrap();
+    let key = manifest_key(fx.thread.user_id, fx.thread.thread_id, 1);
+    assert!(fx.mem.object(&key).is_some(), "the delete was meant to fail");
+    assert_eq!(fx.retained().await, vec![2, 3]);
+
+    // Storage is still refusing: the sweep keeps it for the next one.
+    fx.caps.sweep_blobs().await.unwrap();
+    assert!(fx.mem.object(&key).is_some());
+
+    fx.mem.fail_deletes(false);
+    fx.caps.sweep_blobs().await.unwrap();
+    assert!(
+        fx.mem.object(&key).is_none(),
+        "the sweep deleted the orphaned copy"
+    );
+    assert!(
+        fx.mem
+            .object(&manifest_key(fx.thread.user_id, fx.thread.thread_id, 2))
+            .is_some()
+    );
+    assert!(
+        fx.mem
+            .object(&manifest_key(fx.thread.user_id, fx.thread.thread_id, 3))
+            .is_some()
+    );
+}
+
 #[tokio::test]
 async fn verify_reads_each_good_blob_once_and_catches_bad_ones() {
     let db = need_db!();

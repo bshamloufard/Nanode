@@ -335,26 +335,19 @@ impl Capsules for CapsuleService {
         {
             tracing::warn!(thread_id = %thread.thread_id, n, error = %e, "could not store the manifest's copy");
         }
-        // A deletion that began since the record may have listed the
-        // thread's objects before that copy landed: take it back.
-        match self.store.capsule_thread(thread.thread_id).await? {
-            Some(row) if !row.deleting => {}
-            _ => {
-                let key = manifest_key(thread.user_id, thread.thread_id, n);
-                if let Err(e) = self.objects.delete(&key).await {
-                    tracing::warn!(thread_id = %thread.thread_id, n, error = %e,
-                        "could not delete the manifest of a thread being deleted");
-                }
-            }
+        // Copies no row will name: those of dropped manifests, and this one
+        // when a deletion began since the record (it may have listed the
+        // thread's objects before the copy landed). Each is noted first, so
+        // a delete that fails is retried by the sweep.
+        let mut orphans: Vec<String> = recorded
+            .dropped
+            .iter()
+            .map(|old| manifest_key(thread.user_id, thread.thread_id, *old))
+            .collect();
+        if !matches!(self.store.capsule_thread(thread.thread_id).await?, Some(row) if !row.deleting) {
+            orphans.push(manifest_key(thread.user_id, thread.thread_id, n));
         }
-
-        for old in recorded.dropped {
-            let key = manifest_key(thread.user_id, thread.thread_id, old);
-            if let Err(e) = self.objects.delete(&key).await {
-                tracing::warn!(thread_id = %thread.thread_id, n = old, error = %e,
-                    "could not delete a manifest no longer retained");
-            }
-        }
+        self.delete_orphans(orphans).await?;
         Ok(CommitOutcome {
             capsule_n: n,
             committed: recorded.committed,
@@ -466,6 +459,11 @@ impl Capsules for CapsuleService {
     }
 
     async fn sweep_blobs(&self) -> Result<u64, CapsuleError> {
+        // Objects whose delete failed before.
+        let orphans = self.store.orphans(ORPHANS_PER_SWEEP).await?;
+        if let Err(e) = self.delete_noted(orphans).await {
+            tracing::warn!(error = %e, "sweep: forgetting deleted objects failed");
+        }
         let ttl = self.limits.unreferenced_blob_ttl;
         let threads = self.store.threads_with_old_blobs(ttl).await?;
         let mut deleted = 0u64;
@@ -520,6 +518,38 @@ impl Capsules for CapsuleService {
                 left.objects.len()
             ))
             .into());
+        }
+        Ok(())
+    }
+}
+
+/// How many noted orphans one sweep tries to delete.
+const ORPHANS_PER_SWEEP: i64 = 1000;
+
+impl CapsuleService {
+    /// Note `keys` as orphans, then delete them (data-model.md,
+    /// `capsule_orphans`). A failed delete stays noted for the sweep.
+    async fn delete_orphans(&self, keys: Vec<String>) -> Result<(), CapsuleError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        self.store.note_orphans(&keys).await?;
+        self.delete_noted(keys).await
+    }
+
+    /// Delete noted orphans; forget those that are gone.
+    async fn delete_noted(&self, keys: Vec<String>) -> Result<(), CapsuleError> {
+        let mut gone = Vec::new();
+        for key in keys {
+            match self.objects.delete(&key).await {
+                Ok(()) => gone.push(key),
+                Err(e) => {
+                    tracing::warn!(%key, error = %e, "could not delete an object no row names; the sweep tries again")
+                }
+            }
+        }
+        if !gone.is_empty() {
+            self.store.forget_orphans(&gone).await?;
         }
         Ok(())
     }

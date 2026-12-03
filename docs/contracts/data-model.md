@@ -42,6 +42,7 @@ append) and so locked the user's row.
 | `daemon_requests` | daemon request answered | `(thread_id, key)` primary key, `method`, `result` (json), `created_at`. Makes daemon requests idempotent; rows older than 24 hours are deleted by the sweep. |
 | `sandboxes` | sandbox ever created | `id`, `thread_id`, `generation`, `key` (unique), `provider`, `provider_ref` (empty until `create` returns), `state`, `size`, `created_at`, `paused_at`, `destroyed_at`, `last_seen_at`, `boot_jti`, `boot_used_at`, `session_jti` |
 | `capsules` | committed capsule | `(thread_id, n)` primary key, `manifest` (json), `at_seq`, `bytes`, `created_at` |
+| `capsule_orphans` | storage object to delete | `key` primary key, `since`; no foreign key (the thread may be gone) |
 | `capsule_blobs` | stored capsule blob | `(thread_id, sha256)` primary key, `bytes` (as storage reports it; empty until the first commit that uses it), `claimed_bytes` (the size `capsule.begin` was told, while `bytes` is empty), `created_at`, `verified_at`, `unreferenced_since` |
 | `artifacts` | artifact | `id`, `thread_id`, `user_id`, `kind`, `title`, `mime`, `bytes`, `storage_key`, `url`, `seq`, `expires_at` |
 | `approvals` | approval request | `id`, `thread_id`, `user_id`, `turn_id`, `item_id`, `kind`, `summary`, `details`, `decision` (empty while pending), `resolved_by`, `requested_seq`, `expires_at`, `resolved_at`, `used_at` (when an approved `push_default_branch` authorised its one push) |
@@ -303,9 +304,14 @@ interval to reconnect and no turn is aborted for the outage.
   than the `waking` deadline, which may be a create still in flight.
   Destroy the rest that Postgres does not know, believes destroyed, or holds
   for an older generation, and every running machine whose thread should
-  have none (`cold`, `failed`, `deleting`, or gone).
+  have none (`cold`, `failed`, `deleting`, or gone), except the paused
+  machine a `failed` thread keeps at its generation (Rules).
 - Delete capsule blobs unreferenced for 24 hours, under the thread's
   advisory lock.
+- Delete the objects in `capsule_orphans`: copies of manifests no longer
+  retained, or stored for a thread being deleted, whose first delete
+  failed. A commit notes each such key before it deletes the object, and
+  forgets it once the delete succeeds.
 - Delete artifacts past `expires_at`, and `daemon_requests` rows older than
   24 hours.
 

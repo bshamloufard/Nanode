@@ -133,6 +133,35 @@ impl Store {
         Ok(CapsuleTx { tx, thread_id })
     }
 
+    /// Record storage keys to delete, so that a delete that fails is
+    /// retried by the sweep.
+    pub async fn note_orphans(&self, keys: &[String]) -> StoreResult<()> {
+        sqlx::query("INSERT INTO capsule_orphans (key) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING")
+            .bind(keys)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Forget storage keys whose objects were deleted.
+    pub async fn forget_orphans(&self, keys: &[String]) -> StoreResult<()> {
+        sqlx::query("DELETE FROM capsule_orphans WHERE key = ANY($1)")
+            .bind(keys)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Storage keys whose delete has not succeeded yet, oldest first.
+    pub async fn orphans(&self, limit: i64) -> StoreResult<Vec<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT key FROM capsule_orphans ORDER BY since LIMIT $1")
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
     /// The thread's owner and latest capsule, when the thread exists.
     pub async fn capsule_thread(&self, thread_id: Uuid) -> StoreResult<Option<CapsuleThreadRow>> {
         let row = sqlx::query(THREAD_SQL)
