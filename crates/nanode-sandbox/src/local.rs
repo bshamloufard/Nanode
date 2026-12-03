@@ -34,12 +34,15 @@
 //! run in the machine's group: on Linux each daemon is started in a session
 //! of its own (with util-linux `setsid`), led by another placeholder
 //! (`sh`, which starts the daemon and becomes `sleep`). Every process the
-//! daemon starts stays in that session, whatever its group. The machine's
-//! processes are the machine's group and the members of its daemons'
-//! sessions, and `pause` (`SIGSTOP`), `resume` (`SIGCONT`), `force_stop`
-//! and `destroy` (`SIGKILL`) reach all of them. A session whose daemon has
-//! gone, with nothing but its placeholder left, is ended when the next
-//! daemon starts.
+//! daemon starts stays in that session, whatever its group, unless it
+//! starts a session of its own (a terminal's shell does: a pseudo-terminal
+//! needs one). So the machine's processes are found afresh each time they
+//! are signalled: the machine's group and the members of its daemons'
+//! sessions, every process below one of them, and the members of every
+//! session one of those leads. `pause` (`SIGSTOP`), `resume` (`SIGCONT`),
+//! `force_stop` and `destroy` (`SIGKILL`) reach all of them. A session
+//! whose daemon has gone, with nothing but its placeholder left, is ended
+//! when the next daemon starts.
 //!
 //! Every operation that changes a machine takes an exclusive `flock` on
 //! `<dir>/.lock` first, so concurrent calls from any number of provider
@@ -55,7 +58,9 @@
 //! way (an id above 1, not the provider's own session, a leader that leads
 //! it and started when recorded); a process of a trusted session is
 //! signalled through its process group, which cannot belong to another
-//! session.
+//! session. A process found below one of them is signalled through its
+//! group too: a group lies within the session of the process that made it,
+//! which is the machine's, or one a process of the machine made.
 //!
 //! **The run log.** `<root>/.running.log` records, one line per change, when
 //! a machine may start running (`up`: written by `create` and `resume`
@@ -68,9 +73,12 @@
 //! ([`read_run_log`]). A machine whose processes die by themselves stays
 //! `up` in the log until it is destroyed or force-stopped.
 //!
-//! Known limits: a process that leaves its session (with `setsid`), or an
-//! `exec` program that leaves the machine's group, escapes `pause` and
-//! `destroy`; if something outside the provider kills a placeholder
+//! Known limits: a process that starts a session of its own and whose
+//! parent then exits (`setsid` from a process group leader, a program that
+//! makes itself a daemon) is no longer below the machine and escapes
+//! `pause` and `destroy` (the daemon itself ends such processes of its
+//! terminals, by a mark in their environment), as does an `exec` program
+//! that leaves the machine's group; if something outside the provider kills a placeholder
 //! leader, the rest of its group or session can no longer be told from a
 //! stranger, so it is treated as dead and left running; and without
 //! `setsid` (or `/proc`) the daemon joins the machine's group as before,
@@ -1504,13 +1512,17 @@ fn proc_group_members(pgid: i32) -> Vec<(i32, char)> {
     members
 }
 
-/// The live processes in group `group` or in one of `sessions`.
+/// The live processes in group `group` or in one of `sessions`, every
+/// process below one of them, and the members of every session one of
+/// them leads (a session made later, such as a terminal's).
 #[cfg(target_os = "linux")]
 fn machine_members(group: Option<i32>, sessions: &[i32]) -> Vec<Member> {
+    use std::collections::{HashMap, HashSet};
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
-    let mut members = Vec::new();
+    // Every live process: (member, parent, session).
+    let mut all: Vec<(Member, i32, i32)> = Vec::new();
     for entry in entries.flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
             continue;
@@ -1519,15 +1531,51 @@ fn machine_members(group: Option<i32>, sessions: &[i32]) -> Vec<Member> {
         let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
             continue;
         };
-        let Some((state, pgrp)) = parse_stat(&stat) else {
+        let (Some((state, pgrp)), Some(ppid), Some(sid)) =
+            (parse_stat(&stat), parse_parent(&stat), parse_session(&stat))
+        else {
             continue;
         };
-        let in_session = parse_session(&stat).is_some_and(|sid| sessions.contains(&sid));
-        if (Some(pgrp) == group || in_session) && !matches!(state, 'Z' | 'X' | 'x') {
-            members.push(Member { pid, state, pgrp });
+        if !matches!(state, 'Z' | 'X' | 'x') {
+            all.push((Member { pid, state, pgrp }, ppid, sid));
         }
     }
+    let mut children: HashMap<i32, Vec<usize>> = HashMap::new();
+    let mut in_session: HashMap<i32, Vec<usize>> = HashMap::new();
+    for (i, (_, ppid, sid)) in all.iter().enumerate() {
+        children.entry(*ppid).or_default().push(i);
+        in_session.entry(*sid).or_default().push(i);
+    }
+    let mut todo: Vec<usize> = (0..all.len())
+        .filter(|&i| Some(all[i].0.pgrp) == group || sessions.contains(&all[i].2))
+        .collect();
+    let mut found: HashSet<usize> = HashSet::new();
+    while let Some(i) = todo.pop() {
+        if !found.insert(i) {
+            continue;
+        }
+        let (member, _, sid) = all[i];
+        todo.extend(children.get(&member.pid).into_iter().flatten().copied());
+        if sid == member.pid {
+            todo.extend(in_session.get(&sid).into_iter().flatten().copied());
+        }
+    }
+    let me = i32::try_from(std::process::id()).unwrap_or(-1);
+    let mut members: Vec<Member> = found
+        .into_iter()
+        .map(|i| all[i].0)
+        // Never the provider itself or a group it may not signal.
+        .filter(|m| m.pid > 1 && m.pid != me && signallable(m.pgrp))
+        .collect();
+    members.sort_unstable_by_key(|m| m.pid);
     members
+}
+
+/// Field 4 (`ppid`) of a `/proc/<pid>/stat` line.
+#[cfg(target_os = "linux")]
+fn parse_parent(stat: &str) -> Option<i32> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// Field 6 (`session`) of a `/proc/<pid>/stat` line.

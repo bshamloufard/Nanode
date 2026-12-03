@@ -864,6 +864,82 @@ async fn a_daemon_that_dies_leaves_its_programs_to_be_ended() {
     assert_eq!(fx.home_processes(&m), []);
 }
 
+/// A daemon with a terminal: a child in a session of its own made after the
+/// daemon started (a pseudo-terminal's shell needs one), whose own child
+/// counts.
+const A_TERMINAL: &str = r#"#!/bin/sh
+mkdir -p "$NANODE_HOME/run"
+exec flock -o -n "$NANODE_HOME/run/nanoded.lock" bash -c 'setsid bash -c '"'"'(while :; do echo x >> "$HOME/counter"; sleep 0.02; done) & wait'"'"' &
+while :; do sleep 1; done'
+"#;
+
+#[tokio::test]
+async fn a_terminal_in_a_session_made_later_is_paused_resumed_and_ended() {
+    let fx = Fixture::new();
+    std::fs::write(&fx.provider.config.daemon_bin, A_TERMINAL).expect("write the stand-in");
+    let m = fx.create().await;
+    fx.provider.start_daemon(&m, &boot()).await.expect("start_daemon");
+    fx.counter_grows(&m, 0).await;
+    // The counting child is in a session the provider did not record.
+    let recorded: Vec<i32> = fx.meta(&m).sessions.iter().map(|s| s.sid).collect();
+    let sessions: Vec<i32> = fx
+        .home_processes(&m)
+        .iter()
+        .filter_map(|(pid, _)| parse_session(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?))
+        .collect();
+    assert!(
+        sessions.iter().any(|s| !recorded.contains(s)),
+        "a process is in a session made later: {sessions:?}, recorded {recorded:?}"
+    );
+
+    fx.provider.pause(&m).await.expect("pause");
+    let home = fx.home_processes(&m);
+    assert!(
+        home.iter().all(|(_, state)| is_stopped(*state)),
+        "a process of the machine still runs: {home:?}"
+    );
+    assert!(counter_frozen(&fx, &m).await, "the counter ran on while paused");
+    assert_eq!(
+        fx.provider.resume(&m, &boot()).await.expect("resume"),
+        ResumeOutcome::Memory
+    );
+    fx.counter_grows(&m, fx.counter_len(&m)).await;
+    assert!(
+        fx.home_processes(&m).iter().all(|(_, state)| !is_stopped(*state)),
+        "resume left a process stopped"
+    );
+    fx.provider.destroy(&m).await.expect("destroy");
+    assert_eq!(fx.home_processes(&m), [], "no process of the machine is left");
+}
+
+#[test]
+fn a_machines_processes_hold_what_is_below_them_and_the_sessions_they_lead() {
+    // This test's process starts a child in a session of its own, with a
+    // child of its own: both are below this process.
+    let mut child = std::process::Command::new("setsid")
+        .args(["sh", "-c", "sleep 30 & wait"])
+        .spawn()
+        .expect("setsid");
+    let pid = i32::try_from(child.id()).expect("pid");
+    let mut found = Vec::new();
+    for _ in 0..200 {
+        let me = parse_session(&std::fs::read_to_string("/proc/self/stat").expect("stat")).expect("session");
+        // Seeded with this process's own session: the provider's own
+        // process and group are left out, what is below is found.
+        found = machine_members(None, &[me]);
+        if found.iter().filter(|m| m.pgrp == pid).count() >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let me = i32::try_from(std::process::id()).expect("pid");
+    assert!(found.iter().all(|m| m.pid != me), "never the provider itself");
+    assert!(found.iter().any(|m| m.pid == pid), "{found:?}");
+    assert!(found.iter().filter(|m| m.pgrp == pid).count() >= 2, "{found:?}");
+    let _ = killpg(Pid::from_raw(pid), Signal::SIGKILL);
+    let _ = child.wait();
+}
+
 #[tokio::test]
 async fn a_session_with_only_its_placeholder_left_is_ended_at_the_next_start() {
     let fx = Fixture::new();
