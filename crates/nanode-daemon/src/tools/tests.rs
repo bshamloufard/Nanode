@@ -1,6 +1,7 @@
 //! The screen tools against the real programs: an `Xvfb` display each test
 //! starts, Chromium, `ffmpeg`, `ffprobe` and `xdotool`. A test whose program
-//! is missing says so and passes without running.
+//! is missing prints a `SKIPPED:` line naming it and passes without running,
+//! unless `NANODE_REQUIRE_SCREEN=1`, which makes it fail.
 //!
 //! The control plane is a stand-in that answers `artifact.begin` and
 //! `artifact.commit` with the shapes of daemon-protocol.md and serves the
@@ -45,13 +46,22 @@ fn on_path(program: &str) -> bool {
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
 }
 
-/// Skips the test, saying why, when a program is missing.
+/// Whether a missing program fails the test instead of skipping it
+/// (`NANODE_REQUIRE_SCREEN=1`, set in CI and in the final runs).
+fn screen_required() -> bool {
+    std::env::var("NANODE_REQUIRE_SCREEN").is_ok_and(|v| v == "1")
+}
+
+/// Skips the test, saying why, when a program is missing; fails it instead
+/// when [`screen_required`].
 macro_rules! need_programs {
     () => {
         match programs() {
             Ok(bin) => bin,
             Err(why) => {
-                eprintln!("SKIPPED: {why}; the screen tools' test needs Xvfb, Chromium, ffmpeg and xdotool");
+                let why = format!("{why}; the screen tools' test needs Xvfb, Chromium, ffmpeg, ffprobe and xdotool");
+                assert!(!screen_required(), "NANODE_REQUIRE_SCREEN=1 and {why}");
+                eprintln!("SKIPPED: {why}");
                 return;
             }
         }
