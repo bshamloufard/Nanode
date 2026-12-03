@@ -299,14 +299,20 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         crate::github::link::CALLBACK_TIMEOUT,
         request_timeout,
     ));
-    let sockets = Router::new()
-        .route("/v1/ws", get(crate::client_ws::upgrade))
-        .route("/v1/daemon/ws", get(crate::daemon_ws::upgrade));
-    let router = api
+    // The request limit covers the routes clients call. The daemon's socket
+    // and the proxies, which sandboxes call (many from one address), are
+    // not limited by it.
+    let client = api
         .merge(desktop)
         .merge(diff)
         .merge(github_pages)
-        .merge(sockets)
+        .route("/v1/ws", get(crate::client_ws::upgrade))
+        .layer(axum::middleware::from_fn_with_state(
+            core.clone(),
+            crate::rate::limit_requests,
+        ));
+    let router = client
+        .route("/v1/daemon/ws", get(crate::daemon_ws::upgrade))
         .with_state(core.clone())
         .merge(crate::model_proxy::router(ModelProxyState {
             config: config.clone(),
@@ -350,7 +356,11 @@ impl Service {
     /// shutdown token) is triggered.
     pub async fn serve(self, listener: tokio::net::TcpListener) -> std::io::Result<()> {
         let token = self.core.shutdown.clone();
-        axum::serve(listener, self.router)
+        // The peer's address, for the request limit.
+        let app = self
+            .router
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        axum::serve(listener, app)
             .with_graceful_shutdown(async move { token.cancelled().await })
             .await
     }

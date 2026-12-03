@@ -160,6 +160,10 @@ async fn admit(core: &Core, token: Option<Secret>) -> Result<(Claims, ThreadRow)
     if !thread.state().admits_daemon() {
         return Err(Close(close::NOT_RUNNING, "thread not running"));
     }
+    // Its thread is about to move to `deleting`.
+    if core.store.account_deleting(thread.user_id).await? {
+        return Err(Close(close::NOT_RUNNING, "account being deleted"));
+    }
     match claims.kind {
         TokenKind::Boot => {
             // Spent by the welcome, once the restore plan is in hand.

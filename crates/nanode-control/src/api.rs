@@ -33,7 +33,8 @@ use crate::store::{CreateOutcome, NewThread, ThreadRow};
 /// Characters of the first message used as a thread's title.
 const TITLE_FROM_MESSAGE_CHARS: usize = 80;
 
-/// The user a request is made for, from its bearer token.
+/// The user a request is made for, from its bearer token. A user whose
+/// account is being deleted is refused with 409 `account_deleting`.
 #[derive(Debug, Clone, Copy)]
 pub struct User(pub Uuid);
 
@@ -41,14 +42,30 @@ impl FromRequestParts<Core> for User {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, core: &Core) -> Result<Self, ApiError> {
-        let token = crate::auth::bearer(&parts.headers).ok_or_else(ApiError::unauthorized)?;
-        let user = core.verifier.verify(token).await.map_err(|e| {
-            tracing::debug!(error = %e, "access token refused");
-            ApiError::unauthorized()
-        })?;
-        core.ensure_user(user.user_id).await?;
-        Ok(Self(user.user_id))
+        let auth = verified_user(parts, core).await?;
+        let user = auth.user_id;
+        // Before `ensure_user`, which would make a settings row again.
+        if core.store.account_deletion(user).await?.refuses(auth.issued_at) {
+            return Err(crate::account::account_deleting());
+        }
+        if !core.ensure_user(user).await? {
+            return Err(ApiError::unauthorized());
+        }
+        Ok(Self(user))
     }
+}
+
+/// The user a valid bearer token names, verified by the request limit
+/// already or here.
+pub(crate) async fn verified_user(parts: &Parts, core: &Core) -> Result<crate::auth::AuthUser, ApiError> {
+    if let Some(crate::rate::Verified(user)) = parts.extensions.get() {
+        return Ok(*user);
+    }
+    let token = crate::auth::bearer(&parts.headers).ok_or_else(ApiError::unauthorized)?;
+    core.verifier.verify(token).await.map_err(|e| {
+        tracing::debug!(error = %e, "access token refused");
+        ApiError::unauthorized()
+    })
 }
 
 /// A JSON body; a malformed one is 400 `invalid_request`.
@@ -113,7 +130,7 @@ pub fn router() -> Router<Core> {
         .route("/v1/threads/{id}/messages", post(send_message))
         .route("/v1/threads/{id}/abort", post(abort))
         .route("/v1/threads/{id}/approvals/{approval_id}", post(decide))
-        .route("/v1/me", get(me))
+        .route("/v1/me", get(me).delete(crate::account::delete_me))
         .route("/v1/me/settings", axum::routing::patch(patch_settings))
         .route("/v1/models", get(models))
         .route("/internal/cron/tick", post(cron_tick))
@@ -271,6 +288,7 @@ async fn create_thread(
         CreateOutcome::MessageIdUsed => Err(ApiError::invalid(
             "message.client_msg_id is already used by a message of another thread.",
         )),
+        CreateOutcome::AccountDeleting => Err(crate::account::account_deleting()),
     }
 }
 
@@ -493,6 +511,7 @@ async fn decide(
 fn limits(core: &Core) -> Limits {
     Limits {
         max_active_threads: core.config.max_active_threads_limit,
+        deletes_sign_in: core.config.sign_in_admin.is_some(),
     }
 }
 

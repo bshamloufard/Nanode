@@ -88,6 +88,17 @@ pub struct AuthConfig {
     pub legacy_hs256_secret: Option<Secret>,
 }
 
+/// Supabase Auth's admin API, used only to delete the sign-in user of an
+/// account being deleted (client-protocol.md, Deleting the account).
+#[derive(Debug, Clone)]
+pub struct SignInAdminConfig {
+    /// Supabase Auth's base, `{SUPABASE_URL}/auth/v1`.
+    pub auth_url: Url,
+    /// The project's secret key (`SUPABASE_SECRET_KEY`). Sent to `auth_url`
+    /// and nowhere else; never logged.
+    pub secret_key: Secret,
+}
+
 /// Model provider settings.
 #[derive(Debug, Clone)]
 pub struct AnthropicConfig {
@@ -222,6 +233,14 @@ pub struct Config {
     /// or `SECRETS_ENCRYPTION_KEYS` = `version:key,…`). `None` when neither
     /// is set: the secrets routes answer `unavailable`.
     pub secrets_keys: Option<crate::secrets::KeyRing>,
+    /// Supabase Auth's admin API (`SUPABASE_SECRET_KEY`). `None` when unset:
+    /// deleting an account leaves the sign-in user, and `limits` says so.
+    pub sign_in_admin: Option<SignInAdminConfig>,
+    /// How many proxies in front of the service append to
+    /// `X-Forwarded-For` and are trusted (`NANODE_TRUSTED_PROXY_HOPS`). 0:
+    /// the header is ignored and a request's address is its peer's; n: the
+    /// nth address from the right (crate::rate).
+    pub trusted_proxy_hops: u32,
 }
 
 const DEFAULT_MODEL: &str = "claude-opus-5-5";
@@ -361,6 +380,19 @@ impl Config {
             }
         };
 
+        let sign_in_admin = match opt("SUPABASE_SECRET_KEY") {
+            None => None,
+            Some(key) => Some(SignInAdminConfig {
+                auth_url: url("SUPABASE_URL", format!("{}/auth/v1", trimmed(&supabase_url)))?,
+                secret_key: Secret::new(key),
+            }),
+        };
+        let trusted_proxy_hops =
+            u32::try_from(number("NANODE_TRUSTED_PROXY_HOPS", 0)?).map_err(|_| ConfigError::Invalid {
+                name: "NANODE_TRUSTED_PROXY_HOPS",
+                why: "too large".to_owned(),
+            })?;
+
         let port = number("PORT", 8080)?;
         Ok(Self {
             port: u16::try_from(port).map_err(|_| ConfigError::Invalid {
@@ -419,6 +451,8 @@ impl Config {
                 opt("SECRETS_ENCRYPTION_KEY"),
                 opt("SECRETS_ENCRYPTION_KEYS"),
             )?,
+            sign_in_admin,
+            trusted_proxy_hops,
         })
     }
 
@@ -648,6 +682,37 @@ mod tests {
         );
         // Without a team, push is off and no topic is needed.
         assert!(Config::for_tests().apns.is_none());
+    }
+
+    #[test]
+    fn the_sign_in_admin_key_and_proxy_hops_are_read() {
+        let with = |key: Option<&'static str>, hops: Option<&'static str>| {
+            move |name: &str| match name {
+                "SUPABASE_SECRET_KEY" => key.map(str::to_owned),
+                "NANODE_TRUSTED_PROXY_HOPS" => hops.map(str::to_owned),
+                "PUBLIC_BASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+                "SUPABASE_URL" => Some("http://127.0.0.1:2/".to_owned()),
+                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                _ => None,
+            }
+        };
+        let none = Config::from_lookup(with(None, None)).expect("config");
+        assert!(none.sign_in_admin.is_none());
+        assert_eq!(none.trusted_proxy_hops, 0);
+        let set = Config::from_lookup(with(Some("sb_secret_dummy"), Some("2"))).expect("config");
+        let admin = set.sign_in_admin.expect("the admin API");
+        assert_eq!(admin.auth_url.as_str(), "http://127.0.0.1:2/auth/v1");
+        assert_eq!(admin.secret_key.expose(), "sb_secret_dummy");
+        assert_eq!(set.trusted_proxy_hops, 2);
+        assert!(!format!("{:?}", Config::from_lookup(with(Some("sb_secret_dummy"), None))).contains("dummy"));
+        assert!(matches!(
+            Config::from_lookup(with(None, Some("one"))),
+            Err(ConfigError::Invalid {
+                name: "NANODE_TRUSTED_PROXY_HOPS",
+                ..
+            })
+        ));
     }
 
     #[test]

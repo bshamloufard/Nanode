@@ -37,6 +37,8 @@ pub struct AuthUser {
     pub user_id: Uuid,
     /// From `exp`.
     pub expires_at: DateTime<Utc>,
+    /// From `iat`, when the token has one.
+    pub issued_at: Option<DateTime<Utc>>,
 }
 
 /// Why a token was refused. The caller answers 401 or closes with 4401 for
@@ -64,6 +66,8 @@ pub enum AuthError {
 struct Claims {
     sub: String,
     exp: i64,
+    #[serde(default)]
+    iat: Option<i64>,
 }
 
 struct KeySet {
@@ -255,7 +259,12 @@ impl Verifier {
         let user_id =
             Uuid::parse_str(&data.claims.sub).map_err(|_| AuthError::Invalid("sub is not a UUID".into()))?;
         let expires_at = DateTime::from_timestamp(data.claims.exp, 0).ok_or(AuthError::Malformed)?;
-        Ok(AuthUser { user_id, expires_at })
+        let issued_at = data.claims.iat.and_then(|t| DateTime::from_timestamp(t, 0));
+        Ok(AuthUser {
+            user_id,
+            expires_at,
+            issued_at,
+        })
     }
 }
 

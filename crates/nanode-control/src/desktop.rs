@@ -17,12 +17,12 @@
 //! running desktop; a user who only watches gets the thread's idle time
 //! from their last request, then the thread pauses and the URL is revoked.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::routing::post;
 use axum::{Json, Router};
@@ -46,9 +46,6 @@ pub const LIVE_VIEW_MAX_TTL: Duration = Duration::from_secs(60 * 60);
 /// Live views one thread may have at once; a new one revokes the oldest.
 pub const LIVE_VIEWS_PER_THREAD: usize = 2;
 
-/// The window the per-user count of live-view requests is kept over.
-const REQUEST_WINDOW: Duration = Duration::from_secs(60);
-
 /// One exposed port, held until it is revoked or expires.
 struct Held {
     generation: i64,
@@ -64,11 +61,6 @@ struct Views {
     /// the thread's live views were revoked since the request began.
     asking: HashMap<u64, (Uuid, bool)>,
     next_ask: u64,
-    /// Each user's live-view requests of the last minute, oldest first; at
-    /// most the per-minute limit each.
-    requests: HashMap<Uuid, VecDeque<Instant>>,
-    /// When users with no request in the last minute were last forgotten.
-    swept: Option<Instant>,
 }
 
 /// The live views handed out and not yet revoked, by thread. In memory:
@@ -81,6 +73,8 @@ struct Views {
 #[derive(Default)]
 pub struct LiveViews {
     inner: Mutex<Views>,
+    /// Each user's live-view requests of the last minute.
+    requests: crate::rate::PerMinute,
 }
 
 /// One live-view request watching its thread; dropping it ends the watch.
@@ -106,27 +100,7 @@ impl LiveViews {
     /// until another is allowed when the user made `per_minute` of them in
     /// the last minute; a refused request is not counted.
     fn admit(&self, user: Uuid, per_minute: usize, now: Instant) -> Result<(), Duration> {
-        let mut views = self.lock();
-        let recent = |t: &Instant| now.saturating_duration_since(*t) < REQUEST_WINDOW;
-        // Users with no request in the last minute are forgotten, once a
-        // minute: the map holds the users of the last two minutes at most.
-        if views
-            .swept
-            .is_none_or(|t| now.saturating_duration_since(t) >= REQUEST_WINDOW)
-        {
-            views.requests.retain(|_, q| q.back().is_some_and(recent));
-            views.swept = Some(now);
-        }
-        let list = views.requests.entry(user).or_default();
-        while list.front().is_some_and(|t| !recent(t)) {
-            list.pop_front();
-        }
-        if list.len() >= per_minute {
-            let oldest = list.front().copied().unwrap_or(now);
-            return Err(REQUEST_WINDOW.saturating_sub(now.saturating_duration_since(oldest)));
-        }
-        list.push_back(now);
-        Ok(())
+        self.requests.admit(user, per_minute, now)
     }
 
     /// Hold `held` for the thread, unless its live views were revoked since
@@ -421,22 +395,9 @@ fn client_url(kind: LiveViewKind, exposed: &Url, web_path: &WebPath) -> Option<(
 async fn live_view(State(core): State<Core>, User(user): User, P(id): P<Uuid>) -> HttpResponse {
     let per_minute = core.tunables.live_view_requests_per_minute;
     if let Err(wait) = core.live_views.admit(user, per_minute, Instant::now()) {
-        return too_many_live_views(wait);
+        return crate::rate::rate_limited(wait, "Too many live-view requests; retry after the time given.");
     }
     make_live_view(core, user, id).await.into_response()
-}
-
-/// 429 `rate_limited`, with `Retry-After` in whole seconds (at least one).
-fn too_many_live_views(wait: Duration) -> HttpResponse {
-    let secs = (wait.as_secs() + u64::from(wait.subsec_nanos() > 0)).max(1);
-    let mut r = ApiError::new(
-        ErrorCode::RateLimited,
-        "Too many live-view requests; retry after the time given.",
-    )
-    .into_response();
-    r.headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from(secs));
-    r
 }
 
 /// The live view, once the request is admitted.
@@ -680,11 +641,10 @@ mod tests {
         assert_eq!(views.admit(b, 6, at(10)), Ok(()), "per user");
         // Refused requests are not counted: the user may go on at 60 s.
         assert_eq!(views.admit(a, 6, at(60)), Ok(()));
-        assert_eq!(views.lock().requests[&a].len(), 6, "at most the limit is kept");
+        assert_eq!(views.requests.held(a).1, 6, "at most the limit is kept");
         // Users with no request in the last minute are forgotten.
         assert_eq!(views.admit(b, 6, at(200)), Ok(()));
-        assert_eq!(views.lock().requests.len(), 1);
-        assert_eq!(views.lock().requests[&b].len(), 1);
+        assert_eq!(views.requests.held(b), (1, 1));
     }
 
     fn path() -> WebPath {

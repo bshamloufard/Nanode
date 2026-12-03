@@ -138,6 +138,18 @@ pub struct Tunables {
     /// GitHub: how long a webhook delivery's work may stay undone before
     /// the tick takes it up (1 minute).
     pub webhook_work_stale: Duration,
+    /// The request limit (client-protocol.md, Request limit): a user's
+    /// requests to the HTTP API a second, on average (20).
+    pub user_requests_per_sec: u32,
+    /// The most a user may make at once after a quiet spell (200).
+    pub user_request_burst: u32,
+    /// Requests a second from one address without a valid token (5).
+    pub address_requests_per_sec: u32,
+    /// The most one address may make at once without a valid token (50).
+    pub address_request_burst: u32,
+    /// The most addresses with a bucket of their own; past it, new
+    /// addresses share one (`rate::Buckets::admit`) (100 000).
+    pub address_buckets_max: usize,
 }
 
 impl Default for Tunables {
@@ -193,6 +205,11 @@ impl Default for Tunables {
             install_urls_per_minute: 6,
             github_repos_ttl: Duration::from_secs(60),
             webhook_work_stale: Duration::from_secs(60),
+            user_requests_per_sec: 20,
+            user_request_burst: 200,
+            address_requests_per_sec: 5,
+            address_request_burst: 50,
+            address_buckets_max: 100_000,
         }
     }
 }
@@ -255,6 +272,8 @@ pub struct CoreInner {
     thread_locks: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     /// Users whose settings row is known to exist.
     seen_users: Mutex<std::collections::HashSet<Uuid>>,
+    /// The request limit's buckets (client-protocol.md, Request limit).
+    pub requests: crate::rate::RequestLimits,
     /// Stops background work and sockets on shutdown.
     pub shutdown: tokio_util::sync::CancellationToken,
     /// When this process started. The reaper measures a daemon's absence and
@@ -329,6 +348,7 @@ impl Core {
             github_state: parts.github_state,
             thread_locks: Mutex::new(HashMap::new()),
             seen_users: Mutex::new(std::collections::HashSet::new()),
+            requests: crate::rate::RequestLimits::default(),
             shutdown: tokio_util::sync::CancellationToken::new(),
             started_at: chrono::Utc::now(),
             timer: tokio::sync::Notify::new(),
@@ -347,7 +367,7 @@ impl Core {
         self.timer.notified().await;
     }
 
-    fn thread_lock(&self, thread_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn thread_lock(&self, thread_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self
             .thread_locks
             .lock()
@@ -418,22 +438,41 @@ impl Core {
     }
 
     /// Make sure the user has a settings row (first sight of the user).
-    pub async fn ensure_user(&self, user_id: Uuid) -> StoreResult<()> {
+    /// `false` when the sign-in user no longer exists (deleted with the
+    /// account): the caller refuses the token.
+    pub async fn ensure_user(&self, user_id: Uuid) -> StoreResult<bool> {
         let known = self
             .seen_users
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(&user_id);
         if known {
-            return Ok(());
+            return Ok(true);
         }
-        self.store
+        if !self
+            .store
             .ensure_user(user_id, self.tunables.create_auth_users)
-            .await?;
+            .await?
+        {
+            return Ok(false);
+        }
         self.seen_users
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(user_id);
-        Ok(())
+        Ok(true)
+    }
+
+    /// Forget what this process remembers of the user: that their
+    /// settings row exists, their request limit, and cached GitHub answers
+    /// (an account being deleted, at its first step and at its last).
+    pub(crate) fn forget_user(&self, user_id: Uuid) {
+        self.seen_users
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&user_id);
+        self.requests.users.forget(&user_id);
+        self.github_state.forget_user(user_id);
+        self.github_state.install_urls.forget(user_id);
     }
 }

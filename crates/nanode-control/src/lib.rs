@@ -8,6 +8,7 @@
 //! The seams between the parts built side by side in phase 1 are in
 //! [`seams`]; tokens in [`tokens`]; every setting in [`config`].
 
+pub mod account;
 pub mod api;
 pub mod app;
 pub mod artifacts;
