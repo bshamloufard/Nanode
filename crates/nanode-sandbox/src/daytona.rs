@@ -78,8 +78,12 @@ enum Posted {
     /// Try again after a wait (409, rate limit, 5xx, timeout), with
     /// Daytona's hint.
     Wait(Option<Duration>),
-    /// 400: the state moved under us; read it again.
+    /// 400, and the state has moved since: read it again.
     Reread,
+    /// 400 (not a quota), with Daytona's message: the state moved under
+    /// us, or Daytona will not do it. Only `sort_posted` answers this;
+    /// `post_action` turns it into `Reread` or `Fatal`.
+    Refused(String),
 }
 
 impl DaytonaProvider {
@@ -272,21 +276,54 @@ impl DaytonaProvider {
         }
     }
 
-    /// `POST /sandbox/{id}/{action}`, sorted into what the loop does next.
-    async fn post_action(&self, id: &str, action: &str, deadline: Instant) -> Result<Posted, ProviderError> {
+    /// `POST /sandbox/{id}/{action}` on a sandbox last seen in state
+    /// `before`, sorted into what the loop does next.
+    ///
+    /// Daytona answers 400 both when the state moved under us (the action
+    /// no longer applies) and when it will not do the action at all. The
+    /// sandbox is read once more to tell them apart: if it is still in
+    /// `before`, nothing is moving, so posting again would loop until the
+    /// deadline; that is `Fatal`, with Daytona's message.
+    async fn post_action(
+        &self,
+        id: &str,
+        action: &str,
+        before: &str,
+        deadline: Instant,
+    ) -> Result<Posted, ProviderError> {
         let url = self.api(&["sandbox", id, action])?;
         tracing::info!(sandbox = id, action, "daytona lifecycle call");
-        self.sort_posted(
+        let posted = self.sort_posted(
             self.http
                 .send_json(self.http.request(Method::POST, url), deadline)
                 .await,
-        )
+        )?;
+        let Posted::Refused(message) = posted else {
+            return Ok(posted);
+        };
+        match self.read(id, deadline).await? {
+            Some(sb) if sb.state() == before && !is_transitional(before) => {
+                tracing::warn!(
+                    sandbox = id,
+                    action,
+                    state = before,
+                    "daytona refused a lifecycle call"
+                );
+                Err(ProviderError::fatal(format!(
+                    "Daytona refused to {action} the sandbox in state {before}: {message}"
+                )))
+            }
+            // Moved (or gone): the loop reads it again and carries on.
+            _ => Ok(Posted::Reread),
+        }
     }
 
     fn sort_posted(&self, result: Result<WireSandbox, Failure>) -> Result<Posted, ProviderError> {
         match result {
             Ok(sb) => Ok(Posted::Accepted(sb)),
-            Err(f) if f.code() == Some(400) && !http::is_quota_message(&f.message) => Ok(Posted::Reread),
+            Err(f) if f.code() == Some(400) && !http::is_quota_message(&f.message) => {
+                Ok(Posted::Refused(f.message))
+            }
             Err(f) => match f.to_error() {
                 ProviderError::Transient { retry_after } => Ok(Posted::Wait(retry_after)),
                 other => Err(other),
@@ -305,11 +342,11 @@ impl DaytonaProvider {
                 "started" => return Ok(sb),
                 "error" | "build_failed" => return Err(sandbox_error(&sb)),
                 "destroying" => return Err(ProviderError::NotFound),
-                "stopped" | "paused" | "archived" if !asked_start => {
-                    match self.post_action(id, "start", deadline).await? {
+                state @ ("stopped" | "paused" | "archived") if !asked_start => {
+                    match self.post_action(id, "start", state, deadline).await? {
                         Posted::Accepted(_) => asked_start = true,
                         Posted::Wait(h) => hint = h,
-                        Posted::Reread => {}
+                        Posted::Reread | Posted::Refused(_) => {}
                     }
                 }
                 _ => {}
@@ -608,10 +645,10 @@ impl SandboxProvider for DaytonaProvider {
                     tracing::warn!(sandbox = id, "daytona rolled the pause back");
                     return Err(ProviderError::transient());
                 }
-                "started" => match self.post_action(id, "pause", deadline).await? {
+                "started" => match self.post_action(id, "pause", "started", deadline).await? {
                     Posted::Accepted(sb) => accepted = sb.state() != "started",
                     Posted::Wait(h) => hint = h,
-                    Posted::Reread => {}
+                    Posted::Reread | Posted::Refused(_) => {}
                 },
                 "error" | "build_failed" => return Err(sandbox_error(&sb)),
                 "destroying" => return Err(ProviderError::NotFound),
@@ -633,8 +670,8 @@ impl SandboxProvider for DaytonaProvider {
                 state @ ("paused" | "stopped" | "archived") => {
                     memory_lost |= state != "paused";
                     // The toolbox does not answer while paused: start first.
-                    match self.post_action(id, "start", deadline).await? {
-                        Posted::Accepted(_) | Posted::Reread => {}
+                    match self.post_action(id, "start", state, deadline).await? {
+                        Posted::Accepted(_) | Posted::Reread | Posted::Refused(_) => {}
                         Posted::Wait(h) => hint = h,
                     }
                 }
@@ -674,6 +711,11 @@ impl SandboxProvider for DaytonaProvider {
                     // A sandbox with fork children cannot be deleted.
                     Ok(Posted::Reread) => {
                         return Err(ProviderError::fatal("Daytona refused to delete the sandbox"));
+                    }
+                    Ok(Posted::Refused(message)) => {
+                        return Err(ProviderError::fatal(format!(
+                            "Daytona refused to delete the sandbox: {message}"
+                        )));
                     }
                     Err(ProviderError::NotFound) => return Ok(()),
                     Err(e) => return Err(e),
@@ -880,10 +922,12 @@ impl ProviderCheckHooks for DaytonaProvider {
             let sb = self.read(id, deadline).await?.ok_or(ProviderError::NotFound)?;
             match sb.state() {
                 "stopped" | "archived" => return Ok(()),
-                "started" | "paused" => match self.post_action(id, "stop", deadline).await? {
-                    Posted::Accepted(_) | Posted::Reread => {}
-                    Posted::Wait(h) => hint = h,
-                },
+                state @ ("started" | "paused") => {
+                    match self.post_action(id, "stop", state, deadline).await? {
+                        Posted::Accepted(_) | Posted::Reread | Posted::Refused(_) => {}
+                        Posted::Wait(h) => hint = h,
+                    }
+                }
                 "error" | "build_failed" => return Err(sandbox_error(&sb)),
                 "destroying" => return Err(ProviderError::NotFound),
                 _ => {}

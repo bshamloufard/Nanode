@@ -760,6 +760,51 @@ async fn lifecycle_calls_wait_out_a_busy_sandbox_fake_only() {
     env.finish().await;
 }
 
+/// A 400 that leaves the sandbox where it was is Daytona refusing the
+/// action, not the state moving: it used to be posted again until the
+/// lifecycle deadline and then reported as `Transient`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_lifecycle_call_is_fatal_with_daytonas_message_fake_only() {
+    let env = Env::new().await;
+    let sb = env.create().await;
+    let p = env.provider(|c| c.deadlines.lifecycle = Duration::from_secs(20));
+    // Every try is refused, as Daytona would.
+    let refuse = |path: &str| {
+        Fault::status(400, 10_000)
+            .method("POST")
+            .path(path)
+            .message("Sandbox runner is unschedulable")
+    };
+    for (action, path) in [("pause", "/pause"), ("stop", "/stop")] {
+        env.fake.fail(refuse(path));
+        let started = Instant::now();
+        let r = match action {
+            "pause" => p.pause(&sb).await.map(|_| ()),
+            _ => p.force_stop(&sb).await,
+        };
+        env.fake.clear_faults();
+        match r {
+            Err(ProviderError::Fatal { message }) => {
+                assert!(message.contains("unschedulable"), "{action}: {message}");
+                assert!(!message.contains(env.fake.api_key()), "{action}: {message}");
+            }
+            other => panic!("{action}: expected Fatal, got {other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "{action} looped");
+    }
+    assert_eq!(p.pause(&sb).await, Ok(PauseKind::Memory));
+    env.fake.fail(refuse("/start"));
+    let r = p.resume(&sb, &boot()).await;
+    env.fake.clear_faults();
+    match r {
+        Err(ProviderError::Fatal { message }) => assert!(message.contains("unschedulable"), "{message}"),
+        other => panic!("resume: expected Fatal, got {other:?}"),
+    }
+    // Once nothing refuses, the same sandbox resumes.
+    assert_eq!(p.resume(&sb, &boot()).await, Ok(ResumeOutcome::Restarted));
+    env.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_create_that_ends_in_error_is_fatal_fake_only() {
     let env = Env::new().await;

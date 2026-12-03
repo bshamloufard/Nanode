@@ -287,6 +287,11 @@ impl FakeDaytona {
         self.shared.world().faults.push(fault);
     }
 
+    /// Drops every scripted failure not yet used up.
+    pub fn clear_faults(&self) {
+        self.shared.world().faults.clear();
+    }
+
     /// Fails the next `times` requests with `status`.
     pub fn fail_next(&self, times: u32, status: u16) {
         self.fail(Fault::status(status, times));
