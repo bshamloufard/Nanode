@@ -231,7 +231,9 @@ pub fn processes_of(dir: &Path, group: Option<i32>) -> Vec<Proc> {
 /// The directories outside its profile that each running browser of
 /// `procs` holds: Chromium keeps its single-instance socket in a directory
 /// of its own under the temporary directory (`SingletonSocket` in the
-/// profile links there), and only a clean exit removes it.
+/// profile links there), and only a clean exit removes it. When that
+/// temporary directory is a link (the daemon gives a short one in `/tmp`
+/// when the home is too deep for a socket's path), the link is listed too.
 pub fn browser_temp_dirs(procs: &[Proc]) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for proc in procs {
@@ -247,6 +249,11 @@ pub fn browser_temp_dirs(procs: &[Proc]) -> Vec<PathBuf> {
             && !found.iter().any(|d: &PathBuf| d == dir)
         {
             found.push(dir.to_path_buf());
+            if let Some(tmp) = dir.parent()
+                && std::fs::symlink_metadata(tmp).is_ok_and(|m| m.file_type().is_symlink())
+            {
+                found.push(tmp.to_path_buf());
+            }
         }
     }
     found
