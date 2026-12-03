@@ -207,10 +207,26 @@ fn walk(
         Err(e) if rel.is_empty() => return Err(e),
         Err(_) => return Ok(()),
     };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
-        .collect();
+    let mut names: Vec<String> = Vec::new();
+    for e in entries.flatten() {
+        match e.file_name().to_str() {
+            Some(name) => names.push(name.to_owned()),
+            None => {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let path = if rel.is_empty() {
+                    name
+                } else {
+                    format!("{rel}/{name}")
+                };
+                report.omitted.push(Omitted {
+                    path: format!("{prefix}{path}"),
+                    reason: OmittedReason::NotCaptured,
+                    bytes: None,
+                    detail: Some("its name is not UTF-8".to_owned()),
+                });
+            }
+        }
+    }
     names.sort();
     for name in names {
         let path = if rel.is_empty() {

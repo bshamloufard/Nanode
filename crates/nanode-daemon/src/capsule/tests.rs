@@ -1075,3 +1075,31 @@ async fn what_would_pass_a_cap_is_left_out_and_listed() {
     assert!(session.len() < 256 * 1024 && session.ends_with('\n'));
     assert_eq!(session.lines().nth(1), Some("{\"type\":\"message\",\"n\":0}"));
 }
+
+#[tokio::test]
+async fn a_file_whose_name_is_not_utf8_is_listed() {
+    let cloud = Cloud::start().await;
+    let world = World::new();
+    world.sh(
+        "ws",
+        "mkdir r; cd r; git init -q; : > ok.txt; : > $'bad\\xffin-repo'",
+    );
+    world.sh("ws", ": > $'bad\\xffloose'; : > fine.txt");
+    let (written, _) = world.write(Last::default(), &cloud).await;
+    assert!(written.is_ok(), "{written:?}");
+    let manifest = cloud.last_manifest();
+    let listed: BTreeSet<&str> = manifest
+        .omitted
+        .iter()
+        .filter(|o| o.reason == OmittedReason::NotCaptured)
+        .map(|o| o.path.as_str())
+        .collect();
+    assert_eq!(
+        listed,
+        BTreeSet::from(["r/bad\u{fffd}in-repo", "bad\u{fffd}loose"]),
+        "{:?}",
+        manifest.omitted
+    );
+    assert_eq!(manifest.repos[0].untracked.as_ref().map(|u| u.files), Some(1));
+    assert_eq!(manifest.loose_files.as_ref().map(|l| l.files), Some(1));
+}

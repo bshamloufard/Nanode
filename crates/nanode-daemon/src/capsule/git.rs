@@ -502,9 +502,14 @@ pub async fn capture(
     for entry in ran.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
         match entry.strip_suffix(b"/") {
             Some(nested) => c.nested.push(prefix(&String::from_utf8_lossy(nested))),
-            None => c
-                .untracked
-                .extend(std::str::from_utf8(entry).ok().map(str::to_owned)),
+            None => match std::str::from_utf8(entry) {
+                Ok(name) => c.untracked.push(name.to_owned()),
+                Err(_) => c.omitted.push(omitted(
+                    prefix(&String::from_utf8_lossy(entry)),
+                    OmittedReason::NotCaptured,
+                    Some("its name is not UTF-8".to_owned()),
+                )),
+            },
         }
     }
     Ok(c)
