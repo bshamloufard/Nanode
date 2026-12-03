@@ -345,3 +345,26 @@ async fn a_hanging_answer_counts_a_client_that_gives_up_and_ends_at_shutdown() {
     let r = pending.await.unwrap().unwrap();
     assert_eq!(r.status().as_u16(), 503);
 }
+
+#[tokio::test]
+async fn a_held_answer_is_given_when_released() {
+    let a = Apns::start().await;
+    a.fake.answer(DEVICE, Answer::held(410, "Unregistered"));
+    let release = async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while a.fake.pushes().is_empty() {
+            assert!(tokio::time::Instant::now() < deadline, "the request arrives");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(a.fake.pushes()[0].status, 0, "still held");
+        a.fake.release_held();
+    };
+    let ((status, _, body), ()) = tokio::join!(a.send(a.push()), release);
+    assert_eq!(status, 410);
+    assert_eq!(body["reason"], "Unregistered");
+    assert!(body["timestamp"].is_i64(), "{body}");
+    let recorded = &a.fake.pushes()[0];
+    assert_eq!(recorded.status, 410);
+    assert_eq!(recorded.reason.as_deref(), Some("Unregistered"));
+}

@@ -450,7 +450,7 @@ fn apns_topics(value: &str) -> Result<Vec<String>, ConfigError> {
         if !crate::push::is_bundle_id(topic) {
             return Err(ConfigError::Invalid {
                 name: "APNS_TOPICS",
-                why: format!("{topic:?} is not a bundle id"),
+                why: "every entry must be a bundle id (letters, digits, dots and dashes)".to_owned(),
             });
         }
         if !topics.iter().any(|t| t == topic) {

@@ -812,6 +812,15 @@ async fn a_user_who_floods_delays_no_one_else() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    // It did not wait behind more than the flooder's first push (three
+    // requests); one queue for everyone would put it behind twenty.
+    let pushes = w.apns.pushes();
+    let b = pushes.iter().position(|p| p.device_token == tok(2)).unwrap();
+    let before = pushes[..b].iter().filter(|p| p.device_token == tok(1)).count();
+    assert!(
+        before <= 3,
+        "{before} requests for the flooder went first: {pushes:#?}"
+    );
     // Twenty approvals of one thread are at most a few pushes: one in
     // flight, the rest replaced by the newest.
     tokio::time::sleep(Duration::from_millis(2500)).await;
