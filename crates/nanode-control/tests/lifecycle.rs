@@ -126,11 +126,12 @@ async fn a_wake_that_never_gets_a_daemon_ends_failed_with_sandboxes_destroyed() 
             .unwrap();
     assert_eq!(live, 0);
     assert_eq!(states(&app, thread).await, vec!["waking", "failed"]);
-    // The boot token of a failed thread no longer opens a socket.
+    // The boot token of a failed thread no longer opens a socket; its
+    // generation is gone, so the daemon is told to stop.
     let boot = app.provider.boot(2).await;
     assert_eq!(
         DaemonConn::connect(&app, Some(&boot.boot_token)).await.err(),
-        Some(close::NOT_RUNNING)
+        Some(close::STALE_GENERATION)
     );
     // The tick does not retry the inputs that were waiting when it failed...
     app.core.tick().await.unwrap();
