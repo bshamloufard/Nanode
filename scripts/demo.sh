@@ -72,6 +72,10 @@ the fake model follows the script in each prompt. Sandboxes are local
 processes. Nothing here touched a real service. The secret is a dummy.
 Commit $(git rev-parse --short HEAD), $(date -u +%Y-%m-%d).
 EOF
+if [ "$(id -u)" = 0 ]; then
+  echo "Run as root, so the agent's processes run as root too (the warning event"
+  echo "below); in the sandbox image they run as the unprivileged user agent."
+fi
 
 say "Start everything (scripts/setup.sh)"
 echo "(building and starting; the stack's own log is not shown)"
