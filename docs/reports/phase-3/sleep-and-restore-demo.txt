@@ -1,0 +1,82 @@
+# Sleep and restore, run by hand through the command-line client.
+# Stack: scripts/dev-up.sh (fake model API, fake sign-in, fake GitHub, fake S3; real
+# Postgres, control plane, daemon, Pi 1.7.0 and git; local sandbox provider, where a
+# sandbox is a directory and a process group). Fake-only.
+#
+# 1. nanode settings set idle_to_warm_secs 60
+# 2. nanode run --repo acme/web '<the first prompt below>'
+# 3. Left alone. After 60 seconds the thread pauses and is warm.
+# 4. The least warm_to_cold_secs the API accepts is an hour, so for this demo the
+#    value was set to 1 directly in the development database, then the reaper was
+#    run once: curl -X POST -H "Authorization: Bearer <secret>" .../internal/cron/tick
+#    The thread goes cold and its sandbox directory is deleted.
+# 5. nanode send <thread> '<the second prompt>'. A new sandbox is made (generation 3)
+#    and the capsule is restored into it before the turn starts.
+
+## After step 4: nanode threads; the sandbox directory; the thread's row
+
+* 91409300-8723-4b5a-b79a-bd9d81dbf537 cold     Leave some unfinished work. acme/web
+sandbox directory (.creating is the provider's own staging directory; no sandbox is left):
+.creating
+(end of listing)
+ state | generation | capsule_n | capsule_stale 
+-------+------------+-----------+---------------
+ cold  |          2 |         1 | f
+(1 row)
+
+
+## After step 5: nanode events <thread>
+
+[1] thread created: Leave some unfinished work. on acme/web@main (claude-opus-5-5)
+[2] you: Leave some unfinished work.
+  
+  [[nanode-fake-script
+  1:
+    say: I'll leave a commit, an uncommitted change and a new file.
+    bash: git checkout -q -b nanode/notes && echo 'First line.' >> README.md && git commit -qam 'Add a line' && echo 'Not committed yet.' >> README.md && echo 'remember PELICAN-4417' > notes.txt && git status --short && git log --oneline -1
+  2:
+    say: Left as asked.
+  ]]
+[3] thread waking (user_message)
+[4] warning agent_runs_as_root: the daemon runs as root and no agent user is configured (NANODE_AGENT_USER or /etc/nanode/agent-user); NANODE_ALLOW_ROOT_AGENT=1, so the agent's processes run as root
+[5] thread active (daemon_connected)
+[6] turn started
+agent: I'll leave a commit, an uncommitted change and a new file.
+  $ git checkout -q -b nanode/notes && echo 'First line.' >> README.md && git commit -qam 'Add a line' && echo 'Not committed yet.' >> README.md && echo 'remember PELICAN-4417' > notes.txt && git status -
+     M README.md
+    ?? notes.txt
+    eeb0ce1 Add a line
+    [ok (exit 0)]
+agent: Left as asked.
+[13] turn completed; 2505 in, 81 out tokens, 2 model calls, $0.0181
+[14] capsule 1 written (5432 bytes)
+[15] thread pausing (idle)
+[16] thread warm (idle)
+[17] thread archiving (aged)
+[18] thread cold (aged)
+[19] you: What did you leave?
+  
+  [[nanode-fake-script
+  1:
+    bash: cat notes.txt && git status --short --branch && git log --oneline -1 && tail -2 README.md
+  2:
+    say: Everything is where I left it.
+  ]]
+[20] thread waking (user_message)
+[21] warning agent_runs_as_root: the daemon runs as root and no agent user is configured (NANODE_AGENT_USER or /etc/nanode/agent-user); NANODE_ALLOW_ROOT_AGENT=1, so the agent's processes run as root
+[22] thread restored from capsule 1
+[23] thread active (daemon_connected)
+[24] turn started
+  $ cat notes.txt && git status --short --branch && git log --oneline -1 && tail -2 README.md
+    remember PELICAN-4417
+    ## nanode/notes
+     M README.md
+    ?? notes.txt
+    eeb0ce1 Add a line
+    First line.
+    Not committed yet.
+    [ok (exit 0)]
+agent: Everything is where I left it.
+[29] turn completed; 2720 in, 35 out tokens, 2 model calls, $0.0186
+[30] capsule 2 written (5801 bytes)
+(30 events; the thread is at seq 30)
