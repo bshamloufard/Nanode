@@ -268,6 +268,8 @@ type Script = Arc<dyn Fn(&Value) -> Reply + Send + Sync>;
 
 enum Out {
     Msg(Box<ControlToDaemon>),
+    /// A binary frame (terminal input).
+    Binary(Vec<u8>),
     Close(u16),
 }
 
@@ -336,6 +338,8 @@ struct Inner {
     limits: serde_json::Map<String, Value>,
     store: Store,
     restore_dones: Vec<RestoreDone>,
+    /// Terminal output frames: `(connection, number, bytes)`.
+    frames: Vec<(usize, u32, Vec<u8>)>,
 }
 
 /// The in-test control plane.
@@ -343,6 +347,9 @@ struct Inner {
 pub struct Cp {
     pub addr: SocketAddr,
     inner: Arc<Mutex<Inner>>,
+    /// While false, the control plane reads nothing from the daemon (a
+    /// slow reader).
+    reading: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 fn lock(m: &Mutex<Inner>) -> std::sync::MutexGuard<'_, Inner> {
@@ -390,7 +397,9 @@ impl Cp {
                 limits: serde_json::Map::new(),
                 store: Store::default(),
                 restore_dones: Vec::new(),
+                frames: Vec::new(),
             })),
+            reading: Arc::new(tokio::sync::watch::channel(true).0),
         };
         let app = Router::new()
             .route("/v1/daemon/ws", get(upgrade))
@@ -623,6 +632,79 @@ impl Cp {
         };
         self.send(ControlToDaemon::Req(ControlRequest { id, call }));
         id
+    }
+
+    /// Sends a terminal input frame for `number`.
+    pub fn send_input(&self, number: u32, data: &[u8]) {
+        let frame = nanode_proto::daemon::DaemonFrame {
+            kind: nanode_proto::frame::FrameKind::Input,
+            number,
+            data: data.to_vec(),
+        };
+        if let Some(link) = lock(&self.inner).link.clone() {
+            let _ = link.send(Out::Binary(frame.encode()));
+        }
+    }
+
+    /// Everything terminal number `number` got on connection `connection`.
+    pub fn output_on(&self, connection: usize, number: u32) -> Vec<u8> {
+        lock(&self.inner)
+            .frames
+            .iter()
+            .filter(|(c, n, _)| *c == connection && *n == number)
+            .flat_map(|(_, _, d)| d.iter().copied())
+            .collect()
+    }
+
+    /// Everything terminal number `number` got on the newest connection.
+    pub fn output(&self, number: u32) -> String {
+        let connection = self.connections();
+        String::from_utf8_lossy(&self.output_on(connection, number)).into_owned()
+    }
+
+    /// The bytes of every output frame received.
+    pub fn output_bytes(&self) -> usize {
+        lock(&self.inner).frames.iter().map(|(_, _, d)| d.len()).sum()
+    }
+
+    /// Waits until number `number`'s output holds `needle`; returns it.
+    pub async fn wait_output(&self, number: u32, needle: &str) -> String {
+        self.wait(&format!("{needle:?} on terminal number {number}"), |cp| {
+            Some(cp.output(number)).filter(|o| o.contains(needle))
+        })
+        .await
+    }
+
+    /// Stops or starts reading what the daemon sends.
+    pub fn set_reading(&self, on: bool) {
+        self.reading.send_replace(on);
+    }
+
+    /// `term.open`, answered.
+    pub async fn term_open(
+        &self,
+        terminal_id: Option<&str>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<nanode_proto::daemon::TermOpenResult, ErrorInfo> {
+        let id = self.request(nanode_proto::daemon::ControlCall::TermOpen(
+            nanode_proto::daemon::TermOpen {
+                terminal_id: terminal_id.map(str::to_owned),
+                cols,
+                rows,
+            },
+        ));
+        let res = self.wait_response(id).await;
+        match res.error {
+            Some(e) => Err(e),
+            None => Ok(serde_json::from_value(res.result.expect("a result")).expect("term.open result")),
+        }
+    }
+
+    /// A `term.*` request other than `term.open`, answered.
+    pub async fn term_request(&self, call: nanode_proto::daemon::ControlCall) -> Res {
+        let id = self.request(call);
+        self.wait_response(id).await
     }
 
     /// Closes the current connection with `code`.
@@ -865,6 +947,11 @@ async fn serve(cp: Cp, socket: WebSocket, bearer: String) {
                         return;
                     }
                 }
+                Out::Binary(bytes) => {
+                    if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                        return;
+                    }
+                }
                 Out::Close(code) => {
                     let _ = sink
                         .send(Message::Close(Some(CloseFrame {
@@ -877,8 +964,24 @@ async fn serve(cp: Cp, socket: WebSocket, bearer: String) {
             }
         }
     });
-    while let Some(Ok(msg)) = stream.next().await {
-        let Message::Text(text) = msg else { continue };
+    let mut reading = cp.reading.subscribe();
+    loop {
+        if reading.wait_for(|on| *on).await.is_err() {
+            break;
+        }
+        let Some(Ok(msg)) = stream.next().await else {
+            break;
+        };
+        let text = match msg {
+            Message::Text(text) => text,
+            Message::Binary(bytes) => {
+                if let Ok(frame) = nanode_proto::daemon::DaemonFrame::decode(&bytes) {
+                    lock(&cp.inner).frames.push((conn, frame.number, frame.data));
+                }
+                continue;
+            }
+            _ => continue,
+        };
         let parsed = match serde_json::from_str::<DaemonToControl>(&text) {
             Ok(p) => p,
             Err(_) => {
@@ -1320,20 +1423,76 @@ impl Daemon {
     /// its own).
     pub async fn kill(&mut self) {
         let pis = pi_pids(self.pid);
+        let terminals = terminal_sessions(self.pid);
         let _ = killpg(Pid::from_raw(self.pid), Signal::SIGKILL);
         for pi in pis {
             let _ = killpg(Pid::from_raw(pi), Signal::SIGKILL);
         }
+        kill_sessions(&terminals);
         let _ = tokio::time::timeout(DEADLINE, self.child.wait()).await;
     }
 }
 
 impl Drop for Daemon {
     fn drop(&mut self) {
+        let terminals = terminal_sessions(self.pid);
         for pi in pi_pids(self.pid) {
             let _ = killpg(Pid::from_raw(pi), Signal::SIGKILL);
         }
         let _ = killpg(Pid::from_raw(self.pid), Signal::SIGKILL);
+        kill_sessions(&terminals);
+    }
+}
+
+/// `(pid, ppid, pgid, sid)` of every process.
+pub fn processes() -> Vec<(i32, i32, i32, i32)> {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().parse::<i32>().ok())
+        .filter_map(|pid| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let after = &stat[stat.rfind(')')? + 2..];
+            let f: Vec<&str> = after.split(' ').collect();
+            if f.first() == Some(&"Z") {
+                return None;
+            }
+            Some((
+                pid,
+                f.get(1)?.parse().ok()?,
+                f.get(2)?.parse().ok()?,
+                f.get(3)?.parse().ok()?,
+            ))
+        })
+        .collect()
+}
+
+/// The sessions of the daemon's terminals: its children that lead one.
+pub fn terminal_sessions(daemon: i32) -> Vec<i32> {
+    processes()
+        .into_iter()
+        .filter(|(pid, ppid, _, sid)| *ppid == daemon && sid == pid)
+        .map(|(pid, ..)| pid)
+        .collect()
+}
+
+/// The live processes of these sessions.
+pub fn session_members(sessions: &[i32]) -> Vec<i32> {
+    processes()
+        .into_iter()
+        .filter(|(_, _, _, sid)| sessions.contains(sid))
+        .map(|(pid, ..)| pid)
+        .collect()
+}
+
+/// Kills every process of these sessions.
+pub fn kill_sessions(sessions: &[i32]) {
+    for (pid, _, pgid, sid) in processes() {
+        if sessions.contains(&sid) {
+            let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+            let _ = nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGKILL);
+        }
     }
 }
 
@@ -1357,9 +1516,11 @@ pub fn pi_pids(daemon: i32) -> Vec<i32> {
         let fields: Vec<&str> = after.split(' ').collect();
         let ppid = fields.get(1).and_then(|p| p.parse::<i32>().ok());
         let pgid = fields.get(2).and_then(|p| p.parse::<i32>().ok());
+        let sid = fields.get(3).and_then(|p| p.parse::<i32>().ok());
         // Pi renames itself (`pi`), so it is found as the daemon's child that
-        // leads a process group of its own.
-        if ppid == Some(daemon) && pgid == Some(pid) {
+        // leads a process group of its own. A terminal's shell leads a
+        // session too.
+        if ppid == Some(daemon) && pgid == Some(pid) && sid != Some(pid) {
             out.push(pid);
         }
     }
