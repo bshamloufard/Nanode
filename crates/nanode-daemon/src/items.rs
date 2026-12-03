@@ -463,6 +463,57 @@ fn channel_and_title(tool: &str, args: &Value) -> (ToolChannel, String) {
             ToolChannel::Nanode,
             arg("summary").map_or_else(|| "Ask for approval".to_owned(), |s| format!("Approval: {s}")),
         ),
+        // The screen tools (p5-tools.md); the titles carry no page text.
+        "browser_open" => (
+            ToolChannel::Browser,
+            arg("url").map_or_else(|| "Open a page".to_owned(), |u| format!("Open {u}")),
+        ),
+        "browser_click" | "browser_type" => {
+            let verb = if tool == "browser_click" {
+                "Click"
+            } else {
+                "Type into"
+            };
+            (
+                ToolChannel::Browser,
+                arg("ref").map_or_else(|| verb.to_owned(), |r| format!("{verb} {r}")),
+            )
+        }
+        "browser_press" => (
+            ToolChannel::Browser,
+            arg("key").map_or_else(|| "Press a key".to_owned(), |k| format!("Press {k}")),
+        ),
+        "browser_snapshot" => (ToolChannel::Browser, "Read the page".to_owned()),
+        "browser_eval" => (ToolChannel::Browser, "Run a script in the page".to_owned()),
+        "browser_screenshot" => (ToolChannel::Browser, "Screenshot of the page".to_owned()),
+        "browser_close" => (ToolChannel::Browser, "Close the browser".to_owned()),
+        "screen_screenshot" => (ToolChannel::Pixels, "Screenshot".to_owned()),
+        "screen_click" | "screen_move" | "screen_scroll" => {
+            let verb = match tool {
+                "screen_click" => "Click",
+                "screen_move" => "Move",
+                _ => "Scroll",
+            };
+            let n = |name: &str| args.get(name).and_then(Value::as_f64).map(|v| v.round() as i64);
+            match (n("x"), n("y")) {
+                (Some(x), Some(y)) => (ToolChannel::Pixels, format!("{verb} at ({x}, {y})")),
+                _ => (ToolChannel::Pixels, verb.to_owned()),
+            }
+        }
+        "screen_drag" => (ToolChannel::Pixels, "Drag".to_owned()),
+        "screen_type" => (ToolChannel::Pixels, "Type text".to_owned()),
+        "screen_key" => (
+            ToolChannel::Pixels,
+            arg("keys").map_or_else(|| "Press a key".to_owned(), |k| format!("Press {k}")),
+        ),
+        "record_screen" => (
+            ToolChannel::Nanode,
+            match (arg("action").as_deref(), arg("title")) {
+                (Some("start"), _) => "Start recording the screen".to_owned(),
+                (_, Some(title)) => format!("Publish recording: {title}"),
+                _ => "Stop recording the screen".to_owned(),
+            },
+        ),
         _ => (ToolChannel::Other, tool.to_owned()),
     }
 }
@@ -711,5 +762,35 @@ mod tests {
             "the head skipped a character"
         );
         assert!(text.ends_with(tail_bytes(&whole, TOOL_OUTPUT_TAIL_BYTES)));
+    }
+
+    #[test]
+    fn the_screen_tools_have_their_channels() {
+        let cases = [
+            (
+                "browser_open",
+                json!({"url": "http://localhost:3000/"}),
+                "browser",
+                "Open http://localhost:3000/",
+            ),
+            ("browser_click", json!({"ref": "e4"}), "browser", "Click e4"),
+            (
+                "screen_click",
+                json!({"x": 10.4, "y": 20}),
+                "pixels",
+                "Click at (10, 20)",
+            ),
+            ("screen_screenshot", json!({}), "pixels", "Screenshot"),
+            (
+                "record_screen",
+                json!({"action": "stop", "title": "Demo"}),
+                "nanode",
+                "Publish recording: Demo",
+            ),
+        ];
+        for (tool, args, channel, title) in cases {
+            let (c, t) = channel_and_title(tool, &args);
+            assert_eq!((c.as_str(), t.as_str()), (channel, title), "{tool}");
+        }
     }
 }
