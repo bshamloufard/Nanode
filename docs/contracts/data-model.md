@@ -24,7 +24,12 @@ The `user_id` of `user_settings`, `devices`, `user_secrets`,
 `github_links`, `github_installations`, `github_installation_repos`,
 `github_link_attempts` and `usage_ledger` is a foreign key to `auth.users`.
 `threads.user_id` is not: a trigger checks it names a user when a thread is
-made, and a trigger on `auth.users` deletes a user's threads. Tables whose
+made. When a user is deleted in `auth.users` by anything other than the
+last step of Deleting an account (an operator in the sign-in provider's
+dashboard, say), a trigger there records the account deletion (a row in
+`account_deletions`) and moves the user's threads to `deleting`; it does
+not delete them, so the control plane still destroys their machines and
+stored objects, in that order. Tables whose
 rows belong to a thread (`events`, `client_messages`, `artifacts`,
 `approvals` and the rest) are removed with the thread and carry no key to
 `auth.users` of their own. The rule behind both: a transaction that holds a

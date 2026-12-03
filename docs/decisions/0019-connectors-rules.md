@@ -88,16 +88,21 @@ otherwise, and never an instruction.**
 11. **An unattended terminal does not keep a thread awake.** Only output
     someone is attached to see, or input, counts as activity. *Why:* an
     idle account must run nothing.
-12. **A secret's value exists in four places:** encrypted in the
-    database, in the control plane's memory while it answers the daemon,
-    in the environment of the agent's processes, and, when the agent
-    prints it, in what the model provider is sent (a tool's result goes
-    to the model as the tool gave it). It is encrypted with
-    a key that is not in the database, bound to its user and name. It is
-    scrubbed from events and streamed text, best effort. It is not
-    scrubbed from a terminal. *Known limit:* the agent can read its own
-    environment; a secret given to an agent is given to whatever the
-    agent runs.
+12. **A secret's value exists in these places:** encrypted in the
+    database; in the control plane's memory while it answers the daemon;
+    in the environment of the agent's processes and of the thread's
+    terminals; and from there wherever the agent puts it: what the model
+    provider is sent when a tool prints it (a tool's result goes to the
+    model as the tool gave it), any file the agent writes (and so the
+    thread's capsule in object storage; only the session log and files
+    with secret-like names are scrubbed or left out), any commit it
+    pushes, and any host it sends it to. It is encrypted with a key that
+    is not in the database, bound to its user and name. It is scrubbed
+    from events and streamed text, best effort. It is not scrubbed from
+    a terminal. *Known limit:* the agent can read its own environment; a
+    secret given to an agent is given to whatever the agent runs.
+    (Corrected by the final security pass, finding L4: the first version
+    listed four places.)
 
 ## Not decided here
 

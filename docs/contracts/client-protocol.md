@@ -20,6 +20,14 @@ the legacy shared secret when one is configured), checks `exp`, `iss` and
 `aud = authenticated`, and takes the user from `sub`. It never sees the
 refresh token.
 
+A valid token is not enough to use the service: the operator lists who
+may (`NANODE_ALLOWED_USERS`: emails, compared without regard to case
+against the token's `email`, or user ids, compared against `sub`; `*`
+means anyone who can sign in). A user who is not listed gets 403
+`not_allowed` on every route and close code 4403 on a WebSocket, and
+nothing is stored for them. A token for an anonymous sign-in
+(`is_anonymous`) is never allowed, also not by `*`.
+
 Errors use one shape everywhere:
 
 ```json
@@ -559,7 +567,7 @@ socket; a client that falls further behind is closed with 4408.
 | 1012 | Server restarting | Reconnect with backoff |
 | 4400 | Bad upgrade request (missing or malformed `device_id`) | Fix the request; do not retry unchanged |
 | 4401 | Token missing, invalid or expired | Refresh the session, then reconnect |
-| 4403 | The account is being deleted | Sign out; do not reconnect |
+| 4403 | The account is being deleted, or the user may not use this service | Sign out; do not reconnect |
 | 4408 | Client too slow to keep up | Reconnect and resubscribe |
 | 4409 | Replaced by a newer socket from the same device | Do not reconnect from this socket |
 | 4429 | Too many connections for this user | Back off |
@@ -614,6 +622,7 @@ the op failed for that reason), `turn` for `turn.completed.error.code`, and
 | `artifact_not_found` | 404 | No such artifact in this thread, or its bytes have expired |
 | `terminal_not_found` | 404 | `term.open` named a terminal that does not exist |
 | `path_not_found` | 404 | `GET …/files` named a path that does not exist |
+| `not_allowed` | 403 | The signed-in user is not one the operator lets use this service |
 | `recent_sign_in_required` | 403 | `DELETE /v1/me` with a token issued more than 5 minutes ago: refresh the session and call again |
 | `not_found` | 404 | No such route |
 | `thread_id_taken` | 409 | `POST /v1/threads` with an `id` another user holds |

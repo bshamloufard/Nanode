@@ -28,8 +28,8 @@ generation, and expire.
 |---|---|---|
 | Boot token | 15 minutes, **single use** | Delivered in the boot file (below). Opens a WebSocket when the daemon has no valid session token. |
 | Session token | 24 hours | Returned in every `welcome`. Reopens the WebSocket after a drop. Kept in daemon memory and in a root-only file (`$NANODE_HOME/run/session_token`, mode 0600, owner root) so a restarted daemon can reconnect. |
-| Proxy token | 1 hour | Returned in `welcome`, refreshed by a `token` message before it expires. Authorises model calls for this thread only. |
-| Git token | 1 hour | Returned in `welcome`, refreshed together with the proxy token. Authorises the git proxy for this thread's repository only. |
+| Proxy token | 15 minutes | Returned in `welcome`, refreshed by a `token` message before it expires (the control plane sends a new pair when a third of the lifetime is left). Authorises model calls for this thread only. |
+| Git token | 15 minutes | Returned in `welcome`, refreshed together with the proxy token. Authorises the git proxy for this thread's repository only. |
 
 Rules:
 
