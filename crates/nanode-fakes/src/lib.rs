@@ -4,6 +4,7 @@
 //! A test that passes only against a fake says so in its name or doc.
 
 pub mod anthropic;
+pub mod apns;
 pub mod daytona;
 pub mod github;
 mod keys;

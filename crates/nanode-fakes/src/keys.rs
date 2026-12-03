@@ -58,6 +58,12 @@ impl EcKey {
         DecodingKey::from_ec_components(&self.x, &self.y).expect("own public key decodes")
     }
 
+    /// The private key as Apple hands out a `.p8` file: PKCS#8 PEM,
+    /// labelled [`PKCS8_LABEL`].
+    pub fn private_pem(&self) -> String {
+        pem(PKCS8_LABEL, &self.pkcs8)
+    }
+
     /// The public key as Supabase publishes it.
     pub fn jwk(&self) -> Value {
         json!({
@@ -77,7 +83,21 @@ impl EcKey {
 /// The PEM label of a PKCS#1 RSA private key. Kept apart from the dashes
 /// so no key header appears literally in the source.
 pub(crate) const PEM_LABEL: &str = "RSA PRIVATE KEY";
+/// The PEM label of a PKCS#8 private key, kept apart the same way.
+pub(crate) const PKCS8_LABEL: &str = "PRIVATE KEY";
 const DASHES: &str = "-----";
+
+/// `der` as PEM with `label`, 64 characters a line.
+fn pem(label: &str, der: &[u8]) -> String {
+    let body = STANDARD.encode(der);
+    let mut pem = format!("{DASHES}BEGIN {label}{DASHES}\n");
+    for line in body.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(line).unwrap_or_default());
+        pem.push('\n');
+    }
+    pem.push_str(&format!("{DASHES}END {label}{DASHES}\n"));
+    pem
+}
 
 /// An RSA-2048 key pair.
 #[derive(Clone)]
@@ -114,14 +134,7 @@ impl RsaKey {
     /// The private key as GitHub hands it out: PKCS#1 PEM, labelled
     /// [`PEM_LABEL`].
     pub fn private_pem(&self) -> String {
-        let body = STANDARD.encode(&self.pkcs1);
-        let mut pem = format!("{DASHES}BEGIN {PEM_LABEL}{DASHES}\n");
-        for line in body.as_bytes().chunks(64) {
-            pem.push_str(std::str::from_utf8(line).unwrap_or_default());
-            pem.push('\n');
-        }
-        pem.push_str(&format!("{DASHES}END {PEM_LABEL}{DASHES}\n"));
-        pem
+        pem(PEM_LABEL, &self.pkcs1)
     }
 
     /// The public key as a JWK.
@@ -213,5 +226,19 @@ mod tests {
         v.validate_exp = false;
         jsonwebtoken::decode::<Value>(&token, &DecodingKey::from_jwk(&jwk).expect("key"), &v)
             .expect("verifies");
+    }
+
+    #[test]
+    fn ec_pem_signs_and_verifies() {
+        let key = EcKey::generate();
+        let pem = key.private_pem();
+        assert!(pem.starts_with(&format!("{DASHES}BEGIN {PKCS8_LABEL}{DASHES}\n")));
+        let enc = EncodingKey::from_ec_pem(pem.as_bytes()).expect("PEM loads");
+        let token =
+            jsonwebtoken::encode(&Header::new(Algorithm::ES256), &json!({"iss": "1"}), &enc).expect("signs");
+        let mut v = Validation::new(Algorithm::ES256);
+        v.required_spec_claims.clear();
+        v.validate_exp = false;
+        jsonwebtoken::decode::<Value>(&token, &key.decoding_key(), &v).expect("verifies");
     }
 }

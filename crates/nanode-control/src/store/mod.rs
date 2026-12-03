@@ -11,6 +11,7 @@
 
 mod approvals;
 mod capsules;
+mod devices;
 mod events;
 mod installations;
 mod lifecycle;
@@ -33,6 +34,7 @@ use uuid::Uuid;
 
 pub use approvals::{ApprovalRow, DecideOutcome, NewApproval};
 pub use capsules::{CapsuleRecord, CapsuleRecorded, CapsuleThreadRow, CapsuleTx};
+pub use devices::PushDevice;
 pub use events::{DaemonAppend, NewEvent, Origin};
 pub use lifecycle::{ANY_STATE, DueThreads, Move, RestoreFailed, ResumeRetry, WakeBegin, WakeStep, WakeWay};
 pub use requests::{LinkedArtifact, StoredResponse};
