@@ -98,11 +98,13 @@ impl Parser {
                 }
             },
             State::Esc => self.after_esc(b),
-            State::EscInter => {
-                if !(0x20..=0x2f).contains(&b) {
-                    self.state = State::Normal;
-                }
-            }
+            // An ESC starts a new sequence, as in a terminal: output cut
+            // short before a mark must not swallow it.
+            State::EscInter => match b {
+                0x1b => self.state = State::Esc,
+                0x20..=0x2f => {}
+                _ => self.state = State::Normal,
+            },
             State::Csi => {
                 if (0x40..=0x7e).contains(&b) {
                     self.state = State::Normal;
@@ -396,6 +398,28 @@ mod tests {
             ),
             vec![t("red\nbar\r50%\nend")]
         );
+    }
+
+    #[test]
+    fn an_escape_cut_short_does_not_swallow_the_next_mark() {
+        // Output that ends in ESC and an intermediate byte, or in an
+        // unfinished CSI: the ESC of the mark starts a new sequence, as in
+        // a terminal.
+        for cut in [&b"\x1b("[..], b"\x1b#", b"\x1b ( ", b"\x1b[", b"\x1b[1;"] {
+            let stream = [b"x".as_slice(), cut, b"\x1b]6973;TOK;p;3;0\x07y"].concat();
+            assert_eq!(
+                parse("TOK", &[&stream]),
+                vec![
+                    t("x"),
+                    Piece::Mark(Mark::Prompt {
+                        id: Some(3),
+                        status: 0
+                    }),
+                    t("y")
+                ],
+                "{cut:?}"
+            );
+        }
     }
 
     #[test]
