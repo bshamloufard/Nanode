@@ -197,7 +197,7 @@ monthly budget only.
 | `PATCH /v1/me/settings` | any of the settings below; `notify` may hold only some of its flags | `settings` | Sets values; repeating has no further effect |
 | `GET /v1/usage` | query `from?`, `to?` (RFC 3339 timestamps) | `{total: Usage, threads: [{thread_id, title, usage}]}` | Safe |
 | `GET /v1/models` | | `{models: [{id, name}]}`: the models a thread may use | Safe |
-| `PUT /v1/devices/{device_id}` | `apns_token` (hex), `environment` (`sandbox`, `production`; anything else is 400 `invalid_request`), `bundle_id` (one of the apps the service is configured to push to; any other is 400 `invalid_request`. When the service sends no pushes, any bundle id is stored) | 204. A `device_id` that is not a UUID is 400 `invalid_request`. Registers the device for push. An APNs token belongs to one device of one user at a time: registering it removes it from any other device row, of any user. A user has at most 10 devices with a token: registering an eleventh is 400 `invalid_request`, while registering a `device_id` the user already has is always allowed. | Upsert; repeating has no further effect |
+| `PUT /v1/devices/{device_id}` | `apns_token` (hex), `environment` (`sandbox`, `production`; anything else is 400 `invalid_request`), `bundle_id` (one of the apps the service is configured to push to; any other is 400 `invalid_request`. When the service sends no pushes, any bundle id of the right shape is stored: letters, digits, dots and dashes, at most 155 characters) | 204. A `device_id` that is not a UUID is 400 `invalid_request`. Registers the device for push. An APNs token belongs to one device of one user at a time: registering it removes it from any other device row, of any user. A user has at most 10 devices with a token: registering an eleventh is 400 `invalid_request`, while registering a `device_id` the user already has is always allowed. | Upsert; repeating has no further effect |
 | `DELETE /v1/devices/{device_id}` | | 204 | 204 whether or not the device exists |
 | `GET /v1/secrets` | | `{secrets: [{name, updated_at}]}`; values are never returned | Safe |
 | `PUT /v1/secrets/{name}` | `value` (1 byte to 64 KiB, no NUL byte) | 204. `name` matches `[A-Z_][A-Z0-9_]{0,63}` and is not one the machine sets itself (`PATH`, `HOME`, `USER`, `SHELL`, `TERM`, or any name starting `NANODE_`, `PI_` or `LD_`); else 400 `invalid_request`. A user has at most 100 secrets (400 `invalid_request` for one more). | Upsert |
@@ -319,7 +319,9 @@ HTTP upgrade.
 
 `caught_up` is the snapshot taken at `seq`: the thread's state as of the
 last event sent. `open_items` has one entry per item that had started and
-not completed by then, per delta kind, with the text the control plane held
+not completed by then (an item streams one kind of text: `text` for an
+agent message, `reasoning`, or `tool_output` for a tool call; one that has
+streamed nothing yet has empty text at offset 0), with the text the control plane held
 for it (the last 256 KiB, for `tool_output` only the last 32 KiB, with
 `text_offset` counting what was cut). The client sets its held text for each to the snapshot and
 applies deltas from there ([events.md](events.md), guarantee 10).
@@ -397,7 +399,8 @@ the thread awake; an open terminal nobody is attached to does not.
 
 `auth` replaces the token the socket was opened with. The new token must be
 valid and for the same user; otherwise the server closes the socket with
-4401. A socket whose token expires without a fresh `auth` is closed with
+4401. A token is accepted up to 30 seconds past its expiry when a request
+arrives or a socket opens. A socket whose token expires without a fresh `auth` is closed, at the expiry itself, with
 4401.
 
 ### Server to client
@@ -449,6 +452,7 @@ server stops reading the socket for a moment), not buffered without end.
 |---|---|---|
 | 1000, 1001 | Normal | Reconnect when it next needs the socket |
 | 1009 | A frame too large (a terminal input frame over 64 KiB) | Fix the client; reconnect |
+| 1011 | The server could not set the connection up | Reconnect with backoff |
 | 1012 | Server restarting | Reconnect with backoff |
 | 4400 | Bad upgrade request (missing or malformed `device_id`) | Fix the request; do not retry unchanged |
 | 4401 | Token missing, invalid or expired | Refresh the session, then reconnect |
@@ -509,7 +513,7 @@ the op failed for that reason), `turn` for `turn.completed.error.code`, and
 | `not_found` | 404 | No such route |
 | `thread_id_taken` | 409 | `POST /v1/threads` with an `id` another user holds |
 | `approval_already_resolved` | 409 | A decision on an approval that already has a different one |
-| `thread_not_active` | 409 | Files, diff or live view asked of a thread that is not `active` |
+| `thread_not_active` | 409 | Files, diff, live view or desktop control asked of a thread that is not `active` |
 | `thread_deleting` | 409 | Any change to a thread that is `deleting` |
 | `terminal_limit` | 409 | One more terminal or attach than a socket, a thread or a machine may have |
 | `desktop_unavailable` | 409 | The thread's sandbox cannot show a desktop, the desktop stopped while its live view was being made, or control was asked for the user while the thread has no open live view |
@@ -517,7 +521,7 @@ the op failed for that reason), `turn` for `turn.completed.error.code`, and
 | `rate_limited` | 429; turn | Too many requests from this user; as a turn error, the model provider's rate limit after retries |
 | `internal` | 500 | A fault in the control plane |
 | `github_error` | 502 | GitHub did not answer as expected |
-| `unavailable` | 503 | The control plane cannot serve this now; retry with backoff |
+| `unavailable` | 503; notice | The control plane cannot serve this now; retry with backoff. As a notice: the thread could not be started or resumed now and will be tried again (`message` says what failed) |
 | `daemon_lost` | turn | The sandbox's daemon was gone for 120 seconds, or did not close a turn after an abort |
 | `daemon_restarted` | turn | The daemon restarted with the turn open |
 | `harness_crashed` | turn | The harness process died during the turn |
