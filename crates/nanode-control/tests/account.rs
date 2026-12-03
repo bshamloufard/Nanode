@@ -15,12 +15,15 @@ use common::*;
 use nanode_control::account::{Carried, carry};
 use nanode_control::backend::StoreBackend;
 use nanode_control::config::SignInAdminConfig;
+use nanode_control::objects::memory::MemoryStore;
+use nanode_control::objects::{ByteStream, ListPage, ObjectError, ObjectInfo, ObjectStore};
 use nanode_control::seams::{GateError, ProxyBackend};
 use nanode_control::secrets::{KEY_BYTES, KeyRing};
+use nanode_control::store::{FoundInstallation, FoundLink, FoundRepo};
 use nanode_control::tokens::{Claims, TokenKind};
 use nanode_proto::Empty;
 use nanode_proto::Secret;
-use nanode_proto::client::{ClientOp, Ping, ServerMsg, close};
+use nanode_proto::client::{Auth, ClientOp, Ping, ServerMsg, close};
 use nanode_proto::daemon::{ControlToDaemon, DaemonCall, DaemonRequest, DaemonToControl};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -28,11 +31,13 @@ use uuid::Uuid;
 // ---- A stand-in for Supabase Auth's admin API --------------------------------
 
 /// Answers `DELETE /auth/v1/admin/users/{id}` with the status set, and
-/// records each call's user id and headers.
+/// records each call's user id and headers. For the ids in `hang` it does
+/// not answer for a minute, longer than the service waits.
 #[derive(Default)]
 struct Admin {
     status: AtomicU16,
     calls: Mutex<Vec<(String, HeaderMap)>>,
+    hang: Mutex<Vec<String>>,
 }
 
 async fn admin_delete(
@@ -40,7 +45,11 @@ async fn admin_delete(
     axum::extract::Path(id): axum::extract::Path<String>,
     headers: HeaderMap,
 ) -> (StatusCode, axum::Json<Value>) {
+    let hang = admin.hang.lock().unwrap().contains(&id);
     admin.calls.lock().unwrap().push((id, headers));
+    if hang {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
     let status = StatusCode::from_u16(admin.status.load(Ordering::SeqCst)).unwrap();
     (status, axum::Json(json!({})))
 }
@@ -66,6 +75,85 @@ impl Admin {
     fn calls(&self) -> usize {
         self.calls.lock().unwrap().len()
     }
+
+    fn calls_for(&self, user: Uuid) -> usize {
+        let id = user.to_string();
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(i, _)| *i == id)
+            .count()
+    }
+}
+
+// ---- A bucket that misbehaves for some keys -------------------------------------
+
+/// The test's bucket, except that a listing of `hang` never answers, and
+/// every listing that covers `ghost` names it although deleting it changes
+/// nothing: a store whose DELETE answers 404 for a key it keeps listing.
+#[derive(Default)]
+struct OddStore {
+    inner: std::sync::OnceLock<Arc<MemoryStore>>,
+    hang: Mutex<Option<String>>,
+    ghost: Mutex<Option<String>>,
+}
+
+impl OddStore {
+    fn mem(&self) -> &MemoryStore {
+        self.inner.get().expect("the service's bucket")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for OddStore {
+    async fn head(&self, key: &str) -> Result<Option<ObjectInfo>, ObjectError> {
+        self.mem().head(key).await
+    }
+
+    async fn get(&self, key: &str) -> Result<ByteStream, ObjectError> {
+        self.mem().get(key).await
+    }
+
+    async fn put(&self, key: &str, body: bytes::Bytes, content_type: &str) -> Result<(), ObjectError> {
+        self.mem().put(key, body, content_type).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), ObjectError> {
+        if self.ghost.lock().unwrap().as_deref() == Some(key) {
+            return Ok(());
+        }
+        self.mem().delete(key).await
+    }
+
+    async fn list(&self, prefix: &str, continuation: Option<String>) -> Result<ListPage, ObjectError> {
+        // A real store answers over the network; this lets a timeout around
+        // a loop of calls fire.
+        tokio::task::yield_now().await;
+        if self.hang.lock().unwrap().as_deref() == Some(prefix) {
+            std::future::pending::<()>().await;
+        }
+        let mut page = self.mem().list(prefix, continuation).await?;
+        let ghost = self.ghost.lock().unwrap().clone();
+        if let Some(ghost) = ghost.filter(|g| g.starts_with(prefix)) {
+            page.objects.insert(0, ObjectInfo { key: ghost, bytes: 1 });
+        }
+        Ok(page)
+    }
+
+    fn presign_get(&self, key: &str, ttl: Duration, attachment: Option<&str>) -> Result<String, ObjectError> {
+        self.mem().presign_get(key, ttl, attachment)
+    }
+
+    fn presign_put(
+        &self,
+        key: &str,
+        bytes: u64,
+        content_type: Option<&str>,
+        ttl: Duration,
+    ) -> Result<String, ObjectError> {
+        self.mem().presign_put(key, bytes, content_type, ttl)
+    }
 }
 
 /// A key shaped like the new secret keys, made at run time.
@@ -86,20 +174,34 @@ async fn start(
     admin_url: Option<(String, String)>,
     tune: impl FnOnce(&mut nanode_control::Tunables),
 ) -> TestApp {
+    TestApp::start_full(db, tune, configure(admin_url), None).await
+}
+
+/// Like [`start`], with an [`OddStore`] around the bucket.
+async fn start_odd(
+    db: TestDb,
+    admin_url: Option<(String, String)>,
+    tune: impl FnOnce(&mut nanode_control::Tunables),
+) -> (TestApp, Arc<OddStore>) {
+    let odd = Arc::new(OddStore::default());
+    let wrapped = odd.clone();
+    let app = TestApp::start_wrapping_objects(db, tune, configure(admin_url), move |mem| {
+        let _ = wrapped.inner.set(mem);
+        wrapped
+    })
+    .await;
+    (app, odd)
+}
+
+fn configure(admin_url: Option<(String, String)>) -> impl FnOnce(&mut nanode_control::config::Config) {
     let ring = KeyRing::new(vec![(1, random_key())]).unwrap();
-    TestApp::start_full(
-        db,
-        tune,
-        move |c| {
-            c.secrets_keys = Some(ring);
-            c.sign_in_admin = admin_url.map(|(url, key)| SignInAdminConfig {
-                auth_url: url.parse().unwrap(),
-                secret_key: Secret::new(key),
-            });
-        },
-        None,
-    )
-    .await
+    move |c| {
+        c.secrets_keys = Some(ring);
+        c.sign_in_admin = admin_url.map(|(url, key)| SignInAdminConfig {
+            auth_url: url.parse().unwrap(),
+            secret_key: Secret::new(key),
+        });
+    }
 }
 
 async fn put_secret(app: &TestApp, token: &str, name: &str, value: &str) {
@@ -328,14 +430,21 @@ async fn an_old_token_stays_refused_and_a_new_sign_in_starts_an_empty_account() 
     tick_until_done(&app, user).await;
     assert_eq!(rows_of(&app, user).await, vec![]);
 
-    // The sweep deletes the row a day after it completed.
-    app.core.sweep().await.unwrap().expect("no other sweep runs");
-    assert!(completed(&app, user).await.is_some(), "kept for a day");
-    sqlx::query("UPDATE account_deletions SET completed_at = now() - interval '25 hours' WHERE user_id = $1")
+    // The sweep deletes the row 7 days after it completed (the longest an
+    // access token can live), not before.
+    let aged = |age: &'static str| {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE account_deletions SET completed_at = now() - interval '{age}' WHERE user_id = $1"
+        )))
         .bind(user)
         .execute(&app.db.pool)
-        .await
-        .unwrap();
+    };
+    app.core.sweep().await.unwrap().expect("no other sweep runs");
+    assert!(completed(&app, user).await.is_some(), "kept");
+    aged("6 days 23 hours").await.unwrap();
+    app.core.sweep().await.unwrap().expect("no other sweep runs");
+    assert!(completed(&app, user).await.is_some(), "kept for 7 days");
+    aged("7 days 1 hour").await.unwrap();
     app.core.sweep().await.unwrap().expect("no other sweep runs");
     assert_eq!(completed(&app, user).await, None);
 }
@@ -546,6 +655,9 @@ async fn a_deletion_interrupted_after_each_step_is_carried_on_by_a_later_tick() 
     let app = start(db, Some((url, secret_key())), |t| {
         // A `deleting` thread no task is deleting is the reaper's soon.
         t.archiving_deadline = Duration::from_millis(50);
+        // And an account whose pass failed is tried again soon.
+        t.account_retry_first = Duration::from_millis(50);
+        t.account_retry_max = Duration::from_millis(50);
     })
     .await;
     let (user, token) = app.user();
@@ -611,11 +723,12 @@ async fn a_deletion_interrupted_after_each_step_is_carried_on_by_a_later_tick() 
 
     // 4. Already gone at the provider (404) counts as done.
     admin.status.store(404, Ordering::SeqCst);
-    app.core.tick().await.unwrap();
-    assert!(matches!(completed(&app, user).await, Some(Some(_))));
-    let calls = admin.calls();
+    tick_until_done(&app, user).await;
     // Done is done: the tick does not call again.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let calls = admin.calls();
     app.core.tick().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(admin.calls(), calls);
     assert_eq!(carry(&app.core, user).await.unwrap(), Carried::NotDeleting);
 }
@@ -650,6 +763,440 @@ async fn two_ticks_at_once_do_no_harm() {
     assert!(admin.calls() >= 1);
     assert_eq!(rows_of(&app, other).await, before);
     assert_eq!(app.state(kept).await, "cold");
+}
+
+/// Record an account deletion as the request's step does, for a user with
+/// no thread, without starting its passes; `ago` back in time, so the tick
+/// takes the oldest first.
+async fn deletion_requested(app: &TestApp, user: Uuid, ago_secs: i32) {
+    sqlx::query(
+        "INSERT INTO account_deletions (user_id, requested_at)
+         VALUES ($1, now() - make_interval(secs => $2))",
+    )
+    .bind(user)
+    .bind(f64::from(ago_secs))
+    .execute(&app.db.pool)
+    .await
+    .unwrap();
+}
+
+/// Wait until the user's deletion is completed, without ticking.
+async fn wait_done(app: &TestApp, user: Uuid) {
+    let ok = tokio::time::timeout(WAIT, async {
+        while !matches!(completed(app, user).await, Some(Some(_))) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        ok.is_ok(),
+        "never completed; rows left: {:?}",
+        rows_of(app, user).await
+    );
+}
+
+/// A1: the tick starts each account's pass in the background. A listing
+/// of one user's objects that never answers holds up neither the tick nor
+/// another user's deletion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hanging_store_holds_up_neither_the_tick_nor_another_users_deletion() {
+    let db = need_db!();
+    let (app, odd) = start_odd(db, None, |_| {}).await;
+    let (stuck, stuck_token) = app.user();
+    let (other, other_token) = app.user();
+    for token in [&stuck_token, &other_token] {
+        assert_eq!(app.get(token, "/v1/me").await.0, 200);
+    }
+    *odd.hang.lock().unwrap() = Some(format!("capsules/{stuck}/"));
+    // The stuck one was asked for first, so the tick reaches it first.
+    deletion_requested(&app, stuck, 60).await;
+    deletion_requested(&app, other, 30).await;
+
+    let ticked = tokio::time::timeout(Duration::from_secs(2), app.core.tick()).await;
+    assert!(ticked.is_ok(), "the tick waited for the store");
+    ticked.unwrap().unwrap();
+    wait_done(&app, other).await;
+    assert_eq!(completed(&app, stuck).await, Some(None), "still hanging");
+    // The next tick does not start a second pass beside the hanging one.
+    let ticked = tokio::time::timeout(Duration::from_secs(2), app.core.tick()).await;
+    assert!(ticked.is_ok(), "the second tick waited for the store");
+}
+
+/// A1: the same for a sign-in provider that does not answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hanging_sign_in_provider_holds_up_neither_the_tick_nor_another_users_deletion() {
+    let db = need_db!();
+    let (admin, url) = Admin::start(200).await;
+    let app = start(db, Some((url, secret_key())), |_| {}).await;
+    let (stuck, stuck_token) = app.user();
+    let (other, other_token) = app.user();
+    for token in [&stuck_token, &other_token] {
+        assert_eq!(app.get(token, "/v1/me").await.0, 200);
+    }
+    admin.hang.lock().unwrap().push(stuck.to_string());
+    deletion_requested(&app, stuck, 60).await;
+    deletion_requested(&app, other, 30).await;
+
+    let ticked = tokio::time::timeout(Duration::from_secs(2), app.core.tick()).await;
+    assert!(ticked.is_ok(), "the tick waited for the sign-in provider");
+    ticked.unwrap().unwrap();
+    wait_done(&app, other).await;
+    assert_eq!(completed(&app, stuck).await, Some(None), "still waiting");
+    // One pass per user at a time: ticks meanwhile do not call again.
+    for _ in 0..3 {
+        let ticked = tokio::time::timeout(Duration::from_secs(2), app.core.tick()).await;
+        assert!(ticked.is_ok(), "a later tick waited for the sign-in provider");
+    }
+    assert_eq!(admin.calls_for(stuck), 1);
+}
+
+/// A1: a refused admin key is tried again no sooner than a minute later,
+/// and an account waiting for its next try is not work that keeps the
+/// service awake.
+#[tokio::test]
+async fn a_refused_admin_key_is_not_tried_again_every_tick() {
+    let db = need_db!();
+    let (admin, url) = Admin::start(401).await;
+    let app = start(db, Some((url, secret_key())), |_| {}).await;
+    let (user, token) = app.user();
+    assert_eq!(app.delete(&token, "/v1/me").await.0, 202);
+    let ok = tokio::time::timeout(WAIT, async {
+        while admin.calls() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(ok.is_ok(), "the request's pass never reached the sign-in user");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut due = None;
+    for _ in 0..5 {
+        due = Some(app.core.tick().await.unwrap());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(admin.calls(), 1, "not tried again within the minute");
+    assert_eq!(completed(&app, user).await, Some(None));
+    let due = due.unwrap();
+    assert_eq!(due.due, 0, "a waiting account keeps nothing awake");
+    let next = due.next_at.expect("the timer wakes for the next try");
+    let wait = (next - Utc::now()).num_seconds();
+    assert!((30..=60).contains(&wait), "next try in {wait} s");
+}
+
+/// A1: a store that keeps listing an object whose delete answers 404 ends
+/// the pass (the next pass lists again) instead of holding it for ever.
+#[tokio::test]
+async fn a_listing_that_keeps_naming_an_undeletable_object_ends_the_pass() {
+    let db = need_db!();
+    let (app, odd) = start_odd(db, None, |_| {}).await;
+    let (user, token) = app.user();
+    assert_eq!(app.get(&token, "/v1/me").await.0, 200);
+    let thread = Uuid::new_v4();
+    app.objects.insert(&format!("artifacts/{user}/{thread}/a1"), "x");
+    *odd.ghost.lock().unwrap() = Some(format!("artifacts/{user}/{thread}/a0"));
+    deletion_requested(&app, user, 0).await;
+
+    let pass = tokio::time::timeout(WAIT, carry(&app.core, user)).await;
+    assert!(pass.is_ok(), "the pass never ended");
+    assert_eq!(pass.unwrap().unwrap(), Carried::ObjectsLeft);
+    assert!(app.objects.keys().is_empty(), "what could be deleted was");
+    assert!(
+        rows_of(&app, user)
+            .await
+            .iter()
+            .any(|(t, _)| *t == "user_settings"),
+        "the rows wait for the objects"
+    );
+    // Once the store stops naming it, the deletion completes.
+    *odd.ghost.lock().unwrap() = None;
+    // (A pass the reaper's timer started may have got there first.)
+    let last = carry(&app.core, user).await.unwrap();
+    assert!(matches!(last, Carried::Done | Carried::NotDeleting), "{last:?}");
+    wait_done(&app, user).await;
+    assert_eq!(rows_of(&app, user).await, vec![]);
+}
+
+/// Stop at the objects any pass the reaper's timer starts for `user` (one
+/// is stored that cannot be deleted), so that a test's own calls are the
+/// only steps that touch the user's rows.
+fn hold_passes_at_the_objects(app: &TestApp, user: Uuid) {
+    app.objects.insert(&format!("capsules/{user}/held"), "x");
+    app.objects.fail_deletes(true);
+}
+
+/// Rows a request from another device writes once step 2 has run, as
+/// one that passed its check before the deletion began would.
+async fn write_late_rows(app: &TestApp, user: Uuid) {
+    let store = &app.core.store;
+    assert!(store.ensure_user(user, false).await.unwrap(), "settings");
+    sqlx::query(
+        "INSERT INTO user_secrets (user_id, name, ciphertext, nonce, key_version)
+         VALUES ($1, 'LATE', decode(repeat('00', 17), 'hex'), decode(repeat('00', 12), 'hex'), 1)",
+    )
+    .bind(user)
+    .execute(&app.db.pool)
+    .await
+    .unwrap();
+    let device = Uuid::new_v4();
+    let apns = "cd".repeat(32);
+    assert!(
+        store
+            .put_device(
+                user,
+                device,
+                &apns,
+                "sandbox",
+                nanode_fakes::apns::DEFAULT_TOPIC,
+                10
+            )
+            .await
+            .unwrap()
+    );
+    store
+        .replace_github_link(
+            user,
+            &FoundLink {
+                github_user_id: 4242,
+                github_login: "late-login".to_owned(),
+                installations: vec![FoundInstallation {
+                    installation_id: 4243,
+                    account: "late-org".to_owned(),
+                    repos: vec![FoundRepo {
+                        id: 4244,
+                        full_name: "late-org/late".to_owned(),
+                    }],
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .start_link_attempt(
+            &Uuid::new_v4().into_bytes(),
+            user,
+            Utc::now() + chrono::Duration::minutes(10),
+        )
+        .await
+        .unwrap();
+    let rows = rows_of(app, user).await;
+    for table in [
+        "user_settings",
+        "user_secrets",
+        "devices",
+        "github_links",
+        "github_installations",
+        "github_installation_repos",
+        "github_link_attempts",
+    ] {
+        assert!(rows.iter().any(|(t, _)| *t == table), "{table}: {rows:?}");
+    }
+}
+
+/// A2: without the admin key nothing cascades, so the last step deletes
+/// again, under the user's lock, what a request that raced the deletion
+/// wrote after step 2.
+#[tokio::test]
+async fn rows_written_while_the_deletion_ran_do_not_outlive_it() {
+    let db = need_db!();
+    let app = start(db, None, |_| {}).await;
+    let (user, token) = app.user();
+    assert_eq!(app.get(&token, "/v1/me").await.0, 200);
+    hold_passes_at_the_objects(&app, user);
+    let store = &app.core.store;
+    store
+        .start_account_deletion(user, &[], Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(store.delete_user_rows(user).await.unwrap(), "step 2");
+    assert_eq!(rows_of(&app, user).await, vec![]);
+
+    write_late_rows(&app, user).await;
+    assert!(store.complete_account_deletion(user).await.unwrap());
+    assert_eq!(rows_of(&app, user).await, vec![], "nothing outlives it");
+    assert!(matches!(completed(&app, user).await, Some(Some(_))));
+}
+
+/// A2: a GitHub link being written when the last step runs lands before
+/// it (and is deleted) rather than after it. Here a transaction does what
+/// the link code's use does: it takes the attempt's row, then the link's
+/// lock, then writes the link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_being_written_cannot_land_after_the_last_step() {
+    let db = need_db!();
+    let app = start(db, None, |_| {}).await;
+    let (user, token) = app.user();
+    assert_eq!(app.get(&token, "/v1/me").await.0, 200);
+    hold_passes_at_the_objects(&app, user);
+    let store = app.core.store.clone();
+    store
+        .start_account_deletion(user, &[], Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(store.delete_user_rows(user).await.unwrap(), "step 2");
+    let state = Uuid::new_v4().into_bytes();
+    let code = Uuid::new_v4().into_bytes();
+    store
+        .start_link_attempt(&state, user, Utc::now() + chrono::Duration::minutes(10))
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE github_link_attempts SET code_hash = $2, github_user_id = 4242,
+           github_login = 'late-login', found = '[]' WHERE state_hash = $1",
+    )
+    .bind(&state[..])
+    .bind(&code[..])
+    .execute(&app.db.pool)
+    .await
+    .unwrap();
+
+    let mut linking = app.db.pool.begin().await.unwrap();
+    sqlx::query("UPDATE github_link_attempts SET code_hash = NULL WHERE code_hash = $1 AND user_id = $2")
+        .bind(&code[..])
+        .bind(user)
+        .execute(&mut *linking)
+        .await
+        .unwrap();
+    // `lock_link`'s key, as `store/installations.rs` takes it.
+    sqlx::query("SELECT pg_advisory_xact_lock(26472, hashtext($1::text))")
+        .bind(user)
+        .execute(&mut *linking)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO github_links (user_id, github_user_id, github_login) VALUES ($1, 4242, 'late-login')",
+    )
+    .bind(user)
+    .execute(&mut *linking)
+    .await
+    .unwrap();
+
+    let last = tokio::spawn(async move { store.complete_account_deletion(user).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!last.is_finished(), "the last step waits for the link");
+    linking.commit().await.unwrap();
+    assert!(last.await.unwrap().unwrap());
+    assert_eq!(rows_of(&app, user).await, vec![], "the link did not outlive it");
+}
+
+/// A3: the request's sockets are closed, and the rest of the deletion
+/// starts, also when the caller hangs up before the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sockets_are_closed_when_the_caller_hangs_up_before_the_answer() {
+    let db = need_db!();
+    let app = start(db, None, |_| {}).await;
+    let (user, token) = app.user();
+    let thread = app.thread(&token).await;
+    let mut socket = ClientConn::open(&app, &token).await;
+    // The request's step waits for the thread's row.
+    let mut holding = app.db.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM threads WHERE id = $1 FOR UPDATE")
+        .bind(thread)
+        .execute(&mut *holding)
+        .await
+        .unwrap();
+    let hung_up = app
+        .http
+        .delete(app.url("/v1/me"))
+        .bearer_auth(&token)
+        .timeout(Duration::from_millis(300))
+        .send()
+        .await;
+    assert!(hung_up.is_err(), "answered while the row was held");
+    // Give the server time to see the connection go.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    holding.rollback().await.unwrap();
+
+    assert_eq!(socket.closed().await, close::ACCOUNT_DELETING);
+    // The rest went on without a tick.
+    wait_done(&app, user).await;
+    assert!(app.core.store.thread(thread).await.unwrap().is_none());
+}
+
+/// A3: a socket's `auth` op is refused with 4403 while the account is
+/// being deleted, and with a token a finished deletion refuses.
+#[tokio::test]
+async fn the_auth_op_is_refused_while_the_account_is_being_deleted() {
+    let db = need_db!();
+    let app = start(db, None, |_| {}).await;
+    let (user, token) = app.user();
+    let mut socket = ClientConn::open(&app, &token).await;
+    // Let the tick the opening started find nothing, so no pass of the
+    // deletion below closes the socket before the `auth` op does.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // A socket the request's closing missed.
+    deletion_requested(&app, user, 0).await;
+    socket
+        .send(&ClientOp::Auth(Auth {
+            token: Secret::new(app.jwks.token(user)),
+        }))
+        .await;
+    assert_eq!(socket.closed().await, close::ACCOUNT_DELETING);
+
+    // Completed: a token issued before then is refused, one issued after
+    // is not.
+    sqlx::query("UPDATE account_deletions SET completed_at = now() WHERE user_id = $1")
+        .bind(user)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    let fresh = app.jwks.token_issued(user, Utc::now().timestamp() + 2, 3600);
+    let mut socket = ClientConn::open(&app, &fresh).await;
+    let old = app.jwks.token_issued(user, Utc::now().timestamp() - 60, 3600);
+    socket
+        .send(&ClientOp::Auth(Auth {
+            token: Secret::new(fresh.clone()),
+        }))
+        .await;
+    let ok = socket
+        .until(|m| matches!(m, ServerMsg::AuthOk(_)).then_some(()))
+        .await;
+    assert_eq!(ok, ());
+    socket
+        .send(&ClientOp::Auth(Auth {
+            token: Secret::new(old),
+        }))
+        .await;
+    assert_eq!(socket.closed().await, close::ACCOUNT_DELETING);
+}
+
+/// A daemon that reconnects while its account is being deleted is
+/// refused, though its thread has not moved yet.
+#[tokio::test]
+async fn a_daemon_that_reconnects_while_its_account_is_being_deleted_is_refused() {
+    let db = need_db!();
+    let app = start(db, None, |_| {}).await;
+    let (user, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (daemon, welcome) = app.running_daemon(&token, thread).await;
+    drop(daemon);
+    deletion_requested(&app, user, 0).await;
+    assert_eq!(app.state(thread).await, "active", "not moved yet");
+    let refused = DaemonConn::connect(&app, Some(welcome.session_token.expose())).await;
+    assert_eq!(refused.err(), Some(nanode_proto::daemon::close::NOT_RUNNING));
+}
+
+/// A client socket whose first check passed before the deletion began,
+/// and which registers after the deletion closed the user's sockets, is
+/// closed by the check after it registers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_socket_that_registers_while_the_deletion_starts_is_closed() {
+    let db = need_db!();
+    let app = start(db, None, |_| {}).await;
+    let (user, token) = app.user();
+    // The socket's first sight of the user writes the sign-in user's
+    // stand-in row; holding that write keeps the socket between its first
+    // check and its registration.
+    let mut holding = app.db.pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO auth.users (id) VALUES ($1)")
+        .bind(user)
+        .execute(&mut *holding)
+        .await
+        .unwrap();
+    let mut socket = ClientConn::connect(&app, Some(&token), Some(Uuid::new_v4())).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(app.delete(&token, "/v1/me").await.0, 202);
+    wait_done(&app, user).await;
+    holding.commit().await.unwrap();
+    assert_eq!(socket.closed().await, close::ACCOUNT_DELETING);
 }
 
 // ---- The request limit ---------------------------------------------------------

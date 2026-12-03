@@ -58,7 +58,7 @@ fn prompt(tag: &str) -> String {
 }
 
 /// Every row of `user` in a table with a `user_id` column, by table, but
-/// for `account_deletions` (kept a day after the deletion completes).
+/// for `account_deletions` (kept 7 days after the deletion completes).
 async fn rows_of_user(sys: &System, user: Uuid) -> Vec<(String, i64)> {
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT table_name::text FROM information_schema.columns \

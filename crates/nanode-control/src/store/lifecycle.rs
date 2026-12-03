@@ -165,11 +165,13 @@ pub enum ResumeRetry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DueThreads {
     /// Threads some step of the tick may act on now, and accounts being
-    /// deleted.
+    /// deleted that are not waiting for their next try.
     pub due: i64,
     /// Threads `waking`, `active`, `pausing`, `archiving` or `deleting`.
     pub busy: i64,
-    /// When the next `warm` thread ages past its `warm_to_cold_secs`.
+    /// When the next `warm` thread ages past its `warm_to_cold_secs`; the
+    /// tick makes it sooner for later work it knows of (a webhook's, an
+    /// account deletion's next try).
     pub next_at: Option<DateTime<Utc>>,
 }
 
@@ -1471,6 +1473,12 @@ impl Store {
     /// when the next `warm` thread ages. A queued thread is always due, so
     /// the in-process timer keeps running while anything waits.
     pub async fn due_threads(&self) -> StoreResult<DueThreads> {
+        self.due_threads_besides(&[]).await
+    }
+
+    /// [`Store::due_threads`], not counting the deletions of the accounts
+    /// in `waiting` (each waiting for its next try after a failed pass).
+    pub async fn due_threads_besides(&self, waiting: &[Uuid]) -> StoreResult<DueThreads> {
         let sql = format!(
             "SELECT count(*) FILTER (WHERE
                       t.state IN ('waking', 'active', 'pausing', 'archiving', 'deleting')
@@ -1478,7 +1486,8 @@ impl Store {
                    OR ({FAILED_WAKES})
                    OR (t.state = 'warm' AND {WARM_DUE} AND {WARM_DUE_AT} < now())
                    OR t.waiting_for_slot_at IS NOT NULL)
-                      + (SELECT count(*) FROM account_deletions WHERE completed_at IS NULL),
+                      + (SELECT count(*) FROM account_deletions
+                         WHERE completed_at IS NULL AND user_id <> ALL($1)),
                     count(*) FILTER (WHERE
                       t.state IN ('waking', 'active', 'pausing', 'archiving', 'deleting')),
                     min({WARM_DUE_AT}) FILTER (WHERE t.state = 'warm' AND {WARM_DUE})
@@ -1488,6 +1497,7 @@ impl Store {
         );
         let (due, busy, next_at): (i64, i64, Option<DateTime<Utc>>) =
             sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .bind(waiting)
                 .fetch_one(&self.pool)
                 .await?;
         Ok(DueThreads { due, busy, next_at })

@@ -158,6 +158,12 @@ pub struct Tunables {
     /// How often the service's own timer runs the sweep after that
     /// (hourly).
     pub sweep_interval: Duration,
+    /// After a failed pass of an account's deletion, how long until the
+    /// tick tries it again; doubled after each further failure
+    /// (data-model.md, Deleting an account: a minute).
+    pub account_retry_first: Duration,
+    /// The longest such wait (an hour).
+    pub account_retry_max: Duration,
 }
 
 impl Default for Tunables {
@@ -220,6 +226,8 @@ impl Default for Tunables {
             address_buckets_max: 100_000,
             sweep_first_after: Duration::from_secs(60),
             sweep_interval: Duration::from_secs(60 * 60),
+            account_retry_first: Duration::from_secs(60),
+            account_retry_max: Duration::from_secs(60 * 60),
         }
     }
 }
@@ -296,6 +304,9 @@ pub struct CoreInner {
     pub(crate) promotions: crate::lifecycle::Promotions,
     /// Held while a sweep runs: one at a time in this process.
     pub(crate) sweeping: Arc<tokio::sync::Mutex<()>>,
+    /// Passes of account deletions: one per user at a time, and when a
+    /// failed one may be tried again.
+    pub(crate) account_passes: crate::account::Passes,
 }
 
 impl std::ops::Deref for Core {
@@ -366,6 +377,7 @@ impl Core {
             timer: tokio::sync::Notify::new(),
             promotions: crate::lifecycle::Promotions::default(),
             sweeping: Arc::default(),
+            account_passes: crate::account::Passes::default(),
         }))
     }
 

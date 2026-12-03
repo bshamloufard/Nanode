@@ -8,6 +8,7 @@ use nanode_proto::common::{ThreadState, ThreadStateReason};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use super::installations::lock_link;
 use super::lifecycle::{ANY_STATE, Move, cas_state, lock_user};
 use super::{Committed, Store, StoreResult};
 
@@ -21,6 +22,13 @@ const FIRST_ROWS: [&str; 6] = [
     "DELETE FROM github_links WHERE user_id = $1",
     "DELETE FROM github_link_attempts WHERE user_id = $1",
     "DELETE FROM devices WHERE user_id = $1",
+];
+
+/// What the tick's step 2 also does once no thread is left, and the last
+/// step again.
+const LATER_ROWS: [&str; 2] = [
+    "DELETE FROM user_settings WHERE user_id = $1",
+    "UPDATE usage_ledger SET user_id = NULL WHERE user_id = $1",
 ];
 
 /// Where a user's account deletion stands.
@@ -183,10 +191,7 @@ impl Store {
             tx.rollback().await?;
             return Ok(false);
         }
-        for sql in FIRST_ROWS.iter().chain(&[
-            "DELETE FROM user_settings WHERE user_id = $1",
-            "UPDATE usage_ledger SET user_id = NULL WHERE user_id = $1",
-        ]) {
+        for sql in FIRST_ROWS.iter().chain(&LATER_ROWS) {
             sqlx::query(*sql).bind(user_id).execute(&mut *tx).await?;
         }
         tx.commit().await?;
@@ -203,24 +208,52 @@ impl Store {
         Ok(())
     }
 
-    /// The last step: `completed_at`. `false` when it was not running.
+    /// The last step, in one transaction under the user's lock: delete once
+    /// more every row the request and step 2 delete (a write from another
+    /// device that passed its check before the deletion began can land
+    /// after them, and without the sign-in provider's admin key nothing
+    /// cascades it away), then set `completed_at`. `false`, changing
+    /// nothing, when it was not running or a thread is left.
+    ///
+    /// A GitHub link is written by a transaction that takes its attempt's
+    /// row, then [`lock_link`], then writes. Deleting the attempts first
+    /// waits for such a transaction that holds its attempt (or makes a
+    /// later one find its attempt gone), and taking the link's lock then
+    /// waits for one already writing, so the link lands before the deletes
+    /// below and not after them.
     pub async fn complete_account_deletion(&self, user_id: Uuid) -> StoreResult<bool> {
-        Ok(sqlx::query(
-            "UPDATE account_deletions SET completed_at = now()
-             WHERE user_id = $1 AND completed_at IS NULL",
-        )
-        .bind(user_id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected()
-            > 0)
+        let mut tx = self.pool.begin().await?;
+        lock_user(&mut tx, user_id).await?;
+        let threads: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM threads WHERE user_id = $1)")
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if threads || !account_deleting_in(&mut tx, user_id).await? {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        sqlx::query("DELETE FROM github_link_attempts WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        lock_link(&mut tx, user_id).await?;
+        for sql in FIRST_ROWS.iter().chain(&LATER_ROWS) {
+            sqlx::query(*sql).bind(user_id).execute(&mut *tx).await?;
+        }
+        sqlx::query("UPDATE account_deletions SET completed_at = now() WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
-    /// Delete rows completed over a day ago (the sweep): longer than any
-    /// token issued before them lives.
+    /// Delete rows completed over 7 days ago (the sweep): the longest life
+    /// Supabase lets a project give its access tokens, so a token issued
+    /// before the deletion finished is dead by the time its row goes.
     pub async fn sweep_account_deletions(&self) -> StoreResult<u64> {
         Ok(
-            sqlx::query("DELETE FROM account_deletions WHERE completed_at < now() - interval '24 hours'")
+            sqlx::query("DELETE FROM account_deletions WHERE completed_at < now() - interval '7 days'")
                 .execute(&self.pool)
                 .await?
                 .rows_affected(),
