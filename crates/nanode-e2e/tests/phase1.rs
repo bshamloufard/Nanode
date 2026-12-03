@@ -3,10 +3,12 @@
 //! fake; Postgres, the control plane, `nanoded`, Pi and git are real, and
 //! the client is the real `nanode` binary.
 
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use nanode_e2e::{
-    DEFAULT_BRANCH, REPO_NAME, REPO_OWNER, Records, SEED_FILE, SEED_TEXT, System, files_containing,
+    DEFAULT_BRANCH, Options, REPO_NAME, REPO_OWNER, Records, SEED_FILE, SEED_TEXT, System, files_containing,
     system_or_skip,
 };
 use nanode_fakes::anthropic::script;
@@ -97,6 +99,13 @@ fn rebuild(deltas: &[Value], item: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn walking_skeleton() {
     let sys = system_or_skip!("walking_skeleton");
+    walk(&sys).await;
+    sys.stop().await;
+}
+
+/// The walking skeleton: one prompt that changes a file, pushes a branch,
+/// opens a pull request and is refused a push to main; returns its thread.
+async fn walk(sys: &System) -> Uuid {
     let main_before = sys
         .github
         .branch_head(REPO_OWNER, REPO_NAME, DEFAULT_BRANCH)
@@ -301,8 +310,210 @@ async fn walking_skeleton() {
         found.is_empty(),
         "secrets found in the sandbox (needle 0 is the model key, others GitHub tokens): {found:?}"
     );
+    thread
+}
+
+/// The walking skeleton with the daemon as root and the agent as another
+/// user (`nobody`): the agent's files and processes are that user's.
+#[tokio::test(flavor = "multi_thread")]
+async fn walking_skeleton_with_an_agent_user() {
+    let sys = system_or_skip!(
+        "walking_skeleton_with_an_agent_user",
+        Options {
+            agent_user: Some("nobody".to_owned()),
+            ..Options::default()
+        }
+    );
+    let agent = sys.agent_user().expect("an agent user").clone();
+    let thread = walk(&sys).await;
+    let tid = thread.to_string();
+
+    // A second turn reports who runs the agent's commands, and makes a file.
+    let steps = script(&[
+        "bash: id -un; id -u; id -g; touch made-by-the-agent",
+        "say: Done.",
+    ]);
+    let out = sys
+        .run_nanode(
+            &sys.device,
+            &["send", &tid, &format!("Who am I?\n\n{steps}"), "--json"],
+            TURN_LIMIT,
+        )
+        .await;
+    let seq = sent_seq(&out);
+    let done = sys
+        .wait_stored_event(thread, TURN_LIMIT, "the second turn.completed", |e| {
+            e.seq > seq && e.event_type == "turn.completed"
+        })
+        .await;
+    assert_eq!(done.data["status"], "completed", "{:?}", done.data);
+    let events = sys.stored_events(thread).await;
+    let output = events
+        .iter()
+        .filter(|e| e.seq > seq && e.event_type == "item.completed")
+        .map(|e| &e.data["item"])
+        .find(|i| i["tool"] == "bash")
+        .and_then(|i| i["output"]["text"].as_str().map(str::to_owned))
+        .expect("the bash call's output");
+    assert_eq!(
+        output.lines().take(3).collect::<Vec<_>>(),
+        [agent.name.clone(), agent.uid.to_string(), agent.gid.to_string()],
+        "{output}"
+    );
+
+    // Files: everything in the workspace is the agent's, and so is what the
+    // daemon hands it in NANODE_HOME.
+    let machines = sys.sandbox_dirs();
+    assert_eq!(machines.len(), 1, "{machines:?}");
+    let machine = &machines[0];
+    let mut files = Vec::new();
+    owners(&machine.join("workspace"), &mut files);
+    assert!(
+        files.iter().any(|(p, _)| p.ends_with("made-by-the-agent")),
+        "the agent's file is in the workspace"
+    );
+    assert!(files.len() > 10, "the clone is in the workspace: {files:?}");
+    let foreign: Vec<_> = files.iter().filter(|(_, uid)| *uid != agent.uid).collect();
+    assert!(foreign.is_empty(), "not the agent's: {foreign:?}");
+    for handed in ["var/lib/nanode/notes.md", "var/lib/nanode/gitconfig"] {
+        let path = machine.join(handed);
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            assert_eq!(meta.uid(), agent.uid, "{}", path.display());
+        }
+    }
+
+    // Processes: of the machine's group and everything below it (Pi runs in
+    // a group of its own), only the group's leader and the daemon are
+    // root's; everything else, Pi included, is the agent's.
+    let meta: Value =
+        serde_json::from_slice(&std::fs::read(machine.join("meta.json")).expect("meta.json")).expect("meta");
+    let pgid = i32::try_from(meta["pgid"].as_i64().expect("a process group")).expect("a pgid");
+    let members = machine_processes(pgid);
+    let (agents, others): (Vec<&Member>, Vec<&Member>) = members
+        .iter()
+        .partition(|m| m.uids.iter().all(|u| *u == agent.uid));
+    let mut kinds: Vec<&str> = others
+        .iter()
+        .map(|m| {
+            if m.uids.iter().any(|u| *u != 0) {
+                "neither root nor the agent"
+            } else if m.pid == pgid && m.comm == "sleep" {
+                "leader"
+            } else if m.comm == "nanoded" && m.cmdline.contains("--boot-file") {
+                "daemon"
+            } else {
+                "another root process"
+            }
+        })
+        .collect();
+    kinds.sort_unstable();
+    assert_eq!(kinds, ["daemon", "leader"], "{members:#?}");
+    assert!(
+        // Pi names its process `pi`.
+        agents.iter().any(|m| m.comm == "pi"),
+        "Pi runs as the agent: {members:#?}"
+    );
 
     sys.stop().await;
+}
+
+/// Every path under `dir` (not following links) with its owner.
+fn owners(dir: &Path, out: &mut Vec<(PathBuf, u32)>) {
+    for entry in std::fs::read_dir(dir).expect("reading a directory").flatten() {
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).expect("metadata");
+        out.push((path.clone(), meta.uid()));
+        if meta.is_dir() {
+            owners(&path, out);
+        }
+    }
+}
+
+/// A process of a machine. The fields are read through `Debug` when an
+/// assertion fails.
+#[derive(Debug)]
+struct Member {
+    pid: i32,
+    ppid: i32,
+    pgrp: i32,
+    comm: String,
+    cmdline: String,
+    /// Real, effective, saved and filesystem user ids.
+    uids: Vec<u32>,
+}
+
+/// The live processes of the group `pgid` and every live process below
+/// them.
+fn machine_processes(pgid: i32) -> Vec<Member> {
+    let all = live_processes();
+    let mut pids: Vec<i32> = all.iter().filter(|p| p.pgrp == pgid).map(|p| p.pid).collect();
+    loop {
+        let below: Vec<i32> = all
+            .iter()
+            .filter(|p| pids.contains(&p.ppid) && !pids.contains(&p.pid))
+            .map(|p| p.pid)
+            .collect();
+        if below.is_empty() {
+            break;
+        }
+        pids.extend(below);
+    }
+    all.into_iter().filter(|p| pids.contains(&p.pid)).collect()
+}
+
+/// Every live process, from `/proc`.
+fn live_processes() -> Vec<Member> {
+    let mut members = Vec::new();
+    for entry in std::fs::read_dir("/proc").expect("/proc").flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        // The command name is in parentheses and may hold anything; the
+        // fields after its last ')' are state, ppid, pgrp, ….
+        let Some((head, tail)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let fields: Vec<&str> = tail.split_whitespace().collect();
+        let field = |i: usize| fields.get(i).and_then(|f| f.parse::<i32>().ok());
+        let (Some(ppid), Some(pgrp)) = (field(1), field(2)) else {
+            continue;
+        };
+        if fields[0] == "Z" {
+            continue;
+        }
+        let comm = head
+            .split_once('(')
+            .map(|(_, c)| c.to_owned())
+            .unwrap_or_default();
+        let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+            continue;
+        };
+        let uids = status
+            .lines()
+            .find(|l| l.starts_with("Uid:"))
+            .map(|l| {
+                l.split_whitespace()
+                    .skip(1)
+                    .filter_map(|u| u.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline"))
+            .map(|c| String::from_utf8_lossy(&c).replace('\0', " ").trim().to_owned())
+            .unwrap_or_default();
+        members.push(Member {
+            pid,
+            ppid,
+            pgrp,
+            comm,
+            cmdline,
+            uids,
+        });
+    }
+    members
 }
 
 /// The `seq` a `nanode send --json` printed.
