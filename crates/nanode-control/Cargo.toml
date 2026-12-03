@@ -10,6 +10,10 @@ publish = false
 [lints]
 workspace = true
 
+[[bin]]
+name = "nanode-control"
+path = "src/main.rs"
+
 [dependencies]
 nanode-proto = { path = "../nanode-proto" }
 nanode-sandbox = { path = "../nanode-sandbox" }

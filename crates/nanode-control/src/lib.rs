@@ -8,8 +8,20 @@
 //! The seams between the parts built side by side in phase 1 are in
 //! [`seams`]; tokens in [`tokens`]; every setting in [`config`].
 
+pub mod api;
+pub mod app;
+pub mod auth;
+pub mod backend;
+pub mod client_ws;
 pub mod config;
+pub mod core;
+pub mod daemon_ws;
+pub mod error;
+pub mod hub;
+pub mod lifecycle;
+pub mod ops;
 pub mod seams;
+pub mod store;
 pub mod tokens;
 
 // Security-boundary modules (docs/specs/p1-proxies.md).
@@ -17,3 +29,6 @@ pub mod git_proxy;
 pub mod github;
 pub mod model_proxy;
 pub mod pricing;
+
+pub use app::{Deps, Service, build};
+pub use core::{Core, ProviderHandle, Tunables};
