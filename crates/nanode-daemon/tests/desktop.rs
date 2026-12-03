@@ -183,9 +183,27 @@ fn members(pgid: i32) -> Vec<(i32, u32, String)> {
     out
 }
 
+/// The processes of the sandbox in `root` whose name is one of the desktop's
+/// programs and whose command line names `display`. Every part of a desktop
+/// gets a `HOME` in its sandbox; other tests, here or in another checkout,
+/// may have a process naming the same display number that ends later.
+fn on_display(root: &Path, display: &str) -> Vec<i32> {
+    named_on(display)
+        .into_iter()
+        .filter(|pid| {
+            std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|environ| {
+                environ.split(|b| *b == 0).any(|var| {
+                    var.strip_prefix(b"HOME=")
+                        .is_some_and(|v| Path::new(&*String::from_utf8_lossy(v)).starts_with(root))
+                })
+            })
+        })
+        .collect()
+}
+
 /// Processes anywhere whose name is one of the desktop's programs and whose
 /// command line names `display`.
-fn on_display(display: &str) -> Vec<i32> {
+fn named_on(display: &str) -> Vec<i32> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir("/proc").expect("proc").flatten() {
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
@@ -214,7 +232,7 @@ fn on_display(display: &str) -> Vec<i32> {
 /// by another test's desktop at once: only our own processes count.
 fn left_on_display(display: &str, ours: &[i32]) -> Vec<i32> {
     assert!(!ours.is_empty(), "nothing ran on {display}");
-    on_display(display)
+    named_on(display)
         .into_iter()
         .filter(|pid| ours.contains(pid))
         .collect()
@@ -542,7 +560,7 @@ async fn the_desktop_starts_once_on_loopback_as_the_agent_and_stops_clean() {
     drop(viewer);
 
     // Stop leaves nothing.
-    let ours = on_display(&started.display);
+    let ours = on_display(sb.tmp.path(), &started.display);
     desktop_call(&cp, ControlCall::DesktopStop(Default::default())).await;
     assert!(members(pgid).is_empty(), "{:?}", members(pgid));
     assert_eq!(left_on_display(&started.display, &ours), Vec::<i32>::new());
@@ -638,7 +656,7 @@ async fn a_pause_or_a_shutdown_leaves_no_desktop() {
     let started = desktop_start(&cp, None).await;
     let pgid = group(&sb).expect("group");
     set_holder(&cp, ControlHolder::User).await;
-    let ours = on_display(&started.display);
+    let ours = on_display(sb.tmp.path(), &started.display);
     cp.capsule_write_for(CapsuleWriteReason::Pause);
     let stop = cp
         .wait_event("desktop.state", |e| e.data["running"] == false)
@@ -675,7 +693,7 @@ async fn a_pause_or_a_shutdown_leaves_no_desktop() {
     assert_ne!(started.web_path, first_path, "a new start keeps the old path");
     let pgid = group(&sb).expect("group");
     assert!(!members(pgid).is_empty());
-    let ours = on_display(&started.display);
+    let ours = on_display(sb.tmp.path(), &started.display);
     let id = cp.request(ControlCall::Shutdown(Shutdown {
         reason: "test".into(),
     }));
@@ -767,7 +785,7 @@ async fn a_pause_is_answered_only_once_the_desktop_is_gone() {
     )
     .await;
     assert_eq!(opened["ok"], true, "{opened}");
-    let ours = on_display(&started.display);
+    let ours = on_display(s.sb.tmp.path(), &started.display);
     let browser = browser_on(&started.display);
     // A browser that does not answer `Browser.close`: its main process is
     // stopped, so ending it takes as long as the daemon gives it.
@@ -844,7 +862,7 @@ async fn the_desktop_outlives_its_display_server_but_not_its_daemon() {
     assert_eq!(states(&cp).len(), 1, "a restart is not a change of state");
     drop(viewer);
 
-    let ours = on_display(&started.display);
+    let ours = on_display(sb.tmp.path(), &started.display);
     daemon.kill().await;
     if agent_uid().is_some() {
         // The agent user's switch gives every part a parent-death signal.
