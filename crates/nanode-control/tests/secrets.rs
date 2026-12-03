@@ -214,6 +214,39 @@ async fn names_sizes_and_counts_are_checked() {
 }
 
 #[tokio::test]
+async fn a_users_values_together_hold_at_most_256_kib() {
+    let db = need_db!();
+    let app = start(db, vec![(1, random_key())]).await;
+    let (_, token) = app.user();
+    let full = "x".repeat(64 * 1024);
+    for i in 0..4 {
+        assert_eq!(put(&app, &token, &format!("BIG_{i}"), &full).await.0, 204, "{i}");
+    }
+    // 256 KiB held: one more byte under any new name is refused.
+    let (status, body) = put(&app, &token, "ONE_MORE", "v").await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_request");
+    assert!(!names(&app, &token).await.contains(&"ONE_MORE".to_owned()));
+    // Replacing a value counts the new size instead of the old.
+    assert_eq!(put(&app, &token, "BIG_0", &full).await.0, 204);
+    assert_eq!(put(&app, &token, "BIG_0", "small").await.0, 204);
+    assert_eq!(put(&app, &token, "ONE_MORE", "v").await.0, 204);
+    let (status, _) = put(&app, &token, "BIG_0", &full).await;
+    assert_eq!(status, 400, "5 bytes over");
+    // Concurrent writes cannot pass the total together.
+    let (_, other) = app.user();
+    for i in 0..3 {
+        assert_eq!(put(&app, &other, &format!("BIG_{i}"), &full).await.0, 204);
+    }
+    let writes = (0..6).map(|i| {
+        let (app, other, full) = (&app, &other, &full);
+        async move { put(app, other, &format!("NEW_{i}"), full).await.0 }
+    });
+    let statuses = futures_util::future::join_all(writes).await;
+    assert_eq!(statuses.iter().filter(|s| **s == 204).count(), 1, "{statuses:?}");
+}
+
+#[tokio::test]
 async fn the_count_holds_under_concurrent_writes() {
     let db = need_db!();
     let app = start(db, vec![(1, random_key())]).await;

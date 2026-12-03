@@ -37,6 +37,10 @@ use crate::store::{PutSecretOutcome, SealedSecret, StoreResult};
 /// The most secrets one user may have (client-protocol.md).
 pub const MAX_SECRETS_PER_USER: i64 = 100;
 
+/// The most bytes one user's values may hold together (client-protocol.md):
+/// they travel in a process's environment, which the machine bounds.
+pub const MAX_SECRET_BYTES_PER_USER: i64 = 256 * 1024;
+
 /// The length of a key: AES-256.
 pub const KEY_BYTES: usize = 32;
 
@@ -316,7 +320,13 @@ async fn put_secret(
     drop(body);
     match core
         .store
-        .put_secret(user, &name, &sealed, MAX_SECRETS_PER_USER)
+        .put_secret(
+            user,
+            &name,
+            &sealed,
+            MAX_SECRETS_PER_USER,
+            MAX_SECRET_BYTES_PER_USER,
+        )
         .await?
     {
         PutSecretOutcome::Stored => {}
@@ -324,6 +334,11 @@ async fn put_secret(
             return Err(ApiError::invalid(format!(
                 "A user has at most {MAX_SECRETS_PER_USER} secrets."
             )));
+        }
+        PutSecretOutcome::TooLarge => {
+            return Err(ApiError::invalid(
+                "A user's secret values together hold at most 256 KiB.",
+            ));
         }
     }
     tell_daemons(&core, user).await;

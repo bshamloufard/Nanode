@@ -45,7 +45,14 @@ pub enum PutSecretOutcome {
     /// The user already has the most secrets allowed, and this is a new
     /// name.
     TooMany,
+    /// With this value the user's values together would pass the most
+    /// bytes allowed.
+    TooLarge,
 }
+
+/// The bytes of AES-GCM's tag at the end of each ciphertext: a value is
+/// that much shorter than its ciphertext.
+const TAG_BYTES: i64 = 16;
 
 impl Store {
     /// The user's secret names and when each was set, by name.
@@ -69,30 +76,40 @@ impl Store {
     }
 
     /// Make or replace a secret. A new name is refused once the user has
-    /// `max` secrets. The user's settings row is locked for the count, so
-    /// two writes at once cannot both take the last place.
+    /// `max` secrets, and any value that would bring the user's values
+    /// together past `max_bytes` (a replaced value no longer counts). The
+    /// user's settings row is locked for the count, so two writes at once
+    /// cannot both take the last place.
     pub async fn put_secret(
         &self,
         user_id: Uuid,
         name: &str,
         sealed: &SealedSecret,
         max: i64,
+        max_bytes: i64,
     ) -> StoreResult<PutSecretOutcome> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT 1 FROM user_settings WHERE user_id = $1 FOR NO KEY UPDATE")
             .bind(user_id)
             .execute(&mut *tx)
             .await?;
-        let (exists, count): (bool, i64) = sqlx::query_as(
+        let (exists, count, others): (bool, i64, i64) = sqlx::query_as(
             "SELECT EXISTS (SELECT 1 FROM user_secrets WHERE user_id = $1 AND name = $2),
-                    (SELECT count(*) FROM user_secrets WHERE user_id = $1)",
+                    (SELECT count(*) FROM user_secrets WHERE user_id = $1),
+                    (SELECT coalesce(sum(octet_length(ciphertext) - $3), 0)::bigint
+                     FROM user_secrets WHERE user_id = $1 AND name <> $2)",
         )
         .bind(user_id)
         .bind(name)
+        .bind(TAG_BYTES)
         .fetch_one(&mut *tx)
         .await?;
         if !exists && count >= max {
             return Ok(PutSecretOutcome::TooMany);
+        }
+        let size = i64::try_from(sealed.ciphertext.len()).unwrap_or(i64::MAX) - TAG_BYTES;
+        if others.saturating_add(size) > max_bytes {
+            return Ok(PutSecretOutcome::TooLarge);
         }
         sqlx::query(
             "INSERT INTO user_secrets (user_id, name, ciphertext, nonce, key_version, updated_at)
