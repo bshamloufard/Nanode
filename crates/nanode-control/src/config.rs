@@ -1,0 +1,409 @@
+//! Every setting the control plane reads, in one place.
+//!
+//! [`Config::from_env`] is called once by the binary. Tests never touch the
+//! process environment: they start from [`Config::for_tests`] and set fields.
+//! Names and meanings are listed in `.env.example`.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use nanode_proto::Secret;
+use url::Url;
+
+/// What went wrong reading the settings. Names the variable, never a value.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigError {
+    /// A required variable is not set.
+    #[error("{0} is not set")]
+    Missing(&'static str),
+    /// A variable is set to something that cannot be used.
+    #[error("{name} is invalid: {why}")]
+    Invalid {
+        /// The variable.
+        name: &'static str,
+        /// What is wrong with it.
+        why: String,
+    },
+}
+
+/// Which sandbox provider to use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SandboxProviderConfig {
+    /// Daytona, configured from the `DAYTONA_*` variables by
+    /// `nanode_sandbox::daytona::from_env`.
+    Daytona,
+    /// Sandboxes as plain processes on this computer. No isolation: allowed
+    /// only with `NANODE_ALLOW_INSECURE_LOCAL_PROVIDER=1`.
+    Local(LocalSandboxConfig),
+}
+
+/// Settings of the local provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalSandboxConfig {
+    /// Where machine directories go (`NANODE_LOCAL_SANDBOX_ROOT`).
+    pub root: PathBuf,
+    /// The `nanoded` binary (`NANODE_LOCAL_DAEMON_BIN`).
+    pub daemon_bin: PathBuf,
+    /// The `pi` executable (`NANODE_LOCAL_PI_BIN`), handed to the daemon as
+    /// `NANODE_PI_BIN`.
+    pub pi_bin: Option<PathBuf>,
+    /// Nanode's Pi extension directory (`NANODE_LOCAL_EXTENSION_DIR`),
+    /// handed to the daemon as `NANODE_EXTENSION_DIR`.
+    pub extension_dir: Option<PathBuf>,
+}
+
+/// GitHub App settings. Present only when an App is configured.
+#[derive(Debug, Clone)]
+pub struct GitHubAppConfig {
+    /// Numeric App id (`GITHUB_APP_ID`).
+    pub app_id: String,
+    /// Client id, used as the JWT issuer when set (`GITHUB_APP_CLIENT_ID`).
+    pub client_id: Option<String>,
+    /// The App's URL name, for the install link (`GITHUB_APP_SLUG`).
+    pub slug: Option<String>,
+    /// RS256 private key, PEM (`GITHUB_APP_PRIVATE_KEY`).
+    pub private_key: Secret,
+    /// HMAC key of webhook deliveries (`GITHUB_WEBHOOK_SECRET`).
+    pub webhook_secret: Option<Secret>,
+}
+
+/// Supabase Auth settings.
+#[derive(Debug, Clone)]
+pub struct AuthConfig {
+    /// Expected `iss` (`SUPABASE_JWT_ISSUER`, default `{SUPABASE_URL}/auth/v1`).
+    pub issuer: String,
+    /// Where the signing keys are published (`SUPABASE_JWKS_URL`).
+    pub jwks_url: Url,
+    /// Expected `aud` (`SUPABASE_JWT_AUDIENCE`, default `authenticated`).
+    pub audience: String,
+    /// Legacy shared secret for HS256 projects (`SUPABASE_JWT_SECRET`).
+    pub legacy_hs256_secret: Option<Secret>,
+}
+
+/// Model provider settings.
+#[derive(Debug, Clone)]
+pub struct AnthropicConfig {
+    /// Base URL without `/v1` (`ANTHROPIC_BASE_URL`).
+    pub base_url: Url,
+    /// The model key. It is used by the model proxy and nowhere else, and it
+    /// never enters a sandbox (`ANTHROPIC_API_KEY`).
+    pub api_key: Secret,
+    /// `anthropic-version` when the caller sends none
+    /// (`ANTHROPIC_VERSION_DEFAULT`).
+    pub version_default: String,
+    /// Models a thread may use (`ANTHROPIC_ALLOWED_MODELS`, comma-separated).
+    pub allowed_models: Vec<String>,
+    /// The model of a thread that names none (`NANODE_DEFAULT_MODEL`).
+    pub default_model: String,
+    /// Optional price-table override (`PRICING_TABLE_PATH`).
+    pub pricing_table_path: Option<PathBuf>,
+}
+
+/// Every setting of the control plane.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Listen port (`PORT`).
+    pub port: u16,
+    /// The URL sandboxes and clients reach this service at, without a
+    /// trailing slash (`PUBLIC_BASE_URL`). The daemon dials it; the git
+    /// proxy URL given to sandboxes is built from it.
+    pub public_base_url: Url,
+    /// Value of the `nanode-env` sandbox label (`NANODE_ENV`).
+    pub env: String,
+    /// Postgres (`DATABASE_URL`).
+    pub database_url: Secret,
+    /// Pool size (`DATABASE_MAX_CONNECTIONS`).
+    pub database_max_connections: u32,
+    /// How long an idle connection is kept (`DATABASE_IDLE_TIMEOUT_SECS`).
+    /// Must stay well under ten minutes or the host never sleeps.
+    pub database_idle_timeout: Duration,
+    /// Supabase Auth.
+    pub auth: AuthConfig,
+    /// The model provider.
+    pub anthropic: AnthropicConfig,
+    /// Signs boot and session tokens (`DAEMON_TOKEN_SIGNING_KEY`).
+    pub daemon_token_key: Secret,
+    /// Signs proxy and git tokens (`PROXY_TOKEN_SIGNING_KEY`).
+    pub proxy_token_key: Secret,
+    /// Bearer the cron endpoints require (`CRON_SHARED_SECRET`).
+    pub cron_shared_secret: Option<Secret>,
+    /// GitHub REST base (`GITHUB_API_URL`).
+    pub github_api_url: Url,
+    /// GitHub git-over-HTTP base (`GITHUB_GIT_URL`).
+    pub github_git_url: Url,
+    /// `X-GitHub-Api-Version` (`GITHUB_API_VERSION`).
+    pub github_api_version: String,
+    /// The GitHub App, when configured.
+    pub github_app: Option<GitHubAppConfig>,
+    /// The sandbox provider.
+    pub sandbox: SandboxProviderConfig,
+    /// `SandboxSpec.image` (`NANODE_SANDBOX_IMAGE`).
+    pub sandbox_image: String,
+    /// `SandboxSpec.size` (`NANODE_SANDBOX_SIZE`).
+    pub sandbox_size: String,
+    /// The largest `max_active_threads` a user may set
+    /// (`NANODE_MAX_ACTIVE_THREADS_LIMIT`).
+    pub max_active_threads_limit: u32,
+    /// How often the in-process lifecycle tick runs
+    /// (`NANODE_TICK_INTERVAL_SECS`).
+    pub tick_interval: Duration,
+}
+
+const DEFAULT_MODEL: &str = "claude-opus-5-5";
+
+impl Config {
+    /// Read the settings from the process environment.
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Read the settings through `get`, which returns a variable's value.
+    /// Empty values count as unset.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let opt = |name: &'static str| get(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        let req = |name: &'static str| opt(name).ok_or(ConfigError::Missing(name));
+        let url = |name: &'static str, value: String| {
+            Url::parse(value.trim_end_matches('/')).map_err(|e| ConfigError::Invalid {
+                name,
+                why: e.to_string(),
+            })
+        };
+        let number = |name: &'static str, default: u64| match opt(name) {
+            None => Ok(default),
+            Some(v) => v.parse::<u64>().map_err(|_| ConfigError::Invalid {
+                name,
+                why: "not a whole number".to_owned(),
+            }),
+        };
+        let key = |name: &'static str| {
+            let value = req(name)?;
+            if value.len() < crate::tokens::MIN_KEY_BYTES {
+                return Err(ConfigError::Invalid {
+                    name,
+                    why: format!("must be at least {} bytes", crate::tokens::MIN_KEY_BYTES),
+                });
+            }
+            Ok(Secret::new(value))
+        };
+
+        let supabase_url = url("SUPABASE_URL", req("SUPABASE_URL")?)?;
+        let issuer =
+            opt("SUPABASE_JWT_ISSUER").unwrap_or_else(|| format!("{}/auth/v1", trimmed(&supabase_url)));
+        let jwks_url = url(
+            "SUPABASE_JWKS_URL",
+            opt("SUPABASE_JWKS_URL").unwrap_or_else(|| format!("{issuer}/.well-known/jwks.json")),
+        )?;
+
+        let default_model = opt("NANODE_DEFAULT_MODEL").unwrap_or_else(|| DEFAULT_MODEL.to_owned());
+        let mut allowed_models: Vec<String> = opt("ANTHROPIC_ALLOWED_MODELS")
+            .map(|v| {
+                v.split(',')
+                    .map(|m| m.trim().to_owned())
+                    .filter(|m| !m.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !allowed_models.contains(&default_model) {
+            allowed_models.push(default_model.clone());
+        }
+
+        let github_app = match opt("GITHUB_APP_ID") {
+            None => None,
+            Some(app_id) => Some(GitHubAppConfig {
+                app_id,
+                client_id: opt("GITHUB_APP_CLIENT_ID"),
+                slug: opt("GITHUB_APP_SLUG"),
+                // Hosts often store a PEM with literal "\n" in place of newlines.
+                private_key: Secret::new(req("GITHUB_APP_PRIVATE_KEY")?.replace("\\n", "\n")),
+                webhook_secret: opt("GITHUB_WEBHOOK_SECRET").map(Secret::new),
+            }),
+        };
+
+        let sandbox = match opt("NANODE_SANDBOX_PROVIDER").as_deref() {
+            None | Some("daytona") => SandboxProviderConfig::Daytona,
+            Some("local") => {
+                if opt("NANODE_ALLOW_INSECURE_LOCAL_PROVIDER").as_deref() != Some("1") {
+                    return Err(ConfigError::Invalid {
+                        name: "NANODE_SANDBOX_PROVIDER",
+                        why: "the local provider has no isolation; set NANODE_ALLOW_INSECURE_LOCAL_PROVIDER=1 to use it"
+                            .to_owned(),
+                    });
+                }
+                SandboxProviderConfig::Local(LocalSandboxConfig {
+                    root: req("NANODE_LOCAL_SANDBOX_ROOT")?.into(),
+                    daemon_bin: req("NANODE_LOCAL_DAEMON_BIN")?.into(),
+                    pi_bin: opt("NANODE_LOCAL_PI_BIN").map(Into::into),
+                    extension_dir: opt("NANODE_LOCAL_EXTENSION_DIR").map(Into::into),
+                })
+            }
+            Some(other) => {
+                return Err(ConfigError::Invalid {
+                    name: "NANODE_SANDBOX_PROVIDER",
+                    why: format!("unknown provider {other:?}; use daytona or local"),
+                });
+            }
+        };
+
+        let port = number("PORT", 8080)?;
+        Ok(Self {
+            port: u16::try_from(port).map_err(|_| ConfigError::Invalid {
+                name: "PORT",
+                why: "not a port number".to_owned(),
+            })?,
+            public_base_url: url("PUBLIC_BASE_URL", req("PUBLIC_BASE_URL")?)?,
+            env: opt("NANODE_ENV").unwrap_or_else(|| "dev".to_owned()),
+            database_url: Secret::new(req("DATABASE_URL")?),
+            database_max_connections: u32::try_from(number("DATABASE_MAX_CONNECTIONS", 10)?).unwrap_or(10),
+            database_idle_timeout: Duration::from_secs(number("DATABASE_IDLE_TIMEOUT_SECS", 30)?),
+            auth: AuthConfig {
+                issuer,
+                jwks_url,
+                audience: opt("SUPABASE_JWT_AUDIENCE").unwrap_or_else(|| "authenticated".to_owned()),
+                legacy_hs256_secret: opt("SUPABASE_JWT_SECRET").map(Secret::new),
+            },
+            anthropic: AnthropicConfig {
+                base_url: url(
+                    "ANTHROPIC_BASE_URL",
+                    opt("ANTHROPIC_BASE_URL").unwrap_or_else(|| "https://api.anthropic.com".to_owned()),
+                )?,
+                api_key: Secret::new(req("ANTHROPIC_API_KEY")?),
+                version_default: opt("ANTHROPIC_VERSION_DEFAULT").unwrap_or_else(|| "2023-06-01".to_owned()),
+                allowed_models,
+                default_model,
+                pricing_table_path: opt("PRICING_TABLE_PATH").map(Into::into),
+            },
+            daemon_token_key: key("DAEMON_TOKEN_SIGNING_KEY")?,
+            proxy_token_key: key("PROXY_TOKEN_SIGNING_KEY")?,
+            cron_shared_secret: opt("CRON_SHARED_SECRET").map(Secret::new),
+            github_api_url: url(
+                "GITHUB_API_URL",
+                opt("GITHUB_API_URL").unwrap_or_else(|| "https://api.github.com".to_owned()),
+            )?,
+            github_git_url: url(
+                "GITHUB_GIT_URL",
+                opt("GITHUB_GIT_URL").unwrap_or_else(|| "https://github.com".to_owned()),
+            )?,
+            github_api_version: opt("GITHUB_API_VERSION").unwrap_or_else(|| "2026-03-10".to_owned()),
+            github_app,
+            sandbox,
+            sandbox_image: opt("NANODE_SANDBOX_IMAGE").unwrap_or_else(|| "default".to_owned()),
+            sandbox_size: opt("NANODE_SANDBOX_SIZE").unwrap_or_else(|| "medium".to_owned()),
+            max_active_threads_limit: u32::try_from(number("NANODE_MAX_ACTIVE_THREADS_LIMIT", 20)?)
+                .unwrap_or(20),
+            tick_interval: Duration::from_secs(number("NANODE_TICK_INTERVAL_SECS", 10)?.max(1)),
+        })
+    }
+
+    /// A complete configuration for tests, pointing nowhere real: every URL
+    /// is a loopback address that nothing listens on, every key is a dummy.
+    /// A test overwrites the fields it cares about.
+    pub fn for_tests() -> Self {
+        let lookup = |name: &str| {
+            Some(
+                match name {
+                    "PUBLIC_BASE_URL" => "http://127.0.0.1:1",
+                    "DATABASE_URL" => "postgres://postgres@127.0.0.1:1/nanode",
+                    "SUPABASE_URL" => "http://127.0.0.1:1",
+                    "ANTHROPIC_BASE_URL" => "http://127.0.0.1:1",
+                    "ANTHROPIC_API_KEY" => "sk-ant-fake-nanode-tests",
+                    "DAEMON_TOKEN_SIGNING_KEY" => "nanode-dummy-daemon-signing-key-0123456789",
+                    "PROXY_TOKEN_SIGNING_KEY" => "nanode-dummy-proxy-signing-key-0123456789",
+                    "GITHUB_API_URL" => "http://127.0.0.1:1",
+                    "GITHUB_GIT_URL" => "http://127.0.0.1:1",
+                    "NANODE_ENV" => "test",
+                    _ => return None,
+                }
+                .to_owned(),
+            )
+        };
+        // The lookup above supplies every required variable.
+        Self::from_lookup(lookup).unwrap_or_else(|e| unreachable!("test configuration: {e}"))
+    }
+
+    /// The URL prefix sandboxes use in place of `https://github.com/`
+    /// (`welcome.config.git_proxy_url`), with a trailing slash.
+    pub fn git_proxy_url(&self) -> String {
+        format!("{}/v1/git/github/", trimmed(&self.public_base_url))
+    }
+
+    /// The signer for Nanode's own tokens.
+    pub fn token_signer(&self) -> Result<crate::tokens::TokenSigner, crate::tokens::KeyTooShort> {
+        crate::tokens::TokenSigner::new(
+            self.daemon_token_key.expose().as_bytes(),
+            self.proxy_token_key.expose().as_bytes(),
+        )
+    }
+}
+
+/// A URL as text without its trailing slash.
+fn trimmed(url: &Url) -> &str {
+    url.as_str().trim_end_matches('/')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_configuration_is_complete_and_names_no_real_host() {
+        let c = Config::for_tests();
+        assert_eq!(c.anthropic.default_model, DEFAULT_MODEL);
+        assert_eq!(c.anthropic.allowed_models, vec![DEFAULT_MODEL.to_owned()]);
+        assert_eq!(c.auth.issuer, "http://127.0.0.1:1/auth/v1");
+        assert_eq!(
+            c.auth.jwks_url.as_str(),
+            "http://127.0.0.1:1/auth/v1/.well-known/jwks.json"
+        );
+        assert_eq!(c.git_proxy_url(), "http://127.0.0.1:1/v1/git/github/");
+        assert_eq!(c.sandbox, SandboxProviderConfig::Daytona);
+        assert!(c.github_app.is_none());
+        assert!(c.token_signer().is_ok());
+    }
+
+    #[test]
+    fn debug_shows_no_secret() {
+        let shown = format!("{:?}", Config::for_tests());
+        assert!(!shown.contains("sk-ant-fake"), "{shown}");
+        assert!(!shown.contains("signing-key"), "{shown}");
+        assert!(!shown.contains("postgres://"), "{shown}");
+    }
+
+    #[test]
+    fn missing_and_invalid_are_named() {
+        assert_eq!(
+            Config::from_lookup(|_| None).unwrap_err(),
+            ConfigError::Missing("SUPABASE_URL")
+        );
+        let short_key = |name: &str| match name {
+            "DAEMON_TOKEN_SIGNING_KEY" => Some("short".to_owned()),
+            "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+            "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+            _ => None,
+        };
+        assert!(matches!(
+            Config::from_lookup(short_key),
+            Err(ConfigError::Invalid {
+                name: "DAEMON_TOKEN_SIGNING_KEY",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn the_local_provider_needs_the_explicit_switch() {
+        let base = |name: &str| match name {
+            "NANODE_SANDBOX_PROVIDER" => Some("local".to_owned()),
+            "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+            "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+            "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+            _ => None,
+        };
+        assert!(matches!(
+            Config::from_lookup(base),
+            Err(ConfigError::Invalid {
+                name: "NANODE_SANDBOX_PROVIDER",
+                ..
+            })
+        ));
+    }
+}

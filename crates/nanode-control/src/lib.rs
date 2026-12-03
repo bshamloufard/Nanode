@@ -1,0 +1,19 @@
+//! The Nanode control plane.
+//!
+//! One service: the client API and socket, the daemon gateway, the thread
+//! lifecycle, the model proxy and the git proxy. It is a library first, so a
+//! test can run the whole thing on port 0 inside its own process; the binary
+//! is a thin `main`.
+//!
+//! The seams between the parts built side by side in phase 1 are in
+//! [`seams`]; tokens in [`tokens`]; every setting in [`config`].
+
+pub mod config;
+pub mod seams;
+pub mod tokens;
+
+// Security-boundary modules (docs/specs/p1-proxies.md).
+pub mod git_proxy;
+pub mod github;
+pub mod model_proxy;
+pub mod pricing;

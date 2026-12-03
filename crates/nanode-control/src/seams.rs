@@ -1,0 +1,291 @@
+//! The seams between the control-plane core and the proxies.
+//!
+//! The model proxy and the git proxy never touch the database; they ask a
+//! [`ProxyBackend`]. The core never speaks to GitHub; it asks a
+//! [`GitHubApi`]. Each side is tested against a small implementation of the
+//! other's trait.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+use crate::tokens::Claims;
+
+/// A GitHub repository, `owner/name`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RepoName {
+    /// The account that owns it.
+    pub owner: String,
+    /// Its name.
+    pub name: String,
+}
+
+impl RepoName {
+    /// `owner/name`.
+    pub fn full_name(&self) -> String {
+        format!("{}/{}", self.owner, self.name)
+    }
+
+    /// GitHub compares owner and name without regard to case.
+    pub fn same_as(&self, owner: &str, name: &str) -> bool {
+        self.owner.eq_ignore_ascii_case(owner) && self.name.eq_ignore_ascii_case(name)
+    }
+}
+
+/// What a valid proxy or git token entitles its bearer to, read from the
+/// database at the moment of the call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadGrant {
+    /// The thread the token speaks for.
+    pub thread_id: Uuid,
+    /// Its owner.
+    pub user_id: Uuid,
+    /// The model the thread may call.
+    pub model: String,
+    /// The thread's repository, if it has one.
+    pub repo: Option<RepoName>,
+}
+
+/// Why a proxy call was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GateError {
+    /// The token's generation is not current, or the thread is gone.
+    /// Answer 401 (`proxy_unauthorized` or `unauthorized`).
+    #[error("token no longer valid for this thread")]
+    Unauthorized,
+    /// The thread is not `waking`, `active` or `pausing`. Answer 403
+    /// `thread_not_running`.
+    #[error("thread is not running")]
+    ThreadNotRunning,
+    /// The thread's or the month's budget is spent. Answer 402
+    /// `budget_exceeded`.
+    #[error("budget exceeded")]
+    BudgetExceeded,
+    /// The backend failed. Answer 503 `unavailable`.
+    #[error("backend unavailable")]
+    Unavailable,
+}
+
+/// Token counts of one model call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ModelUsage {
+    /// Uncached input tokens.
+    pub input_tokens: i64,
+    /// Output tokens.
+    pub output_tokens: i64,
+    /// Input tokens read from the cache.
+    pub cache_read_tokens: i64,
+    /// Input tokens written to the cache.
+    pub cache_write_tokens: i64,
+}
+
+/// One finished model call, for the usage ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelCall {
+    /// The thread that made it.
+    pub thread_id: Uuid,
+    /// The thread's owner.
+    pub user_id: Uuid,
+    /// The turn it belongs to, from the forwarder's `x-nanode-turn` header.
+    pub turn_id: Option<Uuid>,
+    /// The model called.
+    pub model: String,
+    /// Tokens seen before the call ended, however it ended.
+    pub usage: ModelUsage,
+    /// Cost from the price table, in micro-dollars.
+    pub cost_usd_micros: i64,
+    /// The provider's HTTP status, or 0 when it never answered.
+    pub status: u16,
+    /// The provider's request id, for support.
+    pub provider_request_id: Option<String>,
+    /// When the proxy received the call.
+    pub started_at: DateTime<Utc>,
+    /// When it ended.
+    pub finished_at: DateTime<Utc>,
+}
+
+/// What the proxies need from the rest of the control plane.
+#[async_trait]
+pub trait ProxyBackend: Send + Sync {
+    /// Check a verified token against the thread as it is now: the thread
+    /// exists, the token's generation is current, the thread is running.
+    async fn authorize(&self, claims: &Claims) -> Result<ThreadGrant, GateError>;
+
+    /// Refuse when the thread's or the user's monthly budget is spent.
+    async fn check_budget(&self, grant: &ThreadGrant) -> Result<(), GateError>;
+
+    /// Write one model call to the ledger and the thread's totals.
+    async fn record_model_call(&self, call: ModelCall) -> Result<(), GateError>;
+
+    /// Whether the thread holds an approved `push_default_branch` approval
+    /// whose details are exactly this repository (`owner/name`), ref and
+    /// new commit.
+    async fn push_approved(
+        &self,
+        thread_id: Uuid,
+        repo: &str,
+        git_ref: &str,
+        new_sha: &str,
+    ) -> Result<bool, GateError>;
+}
+
+/// Counts model calls in flight per thread, so that closing a turn can wait
+/// for the ledger to be complete (events.md, Usage).
+#[derive(Debug, Clone, Default)]
+pub struct InFlight {
+    inner: Arc<InFlightInner>,
+}
+
+#[derive(Debug, Default)]
+struct InFlightInner {
+    counts: Mutex<HashMap<Uuid, usize>>,
+    changed: Notify,
+}
+
+impl InFlight {
+    /// A new, empty counter.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Mark a call as started. Hold the guard until its ledger row is
+    /// written (or has failed to be).
+    pub fn start(&self, thread_id: Uuid) -> InFlightGuard {
+        *self.lock().entry(thread_id).or_insert(0) += 1;
+        InFlightGuard {
+            inner: Arc::clone(&self.inner),
+            thread_id,
+        }
+    }
+
+    /// How many calls the thread has in flight.
+    pub fn count(&self, thread_id: Uuid) -> usize {
+        self.lock().get(&thread_id).copied().unwrap_or(0)
+    }
+
+    /// Wait until the thread has no call in flight, or `timeout` passes.
+    /// Returns whether it became idle.
+    pub async fn wait_idle(&self, thread_id: Uuid, timeout: Duration) -> bool {
+        let wait = async {
+            loop {
+                let notified = self.inner.changed.notified();
+                if self.count(thread_id) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        tokio::time::timeout(timeout, wait).await.is_ok()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, usize>> {
+        // A poisoned lock only means another thread panicked mid-update of a
+        // counter; the map is still usable.
+        self.inner
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Held for the length of one model call.
+#[derive(Debug)]
+pub struct InFlightGuard {
+    inner: Arc<InFlightInner>,
+    thread_id: Uuid,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut counts = self
+            .inner
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(n) = counts.get_mut(&self.thread_id) {
+            *n -= 1;
+            if *n == 0 {
+                counts.remove(&self.thread_id);
+            }
+        }
+        drop(counts);
+        self.inner.changed.notify_waiters();
+    }
+}
+
+/// A pull request to open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewPullRequest {
+    /// The branch holding the work.
+    pub head: String,
+    /// The branch to merge into.
+    pub base: String,
+    /// Title.
+    pub title: String,
+    /// Body, Markdown.
+    pub body: String,
+    /// Whether to open it as a draft.
+    pub draft: bool,
+}
+
+/// A pull request at GitHub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequest {
+    /// Its number in the repository.
+    pub number: u64,
+    /// Its page.
+    pub url: String,
+}
+
+/// Why a GitHub call failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GitHubError {
+    /// Nanode's App is not installed on the repository, or the repository
+    /// does not exist.
+    #[error("repository not accessible to the GitHub App")]
+    NotAccessible,
+    /// GitHub refused the request as invalid (for example no commits between
+    /// head and base). `message` is GitHub's, safe to show the agent.
+    #[error("GitHub refused the request: {message}")]
+    Rejected {
+        /// GitHub's explanation.
+        message: String,
+    },
+    /// GitHub did not answer as expected. Maps to `github_error`.
+    #[error("GitHub error (status {status:?})")]
+    Upstream {
+        /// The HTTP status, when there was one.
+        status: Option<u16>,
+    },
+    /// No GitHub App is configured.
+    #[error("GitHub App not configured")]
+    NotConfigured,
+}
+
+/// What the control plane needs from GitHub. Tokens it returns never leave
+/// the control plane.
+#[async_trait]
+pub trait GitHubApi: Send + Sync {
+    /// Whether Nanode's App can reach the repository.
+    async fn accessible(&self, repo: &RepoName) -> Result<bool, GitHubError>;
+
+    /// The repository's default branch.
+    async fn default_branch(&self, repo: &RepoName) -> Result<String, GitHubError>;
+
+    /// An installation token scoped to this one repository, for git over
+    /// HTTP. A credential: never logged, never sent to a sandbox.
+    async fn git_token(&self, repo: &RepoName) -> Result<String, GitHubError>;
+
+    /// Open a pull request, or return the open one for the same head and
+    /// base.
+    async fn open_pull_request(
+        &self,
+        repo: &RepoName,
+        pr: &NewPullRequest,
+    ) -> Result<PullRequest, GitHubError>;
+}
