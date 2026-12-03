@@ -14,7 +14,7 @@ the machine goes through the daemon, which is the same on every provider.
 | Operation | Contract |
 |---|---|
 | `capabilities()` | What this provider can do (below). |
-| `create(spec)` | Create a machine from `spec.image` in size class `spec.size` (and `spec.region` when given), carrying `spec.labels`, with the vendor's own timers off. It makes the machine and nothing else: it does not start the daemon. **Idempotent on `spec.key`**: called again with the same key, it returns the machine it made the first time. Where the vendor enforces unique names, the key is the machine's name; where it does not, the adapter lists by the `nanode-key` label before creating. Returns when the machine is `Running`. |
+| `create(spec)` | Create a machine from `spec.image` in size class `spec.size` (and `spec.region` when given), carrying `spec.labels`, with the vendor's own timers off. It makes the machine and nothing else: it does not start the daemon. **Idempotent on `spec.key`**: called again with the same key, it returns the machine it made the first time. Where the vendor enforces unique names, the key is the machine's name; where it does not, the adapter lists by the `nanode-key` label before creating. Returns when the machine is `Running`; a key whose machine exists and is not running (paused, stopped) is `Fatal`, because bringing a machine back is `resume`'s job. |
 | `start_daemon(ref, boot)` | Write `boot` to the boot file and start the daemon as a background process that outlives the call (see [Boot file](#boot-file)). Idempotent: if the daemon is already running it only writes the file. |
 | `get(ref)` | The machine's current `SandboxInfo`, or `NotFound` when the vendor no longer knows it or reports it destroyed. |
 | `pause(ref)` | Stop paying for compute while keeping the disk. Returns `PauseKind::Memory` when processes survive, or `PauseKind::Disk` when only the filesystem does. Idempotent; on a machine already stopped it changes nothing and returns `Disk`. |
@@ -236,12 +236,12 @@ and checks at startup that each is `linux-vm`.
 | Operation | Daytona v0 |
 |---|---|
 | `create` | `POST /api/sandbox` with `name` = `spec.key`, the snapshot, `labels`, `autoStopInterval: 0`, `autoPauseInterval: 0`, `autoDeleteInterval: -1`, `target` = region; then poll `GET /api/sandbox/{name}` until `started`. A name already taken is answered by fetching that sandbox. |
-| `start_daemon` | Toolbox `POST /files/upload-v2?path=/run/nanode/boot.json`, then `POST /process/session` (`nanode`) and `POST /process/session/nanode/exec` with `runAsync: true` running `/opt/nanode/bin/nanoded --boot-file /run/nanode/boot.json`. A session that already runs the daemon is left alone. |
+| `start_daemon` | Toolbox: make `/run/nanode` (0700, root); upload the boot file under a temporary name there, set it to 0600 and root, then move it onto `boot.json`, so the daemon never reads half a file. Then `POST /process/session` (`nanode`) and `POST /process/session/nanode/exec` with `runAsync: true` running `/opt/nanode/bin/nanoded --boot-file /run/nanode/boot.json` as root (through `sudo -n` when the toolbox's user is not root). A session that already runs the daemon is left alone. A 404 from a toolbox file call is `NotFound` only when the sandbox itself is gone; otherwise `Fatal`. |
 | `pause` | `POST /api/sandbox/{id}/pause`, poll until `paused`. `Memory`. A rollback to `started` is `Transient`. |
 | `resume` | `POST /api/sandbox/{id}/start` (the toolbox does not answer while the sandbox is paused), poll until `started`, then upload a fresh boot file. From `paused`: `Memory`. From `stopped`: `start_daemon`, `Restarted`. |
 | `destroy` | `DELETE /api/sandbox/{id}`, poll until `destroyed` or 404. |
 | `list` | `GET /api/sandbox?labels=<json>&limit=200&includeErroredDeleted=true`, following `nextCursor`, so the sweep also sees machines in `error`. |
-| `exec` | Toolbox `POST /process/execute` with the argv shell-quoted into `command`, run through `sudo -u <user>` when `user` is set, `timeout` in seconds. Daytona answers a timeout with 408, which the adapter reports as `Fatal`, not as exit code 124; the exit code of a program that cannot be started is whatever Daytona reports. |
+| `exec` | Toolbox `POST /process/execute` with the argv shell-quoted into `command`, run through `sudo -u <user>` when `user` is set, `timeout` in seconds. Daytona answers a timeout with 408, which the adapter reports as exit code 124; the exit code of a program that cannot be started is whatever Daytona reports. |
 | `expose_port` | `GET /api/sandbox/{id}/ports/{port}/signed-preview-url?expiresInSeconds=<ttl>`. Never the standard preview token, which reaches the toolbox. The `handle` holds the port and the URL's token, which is what `revoke_port` needs. `live_view_kind` is `NoVncPage`. |
 | `revoke_port` | `POST /api/sandbox/{id}/ports/{port}/signed-preview-url/{token}/expire`. |
 
@@ -277,12 +277,14 @@ Error mapping:
 | 400 "Total CPU limit exceeded" (likewise memory, disk, GPU): the organisation's resource pool is exhausted | `Capacity` |
 | 400 "… exceeds maximum allowed per sandbox" (a per-sandbox limit) | `Fatal` |
 | 403 (for example a region not available to the organisation) | `Fatal` |
-| any other 400 | `Fatal` |
+| any other 400 | `Fatal`. For a lifecycle call (start, pause, stop) the adapter first reads the sandbox once more, since Daytona answers 400 to a call that has become unnecessary; only if the state has not moved toward the goal is it `Fatal`. |
 
 ## The provider check
 
 `nanode-provider-check` runs the following against any configured provider
-and prints a pass or fail per step. It is the phase 0 exit check for Daytona
+and prints `PASS`, `FAIL`, `SKIP` or `PART` per step. `PART` means the parts
+that could be checked passed and names the parts that could not; the last
+line counts them, so a pass is never read as more than it is. It is the phase 0 exit check for Daytona
 and the smoke test for any future adapter. It is given a control-plane URL
 that it serves itself for the duration of the check. A provider that only
 simulates a vendor on the checking computer (the fake Daytona) is run with
@@ -290,7 +292,17 @@ simulates a vendor on the checking computer (the fake Daytona) is run with
 step 4 as not checked. Step 1's isolation check and step 10's "stops
 answering" are only as strong as what the adapter can verify and revoke:
 without an isolation probe, or on a provider whose `revoke_port` does
-nothing, the check says so and does not fail.
+nothing, the step is `PART`. In step 5 the check mints the boot token
+itself and fails the step unless the daemon's first connection presents
+exactly that token and a reconnect presents the session token of the last
+`welcome`.
+
+**The toolbox URL is pinned.** Daytona returns the toolbox's address with
+each sandbox, and the adapter sends the account's API key there. It does so
+only when the address has the scheme of the configured API URL and a host
+that is the API's host or ends with `DAYTONA_TOOLBOX_HOST_SUFFIX` (default:
+the last two labels of the API's host). Anything else is `Fatal` and
+nothing is sent.
 
 1. `capabilities()`; with `Vm` isolation, the configured image yields it.
 2. Two concurrent `create` calls with one key make one machine; `get`

@@ -10,10 +10,10 @@ documentation. The first run against a real account is item 1 in
 
 | Exit check | Result | Evidence |
 |---|---|---|
-| Provider check, local provider, real `nanoded` | 13 of 13 steps pass | [transcript](phase-0/provider-check-local.txt); test `the_provider_check_passes_against_the_local_provider` |
-| Provider check, Daytona adapter against the fake Daytona, real `nanoded` | 13 of 13 steps pass; in step 4, user switching and own-kernel isolation are reported **not checked**, because the fake runs sandboxes as processes on the checking computer | [transcript](phase-0/provider-check-daytona-fake.txt); test `the_provider_check_passes_through_the_daytona_adapter_fake_only` |
+| Provider check, local provider, real `nanoded` | 13 of 13 steps pass; two points are reported **not checked**, because the local provider ignores the user and cannot revoke a port URL | [transcript](phase-0/provider-check-local.txt); test `the_provider_check_passes_against_the_local_provider` |
+| Provider check, Daytona adapter against the fake Daytona, real `nanoded` | 13 of 13 steps pass, port revocation included; in step 4, user switching and own-kernel isolation are reported **not checked**, because the fake runs sandboxes as processes on the checking computer | [transcript](phase-0/provider-check-daytona-fake.txt); test `the_provider_check_passes_through_the_daytona_adapter_fake_only` |
 | Provider check against real Daytona | **Not run.** No account. | |
-| `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace` | Pass: 122 tests | CI on the pull request |
+| `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace` | Pass: 147 tests | CI on the pull request |
 
 ## What exists now
 
@@ -105,8 +105,9 @@ organisation setting caps a sandbox's lifetime.
 ## Independent review
 
 A reviewer that wrote none of the code reviewed the adapter, the daemon,
-the local provider, the types and the check. Findings and what was done
-about each are in [phase-0/review.md](phase-0/review.md).
+the local provider, the types and the check, and judged it not yet safe to
+build on: two high and six medium findings. All are fixed, each with a
+test. The findings are in [phase-0/review.md](phase-0/review.md).
 
 ## Not done in this phase
 
@@ -124,8 +125,8 @@ about each are in [phase-0/review.md](phase-0/review.md).
 | Five contract reviews | 609,788 |
 | Contract revision | 301,599 |
 | Implementation: contract types, local provider and daemon and check, Daytona adapter and fake | 560,389 |
-| Code review, contract alignment | REVIEW_TOKENS |
-| **Total** | TOTAL_TOKENS |
+| Code review, contract alignment, fixes for the review | 855,815 |
+| **Total** | 2,899,600 |
 
 The orchestrator's own use is not in this table; the harness does not
 report it per phase.

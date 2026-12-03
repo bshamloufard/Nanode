@@ -73,7 +73,9 @@ or a command line. The sandbox adapter writes a file on tmpfs,
 and starts the daemon as `nanoded --boot-file /run/nanode/boot.json`. The
 daemon reads the file, deletes it, and removes every `NANODE_*` variable from
 its own environment before it starts anything. A resumed machine gets a
-fresh file at the same path (sandbox-provider.md). When the control plane
+fresh file at the same path (sandbox-provider.md). The daemon deletes any
+file at that path after every `welcome`, so a boot token never lies unread
+for its whole life. When the control plane
 closes the socket with 4401, the daemon reads that path again; if a file is
 there it connects with its boot token, which is how a VM paused for longer
 than its session token's life gets back in. If no file is there it retries

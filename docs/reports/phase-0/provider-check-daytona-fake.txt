@@ -1,41 +1,45 @@
-provider check: Daytona, control plane on 127.0.0.1:34419
+provider check: Daytona, control plane on 127.0.0.1:41939
 PASS  1 capabilities (0.00s)
         isolation Vm, pause Some(Memory), live view Some(NoVncPage), blocks metadata false, sizes [small, medium, large], regions [], max run None
         the configured image yields VM isolation (adapter's verify)
-PASS  2 two concurrent creates make one running machine (1.19s)
-        machine 463b10bd-93fc-408c-a364-f7768bb479e8
+PASS  2 two concurrent creates make one running machine (1.17s)
+        machine ed9098c7-09ee-4ace-9895-b8e2fb06d819
 PASS  3 vendor timers read back as off (0.00s)
-PASS  4 exec as the default and the agent's user (0.04s)
+PART  4 exec as the default and the agent's user (0.02s): not checked: exec as agent runs as agent (a simulated vendor cannot switch users); the machine has its own kernel (a simulated vendor runs on this computer's)
         default user: root
-        NOT CHECKED: exec as agent ran as root; a simulated vendor cannot switch users
-        NOT CHECKED: own kernel; a simulated vendor runs on this computer's kernel
-PASS  5 the daemon dials out and says hello; one daemon only (3.03s)
-        hello: boot_id ec1d109a-23e2-49dc-aff8-6faa3e1d014f, start fresh
+        as agent: root
+PASS  5 the daemon dials out and says hello; one daemon only (3.28s)
+        hello: boot_id e0f445d1-0f0b-44bc-98bf-f66c22369d0f, start fresh
+        the first connection presented the boot token from the boot file
         no second daemon said hello within 3.00s of the second start_daemon
-PASS  6 write a file and start a background process (0.02s)
-        background process 27696 running
-PASS  7 pause; exec fails and the machine stays paused (1.10s)
-        pause took 1.10s, kind Memory
+        the reconnect presented the session token from the last welcome
+PASS  6 write a file and start a background process (0.01s)
+        background process 12956 running
+PASS  7 pause; exec fails and the machine stays paused (1.02s)
+        pause took 1.02s, kind Memory
         exec on the paused machine failed with Fatal
         the check's control plane dropped the daemon's connection while paused
-PASS  8 resume keeps memory; the same daemon reconnects (0.99s)
-        resume took 0.98s, outcome Memory
-        background process 27696 still running
-        hello 0.17s after resume: boot_id ec1d109a-23e2-49dc-aff8-6faa3e1d014f, start resumed
+PASS  8 resume keeps memory; the same daemon reconnects (1.02s)
+        resume took 1.01s, outcome Memory
+        background process 12956 still running
+        hello 0.20s after resume: boot_id e0f445d1-0f0b-44bc-98bf-f66c22369d0f, start resumed
         the same daemon process reconnected (same boot_id)
-PASS  9 stop through the vendor, then resume restarts the daemon (1.85s)
-        resume took 0.92s, outcome Restarted
+PASS  9 stop through the vendor, then resume restarts the daemon (2.19s)
+        resume took 1.08s, outcome Restarted
         the disk survived the stop
-        hello 0.93s after resume: boot_id 9bc8b83a-ea41-4378-b886-48bfcb818d37, start restarted
+        hello 1.09s after resume: boot_id b2e7401d-5ec1-4121-8edb-615bd816c859, start restarted
         a new daemon process (new boot_id)
 PASS 10 desktop port exposed and revoked (0.12s)
         the exposed URL answers (200 OK)
         after revoke_port the URL stopped answering
 PASS 11 list by label finds the machine (0.00s)
         1 machine(s) carry all the standard labels
-PASS 12 destroy; the machine is gone everywhere (1.19s)
+PASS 12 destroy; the machine is gone everywhere (0.88s)
         destroying it again succeeds
 PASS 13 times measured (0.00s)
-        create to hello 1.25s; pause 1.10s; resume to hello 0.17s; resume after stop to hello 0.93s
-timings: create to hello 1.25s; pause 1.10s; resume to hello 0.17s; resume after stop to hello 0.93s
-result: PASS against a simulated vendor only (user switching and kernel isolation not checked)
+        create to hello 1.21s; pause 1.02s; resume to hello 0.20s; resume after stop to hello 1.09s
+timings: create to hello 1.21s; pause 1.02s; resume to hello 0.20s; resume after stop to hello 1.09s
+against a simulated vendor only
+result: PASS with 2 points not checked:
+  step 4: exec as agent runs as agent (a simulated vendor cannot switch users)
+  step 4: the machine has its own kernel (a simulated vendor runs on this computer's)
