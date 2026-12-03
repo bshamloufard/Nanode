@@ -1,0 +1,40 @@
+provider check: Local, control plane on 127.0.0.1:36379
+PASS  1 capabilities (0.00s)
+        isolation Process, pause Some(Memory), live view Some(NoVncPage), blocks metadata false, sizes [local], regions [], max run None
+PASS  2 two concurrent creates make one running machine (0.05s)
+        machine nanode-aa7bb6bf-6afa-4fff-8be3-4efbdcd75efa-1
+PASS  3 vendor timers read back as off (0.00s)
+PASS  4 exec as the default and the agent's user (0.01s)
+        default user: root
+        as agent: root (this provider ignores the user)
+        isolation is Process: no claim of an own kernel to check
+PASS  5 the daemon dials out and says hello; one daemon only (3.02s)
+        hello: boot_id d0523261-492f-46fc-bdf8-add0071b5e26, start fresh
+        no second daemon said hello within 3.00s of the second start_daemon
+PASS  6 write a file and start a background process (0.01s)
+        background process 27114 running
+PASS  7 pause; exec fails and the machine stays paused (0.03s)
+        pause took 0.03s, kind Memory
+        exec on the paused machine failed with Fatal
+        the check's control plane dropped the daemon's connection while paused
+PASS  8 resume keeps memory; the same daemon reconnects (0.13s)
+        resume took 0.00s, outcome Memory
+        background process 27114 still running
+        hello 0.13s after resume: boot_id d0523261-492f-46fc-bdf8-add0071b5e26, start resumed
+        the same daemon process reconnected (same boot_id)
+PASS  9 stop through the vendor, then resume restarts the daemon (0.02s)
+        resume took 0.01s, outcome Restarted
+        the disk survived the stop
+        hello 0.02s after resume: boot_id 67616f0e-975c-4580-9d1b-d1e32dc142c7, start restarted
+        a new daemon process (new boot_id)
+PASS 10 desktop port exposed and revoked (0.12s)
+        the exposed URL answers (200 OK)
+        this provider cannot revoke a port URL (revoke_port does nothing): not checked
+PASS 11 list by label finds the machine (0.00s)
+        1 machine(s) carry all the standard labels
+PASS 12 destroy; the machine is gone everywhere (0.03s)
+        destroying it again succeeds
+PASS 13 times measured (0.00s)
+        create to hello 0.07s; pause 0.03s; resume to hello 0.13s; resume after stop to hello 0.02s
+timings: create to hello 0.07s; pause 0.03s; resume to hello 0.13s; resume after stop to hello 0.02s
+result: PASS
