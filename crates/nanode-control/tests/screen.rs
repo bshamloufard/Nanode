@@ -358,6 +358,96 @@ async fn a_storage_fault_answers_internal() {
     assert!(done.ok, "{:?}", done.error);
 }
 
+/// The lifetime a memory upload URL was signed for, in seconds.
+fn put_url_secs(r: &Response) -> u64 {
+    let url = r.result.as_ref().expect("a result")["put_url"]
+        .as_str()
+        .expect("put_url");
+    url.split("expires_in=")
+        .nth(1)
+        .expect("expires_in")
+        .parse()
+        .expect("secs")
+}
+
+async fn begun_ago(app: &TestApp, artifact: Uuid, secs: i64) {
+    sqlx::query("UPDATE artifacts SET created_at = now() - make_interval(secs => $2) WHERE id = $1")
+        .bind(artifact)
+        .bind(secs as f64)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+}
+
+/// An upload URL never outlives its artifact's pending window: after the
+/// sweep drops the row, no URL handed out for it still works. A repeat of
+/// the begin too close to the end of the window is refused.
+#[tokio::test]
+async fn an_upload_url_ends_before_its_pending_artifact_is_dropped() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let limits = app.core.tunables.artifacts.clone();
+    let pending = limits.pending_ttl.as_secs() as i64;
+
+    let first = req(&mut d, "w-1", video(10)).await;
+    let (id, _) = begun(&first);
+    assert_eq!(
+        put_url_secs(&first),
+        limits.put_url_ttl.as_secs(),
+        "the usual 15 minutes"
+    );
+
+    // Ten minutes of the window left: the URL ends before them.
+    begun_ago(&app, id, pending - 600).await;
+    let again = req(&mut d, "w-1", video(10)).await;
+    assert_eq!(begun(&again).0, id);
+    let secs = put_url_secs(&again);
+    assert!((60..600).contains(&secs), "{secs}");
+
+    // Less than a minute (once the margin is taken): refused.
+    begun_ago(&app, id, pending - 30).await;
+    assert_eq!(code(&req(&mut d, "w-1", video(10)).await), "invalid_request");
+    begun_ago(&app, id, pending + 30).await;
+    assert_eq!(code(&req(&mut d, "w-1", video(10)).await), "invalid_request");
+}
+
+/// Deleting a thread destroys its machine before it deletes its artifact
+/// objects, so an upload URL the machine still holds cannot put an object
+/// back after the deletion.
+#[tokio::test]
+async fn deleting_a_thread_destroys_its_machine_before_its_artifact_objects() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (user, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let (_, key) = stored_video(&app, &mut d, 30).await;
+
+    let gate = app.provider.destroy_gate.lock().await;
+    let (status, body) = app.delete(&token, &format!("/v1/threads/{thread}")).await;
+    assert_eq!(status, 202, "{body}");
+    eventually("the machine is being destroyed", || async {
+        app.provider.with(|s| s.destroy_calls) > 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let prefix = format!("artifacts/{user}/{thread}/");
+    assert!(
+        !app.objects.deletes().iter().any(|k| k.starts_with(&prefix)),
+        "no artifact object is deleted while the machine may still run"
+    );
+    assert!(app.objects.object(&key).is_some());
+    drop(gate);
+    eventually("the thread is gone", || async {
+        app.core.store.thread(thread).await.unwrap().is_none()
+    })
+    .await;
+    assert!(app.objects.object(&key).is_none());
+}
+
 #[tokio::test]
 async fn the_url_is_for_the_owner_of_a_stored_artifact_until_it_expires() {
     let db = need_db!();

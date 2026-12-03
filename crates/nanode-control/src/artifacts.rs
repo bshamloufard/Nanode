@@ -16,7 +16,7 @@ use std::time::Duration;
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use nanode_proto::client::SignedUrl;
 use nanode_proto::common::ArtifactKind;
 use nanode_proto::daemon::ArtifactBegin;
@@ -154,9 +154,29 @@ pub fn check_begin(
     })
 }
 
-/// A fresh upload URL for a pending artifact, at the size and media type
-/// begin recorded: the daemon sends exactly that `Content-Type`.
-pub fn sign_put(core: &Core, row: &ArtifactRow) -> Result<Secret, ObjectError> {
+/// How long before the end of a pending artifact's window its upload URLs
+/// end, for the clocks of the control plane and the database to differ.
+pub const PENDING_MARGIN: Duration = Duration::from_secs(2 * 60);
+
+/// The shortest upload URL handed out: a repeat of `artifact.begin` with
+/// less of the window left is refused.
+pub const MIN_PUT_URL_TTL: Duration = Duration::from_secs(60);
+
+/// How long an upload URL for `row` may live from `now`: the usual
+/// `put_url_ttl`, and never past the end of the row's pending window (less
+/// [`PENDING_MARGIN`]), after which the sweep drops the row and would leave
+/// an object uploaded later outside every row. `None` when less than
+/// [`MIN_PUT_URL_TTL`] is left.
+pub fn put_url_ttl(limits: &ArtifactLimits, row: &ArtifactRow, now: DateTime<Utc>) -> Option<Duration> {
+    let window = chrono::Duration::from_std(limits.pending_ttl.saturating_sub(PENDING_MARGIN)).ok()?;
+    let left = (row.created_at + window - now).to_std().ok()?;
+    (left >= MIN_PUT_URL_TTL).then(|| left.min(limits.put_url_ttl))
+}
+
+/// A fresh upload URL for a pending artifact, good for `ttl`, at the size
+/// and media type begin recorded: the daemon sends exactly that
+/// `Content-Type`.
+pub fn sign_put(core: &Core, row: &ArtifactRow, ttl: Duration) -> Result<Secret, ObjectError> {
     let bytes = row
         .bytes
         .and_then(|b| u64::try_from(b).ok())
@@ -166,7 +186,7 @@ pub fn sign_put(core: &Core, row: &ArtifactRow) -> Result<Secret, ObjectError> {
         .as_deref()
         .ok_or_else(|| ObjectError::Other("a pending artifact has no media type".to_owned()))?;
     core.objects
-        .presign_put(&row.key(), bytes, Some(mime), core.tunables.artifacts.put_url_ttl)
+        .presign_put(&row.key(), bytes, Some(mime), ttl)
         .map(Secret::new)
 }
 
