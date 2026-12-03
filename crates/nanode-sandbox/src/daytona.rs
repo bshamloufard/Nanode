@@ -225,6 +225,16 @@ impl DaytonaProvider {
             .ok_or_else(|| ProviderError::fatal("Daytona sent no toolboxProxyUrl"))?;
         let base =
             Url::parse(base).map_err(|_| ProviderError::fatal("Daytona sent an invalid toolboxProxyUrl"))?;
+        // Every toolbox request carries the API key: it goes nowhere but
+        // the API's host or Daytona's own domain.
+        if !self.config.toolbox_allowed(&base) {
+            return Err(ProviderError::fatal(format!(
+                "Daytona sent a toolboxProxyUrl on {}://{}, outside the allowed hosts; nothing was sent there \
+                 (see DAYTONA_TOOLBOX_HOST_SUFFIX)",
+                base.scheme(),
+                base.host_str().unwrap_or("")
+            )));
+        }
         let mut all = vec![sb.id.as_str()];
         all.extend_from_slice(segments);
         join(&base, &all)
@@ -1039,6 +1049,70 @@ mod tests {
             .expect("list must end at its page cap");
         assert!(matches!(r, Err(ProviderError::Fatal { .. })), "{r:?}");
         assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), MAX_LIST_PAGES);
+    }
+
+    /// A sandbox whose `toolboxProxyUrl` names another host: the key must
+    /// not be sent there.
+    #[tokio::test]
+    async fn a_foreign_toolbox_url_is_refused_before_anything_is_sent() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let foreign = axum::Router::new().fallback(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { "{}" }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let foreign_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, foreign).await });
+
+        let api = axum::Router::new().route(
+            "/api/sandbox/{id}",
+            axum::routing::get(
+                move |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                    axum::Json(serde_json::json!({
+                        "id": id,
+                        "state": "started",
+                        // Another name for this machine, but not the API's host.
+                        "toolboxProxyUrl": format!("http://localhost:{foreign_port}/toolbox"),
+                    }))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, api).await });
+
+        let p = provider_at(
+            Url::parse(&format!("http://{addr}/api")).unwrap(),
+            Duration::from_secs(5),
+        );
+        let sb = SandboxRef {
+            provider: PROVIDER.into(),
+            id: "sb-1".into(),
+        };
+        let spec = ExecSpec {
+            argv: vec!["true".into()],
+            user: None,
+            timeout: Duration::from_secs(5),
+        };
+        match p.exec(&sb, &spec).await {
+            Err(ProviderError::Fatal { message }) => {
+                assert!(message.contains("toolboxProxyUrl"), "{message}");
+                assert!(!message.contains("nanode-dummy-key"), "{message}");
+            }
+            other => panic!("expected Fatal, got {other:?}"),
+        }
+        assert!(p.start_daemon(&sb, &test_boot()).await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "the foreign host was called");
+    }
+
+    fn test_boot() -> BootFile {
+        BootFile {
+            control_url: Url::parse("http://127.0.0.1:9/").unwrap(),
+            boot_token: "nanode-dummy-boot".into(),
+            thread_id: uuid::Uuid::nil(),
+        }
     }
 
     #[test]
