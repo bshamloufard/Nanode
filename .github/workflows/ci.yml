@@ -60,12 +60,6 @@ jobs:
         run: cd harness && npm ci --ignore-scripts --no-audit --no-fund
       - name: Type-check the extension
         run: scripts/check-extension.sh
-      - name: Test the scripts
-        run: scripts/test-scripts.sh
-      - name: Format
-        run: cargo fmt --all -- --check
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
       # The desktop's programs, as the sandbox image installs them
       # (images/sandbox/Dockerfile). The runner has its own Chrome.
       - name: Install what the screen tests need
@@ -78,20 +72,37 @@ jobs:
           # The agent's user in the tests is `nobody`, which must be able to
           # reach the checkout (the harness and the built programs).
           sudo chmod o+rx "$HOME" "$HOME/work" "$(dirname "$GITHUB_WORKSPACE")" "$GITHUB_WORKSPACE"
-      # As root, as the daemon runs in a sandbox: the tests of the agent's
-      # confinement need to switch user and skip themselves otherwise. Every
-      # test binary runs even when one fails, and the output of passing
-      # tests is shown, because a test that skips itself says so there.
+          # The tests run as root in a checkout that the runner's user owns.
+          sudo git config --system --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      # The tests run as root, as the daemon runs in a sandbox: those of
+      # the agent's confinement need to switch user, and skip themselves
+      # otherwise. The runner's sudo passes on no variable it is not given
+      # (its `-E` is ignored), so each one is named.
+      - name: Test the scripts
+        run: |
+          set -o pipefail
+          sudo env "PATH=$PATH" "HOME=$HOME" scripts/test-scripts.sh 2>&1 | tee "$RUNNER_TEMP/scripts.log"
+      # Every test binary runs even when one fails, and the output of
+      # passing tests is shown, because a test that skips itself says so
+      # there.
       - name: Test
         run: |
           set -o pipefail
-          sudo -E env "PATH=$PATH" "HOME=$HOME" \
+          sudo env "PATH=$PATH" "HOME=$HOME" \
+            "CARGO_TERM_COLOR=$CARGO_TERM_COLOR" "CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}" \
+            "NANODE_TEST_DATABASE_URL=$NANODE_TEST_DATABASE_URL" \
+            "NANODE_REQUIRE_SCREEN=$NANODE_REQUIRE_SCREEN" \
+            "NANODE_CHROMIUM_BIN=$NANODE_CHROMIUM_BIN" \
             cargo test --workspace --no-fail-fast -- --show-output 2>&1 | tee "$RUNNER_TEMP/test.log"
       # A test that lacks something it needs prints a SKIPPED line and
       # passes. Here nothing may be lacking.
       - name: No test skipped itself
         run: |
-          grep -aE 'SKIPPED|^skipped: ' "$RUNNER_TEMP/test.log" > "$RUNNER_TEMP/skipped.log" || true
+          grep -aE 'SKIPPED|^skipped: ' "$RUNNER_TEMP/scripts.log" "$RUNNER_TEMP/test.log" > "$RUNNER_TEMP/skipped.log" || true
           if [ -s "$RUNNER_TEMP/skipped.log" ]; then
             sort "$RUNNER_TEMP/skipped.log" | uniq -c
             echo "::error::Some tests skipped themselves; the lines above say why."
@@ -100,4 +111,4 @@ jobs:
           echo "No test skipped itself."
       - name: Give the build directory back to the runner's user
         if: always()
-        run: sudo chown -R "$(id -u):$(id -g)" target "$HOME/.cargo" "$HOME/.rustup" || true
+        run: sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" "$HOME/.cargo" "$HOME/.rustup" || true
