@@ -99,6 +99,8 @@ impl Tools {
     ) -> Self {
         let home = agent_home(&runner, settings);
         let cwd = settings.workspace.clone();
+        // Beside the desktop's `desktop.pid`.
+        let run_dir = crate::files::run_dir(&settings.home);
         Self::with(
             desktop,
             BrowserConfig {
@@ -106,11 +108,13 @@ impl Tools {
                 runner: runner.clone(),
                 home,
                 cwd: cwd.clone(),
+                pid_file: run_dir.join("browser.pid"),
             },
             RecorderConfig {
                 runner,
                 cwd,
-                dir: crate::files::run_dir(&settings.home).join("record"),
+                dir: run_dir.join("record"),
+                pid_file: run_dir.join("recorder.pid"),
                 max_duration: crate::record::MAX_DURATION,
                 max_bytes: crate::record::MAX_BYTES,
                 http: crate::capsule::transfer::client(),
@@ -120,7 +124,9 @@ impl Tools {
         )
     }
 
-    /// The tools with every setting given; for tests.
+    /// The tools with every setting given. Ends a browser and a recorder
+    /// an earlier daemon left running, and empties the recordings'
+    /// directory.
     pub fn with(
         desktop: Desktop,
         browser: BrowserConfig,
@@ -400,6 +406,16 @@ impl Tools {
         } else {
             Ok(())
         }
+    }
+}
+
+/// Deletes the record of a process group made with
+/// [`crate::harness::record_group`], if it still names `pgid`.
+pub fn forget_group(path: &std::path::Path, pgid: i32) {
+    let names_it = std::fs::read_to_string(path)
+        .is_ok_and(|text| text.split_whitespace().next() == Some(pgid.to_string().as_str()));
+    if names_it {
+        let _ = std::fs::remove_file(path);
     }
 }
 

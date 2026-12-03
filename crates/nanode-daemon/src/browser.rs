@@ -94,6 +94,9 @@ pub struct BrowserConfig {
     pub home: PathBuf,
     /// The browser's working directory.
     pub cwd: PathBuf,
+    /// Root's record of the browser's process group (`run/browser.pid`),
+    /// for a later daemon to end it if this one dies first.
+    pub pid_file: PathBuf,
 }
 
 /// The browser: none until the first `browser_open`. Calls are taken one
@@ -116,6 +119,8 @@ struct State {
 struct Running {
     child: tokio::process::Child,
     pgid: Option<i32>,
+    /// Where `pgid` is recorded.
+    pid_file: PathBuf,
     cdp: Cdp,
     /// The flat session with the page.
     session: String,
@@ -146,7 +151,11 @@ fn answer(text: String, notes: Vec<String>) -> Value {
 }
 
 impl Browser {
+    /// The browser; ends one an earlier daemon left running.
     pub fn new(config: BrowserConfig) -> Self {
+        if crate::harness::end_recorded_group(&config.pid_file) {
+            tracing::warn!("ended the browser a previous daemon left running");
+        }
         Self {
             config,
             state: tokio::sync::Mutex::new(State {
@@ -592,6 +601,11 @@ impl Browser {
             .spawn()
             .map_err(|e| (format!("starting {}: {e}", bin.display()), String::new()))?;
         let pgid = child.id().and_then(|id| i32::try_from(id).ok());
+        if let Some(pgid) = pgid
+            && let Err(e) = crate::harness::record_group(&config.pid_file, pgid)
+        {
+            tracing::warn!(error = %e, "cannot record the browser's process group");
+        }
         let (Some(to), Some(from), Some(err)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -603,6 +617,7 @@ impl Browser {
         let mut running = Running {
             child,
             pgid,
+            pid_file: config.pid_file.clone(),
             cdp,
             session: String::new(),
             page: String::new(),
@@ -766,6 +781,7 @@ impl Running {
                 nix::unistd::Pid::from_raw(pgid),
                 nix::sys::signal::Signal::SIGKILL,
             );
+            crate::tools::forget_group(&self.pid_file, pgid);
         }
         let _ = self.child.kill().await;
     }

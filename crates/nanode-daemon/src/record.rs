@@ -79,6 +79,9 @@ pub struct RecorderConfig {
     pub cwd: PathBuf,
     /// Root's directory for recordings in progress.
     pub dir: PathBuf,
+    /// Root's record of the recorder's process group (`run/recorder.pid`),
+    /// for a later daemon to end it if this one dies first.
+    pub pid_file: PathBuf,
     pub max_duration: Duration,
     pub max_bytes: u64,
     pub http: reqwest::Client,
@@ -126,7 +129,18 @@ pub struct Recorder {
 }
 
 impl Recorder {
+    /// The recorder; ends a recorder an earlier daemon left running, and
+    /// removes the files of its recordings.
     pub fn new(config: RecorderConfig, control: ControlFn, open_run: RunFn) -> Self {
+        if crate::harness::end_recorded_group(&config.pid_file) {
+            tracing::warn!("ended the recorder a previous daemon left running");
+        }
+        // Only the daemon writes entries here (root's 0711 directory).
+        if let Ok(entries) = std::fs::read_dir(&config.dir) {
+            for entry in entries.flatten() {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
         Self {
             config,
             control,
@@ -314,9 +328,21 @@ impl Recorder {
         .kill_on_drop(true);
         let mut child = cmd.spawn().map_err(|e| format!("starting ffmpeg: {e}"))?;
         let pid = child.id();
+        let pgid = pid.and_then(|p| i32::try_from(p).ok());
+        if let Some(pgid) = pgid
+            && let Err(e) = crate::harness::record_group(&config.pid_file, pgid)
+        {
+            tracing::warn!(error = %e, "cannot record the recorder's process group");
+        }
+        let forget = || {
+            if let Some(pgid) = pgid {
+                crate::tools::forget_group(&config.pid_file, pgid);
+            }
+        };
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
+            forget();
             return Err("ffmpeg's pipes are missing".to_owned());
         };
         let out_time_us = Arc::new(AtomicU64::new(0));
@@ -325,6 +351,7 @@ impl Recorder {
         tokio::spawn(keep_errors(stderr, errors.clone()));
         // One that fails at once (no display, no encoder) says so now.
         if let Ok(Ok(status)) = tokio::time::timeout(Duration::from_millis(700), child.wait()).await {
+            forget();
             tokio::time::sleep(Duration::from_millis(50)).await;
             return Err(format!(
                 "ffmpeg stopped at once ({status}): {}",
@@ -347,8 +374,13 @@ impl Recorder {
             config: config.clone(),
             control: self.control.clone(),
         };
+        let pid_file = config.pid_file.clone();
         tokio::spawn(async move {
             let outcome = job.run(ending_rx).await;
+            // `ffmpeg` has ended by now, whichever way.
+            if let Some(pgid) = pgid {
+                crate::tools::forget_group(&pid_file, pgid);
+            }
             let _ = done_tx.send(outcome);
         });
         tracing::info!(?pid, display = %screen.display, "recording started");

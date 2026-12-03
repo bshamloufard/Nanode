@@ -266,6 +266,8 @@ struct Rig {
     desktop: Desktop,
     stand_in: StandIn,
     record_dir: PathBuf,
+    /// Root's `run/`, where the pid files are.
+    run_dir: PathBuf,
     /// The agent's home.
     home: PathBuf,
     /// The open run, as the core would say; one is open to begin with.
@@ -288,7 +290,10 @@ async fn rig(bin: PathBuf, display: &Display, user: Option<AgentUser>, max_durat
     if let Some(user) = &user {
         std::os::unix::fs::chown(home.path(), Some(user.uid), Some(user.gid)).expect("chown");
     }
-    let record_dir = root.path().join("run/record");
+    // The daemon makes its `run/` at start.
+    let run_dir = root.path().join("run");
+    std::fs::create_dir_all(&run_dir).expect("run dir");
+    let record_dir = run_dir.join("record");
     let desktop = Desktop::attached(runner.clone(), Path::new("/"), display.screen.clone());
     let stand_in = StandIn::start().await;
     let run = Arc::new(Mutex::new(Some(Uuid::new_v4())));
@@ -299,11 +304,13 @@ async fn rig(bin: PathBuf, display: &Display, user: Option<AgentUser>, max_durat
             runner: runner.clone(),
             home: home.path().to_owned(),
             cwd: PathBuf::from("/"),
+            pid_file: run_dir.join("browser.pid"),
         },
         RecorderConfig {
             runner,
             cwd: PathBuf::from("/"),
             dir: record_dir.clone(),
+            pid_file: run_dir.join("recorder.pid"),
             max_duration,
             max_bytes: crate::record::MAX_BYTES,
             http: crate::capsule::transfer::client(),
@@ -316,6 +323,7 @@ async fn rig(bin: PathBuf, display: &Display, user: Option<AgentUser>, max_durat
         desktop,
         stand_in,
         record_dir,
+        run_dir,
         home: home.path().to_owned(),
         run,
         _dirs: vec![home, root],
@@ -453,11 +461,13 @@ fn tools_without_desktop() -> (Tools, Desktop, tempfile::TempDir) {
             runner: runner.clone(),
             home: root.path().join("home"),
             cwd: PathBuf::from("/"),
+            pid_file: root.path().join("run/browser.pid"),
         },
         RecorderConfig {
             runner,
             cwd: PathBuf::from("/"),
             dir: root.path().join("run/record"),
+            pid_file: root.path().join("run/recorder.pid"),
             max_duration: crate::record::MAX_DURATION,
             max_bytes: crate::record::MAX_BYTES,
             http: crate::capsule::transfer::client(),
@@ -494,6 +504,62 @@ async fn input_is_refused_to_the_agent_before_any_desktop_starts() {
         .await
         .expect_err("screenshot");
     assert_eq!(e.code.as_str(), "desktop_unavailable");
+}
+
+/// A process group of its own, as a browser or recorder would be.
+fn group_leader() -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    std::process::Command::new("sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .expect("sleep")
+}
+
+#[tokio::test]
+async fn new_tools_end_what_a_previous_daemon_left() {
+    let root = tempfile::tempdir().expect("tmp");
+    let run = root.path().join("run");
+    std::fs::create_dir_all(run.join("record")).unwrap();
+    let mut browser = group_leader();
+    let mut recorder = group_leader();
+    crate::harness::record_group(&run.join("browser.pid"), browser.id() as i32).unwrap();
+    crate::harness::record_group(&run.join("recorder.pid"), recorder.id() as i32).unwrap();
+    // Recordings that daemons killed while recording left.
+    std::fs::write(run.join("record/recording-1-1.mp4"), b"left").unwrap();
+    std::fs::write(run.join("record/recording-2-1.mp4"), b"left").unwrap();
+
+    // The tools of a new daemon on the same directories.
+    let runner = Runner::new(None);
+    let tools = Tools::with(
+        Desktop::new(runner.clone(), Path::new("/")),
+        BrowserConfig {
+            bin: None,
+            runner: runner.clone(),
+            home: root.path().join("home"),
+            cwd: PathBuf::from("/"),
+            pid_file: run.join("browser.pid"),
+        },
+        RecorderConfig {
+            runner,
+            cwd: PathBuf::from("/"),
+            dir: run.join("record"),
+            pid_file: run.join("recorder.pid"),
+            max_duration: crate::record::MAX_DURATION,
+            max_bytes: crate::record::MAX_BYTES,
+            http: crate::capsule::transfer::client(),
+        },
+        Arc::new(|_| oneshot::channel().1),
+        Arc::new(|| None),
+    );
+    drop(tools);
+    use std::os::unix::process::ExitStatusExt;
+    for child in [&mut browser, &mut recorder] {
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(nix::sys::signal::Signal::SIGKILL as i32));
+    }
+    assert!(!run.join("browser.pid").exists() && !run.join("recorder.pid").exists());
+    assert_eq!(std::fs::read_dir(run.join("record")).unwrap().count(), 0);
 }
 
 #[tokio::test]
@@ -648,7 +714,11 @@ async fn the_browser_acts_by_reference_and_refuses_what_it_should() {
     let (pgid, _) = rig.tools.processes().await;
     let pgid = pgid.expect("the browser runs");
     assert!(!group_members(pgid).is_empty());
+    // Its group is recorded for a later daemon, and forgotten when it ends.
+    let recorded = std::fs::read_to_string(rig.run_dir.join("browser.pid")).expect("browser.pid");
+    assert!(recorded.starts_with(&format!("{pgid} ")), "{recorded}");
     rig.ok("browser.close", json!({})).await;
+    assert!(!rig.run_dir.join("browser.pid").exists());
     eventually("the browser's processes to end", Duration::from_secs(10), || {
         group_members(pgid).is_empty()
     })
@@ -769,6 +839,9 @@ async fn a_recording_is_h264_mp4_of_its_length_published_once() {
     assert_eq!(e.code.as_str(), "invalid_request");
     rig.ok("record.start", json!({})).await;
     let started = Instant::now();
+    let pid = rig.tools.processes().await.1.expect("recording");
+    let recorded = std::fs::read_to_string(rig.run_dir.join("recorder.pid")).expect("recorder.pid");
+    assert!(recorded.starts_with(&format!("{pid} ")), "{recorded}");
     let again = rig.err("record.start", json!({})).await;
     assert!(again.message.contains("already running"), "{}", again.message);
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -820,6 +893,7 @@ async fn a_recording_is_h264_mp4_of_its_length_published_once() {
 
     // Nothing is left behind.
     assert_eq!(rig.tools.processes().await.1, None);
+    assert!(!rig.run_dir.join("recorder.pid").exists());
     assert_eq!(std::fs::read_dir(&rig.record_dir).unwrap().count(), 0);
     rig.tools.stop().await;
 }
