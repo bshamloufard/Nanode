@@ -1,7 +1,9 @@
 //! `record_screen` (`docs/specs/p5-tools.md`): records the display to H.264
 //! in MP4 (`yuv420p`, `+faststart`) with `ffmpeg`, as the agent user, and
 //! publishes it as a video artifact: `artifact.begin`, a PUT of the bytes to
-//! the signed URL, `artifact.commit` (daemon-protocol.md).
+//! the signed URL, `artifact.commit` (daemon-protocol.md). The three share
+//! one deadline ([`PUBLISH_WAIT`]), across reconnects; a commit that gets no
+//! answer by then is reported as one that may have been published.
 //!
 //! The file is written in a directory root owns and the agent cannot write
 //! (`$NANODE_HOME/run/record`, mode 0711), into a file the daemon creates
@@ -37,6 +39,9 @@ use crate::desktop::Screen;
 use crate::screen::{AGENT_PATH, fit};
 use crate::users::Runner;
 
+/// How long a publish (`artifact.begin`, the upload, `artifact.commit`) may
+/// take in all, across reconnects; under the upload URL's 15 minutes.
+pub const PUBLISH_WAIT: Duration = Duration::from_secs(10 * 60);
 /// The longest recording.
 pub const MAX_DURATION: Duration = Duration::from_secs(5 * 60);
 /// The largest recording; under the contract's 512 MiB per artifact.
@@ -63,8 +68,10 @@ pub mod code {
 }
 
 /// Sends a request to the control plane and gives its answer. The core
-/// sends it with a key of its own and resends it across reconnects.
-pub type ControlFn = Arc<dyn Fn(DaemonCall) -> oneshot::Receiver<Result<Value, ErrorInfo>> + Send + Sync>;
+/// sends it with a key of its own and resends it across reconnects until
+/// the deadline given; then it drops the reply unanswered.
+pub type ControlFn =
+    Arc<dyn Fn(DaemonCall, Instant) -> oneshot::Receiver<Result<Value, ErrorInfo>> + Send + Sync>;
 
 /// The run (turn) open now, if any, as the core last published it. The
 /// local socket answers any agent process at any time; a recording belongs
@@ -93,6 +100,25 @@ pub struct Published {
     pub artifact_id: Uuid,
     pub duration_ms: u64,
     pub bytes: u64,
+    /// The commit was answered. If not, it may or may not have been made.
+    pub confirmed: bool,
+}
+
+/// Why a request to the control plane has no result.
+enum NoResult {
+    /// The control plane answered with an error.
+    Refused(String),
+    /// No answer came by the deadline, or the daemon is stopping: the
+    /// request may have been carried out.
+    Unknown(String),
+}
+
+impl From<NoResult> for String {
+    fn from(why: NoResult) -> Self {
+        match why {
+            NoResult::Refused(why) | NoResult::Unknown(why) => why,
+        }
+    }
 }
 
 /// How a recording ended.
@@ -533,39 +559,56 @@ impl Job {
             bytes,
             duration_ms: Some(duration_ms),
         };
+        // One deadline for the whole publish; the core keeps the requests
+        // across reconnects until then.
+        let deadline = Instant::now() + PUBLISH_WAIT;
         // The upload sends the media type the begin named: it is signed into
         // the upload URL.
         let mime = begin.mime.clone();
         let begun: ArtifactBeginResult =
-            serde_json::from_value(self.ask(DaemonCall::ArtifactBegin(begin)).await?)
+            serde_json::from_value(self.ask(DaemonCall::ArtifactBegin(begin), deadline).await?)
                 .map_err(|e| format!("a malformed artifact.begin result: {e}"))?;
-        crate::capsule::transfer::upload_as(
-            &self.config.http,
-            begun.put_url.expose(),
-            &self.path,
-            bytes,
-            Some(&mime),
+        tokio::time::timeout_at(
+            deadline.into(),
+            crate::capsule::transfer::upload_as(
+                &self.config.http,
+                begun.put_url.expose(),
+                &self.path,
+                bytes,
+                Some(&mime),
+            ),
         )
-        .await?;
-        self.ask(DaemonCall::ArtifactCommit(ArtifactCommit {
+        .await
+        .map_err(|_| "the upload did not finish in time".to_owned())??;
+        let commit = DaemonCall::ArtifactCommit(ArtifactCommit {
             artifact_id: begun.artifact_id,
-        }))
-        .await?;
+        });
+        let confirmed = match self.ask(commit, deadline).await {
+            Ok(_) => true,
+            Err(NoResult::Unknown(why)) => {
+                tracing::warn!(artifact_id = %begun.artifact_id, %why, "a recording's commit got no answer");
+                false
+            }
+            Err(NoResult::Refused(why)) => return Err(why),
+        };
         Ok(Published {
             artifact_id: begun.artifact_id,
             duration_ms,
             bytes,
+            confirmed,
         })
     }
 
-    async fn ask(&self, call: DaemonCall) -> Result<Value, String> {
+    async fn ask(&self, call: DaemonCall, deadline: Instant) -> Result<Value, NoResult> {
         let method = call.tag().to_owned();
-        let answer = (self.control)(call);
-        match tokio::time::timeout(Duration::from_secs(120), answer).await {
+        let answer = (self.control)(call, deadline);
+        match tokio::time::timeout_at(deadline.into(), answer).await {
             Ok(Ok(Ok(value))) => Ok(value),
-            Ok(Ok(Err(e))) => Err(format!("{method} failed: {}: {}", e.code, e.message)),
-            Ok(Err(_)) => Err(format!("{method} got no answer: the daemon is stopping")),
-            Err(_) => Err(format!("{method} got no answer in time")),
+            Ok(Ok(Err(e))) => Err(NoResult::Refused(format!(
+                "{method} failed: {}: {}",
+                e.code, e.message
+            ))),
+            Ok(Err(_)) | Err(_) => Err(NoResult::Unknown(format!("{method} got no answer in time"))),
         }
     }
 
@@ -663,8 +706,15 @@ fn describe(outcome: &Outcome) -> String {
         ""
     };
     match &outcome.result {
-        Ok(p) => format!(
+        Ok(p) if p.confirmed => format!(
             "{cap}Published the recording ({:.1} s, {} bytes) as artifact {}.",
+            p.duration_ms as f64 / 1000.0,
+            p.bytes,
+            p.artifact_id
+        ),
+        Ok(p) => format!(
+            "{cap}Uploaded the recording ({:.1} s, {} bytes) as artifact {}, but no answer came \
+             to its commit: it may have been published.",
             p.duration_ms as f64 / 1000.0,
             p.bytes,
             p.artifact_id

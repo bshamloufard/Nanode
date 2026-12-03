@@ -198,7 +198,7 @@ impl StandIn {
     /// and a commit that checks the bytes arrived.
     fn control(&self) -> ControlFn {
         let me = self.clone();
-        Arc::new(move |call: DaemonCall| {
+        Arc::new(move |call: DaemonCall, _deadline| {
             let (tx, rx) = oneshot::channel();
             let answer = match call {
                 DaemonCall::ArtifactBegin(begin) => {
@@ -284,6 +284,19 @@ fn run_fn(run: &Arc<Mutex<Option<Uuid>>>) -> crate::record::RunFn {
 /// Tools on `display`, as `user` when given (else as this process's user),
 /// with a recording cap of `max_duration`.
 async fn rig(bin: PathBuf, display: &Display, user: Option<AgentUser>, max_duration: Duration) -> Rig {
+    rig_with(bin, display, user, max_duration, crate::record::MAX_BYTES, |c| c).await
+}
+
+/// [`rig`] with a size cap of `max_bytes`, and the stand-in's answers
+/// passed through `wrap`.
+async fn rig_with(
+    bin: PathBuf,
+    display: &Display,
+    user: Option<AgentUser>,
+    max_duration: Duration,
+    max_bytes: u64,
+    wrap: impl FnOnce(ControlFn) -> ControlFn,
+) -> Rig {
     let home = tempfile::tempdir().expect("tmp");
     let root = tempfile::tempdir().expect("tmp");
     let runner = Runner::new(user.clone());
@@ -312,10 +325,10 @@ async fn rig(bin: PathBuf, display: &Display, user: Option<AgentUser>, max_durat
             dir: record_dir.clone(),
             pid_file: run_dir.join("recorder.pid"),
             max_duration,
-            max_bytes: crate::record::MAX_BYTES,
+            max_bytes,
             http: crate::capsule::transfer::client(),
         },
-        stand_in.control(),
+        wrap(stand_in.control()),
         run_fn(&run),
     );
     Rig {
@@ -472,7 +485,7 @@ fn tools_without_desktop() -> (Tools, Desktop, tempfile::TempDir) {
             max_bytes: crate::record::MAX_BYTES,
             http: crate::capsule::transfer::client(),
         },
-        Arc::new(|_| oneshot::channel().1),
+        Arc::new(|_, _| oneshot::channel().1),
         Arc::new(|| Some(Uuid::nil())),
     );
     (tools, desktop, root)
@@ -549,7 +562,7 @@ async fn new_tools_end_what_a_previous_daemon_left() {
             max_bytes: crate::record::MAX_BYTES,
             http: crate::capsule::transfer::client(),
         },
-        Arc::new(|_| oneshot::channel().1),
+        Arc::new(|_, _| oneshot::channel().1),
         Arc::new(|| None),
     );
     drop(tools);
@@ -1046,6 +1059,55 @@ async fn the_next_answer_of_the_run_says_once_that_a_recording_reached_its_cap()
     .await;
     rig.tools.run_ended().await;
     assert_eq!(rig.text("record.note", json!({})).await, "");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_publish_has_one_deadline_and_a_lost_commit_answer_may_have_published() {
+    let bin = need_programs!();
+    let display = display(1280, 800).await;
+    let asked: Arc<Mutex<Vec<(String, Instant)>>> = Arc::default();
+    let seen = asked.clone();
+    let rig = rig_with(
+        bin,
+        &display,
+        None,
+        crate::record::MAX_DURATION,
+        crate::record::MAX_BYTES,
+        move |inner| {
+            Arc::new(move |call: DaemonCall, deadline| {
+                seen.lock().unwrap().push((call.tag().to_owned(), deadline));
+                let commit = matches!(call, DaemonCall::ArtifactCommit(_));
+                let answer = inner(call, deadline);
+                if commit {
+                    // Carried out, and its answer lost: the core drops the
+                    // reply at the deadline, or as the daemon stops.
+                    drop(answer);
+                    oneshot::channel().1
+                } else {
+                    answer
+                }
+            })
+        },
+    )
+    .await;
+    rig.ok("record.start", json!({})).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let stopping = Instant::now();
+    let stopped = rig.ok("record.stop", json!({})).await;
+    let text = stopped["text"].as_str().unwrap();
+    assert!(text.contains("may have been published"), "{text}");
+    let id: Uuid = serde_json::from_value(stopped["artifact_id"].clone()).expect("artifact id");
+    assert!(text.contains(&id.to_string()), "{text}");
+    assert_eq!(rig.stand_in.lock().commits, vec![id]);
+
+    // Begin and commit share one deadline, well past a single request's
+    // 60 s, so a publish outlasts a reconnect.
+    let asked = asked.lock().unwrap().clone();
+    let methods: Vec<&str> = asked.iter().map(|(m, _)| m.as_str()).collect();
+    assert_eq!(methods, ["artifact.begin", "artifact.commit"]);
+    assert_eq!(asked[0].1, asked[1].1);
+    assert!(asked[0].1 >= stopping + crate::record::PUBLISH_WAIT);
+    assert!(asked[0].1 <= Instant::now() + crate::record::PUBLISH_WAIT);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
