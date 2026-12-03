@@ -100,10 +100,9 @@ trap stop EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# The fakes listen on 127.0.0.1 only, so the fake sign-in (and its fixed
-# password) is reachable from this computer alone. The control plane has no
-# setting for its address and listens on every interface (main.rs): the
-# stack is for one computer that others cannot reach.
+# The fakes and the control plane (NANODE_BIND_ADDR below) listen on
+# 127.0.0.1 only, so the fake sign-in (and its fixed password) and the
+# unisolated sandboxes are reachable from this computer alone.
 # The fake App sends browsers back to the control plane's linking page and
 # posts its webhooks to it, signed with a secret the fakes make. Their
 # output holds every key, so only this user may read it.
@@ -126,7 +125,7 @@ cat >"$RUN/rates.json" <<'EOF'
   "sizes": { "local": { "vcpus": 1, "memory_gib": 1, "disk_gib": 1 } } } } }
 EOF
 
-PORT="$PORT" PUBLIC_BASE_URL="http://127.0.0.1:$PORT" DATABASE_URL="$DATABASE_URL" \
+PORT="$PORT" NANODE_BIND_ADDR=127.0.0.1 PUBLIC_BASE_URL="http://127.0.0.1:$PORT" DATABASE_URL="$DATABASE_URL" \
   NANODE_SANDBOX_PROVIDER=local NANODE_ALLOW_INSECURE_LOCAL_PROVIDER=1 NANODE_SANDBOX_SIZE=local \
   NANODE_LOCAL_SANDBOX_ROOT="$RUN/sb" NANODE_LOCAL_DAEMON_BIN="$PWD/target/debug/nanoded" \
   NANODE_LOCAL_PI_BIN="$PWD/harness/node_modules/.bin/pi" NANODE_LOCAL_EXTENSION_DIR="$PWD/extensions/nanode" \
@@ -211,8 +210,8 @@ EOF
 cat <<EOF
 
 Nanode is up on $NANODE_URL (fake vendors; sandboxes are local processes
-under $RUN/sb, with no isolation). The control plane listens on every network
-interface: do not run this where others can reach this computer's ports.
+under $RUN/sb, with no isolation). Everything listens on 127.0.0.1 only;
+anyone who can use this computer can use the stack, so keep it to yourself.
 In another shell, from this directory:
 
   eval "\$(scripts/setup.sh env)"

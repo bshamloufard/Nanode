@@ -31,9 +31,9 @@ system: a throwaway Postgres, fakes of every vendor, the control plane, and
 sandboxes as local processes. It signs a dev user in and links them to a
 fake GitHub account that owns `acme/web`. Leave it running; Ctrl-C stops it
 and removes what it made. **It is for one machine you control:** its
-sandboxes are plain processes with no isolation, and the control plane
-listens on every network interface, so do not run it where others can reach
-this computer's ports.
+sandboxes are plain processes with no isolation and its dev user has a
+fixed password. Everything in it listens on 127.0.0.1 only, so other
+computers cannot reach it, but anyone who can use this one can.
 
 **The fake model follows a script written in the prompt** (the
 `[[nanode-fake-script … ]]` blocks below; the language is in
@@ -292,12 +292,15 @@ Cron jobs that call `POST /internal/cron/tick` (every minute) and
 the control plane has its public address; its header says what it reads.
 
 **The control plane's image.** `scripts/build-control-image.sh` builds
-`images/control/Dockerfile` (the release binary, a non-root user, a health
-check on `/healthz`) and checks it. Railway builds from that Dockerfile:
-point a Railway service at this repository with that Dockerfile path, set
-the variables of your `.env` on the service, and set `PUBLIC_BASE_URL` to
-the address Railway gives it. On Daytona's Tier 1 or 2 keep that
-`*.railway.app` address: sandboxes there may only reach listed hosts.
+`images/control/Dockerfile` (the release binary on a small base with no
+shell, as a non-root user; about 65 MB) and checks it. Railway builds from
+that Dockerfile: point a Railway service at this repository, set
+`RAILWAY_DOCKERFILE_PATH=images/control/Dockerfile` and the variables of
+your `.env` on the service, set its health check path to `/healthz`, and
+set `PUBLIC_BASE_URL` to the address Railway gives it. The service listens
+on `0.0.0.0` and the `PORT` Railway passes (`NANODE_BIND_ADDR` changes the
+address). On Daytona's Tier 1 or 2 keep that `*.railway.app` address:
+sandboxes there may only reach listed hosts.
 
 **The sandbox image.** `scripts/build-sandbox-image.sh` builds
 `images/sandbox/Dockerfile` (Ubuntu 24.04, the toolchains, the pinned
