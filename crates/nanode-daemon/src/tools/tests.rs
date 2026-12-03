@@ -319,11 +319,27 @@ async fn rig_with(
     max_bytes: u64,
     wrap: impl FnOnce(ControlFn) -> ControlFn,
 ) -> Rig {
-    let home = tempfile::tempdir().expect("tmp");
+    rig_full(bin, display, user, max_duration, max_bytes, wrap, "").await
+}
+
+/// [`rig_with`] with the agent's home at `home_tail` under a temporary
+/// directory.
+async fn rig_full(
+    bin: PathBuf,
+    display: &Display,
+    user: Option<AgentUser>,
+    max_duration: Duration,
+    max_bytes: u64,
+    wrap: impl FnOnce(ControlFn) -> ControlFn,
+    home_tail: &str,
+) -> Rig {
+    let home_dir = tempfile::tempdir().expect("tmp");
+    let home = home_dir.path().join(home_tail);
+    std::fs::create_dir_all(&home).expect("home");
     let root = tempfile::tempdir().expect("tmp");
     let runner = Runner::new(user.clone());
     if let Some(user) = &user {
-        std::os::unix::fs::chown(home.path(), Some(user.uid), Some(user.gid)).expect("chown");
+        std::os::unix::fs::chown(&home, Some(user.uid), Some(user.gid)).expect("chown");
     }
     // The daemon makes its `run/` at start.
     let run_dir = root.path().join("run");
@@ -337,7 +353,7 @@ async fn rig_with(
         BrowserConfig {
             bin: Some(bin),
             runner: runner.clone(),
-            home: home.path().to_owned(),
+            home: home.clone(),
             cwd: PathBuf::from("/"),
             pid_file: run_dir.join("browser.pid"),
         },
@@ -359,9 +375,9 @@ async fn rig_with(
         stand_in,
         record_dir,
         run_dir,
-        home: home.path().to_owned(),
+        home,
         run,
-        _dirs: vec![home, root],
+        _dirs: vec![home_dir, root],
     }
 }
 
@@ -835,6 +851,88 @@ async fn a_killed_browser_leaves_nothing_in_tmp() {
     assert_ne!(dirs[0], dirs[1]);
     assert!(!dirs[0].exists(), "{} is left", dirs[0].display());
     rig.ok("browser.close", json!({})).await;
+}
+
+/// The browser's `TMPDIR`: the directory its socket's directory is in.
+fn browser_tmpdir(home: &Path) -> PathBuf {
+    let socket = std::fs::read_link(home.join(".nanode-browser/SingletonSocket")).expect("SingletonSocket");
+    socket
+        .parent()
+        .and_then(Path::parent)
+        .expect("a directory")
+        .to_owned()
+}
+
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_home_too_long_for_a_socket_still_starts_and_leaves_nothing_in_tmp() {
+    let bin = need_programs!();
+    let display = display(1024, 700).await;
+    // As deep as a local provider's machine directory puts it.
+    let tail = "machines/nanode-00000000-0000-0000-0000-000000000000-1/var/lib/nanode/agent-home";
+    let rig = rig_full(
+        bin,
+        &display,
+        None,
+        crate::record::MAX_DURATION,
+        crate::record::MAX_BYTES,
+        |c| c,
+        tail,
+    )
+    .await;
+    assert!(rig.home.as_os_str().len() + 45 > 107, "{}", rig.home.display());
+    let site = web_server().await;
+    let url = json!({ "url": format!("http://{site}/") });
+    let real = rig.home.join(".nanode-browser-tmp");
+
+    // It starts, with a short link in /tmp to a directory in its home.
+    rig.ok("browser.open", url.clone()).await;
+    let link = browser_tmpdir(&rig.home);
+    assert!(link.starts_with("/tmp") && is_link(&link), "{}", link.display());
+    assert_eq!(std::fs::read_link(&link).unwrap(), real);
+
+    // Killed: the daemon removes the link when it sees the browser gone.
+    let pgid = rig.tools.processes().await.0.expect("the browser runs");
+    let kill = |pgid: i32| {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pgid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    };
+    kill(pgid);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while rig.tools.processes().await.0.is_some() {
+        assert!(Instant::now() < deadline, "the browser did not end");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!is_link(&link), "{} is left", link.display());
+
+    // Closed: the same.
+    rig.ok("browser.open", url.clone()).await;
+    assert!(is_link(&link));
+    rig.ok("browser.close", json!({})).await;
+    assert!(!is_link(&link), "{} is left", link.display());
+
+    // A daemon that died left it: the next one removes it.
+    rig.ok("browser.open", url).await;
+    let pgid = rig.tools.processes().await.0.expect("the browser runs");
+    kill(pgid);
+    eventually("the browser to end", Duration::from_secs(10), || {
+        group_members(pgid).is_empty()
+    })
+    .await;
+    assert!(is_link(&link));
+    let _next = crate::browser::Browser::new(BrowserConfig {
+        bin: None,
+        runner: Runner::new(None),
+        home: rig.home.clone(),
+        cwd: PathBuf::from("/"),
+        pid_file: rig.run_dir.join("next-browser.pid"),
+    });
+    assert!(!is_link(&link), "{} is left", link.display());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
