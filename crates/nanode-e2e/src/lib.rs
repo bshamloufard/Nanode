@@ -19,6 +19,7 @@ pub mod db;
 pub mod git;
 pub mod nanode;
 pub mod relay;
+pub mod screen;
 pub mod socket;
 pub mod system;
 

@@ -16,6 +16,7 @@ nanode-fakes = { path = "../nanode-fakes" }
 nanode-proto = { path = "../nanode-proto" }
 nanode-sandbox = { path = "../nanode-sandbox" }
 anyhow.workspace = true
+base64.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
 hex.workspace = true

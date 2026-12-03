@@ -449,7 +449,7 @@ impl System {
             pi_bin: Some(bins.pi.clone()),
             extension_dir: Some(bins.extension_dir.clone()),
             agent_user: agent_user.as_ref().map(|u| u.name.clone()),
-            chromium_bin: None,
+            chromium_bin: crate::screen::chromium(),
         });
         config.s3 = Some(S3Config {
             endpoint: s3.endpoint().clone(),
@@ -687,6 +687,16 @@ impl System {
                     })
                     .collect()
             })
+            .unwrap_or_default()
+    }
+
+    /// The system's own directory: the provider's root, the fake GitHub's
+    /// repositories and the devices are all below it. Removed by
+    /// [`System::stop`].
+    pub fn dir(&self) -> PathBuf {
+        self.dir
+            .as_ref()
+            .map(|d| d.path().to_path_buf())
             .unwrap_or_default()
     }
 
