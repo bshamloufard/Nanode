@@ -283,6 +283,10 @@ pub struct StubState {
     /// The most machines running plus creates unanswered at any moment
     /// since the start or [`StubState::reset_high_water`].
     pub high_water: usize,
+    /// `destroy` fails with `Fatal` (the machine stays) while set.
+    pub destroy_fails: bool,
+    /// `destroy` calls, whatever they answered.
+    pub destroy_calls: u32,
 }
 
 impl StubState {
@@ -312,6 +316,9 @@ pub struct StubProvider {
     /// `create` waits for this after counting the call: a test holds it to
     /// keep creates in flight.
     pub create_gate: tokio::sync::Mutex<()>,
+    /// `destroy` waits for this before acting: a test holds it to make a
+    /// destroy slow.
+    pub destroy_gate: tokio::sync::Mutex<()>,
 }
 
 impl StubProvider {
@@ -336,6 +343,7 @@ impl StubProvider {
             state: Mutex::new(StubState::default()),
             booted: Notify::new(),
             create_gate: tokio::sync::Mutex::new(()),
+            destroy_gate: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -470,7 +478,12 @@ impl SandboxProvider for StubProvider {
     }
 
     async fn destroy(&self, sandbox: &SandboxRef) -> Result<(), ProviderError> {
+        self.with(|s| s.destroy_calls += 1);
+        let _held = self.destroy_gate.lock().await;
         let mut s = self.state.lock().unwrap();
+        if s.destroy_fails && s.live.contains_key(&sandbox.id) {
+            return Err(ProviderError::fatal("scripted destroy failure"));
+        }
         if s.live.remove(&sandbox.id).is_some() {
             s.destroyed.push(sandbox.id.clone());
         }
@@ -850,6 +863,8 @@ pub fn fast_tunables() -> Tunables {
         hello_timeout: Duration::from_secs(5),
         usage_wait: Duration::from_millis(500),
         create_auth_users: true,
+        capacity_backoff: Duration::from_millis(50),
+        capacity_backoff_max: Duration::from_millis(400),
         ..Tunables::default()
     }
 }

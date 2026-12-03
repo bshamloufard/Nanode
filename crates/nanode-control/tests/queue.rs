@@ -95,13 +95,42 @@ async fn queued(app: &TestApp, user: Uuid) -> Vec<Uuid> {
     .unwrap()
 }
 
+/// Threads `t` that hold a slot (data-model.md, Thread lifecycle): in a
+/// slot state, or with a machine that may run.
+const HOLDS: &str = "(t.state IN ('waking', 'active', 'pausing')
+    OR EXISTS (SELECT 1 FROM sandboxes m WHERE m.thread_id = t.id AND m.destroyed_at IS NULL
+               AND m.paused_at IS NULL AND (m.provider_ref <> '' OR m.created_at > now() - interval '600 seconds')))";
+
 /// The user's threads that hold a slot.
 async fn awake(app: &TestApp, user: Uuid) -> i64 {
-    sqlx::query_scalar(
-        "SELECT count(*) FROM threads WHERE user_id = $1 AND state IN ('waking', 'active', 'pausing')",
-    )
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM threads t WHERE t.user_id = $1 AND {HOLDS}"
+    )))
     .bind(user)
     .fetch_one(&app.db.pool)
+    .await
+    .unwrap()
+}
+
+/// Every user's threads that hold a slot.
+async fn awake_all(app: &TestApp) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM threads t WHERE {HOLDS}"
+    )))
+    .fetch_one(&app.db.pool)
+    .await
+    .unwrap()
+}
+
+/// The `message` of the thread's notices with `code`, oldest first.
+async fn notice_texts(app: &TestApp, thread: Uuid, code: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT data->>'message' FROM events WHERE thread_id = $1 AND type = 'notice' AND data->>'code' = $2
+         ORDER BY seq",
+    )
+    .bind(thread)
+    .bind(code)
+    .fetch_all(&app.db.pool)
     .await
     .unwrap()
 }
@@ -416,8 +445,14 @@ async fn a_missed_start_is_picked_up_by_the_next_tick() {
     app.message(&token, b, "m-b", "go").await;
     eventually("b queued", || async { queued(&app, user).await == [b] }).await;
 
-    // The process that moved A out of its slot died before it started the
-    // queue: the move is made here, with nobody told.
+    // The process that paused A's machine and moved A out of its slot died
+    // before it started the queue: the moves are made here, with nobody
+    // told.
+    sqlx::query("UPDATE sandboxes SET paused_at = now() WHERE thread_id = $1")
+        .bind(a)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
     sqlx::query("UPDATE threads SET state = 'warm', state_since = now() WHERE id = $1")
         .bind(a)
         .execute(&app.db.pool)
@@ -534,7 +569,8 @@ async fn capacity_then_success_waits_with_one_notice_and_backs_off() {
     let db = need_db!();
     let app = TestApp::start_with(db, |t| {
         tunables(t);
-        t.resume_retry_backoff = Duration::from_millis(400);
+        t.capacity_backoff = Duration::from_millis(300);
+        t.capacity_backoff_max = Duration::from_millis(500);
     })
     .await;
     let (_, token) = user(&app, 5).await;
@@ -548,36 +584,103 @@ async fn capacity_then_success_waits_with_one_notice_and_backs_off() {
     .await;
     assert_eq!(app.states(thread).await, ["waking", "cold"]);
     assert_eq!(notices(&app, thread, "provider_busy").await, 1);
+    let texts = notice_texts(&app, thread, "provider_busy").await;
+    assert!(texts[0].contains("provider"), "{texts:?}");
     let (_, body) = app.get(&token, &format!("/v1/threads/{thread}")).await;
     assert_eq!(body["waiting_for_slot"], true);
 
-    // The first retry is the next chance; the same answer waits for the
-    // backoff and posts no second notice.
+    // Not even the first retry is at once.
+    app.core.tick().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(app.provider.total_creates(), 1, "not before the first backoff");
+    tokio::time::sleep(Duration::from_millis(300)).await;
     app.core.tick().await.unwrap();
     eventually("a second try", || async { app.provider.total_creates() == 2 }).await;
     wait_in(&app, thread, &["cold"]).await;
+    // The same answer doubles the wait (capped at 500 ms) and posts no
+    // second notice.
+    tokio::time::sleep(Duration::from_millis(350)).await;
     app.core.tick().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(app.provider.total_creates(), 2, "not before the backoff");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(app.provider.total_creates(), 2, "not before the doubled backoff");
     assert_eq!(notices(&app, thread, "provider_busy").await, 1);
 
     app.provider.with(|s| s.capacity = false);
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     app.core.tick().await.unwrap();
     let mut seen = 0;
     let _r = run(&app, &next_boot(&app, &mut seen).await).await;
     assert_eq!(app.state(thread).await, "active");
     assert_eq!(notices(&app, thread, "provider_busy").await, 1);
+    assert_eq!(
+        capacity_since(&app, thread).await,
+        None,
+        "the run ends once active"
+    );
     let (_, body) = app.get(&token, &format!("/v1/threads/{thread}")).await;
     assert_eq!(body["waiting_for_slot"], false);
 }
 
+/// Run the tick every 50 ms for `dur`.
+async fn tick_for(app: &TestApp, dur: Duration) {
+    let end = Instant::now() + dur;
+    while Instant::now() < end {
+        app.core.tick().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// When the thread's run of `Capacity` answers began.
+async fn capacity_since(app: &TestApp, thread: Uuid) -> Option<chrono::DateTime<chrono::Utc>> {
+    sqlx::query_scalar("SELECT capacity_since FROM threads WHERE id = $1")
+        .bind(thread)
+        .fetch_one(&app.db.pool)
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
-async fn capacity_forever_fails_the_thread_after_the_allowed_attempts_and_spares_the_rest() {
+async fn a_full_provider_is_waited_for_by_time_not_by_count() {
     let db = need_db!();
     let app = TestApp::start_with(db, |t| {
         tunables(t);
-        t.resume_retry_backoff = Duration::from_millis(100);
+        t.capacity_backoff = Duration::from_millis(20);
+        t.capacity_backoff_max = Duration::from_millis(40);
+        t.capacity_wait = Duration::from_secs(5);
+    })
+    .await;
+    let (_, token) = user(&app, 5).await;
+    let thread = app.thread(&token).await;
+    app.provider.with(|s| s.capacity = true);
+    app.message(&token, thread, "m-1", "go").await;
+    // Far more answers than `max_wake_attempts`, well inside the wait.
+    tick_for(&app, Duration::from_millis(800)).await;
+    let tries = app.provider.total_creates();
+    assert!(tries > 5, "{tries} tries");
+    assert_ne!(app.state(thread).await, "failed");
+    assert!(capacity_since(&app, thread).await.is_some());
+
+    app.provider.with(|s| s.capacity = false);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    app.core.tick().await.unwrap();
+    let mut seen = 0;
+    let r = run(&app, &next_boot(&app, &mut seen).await).await;
+    assert_eq!(r.thread, thread);
+    assert_eq!(
+        capacity_since(&app, thread).await,
+        None,
+        "the run ends once active"
+    );
+}
+
+#[tokio::test]
+async fn capacity_past_the_wait_fails_the_thread_and_spares_the_rest() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| {
+        tunables(t);
+        t.capacity_backoff = Duration::from_millis(20);
+        t.capacity_backoff_max = Duration::from_millis(40);
+        t.capacity_wait = Duration::from_millis(600);
     })
     .await;
     let (_, token) = user(&app, 3).await;
@@ -589,6 +692,7 @@ async fn capacity_forever_fails_the_thread_after_the_allowed_attempts_and_spares
         app.thread(&token).await,
     ];
     app.provider.with(|s| s.capacity_keys.push(busy.to_string()));
+    let sent = Instant::now();
     for (t, id) in [(busy, "m-b"), (u, "m-u"), (v, "m-v")] {
         app.message(&token, t, id, "go").await;
     }
@@ -597,32 +701,59 @@ async fn capacity_forever_fails_the_thread_after_the_allowed_attempts_and_spares
     for _ in 0..2 {
         others.push(run(&app, &next_boot(&app, &mut seen).await).await);
     }
-    let creates_of_busy = || {
-        let prefix = format!("nanode-{busy}-");
-        app.provider.with(|s| {
-            s.create_calls
-                .iter()
-                .filter(|(k, _)| k.starts_with(&prefix))
-                .map(|(_, n)| *n)
-                .sum::<u32>()
-        })
-    };
-    // A wake queued behind the busy thread may retry it at once; otherwise
-    // the tick does, once its backoff has passed.
     let failed = tokio::time::timeout(WAIT, async {
         while app.state(busy).await != "failed" {
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
             app.core.tick().await.unwrap();
         }
     })
     .await;
     assert!(failed.is_ok(), "the busy thread never failed");
-    assert_eq!(creates_of_busy(), 3, "one create per allowed attempt");
+    assert!(
+        sent.elapsed() >= Duration::from_millis(600),
+        "{:?}",
+        sent.elapsed()
+    );
+    let r = row(&app, busy).await;
+    assert_eq!(r.waiting_for_slot_at, None);
+    let detail: String = sqlx::query_scalar(
+        "SELECT data->>'detail' FROM events WHERE thread_id = $1 AND type = 'thread.state'
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(busy)
+    .fetch_one(&app.db.pool)
+    .await
+    .unwrap();
+    assert!(detail.contains("A new message tries again"), "{detail}");
     assert_eq!(notices(&app, busy, "provider_busy").await, 1);
     for r in &others {
         assert_eq!(app.state(r.thread).await, "active", "the others carry on");
     }
     assert!(others.iter().any(|r| r.thread == u) && others.iter().any(|r| r.thread == v));
+
+    // Failed for good: the tick does not try it again; a new message does.
+    let creates = app.provider.total_creates();
+    tick_for(&app, Duration::from_millis(200)).await;
+    assert_eq!(app.provider.total_creates(), creates);
+    app.provider.with(|s| s.capacity_keys.clear());
+    app.message(&token, busy, "m-b2", "again").await;
+    let r = run(&app, &next_boot(&app, &mut seen).await).await;
+    assert_eq!(r.thread, busy);
+    drop(others);
+}
+
+/// Pause a running thread with a complete capsule, then mark that capsule
+/// incomplete: its machine holds work no capsule has.
+async fn pause_incomplete(app: &TestApp, r: Running) {
+    let thread = r.thread;
+    pause(app, r, true).await;
+    sqlx::query("UPDATE threads SET capsule_incomplete_n = capsule_n WHERE id = $1")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    let r = row(app, thread).await;
+    assert!(!r.capsule_stale && r.holds_unsaved_work());
 }
 
 #[tokio::test]
@@ -654,11 +785,139 @@ async fn capacity_on_resume_keeps_the_paused_machine() {
     assert_eq!(notices(&app, thread, "provider_busy").await, 1);
 
     app.provider.with(|s| s.resume_capacity = false);
+    tokio::time::sleep(Duration::from_millis(100)).await;
     app.core.tick().await.unwrap();
     let r = run(&app, &next_boot(&app, &mut seen).await).await;
     assert_eq!(r.thread, thread);
     assert_eq!(app.provider.with(|s| s.resumed.len()), 1);
     assert_eq!(row(&app, thread).await.generation, generation);
+}
+
+/// C2 and C3: a machine whose latest capsule is incomplete, under a
+/// provider full for longer than the wait, fails the thread and is kept.
+#[tokio::test]
+async fn capacity_past_the_wait_on_resume_fails_keeping_an_incomplete_machine() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| {
+        tunables(t);
+        t.capacity_backoff = Duration::from_millis(20);
+        t.capacity_backoff_max = Duration::from_millis(40);
+        t.capacity_wait = Duration::from_millis(400);
+    })
+    .await;
+    let (_, token) = user(&app, 5).await;
+    let thread = app.thread(&token).await;
+    app.message(&token, thread, "m-1", "go").await;
+    let mut seen = 0;
+    let r = run(&app, &next_boot(&app, &mut seen).await).await;
+    pause_incomplete(&app, r).await;
+    let generation = row(&app, thread).await.generation;
+
+    app.provider.with(|s| s.resume_capacity = true);
+    app.message(&token, thread, "m-2", "again").await;
+    let failed = tokio::time::timeout(WAIT, async {
+        while app.state(thread).await != "failed" {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            app.core.tick().await.unwrap();
+        }
+    })
+    .await;
+    assert!(failed.is_ok(), "never failed");
+    assert!(app.provider.with(|s| s.destroyed.is_empty()), "nothing destroyed");
+    assert_eq!(app.provider.total_creates(), 1, "no new machine");
+    assert_eq!(row(&app, thread).await.generation, generation);
+    // The sweep keeps it too.
+    sqlx::query("UPDATE sandboxes SET created_at = now() - interval '2 hours' WHERE thread_id = $1")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    app.core.sweep().await.unwrap();
+    assert!(app.provider.with(|s| s.destroyed.is_empty()), "the sweep kept it");
+
+    // The next message resumes the same machine.
+    app.provider.with(|s| s.resume_capacity = false);
+    app.message(&token, thread, "m-3", "once more").await;
+    let r = run(&app, &next_boot(&app, &mut seen).await).await;
+    assert_eq!(r.thread, thread);
+    assert_eq!(app.provider.with(|s| s.resumed.len()), 1);
+}
+
+/// C3: a plain resume error on a machine whose latest capsule is
+/// incomplete keeps the machine and tries the resume again later.
+#[tokio::test]
+async fn a_resume_error_keeps_a_machine_whose_capsule_is_incomplete() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| {
+        tunables(t);
+        t.resume_retry_backoff = Duration::from_secs(60);
+    })
+    .await;
+    let (_, token) = user(&app, 5).await;
+    let thread = app.thread(&token).await;
+    app.message(&token, thread, "m-1", "go").await;
+    let mut seen = 0;
+    let r = run(&app, &next_boot(&app, &mut seen).await).await;
+    pause_incomplete(&app, r).await;
+
+    app.provider.with(|s| s.resume_fails = true);
+    app.message(&token, thread, "m-2", "again").await;
+    eventually("back to warm to try again later", || async {
+        let (state, failures): (String, i32) =
+            sqlx::query_as("SELECT state, resume_failures FROM threads WHERE id = $1")
+                .bind(thread)
+                .fetch_one(&app.db.pool)
+                .await
+                .unwrap();
+        state == "warm" && failures == 1
+    })
+    .await;
+    assert!(app.provider.with(|s| s.destroyed.is_empty()), "nothing destroyed");
+    assert_eq!(app.provider.total_creates(), 1, "no new machine");
+}
+
+/// C2: a repair wake (no input waiting) under a full provider never fails:
+/// it ends `warm` with its machine and is tried again after the backoff.
+#[tokio::test]
+async fn a_repair_wake_under_a_full_provider_ends_warm_and_is_retried() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| {
+        tunables(t);
+        t.capacity_backoff = Duration::from_millis(20);
+        t.capacity_backoff_max = Duration::from_millis(40);
+        t.capacity_wait = Duration::from_millis(200);
+    })
+    .await;
+    let (_, token) = user(&app, 5).await;
+    let thread = app.thread(&token).await;
+    app.message(&token, thread, "m-1", "go").await;
+    let mut seen = 0;
+    let r = run(&app, &next_boot(&app, &mut seen).await).await;
+    pause(&app, r, false).await;
+    sqlx::query("UPDATE threads SET state_since = now() - interval '2 hours' WHERE id = $1")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+
+    app.provider.with(|s| s.resume_capacity = true);
+    tick_for(&app, Duration::from_millis(700)).await;
+    let calls = app.provider.with(|s| s.resume_calls);
+    assert!(calls >= 3, "{calls} resumes tried");
+    eventually("warm between tries", || async {
+        app.state(thread).await == "warm"
+    })
+    .await;
+    assert!(!app.states(thread).await.contains(&"failed".to_owned()));
+    assert!(app.provider.with(|s| s.destroyed.is_empty()), "nothing destroyed");
+
+    app.provider.with(|s| s.resume_capacity = false);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    app.core.tick().await.unwrap();
+    let r = run(&app, &next_boot(&app, &mut seen).await).await;
+    assert_eq!(r.thread, thread);
+    pause(&app, r, true).await;
+    assert!(!row(&app, thread).await.capsule_stale);
 }
 
 #[tokio::test]
@@ -868,9 +1127,24 @@ async fn startable_and_cap(app: &TestApp, user: Uuid) -> (i64, i64) {
     .unwrap()
 }
 
+/// The stub's high-water mark of running machines, started again from what
+/// runs now.
+fn take_high_water(app: &TestApp) -> i64 {
+    app.provider.with(|s| {
+        let hw = s.high_water;
+        s.reset_high_water();
+        hw as i64
+    })
+}
+
+fn running_now(app: &TestApp) -> i64 {
+    app.provider.with(|s| (s.running.len() + s.creating) as i64)
+}
+
 /// Random interleavings of wakes, activations, pauses, failures, deletes
-/// and cap changes: a start happens only below the cap in force, and once
-/// everything has settled no thread waits beside a free slot.
+/// and cap changes: a start happens only below the cap in force, the
+/// machines the provider runs never pass it either, and once everything
+/// has settled no thread waits beside a free slot.
 #[tokio::test]
 async fn random_interleavings_keep_the_cap_and_leave_no_slot_idle() {
     let db = need_db!();
@@ -879,6 +1153,9 @@ async fn random_interleavings_keep_the_cap_and_leave_no_slot_idle() {
         let mut rng = Rng(seed);
         let (user, token) = user(&app, 2).await;
         let threads: Vec<Uuid> = futures_util::future::join_all((0..8).map(|_| app.thread(&token))).await;
+        // Machines of earlier seeds' users, settled.
+        let others = running_now(&app);
+        take_high_water(&app);
         let mut cap = 2_u32;
         let mut awake_before = awake(&app, user).await;
         // The highest cap of each of the last rounds: a wake sent in one
@@ -920,6 +1197,11 @@ async fn random_interleavings_keep_the_cap_and_leave_no_slot_idle() {
                 now <= bound,
                 "seed {seed} round {round}: {now} awake, bound {bound}, ops {ops:?}"
             );
+            let hw = take_high_water(&app) - others;
+            assert!(
+                hw <= bound,
+                "seed {seed} round {round}: {hw} machines ran at once, bound {bound}, ops {ops:?}"
+            );
             awake_before = now;
         }
         // Settled: no change for a while.
@@ -944,5 +1226,492 @@ async fn random_interleavings_keep_the_cap_and_leave_no_slot_idle() {
         // cap that round replaced.
         let bound = awake_before.max(i64::from(recent.iter().copied().max().unwrap_or(2)));
         assert!(now <= bound, "seed {seed}: {now} awake, cap {cap}, bound {bound}");
+        let hw = take_high_water(&app) - others;
+        assert!(
+            hw <= bound,
+            "seed {seed}: {hw} machines ran at once, bound {bound}"
+        );
     }
+}
+
+/// The same under the service-wide cap, with two users acting at once: the
+/// threads holding a slot and the machines the provider runs never pass
+/// it, and once settled no thread waits beside a slot it could take.
+#[tokio::test]
+async fn random_interleavings_of_two_users_keep_the_service_wide_cap() {
+    const MAX: i64 = 3;
+    let db = need_db!();
+    let app = TestApp::start_full(db, tunables, |c| c.max_sandboxes = MAX as u32, None).await;
+    for seed in [0x51ed_2701_u64, 99, 4242] {
+        let mut rng = Rng(seed);
+        let users = [user(&app, 3).await, user(&app, 2).await];
+        let mut threads = Vec::new();
+        for (_, token) in &users {
+            threads.push(futures_util::future::join_all((0..5).map(|_| app.thread(token))).await);
+        }
+        take_high_water(&app);
+        for round in 0..20_u64 {
+            let mut ops = Vec::new();
+            for _ in 0..4 {
+                let u = rng.below(2) as usize;
+                let i = rng.below(threads[u].len() as u64) as usize;
+                let op = match rng.below(11) {
+                    0..=4 => Op::Message(i),
+                    5..=7 => Op::Activate(i),
+                    8 | 9 => Op::Pause(i),
+                    _ if rng.below(2) == 0 => Op::Fail(i),
+                    _ => Op::Delete(i),
+                };
+                ops.push((u, op));
+            }
+            let n = round * 10;
+            futures_util::future::join_all(ops.iter().enumerate().map(|(k, (u, op))| {
+                let salt = seed ^ (n + k as u64) ^ ((*u as u64) << 40);
+                apply(&app, &users[*u].1, &threads[*u], *op, salt)
+            }))
+            .await;
+            let all = awake_all(&app).await;
+            assert!(
+                all <= MAX,
+                "seed {seed} round {round}: {all} hold a slot, ops {ops:?}"
+            );
+            let hw = take_high_water(&app);
+            assert!(
+                hw <= MAX,
+                "seed {seed} round {round}: {hw} machines ran at once, ops {ops:?}"
+            );
+        }
+        let settle = Instant::now();
+        let mut last = (
+            awake_all(&app).await,
+            queued(&app, users[0].0).await,
+            queued(&app, users[1].0).await,
+        );
+        loop {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let now = (
+                awake_all(&app).await,
+                queued(&app, users[0].0).await,
+                queued(&app, users[1].0).await,
+            );
+            if now == last {
+                break;
+            }
+            assert!(settle.elapsed() < WAIT, "seed {seed}: never settled");
+            last = now;
+        }
+        let all = awake_all(&app).await;
+        for (u, _) in &users {
+            let (startable, cap) = startable_and_cap(&app, *u).await;
+            let mine = awake(&app, *u).await;
+            assert!(
+                startable == 0 || mine >= cap || all >= MAX,
+                "seed {seed}: {startable} queued with {mine} of the user's and {all} in all awake"
+            );
+        }
+        // Clear the seed's threads: their machines would count against the
+        // next seed's cap.
+        for ((_, token), ts) in users.iter().zip(&threads) {
+            for t in ts {
+                let _ = app.delete(token, &format!("/v1/threads/{t}")).await;
+            }
+        }
+        eventually("the seed's threads gone", || async { awake_all(&app).await == 0 }).await;
+    }
+}
+
+/// Two users wake threads at the same moment under the service-wide cap:
+/// no more than the cap ever hold a slot or run, and the rest queue.
+#[tokio::test]
+async fn simultaneous_wakes_of_two_users_never_pass_the_service_wide_cap() {
+    let db = need_db!();
+    let app = TestApp::start_full(db, tunables, |c| c.max_sandboxes = 2, None).await;
+    let (x, x_token) = user(&app, 5).await;
+    let (y, y_token) = user(&app, 5).await;
+    let xs: Vec<Uuid> = futures_util::future::join_all((0..4).map(|_| app.thread(&x_token))).await;
+    let ys: Vec<Uuid> = futures_util::future::join_all((0..4).map(|_| app.thread(&y_token))).await;
+    // Creates stay in flight while every wake goes through the gate.
+    let gate = app.provider.create_gate.lock().await;
+    let pairs: Vec<(&str, Uuid)> = xs
+        .iter()
+        .map(|t| (x_token.as_str(), *t))
+        .chain(ys.iter().map(|t| (y_token.as_str(), *t)))
+        .collect();
+    let ids: Vec<String> = (0..pairs.len()).map(|i| format!("m-{i}")).collect();
+    let sends = pairs
+        .iter()
+        .zip(&ids)
+        .map(|((token, t), id)| app.message(token, *t, id, "go"));
+    futures_util::future::join_all(sends).await;
+    eventually("six queued", || async {
+        queued(&app, x).await.len() + queued(&app, y).await.len() == 6
+    })
+    .await;
+    assert_eq!(awake_all(&app).await, 2);
+    drop(gate);
+    eventually("two machines", || async { started(&app).len() == 2 }).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(started(&app).len(), 2);
+    assert!(high_water(&app) <= 2, "high-water mark {}", high_water(&app));
+}
+
+/// Make the thread's machines old enough for the sweep to look at.
+async fn age_machines(app: &TestApp, thread: Uuid) {
+    sqlx::query("UPDATE sandboxes SET created_at = now() - interval '2 hours' WHERE thread_id = $1")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+}
+
+/// C1: a failed thread whose machine could not be destroyed keeps its
+/// slot until the sweep destroys the machine; then the queue starts.
+#[tokio::test]
+async fn a_machine_that_cannot_be_destroyed_keeps_its_slot_until_the_sweep() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (user, token) = user(&app, 1).await;
+    let mut seen = 0;
+    let [a, b] = [app.thread(&token).await, app.thread(&token).await];
+    app.message(&token, a, "m-a", "go").await;
+    let ra = run(&app, &next_boot(&app, &mut seen).await).await;
+    app.message(&token, b, "m-b", "go").await;
+    eventually("b queued", || async { queued(&app, user).await == [b] }).await;
+
+    app.provider.with(|s| s.destroy_fails = true);
+    app.core.fail(a, &["active"], "test".to_owned()).await.unwrap();
+    drop(ra);
+    assert_eq!(app.state(a).await, "failed");
+    app.core.tick().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(started(&app).len(), 1, "the machine still runs, so B waits");
+    assert_eq!(queued(&app, user).await, [b]);
+    assert_eq!(awake(&app, user).await, 1);
+
+    app.provider.with(|s| s.destroy_fails = false);
+    age_machines(&app, a).await;
+    let report = app.core.sweep().await.unwrap();
+    assert_eq!(report.machines_destroyed, 1);
+    let rb = run(&app, &next_boot(&app, &mut seen).await).await;
+    assert_eq!(rb.thread, b);
+    assert!(high_water(&app) <= 1, "high-water mark {}", high_water(&app));
+}
+
+/// C1: while a destroy is slow, the slot stays taken; the next thread
+/// starts once the machine is gone.
+#[tokio::test]
+async fn a_slow_destroy_holds_the_slot_until_the_machine_is_gone() {
+    let db = need_db!();
+    let app = TestApp::start_full(db, tunables, |c| c.max_sandboxes = 1, None).await;
+    let (_, x_token) = user(&app, 5).await;
+    let (y, y_token) = user(&app, 5).await;
+    let mut seen = 0;
+    let a = app.thread(&x_token).await;
+    let b = app.thread(&y_token).await;
+    app.message(&x_token, a, "m-a", "go").await;
+    let ra = run(&app, &next_boot(&app, &mut seen).await).await;
+
+    let gate = app.provider.destroy_gate.lock().await;
+    let core = app.core.clone();
+    let failing = tokio::spawn(async move { core.fail(a, &["active"], "test".to_owned()).await });
+    eventually("a failed, its destroy under way", || async {
+        app.state(a).await == "failed" && app.provider.with(|s| s.destroy_calls) > 0
+    })
+    .await;
+    drop(ra);
+    // Another user's message, and the tick, while the destroy is slow.
+    app.message(&y_token, b, "m-b", "go").await;
+    eventually("b queued", || async { queued(&app, y).await == [b] }).await;
+    app.core.tick().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        started(&app).len(),
+        1,
+        "no second machine beside the one being destroyed"
+    );
+
+    drop(gate);
+    failing.await.unwrap().unwrap();
+    let rb = run(&app, &next_boot(&app, &mut seen).await).await;
+    assert_eq!(rb.thread, b);
+    assert!(high_water(&app) <= 1, "high-water mark {}", high_water(&app));
+}
+
+/// S4: under the service-wide cap, a freed slot goes to the waiting user
+/// holding the fewest slots, though another user's thread waited longer.
+#[tokio::test]
+async fn the_global_cap_starts_the_user_holding_the_fewest_slots_first() {
+    let db = need_db!();
+    let app = TestApp::start_full(db, tunables, |c| c.max_sandboxes = 3, None).await;
+    let (x, x_token) = user(&app, 5).await;
+    let (y, y_token) = user(&app, 5).await;
+    let mut seen = 0;
+    let xs: Vec<Uuid> = futures_util::future::join_all((0..3).map(|_| app.thread(&x_token))).await;
+    let ys: Vec<Uuid> = futures_util::future::join_all((0..2).map(|_| app.thread(&y_token))).await;
+    app.message(&x_token, xs[0], "m-x0", "go").await;
+    let _rx0 = run(&app, &next_boot(&app, &mut seen).await).await;
+    app.message(&x_token, xs[1], "m-x1", "go").await;
+    let _rx1 = run(&app, &next_boot(&app, &mut seen).await).await;
+    app.message(&y_token, ys[0], "m-y0", "go").await;
+    let ry0 = run(&app, &next_boot(&app, &mut seen).await).await;
+    // X's thread waits first, then Y's.
+    app.message(&x_token, xs[2], "m-x2", "go").await;
+    eventually("x2 queued", || async { queued(&app, x).await == [xs[2]] }).await;
+    app.message(&y_token, ys[1], "m-y1", "go").await;
+    eventually("y1 queued", || async { queued(&app, y).await == [ys[1]] }).await;
+
+    // Y's slot frees: Y holds none, X two; Y's thread goes first.
+    pause(&app, ry0, true).await;
+    let r = run(&app, &next_boot(&app, &mut seen).await).await;
+    assert_eq!(r.thread, ys[1]);
+    assert_eq!(queued(&app, x).await, [xs[2]]);
+}
+
+/// S4: under the service-wide cap, while another user waits, a user above
+/// their share has an idle thread paused after `fair_share_grace` instead
+/// of `idle_to_warm_secs`; a thread with an open turn is never paused.
+#[tokio::test]
+async fn a_user_above_their_share_gives_back_an_idle_slot_to_a_waiting_user() {
+    let db = need_db!();
+    let app = TestApp::start_full(
+        db,
+        |t| {
+            tunables(t);
+            t.fair_share_grace = Duration::from_millis(200);
+            t.capsule_write_timeout = Duration::from_millis(300);
+        },
+        |c| c.max_sandboxes = 2,
+        None,
+    )
+    .await;
+    let (_, x_token) = user(&app, 5).await;
+    app.intervals(&x_token, 3600, 3600).await;
+    let (y, y_token) = user(&app, 5).await;
+    let mut seen = 0;
+    let [x1, x2] = [app.thread(&x_token).await, app.thread(&x_token).await];
+    let y1 = app.thread(&y_token).await;
+    app.message(&x_token, x1, "m-x1", "go").await;
+    let _rx1 = run(&app, &next_boot(&app, &mut seen).await).await;
+    let seq = app.message(&x_token, x2, "m-x2", "go").await;
+    let mut rx2 = run(&app, &next_boot(&app, &mut seen).await).await;
+    // X2 is mid-turn.
+    rx2.d
+        .event(turn_started(1, Uuid::new_v4(), &[seq]))
+        .await
+        .unwrap();
+
+    // Nobody waits: idle X threads stay up past the grace.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    app.core.tick().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(app.state(x1).await, "active");
+
+    app.message(&y_token, y1, "m-y1", "go").await;
+    eventually("y1 queued", || async { queued(&app, y).await == [y1] }).await;
+    let notes = notice_texts(&app, y1, "provider_busy").await;
+    assert_eq!(notes.len(), 1);
+    assert!(!notes[0].contains("provider"), "the service's own cap: {notes:?}");
+    // X holds 2 of 2, share 1: its idle thread goes; the busy one stays.
+    app.core.tick().await.unwrap();
+    wait_in(&app, x1, &["warm"]).await;
+    let ry = run(&app, &next_boot(&app, &mut seen).await).await;
+    assert_eq!(ry.thread, y1);
+    assert_eq!(app.state(x2).await, "active");
+    // X now holds its share: nothing more is paused.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    app.core.tick().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(app.state(x2).await, "active");
+}
+
+/// C6: a thread queued with no request in flight (here the provider had no
+/// machine) pokes the reaper timer, which had stopped for lack of work, so
+/// the retry happens without any request.
+#[tokio::test]
+async fn a_queued_thread_restarts_a_stopped_timer() {
+    let db = need_db!();
+    let app = TestApp::start_full(
+        db,
+        |t| {
+            tunables(t);
+            t.capacity_backoff = Duration::from_millis(100);
+            t.capacity_backoff_max = Duration::from_millis(100);
+        },
+        |c| c.tick_interval = Duration::from_millis(100),
+        None,
+    )
+    .await;
+    let (user, token) = user(&app, 5).await;
+    let thread = app.thread(&token).await;
+    // Let the timer find nothing due and stop.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    app.provider.with(|s| s.capacity = true);
+    let appended = app
+        .core
+        .store
+        .append_message(user, thread, "m-1", "go", &Default::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        appended,
+        nanode_control::store::MessageOutcome::Appended { .. }
+    ));
+    app.core
+        .wake(thread, nanode_proto::common::ThreadStateReason::UserMessage)
+        .await
+        .unwrap();
+    assert_eq!(queued(&app, user).await, [thread]);
+    app.provider.with(|s| s.capacity = false);
+    // No request from here on: only the timer can start it.
+    app.provider.boot(1).await;
+}
+
+// ---- A sandbox cannot hold its machine by itself (S3) -----------------------
+
+async fn last_used_at(app: &TestApp, thread: Uuid) -> chrono::DateTime<chrono::Utc> {
+    row(app, thread).await.last_used_at
+}
+
+#[tokio::test]
+async fn a_turn_naming_no_owed_input_is_refused() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = user(&app, 5).await;
+    let thread = app.thread(&token).await;
+    let seq = app.message(&token, thread, "m-1", "go").await;
+    let mut seen = 0;
+    let mut r = run(&app, &next_boot(&app, &mut seen).await).await;
+    let turn = Uuid::new_v4();
+    r.d.event(turn_started(1, turn, &[seq])).await.unwrap();
+    r.d.event(turn_completed(2, turn)).await.unwrap();
+    // The input has had its turn: a second one for it is refused.
+    r.d.send(&turn_started(3, Uuid::new_v4(), &[seq])).await;
+    assert_eq!(r.d.closed().await, 4400);
+    assert_eq!(row(&app, thread).await.open_turn_id, None);
+}
+
+#[tokio::test]
+async fn an_empty_turn_is_taken_only_while_an_input_is_owed_and_leaves_the_idle_clock() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = user(&app, 5).await;
+    let thread = app.thread(&token).await;
+    app.message(&token, thread, "m-1", "go").await;
+    let mut seen = 0;
+    let mut r = run(&app, &next_boot(&app, &mut seen).await).await;
+    // An input the daemon has not reported taking.
+    let seq = app.message(&token, thread, "m-2", "more").await;
+    let before = last_used_at(&app, thread).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The daemon's harness started a run whose prompt it had not matched
+    // yet: taken, but its end does not move the idle clock.
+    let empty = Uuid::new_v4();
+    r.d.event(turn_started(1, empty, &[])).await.unwrap();
+    r.d.event(turn_completed(2, empty)).await.unwrap();
+    assert_eq!(last_used_at(&app, thread).await, before);
+    // A turn for the input does.
+    let turn = Uuid::new_v4();
+    r.d.event(turn_started(3, turn, &[seq])).await.unwrap();
+    r.d.event(turn_completed(4, turn)).await.unwrap();
+    assert!(last_used_at(&app, thread).await > before);
+    // Nothing owed now: an empty turn is refused.
+    r.d.send(&turn_started(5, Uuid::new_v4(), &[])).await;
+    assert_eq!(r.d.closed().await, 4400);
+}
+
+#[tokio::test]
+async fn the_daemons_input_mark_never_moves_backwards() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = user(&app, 5).await;
+    let thread = app.thread(&token).await;
+    let seq = app.message(&token, thread, "m-1", "go").await;
+    let mut seen = 0;
+    let mut r = run(&app, &next_boot(&app, &mut seen).await).await;
+    assert_eq!(row(&app, thread).await.delivered_input_seq, seq);
+    r.d.send(&DaemonToControl::Status(status(None, 0))).await;
+    r.d.send(&DaemonToControl::Status(status(None, seq + 100))).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let t = row(&app, thread).await;
+    assert_eq!(
+        t.delivered_input_seq, seq,
+        "neither backwards nor past the newest input"
+    );
+}
+
+/// Wait for `give_up` to have run on a thread whose daemon has left an
+/// input untaken, answering the pause's capsule request with `commit`.
+async fn leave_an_input_untaken(app: &TestApp, commit: bool) -> (Uuid, String, Running) {
+    let (_, token) = user(app, 5).await;
+    let thread = app.thread(&token).await;
+    let first = app.message(&token, thread, "m-1", "go").await;
+    let mut seen = 0;
+    let r = run(app, &next_boot(app, &mut seen).await).await;
+    let untaken = app.message(&token, thread, "m-2", "more").await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    app.core.tick().await.unwrap();
+    let Running {
+        thread,
+        mut d,
+        restored,
+    } = r;
+    d.write_capsule(thread, commit, first).await;
+    app.wait_state(thread, "failed").await;
+    let cancelled: Vec<(serde_json::Value, String)> = sqlx::query_as(
+        "SELECT data->'input_seqs', data->>'reason' FROM events
+         WHERE thread_id = $1 AND type = 'input.cancelled'",
+    )
+    .bind(thread)
+    .fetch_all(&app.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(cancelled, [(json!([untaken]), "no_events".to_owned())]);
+    assert_eq!(notices(app, thread, "unavailable").await, 1);
+    let t = row(app, thread).await;
+    assert_eq!(t.delivered_input_seq, t.last_input_seq, "the inputs wake nothing");
+    (thread, token, Running { thread, d, restored })
+}
+
+fn unanswered(t: &mut Tunables) {
+    tunables(t);
+    t.unanswered_input_limit = Duration::from_millis(300);
+}
+
+/// S3 and C3: a daemon that never takes an input loses its machine after
+/// `unanswered_input_limit`. With the capsule not current, the paused
+/// machine is kept, and the next message resumes it.
+#[tokio::test]
+async fn inputs_left_untaken_stop_the_thread_keeping_unsaved_work() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, unanswered).await;
+    let (thread, token, r) = leave_an_input_untaken(&app, false).await;
+    drop(r);
+    let t = row(&app, thread).await;
+    assert!(t.capsule_stale);
+    assert!(
+        app.provider.with(|s| s.destroyed.is_empty()),
+        "the machine is kept"
+    );
+    assert_eq!(app.provider.with(|s| s.paused.len()), 1);
+    assert!(app.provider.with(|s| s.running.is_empty()), "nor does it run");
+
+    app.message(&token, thread, "m-3", "again").await;
+    let mut seen = 1;
+    let r = run(&app, &next_boot(&app, &mut seen).await).await;
+    assert_eq!(r.thread, thread);
+    assert_eq!(app.provider.with(|s| s.resumed.len()), 1);
+}
+
+/// The same with a current capsule: the machine is destroyed.
+#[tokio::test]
+async fn inputs_left_untaken_stop_the_thread_and_free_its_machine() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, unanswered).await;
+    let (thread, _, r) = leave_an_input_untaken(&app, true).await;
+    drop(r);
+    eventually("the machine destroyed", || async {
+        app.provider.with(|s| s.live.is_empty())
+    })
+    .await;
+    assert!(!row(&app, thread).await.capsule_stale);
 }
