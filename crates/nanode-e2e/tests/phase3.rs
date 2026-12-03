@@ -677,3 +677,104 @@ async fn an_idle_account_runs_nothing() {
     }
     sys.stop().await;
 }
+
+// Carried from phase 1 (docs/reports/phase-1.md, Known gaps 1 and 2).
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_push_goes_through_once() {
+    let sys = system_or_skip!("an_approved_push_goes_through_once");
+    let old = sys.github.branch_head("acme", REPO_NAME, "main").expect("main");
+
+    // The agent commits on `main` in its workspace; the test reads the
+    // commit to name it in the approval the script asks for.
+    let prompt = format!(
+        "Fix the greeting on main.\n\n{}",
+        script(&[
+            "bash: sed -i 's/world/Nanode/' README.md && git commit -qam 'Fix the greeting'",
+            "say: Committed on main.",
+        ])
+    );
+    let thread = run_turn(&sys, &prompt).await;
+    let workspace = sys.workspace(thread).await;
+    let new = nanode_e2e::git::git(&repo_dir(&workspace), &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+    assert_ne!(new, old);
+
+    // The agent asks; the client approves; the push goes through.
+    let details = serde_json::json!({
+        "kind": "push_default_branch",
+        "summary": "Push the greeting fix to main",
+        "details": { "repo": REPO, "ref": "refs/heads/main", "old_sha": old, "new_sha": new },
+    });
+    let ask = format!(
+        "Push it.\n\n{}",
+        script(&[
+            &format!("tool: request_approval {details}"),
+            "bash: git push origin HEAD:main",
+            "say: Pushed.",
+        ])
+    );
+    let seq = send(&sys, thread, &ask).await;
+    let requested = sys
+        .wait_stored_event(thread, TURN_LIMIT, "approval.requested", |e| {
+            e.event_type == "approval.requested" && e.seq > seq
+        })
+        .await;
+    let approval = requested.data["approval_id"]
+        .as_str()
+        .expect("approval_id")
+        .to_owned();
+    let out = sys
+        .run_nanode(
+            &sys.device,
+            &["approve", &thread.to_string(), &approval],
+            TURN_LIMIT,
+        )
+        .await;
+    assert_eq!(out.code(), 0, "nanode approve: {}", out.stderr);
+    let turn = turn_of(&sys, thread, seq).await;
+    let outputs = tool_outputs(&turn);
+    assert!(
+        outputs
+            .iter()
+            .any(|o| o.starts_with("request_approval ok") && o.contains("Approved.")),
+        "{outputs:?}"
+    );
+    assert!(outputs.iter().any(|o| o.starts_with("bash ok")), "{outputs:?}");
+    assert_eq!(
+        sys.github.branch_head("acme", REPO_NAME, "main").as_deref(),
+        Some(new.as_str()),
+        "the approved push went through"
+    );
+
+    // The remote branch is put back; the identical push again, through the
+    // daemon's checks and past them, is refused: the approval was used.
+    sys.github
+        .create_branch("acme", REPO_NAME, "main", &old)
+        .expect("moving main back");
+    let again = format!(
+        "Push it again.\n\n{}",
+        script(&[
+            "bash: git push origin HEAD:main",
+            "bash: git push --no-verify origin HEAD:main",
+            "say: Refused.",
+        ])
+    );
+    let seq = send(&sys, thread, &again).await;
+    let turn = turn_of(&sys, thread, seq).await;
+    let outputs = tool_outputs(&turn);
+    assert_eq!(outputs.len(), 2, "{outputs:?}");
+    for output in &outputs {
+        assert!(
+            output.starts_with("bash error") && output.contains("approval_required"),
+            "{outputs:?}"
+        );
+    }
+    assert_eq!(
+        sys.github.branch_head("acme", REPO_NAME, "main").as_deref(),
+        Some(old.as_str()),
+        "main is unchanged"
+    );
+    sys.stop().await;
+}
