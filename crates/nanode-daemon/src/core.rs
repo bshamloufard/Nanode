@@ -637,6 +637,9 @@ impl Core {
         if let Some(abort) = &welcome.abort {
             self.on_abort(abort);
         }
+        // The control plane offers a restore on every welcome until it has
+        // its `restore.done`. One this daemon is running is ignored; the
+        // result of one it finished is sent again (below).
         let asks_restore = welcome.restore.is_some();
         if let Some(restore) = welcome.restore {
             let n = restore.manifest.n.unwrap_or(0);

@@ -293,6 +293,10 @@ struct Store {
     fail_puts: bool,
     /// Each PUT is answered this late.
     put_delay: Duration,
+    /// GETs served.
+    gets: usize,
+    /// Each GET is answered this late.
+    get_delay: Duration,
 }
 
 struct Inner {
@@ -471,6 +475,16 @@ impl Cp {
     /// Each blob upload is answered this late.
     pub fn set_put_delay(&self, delay: Duration) {
         lock(&self.inner).store.put_delay = delay;
+    }
+
+    /// Each blob download is answered this late.
+    pub fn set_get_delay(&self, delay: Duration) {
+        lock(&self.inner).store.get_delay = delay;
+    }
+
+    /// Blob downloads served.
+    pub fn gets(&self) -> usize {
+        lock(&self.inner).store.gets
     }
 
     /// The committed manifests, each with its `n`.
@@ -1035,7 +1049,11 @@ async fn blob_put(State(cp): State<Cp>, UrlPath(key): UrlPath<String>, body: Byt
 
 /// A signed GET URL.
 async fn blob_get(State(cp): State<Cp>, UrlPath(key): UrlPath<String>) -> Response {
-    match lock(&cp.inner).store.blobs.get(&key) {
+    let delay = lock(&cp.inner).store.get_delay;
+    tokio::time::sleep(delay).await;
+    let mut inner = lock(&cp.inner);
+    inner.store.gets += 1;
+    match inner.store.blobs.get(&key) {
         Some(bytes) => (StatusCode::OK, bytes.clone()).into_response(),
         None => (StatusCode::NOT_FOUND, "no such blob").into_response(),
     }

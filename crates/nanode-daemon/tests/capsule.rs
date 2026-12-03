@@ -285,6 +285,70 @@ async fn a_capsule_restores_at_another_path_and_pi_resumes_the_conversation() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_restore_offered_again_runs_once_and_its_result_is_sent_again() {
+    let pi = pi_or_skip!("a_restore_offered_again_runs_once_and_its_result_is_sent_again");
+    let s = Setup::start(pi.clone(), false, &[ROOT_AGENT]).await;
+    std::fs::write(s.sb.workspace.join("a.txt"), "one\n").expect("write");
+    let n = written(&s.cp, s.cp.capsule_write()).await.capsule_n;
+    let blobs = s.cp.manifests()[0].blob_refs().len();
+    let mut daemon = s.daemon;
+    daemon.kill().await;
+
+    // Each download is slow, so the restore is still running when the
+    // connection drops.
+    s.cp.set_get_delay(Duration::from_millis(700));
+    let (sb2, _daemon2) = restored_sandbox(&s.cp, pi, n, &[ROOT_AGENT]);
+    s.cp.wait("the first download", |cp| (cp.gets() > 0).then_some(()))
+        .await;
+    let conn = s.cp.connections();
+    // The control plane offers the restore on every welcome until it is
+    // acknowledged: the daemon, still restoring, ignores this one.
+    s.cp.set_next_welcome(NextWelcome {
+        restore: Some(s.cp.restore_of(n)),
+        ..NextWelcome::default()
+    });
+    s.cp.close(1011);
+    s.cp.wait("a reconnect", |cp| (cp.connections() > conn).then_some(()))
+        .await;
+    // Away while the restore ends: its result cannot be sent.
+    s.cp.set_refuse(true);
+    s.cp.close(1011);
+    let state = sb2.home.join("state.json");
+    s.cp.wait("the restore to end", |_| {
+        std::fs::read_to_string(&state)
+            .is_ok_and(|t| t.contains("restored_n"))
+            .then_some(())
+    })
+    .await;
+    assert!(s.cp.restore_dones().is_empty(), "nothing could be sent");
+
+    // The next welcome offers it again: the stored result is sent.
+    s.cp.set_next_welcome(NextWelcome {
+        restore: Some(s.cp.restore_of(n)),
+        ..NextWelcome::default()
+    });
+    s.cp.set_refuse(false);
+    let done =
+        s.cp.wait("restore.done", |cp| cp.restore_dones().first().cloned())
+            .await;
+    assert!(done.ok, "{:?}", done.error);
+    assert_eq!(done.capsule_n, n);
+    let starts: Vec<StartKind> = s.cp.hellos()[1..].iter().map(|h| h.start.clone()).collect();
+    assert_eq!(starts, [StartKind::Fresh, StartKind::Resumed, StartKind::Resumed]);
+    assert_eq!(
+        s.cp.gets(),
+        blobs,
+        "every blob was downloaded once: one restore ran"
+    );
+    assert_eq!(
+        std::fs::read_to_string(sb2.workspace.join("a.txt")).expect("restored"),
+        "one\n"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(s.cp.restore_dones().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_write_in_progress_survives_a_new_turn() {
     let pi = pi_or_skip!("a_write_in_progress_survives_a_new_turn");
     let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
