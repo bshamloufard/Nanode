@@ -274,7 +274,10 @@ fn check(rel: &str, json: &Value) -> Result<(), String> {
             }
             let provider_types = [400, 401, 402, 403, 500].map(ModelProxyError::provider_error_type);
             if !provider_types.contains(&body.error.error_type.as_str()) {
-                return Err(format!("unexpected provider error type `{}`", body.error.error_type));
+                return Err(format!(
+                    "unexpected provider error type `{}`",
+                    body.error.error_type
+                ));
             }
             Ok(())
         }

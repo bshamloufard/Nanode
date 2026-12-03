@@ -11,8 +11,8 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::capsule::{BlobRef, Manifest, Sha256Hex};
-use crate::codes::ErrorCode;
 use crate::client::{DiffResult, FilesResult};
+use crate::codes::ErrorCode;
 use crate::common::{
     AbortReason, ApprovalDecision, ApprovalKind, ArtifactKind, ControlHolder, DeltaKind, DesktopInfo,
     ErrorInfo, MessageMode, RepoRef, TerminalInfo,
