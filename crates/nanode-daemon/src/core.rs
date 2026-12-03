@@ -97,6 +97,12 @@ enum Internal {
     },
     /// The desktop started, stopped or changed hands.
     Desktop(DesktopState),
+    /// The desktop and the screen tools of a pause or a repair have
+    /// stopped: its `capsule.write` (connection, request id) may be asked.
+    ScreenStopped {
+        request: (u64, u64),
+        repair: bool,
+    },
 }
 
 /// A restore's result, with what of its manifest the core takes over.
@@ -773,27 +779,32 @@ impl Core {
             }
             ControlCall::CapsuleWrite(w) => {
                 tracing::info!(reason = ?w.reason, "capsule.write");
+                let repair = w.reason == CapsuleWriteReason::Repair;
                 if matches!(w.reason, CapsuleWriteReason::Pause | CapsuleWriteReason::Repair) {
-                    // The machine pauses after this capsule: nothing of the
-                    // desktop may be left running in it.
+                    // The machine may be frozen the moment this is answered,
+                    // and the desktop runs outside its process group: the
+                    // write is asked only once nothing of the desktop runs
+                    // and its stop is reported.
                     // The browser and a recording end first, briefly, so
                     // that neither is left half-stopped by the kill.
                     let tools = self.tools.clone();
                     let desktop = self.desktop.clone();
+                    let internal = self.internal_tx.clone();
+                    let request = (self.conn_gen, req.id);
                     tokio::spawn(async move {
                         let _ = tokio::time::timeout(Duration::from_secs(2), tools.stop()).await;
                         desktop.kill_now();
                         desktop.stop("pause").await;
+                        let _ = internal.send(Internal::ScreenStopped { request, repair });
                     });
-                }
-                if self.restore_failed || self.shutdown_requested {
-                    Response::failure(
-                        req.id,
-                        ErrorInfo::new(codes::INTERNAL, "no capsule can be written now"),
-                    )
-                } else {
-                    self.ask_write(Some(req.id), w.reason == CapsuleWriteReason::Repair);
                     return;
+                }
+                match self.refuse_write(req.id) {
+                    Some(res) => res,
+                    None => {
+                        self.ask_write(Some(req.id), repair);
+                        return;
+                    }
                 }
             }
             ControlCall::DesktopStart(_) | ControlCall::DesktopStop(_) | ControlCall::DesktopControl(_) => {
@@ -2251,6 +2262,20 @@ impl Core {
                 // `status` follows from the run loop, which sees the change.
                 self.emit(None, EventData::DesktopState(state));
             }
+            Internal::ScreenStopped {
+                request: (conn, id),
+                repair,
+            } => {
+                // The desktop's stop came through this same channel first,
+                // so its event is already out.
+                if conn != self.conn_gen {
+                    return;
+                }
+                match self.refuse_write(id) {
+                    Some(res) => self.send(DaemonToControl::Res(res)),
+                    None => self.ask_write(Some(id), repair),
+                }
+            }
         }
     }
 
@@ -2300,6 +2325,17 @@ impl Core {
 
     /// Asks for a capsule write; `request` is a `capsule.write` to answer
     /// when it ends, `repair` one that must not be skipped.
+    /// The answer to `capsule.write` request `id` when no capsule can be
+    /// written now.
+    fn refuse_write(&self, id: u64) -> Option<Response> {
+        (self.restore_failed || self.shutdown_requested).then(|| {
+            Response::failure(
+                id,
+                ErrorInfo::new(codes::INTERNAL, "no capsule can be written now"),
+            )
+        })
+    }
+
     fn ask_write(&mut self, request: Option<u64>, repair: bool) {
         self.capsules.ask(request.map(|id| (self.conn_gen, id)), repair);
         self.maybe_write();
