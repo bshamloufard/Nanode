@@ -25,6 +25,7 @@ mod secrets;
 mod settings;
 mod socket;
 mod state;
+mod term;
 mod tools;
 mod users;
 mod workspace;
@@ -85,6 +86,10 @@ struct Args {
     test_outbox_max_events: Option<usize>,
     #[arg(long, hide = true)]
     test_offline_abort_ms: Option<u64>,
+    #[arg(long, hide = true)]
+    test_status_ms: Option<u64>,
+    #[arg(long, hide = true)]
+    test_term_busy_ms: Option<u64>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -182,6 +187,12 @@ fn main() -> ExitCode {
             offline_abort_ms: args
                 .test_offline_abort_ms
                 .or_else(|| number_setting("NANODE_TEST_OFFLINE_ABORT_MS")),
+            status_ms: args
+                .test_status_ms
+                .or_else(|| number_setting("NANODE_TEST_STATUS_MS")),
+            term_busy_ms: args
+                .test_term_busy_ms
+                .or_else(|| number_setting("NANODE_TEST_TERM_BUSY_MS")),
         },
     };
     init_tracing();
@@ -265,7 +276,7 @@ fn run(boot_file: PathBuf, settings: Settings) -> anyhow::Result<()> {
         tracing::info!(%forwarder, "forwarder listening");
 
         let boot_id = Uuid::new_v4();
-        let (core_tx, core_task) = core::start(
+        let (core_tx, core_task, terminals) = core::start(
             settings,
             users,
             firewall_problem,
@@ -281,6 +292,7 @@ fn run(boot_file: PathBuf, settings: Settings) -> anyhow::Result<()> {
             conn::Timing::default(),
             stop_rx,
             core_tx.clone(),
+            terminals,
         )
         .await;
         let exit = daemon.run().await;
@@ -338,6 +350,12 @@ fn scrub_environment(boot_file: &Path, settings: &Settings) -> Option<String> {
     }
     if let Some(ms) = settings.test.offline_abort_ms {
         command.arg("--test-offline-abort-ms").arg(ms.to_string());
+    }
+    if let Some(ms) = settings.test.status_ms {
+        command.arg("--test-status-ms").arg(ms.to_string());
+    }
+    if let Some(ms) = settings.test.term_busy_ms {
+        command.arg("--test-term-busy-ms").arg(ms.to_string());
     }
     let error = command.env_clear().envs(kept).exec();
     Some(error.to_string())

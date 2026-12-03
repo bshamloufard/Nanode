@@ -448,8 +448,8 @@ daemon and outlives every attach.
   most 8 of them (`terminal_limit`). An id is not used twice in a
   machine's life.
 - **Attaches.** Every `term.open` answers a new `number`, never reused on
-  a connection. The `res` is sent before any output frame for its
-  number. Output goes out as one binary frame per read to every
+  a connection; one that is refused uses no number. The `res` is sent
+  before any output frame for its number. Output goes out as one binary frame per read to every
   attached number; an input frame is written to the terminal of its
   number. A frame for a number that is not attached is dropped. All
   attaches end when the connection does; the terminals stay.
@@ -459,10 +459,17 @@ daemon and outlives every attach.
   except to an attach.
 - **Size.** `term.resize` sets the terminal's size; the last attach to
   resize wins. `cols` is 2 to 500 and `rows` 1 to 200.
+- **Processes.** Every process of a terminal carries
+  `NANODE_TERMINAL=<a value of this machine>-<terminal id>` in its
+  environment. The daemon ends a terminal by ending its session, every
+  process carrying its mark and everything below them, so a program that
+  left the shell's session (`setsid`, `nohup`) goes too. A new daemon
+  ends what the last one's terminals left.
 - **End.** A terminal ends when its shell exits or at `shutdown`. The
   daemon appends `terminal.closed`, with the exit code when the shell
   exited by itself, and stops sending for its numbers. `terminal.opened`
-  is appended when a terminal is made. `status.terminals` lists the
+  is appended when a terminal is made. Neither event belongs to a turn
+  (no `turn_id`). `status.terminals` lists the
   terminals that exist.
 - **Activity.** Output sent to at least one attach, and input from one,
   move `last_activity_at`. A terminal nobody is attached to does not, and

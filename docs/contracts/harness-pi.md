@@ -257,7 +257,10 @@ than one line:
 ```
 
 Closing the connection before the last line aborts the command. `output`
-holds at most the last 64 KiB. Rules the daemon keeps:
+holds at most the last 64 KiB, with terminal escape sequences taken out
+and line ends as `\n`. `state_lost: true` is added to the result when the
+shell had to be ended (below); it is absent otherwise. Rules the daemon
+keeps:
 
 - It knows where a command's output starts and ends and its exit status
   from marks the shell itself emits around each command, carrying a random
@@ -267,7 +270,16 @@ holds at most the last 64 KiB. Rules the daemon keeps:
 - One command at a time. A second `bash.run` waits for the first.
 - If the terminal is busy with something the agent did not start (the
   user is running a program in it), the command waits up to 10 seconds
-  for the prompt and then fails, saying the user is using the terminal.
+  for the prompt and then fails with the error `terminal_busy`, saying
+  the user is using the terminal. A line the user had half typed is
+  moved to the shell's history when the agent's command arrives.
+- The agent's terminal sets `PAGER=cat`, `GIT_PAGER=cat` and
+  `GIT_TERMINAL_PROMPT=0`. A command's standard input is the terminal: one
+  that asks for input waits for the user to type it, or for the timeout.
+- The marks hang on the shell's prompt settings. If the user replaces
+  `PROMPT_COMMAND` or `PS1` outright the daemon puts its part back at the
+  next prompt; a command sent in between still ends, by its timeout at
+  the latest.
 - On a timeout or an abort the daemon interrupts the command (as Ctrl-C
   would), and after 2 seconds kills what is left of it. If the shell does
   not come back to its prompt, the terminal is ended and the next command
