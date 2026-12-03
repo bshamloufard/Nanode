@@ -398,9 +398,12 @@ async fn patch_settings(
     {
         return Err(ApiError::new(ErrorCode::UnknownModel, "No such model."));
     }
-    let mut settings = settings_of(&core, user).await?;
+    let row = core.store.settings(user).await?.ok_or_else(ApiError::internal)?;
+    let mut settings = row.to_api(&core.config.anthropic.default_model);
     patch.apply(&mut settings);
-    let row = core.store.put_settings(user, &settings).await?;
+    // A user who never chose a model keeps following the server default.
+    let model = patch.default_model.as_deref().or(row.default_model.as_deref());
+    let row = core.store.put_settings(user, &settings, model).await?;
     Ok(Json(row.to_api(&core.config.anthropic.default_model)))
 }
 

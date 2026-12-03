@@ -267,6 +267,46 @@ async fn marking_a_deleting_thread_read_answers_thread_deleting() {
 }
 
 #[tokio::test]
+async fn a_settings_patch_keeps_following_the_server_default_model() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (user, token) = app.user();
+    let r = app
+        .http
+        .patch(app.url("/v1/me/settings"))
+        .bearer_auth(&token)
+        .json(&json!({ "max_turn_secs": 600 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT default_model FROM user_settings WHERE user_id = $1")
+            .bind(user)
+            .fetch_one(&app.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, None, "a patch that names no model stores none");
+    let model = app.core.config.anthropic.allowed_models[0].clone();
+    let r = app
+        .http
+        .patch(app.url("/v1/me/settings"))
+        .bearer_auth(&token)
+        .json(&json!({ "default_model": model }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT default_model FROM user_settings WHERE user_id = $1")
+            .bind(user)
+            .fetch_one(&app.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, Some(model));
+}
+
+#[tokio::test]
 async fn messages_are_idempotent_by_client_msg_id() {
     let db = need_db!();
     let app = TestApp::start(db).await;
