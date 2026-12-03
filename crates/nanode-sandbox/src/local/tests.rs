@@ -720,6 +720,41 @@ async fn the_run_log_records_when_machines_start_and_stop() {
     assert_eq!(fx.provider.list(&BTreeMap::new()).await.expect("list"), []);
 }
 
+/// A daemon that does nothing but start programs, as fast as it can.
+const SPAWNER: &str = r#"#!/bin/sh
+mkdir -p "$NANODE_HOME/run"
+exec flock -n "$NANODE_HOME/run/nanoded.lock" sh -c 'while :; do /bin/true; done'
+"#;
+
+/// A shell that has just made a child with `vfork` cannot be stopped until
+/// the child starts its program. One stop signal that reaches the child
+/// first leaves the shell waiting for ever, and the group never all
+/// stopped. `pause` must still succeed, and quickly.
+#[tokio::test(flavor = "multi_thread")]
+async fn pause_stops_a_machine_that_is_starting_programs() {
+    let fx = Fixture::new();
+    std::fs::write(&fx.provider.config.daemon_bin, SPAWNER).expect("write the spawner");
+    let sb = fx.create().await;
+    fx.provider
+        .start_daemon(&sb, &boot())
+        .await
+        .expect("start_daemon");
+    for round in 0..60 {
+        let began = Instant::now();
+        fx.provider
+            .pause(&sb)
+            .await
+            .unwrap_or_else(|e| panic!("pause {round}: {e:?}"));
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "pause {round} took {:?}",
+            began.elapsed()
+        );
+        fx.provider.resume(&sb, &boot()).await.expect("resume");
+    }
+    fx.provider.destroy(&sb).await.expect("destroy");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_creates_and_pauses_keep_the_run_log_whole() {
     let fx = Fixture::new();
