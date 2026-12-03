@@ -538,3 +538,41 @@ async fn the_tail_of_a_log_is_kept() {
     let log = response(vec![b"ab"]);
     assert_eq!(read_tail(log, 100, 5).await.unwrap(), b"ab");
 }
+
+/// Review finding S11: GitHub's answers while linking are read up to
+/// 1 MiB each; a longer one fails the linking.
+#[tokio::test]
+async fn linking_reads_githubs_answers_with_a_size_cap() {
+    async fn run(pad: usize) -> Result<crate::store::FoundLink, oauth::ReadError> {
+        let user = json!({ "login": "octo", "id": 7, "pad": "a".repeat(pad) }).to_string();
+        let router = Router::new()
+            .route(
+                "/login/oauth/access_token",
+                post(|| async { axum::Json(json!({ "access_token": "tok-1" })) }),
+            )
+            .route("/user", get(move || async move { user }))
+            .route(
+                "/user/installations",
+                get(|| async { axum::Json(json!({ "installations": [] })) }),
+            );
+        let addr = serve(router).await;
+        let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+        let http = client();
+        let app = oauth::OAuthApp {
+            http: &http,
+            web: &base,
+            api: &base,
+            api_version: API_VERSION,
+            client_id: "client-1",
+            client_secret: "client-secret-1",
+            redirect_uri: "http://127.0.0.1:1/v1/github/callback",
+        };
+        oauth::read_link(&app, "code-1").await
+    }
+    let found = run(1000).await.unwrap();
+    assert_eq!((found.github_login.as_str(), found.github_user_id), ("octo", 7));
+    assert_eq!(
+        run(oauth::MAX_ANSWER).await.unwrap_err(),
+        oauth::ReadError::Failed
+    );
+}

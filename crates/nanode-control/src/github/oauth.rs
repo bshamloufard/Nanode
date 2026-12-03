@@ -34,6 +34,9 @@ pub const MAX_INSTALLATIONS: usize = 100;
 pub const MAX_REPOS: usize = 5000;
 /// How long the whole reading may take.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest answer read from GitHub; a longer one fails the reading. A
+/// page of 100 repositories with their permissions is far smaller.
+pub const MAX_ANSWER: usize = 1024 * 1024;
 const PER_PAGE: usize = 100;
 
 /// Why nothing was read.
@@ -119,7 +122,7 @@ async fn exchange(app: &OAuthApp<'_>, code: &str) -> Result<UserToken, ReadError
         access_token: Option<String>,
         error: Option<String>,
     }
-    let answer: Answer = resp.json().await.map_err(|_| ReadError::Failed)?;
+    let answer: Answer = read_json(resp).await?;
     match (answer.access_token, answer.error) {
         (Some(token), None) if !token.is_empty() => Ok(UserToken(token)),
         (_, error) => {
@@ -167,10 +170,25 @@ async fn get<T: for<'de> Deserialize<'de>>(
         );
         return Err(ReadError::Failed);
     }
-    resp.json().await.map_err(|_| {
-        tracing::warn!("github linking: unexpected answer shape");
-        ReadError::Failed
+    read_json(resp).await.inspect_err(|_| {
+        tracing::warn!("github linking: unexpected answer shape or size");
     })
+}
+
+/// An answer's body as JSON, read up to [`MAX_ANSWER`] bytes: a longer
+/// body, or one that is not `T`, fails.
+async fn read_json<T: for<'de> Deserialize<'de>>(resp: reqwest::Response) -> Result<T, ReadError> {
+    use futures_util::StreamExt as _;
+    let mut body = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| ReadError::Failed)?;
+        if body.len() + chunk.len() > MAX_ANSWER {
+            return Err(ReadError::Failed);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|_| ReadError::Failed)
 }
 
 async fn read_as_user(app: &OAuthApp<'_>, token: &UserToken) -> Result<FoundLink, ReadError> {
