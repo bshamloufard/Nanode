@@ -9,47 +9,89 @@ the migrations are the fact.
 
 ## Tables
 
-Every table has `user_id` and row-level security that lets a signed-in user
-**read** only their own rows. The control plane connects with a role that
-bypasses row-level security and is the only writer, with one exception:
-`user_settings` rows may be updated by their owner.
+Row-level security is on for every table. A signed-in user may **read** their
+own rows (`user_id` = their `sub`) of `threads`, `events`, `artifacts`,
+`approvals`, `usage_ledger`, `user_settings` and `devices`, each of which has
+a `user_id` column. Every other table is closed to clients: no policy, no
+grant to `anon` or `authenticated`. Clients write nothing directly; settings,
+devices and everything else change through the control plane's API, which
+validates them. The control plane connects with a role that bypasses
+row-level security and is the only writer.
 
 | Table | One row per | Key columns |
 |---|---|---|
-| `user_settings` | user | `idle_to_warm_secs` (600), `warm_to_cold_secs` (259200), `max_active_threads` (5), `thread_budget_usd_micros`, `monthly_budget_usd_micros`, `default_model`, `notify` |
-| `threads` | thread | `id`, `user_id`, `title`, `repo` (json), `model`, `state`, `state_since`, `state_deadline`, `queued_at`, `last_seq`, `delivered_input_seq`, `last_activity_at`, `sandbox_id`, `capsule_n`, `archived_at`, usage totals |
-| `events` | durable event | `(thread_id, seq)` primary key, `ts`, `type`, `turn_id`, `data` (json), `boot_id`, `boot_n`; unique `(thread_id, boot_id, boot_n)` when `boot_id` is set |
+| `user_settings` | user | `user_id`, `idle_to_warm_secs` (600), `warm_to_cold_secs` (259200), `max_active_threads` (5), `max_turn_secs` (7200), `thread_budget_usd_micros` (0), `monthly_budget_usd_micros` (0), `default_model`, `notify` |
+| `threads` | thread | `id` (chosen by the client), `user_id`, `title`, `repo` (json), `model`, `state`, `state_since`, `state_deadline`, `rev`, `generation`, `waiting_for_slot_at`, `capsule_stale`, `last_seq`, `last_read_seq`, `delivered_input_seq`, `last_activity_at`, `last_used_at`, `open_turn_id`, `turn_started_at`, `last_daemon_output_at`, `pending_abort`, `daemon_boot_id`, `acked_event_n`, `sandbox_id`, `capsule_n`, `archived_at`, `created_at`, usage totals (the `Usage` fields of client-protocol.md) |
+| `events` | durable event | `(thread_id, seq)` primary key, `user_id`, `ts`, `type`, `turn_id`, `data` (json), `boot_id`, `boot_n`; unique `(thread_id, boot_id, boot_n)` when `boot_id` is set |
 | `client_messages` | accepted client message | `(user_id, client_msg_id)` primary key, `thread_id`, `seq`. Makes resends idempotent. |
-| `sandboxes` | sandbox ever created | `id`, `thread_id`, `provider`, `provider_ref`, `generation`, `state`, `size`, `created_at`, `paused_at`, `destroyed_at`, `last_seen_at`, `boot_jti`, `boot_used_at` |
+| `daemon_requests` | daemon request answered | `(thread_id, key)` primary key, `method`, `result` (json), `created_at`. Makes daemon requests idempotent; rows older than 24 hours are deleted by the sweep. |
+| `sandboxes` | sandbox ever created | `id`, `thread_id`, `generation`, `key` (unique), `provider`, `provider_ref` (empty until `create` returns), `state`, `size`, `created_at`, `paused_at`, `destroyed_at`, `last_seen_at`, `boot_jti`, `boot_used_at`, `session_jti` |
 | `capsules` | committed capsule | `(thread_id, n)` primary key, `manifest` (json), `at_seq`, `bytes`, `created_at` |
-| `artifacts` | artifact | `id`, `thread_id`, `kind`, `title`, `mime`, `bytes`, `storage_key`, `url`, `seq`, `expires_at` |
-| `approvals` | approval request | `id`, `thread_id`, `kind`, `summary`, `details`, `status`, `requested_seq`, `resolved_at` |
-| `usage_ledger` | metered amount | `id`, `thread_id`, `kind` (`model`, `sandbox`, `storage`), `quantity` fields, `cost_usd_micros`, `ts`, `meta` |
-| `devices` | push device | `(user_id, apns_token)`, `environment`, `bundle_id`, `updated_at`, `disabled_at` |
+| `capsule_blobs` | stored capsule blob | `(thread_id, sha256)` primary key, `bytes` (as storage reports it; empty until the first commit that uses it), `created_at`, `verified_at`, `unreferenced_since` |
+| `artifacts` | artifact | `id`, `thread_id`, `user_id`, `kind`, `title`, `mime`, `bytes`, `storage_key`, `url`, `seq`, `expires_at` |
+| `approvals` | approval request | `id`, `thread_id`, `user_id`, `turn_id`, `item_id`, `kind`, `summary`, `details`, `decision` (empty while pending), `resolved_by`, `requested_seq`, `expires_at`, `resolved_at` |
+| `usage_ledger` | metered amount | `id`, `user_id`, `thread_id` (cleared when the thread is deleted), `turn_id`, `kind` (`model`, `sandbox`, `storage`), quantity fields, `cost_usd_micros`, `ts`, `meta` |
+| `devices` | client device | `(user_id, device_id)` primary key, `apns_token` (unique across all rows, empty when none), `environment`, `bundle_id`, `updated_at`, `disabled_at` |
 | `user_secrets` | user secret | `(user_id, name)`, `ciphertext`, `nonce`, `key_version` |
 | `github_installations` | GitHub App installation | `installation_id`, `user_id`, `account_login` |
 | `thread_watches` | branch a thread cares about | `thread_id`, `repo_full_name`, `branch`, `pr_number`, `head_sha` |
 | `webhook_deliveries` | webhook received | `(source, delivery_id)` primary key, `received_at`. Makes webhooks idempotent. |
 
+Notes on `threads`:
+
+- `rev` is bumped by every update that changes a field of the client's
+  `Thread`, in the same statement.
+- `last_activity_at` moves only when an input is appended or the daemon
+  appends an event. `last_used_at` is the idle clock: it also moves on
+  terminal traffic (at most once a minute) and on live-view requests.
+- `open_turn_id` and `turn_started_at` are set by `turn.started` and
+  cleared by `turn.completed`. `last_daemon_output_at` moves on every event
+  or delta the daemon sends for the open turn. Together they drive the turn
+  limits.
+- `pending_abort` holds the reason of an abort that could not be sent
+  because the daemon was not connected; it goes out in the next `welcome`.
+- `daemon_boot_id` and `acked_event_n` are the last daemon boot seen and the
+  highest `n` taken from it.
+- `delivered_input_seq` mirrors the daemon's input mark (from `status`,
+  `restore.done` and each committed manifest). It is used only to decide
+  whether the thread has inputs waiting.
+- `capsule_stale` is set when a pause went ahead without a fresh capsule,
+  and cleared by the next committed capsule.
+
+Notes on `capsule_blobs`: `capsule.begin` answers from this table, inserting
+a row for each blob it hands an upload URL for, and setting
+`unreferenced_since` to now on every row it names that no retained manifest
+refers to, so a blob about to be reused is not swept under a write in
+progress. `capsule.commit` fills `bytes` from storage and clears
+`unreferenced_since` for every blob the new manifest refers to, and sets it
+for blobs only the dropped manifest referred to. `verified_at` is set when
+archiving has checked the blob's SHA-256.
+
 ### Appending an event
 
 One transaction:
 
-1. `UPDATE threads SET last_seq = last_seq + 1, last_activity_at = now() WHERE id = $1 RETURNING last_seq`.
-   The row lock is what makes `seq` gapless and ordered.
-2. `INSERT INTO events (thread_id, seq, …)`. For a daemon event the unique
-   key `(thread_id, boot_id, boot_n)` rejects a resend; the transaction then
-   rolls back and the earlier `seq` is returned.
+1. `UPDATE threads SET last_seq = last_seq + 1, rev = rev + 1, …
+   WHERE id = $1 RETURNING last_seq`. The row lock is what makes `seq`
+   gapless and ordered. The same statement moves `last_activity_at` for an
+   input or a daemon event, and for a daemon event requires
+   `daemon_boot_id = $boot AND acked_event_n = $n - 1` and sets
+   `acked_event_n = $n`; zero rows updated means a resend, and the earlier
+   result is returned.
+2. `INSERT INTO events (thread_id, seq, …)`, with a daemon `ts` later than
+   the transaction's time replaced by that time.
+
+A daemon event for a turn already closed only advances `acked_event_n`.
 
 Fan-out to sockets happens after commit, in `seq` order, from a per-thread
-queue in the control plane.
+in-memory queue in the control plane (one control-plane instance; see the
+contracts README).
 
 ### Inputs
 
 Inputs are not a table. An input is a `message.user` or `trigger.received`
-event; `threads.delivered_input_seq` is the highest input the daemon has
-acknowledged. Pending inputs are the input events above that mark, and they
-are what "queued while a thread wakes" means.
+event. A thread **has pending inputs** when an input event has a `seq` above
+`delivered_input_seq`; they are what "queued while a thread wakes" means.
 
 ## Thread lifecycle
 
@@ -57,26 +99,29 @@ are what "queued while a thread wakes" means.
             message, trigger, terminal             daemon connected, restore done
    cold ───────────────────────────────▶ waking ───────────────────────────────▶ active
      ▲                                     ▲                                        │
-     │ capsule confirmed,                  │ message, trigger, terminal            │ idle for idle_to_warm_secs,
+     │ capsule verified,                   │ message, trigger, terminal            │ idle for idle_to_warm_secs,
      │ sandbox destroyed                   │                                        │ no turn open
      │                                     │                                        ▼
  archiving ◀──────────────────────────── warm ◀──────────────────────────────── pausing
-              warm for warm_to_cold_secs          capsule written, sandbox paused
+              warm for warm_to_cold_secs          capsule written (or capsule_stale), sandbox paused
+
+   any state ── DELETE ──▶ deleting ──▶ (rows gone)        a transition failing too often ──▶ failed
 ```
 
 | State | Sandbox | Meaning |
 |---|---|---|
 | `cold` | none | Only the capsule exists. A new thread starts here with no capsule. |
-| `waking` | being created or resumed | Inputs queue. |
+| `waking` | being created or resumed | Inputs wait. |
 | `active` | running, daemon connected | Compute is being paid for. |
-| `pausing` | running | Final capsule is being written, then the provider pauses the VM. |
+| `pausing` | running | The final capsule is being written, then the provider pauses the VM. |
 | `warm` | paused | Disk only. |
 | `archiving` | paused, being destroyed | The latest capsule is verified, then the VM is destroyed. |
-| `failed` | none or unknown | A transition failed more times than allowed. A new message retries from `cold`. |
+| `failed` | none | A transition failed more times than allowed. Every sandbox of the thread was destroyed on entry. A new message retries from `cold`. |
+| `deleting` | being destroyed | The thread is being removed (below). |
 
-`queued_at` is set instead of entering `waking` when the user is at
-`max_active_threads` (counting `waking`, `active` and `pausing`). When a slot
-frees, the oldest queued thread wakes.
+`waiting_for_slot_at` is set instead of entering `waking` when the user is
+at `max_active_threads` (counting `waking`, `active` and `pausing`). When a
+slot frees, the thread that has waited longest wakes.
 
 ### Rules
 
@@ -84,24 +129,66 @@ frees, the oldest queued thread wakes.
   `UPDATE threads SET state = $new, state_since = now(), state_deadline = … WHERE id = $id AND state = $old`.
   Zero rows updated means someone else moved the thread; the caller re-reads
   and decides again. No in-memory state is trusted across an `await`.
-- **Every step is idempotent.** Creating a sandbox uses the thread id and
-  `generation` as an idempotency label, so a retry finds the sandbox it made
-  before. Destroying a destroyed sandbox succeeds.
-- **Transitional states have a deadline.** `waking`, `pausing` and
-  `archiving` set `state_deadline`. The reaper re-drives any thread past its
-  deadline, so a control plane that died mid-transition leaves nothing stuck.
-- **Waking prefers the cheapest path and falls back.** From `warm`: resume
-  the paused VM; if the daemon does not reconnect in time, destroy the VM and
-  restore from the capsule as if cold. From `cold`: create a VM and restore.
-- **Nothing is destroyed before its capsule is confirmed.** `archiving`
-  checks that the latest capsule's objects exist in storage with the
-  recorded sizes before it destroys the sandbox.
+- **The cap is enforced under a per-user lock.** Every move into `waking`
+  first takes a transaction-scoped advisory lock on the user, counts the
+  user's `waking`, `active` and `pausing` threads, and either moves the
+  thread or sets `waiting_for_slot_at`. Simultaneous wakes cannot exceed
+  the cap.
+- **Sandbox rows are written before the provider is called.** Creating a
+  sandbox bumps `threads.generation`, writes a `sandboxes` row with that
+  generation and `key` `nanode-{thread_id}-{generation}`, and only then
+  calls `create`, whose idempotency on the key lets a retry find the machine
+  it made before. A re-drive destroys every earlier generation's sandbox
+  before it creates a new one. Destroying a destroyed sandbox succeeds.
+- **Transitional states have a deadline.** `waking` (default 10 minutes),
+  `pausing` (10 minutes) and `archiving` (30 minutes) set `state_deadline`.
+  The reaper re-drives any thread past its deadline, so a control plane that
+  died mid-transition leaves nothing stuck.
+- **Waking prefers the cheapest path and falls back.** From `warm`: `resume`
+  the paused VM; on `NotFound`, or if the daemon does not reconnect in time,
+  destroy the VM and restore from the capsule as if cold. From `cold`:
+  create a VM, `start_daemon`, and restore. When a thread with
+  `capsule_stale` set has to be restored, the work since its last capsule
+  is lost, and the control plane posts a `notice` (`restored_older_capsule`).
+- **Pausing never waits on a failed capsule.** `pausing` asks the daemon for
+  a capsule (`capsule.write`, reason `pause`). If that fails or times out,
+  the thread pauses anyway with `capsule_stale` set.
+- **Archiving destroys nothing unverified.** `archiving` verifies the latest
+  capsule's blobs (capsule.md, Verify before destroy) before it destroys the
+  sandbox. A thread with `capsule_stale` set is not archived: the reaper
+  wakes it (reason `capsule_stale`), and once it is `active` it starts
+  pausing at once, which writes a capsule. If that capsule fails as well the
+  thread goes back to `warm`, still stale, and is tried again after another
+  `warm_to_cold_secs`.
+- **Entering `failed` destroys every sandbox the thread has.** Work since the
+  last committed capsule is then lost.
+- **No stranded messages.** After any move into `warm`, `cold` or `failed`,
+  the writer checks again for pending inputs and, if there are any, wakes the
+  thread (from `failed` by way of `cold`). The reaper's first step catches
+  any it missed.
 - **A message while pausing or archiving wins.** The thread goes back to
   `waking` once the in-flight step finishes; a paused VM is resumed, a
   destroyed one is restored.
-- **Activity resets the idle clock.** A user input, a daemon event, open
-  terminal traffic, or a live-view session counts. A turn in progress blocks
-  pausing entirely.
+- **Activity resets the idle clock** (`last_used_at`): a user input, a
+  daemon event, terminal traffic, or a live-view request. A turn in progress
+  blocks pausing entirely.
+- **Daemon tokens are accepted only while** the thread is `waking`,
+  `active` or `pausing` (daemon-protocol.md, Tokens). A revoked session
+  token presented again bumps `generation` and re-drives the thread.
+
+### Deleting
+
+`DELETE /v1/threads/{id}` moves the thread to `deleting` from any state, and
+every other writer's compare-and-swap then fails. The reaper drives it, in
+order, each step idempotent:
+
+1. Destroy every sandbox the thread has.
+2. Delete its objects in storage: capsule blobs and manifests, artifacts.
+3. Delete its rows: `events`, `client_messages`, `daemon_requests`,
+   `sandboxes`, `capsules`, `capsule_blobs`, `artifacts`, `approvals`,
+   `thread_watches`. Set `thread_id` to null on its `usage_ledger` rows,
+   which are kept so that deleting a thread does not erase spend.
+4. Delete the `threads` row, and send `thread.patch` with `deleted: true`.
 
 ### The reaper
 
@@ -109,16 +196,33 @@ frees, the oldest queued thread wakes.
 shared secret, and by an in-process timer while the service is up. It is
 safe to run concurrently and does, in order:
 
-1. `active` threads idle past the user's `idle_to_warm_secs` and with no
-   open turn: start pausing.
-2. `warm` threads older than `warm_to_cold_secs`: start archiving.
-3. Transitional threads past `state_deadline`: re-drive.
-4. Queued threads with a free slot: wake.
+1. `warm`, `cold` and `failed` threads with pending inputs: wake.
+2. Open turns past `max_turn_secs`, or with nothing from the daemon for 15
+   minutes (`last_daemon_output_at`): send `abort` (or keep it in
+   `pending_abort`). A turn still open 60 seconds after such an abort: treat
+   the daemon as lost (daemon-protocol.md, Turn limits).
+3. `active` threads whose daemon has not been seen for 120 seconds
+   (`sandboxes.last_seen_at`, no socket connected): declare the daemon lost.
+4. `active` threads idle past the user's `idle_to_warm_secs` with no open
+   turn, and `active` threads woken for `capsule_stale`: start pausing.
+5. `warm` threads older than `warm_to_cold_secs`: start archiving, or wake
+   them if `capsule_stale` is set.
+6. Transitional threads past `state_deadline`: re-drive.
+7. `deleting` threads: carry the deletion on.
+8. Threads waiting for a slot, when the user has a free slot: wake, longest
+   waiting first.
 
-`POST /internal/cron/sweep`, nightly: list the provider's sandboxes carrying
-Nanode's label, compare with `sandboxes`, and destroy any that Postgres does
-not know or believes destroyed. It also deletes capsule blobs no retained
-manifest refers to and artifacts past `expires_at`.
+`POST /internal/cron/sweep`, hourly, with the same secret:
+
+- List the provider's machines carrying Nanode's label. Skip any younger
+  than the `waking` deadline, which may be a create still in flight.
+  Destroy the rest that Postgres does not know, believes destroyed, or holds
+  for an older generation, and every running machine whose thread should
+  have none (`cold`, `failed`, `deleting`, or gone).
+- Delete capsule blobs unreferenced for 24 hours, under the thread's
+  advisory lock.
+- Delete artifacts past `expires_at`, and `daemon_requests` rows older than
+  24 hours.
 
 ## Usage
 
@@ -127,12 +231,16 @@ Three meters write to `usage_ledger`, and each write also bumps the totals on
 
 | Meter | Written when | Quantity |
 |---|---|---|
-| `model` | The proxy finishes a model call | input, output, cache read and cache write tokens; cost from the price table in configuration |
-| `sandbox` | A sandbox leaves the running state, and every few minutes while it runs | seconds, with the provider's per-second rate for its size |
+| `model` | The proxy finishes a model call | input, output, cache read and cache write tokens; cost from the price table in configuration; `turn_id` from the forwarder's `x-nanode-turn` header |
+| `sandbox` | A sandbox leaves a billed state, and every few minutes while it runs | seconds in each state, with the provider's per-state, per-resource rates for its size |
 | `storage` | A capsule or artifact is committed or deleted | bytes now stored for the thread |
+
+A turn's `usage` (events.md) is the sum of the `model` rows with its
+`turn_id`, taken after the control plane has waited up to 5 seconds for the
+thread's model calls still in flight.
 
 Budgets are checked in the model proxy before each call: the thread's total
 against `thread_budget_usd_micros` and the user's month against
-`monthly_budget_usd_micros`. Over budget, the proxy answers 402 with code
-`budget_exceeded`, the turn fails with that code, and the thread posts a
-`notice`.
+`monthly_budget_usd_micros`, where 0 means no budget. Over budget, the proxy
+answers 402 with code `budget_exceeded`, the turn fails with that code, and
+the thread posts a `notice` (`budget_exceeded`).

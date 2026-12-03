@@ -5,40 +5,59 @@ provider is a Rust type that implements the `SandboxProvider` trait in
 `crates/nanode-sandbox`. Swapping vendors means writing one adapter; nothing
 else in Nanode names a vendor.
 
-The interface is deliberately small. A provider supplies a machine and a way
-to pause it. Everything Nanode does inside the machine goes through the
-daemon, which is the same on every provider.
+The interface is deliberately small. A provider supplies a machine, a way to
+start the daemon in it, and a way to pause it. Everything Nanode does inside
+the machine goes through the daemon, which is the same on every provider.
 
 ## What a provider must do
 
 | Operation | Contract |
 |---|---|
-| `create(spec)` | Start a machine from `spec.image` with `spec.size`, carrying `spec.labels`, and start the Nanode daemon in it with `spec.boot` in its environment. **Idempotent on `spec.key`**: called again with the same key, it returns the machine it made the first time. Returns a `SandboxRef`. |
-| `get(ref)` | The machine's current `SandboxInfo`, or `None` when the provider no longer knows it. |
-| `pause(ref)` | Stop paying for compute while keeping the disk. Returns `PauseKind::Memory` when processes survive, or `PauseKind::Disk` when only the filesystem does. Idempotent. |
-| `resume(ref, boot)` | Bring a paused machine back. After a `Disk` pause the provider must start the daemon again with the new `boot` environment; after a `Memory` pause the running daemon reconnects by itself and `boot` is unused. Idempotent. |
-| `destroy(ref)` | Delete the machine and its disk. Idempotent: destroying something already gone succeeds. |
-| `list(labels)` | Every machine the provider holds that carries all the given labels, in any state. Used by the orphan sweep. |
-| `exec(ref, command)` | Run one command and return its exit code and output. Used to bootstrap and diagnose, never for agent work. |
-| `live_view(ref, port)` | A `LiveView`: a URL at which the given port inside the machine can be reached by the phone, its kind (`NoVncPage` for an HTTPS page, `VncWebSocket` for a raw RFB-over-WebSocket endpoint), and its expiry. The URL must be scoped to that port and must expire; an adapter never hands out a credential that reaches anything else in the machine. |
 | `capabilities()` | What this provider can do (below). |
+| `create(spec)` | Create a machine from `spec.image` in size class `spec.size` (and `spec.region` when given), carrying `spec.labels`, with the vendor's own timers off. It makes the machine and nothing else: it does not start the daemon. **Idempotent on `spec.key`**: called again with the same key, it returns the machine it made the first time. Where the vendor enforces unique names, the key is the machine's name; where it does not, the adapter lists by the `nanode-key` label before creating. Returns when the machine is `Running`. |
+| `start_daemon(ref, boot)` | Write `boot` to the boot file and start the daemon as a background process that outlives the call (see [Boot file](#boot-file)). Idempotent: if the daemon is already running it only writes the file. |
+| `get(ref)` | The machine's current `SandboxInfo`, or `NotFound` when the vendor no longer knows it or reports it destroyed. |
+| `pause(ref)` | Stop paying for compute while keeping the disk. Returns `PauseKind::Memory` when processes survive, or `PauseKind::Disk` when only the filesystem does. Idempotent. |
+| `resume(ref, boot)` | Bring a paused or stopped machine back, and always deliver a fresh boot file. Returns `ResumeOutcome::Memory` when the processes survived (the running daemon reconnects by itself and finds the file if it needs it), or `ResumeOutcome::Restarted` when the machine booted afresh and the adapter started the daemon again with `start_daemon`. A machine that is gone is `NotFound`. Idempotent: on a machine already running it writes the file, starts the daemon if it is not running, and reports `Restarted` if it had to. |
+| `destroy(ref)` | Delete the machine and its disk. Idempotent: destroying something already gone succeeds. |
+| `list(labels)` | Every machine the provider holds that carries all the given labels, in any state. The adapter pages through the vendor's list itself. Used by the sweep and by `create`'s idempotency where names are not unique. |
+| `exec(ref, spec)` | Run one program (`argv`, no shell) as `spec.user` with a timeout, and return its exit code and output. **Never resumes a machine**: on a machine that is not `Running` it fails with `Fatal` and changes nothing. Used to bootstrap, to diagnose and by the provider check, never for agent work. |
+| `expose_port(ref, port, ttl)` | A URL at which that one port inside the machine can be reached from the internet, expiring no later than `ttl` from now. The URL must be scoped to that port; an adapter never hands out a credential that reaches anything else in the machine. |
+| `revoke_port(ref, exposed)` | Make an exposed URL stop working before it expires. Idempotent. |
 
 ## Types
 
 ```rust
-pub struct SandboxSpec {
-    pub key: String,                 // idempotency key: "{thread_id}-{generation}"
-    pub image: String,               // opaque template handle; the adapter's configuration maps it to a snapshot or image
-    pub size: SandboxSize,           // vcpus, memory_mib, disk_gib
-    pub labels: BTreeMap<String, String>,   // always includes nanode=1, nanode-thread, nanode-env
-    pub boot: BootEnv,
+#[async_trait]
+pub trait SandboxProvider: Send + Sync {
+    fn capabilities(&self) -> &Capabilities;
+    async fn create(&self, spec: &SandboxSpec) -> Result<SandboxRef, ProviderError>;
+    async fn start_daemon(&self, sandbox: &SandboxRef, boot: &BootFile) -> Result<(), ProviderError>;
+    async fn get(&self, sandbox: &SandboxRef) -> Result<SandboxInfo, ProviderError>;
+    async fn pause(&self, sandbox: &SandboxRef) -> Result<PauseKind, ProviderError>;
+    async fn resume(&self, sandbox: &SandboxRef, boot: &BootFile) -> Result<ResumeOutcome, ProviderError>;
+    async fn destroy(&self, sandbox: &SandboxRef) -> Result<(), ProviderError>;
+    async fn list(&self, labels: &BTreeMap<String, String>) -> Result<Vec<SandboxInfo>, ProviderError>;
+    async fn exec(&self, sandbox: &SandboxRef, spec: &ExecSpec) -> Result<ExecOutput, ProviderError>;
+    async fn expose_port(&self, sandbox: &SandboxRef, port: u16, ttl: Duration) -> Result<ExposedPort, ProviderError>;
+    async fn revoke_port(&self, sandbox: &SandboxRef, exposed: &ExposedPort) -> Result<(), ProviderError>;
 }
 
-pub struct BootEnv {
+pub struct SandboxSpec {
+    pub key: String,                 // idempotency key: "nanode-{thread_id}-{generation}"
+    pub image: String,               // opaque template handle; the adapter's configuration maps it to a snapshot or image
+    pub size: String,                // name of one of capabilities().sizes
+    pub region: Option<String>,      // one of capabilities().regions; None lets the vendor choose
+    pub labels: BTreeMap<String, String>,   // always nanode=1, nanode-thread, nanode-generation, nanode-key, nanode-env
+}
+
+pub struct BootFile {                // written as JSON to BOOT_FILE_PATH, mode 0600
     pub control_url: Url,            // where the daemon dials
     pub boot_token: String,          // single-use, short-lived
     pub thread_id: Uuid,
 }
+
+pub const BOOT_FILE_PATH: &str = "/run/nanode/boot.json";   // on tmpfs; the daemon runs as `nanoded --boot-file <path>`
 
 pub struct SandboxRef {
     pub provider: String,            // "daytona", "local", …
@@ -52,42 +71,116 @@ pub struct SandboxInfo {
     pub created_at: Option<DateTime<Utc>>,
 }
 
-pub enum SandboxState { Starting, Running, Pausing, Paused, Destroying, Destroyed, Error, Unknown }
+pub enum SandboxState {
+    Starting,                        // being created, started or resumed
+    Running,
+    Pausing,
+    Paused,                          // compute stopped; memory kept or not, per PauseKind
+    Stopped,                         // compute stopped and memory lost; the disk is kept
+    Destroying,
+    Lost,                            // the vendor lost the machine; nothing on it can be recovered
+    Error { recoverable: bool },
+    Unknown,
+}
 
 pub enum PauseKind { Memory, Disk }
+
+pub enum ResumeOutcome { Memory, Restarted }
+
+pub struct ExecSpec {
+    pub argv: Vec<String>,
+    pub user: Option<String>,        // None: the image's default user
+    pub timeout: Duration,
+}
+
+pub struct ExecOutput {
+    pub exit_code: i32,
+    pub output: Vec<u8>,             // stdout and stderr together, at most 1 MiB
+    pub truncated: bool,
+}
+
+pub struct ExposedPort {
+    pub url: Url,
+    pub expires_at: DateTime<Utc>,
+    pub handle: String,              // what revoke_port needs; opaque to the caller
+}
 
 pub struct Capabilities {
     pub pause: Option<PauseKind>,    // None: cannot pause at all; warm is skipped and threads go active → cold
     pub isolation: Isolation,        // Vm (own kernel), Container (shared kernel), Process (local development only)
-    pub live_view: bool,
+    pub live_view_kind: Option<LiveViewKind>,   // what expose_port of the desktop's web port yields; None: no live view
     pub blocks_metadata: bool,
-    pub max_concurrent: Option<u32>,
-    pub rates: Rates,                // per-second prices for metering
+    pub sizes: Vec<SizeClass>,
+    pub regions: Vec<String>,        // empty: no choice of region
+    pub pool: Option<ResourcePool>,  // the account's total resources, where the vendor bounds concurrency that way
+    pub rates: Rates,
+    pub max_run: Option<Duration>,   // the longest a machine may run before the vendor stops it; None: no cap
+}
+
+pub enum LiveViewKind { NoVncPage, VncWebSocket }
+
+pub struct SizeClass { pub name: String, pub vcpus: u32, pub memory_mib: u32, pub disk_gib: u32 }
+
+pub struct ResourcePool { pub vcpus: u32, pub memory_mib: u64, pub disk_gib: u32 }
+
+pub struct Rates {                   // per state, per resource, for metering
+    pub running: ResourceRates,
+    pub paused: ResourceRates,
+    pub stopped: ResourceRates,
+}
+
+pub struct ResourceRates {
+    pub vcpu_hour_usd_micros: u64,
+    pub memory_gib_hour_usd_micros: u64,
+    pub disk_gib_hour_usd_micros: u64,
+}
+
+pub enum ProviderError {
+    Transient { retry_after: Option<Duration> },   // timeouts, 5xx, busy, rate limits: retry with backoff
+    NotFound,                        // the machine is gone
+    Capacity,                        // quota or resource pool exhausted: the thread waits
+    Unsupported,                     // the provider cannot do this at all
+    Fatal { message: String },       // anything else: do not retry
 }
 ```
 
-`BootEnv` reaches the daemon as the environment variables
-`NANODE_CONTROL_URL`, `NANODE_BOOT_TOKEN` and `NANODE_THREAD_ID`. These are
-the only values a provider is given to pass in, and the boot token is useless
-after first use.
+`LiveViewKind` maps to the client protocol's `kind`: `NoVncPage` is
+`novnc_page`, `VncWebSocket` is `vnc_websocket`. The daemon's desktop serves
+both on one port (daemon-protocol.md, `desktop.start`); the provider decides
+which of the two its exposed URL reaches.
+
+## Boot file
+
+The boot token is never put in the create environment, in labels or on a
+command line, where vendors log and display them. `start_daemon` and
+`resume` write `BootFile` as JSON to `BOOT_FILE_PATH`, on a tmpfs the image
+mounts at `/run/nanode`, with mode 0600 and owned by the daemon's user, and
+`start_daemon` then runs `nanoded --boot-file /run/nanode/boot.json`. The
+daemon reads the file, deletes it, and scrubs its own environment before it
+starts anything (daemon-protocol.md, Boot file). On the local provider the
+path is inside the machine's temporary directory.
 
 ## Rules for adapters
 
 - **No hidden state.** An adapter holds configuration and an HTTP client.
   Everything it needs to act on a machine is in `SandboxRef` or can be found
   from the labels. The control plane can restart at any time.
-- **Errors say whether to retry.** Every error is `Transient` (timeouts, 5xx,
-  conflicts while the machine is busy, rate limits with an optional
-  retry-after; the caller retries with backoff), `NotFound`, `Capacity`
-  (quota or concurrency limit; the caller queues the thread), `Unsupported`
-  (the provider cannot do this at all), or `Fatal`.
+- **The row comes first.** The control plane writes the `sandboxes` row,
+  with `key` and `generation`, before it calls `create`, and records the
+  returned `SandboxRef` after. A control plane that died in between finds the
+  machine again through `create`'s idempotency.
+- **Errors say whether to retry.** Every error is one of `ProviderError`.
+  The caller retries `Transient` with backoff (honouring `retry_after`),
+  treats `NotFound` as gone, makes the thread wait on `Capacity`, and stops
+  on `Unsupported` and `Fatal`.
 - **Operations finish before they return.** Vendors differ: some answer at
   once and expect polling, some return an operation handle. The adapter
   hides that and returns when the machine has reached the requested state
   or the deadline has passed.
 - **Nanode owns the clocks.** The adapter turns off the vendor's own
   auto-stop, auto-pause and auto-delete timers at create. Idle and age are
-  decided by the control plane alone.
+  decided by the control plane alone. A vendor that caps run time regardless
+  reports it in `max_run`.
 - **Warm can be lost.** A vendor may drop a paused machine. `resume` on a
   machine that is gone returns `NotFound`, and the control plane falls back
   to a cold restore. A thread is never warm without a committed capsule.
@@ -106,30 +199,104 @@ after first use.
   works. The adapter checks at startup that the configured template yields
   the isolation it reports, and refuses to start otherwise.
 - **Labels.** Every machine is labelled so `list` can find it and a human can
-  tell what it is in the vendor's console.
+  tell what it is in the vendor's console. Labels never hold a secret.
 
 ## Providers
 
 | Name | Isolation | Pause | Used for |
 |---|---|---|---|
-| `daytona` | VM | See `docs/research/daytona.md` | Production default |
-| `local` | Process | Memory (`SIGSTOP`) | Development and tests. Runs the daemon as a child process in a temporary directory. No isolation whatsoever. |
+| `daytona` | VM | Memory | Production default. Daytona v0, below. |
+| `local` | Process | Memory | Development and tests. Runs the daemon as a child process, in its own process group, in a temporary directory. No isolation whatsoever. |
+
+**Local.** `pause` sends `SIGSTOP` to the machine's whole process group and
+`resume` sends `SIGCONT`, so the daemon, the harness and everything they
+started stop and continue together. `exec` runs the program in the
+machine's directory. `expose_port` returns a `http://127.0.0.1` URL and
+`revoke_port` does nothing. A fault mode, set in the provider's
+configuration (`lose_paused`), kills and removes a machine when it is
+paused, so `get` and `resume` report `NotFound`: the warm-is-lost path can
+be tested without a vendor.
+
+### Daytona v0
+
+Facts from `docs/research/daytona.md`. Sizing comes from the snapshot, so
+the adapter's configuration maps each (`image`, `size`) pair to a snapshot,
+and checks at startup that each is `linux-vm`.
+
+| Operation | Daytona v0 |
+|---|---|
+| `create` | `POST /api/sandbox` with `name` = `spec.key`, the snapshot, `labels`, `autoStopInterval: 0`, `autoPauseInterval: 0`, `autoDeleteInterval: -1`, `target` = region; then poll `GET /api/sandbox/{name}` until `started`. A name already taken is answered by fetching that sandbox. |
+| `start_daemon` | Toolbox `POST /files/upload-v2?path=/run/nanode/boot.json`, then `POST /process/session` (`nanode`) and `POST /process/session/nanode/exec` with `runAsync: true` running `/opt/nanode/bin/nanoded --boot-file /run/nanode/boot.json`. A session that already runs the daemon is left alone. |
+| `pause` | `POST /api/sandbox/{id}/pause`, poll until `paused`. `Memory`. A rollback to `started` is `Transient`. |
+| `resume` | `POST /api/sandbox/{id}/start` (the toolbox does not answer while the sandbox is paused), poll until `started`, then upload a fresh boot file. From `paused`: `Memory`. From `stopped`: `start_daemon`, `Restarted`. |
+| `destroy` | `DELETE /api/sandbox/{id}`, poll until `destroyed` or 404. |
+| `list` | `GET /api/sandbox?labels=<json>&limit=200`, following `nextCursor`. |
+| `exec` | Toolbox `POST /process/execute` with the argv shell-quoted into `command`, run through `sudo -u <user>` when `user` is set, `timeout` in seconds. |
+| `expose_port` | `GET /api/sandbox/{id}/ports/{port}/signed-preview-url?expiresInSeconds=<ttl>`. Never the standard preview token, which reaches the toolbox. `live_view_kind` is `NoVncPage`. |
+| `revoke_port` | `POST /api/sandbox/{id}/ports/{port}/signed-preview-url/{token}/expire`. |
+
+`autoArchiveInterval` cannot be turned off; it applies to stopped containers
+only and does not affect VMs.
+
+State mapping:
+
+| Daytona state | `SandboxState` |
+|---|---|
+| `creating`, `pulling_snapshot`, `pending_build`, `building_snapshot`, `starting`, `restoring`, `resuming` | `Starting` |
+| `started`, `resizing`, `snapshotting`, `forking` | `Running` |
+| `pausing` | `Pausing` |
+| `paused` | `Paused` |
+| `stopping`, `stopped`, `archiving`, `archived` | `Stopped` |
+| `destroying` | `Destroying` |
+| `destroyed`, or 404 | `get` returns `NotFound` |
+| `error`, `build_failed` | `Error { recoverable }` from the sandbox's `recoverable` |
+| `unknown`, or a state not listed | `Unknown` |
+
+Daytona v0 has no state that maps to `Lost`.
+
+Error mapping:
+
+| Daytona answer | `ProviderError` |
+|---|---|
+| 409 (state change in progress) | `Transient { retry_after: None }` |
+| 429 | `Transient`, `retry_after` from the `Retry-After-*` header |
+| 5xx, timeout, connection failure | `Transient` |
+| 404 | `NotFound` |
+| 422 (not supported for the class) | `Unsupported` |
+| 400 "Snapshot … is inactive" | the adapter activates the snapshot and retries once, then `Fatal` |
+| quota or organisation resource pool exhausted | `Capacity` |
+| any other 400 | `Fatal` |
 
 ## The provider check
 
 `nanode-provider-check` runs the following against any configured provider
 and prints a pass or fail per step. It is the phase 0 exit check for Daytona
-and the smoke test for any future adapter.
+and the smoke test for any future adapter. It is given a control-plane URL
+that it serves itself for the duration of the check.
 
-1. `create` a machine; `get` reports `Running`.
-2. `exec` a command and read its output; confirm the kernel is the
-   machine's own when isolation claims `Vm`.
-3. Write a file and start a background process.
-4. `pause`; `get` reports `Paused`; time it.
-5. `resume`; time it; the file is there; for a `Memory` pause the background
-   process is still running.
-6. Start a virtual display and a VNC server with `exec`, fetch `live_view`
-   for its port; the URL answers.
-7. `list` by label finds the machine.
-8. `destroy`; `get` reports `Destroyed` or `None`; `list` no longer finds it.
-9. `create` twice with one key returns one machine.
+1. `capabilities()`; with `Vm` isolation, the configured image yields it.
+2. Two concurrent `create` calls with one key make one machine; `get`
+   reports `Running`.
+3. The vendor's auto-stop, auto-pause and auto-delete timers read back as
+   off (through a per-vendor hook in the adapter).
+4. `exec` a program as the default user and as the agent's user and read
+   its output; the kernel is the machine's own when isolation claims `Vm`.
+5. `start_daemon`; the daemon, dialling out from inside the machine, reaches
+   the check's control-plane URL and sends `hello`. This is where a vendor's
+   egress limits show. A second `start_daemon` leaves one daemon running.
+6. Write a file and start a background process.
+7. `pause`; `get` reports `Paused`; time it. `exec` fails and `get` still
+   reports `Paused`.
+8. `resume`; time it; it reports `Memory` when `capabilities().pause` is
+   `Memory`; the file is there; the background process is still running;
+   the daemon reconnects.
+9. Stop the machine through the vendor's own API (a per-vendor hook), then
+   `resume`: it reports `Restarted`, and a daemon with a new `boot_id` sends
+   `hello`.
+10. Start a desktop with `exec`, `expose_port` its web port; the URL
+    answers. `revoke_port`; the URL stops answering.
+11. `list` by label finds the machine.
+12. `destroy`; `get` reports `NotFound`; `list` no longer finds it;
+    `resume` reports `NotFound`.
+13. Print the times measured: create to `hello`, pause, and resume to
+    `hello`.

@@ -17,7 +17,7 @@ The daemon lays out its own directories and starts Pi as a child process:
 $NANODE_HOME/                      default /var/lib/nanode (local provider: a temp directory)
   pi-agent/                        PI_CODING_AGENT_DIR: models.json, settings.json, skills/, APPEND_SYSTEM.md
   pi-sessions/                     --session-dir: the session JSONL, part of the capsule
-  state.json                       daemon state: last_input_seq, session id, capsule bookkeeping
+  state.json                       daemon state: last_input_seq, consumed_input_seqs, session id, capsule bookkeeping
   notes.md                         the agent's notes file, part of the capsule
   run/                             sockets and token files, never in the capsule
 $NANODE_WORKSPACE/                 default /workspace; one directory per repository
@@ -36,7 +36,8 @@ PI_CODING_AGENT_DIR=$NANODE_HOME/pi-agent PI_OFFLINE=1 \
   sets `"reasoning": true` and `"compat": {"forceAdaptiveThinking": true}`
   and declares no `promptCache`, so Pi's cache warming stays off.
 - `settings.json` sets the default provider and model,
-  `"defaultProjectTrust": "never"` and `"cacheWarming": "off"`.
+  `"defaultProjectTrust": "never"` and `"cacheWarming": "off"`. Steering and
+  follow-up modes stay at Pi's default, `one-at-a-time`.
 - `--no-approve` and `--no-extensions` mean a repository's own `.pi/`
   directory and Pi's built-in extensions are not loaded; only Nanode's
   extension is. A repository's `AGENTS.md` is still read by Pi. It is data
@@ -45,6 +46,8 @@ PI_CODING_AGENT_DIR=$NANODE_HOME/pi-agent PI_OFFLINE=1 \
   answer.
 - stdout is JSON lines split on LF only, with no line-length limit. stderr
   is logged and never parsed.
+- The user's secrets (`secrets.list`) are in Pi's environment. Nothing else
+  of the daemon's is.
 
 When a session is restored into a directory that differs from the one in the
 session header, the daemon rewrites the header's `cwd` before starting Pi.
@@ -52,17 +55,46 @@ Pi refuses to start otherwise.
 
 ## Inputs
 
-| Nanode input | Harness idle | Harness busy |
+The daemon never asks Pi whether it is idle. Every input becomes a `prompt`
+with a streaming behaviour, and Pi's answer says what happened:
+
+| Nanode input | Pi command |
+|---|---|
+| `message`, mode `queue`; `trigger` | `prompt` with `streamingBehavior: "followUp"` |
+| `message`, mode `steer` | `prompt` with `streamingBehavior: "steer"` |
+
+An input whose text begins with `/` is sent with one space in front of it,
+so Pi treats it as text and not as a command (`/name` runs an extension
+command or a skill). The event the user sees keeps the original text.
+
+The daemon sends one `prompt` at a time and waits for its response before it
+sends the next. Pi answers a `prompt` before it emits the run's
+`agent_start`.
+
+| Pi's response | What it means | Nanode |
 |---|---|---|
-| `message`, mode `prompt` or `follow_up`; `trigger` | `prompt` | `follow_up` |
-| `message`, mode `steer` | `prompt` | `steer` |
+| `success: true`, `disposition: "started"` | A run started for this input | The input goes into the next `turn.started.input_seqs` |
+| `success: true`, `disposition: "queued"` | Pi holds it in its steering or follow-up queue | `input.consumed` when Pi takes it (below) |
+| `success: true`, `disposition: "handled"` | Pi dealt with it and no run started; no `agent_settled` will follow | `input.consumed` with no `turn_id`, and a `notice` (`input_handled`) |
+| `success: false` | Pi refused it | `input.cancelled`, reason `refused`, and a `notice` (`input_refused`) with Pi's error |
 
-The daemon acknowledges the input (`input.ack`) when Pi's response to the
-command says `success: true`, and records `last_input_seq` in `state.json`
-before acknowledging. A response with `success: false` is acknowledged as
-`accepted: false` with Pi's error.
+**Consumed.** When Pi emits `message_end` for a message with role `user`,
+it has written that message to its session file. The daemon matches it, by
+the text it sent, to the oldest input it handed Pi and has not yet seen
+consumed. That input is consumed: the daemon records it in `state.json`
+(moving `last_input_seq` when every input below it is settled, otherwise
+adding it to `consumed_input_seqs`), and then emits `input.consumed` unless
+the input is in the open turn's `input_seqs`. A `handled` input is
+consumed when its response arrives. Pi delivers steered inputs before queued
+ones, so `consumed_input_seqs` is usually empty and never long.
 
-`abort` becomes `clear_queue` followed by `abort`.
+**Abort.** On `abort` the daemon sends `clear_queue`, then `abort`. Every
+input Pi held in its queues is cancelled: one `input.cancelled` with all
+their `input_seqs` and the abort's reason, recorded in `state.json` before
+the event is emitted. The run then settles with `aborted: true`. The same
+happens, with reason `offline`, when the daemon aborts after 90 seconds
+without the control plane, and with reason `turn_closed` when `welcome`
+names a closed turn.
 
 ## Turns
 
@@ -72,45 +104,72 @@ Retries, compaction and queued messages all happen inside it.
 
 | Pi | Nanode |
 |---|---|
-| `agent_start`, when no Nanode turn is open | `turn.started` with the `seq` of each input accepted since the last turn ended |
+| `agent_start`, when no Nanode turn is open | `turn.started` with the `input_seqs` whose `prompt` was answered `started` since the last turn ended |
 | `agent_start`, turn already open | nothing |
 | `agent_end` | nothing; it is not idle |
 | `agent_settled` | `turn.completed`, then the end-of-turn capsule |
 
 `turn.completed.status`:
 
-- `aborted` when `agent_settled.aborted` is true;
+- `aborted` when `agent_settled.aborted` is true, with `aborted_by` set to
+  the reason of the abort the daemon sent (omitted if Pi aborted on its
+  own);
 - `failed` when the last assistant message of the run has
   `stopReason: "error"`. The error code comes from the leading HTTP status in
   `errorMessage`: 401 `proxy_unauthorized`, 402 `budget_exceeded`, 429
   `rate_limited`, 529 `overloaded`, other `model_error`;
 - `completed` otherwise.
 
-`usage` is the sum of the `usage` of the run's assistant `message_end`
-events (`input`, `output`, `cacheRead`, `cacheWrite`), with `model_calls`
-counting them.
+`harness_usage` is the sum of the `usage` of the run's assistant
+`message_end` events (`input` as `input_tokens`, `output` as
+`output_tokens`, `cacheRead` as `cache_read_tokens`, `cacheWrite` as
+`cache_write_tokens`), with `model_calls` counting them. The daemon sends no
+`usage`; the control plane adds it from its ledger.
 
 ## Items
 
 | Pi | Nanode |
 |---|---|
-| `message_update` with `text_start` | `item.started`, kind `agent_message`, id `<responseId>:<contentIndex>` |
+| `message_update` with `text_start` | `item.started`, kind `agent_message`, title `Message`, id `<responseId>:<contentIndex>` |
 | `text_delta` | delta, kind `text` |
 | `text_end` | `item.completed` with the full text |
-| `thinking_start`, `thinking_delta`, `thinking_end` | the same three for kind `reasoning`, delta kind `reasoning` |
-| `tool_execution_start` | `item.started`, kind `tool_call`, id `toolCallId`, `input` from `args` |
-| `tool_execution_update` | delta, kind `tool_output`. For `bash` the partial result is cumulative, so the daemon sends only the new suffix. For other tools each update replaces the last, and the daemon sends it as a delta only when it extends what was sent. |
+| `thinking_start`, `thinking_delta`, `thinking_end` | the same three for kind `reasoning`, title `Thinking`, delta kind `reasoning` |
+| `tool_execution_start` | `item.started`, kind `tool_call`, id `toolCallId`, `input` from `args`, `title` and `channel` from the tool table below |
+| `tool_execution_update` | delta, kind `tool_output`. For `bash` the partial result is cumulative, so the daemon sends only the new suffix; if a partial result does not start with the text already sent, the daemon sends no more deltas for that item. For other tools each update replaces the last, and the daemon sends it as a delta only when it extends what was sent. |
 | `tool_execution_end` | `item.completed` with `status` from `isError`, `output` from the result's text content (truncated as events.md says), `exit_code` from `structuredContent.exit_code` when present |
 | `message_end` for an assistant message | closes any text or reasoning item of that message that is still open (an aborted stream sends no `*_end`) |
+| `message_end` for a user message | consumes an input (see Inputs) |
 | `toolcall_*` | nothing; the tool call becomes an item when it executes |
-| `message_*` for roles `user`, `system`, `toolResult` | nothing |
+| other `message_*` for roles `user`, `system`, `toolResult` | nothing |
 
 `channel` and `title` for a tool call come from a table in the daemon keyed
 by tool name: `bash` is `shell` with the command as title; `read`, `edit`,
 `write`, `grep`, `find`, `ls` are `files` with the path as title; Nanode's
-own tools declare theirs.
+own tools declare theirs; any other tool is `other` with its name as title.
 
 An empty text block (Pi sends one before some tool calls) produces no item.
+
+The daemon keeps the streamed text of every open item (for `tool_output` at
+least the last 32 KiB) so it can send the repair deltas after each `welcome`
+([events.md](events.md), Ephemeral deltas).
+
+## Approvals
+
+Nanode's extension asks for an approval with `ctx.ui.confirm` and **no
+timeout**: `title` is `nanode-approval` and `message` is a JSON string
+`{"kind", "summary", "details", "item_id"}`, where `item_id` is the
+`toolCallId` of the tool call that asks. Pi emits it as an
+`extension_ui_request` with method `confirm`.
+
+- The daemon sends `approval.request` with that `kind`, `summary`,
+  `details` and `item_id`.
+- When `approval.resolved` arrives it answers Pi with
+  `extension_ui_response`: `confirmed: true` for `approved`,
+  `confirmed: false` for `denied`, `cancelled: true` for `cancelled`.
+- When the run ends or is aborted while the request is open, the daemon
+  answers Pi `cancelled: true` and sends `approval.cancel`.
+- A `confirm` with any other title is treated as kind `other`, with the
+  title as `summary` and `{message}` as `details`.
 
 ## Other events
 
@@ -120,8 +179,8 @@ An empty text block (Pi sends one before some tool calls) produces no item.
 | `auto_retry_start` | `notice`, level `warning`, code `model_retry` |
 | `auto_retry_end` with `success: false` | `notice`, level `error`, code `model_retry_exhausted` |
 | `extension_error` | `notice`, level `error`, code `extension_error` |
-| `extension_ui_request`, method `confirm` | An approval: the daemon sends `approval.request` to the control plane and answers Pi with `extension_ui_response` when `approval.resolved` arrives. Denied or timed out is `confirmed: false`. |
-| `extension_ui_request`, method `notify` | `notice`, level from the request |
+| `extension_ui_request`, method `confirm` | An approval (above) |
+| `extension_ui_request`, method `notify` | `notice`, code `extension_notify`, level from the request |
 | other `extension_ui_request` methods | answered `cancelled: true`; Nanode's extension does not use them |
 | `queue_update`, `entry_appended`, `thinking_level_changed`, `session_info_changed`, `turn_start`, `turn_end` | nothing |
 
@@ -133,12 +192,14 @@ If the Pi process exits while the daemon is running:
    as it stands (text).
 2. An open turn gets `turn.completed` with `status: failed`, code
    `harness_crashed`.
-3. The daemon posts a `notice`, restarts Pi with the same `--session-id`,
-   and carries on accepting input. Pi replays an interrupted tool call to
-   the model as an error result; nothing resumes by itself.
+3. The daemon posts a `notice` (`harness_restarted`), restarts Pi with the
+   same `--session-id`, and hands it again, in `seq` order, the inputs that
+   Pi held and had not consumed. Pi replays an interrupted tool call to the
+   model as an error result; nothing resumes by itself.
 
-Three crashes inside five minutes stop the restarts and the daemon reports
-`harness_unavailable` in `status`.
+Three crashes inside five minutes stop the restarts. The daemon posts a
+`notice` (`harness_unavailable`), reports `harness: unavailable` in
+`status`, and holds inputs until it is restarted.
 
 ## Extension and skill
 
@@ -150,14 +211,18 @@ in the daemon, in Rust; the extension declares tools and forwards.
 |---|---|---|
 | `open_pull_request` | 1 | Push is done with git; this asks the control plane to open the pull request and returns its URL |
 | `record_setup_step` | 3 | Records a setup command in the environment recipe |
-| `request_approval` | 1 | Asks the user to approve something and waits |
+| `request_approval` | 1 | Asks the user to approve something (`kind`, `summary`, `details`) and waits |
 | `bash` (override) | 6 | Runs the command in the daemon's `agent` terminal so the user sees it and can type into the same session |
 | `browser_*` | 5 | Chrome DevTools Protocol against a visible Chromium, acting on elements by reference |
 | `screen_*` | 5 | Screenshot, mouse and keyboard: the pixel fallback |
 | `record_screen` | 5 | Records the display to H.264 MP4 and publishes it as a video artifact |
 
-A `tool_call` hook in the extension asks for approval before a `bash`
-command that would push to the repository's default branch.
+A `tool_call` hook in the extension recognises a `bash` command that pushes
+to the repository's default branch and, when the thread has no approved
+`push_default_branch` approval for that branch and commit, blocks it with a
+reason that tells the agent to call `request_approval` first. The hook only
+gives the agent a clear message; the git proxy enforces the rule
+([daemon-protocol.md](daemon-protocol.md#git)).
 
 The skill `nanode` (in `pi-agent/skills/`) tells the agent to use the lowest
 tool channel that works, to keep `notes.md` current, to record setup steps,
@@ -173,3 +238,9 @@ on a model that rejects `thinking: disabled` (the proxy normalises this, see
 decision 0010); real cache accounting; and how Pi's own history edits
 (retries and compaction) interact with models that check replayed thinking
 blocks.
+
+These depend on Pi behaviour that the research did not exercise directly and
+need a test against the pinned version: that `prompt` with a
+`streamingBehavior` on an idle agent answers `started`; that a leading space
+stops Pi treating `/` as a command; and what Pi does with an open
+`extension_ui_request` when its run is aborted.

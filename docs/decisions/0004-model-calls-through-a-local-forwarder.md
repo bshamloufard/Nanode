@@ -18,4 +18,6 @@ changes.
 
 Three token kinds, all signed by the control plane and bound to one thread
 and one sandbox generation: boot (single use, 15 minutes), session (daemon
-socket, 24 hours, renewed), proxy (model calls, 1 hour, refreshed).
+socket, 24 hours, renewed), proxy (model calls, 1 hour, refreshed). A
+fourth kind, the git token for the control plane's git proxy, was added
+later (decision 0013, item 15).

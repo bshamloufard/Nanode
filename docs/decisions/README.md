@@ -18,3 +18,4 @@ decision always overrides. Newest last.
 | [0010](0010-pi-pin-and-model-compat.md) | Pi pinned at 1.7.0; one thinking-parameter compatibility step in the proxy | Provisional |
 | [0011](0011-daytona-v0-and-desktop.md) | Target Daytona v0; the daemon runs the desktop, the provider signs the URL | Provisional |
 | [0012](0012-hosting-notes.md) | Hosting facts that shape the control plane | Provisional |
+| [0013](0013-contract-review-outcomes.md) | Outcomes of the contract reviews | Provisional |

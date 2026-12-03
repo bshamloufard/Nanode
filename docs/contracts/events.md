@@ -22,8 +22,8 @@ harness's own protocol.
 |---|---|
 | `thread_id` | The thread the event belongs to. |
 | `seq` | Position in the thread's log. Assigned by the control plane at append. |
-| `ts` | When the event happened at its origin (daemon clock for daemon events). Not used for ordering. |
-| `type` | Dotted name from the table below. |
+| `ts` | When the event happened at its origin (daemon clock for daemon events). Not used for ordering. A daemon `ts` later than the append's commit time is replaced by the commit time. |
+| `type` | Dotted name from the tables below. |
 | `turn_id` | The agent turn the event belongs to, or absent. |
 | `data` | Type-specific object. Always present, possibly empty. |
 
@@ -33,32 +33,67 @@ harness's own protocol.
 
 | Type | `data` | Written by |
 |---|---|---|
-| `message.user` | `message_id`, `client_msg_id`, `text`, `mode` (`prompt`, `steer`, `follow_up`) | Control plane, when it accepts a message |
-| `trigger.received` | `trigger_id`, `source` (`github_ci`, `schedule`, `webhook`, `recovery`), `text` (the prompt the agent will see), `summary`, `ref` (free-form object: repository, branch, run URL) | Control plane, when a webhook or schedule wakes a thread |
-| `turn.started` | `trigger` (`user`, `trigger`), `input_seqs` (the `seq` of each input this turn consumes at start) | Daemon |
-| `turn.completed` | `status` (`completed`, `aborted`, `failed`), `error` (optional `{code, message}`), `usage` (see below), `duration_ms` | Daemon |
+| `message.user` | `message_id`, `client_msg_id`, `text`, `mode` (`queue`, `steer`) | Control plane, when it accepts a message |
+| `trigger.received` | `trigger_id`, `source` (`github_ci`, `schedule`, `webhook`, `recovery`), `text` (the prompt the agent will see), `summary`, `ref` (free-form object: repository, branch, run URL) | Control plane, when a webhook or schedule wakes a thread, or after an interrupted turn |
+| `turn.started` | `trigger` (`user`, `trigger`), `input_seqs` (the inputs that started the turn) | Daemon |
+| `input.consumed` | `input_seq` | Daemon, when the harness takes an input into its context during a turn, or handles it without starting one |
+| `input.cancelled` | `input_seqs`, `reason` (`user`, `max_turn`, `no_events`, `offline`, `turn_closed`, `refused`) | Daemon, when inputs it held are dropped without reaching the harness's context |
+| `turn.completed` | `status` (`completed`, `aborted`, `failed`), `error` (optional `{code, message}`), `aborted_by` (optional, present when `status` is `aborted` and the cause is known: `user`, `max_turn`, `no_events`, `offline`), `usage`, `harness_usage` (optional: absent when the control plane closed the turn), `duration_ms` | Daemon; the control plane adds `usage`. The control plane writes it alone when it closes a turn itself (guarantee 5). |
 | `item.started` | `item` (see Items) | Daemon |
 | `item.completed` | `item`, in its final form | Daemon |
 | `context.compacted` | `tokens_before`, `tokens_after`, `summary_chars` | Daemon |
 
-`message.user` and `trigger.received` are the two **input** types. Each is
-delivered to the harness exactly once, in `seq` order (see Guarantees).
+`message.user` and `trigger.received` are the two **input** types. Every
+input reaches exactly one fate, recorded by exactly one event:
 
-`usage` is `{input_tokens, output_tokens, cache_read_tokens,
-cache_write_tokens, model_calls, cost_usd_micros}`. The daemon reports token
-counts as the harness saw them; the authoritative figures for billing are the
-ones the model proxy meters, and the control plane overwrites `usage` with
-them before it appends `turn.completed`.
+| Fate | Recorded by |
+|---|---|
+| It started a turn | `turn.started.input_seqs` |
+| The harness took it into a turn already running (`queue` or `steer`), or handled it without starting a turn | `input.consumed` (with `turn_id` in the first case, without in the second) |
+| It was dropped before the harness took it | `input.cancelled` (never carries a `turn_id`) |
+
+`input.cancelled.reason`: `user`, `max_turn`, `no_events` and `offline` are
+the causes of an abort (see `aborted_by`); `turn_closed` means the control
+plane had already closed the turn the inputs were queued behind (daemon
+protocol, Handshake); `refused` means the harness rejected the input.
+
+`mode` on `message.user`:
+
+- `queue` (the default) starts a turn when the agent is idle. When a turn is
+  running it waits until the agent would otherwise stop, and is then taken
+  into the same turn (`input.consumed`), not into a new one.
+- `steer` starts a turn when the agent is idle. When a turn is running it is
+  taken into that turn at the next point the harness can accept it (after
+  the running tool calls, before the next model call).
+
+Triggers behave as `queue`.
+
+**Usage.** `usage` and `harness_usage` share field names:
+
+| Field | `usage` | `harness_usage` |
+|---|---|---|
+| `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens` | yes | yes |
+| `model_calls` | yes | yes |
+| `model_cost_usd_micros` | yes | no |
+
+`usage` is authoritative. The control plane computes it from its usage
+ledger: the daemon's forwarder tags every model call with the open turn, and
+when `turn.completed` arrives the control plane waits up to 5 seconds for
+that thread's model calls still in flight, then sums the ledger rows for the
+turn. `harness_usage` is what the harness itself counted, kept as the daemon
+sent it.
 
 ### Items
 
-An item is one visible step of a turn. Every item has `id` and `kind`.
+An item is one visible step of a turn. Every item has `id`, `kind` and
+`title` (one line for the UI). A reader that does not know a `kind` renders
+the item as a generic step showing `title`.
 
-| `kind` | Extra fields |
-|---|---|
-| `agent_message` | `text` |
-| `reasoning` | `text` (a summary of the model's thinking, when the model provides one) |
-| `tool_call` | `tool` (name), `channel` (`shell`, `files`, `browser`, `pixels`, `accessibility`, `nanode`, `other`), `title` (one line for the UI), `input` (JSON as given to the tool), `status` (`running`, `ok`, `error`), `output` (`{text, truncated, total_bytes}`), `exit_code` (optional), `terminal_id` (optional: the terminal the command ran in), `duration_ms` (on completion) |
+| `kind` | `title` | Extra fields |
+|---|---|---|
+| `agent_message` | `Message` | `text` |
+| `reasoning` | `Thinking` | `text` (a summary of the model's thinking, when the model provides one) |
+| `tool_call` | chosen per tool (the command, the path) | `tool` (name), `channel` (`shell`, `files`, `browser`, `pixels`, `accessibility`, `nanode`, `other`), `input` (JSON as given to the tool), `status` (`running`, `ok`, `error`), `output` (`{text, truncated, total_bytes}`), `exit_code` (optional), `terminal_id` (optional: the terminal the command ran in), `duration_ms` (on completion) |
 
 `item.started` carries the item as known at the start (`text` empty, `status`
 `running`, no `output`). `item.completed` carries the whole item. A reader
@@ -71,10 +106,22 @@ Tool output in an event is capped at 32 KiB: the first 8 KiB and the last
 
 | Type | `data` | Written by |
 |---|---|---|
-| `approval.requested` | `approval_id`, `kind` (`push_default_branch`, `deploy`, `spend`, `other`), `summary`, `details` (object), `expires_at` (optional) | Control plane, on a daemon request |
-| `approval.resolved` | `approval_id`, `decision` (`approved`, `denied`), `by` (`user`, `timeout`, `policy`) | Control plane |
+| `approval.requested` | `approval_id`, `kind` (`push_default_branch`, `deploy`, `spend`, `other`), `summary`, `details` (object), `item_id` (optional: the tool call that asked), `expires_at` (optional) | Control plane, on a daemon request |
+| `approval.resolved` | `approval_id`, `decision` (`approved`, `denied`, `cancelled`), `by` (`user`, `timeout`, `policy`, `daemon`, `turn_closed`) | Control plane |
 | `artifact.created` | `artifact_id`, `kind` (`video`, `screenshot`, `file`, `diff`, `pull_request`, `preview`), `title`, `mime` (optional), `bytes` (optional), `duration_ms` (optional, video), `url` (optional, for things that live elsewhere such as a pull request), `stored` (true when the bytes are in Nanode's storage), `expires_at` (optional) | Control plane, on a daemon request |
-| `notice` | `level` (`info`, `warning`, `error`), `code` (stable string), `message` | Either |
+| `notice` | `level` (`info`, `warning`, `error`), `code` (stable string, listed in [client-protocol.md](client-protocol.md#codes)), `message` | Either |
+
+Every approval gets exactly one `approval.resolved`. `by` is `user` for a
+decision from a client, `timeout` when `expires_at` passed, `policy` when a
+rule decided without asking, `daemon` when the daemon withdrew the request
+because the run that asked ended (decision `cancelled`), and `turn_closed`
+when the control plane closed the turn the approval belonged to (decision
+`cancelled`).
+
+For `kind: push_default_branch`, `details` is `{repo, ref, new_sha}`:
+`repo` as `owner/name`, `ref` as `refs/heads/<branch>`, and the commit the
+push will set the branch to. The git proxy lets a push through only against
+an approved approval with the same three values (daemon-protocol.md, Git).
 
 A stored artifact is fetched through the client protocol, which returns a
 short-lived signed URL. The storage path is never in an event.
@@ -84,12 +131,31 @@ short-lived signed URL. The storage path is never in an event.
 | Type | `data` | Written by |
 |---|---|---|
 | `thread.created` | `title`, `repo` (optional `{provider, owner, name, base_branch}`), `model` | Control plane |
-| `thread.state` | `state` (see data-model.md), `reason` (stable string such as `user_message`, `idle`, `aged`, `trigger`, `capacity`, `error`), `detail` (optional) | Control plane |
+| `thread.state` | `state` (see data-model.md), `reason` (stable string such as `user_message`, `pending_input`, `idle`, `aged`, `trigger`, `capacity`, `capsule_stale`, `deleted`, `error`), `detail` (optional) | Control plane |
 | `capsule.written` | `capsule_n`, `at_seq`, `bytes`, `new_bytes` (uploaded this time) | Control plane, when a capsule is committed |
 | `thread.restored` | `capsule_n`, `at_seq` | Control plane, after a cold restore completes |
 | `terminal.opened` | `terminal_id`, `title`, `owner` (`agent`, `user`), `cols`, `rows` | Daemon |
 | `terminal.closed` | `terminal_id`, `exit_code` (optional) | Daemon |
 | `desktop.state` | `running`, `control` (`agent`, `user`), `reason` | Daemon |
+
+### What the daemon may write
+
+The daemon may append only `turn.started`, `turn.completed`, `item.started`,
+`item.completed`, `input.consumed`, `input.cancelled`, `context.compacted`,
+`notice`, `terminal.opened`, `terminal.closed` and `desktop.state`. The
+control plane checks each against the thread's open turn:
+
+| Event | `turn_id` must be |
+|---|---|
+| `turn.started` | absent from the log so far, with no turn open |
+| `turn.completed`, `item.*`, `context.compacted` | the open turn |
+| `input.consumed` | the open turn, or absent (handled without a turn) |
+| `input.cancelled` | absent |
+| `notice`, `terminal.*`, `desktop.state` | absent, or the open turn |
+
+An event whose `turn_id` names a turn the control plane has already closed is
+acknowledged and dropped. Any other type or `turn_id` closes the daemon's
+socket with code 4400.
 
 ## Ephemeral deltas
 
@@ -98,11 +164,23 @@ short-lived signed URL. The storage path is never in an event.
 ```
 
 `kind` is `text` (for `agent_message`), `reasoning`, or `tool_output`.
-`offset` is the number of characters of this item and kind that came before
-this delta. Deltas have no `seq` and are not stored.
+`offset` is the number of characters of this item and kind that come before
+this delta's `text`. Deltas have no `seq` and are not stored.
 
 The control plane coalesces deltas for the same item and kind and forwards
-them about every 50 ms.
+them about every 50 ms. For each open item it holds the text streamed so far,
+for the snapshot a subscriber receives in `caught_up` (client-protocol.md).
+For `text` and `reasoning` it holds all of it. For `tool_output` it holds
+only the last 32 KiB, cut on a character boundary. A snapshot of an open item
+is `{item_id, kind, text, text_offset}`, where `kind` is the delta kind and
+`text_offset` is the number of characters that came before `text` (0 unless
+the window cut the start off).
+
+After every `welcome` (daemon-protocol.md) the daemon sends, for each item
+still open, one delta at offset 0 with the item's full text. For
+`tool_output` longer than 32 KiB that delta instead carries the last 32 KiB
+at its true offset. This rewinds and repairs every viewer that holds at least
+that offset.
 
 ## Guarantees
 
@@ -118,51 +196,72 @@ fail loudly instead of weakening it.
 3. Within a turn: `turn.started`, then its items, then `turn.completed`. For
    an item: `item.started`, then its deltas, then `item.completed`. Items of
    one turn may overlap each other (parallel tool calls).
-4. The input that starts a turn has a lower `seq` than that turn's
-   `turn.started`. A `steer` message accepted during a turn appears at the
-   position where it was accepted.
+4. An input that starts a turn has a lower `seq` than that turn's
+   `turn.started`. An input taken into a running turn has a lower `seq` than
+   its `input.consumed`, which comes before that turn's `turn.completed`.
 5. At most one turn is open per thread. `turn.started` is never appended
-   while an earlier turn has no `turn.completed`; if a daemon dies mid-turn,
-   the control plane appends `turn.completed` with `status: failed` and code
-   `daemon_lost` before anything else happens in the thread.
+   while an earlier turn has no `turn.completed`. When a turn cannot be
+   finished by its daemon, the control plane appends `turn.completed` with
+   `status: failed` itself, before anything else happens in the thread:
+   code `daemon_lost` when the daemon has been gone for 120 seconds, and
+   code `daemon_restarted` when a daemon connects with a new `boot_id`. Open
+   approvals of that turn are resolved `cancelled`, by `turn_closed`.
+6. A turn ends within `max_turn_secs` (a user setting, default 7200) of its
+   `turn.started`, or 15 minutes after the daemon last sent anything for it
+   (event or delta), whichever comes first: the control plane aborts it and
+   it ends with `status: aborted` and `aborted_by` `max_turn` or `no_events`,
+   or, if the daemon does not close it within 60 seconds of the abort, with
+   `status: failed` and code `daemon_lost`.
 
 **Delivery to clients**
 
-6. Durable events are delivered at least once. A client applies an event
+7. Durable events are delivered at least once. A client applies an event
    only if its `seq` is exactly one more than the last it applied, and drops
-   events with a `seq` it already has. With that rule delivery is effectively
+   events with a `seq` it already has. A client that receives a `seq` more
+   than one above the last it applied has seen a gap; it resubscribes from
+   the last `seq` it applied. With these rules delivery is effectively
    exactly once.
-7. A client that reconnects and states the last `seq` it applied receives
+8. A client that subscribes and states the last `seq` it applied receives
    every later event, in order, with no gap between the replayed events and
-   live ones.
-8. Deltas are best effort. They can be dropped, never reordered or
-   duplicated within one connection. A client appends a delta only when
-   `offset` equals the length it holds for that item and kind; a larger
-   offset means a gap, and the client waits for the next baseline or for
-   `item.completed`. `item.completed` always replaces whatever the client
-   accumulated.
+   live ones. The control plane registers the live listener before it reads
+   the log, and skips buffered live events that the replay already sent.
+9. Deltas are best effort. They can be dropped, never reordered or
+   duplicated within one connection. The control plane forwards a delta for
+   an item only after it has fanned out that item's `item.started`; it
+   flushes pending deltas for the item before fanning out its
+   `item.completed` and drops any that arrive after; and it sends a
+   subscriber no delta for a thread before that thread's `caught_up`.
+10. A client keeps, per open item and kind, the text it holds and its
+    length (counting `text_offset` from a snapshot). A delta whose `offset`
+    is at or below that length truncates the held text to `offset` and
+    appends; a larger `offset` is a gap, and the client ignores the delta and
+    waits for the next snapshot, repair delta or `item.completed`.
+    `item.started` never clears text a client already holds.
+    `item.completed` always replaces whatever the client accumulated.
 
 **Delivery from the daemon**
 
-9. The daemon numbers the durable events it emits with a counter `n` that
-   starts at 1 for each `boot_id`. The control plane appends an event only if
-   `(thread_id, boot_id, n)` is new, and only in `n` order, so a resend after
-   a reconnect neither duplicates nor reorders. The daemon keeps an event
-   until the control plane acknowledges it.
-10. An input is identified by the `seq` of its event. The control plane sends
-    inputs in `seq` order and resends any the daemon has not acknowledged.
-    The daemon ignores an input whose `seq` is not greater than the last one
-    it accepted, and stores that high-water mark in the capsule, so a
-    restored thread does not replay old inputs. An input is never lost. It
-    reaches the harness exactly once, with one exception: if the daemon
-    process dies after the harness took an input and before the daemon
-    recorded it, the input is delivered a second time.
+11. The daemon numbers the durable events it emits with a counter `n` that
+    starts at 1 for each `boot_id`. The control plane appends an event only
+    if `n` is exactly one above the last it took for that `boot_id`, so a
+    resend after a reconnect neither duplicates nor reorders. The daemon
+    keeps an event until the control plane acknowledges it.
+12. The daemon is the authority on which inputs it has taken. Its mark,
+    `last_input_seq`, is the highest `seq` such that every input at or below
+    it has been consumed (persisted in the harness's session) or cancelled.
+    On every connection the control plane sends every input above the mark,
+    in `seq` order; the daemon drops any it already holds in the harness's
+    queue or has already consumed. After a restore the mark is the
+    manifest's. An input is never lost and never cancelled except as
+    `input.cancelled` records. It reaches the harness exactly once, with one
+    exception: if the daemon process dies after the harness took an input
+    and before the daemon recorded it, the input is delivered a second time.
 
 **Durability**
 
-11. An event the control plane has acknowledged to its writer is in
+13. An event the control plane has acknowledged to its writer is in
     Postgres. Acknowledgement happens after commit.
-12. A user message is acknowledged to the client only after its
+14. A user message is acknowledged to the client only after its
     `message.user` event is committed. A client that got no acknowledgement
     resends with the same `client_msg_id`, and the control plane returns the
     original `seq` instead of appending again.

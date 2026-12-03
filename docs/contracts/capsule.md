@@ -8,18 +8,29 @@ of truth for a cold thread.
 
 | Part | Contents |
 |---|---|
-| Conversation | The harness session log, and the latest compaction summary when there is one |
-| Workspace | Per repository: remote URL, base commit, work branch (pushed, or bundled), uncommitted changes as a patch, untracked files under a size cap |
+| Conversation | The harness session log, with secret values redacted (daemon-protocol.md, Secrets), and the latest compaction summary when there is one |
+| Workspace | Per repository: remote URL, base commit, branch, head commit, and a git bundle holding the commits since the base plus two work-in-progress commits (the index, and the tracked files as they are on disk); untracked files under a size cap. Files in the workspace outside any repository, under the same caps. |
 | Environment recipe | Base image name, setup script, and the tools installed since the base image |
 | Agent notes | `notes.md`, kept current by the agent: what it was doing, what it decided, what comes next |
-| Manifest | Schema version, part list with checksums and sizes, the event `seq` at capture |
+| Manifest | Schema version, part list with checksums and sizes, the event `seq` and input mark at capture |
 
-Left out on purpose: dependency caches (`node_modules`, `target`, `.venv`
-and the like), build output, browser profiles, anything matched by
-`.gitignore` beyond the untracked-file cap, and **every secret**. The
-capsule writer never reads environment variables into the capsule, and
-skips files named in its deny list (`.env*`, `*.pem`, `*.key`, `id_*`,
-`.netrc`, `.git-credentials`, and the daemon's own token files).
+Left out on purpose, and listed in the manifest's `omitted` so a restore can
+say what is missing:
+
+| Not captured | `omitted.reason` |
+|---|---|
+| Files over `untracked_file_cap` (default 5 MiB), or past `untracked_total_cap` (default 50 MiB) in all | `over_file_cap`, `over_total_cap` |
+| Untracked or loose files matching the deny list: `.env*`, `*.pem`, `*.key`, `id_*`, `.netrc`, `.git-credentials`, and the daemon's own token files | `secret_file` |
+| Files ignored by `.gitignore` (one entry per ignored path as `git status --ignored --porcelain` lists it) | `ignored` |
+| Dependency caches and build output outside any repository (`node_modules`, `target`, `.venv`, `__pycache__`, `.cache`) | `cache` |
+| Stashes | `stash` |
+| Local branches other than the current one | `branch` |
+| Submodule contents (the submodule commit recorded in the parent is kept) | `submodule` |
+| Git LFS objects (the pointer files are kept) | `lfs` |
+
+The capsule writer never reads environment variables into the capsule. The
+deny list applies to untracked and loose files; a file the repository tracks
+is part of its commits.
 
 ## Storage layout
 
@@ -29,12 +40,17 @@ capsules/{user_id}/{thread_id}/manifests/{n}.json      the manifest for capsule 
 ```
 
 Parts are content-addressed so a part that did not change since the last
-capsule (usually the repository bundle) is not uploaded again. The control
-plane keeps the two newest manifests per thread and deletes blobs that
-neither refers to.
+capsule is not uploaded again. Every blob is at most 512 MiB, and a capsule
+at most 2 GiB in all (daemon-protocol.md, Quotas). Blobs are zstd-compressed
+tar archives, git bundles or plain files, as the manifest says.
 
-Every blob is at most 512 MiB. Blobs are zstd-compressed tar archives or
-plain files, as the manifest says.
+The control plane keeps its record of blobs in Postgres (`capsule_blobs`,
+data-model.md): which exist, their size as storage reports it, whether their
+checksum has been verified, and since when no retained manifest refers to
+them. It keeps the two newest manifests per thread. A blob that no retained
+manifest refers to is deleted by the sweep once it has been unreferenced for
+24 hours, which leaves any capsule write in progress time to finish. Commit
+and sweep each take the thread's advisory lock, so they never interleave.
 
 ## Manifest
 
@@ -46,6 +62,7 @@ plain files, as the manifest says.
   "created_at": "2026-12-03T01:02:03.123Z",
   "at_seq": 118,
   "last_input_seq": 97,
+  "consumed_input_seqs": [99],
   "daemon_version": "0.1.0",
   "harness": {
     "name": "pi",
@@ -63,41 +80,66 @@ plain files, as the manifest says.
       "head_commit": "9c1e…",
       "pushed": false,
       "bundle": { "blob": "sha256:…", "bytes": 10422, "format": "git-bundle" },
-      "patch": { "blob": "sha256:…", "bytes": 731, "format": "git-diff-binary" },
+      "wip_index_commit": "a71b…",
+      "wip_worktree_commit": "0d3c…",
       "untracked": { "blob": "sha256:…", "bytes": 2048, "format": "tar+zstd", "files": 3 }
     }
   ],
+  "loose_files": { "blob": "sha256:…", "bytes": 512, "format": "tar+zstd", "files": 1 },
   "env": {
     "base_image": "nanode-base:2026-12-01",
     "setup_script": { "blob": "sha256:…", "bytes": 212, "format": "text" },
     "installed": { "apt": ["ripgrep"], "npm_global": ["pnpm@9"], "pip": [], "steps": ["curl -fsSL https://bun.sh/install | bash"] }
   },
   "notes": { "blob": "sha256:…", "bytes": 640, "format": "text" },
-  "omitted": [ { "path": "web/data/big.sqlite", "reason": "over_file_cap", "bytes": 73400320 } ],
+  "omitted": [ { "path": "web/data/big.sqlite", "reason": "over_file_cap", "bytes": 73400320 },
+               { "path": "web/.env", "reason": "secret_file" } ],
   "total_bytes": 62264
 }
 ```
 
 Field notes:
 
+- `n` is assigned by the control plane. The daemon sends the manifest
+  without it, and the stored manifest has it.
 - `at_seq` is the `seq` of the last event the control plane had acknowledged
   to the daemon when the capsule was captured. A restored thread's history
   continues from the control plane's log, not from this number; it is a
   consistency marker.
-- `last_input_seq` is the highest input the harness had accepted. After a
-  restore the daemon ignores inputs at or below it.
-- `pushed: true` means `head_commit` is reachable on the remote under
-  `branch`, so no bundle is needed. Otherwise `bundle` holds
-  `base_commit..branch`.
-- `patch` is `git diff --binary HEAD` (staged and unstaged together). The
-  split between staged and unstaged is not preserved.
+- `last_input_seq` is the daemon's input mark at capture (events.md,
+  guarantee 12), and `consumed_input_seqs` the inputs above it that were
+  already consumed (omitted when there are none). After a restore the daemon
+  drops inputs at or below the mark and those listed.
+- `remote` is the canonical GitHub URL, as the repository's configuration
+  shows it; git reaches it through the control plane's proxy
+  (daemon-protocol.md, Git). It is omitted for a repository without a
+  remote.
+- `base_commit` is the merge base of `head_commit` with the remote's
+  `base_branch`. It is omitted, with `base_branch`, when there is no remote
+  or no merge base can be found.
+- `branch` is omitted when HEAD is detached.
+- `pushed` records whether `head_commit` was on the remote under `branch`
+  at capture. It is informational; a restore never depends on it.
+- `bundle` is always present. It holds the refs `refs/nanode/head`
+  (`head_commit`), `refs/nanode/wip-index` (`wip_index_commit`) and
+  `refs/nanode/wip-worktree` (`wip_worktree_commit`), with `base_commit` as
+  its only prerequisite. Without a `base_commit` the bundle is complete and
+  has no prerequisite. A restore takes the work from the bundle and only
+  `base_commit` from the remote, so a deleted or force-moved remote branch
+  cannot break it.
+- `wip_index_commit` is a commit whose tree is the index and whose parent is
+  `head_commit`. `wip_worktree_commit` is a commit whose tree is every
+  tracked file as it is on disk and whose parent is `wip_index_commit`.
+  Together they keep binary files, file modes, deletions and the split
+  between staged and unstaged changes.
 - `untracked` holds files `git ls-files --others --exclude-standard` lists,
-  each at most `untracked_file_cap` (default 5 MiB) and at most
-  `untracked_total_cap` (default 50 MiB) in all; anything over goes to
-  `omitted`.
+  within the caps. `loose_files` holds files in the workspace outside any
+  repository, within the same caps; both are omitted when empty.
 - `env.installed.steps` are commands the agent recorded with the
   `record_setup_step` tool. The others are found by comparing package lists
   with the base image's.
+- `omitted` entries are `{path, reason, bytes?, detail?}`, with the reasons
+  in the table above. `detail` names the stash, branch or LFS object count.
 - A `blob` reference is `sha256:` plus the lower-case hex digest of the
   stored bytes. `bytes` is the stored size.
 
@@ -108,58 +150,129 @@ Unknown fields are ignored by readers. A reader refuses a manifest whose
 
 The daemon writes a capsule:
 
-- at the end of every agent turn, and
-- when the control plane asks, which it does before every pause.
+- at the end of every agent turn;
+- when the control plane asks (`capsule.write`), which it does before every
+  pause; and
+- every 10 minutes while a turn is open, counted from the last capsule.
 
-A crash therefore never loses more than one turn.
+Capsule writes run one at a time. Once a write has started it runs to the
+end in the background, whatever else happens (a new turn starts, inputs
+arrive). A write asked for while another is running starts when that one
+ends; several such requests become one write.
+
+While writes succeed, losing the sandbox loses at most the work since the
+end of the previous turn, or ten minutes of a long turn. When a write fails
+the previous capsule stays in force, and the loss grows until a write
+succeeds (data-model.md, `capsule_stale`).
 
 Steps:
 
-1. Build each part into a temporary file and hash it.
-2. Ask the control plane which blobs it lacks (`capsule.begin`); receive a
-   short-lived upload URL for each missing one.
-3. Upload the missing blobs.
-4. Send the manifest (`capsule.commit`). The control plane checks every
-   referenced blob exists with the stated size, stores the manifest, moves
-   the thread's `capsule_n` forward, and appends `capsule.written`.
+1. Build each part into a temporary file and hash it. For each repository:
+   1. Record `head_commit` and `branch`; fetch `base_branch` from the remote
+      and compute `base_commit` (if the fetch fails, use the remote-tracking
+      ref already there; if there is none, omit `base_commit`).
+   2. `wip_index_commit`: `git write-tree`, then `git commit-tree` with
+      parent `head_commit`.
+   3. `wip_worktree_commit`: copy the index to a temporary file, and with
+      `GIT_INDEX_FILE` pointing at it run `git add -u` and `git write-tree`,
+      then `git commit-tree` with parent `wip_index_commit`.
+   4. Both commits use author and committer `nanode <nanode@invalid>` and
+      the committer date of `head_commit`, so an unchanged workspace yields
+      the same commit ids.
+   5. Point the three `refs/nanode/*` refs at their commits and
+      `git bundle create` with them, excluding `base_commit` when there is
+      one. If the three commits are the same as in the last capsule, reuse
+      its bundle blob.
+   6. Archive the untracked files and record `omitted`.
+2. Copy the harness session log up to its last complete line, redacting
+   secret values.
+3. Ask the control plane which blobs it lacks (`capsule.begin`); receive a
+   short-lived upload URL for each missing one, valid for that one key.
+4. Upload the missing blobs.
+5. Send the manifest (`capsule.commit`). The control plane validates it
+   (below), assigns `n`, stores the manifest, moves the thread's `capsule_n`
+   forward, clears `capsule_stale`, mirrors `last_input_seq`, and appends
+   `capsule.written`.
 
-A capsule exists only once step 4 succeeds. A failure at any step leaves the
+A capsule exists only once step 5 succeeds. A failure at any step leaves the
 previous capsule in force. The daemon skips the write when nothing changed
-since the last capsule (same part hashes and same `last_input_seq`).
+since the last capsule (same commits, same part hashes, same input mark).
 
-Writing must not block the next turn: an input that arrives while a capsule
-is being written is delivered at once, and the write in progress is
-abandoned in favour of the one at the end of the new turn, unless the
-control plane asked for it.
+**Validation on commit.** Under the thread's advisory lock the control
+plane checks that `thread_id` is the thread of the daemon's token; that
+`schema` is known; that every blob reference has the form above; and that
+every referenced blob exists in storage under this thread's prefix, taking
+its size from storage, not from the manifest, which must agree. It enforces
+the per-blob and per-capsule caps on those sizes. It never fetches a URL
+found in a manifest. A failed check is `manifest_invalid`, `blob_missing`,
+`blob_too_large` or `quota_exceeded`.
 
 ## Restoring
 
 Given a manifest and a fresh VM built from `env.base_image`, with a daemon
-that has just connected:
+that has just connected (`welcome.restore`):
 
-1. Download and verify every blob (checksum and size).
-2. For each repository: clone `remote` and check out `base_commit`; if a
-   bundle is present, fetch `branch` from it, otherwise fetch `branch` from
-   the remote; check out `branch` at `head_commit`; apply `patch`; unpack
-   `untracked`.
-3. Run the environment recipe: the setup script, then the recorded installs
-   in the order apt, npm, pip, steps. A failing step is reported as a
-   `notice` and does not stop the restore.
-4. Put back `notes.md` and the harness session, and start the harness
+1. Download every blob and verify its checksum and size, retrying a failed
+   download up to three times.
+2. For each repository, with the agent's git configuration already in place
+   (daemon-protocol.md, Git):
+   1. With a `remote`: `git clone --no-checkout <remote> <path>`, and if
+      `base_commit` is set but absent, `git fetch origin <base_commit>`.
+      Without one: `git init <path>`.
+   2. `git bundle verify`, then
+      `git fetch <bundle> 'refs/nanode/*:refs/nanode/*'`.
+   3. With a `branch`: `git checkout -B <branch> <head_commit>`. Without:
+      `git checkout --detach <head_commit>`.
+   4. `git read-tree <wip_index_commit>`: the index is as it was.
+   5. `git restore --source=<wip_worktree_commit> --worktree -- .`: tracked
+      files on disk are as they were, including deletions, and the index is
+      untouched.
+   6. Delete the three `refs/nanode/*` refs.
+   7. Unpack `untracked` into the repository.
+3. Unpack `loose_files` into the workspace.
+4. Put back `notes.md` and the harness session, set the input mark from
+   `last_input_seq` and `consumed_input_seqs`, and start the harness
    resuming that session.
-5. Report `restored` to the control plane with the manifest's `n`.
+5. Send `restore.done` with the manifest's `n` and the input mark. If
+   `omitted` has `secret_file` entries, post a `notice`
+   (`files_not_restored`) naming them.
+6. In the background, as the agent's user, run the environment recipe: the
+   setup script, then the recorded installs in the order apt, npm, pip,
+   steps, each under a 10-minute timeout. A failing step posts a `notice`
+   (`setup_step_failed`) and does not stop the others. The thread accepts
+   input meanwhile.
 
-If step 1 or 2 fails the restore fails, the control plane tries once more in
-a new VM, and then marks the thread `failed`.
+**Unpacking.** Every tar part is unpacked with these rules: an entry with an
+absolute path, a `..` component, or of type device, socket or FIFO is
+refused; no entry is written through a symlink, whether the symlink was on
+disk or came earlier in the archive. Refused entries are skipped and listed
+in `restore.done.warnings`.
+
+If any of steps 1 to 4 fails, `restore.done` reports `ok: false`. The
+control plane destroys that VM and restores manifest `n − 1` into a new one,
+posting a `notice` (`restored_older_capsule`). If there is no `n − 1`, or it
+fails too, the thread is marked `failed`.
+
+## Verify before destroy
+
+Archiving (data-model.md) destroys a sandbox only after the latest capsule
+is proven readable: the control plane streams every blob of that manifest
+whose checksum it has not yet verified, computes its SHA-256 and compares it
+with the name. Each match is recorded, so a blob is verified once. A
+mismatch means the capsule cannot be trusted; the thread is handled as
+`capsule_stale` and nothing is destroyed.
 
 ## The restore test
 
 The exit test for phase 3, and a regression test afterwards:
 
-1. Run a turn that edits a repository and leaves uncommitted and untracked
-   changes.
+1. Run a turn that edits a repository and leaves staged changes, unstaged
+   changes (including a binary file and a file mode change), a deleted
+   tracked file, untracked files, and a `.env` file.
 2. Let the thread go cold. Confirm the provider reports no sandbox for it.
 3. Send a message asking what the agent was doing.
-4. In the new VM, confirm: the branch, head commit, uncommitted diff and
-   untracked files match; the harness receives the earlier conversation; the
-   agent's notes are present; the project's tests run.
+4. In the new VM, confirm: the branch and head commit match; `git diff
+   --cached` and `git diff` match the originals; the untracked files are
+   there and the `.env` file is not, with a `files_not_restored` notice; the
+   harness receives the earlier conversation; the agent's notes are present;
+   the project's tests run.
