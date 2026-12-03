@@ -236,6 +236,32 @@ pub fn end_left(text: &str, key: &str) -> bool {
     ended
 }
 
+/// Yama's setting of who may trace a process.
+const PTRACE_SCOPE: &str = "/proc/sys/kernel/yama/ptrace_scope";
+
+/// What to write to [`PTRACE_SCOPE`], given whether the daemon is root and
+/// what it holds now (`None`: no Yama): `1` in place of `0`, so that a
+/// process may trace only its own descendants, nothing otherwise.
+fn ptrace_scope_raise(root: bool, current: Option<&str>) -> Option<&'static str> {
+    (root && current.map(str::trim) == Some("0")).then_some("1")
+}
+
+/// Where it can, makes the agent unable to trace the user's programs in
+/// the terminals it does not run itself (every terminal runs as the agent
+/// user): Yama's `ptrace_scope` goes from 0 to 1. A container usually
+/// cannot write it; that is no error.
+pub fn harden_ptrace() {
+    let root = nix::unistd::Uid::effective().is_root();
+    let current = std::fs::read_to_string(PTRACE_SCOPE).ok();
+    let Some(value) = ptrace_scope_raise(root, current.as_deref()) else {
+        return;
+    };
+    match std::fs::write(PTRACE_SCOPE, value) {
+        Ok(()) => tracing::info!("ptrace_scope raised to {value}: a process may trace only its descendants"),
+        Err(e) => tracing::info!(error = %e, "ptrace_scope is 0 and cannot be raised"),
+    }
+}
+
 /// Sends `signal` to the foreground process group of `shell`'s terminal.
 /// Returns that group.
 pub fn signal_foreground(shell: i32, signal: Signal) -> Option<i32> {
@@ -359,5 +385,15 @@ mod tests {
         assert!(end_now(&target));
         let _ = child.wait();
         assert!(!end_now(&target));
+    }
+
+    #[test]
+    fn ptrace_scope_is_raised_from_0_by_root_only() {
+        assert_eq!(ptrace_scope_raise(true, Some("0\n")), Some("1"));
+        for kept in ["1\n", "2", "3", "x"] {
+            assert_eq!(ptrace_scope_raise(true, Some(kept)), None, "{kept}");
+        }
+        assert_eq!(ptrace_scope_raise(true, None), None, "no Yama");
+        assert_eq!(ptrace_scope_raise(false, Some("0")), None, "not root");
     }
 }

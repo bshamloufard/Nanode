@@ -229,6 +229,7 @@ pub fn start(
     // The user's secrets, read afresh each time a terminal is made, so a
     // deleted secret is in no shell opened afterwards.
     let secrets = Secrets::default();
+    crate::term::procs::harden_ptrace();
     let terms = crate::term::Terminals::new(
         runner.clone(),
         &settings.home,
