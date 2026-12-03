@@ -108,6 +108,9 @@ enum Internal {
     },
     /// Phase 6 (terminals): a terminal opened or closed.
     Terminal(crate::term::Report),
+    /// The firewall's rules went away and could not be put back: the
+    /// owner's notice.
+    FirewallLost(String),
 }
 
 /// What the last `status` said, to send one on every change.
@@ -174,6 +177,9 @@ const GIT_USERNAME: &str = "x-nanode";
 
 /// The title Nanode's extension gives its approval dialogs.
 const APPROVAL_TITLE: &str = "nanode-approval";
+
+/// Why no terminal is made when the agent's processes may not run.
+const UNSAFE_TO_RUN: &str = "the agent's processes cannot run safely on this machine; see the notice";
 
 /// Starts the core. Returns where the connection sends its messages, and
 /// the terminals, whose requests and frames the connection hands them
@@ -246,7 +252,15 @@ pub fn start(
     });
     if fatal {
         // A shell would run as root, or past a firewall that is missing.
-        terms.refuse("the agent's processes cannot run safely on this machine; see the notice".to_owned());
+        terms.refuse(UNSAFE_TO_RUN.to_owned());
+    }
+    // The rules are read again on a timer: a root process that reloads the
+    // machine's firewall removes them, and the agent must then stop.
+    if let Some(rules) = firewall.watch.clone() {
+        let lost = internal_tx.clone();
+        tokio::spawn(crate::firewall::watch(rules, move |message| {
+            let _ = lost.send(Internal::FirewallLost(message));
+        }));
     }
     if let Some(ms) = settings.test.status_ms {
         timing.status = Duration::from_millis(ms);
@@ -1951,6 +1965,11 @@ impl Core {
         // A turn the crash ended is a turn's end too.
         self.changes += 1;
         self.ask_write(None, false);
+        if self.harness_blocked {
+            // Stopped on purpose (the firewall is gone): not restarted.
+            self.harness = HarnessStatus::Unavailable;
+            return;
+        }
 
         let now = Instant::now();
         self.crashes.push_back(now);
@@ -2489,6 +2508,7 @@ impl Core {
                 let key = self.new_key("tool");
                 self.add_request_until(key, *call, Purpose::Tool(reply), deadline);
             }
+            Internal::FirewallLost(message) => self.on_firewall_lost(&message),
             Internal::Terminal(report) => {
                 // `status` follows from the run loop, which sees the change.
                 let data = match report {
@@ -2870,6 +2890,25 @@ impl Core {
                 )),
             );
         }
+    }
+
+    /// The firewall's rules went away while the daemon ran and could not be
+    /// put back: the agent stops as if they had never been added. The
+    /// harness and every terminal end, none starts again, and the owner
+    /// gets the notice a firewall that cannot be added gives at start.
+    fn on_firewall_lost(&mut self, message: &str) {
+        self.harness_blocked = true;
+        self.harness = HarnessStatus::Unavailable;
+        self.restart_at = None;
+        self.terms.refuse(UNSAFE_TO_RUN.to_owned());
+        let terms = self.terms.clone();
+        tokio::spawn(async move { terms.end_all().await });
+        // Its exit is handled as any other, and it is not restarted.
+        if let Some(pi) = self.pi.take() {
+            tokio::spawn(pi.stop(Duration::from_secs(1)));
+        }
+        let message = format!("{message}; the harness is stopped");
+        self.notice(NoticeLevel::Error, codes::HARNESS_UNAVAILABLE, &message);
     }
 
     async fn shut_down(&mut self) {
@@ -3408,6 +3447,185 @@ mod tests {
             }
             assert!(answered, "shutdown {id}: the stop came before its answer");
         }
+        rt.shutdown_background();
+    }
+
+    /// Firewall rules that go away while the daemon runs, and cannot be
+    /// put back, end the terminals and refuse new ones, with the notice
+    /// the daemon gives at start when it cannot add them.
+    #[test]
+    fn a_firewall_that_goes_away_stops_the_agent() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let dir = tempfile::tempdir().expect("tmp");
+        // A stand-in `nft`: the table is gone and cannot be added again.
+        // Copied into place by another process, so that no child forked
+        // meanwhile holds it open for writing.
+        let source = dir.path().join("nft.sh");
+        std::fs::write(
+            &source,
+            "#!/bin/sh\n\
+             if [ \"$1\" = -f ]; then cat >/dev/null; echo 'Error: Operation not permitted' >&2; exit 1; fi\n\
+             echo 'Error: No such file or directory' >&2; exit 1\n",
+        )
+        .expect("write");
+        let nft = dir.path().join("nft");
+        assert!(
+            std::process::Command::new("install")
+                .arg("-m")
+                .arg("755")
+                .arg(&source)
+                .arg(&nft)
+                .status()
+                .expect("install")
+                .success()
+        );
+        let home = dir.path().join("home");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let settings = Settings {
+            home,
+            workspace,
+            pi_bin: dir.path().join("no-pi"),
+            extension_dir: dir.path().join("no-extension"),
+            agent_user: None,
+            allow_root_agent: true,
+            exe: dir.path().join("no-nanoded"),
+            chromium_bin: None,
+            firewall: Some("metadata".to_owned()),
+            firewall_closed_ports: None,
+            test: Default::default(),
+        };
+        let firewall = crate::firewall::Report {
+            watch: Some(crate::firewall::Watch {
+                nft,
+                plan: crate::firewall::Plan {
+                    metadata: true,
+                    closed: None,
+                },
+                every: Duration::from_millis(300),
+            }),
+            ..Default::default()
+        };
+        let (stop, _stopped) = watch::channel(false);
+        let (target, _target) = watch::channel(Target::default());
+        let forwarder = "127.0.0.1:9".parse().expect("address");
+        let (core, _task, terms) = {
+            let _rt = rt.enter();
+            start(
+                settings,
+                Resolution::Same,
+                firewall,
+                Uuid::new_v4(),
+                stop,
+                target,
+                forwarder,
+            )
+        };
+        let welcome: Welcome = serde_json::from_value(json!({
+            "protocol": 1,
+            "thread_id": Uuid::new_v4(),
+            "session_token": "fake-session-token",
+            "proxy_token": "fake-proxy-token",
+            "git_token": "fake-git-token",
+            "acked_event_n": 0,
+            "resolved_approvals": [],
+            "config": {
+                "model": "fake-model",
+                "git_user": {"name": "Fake", "email": "fake@example.invalid"},
+                "git_proxy_url": "http://127.0.0.1:9/git"
+            }
+        }))
+        .expect("welcome");
+        let (link, mut out) = mpsc::unbounded_channel();
+        core.send(Msg::Connected {
+            welcome: Box::new(welcome),
+            link,
+            control_url: Url::parse("ws://127.0.0.1:9/").expect("url"),
+            opened_with: "fake-daemon-token".to_owned(),
+        })
+        .expect("core");
+
+        let open = |id| ControlRequest {
+            id,
+            call: ControlCall::TermOpen(nanode_proto::daemon::TermOpen {
+                terminal_id: None,
+                cols: 80,
+                rows: 24,
+            }),
+        };
+        let answer = |res: crate::term::LinkOut| match res {
+            crate::term::LinkOut::Text(msg) => match *msg {
+                DaemonToControl::Res(res) => res,
+                other => panic!("not an answer: {other:?}"),
+            },
+            crate::term::LinkOut::Frame(..) => panic!("a frame, not an answer"),
+        };
+        rt.block_on(async {
+            let mut terminal = terms.connect();
+            // A terminal opened while the rules are there.
+            terminal.request(open(1));
+            loop {
+                let got = tokio::time::timeout(Duration::from_secs(10), terminal.recv())
+                    .await
+                    .expect("an answer in time")
+                    .expect("an answer");
+                if let crate::term::LinkOut::Text(_) = &got {
+                    let res = answer(got);
+                    assert!(res.error.is_none(), "{res:?}");
+                    break;
+                }
+            }
+            assert_eq!(terms.list().len(), 1);
+
+            // The rules go: the owner is told as at start.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let notice = loop {
+                let msg = tokio::time::timeout_at(deadline, out.recv())
+                    .await
+                    .expect("the notice in time")
+                    .expect("the link");
+                if let DaemonToControl::Event(event) = msg {
+                    let text = serde_json::to_string(&event).expect("json");
+                    if text.contains("is not in place") {
+                        break text;
+                    }
+                }
+            };
+            assert!(
+                notice.contains(codes::HARNESS_UNAVAILABLE)
+                    && notice.contains("The firewall that keeps the agent from")
+                    && notice.contains("could not be added again")
+                    && notice.contains("Operation not permitted"),
+                "{notice}"
+            );
+            // The terminal is ended, and no new one is made.
+            while !terms.list().is_empty() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the terminal is still there"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            terminal.request(open(2));
+            loop {
+                let got = tokio::time::timeout(Duration::from_secs(10), terminal.recv())
+                    .await
+                    .expect("an answer in time")
+                    .expect("an answer");
+                if let crate::term::LinkOut::Text(_) = &got {
+                    let res = answer(got);
+                    let error = res.error.expect("refused");
+                    assert!(error.message.contains("cannot run safely"), "{error:?}");
+                    break;
+                }
+            }
+            assert!(terms.list().is_empty());
+        });
         rt.shutdown_background();
     }
 }

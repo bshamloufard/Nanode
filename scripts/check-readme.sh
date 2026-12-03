@@ -19,7 +19,9 @@
 # with no comment.
 #
 # At the end it stops the stack with SIGINT, as Ctrl-C would, and checks it
-# went; it removes the files the README's commands left in the repository.
+# went. It removes the files the README's commands left in the repository:
+# a new untracked file is removed only when a block names it (as
+# `-o change.mp4` does); anything else made meanwhile is kept.
 #
 # Usage: scripts/check-readme.sh
 # Environment: NANODE_DEV_PORT (default: the first free port from 8150),
@@ -123,7 +125,15 @@ R="$WORK/runner.sh"
 
 # ---- Run ----------------------------------------------------------------
 
-before="$(git ls-files --others --exclude-standard | sort)"
+# The untracked files in the repository before the run, and every word the
+# README's blocks hold: at the end, only a new file that a block names (as
+# `-o change.mp4` does) is removed. A file someone else makes meanwhile is
+# kept. Names are read NUL-separated, never split or globbed.
+declare -A before=() named=()
+while IFS= read -r -d '' f; do before["$f"]=1; done < <(git ls-files -z --others --exclude-standard)
+while IFS= read -r -d '' word; do
+  [ -n "$word" ] && named["$word"]=1
+done < <(cat "$WORK"/block-*.sh | tr -s ' \t\n;&|<>()"`'"'" '\000')
 
 # Stop the stack (SIGINT to its process group, as Ctrl-C) and whatever else
 # the runner started.
@@ -144,13 +154,14 @@ stop_all() {
 }
 cleanup() {
   stop_all
-  # Files the README's commands left in the repository.
-  local after f
-  after="$(cd "$ROOT" && git ls-files --others --exclude-standard | sort)"
-  for f in $(comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$after")); do
+  # Files the README's commands left in the repository: new, and named by
+  # a block.
+  local f
+  while IFS= read -r -d '' f; do
+    [ -z "${before[$f]+x}" ] && [ -n "${named[$f]+x}" ] || continue
     echo "check-readme: removing $f, left by the README's commands"
-    rm -f "$ROOT/$f"
-  done
+    rm -f -- "$ROOT/$f"
+  done < <(cd "$ROOT" && git ls-files -z --others --exclude-standard)
   rm -rf "$NANODE_DEV_RUN"
   if [ "${CHECK_README_KEEP:-}" = 1 ]; then echo "check-readme: kept $WORK"; else rm -rf "$WORK"; fi
 }

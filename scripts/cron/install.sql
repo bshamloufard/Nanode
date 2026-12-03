@@ -4,6 +4,10 @@
 -- plane's public address) and :nanode_secret (CRON_SHARED_SECRET). Safe to
 -- run again: it updates the stored values and replaces the jobs by name.
 --
+-- The two values go to the server as bind parameters (psql's \bind, psql
+-- 16 or newer), never inside a statement's text, so they are not in
+-- pg_stat_activity.query or in a logged statement.
+--
 -- The address and the bearer are kept in Supabase Vault, so the jobs' text
 -- (cron.job.command, visible to anyone who can read cron.job) holds
 -- neither; each run reads them from vault.decrypted_secrets.
@@ -16,15 +20,15 @@
 
 begin;
 
-select vault.update_secret(id, :'nanode_url')
-  from vault.secrets where name = 'nanode_cron_url';
-select vault.create_secret(:'nanode_url', 'nanode_cron_url', 'Nanode: the control plane address Supabase Cron calls')
-  where not exists (select 1 from vault.secrets where name = 'nanode_cron_url');
+select vault.update_secret(id, $1)
+  from vault.secrets where name = 'nanode_cron_url' \bind :nanode_url \g
+select vault.create_secret($1, 'nanode_cron_url', 'Nanode: the control plane address Supabase Cron calls')
+  where not exists (select 1 from vault.secrets where name = 'nanode_cron_url') \bind :nanode_url \g
 
-select vault.update_secret(id, :'nanode_secret')
-  from vault.secrets where name = 'nanode_cron_secret';
-select vault.create_secret(:'nanode_secret', 'nanode_cron_secret', 'Nanode: CRON_SHARED_SECRET, the bearer of the cron routes')
-  where not exists (select 1 from vault.secrets where name = 'nanode_cron_secret');
+select vault.update_secret(id, $1)
+  from vault.secrets where name = 'nanode_cron_secret' \bind :nanode_secret \g
+select vault.create_secret($1, 'nanode_cron_secret', 'Nanode: CRON_SHARED_SECRET, the bearer of the cron routes')
+  where not exists (select 1 from vault.secrets where name = 'nanode_cron_secret') \bind :nanode_secret \g
 
 -- Every minute: one reaper pass.
 select cron.schedule('nanode-reaper-tick', '* * * * *', $job$

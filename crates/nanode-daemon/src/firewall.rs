@@ -16,9 +16,14 @@
 //!   adapter drives the machine through them.
 //!
 //! If the daemon cannot add the rules asked for and read them back, the
-//! agent does not run. The ports rule cannot hold against an agent that
-//! runs as root (`NANODE_ALLOW_ROOT_AGENT=1`): root can remove any rule. The
-//! daemon then says so in a notice instead of pretending.
+//! agent does not run. While it runs, the daemon reads them again every
+//! [`RECHECK_EVERY`] (a root process that reloads the machine's firewall
+//! removes them); when they are gone it adds them once more, and when
+//! they are still not there it stops the harness and the terminals as if
+//! they had never been added, with the same notice. The ports rule cannot
+//! hold against an agent that runs as root (`NANODE_ALLOW_ROOT_AGENT=1`):
+//! root can remove any rule. The daemon then says so in a notice instead
+//! of pretending, and does not read the rules again.
 //!
 //! The rules live in a table of Nanode's own, `inet nanode`, replaced as a
 //! whole in one `nft` transaction: a restarted daemon or a resumed machine
@@ -407,11 +412,12 @@ async fn run(nft: &Path, args: &[&str], input: Option<&str>) -> Result<String, S
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("{shown} could not be started: {e}"))?;
+    // A program that exits without reading all of its input breaks the
+    // pipe: its own exit status and message say more than that, so they
+    // are waited for first.
+    let mut written = Ok(());
     if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
-        stdin
-            .write_all(text.as_bytes())
-            .await
-            .map_err(|e| format!("{shown}: writing the rules: {e}"))?;
+        written = stdin.write_all(text.as_bytes()).await;
     }
     let output = tokio::time::timeout(NFT_TIMEOUT, child.wait_with_output())
         .await
@@ -423,6 +429,7 @@ async fn run(nft: &Path, args: &[&str], input: Option<&str>) -> Result<String, S
         let stderr: String = stderr.chars().take(400).collect();
         return Err(format!("{shown} failed ({}): {stderr}", output.status));
     }
+    written.map_err(|e| format!("{shown}: writing the rules: {e}"))?;
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
@@ -434,6 +441,9 @@ pub fn find_nft() -> Option<PathBuf> {
         .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 
+/// How often the rules are read again while the daemon runs.
+pub const RECHECK_EVERY: Duration = Duration::from_secs(30);
+
 /// What happened at start.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
@@ -443,6 +453,61 @@ pub struct Report {
     /// The agent runs, but a rule asked for cannot hold against it: for a
     /// warning notice.
     pub warning: Option<String>,
+    /// The rules are in place and hold against the agent: read them again
+    /// on this timer while the daemon runs ([`watch`]).
+    pub watch: Option<Watch>,
+}
+
+/// Rules that are in place, to be read again on a timer: a root process
+/// that reloads the machine's firewall later (a stock `nftables.service`
+/// starts with `flush ruleset`) removes Nanode's table with them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Watch {
+    pub nft: PathBuf,
+    pub plan: Plan,
+    pub every: Duration,
+}
+
+/// Reads the rules back; when they are not all there, adds them once more
+/// and reads them again. `Ok(true)`: they were gone and are back.
+pub async fn recheck(nft: &Path, plan: &Plan) -> Result<bool, String> {
+    let read = match run(nft, &["-j", "list", "table", "inet", TABLE], None).await {
+        Ok(listed) => verify(&listed, plan),
+        Err(e) => Err(e),
+    };
+    let Err(gone) = read else {
+        return Ok(false);
+    };
+    tracing::warn!(error = %gone, "firewall: the rules are not all in place; adding them again");
+    match apply(nft, plan).await {
+        Ok(()) => Ok(true),
+        Err(again) => Err(format!("{gone}; adding them again: {again}")),
+    }
+}
+
+/// Reads the rules again every `watch.every`. When they are gone and
+/// cannot be put back, calls `lost` once with the message the daemon gives
+/// at start when they cannot be added, and stops.
+pub async fn watch(watch: Watch, lost: impl FnOnce(String)) {
+    let start = tokio::time::Instant::now() + watch.every;
+    let mut ticks = tokio::time::interval_at(start, watch.every);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        match recheck(&watch.nft, &watch.plan).await {
+            Ok(false) => {}
+            Ok(true) => tracing::warn!("firewall: the rules were gone and are back in place"),
+            Err(e) => {
+                let message = not_in_place(&format!(
+                    "{}: the rules were gone and could not be added again: {e}",
+                    asked(&watch.plan)
+                ));
+                tracing::error!(%message);
+                lost(message);
+                return;
+            }
+        }
+    }
 }
 
 /// What the daemon does at start with the two settings' values, for an
@@ -499,12 +564,12 @@ pub async fn at_start_with(
         }
         return report;
     }
-    let result = match &nft {
-        Some(nft) => apply(nft, &plan).await,
+    let result = match nft {
+        Some(nft) => apply(&nft, &plan).await.map(|()| nft),
         None => Err(format!("there is no nft in {}", SYSTEM_PATH.join(", "))),
     };
     match result {
-        Ok(()) => {
+        Ok(nft) => {
             tracing::info!(
                 v4 = %if plan.metadata { METADATA_V4.join(",") } else { String::new() },
                 v6 = %if plan.metadata { METADATA_V6.join(",") } else { String::new() },
@@ -512,6 +577,14 @@ pub async fn at_start_with(
                 "firewall: {} refused",
                 plan.describe()
             );
+            // Against a root agent the rules are a warning only, as at start.
+            if matches!(agent, Agent::User(_)) {
+                report.watch = Some(Watch {
+                    nft,
+                    plan,
+                    every: RECHECK_EVERY,
+                });
+            }
             report
         }
         Err(e) => refused(&format!(
@@ -536,16 +609,22 @@ fn asked(plan: &Plan) -> String {
     parts.join(" ")
 }
 
-/// The report for rules that are not in place.
-fn refused(problem: &str) -> Report {
-    let message = format!(
+/// The owner's notice for rules that are not in place.
+fn not_in_place(problem: &str) -> String {
+    format!(
         "The firewall that keeps the agent from the cloud metadata addresses and the provider's own \
          ports is not in place ({problem})"
-    );
+    )
+}
+
+/// The report for rules that are not in place.
+fn refused(problem: &str) -> Report {
+    let message = not_in_place(problem);
     tracing::error!(%message);
     Report {
         problem: Some(message),
         warning: None,
+        watch: None,
     }
 }
 
@@ -845,10 +924,22 @@ mod tests {
     }
 
     /// A stand-in `nft` in a temporary directory.
+    /// The program is copied into place by another process: a file this
+    /// process opened for writing could be held open by a child another
+    /// test forks meanwhile, and running it would then fail with "Text
+    /// file busy".
     fn stand_in(dir: &tempfile::TempDir, script: &str) -> PathBuf {
         let path = dir.path().join("nft");
-        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).expect("write");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let source = dir.path().join("nft.sh");
+        std::fs::write(&source, format!("#!/bin/sh\n{script}\n")).expect("write");
+        let installed = std::process::Command::new("install")
+            .arg("-m")
+            .arg("755")
+            .arg(&source)
+            .arg(&path)
+            .status()
+            .expect("install");
+        assert!(installed.success(), "install {}", path.display());
         path
     }
 
@@ -870,8 +961,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmp");
         let (nft, got) = recording(&dir, LISTED);
         assert_eq!(
-            at_start_with(Some("metadata"), None, Agent::User(1001), Some(nft)).await,
-            Report::default()
+            at_start_with(Some("metadata"), None, Agent::User(1001), Some(nft.clone())).await,
+            Report {
+                watch: Some(Watch {
+                    nft,
+                    plan: metadata(),
+                    every: RECHECK_EVERY
+                }),
+                ..Report::default()
+            }
         );
         assert_eq!(
             std::fs::read_to_string(&got).expect("rules"),
@@ -888,10 +986,17 @@ mod tests {
                 Some("metadata"),
                 Some("33333,2280,22222,22220"),
                 Agent::User(1001),
-                Some(nft)
+                Some(nft.clone())
             )
             .await,
-            Report::default()
+            Report {
+                watch: Some(Watch {
+                    nft,
+                    plan: both(),
+                    every: RECHECK_EVERY
+                }),
+                ..Report::default()
+            }
         );
         assert_eq!(std::fs::read_to_string(&got).expect("rules"), ruleset(&both()));
     }
@@ -1018,6 +1123,166 @@ mod tests {
         assert_eq!(report.problem, None);
         assert!(report.warning.is_some());
         assert!(!ran.exists());
+    }
+
+    /// A stand-in `nft` whose table can be flushed and whose writes can be
+    /// made to fail, by files in `dir`: `flushed` (the table is gone; a
+    /// write brings it back) and `broken` (writes fail). Each write is
+    /// counted in `writes`. Lists [`listed_with_ports`] otherwise.
+    fn flushable(dir: &tempfile::TempDir) -> PathBuf {
+        let d = dir.path().display();
+        let file = dir.path().join("listed");
+        std::fs::write(&file, listed_with_ports()).expect("write");
+        stand_in(
+            dir,
+            &format!(
+                "if [ \"$1\" = -f ]; then cat >/dev/null; echo w >> {d}/writes; \
+                   [ -f {d}/broken ] && {{ echo 'Error: Operation not permitted' >&2; exit 1; }}; \
+                   rm -f {d}/flushed; exit 0; fi\n\
+                 if [ -f {d}/flushed ]; then echo 'Error: No such file or directory' >&2; exit 1; fi\n\
+                 cat {d}/listed"
+            ),
+        )
+    }
+
+    fn writes(dir: &tempfile::TempDir) -> usize {
+        std::fs::read_to_string(dir.path().join("writes"))
+            .map(|w| w.lines().count())
+            .unwrap_or(0)
+    }
+
+    fn mark(dir: &tempfile::TempDir, name: &str) {
+        std::fs::write(dir.path().join(name), "").expect("mark");
+    }
+
+    #[tokio::test]
+    async fn rules_in_place_are_read_and_left_alone() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let nft = flushable(&dir);
+        assert_eq!(recheck(&nft, &both()).await, Ok(false));
+        assert_eq!(writes(&dir), 0);
+    }
+
+    #[tokio::test]
+    async fn rules_that_are_gone_are_put_back_once() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let nft = flushable(&dir);
+        mark(&dir, "flushed");
+        assert_eq!(recheck(&nft, &both()).await, Ok(true));
+        assert_eq!(writes(&dir), 1);
+        // A rule missing from a table that is there counts as gone too.
+        let dir = tempfile::tempdir().expect("tmp");
+        let (nft, got) = recording(&dir, LISTED);
+        let result = recheck(&nft, &both()).await;
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|e| e.contains("TCP port 2280 to uid 1001")),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&got).expect("rules"), ruleset(&both()));
+    }
+
+    #[tokio::test]
+    async fn rules_that_cannot_be_put_back_are_reported() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let nft = flushable(&dir);
+        mark(&dir, "flushed");
+        mark(&dir, "broken");
+        let why = recheck(&nft, &both()).await.expect_err("still gone");
+        assert!(
+            why.contains("No such file or directory") && why.contains("Operation not permitted"),
+            "{why}"
+        );
+        assert_eq!(writes(&dir), 1, "put back once, not more");
+    }
+
+    #[tokio::test]
+    async fn the_rules_are_watched_when_they_hold_against_the_agent() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let nft = flushable(&dir);
+        let report = at_start_with(
+            Some("metadata"),
+            Some("2280,22220,22222,33333"),
+            Agent::User(1001),
+            Some(nft.clone()),
+        )
+        .await;
+        assert_eq!(report.problem, None);
+        assert_eq!(
+            report.watch,
+            Some(Watch {
+                nft: nft.clone(),
+                plan: both(),
+                every: RECHECK_EVERY,
+            })
+        );
+        assert!(RECHECK_EVERY <= Duration::from_secs(60));
+        // Root: the rules are only a warning there, as before.
+        let report = at_start_with(Some("metadata"), Some("2280"), Agent::Root, Some(nft.clone())).await;
+        assert_eq!(report.watch, None);
+        // Nothing asked for, or nothing in place: nothing to watch.
+        assert_eq!(
+            at_start_with(None, None, Agent::User(1001), Some(nft.clone()))
+                .await
+                .watch,
+            None
+        );
+        mark(&dir, "broken");
+        assert_eq!(
+            at_start_with(Some("metadata"), None, Agent::User(1001), Some(nft))
+                .await
+                .watch,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn the_watch_puts_back_what_it_can_and_reports_what_it_cannot() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let nft = flushable(&dir);
+        let (lost_tx, mut lost_rx) = tokio::sync::mpsc::unbounded_channel();
+        let watching = tokio::spawn(watch(
+            Watch {
+                nft,
+                plan: both(),
+                every: Duration::from_millis(20),
+            },
+            move |why| {
+                let _ = lost_tx.send(why);
+            },
+        ));
+        // Flushed: put back on the next reading, and nothing reported.
+        mark(&dir, "flushed");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while writes(&dir) == 0 {
+            assert!(tokio::time::Instant::now() < deadline, "never put back");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(lost_rx.try_recv().is_err());
+        assert!(!watching.is_finished());
+
+        // Flushed and cannot be put back: reported once, as at start.
+        mark(&dir, "broken");
+        mark(&dir, "flushed");
+        let why = tokio::time::timeout(Duration::from_secs(10), lost_rx.recv())
+            .await
+            .expect("reported in time")
+            .expect("reported");
+        assert!(
+            why.starts_with("The firewall that keeps the agent from")
+                && why.contains("is not in place")
+                && why
+                    .contains("NANODE_FIREWALL=metadata NANODE_FIREWALL_CLOSED_PORTS=2280,22220,22222,33333")
+                && why.contains("Operation not permitted"),
+            "{why}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), watching)
+            .await
+            .expect("the watch ends")
+            .expect("joined");
+        assert!(lost_rx.recv().await.is_none(), "reported more than once");
     }
 
     #[tokio::test]

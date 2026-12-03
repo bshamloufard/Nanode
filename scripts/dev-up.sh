@@ -14,7 +14,9 @@
 # Usage: [NANODE_MAX_SANDBOXES=n] scripts/dev-up.sh [port]
 # Environment, for running a second stack beside the usual one:
 #   NANODE_DEV_RUN  the run directory (default $TMPDIR/nanode-dev; at most 25
-#                   characters: the daemons' sockets live under it)
+#                   characters: the daemons' sockets live under it). It is
+#                   made afresh, readable by this user only; one that is a
+#                   symbolic link or belongs to another user is refused.
 #   NANODE_DEV_DB   the database's name in the dev Postgres (default nanode_dev)
 set -euo pipefail
 
@@ -46,6 +48,14 @@ if [ "${#RUN}" -gt 25 ]; then
   exit 2
 fi
 [[ "$DB_NAME" =~ ^[a-z_][a-z0-9_]*$ ]] || { echo "NANODE_DEV_DB must be a plain lower-case name" >&2; exit 2; }
+# The run directory holds the fakes' keys and the settings `setup.sh env`
+# prints for eval: in a shared /tmp another user could have made it first.
+# Nothing is read from it, deleted or written before this.
+if [ -L "$RUN" ] || { [ -e "$RUN" ] && [ ! -O "$RUN" ]; }; then
+  echo "the run directory $RUN is not a directory of this user's (another user, or a symbolic" >&2
+  echo "link, is in its place): remove it, or set NANODE_DEV_RUN to a directory of your own" >&2
+  exit 1
+fi
 
 # One stack per run directory: a second start would delete the first one's.
 if [ -f "$RUN/dev-up.pid" ]; then
@@ -64,7 +74,70 @@ fi
 [ -x harness/node_modules/.bin/pi ] || { echo "run: (cd harness && npm ci --ignore-scripts)" >&2; exit 1; }
 cargo build -q -p nanode-fakes --bin nanode-fakes -p nanode-control --bin nanode-control \
   -p nanode-daemon --bin nanoded -p nanode-cli --bin nanode
-rm -rf "$RUN" && mkdir -p "$RUN/sb" "$RUN/bin"
+
+# On exit: the services, then the sandboxes: each is a process group, and
+# each of its daemons a session of its own that holds the agent, the
+# desktop and the browser (meta.json lists them). Then the run directory
+# and the database: nothing in them outlives the stack. Set before either
+# is made, and it removes only what this run made.
+pids=()
+made_run=0
+ADMIN_URL=""
+stop() {
+  set +e
+  trap '' INT TERM
+  [ ${#pids[@]} -gt 0 ] && kill "${pids[@]}" 2>/dev/null
+  wait 2>/dev/null
+  if [ "$made_run" = 1 ]; then
+    for meta in "$RUN"/sb/*/meta.json; do
+      for sid in $(grep -oE '"sid": *[0-9]+' "$meta" 2>/dev/null | grep -oE '[0-9]+$'); do
+        pkill -KILL -s "$sid" 2>/dev/null
+      done
+      for pgid in $(grep -oE '"pgid": *[0-9]+' "$meta" 2>/dev/null | grep -oE '[0-9]+$'); do
+        kill -KILL -- "-$pgid" 2>/dev/null
+      done
+    done
+    stop_strays
+  fi
+  [ -n "$ADMIN_URL" ] && psql -q "$ADMIN_URL" -c "drop database if exists $DB_NAME with (force)" 2>/dev/null
+  [ "$made_run" = 1 ] && rm -rf "$RUN"
+  echo "Nanode stopped." >&2
+  return 0
+}
+# What else is left of the sandboxes, with its process group: this user's
+# processes whose HOME is a machine's home under $RUN/sb (the local
+# provider gives every process of a machine that HOME, and it is
+# inherited). Not by command line: an editor or a `tail` the user has open
+# on a sandbox file has that path in its command line too.
+stop_strays() {
+  local p env pgid own
+  own="$(ps -o pgid= -p $$ | tr -d ' ')"
+  for p in /proc/[0-9]*; do
+    p="${p#/proc/}"
+    [ -O "/proc/$p" ] || continue
+    env="$(tr '\0' '\n' 2>/dev/null <"/proc/$p/environ")" || continue
+    case $'\n'"$env" in
+      *$'\n'"HOME=$RUN/sb/"*)
+        pgid="$(ps -o pgid= -p "$p" 2>/dev/null | tr -d ' ')"
+        if [ -n "$pgid" ] && [ "$pgid" -gt 1 ] && [ "$pgid" != "$own" ]; then
+          kill -- "-$pgid" 2>/dev/null
+        else
+          kill "$p" 2>/dev/null
+        fi
+        ;;
+    esac
+  done
+}
+trap stop EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Made afresh and private. Without -p, mkdir fails when something put a
+# directory there since the check above.
+rm -rf "$RUN"
+mkdir -m 700 "$RUN" || { echo "could not make the run directory $RUN" >&2; exit 1; }
+made_run=1
+mkdir "$RUN/sb" "$RUN/bin"
 echo $$ >"$RUN/dev-up.pid"
 
 # A fresh database each time: the fakes make new users and keys each start.
@@ -73,32 +146,6 @@ DATABASE_URL="${ADMIN_URL%/*}/$DB_NAME"
 export PGOPTIONS="-c client_min_messages=warning"
 psql -q "$ADMIN_URL" -c "drop database if exists $DB_NAME with (force)" -c "create database $DB_NAME"
 psql -q "$DATABASE_URL" -f supabase/local/auth.sql
-
-# On exit: the services, then the sandboxes: each is a process group, and
-# each of its daemons a session of its own that holds the agent, the
-# desktop and the browser (meta.json lists them). Then the run directory
-# and the database: nothing in them outlives the stack.
-pids=()
-stop() {
-  trap '' INT TERM
-  kill "${pids[@]}" 2>/dev/null; wait 2>/dev/null
-  for meta in "$RUN"/sb/*/meta.json; do
-    for sid in $(grep -oE '"sid": *[0-9]+' "$meta" 2>/dev/null | grep -oE '[0-9]+$'); do
-      pkill -KILL -s "$sid" 2>/dev/null
-    done
-    for pgid in $(grep -oE '"pgid": *[0-9]+' "$meta" 2>/dev/null | grep -oE '[0-9]+$'); do
-      kill -KILL -- "-$pgid" 2>/dev/null
-    done
-  done
-  for p in $(pgrep -f "$RUN/sb/"); do kill -- "-$(ps -o pgid= "$p" | tr -d ' ')" 2>/dev/null; done
-  psql -q "$ADMIN_URL" -c "drop database if exists $DB_NAME with (force)" 2>/dev/null
-  rm -rf "$RUN"
-  echo "Nanode stopped." >&2
-  return 0
-}
-trap stop EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 
 # The fakes and the control plane (NANODE_BIND_ADDR below) listen on
 # 127.0.0.1 only, so the fake sign-in (and its fixed password) and the
@@ -111,7 +158,10 @@ target/debug/nanode-fakes --host 127.0.0.1 --user "$EMAIL:$PASSWORD" --repo acme
   --github-callback-url "http://127.0.0.1:$PORT/v1/github/callback" \
   --github-webhook-url "http://127.0.0.1:$PORT/v1/webhooks/github" >"$RUN/fakes.env" &
 pids+=($!)
-until grep -q '^NANODE_FAKES_INSTALLATIONS=' "$RUN/fakes.env" 2>/dev/null; do sleep 0.2; done
+until grep -q '^NANODE_FAKES_INSTALLATIONS=' "$RUN/fakes.env" 2>/dev/null; do
+  kill -0 "${pids[0]}" 2>/dev/null || { echo "the fakes did not start (their messages are above)" >&2; exit 1; }
+  sleep 0.2
+done
 # Every NAME=value line: the S3_* settings of the fake bucket, the APNS_*
 # settings of the fake push service, and the GitHub App's client secret and
 # webhook secret included.
