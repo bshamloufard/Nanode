@@ -36,7 +36,7 @@ append) and so locked the user's row.
 | Table | One row per | Key columns |
 |---|---|---|
 | `user_settings` | user | `user_id`, `idle_to_warm_secs` (600), `warm_to_cold_secs` (259200), `max_active_threads` (5), `max_turn_secs` (7200), `thread_budget_usd_micros` (0), `monthly_budget_usd_micros` (0), `default_model`, `notify` |
-| `threads` | thread | `id` (chosen by the client), `user_id`, `title`, `repo` (json), `model`, `state`, `state_since`, `state_deadline`, `rev`, `generation`, `waiting_for_slot_at`, `capsule_stale`, `capsule_failures`, `capsule_retry_at`, `capsule_incomplete_n`, `resume_failures`, `resume_retry_at`, `last_seq`, `last_read_seq`, `delivered_input_seq`, `last_activity_at`, `last_used_at`, `open_turn_id`, `turn_started_at`, `last_daemon_output_at`, `pending_abort`, `daemon_boot_id`, `acked_event_n`, `sandbox_id`, `capsule_n`, `archived_at`, `created_at`, usage totals (the `Usage` fields of client-protocol.md) |
+| `threads` | thread | `id` (chosen by the client), `user_id`, `title`, `repo` (json), `model`, `state`, `state_since`, `state_deadline`, `rev`, `generation`, `waiting_for_slot_at`, `capsule_stale`, `capsule_failures`, `capsule_retry_at`, `capsule_incomplete_n`, `resume_failures`, `resume_retry_at`, `capacity_failures`, `capacity_retry_at`, `busy_noticed`, `budget_notice`, `last_seq`, `last_read_seq`, `delivered_input_seq`, `last_activity_at`, `last_used_at`, `open_turn_id`, `turn_started_at`, `last_daemon_output_at`, `pending_abort`, `daemon_boot_id`, `acked_event_n`, `sandbox_id`, `capsule_n`, `archived_at`, `created_at`, usage totals (the `Usage` fields of client-protocol.md) |
 | `events` | durable event | `(thread_id, seq)` primary key, `user_id`, `ts`, `type`, `turn_id`, `data` (json), `boot_id`, `boot_n`; unique `(thread_id, boot_id, boot_n)` when `boot_id` is set |
 | `client_messages` | accepted client message | `(user_id, client_msg_id)` primary key, `thread_id`, `seq`. Makes resends idempotent. |
 | `daemon_requests` | daemon request answered | `(thread_id, key)` primary key, `method`, `result` (json), `created_at`. Makes daemon requests idempotent; rows older than 24 hours are deleted by the sweep. |
@@ -156,9 +156,22 @@ event. A thread **has pending inputs** when an input event has a `seq` above
 | `failed` | none (or a kept paused VM) | A transition failed more times than allowed. Every sandbox of the thread was destroyed on entry, except a paused VM kept because it holds unsaved work (Rules). A new message retries from `cold`, or resumes the kept VM. |
 | `deleting` | being destroyed | The thread is being removed (below). |
 
-`waiting_for_slot_at` is set instead of entering `waking` when the user is
-at `max_active_threads` (counting `waking`, `active` and `pausing`). When a
-slot frees, the thread that has waited longest wakes.
+`waiting_for_slot_at` is set instead of entering `waking` when the thread
+cannot have a machine yet. That is when the user is at `max_active_threads`
+(counting `waking`, `active` and `pausing`), when the whole service is at
+`NANODE_MAX_SANDBOXES`, when the provider answered that it has no room, or
+when a thread that has waited longer is ahead. The queue starts by itself:
+as soon as a slot frees, the first waiting thread wakes, with no request
+from a client. The order is threads with an input waiting first, then
+threads woken only to save their work (`capsule_stale`); within each, the
+one that has waited longest. Under the service-wide limit, another user's
+older thread is only ahead if that user has room for it.
+
+When the provider has no room (`Capacity`), the thread waits with one
+`notice` (`provider_busy`) per wait and is tried again: at once the first
+time, then after a delay that doubles. After three such answers in a row
+the thread is `failed`. A thread that was being resumed goes back to `warm`
+and keeps its paused machine, whether or not `capsule_stale` is set.
 
 ### Rules
 
@@ -170,7 +183,10 @@ slot frees, the thread that has waited longest wakes.
   first takes a transaction-scoped advisory lock on the user, counts the
   user's `waking`, `active` and `pausing` threads, and either moves the
   thread or sets `waiting_for_slot_at`. Simultaneous wakes cannot exceed
-  the cap.
+  the cap. When `NANODE_MAX_SANDBOXES` is set, a second lock, one for the
+  whole service, is taken after the user's and the same count is made
+  across all users. Slots are counted nowhere else. A `failed` thread's
+  kept paused machine holds no slot; resuming it takes one.
 - **Sandbox rows are written before the provider is called.** Creating a
   sandbox bumps `threads.generation`, writes a `sandboxes` row with that
   generation and `key` `nanode-{thread_id}-{generation}`, and only then
@@ -274,7 +290,8 @@ order, each step idempotent:
 shared secret, and by an in-process timer while the service is up. It is
 safe to run concurrently and does, in order:
 
-1. `warm`, `cold` and `failed` threads with pending inputs: wake.
+1. `warm`, `cold` and `failed` threads with pending inputs that are not
+   already waiting for a slot: wake.
 2. Open turns past `max_turn_secs`, or with nothing from the daemon for 15
    minutes (`last_daemon_output_at`): send `abort` (or keep it in
    `pending_abort`). A turn still open 60 seconds after such an abort: treat
@@ -288,11 +305,13 @@ safe to run concurrently and does, in order:
    `capsule_stale`, so it then pauses only once idle.
 5. `warm` threads older than `warm_to_cold_secs`: start archiving, or wake
    them if `capsule_stale` is set and `capsule_retry_at` has passed. A
-   thread whose latest capsule was found incomplete is left alone.
+   thread whose latest capsule was found incomplete is left alone, and so
+   is one waiting for a slot.
 6. Transitional threads past `state_deadline`: re-drive.
 7. `deleting` threads: carry the deletion on.
-8. Threads waiting for a slot, when the user has a free slot: wake, longest
-   waiting first.
+8. Threads waiting for a slot: start those that may start now, in the
+   order given under "Thread lifecycle". This catches any start that was
+   missed when a slot freed.
 
 Steps 2 and 3 count silence and absence from no earlier than the start of
 the control-plane process, so that after a restart every daemon has the full

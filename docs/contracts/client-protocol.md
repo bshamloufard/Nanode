@@ -119,8 +119,10 @@ desktop stops or the thread leaves `active`.
   reorder the thread list.
 - `last_read_seq` is what the user has seen, set by `PUT …/read`. Unread
   means `last_seq > last_read_seq`.
-- `waiting_for_slot` is true when the thread should be awake but the user
-  is at `max_active_threads`; it wakes when a slot frees.
+- `waiting_for_slot` is true when the thread should be awake but has no
+  machine yet: the user is at `max_active_threads`, the service is at its
+  own limit, or the provider has no room. It wakes by itself when it can.
+  Its place in the queue is not promised.
 - `title` is always present (see `POST /v1/threads` for the server's choice
   when the client gives none).
 - `repo` is omitted for a thread without a repository. Its `base_branch` is
