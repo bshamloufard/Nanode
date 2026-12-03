@@ -68,6 +68,9 @@ struct St {
 /// The command the daemon handed the shell.
 struct Capture {
     id: u64,
+    /// The value the daemon made for this command, which its end mark
+    /// must carry.
+    nonce: String,
     acked: bool,
     syntax: Option<String>,
     started: bool,
@@ -111,6 +114,12 @@ impl Shell {
     fn with_parser(self) -> Self {
         self.lock().parser = Parser::new(&self.token);
         self
+    }
+
+    /// The id the next command gets.
+    #[cfg(test)]
+    pub fn next_id(&self) -> u64 {
+        self.lock().next_id
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, St> {
@@ -208,7 +217,23 @@ fn apply(st: &mut St, piece: Piece) {
                 c.started = true;
             }
         }
-        Piece::Mark(Mark::Prompt { id, status }) => {
+        Piece::Mark(Mark::Prompt { id, nonce, status }) => {
+            // An end mark for this command without its value was not
+            // printed by the shell: it is output, an escape sequence like
+            // any other, and changes nothing.
+            //
+            // What remains: the terminal's value is in no process's
+            // environment and the shell's descriptor for it is closed, but
+            // the agent's own command can read the shell's variables (both
+            // values among them), and a process that inherited the terminal
+            // can still print into a later command's output, which nothing
+            // here can tell from that command's own.
+            if let Some(c) = st.capture.as_ref()
+                && id == Some(c.id)
+                && nonce != c.nonce
+            {
+                return;
+            }
             st.phase = Phase::Prompt(Instant::now());
             if let Some(c) = st.capture.as_mut()
                 && c.acked
@@ -324,12 +349,14 @@ impl Terminals {
         };
         ready?;
 
+        let nonce = hex::encode(rand::random::<[u8; 8]>());
         let id = {
             let mut st = shell.lock();
             let id = st.next_id;
             st.next_id += 1;
             st.capture = Some(Capture {
                 id,
+                nonce: nonce.clone(),
                 acked: false,
                 syntax: None,
                 started: false,
@@ -340,7 +367,7 @@ impl Terminals {
             });
             id
         };
-        let _ = term.write(super::shell::payload(id, &params.command));
+        let _ = term.write(super::shell::payload(id, &nonce, &params.command));
         let acked = shell
             .wait(Some(Instant::now() + ACK_WAIT), &mut cancel, |st| {
                 match (st.phase, st.capture.as_ref()) {
@@ -527,6 +554,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         shell.lock().capture = Some(Capture {
             id: 3,
+            nonce: "n3".to_owned(),
             acked: false,
             syntax: None,
             started: false,
@@ -551,10 +579,10 @@ mod tests {
         shell.feed(&mark(&shell, "s"));
         shell.feed(b"hi\r\n");
         // A mark printed by the command, without the token, is text.
-        shell.feed(b"\x1b]6973;guess;p;3;0\x07");
-        shell.feed(&[b"]6973;".as_slice(), shell.token.as_bytes(), b";p;3;9\n"].concat());
+        shell.feed(b"\x1b]6973;guess;p;3;n3;0\x07");
+        shell.feed(&[b"]6973;".as_slice(), shell.token.as_bytes(), b";p;3;n3;9\n"].concat());
         assert_eq!(shell.lock().capture.as_ref().and_then(|c| c.status), None);
-        shell.feed(&mark(&shell, "p;3;1"));
+        shell.feed(&mark(&shell, "p;3;n3;1"));
         shell.feed(&mark(&shell, "r"));
         let st = shell.lock();
         let c = st.capture.as_ref().expect("capture");
@@ -565,7 +593,7 @@ mod tests {
         while let Ok(d) = rx.try_recv() {
             got.push_str(&d);
         }
-        assert_eq!(got, format!("hi\n]6973;{};p;3;9\n", shell.token));
+        assert_eq!(got, format!("hi\n]6973;{};p;3;n3;9\n", shell.token));
     }
 
     #[test]
@@ -573,7 +601,7 @@ mod tests {
         let (shell, mut rx) = shell_with_capture();
         shell.feed(&mark(&shell, "a;3;bash: syntax error near `then'"));
         shell.feed(b"$ if then\r\nbash: syntax error near unexpected token `then'\r\n");
-        shell.feed(&mark(&shell, "p;3;2"));
+        shell.feed(&mark(&shell, "p;3;n3;2"));
         assert_eq!(shell.lock().capture.as_ref().and_then(|c| c.status), Some(2));
         assert_eq!(
             rx.try_recv().ok().as_deref(),
@@ -585,11 +613,37 @@ mod tests {
     fn another_commands_prompt_does_not_end_this_one() {
         let (shell, _rx) = shell_with_capture();
         shell.feed(&mark(&shell, "s"));
-        shell.feed(&mark(&shell, "p;;0"));
+        shell.feed(&mark(&shell, "p;;;0"));
         shell.feed(&mark(&shell, "a;3"));
-        shell.feed(&mark(&shell, "p;2;0"));
+        shell.feed(&mark(&shell, "p;2;n2;0"));
         assert_eq!(shell.lock().capture.as_ref().and_then(|c| c.status), None);
-        shell.feed(&mark(&shell, "p;3;0"));
+        shell.feed(&mark(&shell, "p;3;n3;0"));
         assert_eq!(shell.lock().capture.as_ref().and_then(|c| c.status), Some(0));
+    }
+
+    #[test]
+    fn an_end_mark_without_the_commands_value_is_output() {
+        let (shell, mut rx) = shell_with_capture();
+        shell.feed(&mark(&shell, "a;3"));
+        shell.feed(&mark(&shell, "s"));
+        shell.feed(b"one\r\n");
+        // The terminal's value with another command value, or none.
+        shell.feed(&mark(&shell, "p;3;n4;0"));
+        shell.feed(&mark(&shell, "p;3;;0"));
+        // The command's value with another terminal value.
+        shell.feed(b"\x1b]6973;guess;p;3;n3;0\x07");
+        shell.feed(b"two\r\n");
+        {
+            let st = shell.lock();
+            assert_eq!(st.capture.as_ref().and_then(|c| c.status), None);
+            assert_eq!(st.phase, Phase::Busy, "a forged mark changes nothing");
+        }
+        shell.feed(&mark(&shell, "p;3;n3;5"));
+        assert_eq!(shell.lock().capture.as_ref().and_then(|c| c.status), Some(5));
+        let mut got = String::new();
+        while let Ok(d) = rx.try_recv() {
+            got.push_str(&d);
+        }
+        assert_eq!(got, "one\ntwo\n");
     }
 }

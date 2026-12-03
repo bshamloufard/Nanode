@@ -2,7 +2,11 @@
 //! agent user, leading a session of its own. The `agent` terminal's shell
 //! reads [`AGENT_RC`], which installs the hooks that print its marks.
 
+use std::io::Write;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::Path;
+
+use command_fds::{CommandFdExt, FdMapping};
 
 use pty_process::{OwnedReadPty, OwnedWritePty, Size};
 
@@ -11,42 +15,46 @@ use crate::users::Runner;
 /// The shell, by a fixed path the agent cannot change.
 pub const BASH: &str = "/bin/bash";
 
-/// The variable that carries the `agent` terminal's token to its rc file,
-/// which unsets it.
-pub const TOKEN_VAR: &str = "NANODE_TERM_TOKEN";
+/// The descriptor on which the `agent` terminal's rc file reads the
+/// terminal's value, and closes it: the value is in no process's
+/// environment, where any process of the agent user could read it.
+pub const TOKEN_FD: i32 = 3;
 
-/// The `agent` terminal's rc file. It reads the user's own `~/.bashrc`,
-/// then installs:
+/// The `agent` terminal's rc file. It reads the terminal's value from
+/// [`TOKEN_FD`] and the user's own `~/.bashrc`, then installs:
 ///
 /// - a key binding (`C-x C-n`) through which the daemon hands the shell a
-///   command: `<id> <command as \xHH escapes>` and `0x1e` follow the keys,
-///   the bound function puts the command on the line, as if typed, and
-///   prints `a;<id>` (with bash's complaint when the command does not
-///   parse); the `\r` that follows runs it;
+///   command: `<id> <nonce> <command as \xHH escapes>` and `0x1e` follow
+///   the keys; the bound function puts the command on the line, as if
+///   typed, and prints `a;<id>` (with bash's complaint when the command
+///   does not parse); the `\r` that follows runs it;
 /// - `PS0`, printed when a command starts: `s`;
-/// - a first `PROMPT_COMMAND` hook: `p;<id>;<status>`, the id empty for a
-///   command the daemon did not send;
+/// - a first `PROMPT_COMMAND` hook: `p;<id>;<nonce>;<status>`, the id and
+///   nonce empty for a command the daemon did not send. The nonce is a
+///   value the daemon made for that one command;
 /// - `r` at the start of `PS1`, printed once the line editor reads keys.
 ///
-/// Each mark is `ESC ] 6973 ; <token> ; … BEL`, which a terminal does not
-/// show. `BASH_ENV` (the desktop's `DISPLAY`) is read before each of the
-/// daemon's commands, since an interactive shell does not read it.
+/// Each mark is `ESC ] 6973 ; <terminal value> ; … BEL`, which a terminal
+/// does not show. `BASH_ENV` (the desktop's `DISPLAY`) is read before each
+/// of the daemon's commands, since an interactive shell does not read it.
 pub const AGENT_RC: &str = r#"# Nanode's agent terminal (written by nanoded).
-__nanode_t=$NANODE_TERM_TOKEN
-unset NANODE_TERM_TOKEN
+IFS= read -r __nanode_t <&3
+exec 3<&-
 if [[ -r ~/.bashrc ]]; then . ~/.bashrc; fi
 if [[ -z ${PS1-} || $PS1 == '\s-\v\$ ' ]]; then PS1='\w\$ '; fi
 __nanode_id=
+__nanode_n=
 __nanode_r="\[\e]6973;${__nanode_t};r\a\]"
 __nanode_s="\e]6973;${__nanode_t};s\a"
 __nanode_take() {
-  local id hex cmd err
-  IFS=' ' read -r -d $'\x1e' id hex || return
+  local id n hex cmd err
+  IFS=' ' read -r -d $'\x1e' id n hex || return
   printf -v cmd '%b' "$hex"
   if [[ -n $READLINE_LINE ]]; then history -s -- "$READLINE_LINE"; fi
   READLINE_LINE=$cmd
   READLINE_POINT=${#READLINE_LINE}
   __nanode_id=$id
+  __nanode_n=$n
   if [[ -n ${BASH_ENV-} && -r $BASH_ENV ]]; then unset DISPLAY; . "$BASH_ENV"; fi
   if err=$(BASH_ENV= "$BASH" --norc --noprofile -O extglob -n -c "$cmd" 2>&1); then
     printf '\e]6973;%s;a;%s\a' "$__nanode_t" "$id"
@@ -57,8 +65,8 @@ __nanode_take() {
 }
 __nanode_status() {
   local s=$?
-  printf '\e]6973;%s;p;%s;%s\a' "$__nanode_t" "$__nanode_id" "$s"
-  __nanode_id=
+  printf '\e]6973;%s;p;%s;%s;%s\a' "$__nanode_t" "$__nanode_id" "$__nanode_n" "$s"
+  __nanode_id= __nanode_n=
   return $s
 }
 __nanode_marks() {
@@ -78,9 +86,10 @@ else
 fi
 "#;
 
-/// The keys that hand the `agent` shell command `id`.
-pub fn payload(id: u64, command: &str) -> Vec<u8> {
-    let mut out = format!("\x18\x0e{id} ").into_bytes();
+/// The keys that hand the `agent` shell command `id`, whose end mark
+/// will carry `nonce`.
+pub fn payload(id: u64, nonce: &str, command: &str) -> Vec<u8> {
+    let mut out = format!("\x18\x0e{id} {nonce} ").into_bytes();
     for b in command.bytes() {
         out.extend_from_slice(format!("\\x{b:02x}").as_bytes());
     }
@@ -101,21 +110,31 @@ pub struct Spawned {
 
 /// Starts `/bin/bash` in a new pseudo-terminal of `cols` by `rows`, as the
 /// agent user in `cwd` with exactly `env`. With `rc`, bash reads that file
-/// instead of `~/.bashrc`. Must run on one of the runtime's worker threads,
+/// instead of `~/.bashrc`, and the terminal's value on [`TOKEN_FD`]. Must
+/// run on one of the runtime's worker threads,
 /// not a blocking thread: the agent user's child dies with the thread that
 /// started it (`setpriv --pdeathsig`).
 pub fn spawn(
     runner: &Runner,
     cwd: &Path,
     env: &[(String, String)],
-    rc: Option<&Path>,
+    rc: Option<(&Path, &str)>,
     cols: u16,
     rows: u16,
 ) -> anyhow::Result<Spawned> {
     let mut cmd = runner.command(BASH, cwd);
     match rc {
-        Some(rc) => {
+        Some((rc, token)) => {
             cmd.arg("--noprofile").arg("--rcfile").arg(rc).arg("-i");
+            // The value waits in a pipe whose write end is closed here; the
+            // read end is the shell's TOKEN_FD until the rc file closes it.
+            let (read, mut write) = std::io::pipe()?;
+            write.write_all(format!("{token}\n").as_bytes())?;
+            drop(write);
+            cmd.fd_mappings(vec![FdMapping {
+                parent_fd: read.into(),
+                child_fd: TOKEN_FD,
+            }])?;
         }
         None => {
             cmd.arg("-i");
@@ -123,6 +142,12 @@ pub fn spawn(
     }
     cmd.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     let (pty, pts) = pty_process::open()?;
+    // The terminal's descriptor is used after the value is put on
+    // TOKEN_FD in the child: they must differ.
+    anyhow::ensure!(
+        rc.is_none() || pts.as_fd().as_raw_fd() != TOKEN_FD,
+        "the terminal's descriptor is {TOKEN_FD}"
+    );
     pty.resize(Size::new(rows, cols))?;
     let child = pty_process::Command::from(cmd).spawn(pts)?;
     let pid = child
@@ -147,8 +172,8 @@ mod tests {
     #[test]
     fn a_payload_carries_every_byte_as_an_escape() {
         assert_eq!(
-            payload(7, "a 'b'\n"),
-            b"\x18\x0e7 \\x61\\x20\\x27\\x62\\x27\\x0a\x1e\r".to_vec()
+            payload(7, "n0", "a 'b'\n"),
+            b"\x18\x0e7 n0 \\x61\\x20\\x27\\x62\\x27\\x0a\x1e\r".to_vec()
         );
     }
 }

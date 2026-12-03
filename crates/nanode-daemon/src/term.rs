@@ -458,15 +458,16 @@ impl Terminals {
         env.push(("SHELL".to_owned(), shell::BASH.to_owned()));
         env.push((procs::MARK_VAR.to_owned(), self.mark(&id)));
         let agent = (owner == TerminalOwner::Agent).then(|| Arc::new(agent::Shell::new()));
-        if let Some(shell) = &agent {
+        if agent.is_some() {
             // The agent reads output, not a screen: no pagers, no prompts
             // for credentials.
             env.push(("PAGER".to_owned(), "cat".to_owned()));
             env.push(("GIT_PAGER".to_owned(), "cat".to_owned()));
             env.push(("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()));
-            env.push((shell::TOKEN_VAR.to_owned(), shell.token.clone()));
         }
-        let rc = agent.as_ref().map(|_| self.inner.rc.as_path());
+        let rc = agent
+            .as_ref()
+            .map(|shell| (self.inner.rc.as_path(), shell.token.as_str()));
         let spawned = shell::spawn(&self.inner.runner, &st.cwd, &env, rc, cols, rows)?;
         let (input, input_rx) = mpsc::unbounded_channel();
         let queued = Arc::new(AtomicUsize::new(0));
