@@ -166,6 +166,26 @@ async fn boot_file_is_deleted_and_the_session_token_saved() {
     assert_eq!(mode & 0o777, 0o600);
 }
 
+#[tokio::test]
+async fn hello_and_status_parse_as_nanode_proto() {
+    let mut e = Env::new().await;
+    e.write_boot("nanode-dummy-boot-1");
+    let _d = e.spawn(&[]);
+    // The control plane reads frames with nanode-proto's types and closes a
+    // connection whose frame does not parse, so a hello is recorded only if
+    // it parsed.
+    let hello = e.cp.wait_for_hello(0, DEADLINE).await;
+    assert_eq!(e.cp.violations(), Vec::<String>::new());
+    let hello = hello.expect("a hello that parses");
+    assert!(e.cp.wait_for_status(hello.conn, DEADLINE).await);
+    assert_eq!(e.cp.violations(), Vec::<String>::new());
+    assert_eq!(
+        hello.message["harness"],
+        serde_json::json!({"name": "none", "version": ""})
+    );
+    assert!(hello.message.get("turn_id").is_none(), "absent, never null");
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_environment_is_scrubbed_of_nanode_variables() {

@@ -17,18 +17,10 @@ use tokio_tungstenite::tungstenite::{Bytes, Message};
 use url::Url;
 use uuid::Uuid;
 
-use crate::files;
-use crate::proto::{Hello, Start, Status, Tag, Welcome};
+use nanode_proto::daemon::{StartKind, close};
 
-/// Close codes the control plane uses (daemon-protocol.md, Handshake).
-pub mod close {
-    /// Token missing, invalid or expired: read the boot file again.
-    pub const UNAUTHORIZED: u16 = 4401;
-    /// A newer connection replaced this one: drop it and reconnect.
-    pub const REPLACED: u16 = 4409;
-    /// The sandbox's generation is no longer current: exit.
-    pub const GONE: u16 = 4410;
-}
+use crate::files;
+use crate::messages::{self, Incoming};
 
 /// Timing of the connection. The contract fixes the defaults.
 #[derive(Debug, Clone)]
@@ -147,14 +139,14 @@ impl Daemon {
             };
 
             let start = match (self.welcomed, self.had_session_file) {
-                (true, _) => Start::Resumed,
-                (false, true) => Start::Restarted,
-                (false, false) => Start::Fresh,
+                (true, _) => StartKind::Resumed,
+                (false, true) => StartKind::Restarted,
+                (false, false) => StartKind::Fresh,
             };
             let ended = self.connect_once(&url, &token, start, &mut backoff).await;
             match ended {
                 Ended::Shutdown => return Exit::Signalled,
-                Ended::Closed(Some(close::GONE)) => {
+                Ended::Closed(Some(close::STALE_GENERATION)) => {
                     tracing::warn!(
                         "closed with 4410: this sandbox's generation is no longer current; exiting"
                     );
@@ -216,7 +208,13 @@ impl Daemon {
         }
     }
 
-    async fn connect_once(&mut self, url: &Url, token: &str, start: Start, backoff: &mut Backoff) -> Ended {
+    async fn connect_once(
+        &mut self,
+        url: &Url,
+        token: &str,
+        start: StartKind,
+        backoff: &mut Backoff,
+    ) -> Ended {
         let request = match ws_request(url, token) {
             Ok(request) => request,
             Err(e) => return Ended::Failed(e),
@@ -235,7 +233,7 @@ impl Daemon {
         };
         tracing::info!(?start, "connected; sending hello");
 
-        if let Err(e) = send_json(&mut ws, &Hello::new(self.boot_id.to_string(), start)).await {
+        if let Err(e) = send_json(&mut ws, &messages::hello(self.boot_id, start)).await {
             return Ended::Failed(format!("sending hello: {e}"));
         }
 
@@ -245,12 +243,10 @@ impl Daemon {
         let welcome = loop {
             tokio::select! {
                 msg = ws.next() => match msg {
-                    Some(Ok(Message::Text(text))) => match tag(&text).as_deref() {
-                        Some("welcome") => match serde_json::from_str::<Welcome>(&text) {
-                            Ok(welcome) => break welcome,
-                            Err(e) => return Ended::Failed(format!("malformed welcome: {e}")),
-                        },
-                        other => tracing::debug!(t = ?other, "message before welcome ignored"),
+                    Some(Ok(Message::Text(text))) => match messages::read(&text) {
+                        Incoming::Welcome(welcome) => break welcome,
+                        Incoming::BadWelcome(e) => return Ended::Failed(format!("malformed welcome: {e}")),
+                        Incoming::Other(t) => tracing::debug!(t = ?t, "message before welcome ignored"),
                     },
                     Some(Ok(Message::Close(frame))) => return Ended::Closed(frame.map(|f| u16::from(f.code))),
                     Some(Ok(_)) => {}
@@ -267,22 +263,19 @@ impl Daemon {
 
         // The new session token is saved before anything else happens, and
         // the `status` that follows confirms the save to the control plane.
-        if let Err(e) = files::save_session_token(&self.home, &welcome.session_token).await {
+        if let Err(e) = files::save_session_token(&self.home, welcome.session_token.expose()).await {
             // Without the save, the control plane must not revoke the old
             // token: drop this connection without confirming.
             return Ended::Failed(format!("saving the session token: {e}"));
         }
-        self.session_token = Some(welcome.session_token);
+        self.session_token = Some(welcome.session_token.into_inner());
         self.boot_token = None;
         self.welcomed = true;
         backoff.reset();
-        tracing::info!(
-            thread_id = welcome.thread_id.as_deref().unwrap_or(""),
-            "welcome; session token saved"
-        );
+        tracing::info!(thread_id = %welcome.thread_id, "welcome; session token saved");
 
         let mut last_activity = chrono::Utc::now();
-        if let Err(e) = send_json(&mut ws, &Status::new(last_activity)).await {
+        if let Err(e) = send_json(&mut ws, &messages::status(last_activity)).await {
             return Ended::Failed(format!("sending status: {e}"));
         }
 
@@ -297,7 +290,11 @@ impl Daemon {
                     Some(Ok(Message::Text(text))) => {
                         last_activity = chrono::Utc::now();
                         // Phase 1 acts on these; this cut only notes them.
-                        tracing::debug!(t = ?tag(&text), "message ignored by this daemon version");
+                        let t = match messages::read(&text) {
+                            Incoming::Other(t) => t,
+                            Incoming::Welcome(_) | Incoming::BadWelcome(_) => Some("welcome".to_owned()),
+                        };
+                        tracing::debug!(t = ?t, "message ignored by this daemon version");
                     }
                     Some(Ok(Message::Pong(_))) => unanswered_pings = 0,
                     Some(Ok(Message::Close(frame))) => return Ended::Closed(frame.map(|f| u16::from(f.code))),
@@ -315,7 +312,7 @@ impl Daemon {
                     }
                 }
                 _ = status.tick() => {
-                    if let Err(e) = send_json(&mut ws, &Status::new(last_activity)).await {
+                    if let Err(e) = send_json(&mut ws, &messages::status(last_activity)).await {
                         return Ended::Failed(format!("sending status: {e}"));
                     }
                 }
@@ -351,10 +348,6 @@ async fn close_quietly(ws: &mut Ws) {
         reason: "daemon stopping".into(),
     };
     let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(Some(frame))).await;
-}
-
-fn tag(text: &str) -> Option<String> {
-    serde_json::from_str::<Tag>(text).ok().map(|t| t.t)
 }
 
 /// `{control_url}/v1/daemon/ws`, with `http` turned into `ws` and `https`

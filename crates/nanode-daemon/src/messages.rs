@@ -1,0 +1,126 @@
+//! The messages this cut of the daemon sends and reads, built from
+//! `nanode-proto`'s types so the control plane parses exactly what it gets
+//! (`docs/contracts/daemon-protocol.md`, Handshake and `status`).
+
+use chrono::{DateTime, Utc};
+use nanode_proto::daemon::{
+    ControlToDaemon, DaemonToControl, HarnessInfo, HarnessStatus, Hello, StartKind, Status, Welcome,
+};
+use nanode_proto::{ControlHolder, DesktopInfo};
+use uuid::Uuid;
+
+/// Protocol version spoken here.
+pub const PROTOCOL: u32 = 1;
+
+/// The harness this cut reports: none runs until phase 1 adds one.
+pub const NO_HARNESS: &str = "none";
+
+/// First message on every connection.
+pub fn hello(boot_id: Uuid, start: StartKind) -> DaemonToControl {
+    DaemonToControl::Hello(Hello {
+        protocol: PROTOCOL,
+        daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
+        boot_id,
+        harness: HarnessInfo {
+            name: NO_HARNESS.to_owned(),
+            version: String::new(),
+        },
+        start,
+        last_input_seq: 0,
+        next_event_n: 1,
+        turn_id: None,
+        open_approvals: Vec::new(),
+        capabilities: Vec::new(),
+    })
+}
+
+/// The daemon's state report. Sent after every `welcome` (confirming the
+/// session token is saved) and at least every 30 seconds.
+pub fn status(last_activity_at: DateTime<Utc>) -> DaemonToControl {
+    DaemonToControl::Status(Status {
+        turn_id: None,
+        last_input_seq: 0,
+        last_activity_at,
+        terminals: Vec::new(),
+        desktop: DesktopInfo {
+            running: false,
+            control: ControlHolder::Agent,
+        },
+        dirty: false,
+        harness: HarnessStatus::Unavailable,
+    })
+}
+
+/// What an incoming text frame is, as far as the handshake cares.
+pub enum Incoming {
+    /// A `welcome` that parsed.
+    Welcome(Box<Welcome>),
+    /// A `welcome` that did not parse; the reason (never its content).
+    BadWelcome(String),
+    /// Anything else, by its tag when it has one.
+    Other(Option<String>),
+}
+
+/// Reads one text frame from the control plane.
+pub fn read(text: &str) -> Incoming {
+    match serde_json::from_str::<ControlToDaemon>(text) {
+        Ok(ControlToDaemon::Welcome(w)) => Incoming::Welcome(Box::new(w)),
+        Ok(other) => Incoming::Other(Some(other.tag().to_owned())),
+        Err(e) => {
+            let tag = serde_json::from_str::<serde_json::Value>(text)
+                .ok()
+                .and_then(|v| v.get("t").and_then(|t| t.as_str()).map(str::to_owned));
+            match tag.as_deref() {
+                // serde_json's message names a position, never content.
+                Some("welcome") => Incoming::BadWelcome(e.to_string()),
+                _ => Incoming::Other(tag),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hello_and_status_read_back_as_nanode_proto_and_hold_no_null() {
+        // Timestamps travel with millisecond precision.
+        let at = DateTime::from_timestamp_millis(1_796_000_000_123).expect("time");
+        for msg in [hello(Uuid::new_v4(), StartKind::Restarted), status(at)] {
+            let text = serde_json::to_string(&msg).expect("json");
+            assert!(!text.contains("null"), "{text}");
+            let back: DaemonToControl = serde_json::from_str(&text).expect("parses");
+            assert_eq!(back, msg);
+        }
+        let v = serde_json::to_value(hello(Uuid::nil(), StartKind::Fresh)).expect("json");
+        assert_eq!(v["t"], "hello");
+        assert_eq!(v["start"], "fresh");
+        assert_eq!(v["harness"], serde_json::json!({"name": "none", "version": ""}));
+        let v = serde_json::to_value(status(Utc::now())).expect("json");
+        assert_eq!(v["harness"], "unavailable");
+        assert_eq!(
+            v["desktop"],
+            serde_json::json!({"running": false, "control": "agent"})
+        );
+    }
+
+    #[test]
+    fn a_welcome_is_read_and_its_token_stays_out_of_debug() {
+        let text = r#"{"t":"welcome","protocol":1,"thread_id":"6f1c9a52-8e0b-4c39-9a41-0d4b0c7f2a10",
+            "session_token":"nanode-dummy-s","proxy_token":"nanode-dummy-p","git_token":"nanode-dummy-g",
+            "acked_event_n":0,"resolved_approvals":[],
+            "config":{"model":"m","limits":{},"git_user":{"name":"n","email":"e"},"git_proxy_url":"http://x/"}}"#;
+        let Incoming::Welcome(w) = read(text) else {
+            panic!("not read as a welcome")
+        };
+        assert_eq!(w.session_token.expose(), "nanode-dummy-s");
+        assert!(!format!("{w:?}").contains("nanode-dummy"));
+        assert!(matches!(
+            read(r#"{"t":"welcome","protocol":1}"#),
+            Incoming::BadWelcome(_)
+        ));
+        assert!(matches!(read(r#"{"t":"event.ack","n":3}"#), Incoming::Other(Some(t)) if t == "event.ack"));
+        assert!(matches!(read("not json"), Incoming::Other(None)));
+    }
+}

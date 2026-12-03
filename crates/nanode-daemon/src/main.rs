@@ -5,7 +5,7 @@
 
 mod conn;
 mod files;
-mod proto;
+mod messages;
 
 use std::ffi::OsString;
 use std::os::unix::process::CommandExt;
