@@ -857,6 +857,53 @@ async fn a_recording_needs_an_open_run_and_one_capped_after_it_is_discarded() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_answer_of_the_run_says_once_that_a_recording_reached_its_cap() {
+    let bin = need_programs!();
+    let display = display(1280, 800).await;
+    let rig = rig(bin, &display, None, Duration::from_secs(2)).await;
+    rig.ok("record.start", json!({ "title": "Capped" })).await;
+    eventually(
+        "the capped recording to be published",
+        Duration::from_secs(20),
+        || rig.stand_in.lock().commits.len() == 1,
+    )
+    .await;
+    let id = rig.stand_in.lock().commits[0];
+    // Any tool's answer, the first after the cap; then no other.
+    let first = rig.text("screen.screenshot", json!({})).await;
+    assert!(first.contains("reached its cap"), "{first}");
+    assert!(first.contains(&id.to_string()), "{first}");
+    let second = rig.text("screen.screenshot", json!({})).await;
+    assert!(!second.contains("reached its cap"), "{second}");
+    // `record.note`, which the extension asks after the tools the daemon
+    // does not answer, has nothing more to say.
+    assert_eq!(rig.text("record.note", json!({})).await, "");
+    // `stop` still gives the artifact.
+    let stopped = rig.ok("record.stop", json!({})).await;
+    assert_eq!(stopped["artifact_id"], json!(id));
+
+    rig.ok("record.start", json!({})).await;
+    eventually("the second recording", Duration::from_secs(20), || {
+        rig.stand_in.lock().commits.len() == 2
+    })
+    .await;
+    let note = rig.text("record.note", json!({})).await;
+    assert!(note.contains("reached its cap"), "{note}");
+    let e = rig.err("browser.snapshot", json!({})).await;
+    assert!(!e.message.contains("reached its cap"), "{}", e.message);
+
+    // A note not given by the end of its run is dropped with it.
+    rig.tools.run_ended().await;
+    rig.ok("record.start", json!({})).await;
+    eventually("the third recording", Duration::from_secs(20), || {
+        rig.stand_in.lock().commits.len() == 3
+    })
+    .await;
+    rig.tools.run_ended().await;
+    assert_eq!(rig.text("record.note", json!({})).await, "");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recording_file_that_is_not_an_mp4_is_not_published() {
     let bin = need_programs!();
     let display = display(1280, 800).await;

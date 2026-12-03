@@ -77,15 +77,22 @@ function screenResult(result: Record<string, unknown>) {
   return { content, details: undefined };
 }
 
+// The tools the daemon answers itself; its answers already carry its notes.
+const DAEMON_TOOLS = new Set<string>();
+
 // The screen tools (docs/specs/p5-tools.md). Each forwards to the daemon's
 // method of the same name; the daemon does the work.
 function registerScreenTools(pi: ExtensionAPI) {
+  const registerTool: ExtensionAPI["registerTool"] = (tool) => {
+    DAEMON_TOOLS.add(tool.name);
+    pi.registerTool(tool);
+  };
   const forward = (method: string) => async (_toolCallId: string, params: Record<string, unknown>) =>
     screenResult(await call(method, { ...params }));
   const ref = Type.String({ description: "An element reference from the last browser_snapshot, such as e12" });
   const coordinate = (what: string) => Type.Number({ description: `${what}, in the last screen_screenshot's pixels` });
 
-  pi.registerTool({
+  registerTool({
     name: "browser_open",
     label: "Open in browser",
     description:
@@ -97,7 +104,7 @@ function registerScreenTools(pi: ExtensionAPI) {
     execute: forward("browser.open"),
   });
 
-  pi.registerTool({
+  registerTool({
     name: "browser_snapshot",
     label: "Browser snapshot",
     description:
@@ -109,7 +116,7 @@ function registerScreenTools(pi: ExtensionAPI) {
     execute: forward("browser.snapshot"),
   });
 
-  pi.registerTool({
+  registerTool({
     name: "browser_click",
     label: "Click element",
     description: "Click an element of the browser's page by its reference from the last browser_snapshot.",
@@ -118,7 +125,7 @@ function registerScreenTools(pi: ExtensionAPI) {
     execute: forward("browser.click"),
   });
 
-  pi.registerTool({
+  registerTool({
     name: "browser_type",
     label: "Type into element",
     description:
@@ -134,7 +141,7 @@ function registerScreenTools(pi: ExtensionAPI) {
     execute: forward("browser.type"),
   });
 
-  pi.registerTool({
+  registerTool({
     name: "browser_press",
     label: "Press key in browser",
     description:
@@ -145,7 +152,7 @@ function registerScreenTools(pi: ExtensionAPI) {
     execute: forward("browser.press"),
   });
 
-  pi.registerTool({
+  registerTool({
     name: "browser_eval",
     label: "Run script in page",
     description:
@@ -156,7 +163,7 @@ function registerScreenTools(pi: ExtensionAPI) {
     execute: forward("browser.eval"),
   });
 
-  pi.registerTool({
+  registerTool({
     name: "browser_screenshot",
     label: "Browser screenshot",
     description: "An image of the visible part of the browser's page.",
@@ -165,7 +172,7 @@ function registerScreenTools(pi: ExtensionAPI) {
     execute: forward("browser.screenshot"),
   });
 
-  pi.registerTool({
+  registerTool({
     name: "browser_close",
     label: "Close browser",
     description: "Close the browser.",
@@ -174,7 +181,7 @@ function registerScreenTools(pi: ExtensionAPI) {
     execute: forward("browser.close"),
   });
 
-  pi.registerTool({
+  registerTool({
     name: "screen_screenshot",
     label: "Screenshot",
     description:
@@ -186,7 +193,7 @@ function registerScreenTools(pi: ExtensionAPI) {
     execute: forward("screen.screenshot"),
   });
 
-  pi.registerTool({
+  registerTool({
     name: "screen_click",
     label: "Click on screen",
     description: "Click at a point of the screen, in the last screen_screenshot's coordinates.",
@@ -200,7 +207,7 @@ function registerScreenTools(pi: ExtensionAPI) {
     execute: forward("screen.click"),
   });
 
-  pi.registerTool({
+  registerTool({
     name: "screen_move",
     label: "Move pointer",
     description: "Move the mouse pointer to a point of the screen, in the last screen_screenshot's coordinates.",
@@ -209,7 +216,7 @@ function registerScreenTools(pi: ExtensionAPI) {
     execute: forward("screen.move"),
   });
 
-  pi.registerTool({
+  registerTool({
     name: "screen_drag",
     label: "Drag on screen",
     description: "Drag with the left button from one point to another, in the last screen_screenshot's coordinates.",
@@ -223,7 +230,7 @@ function registerScreenTools(pi: ExtensionAPI) {
     execute: forward("screen.drag"),
   });
 
-  pi.registerTool({
+  registerTool({
     name: "screen_type",
     label: "Type on screen",
     description: "Type text as key presses into whatever has the keyboard focus on the screen.",
@@ -232,7 +239,7 @@ function registerScreenTools(pi: ExtensionAPI) {
     execute: forward("screen.type"),
   });
 
-  pi.registerTool({
+  registerTool({
     name: "screen_key",
     label: "Press key on screen",
     description:
@@ -243,7 +250,7 @@ function registerScreenTools(pi: ExtensionAPI) {
     execute: forward("screen.key"),
   });
 
-  pi.registerTool({
+  registerTool({
     name: "screen_scroll",
     label: "Scroll on screen",
     description:
@@ -259,13 +266,15 @@ function registerScreenTools(pi: ExtensionAPI) {
     execute: forward("screen.scroll"),
   });
 
-  pi.registerTool({
+  registerTool({
     name: "record_screen",
     label: "Record screen",
     description:
       "Record the screen as a video the user receives. Call with action start, do what should be shown, " +
-      "then call with action stop and a title: the video is published and its artifact id returned. A " +
-      "recording is capped in length (5 minutes) and is discarded if the run ends before it is stopped.",
+      "then call with action stop and a title: the video is published and its artifact id returned. Only " +
+      "during a run. A recording is capped in length (5 minutes) and size; at the cap it stops and is " +
+      "published, and your next tool result says so. A recording not stopped when the run ends is " +
+      "discarded, however the run ends.",
     promptSnippet: "Record the screen as a video for the user",
     parameters: Type.Object({
       action: Type.Union([Type.Literal("start"), Type.Literal("stop")]),
@@ -350,6 +359,28 @@ export default function (pi: ExtensionAPI) {
   });
 
   registerScreenTools(pi);
+
+  // A recording that reached its cap is said in the next answer of the run,
+  // whatever the tool: the daemon adds it to its own tools' answers, and is
+  // asked after every other tool.
+  pi.on("tool_result", async (event) => {
+    if (DAEMON_TOOLS.has(event.toolName)) {
+      return undefined;
+    }
+    let note = "";
+    try {
+      note = String((await call("record.note", {})).text ?? "");
+    } catch {
+      return undefined;
+    }
+    if (note === "") {
+      return undefined;
+    }
+    return {
+      content: [...event.content, { type: "text" as const, text: `Note: ${note}` }],
+      structuredContent: event.structuredContent,
+    };
+  });
 
   // Tells the agent early that a push to the default branch needs an
   // approval with these exact details and that tags cannot be pushed; the

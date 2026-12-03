@@ -27,6 +27,7 @@
 //! | `screen.scroll` | `x`, `y`, `dx?`, `dy?` (wheel steps; positive is right and down) |
 //! | `record.start` | `title?` |
 //! | `record.stop` | `title?` |
+//! | `record.note` | none: what the next answer would add about a recording that reached its cap |
 //!
 //! While the user holds the desktop, every method that sends input (the
 //! browser's included, as it acts on the screen the user is using) is
@@ -125,8 +126,32 @@ impl Tools {
         }
     }
 
-    /// Answers one call.
+    /// Answers one call. The first answer after a recording reached its cap
+    /// says so; `record.note` answers only that (the extension asks it after
+    /// the tools the daemon does not answer).
     pub async fn call(&self, method: &str, params: &Value) -> LocalReply {
+        let recorder = &self.inner.recorder;
+        if method == "record.note" {
+            return Ok(json!({ "text": recorder.take_note().unwrap_or_default() }));
+        }
+        let answer = self.answer(method, params).await;
+        let Some(note) = recorder.take_note() else {
+            return answer;
+        };
+        match answer {
+            Ok(mut value) => {
+                let text = value["text"].as_str().unwrap_or_default();
+                value["text"] = json!(format!("{text}\n\nNote: {note}"));
+                Ok(value)
+            }
+            Err(mut e) => {
+                e.message = format!("{}\n\nNote: {note}", e.message);
+                Err(e)
+            }
+        }
+    }
+
+    async fn answer(&self, method: &str, params: &Value) -> LocalReply {
         let inner = &self.inner;
         let text = |name: &str| params.get(name).and_then(Value::as_str);
         let required = |name: &str| {
@@ -294,16 +319,17 @@ impl Tools {
         }
     }
 
-    /// The run ended: a recording that was not stopped is discarded.
+    /// The run ended, however it ended: a recording that was not stopped
+    /// is discarded.
     pub async fn run_ended(&self) {
-        self.inner.recorder.discard().await;
+        self.inner.recorder.run_ended().await;
     }
 
     /// The harness stopped or the daemon is exiting: the browser and any
     /// recording end.
     pub async fn stop(&self) {
         let inner = &self.inner;
-        tokio::join!(inner.recorder.discard(), async {
+        tokio::join!(inner.recorder.run_ended(), async {
             let _ = inner.browser.close().await;
         });
     }

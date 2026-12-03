@@ -14,7 +14,8 @@
 //! A recording belongs to the run open when it started, and none starts
 //! outside a run. It is capped in length and size: `ffmpeg` stops itself at
 //! the cap, and the recording is published at once if its run is still
-//! open (discarded if not); the next `stop` reports it. It is stopped and
+//! open (discarded if not); the next answer of any tool in the run says so,
+//! once, and the next `stop` gives its artifact. It is stopped and
 //! discarded when the run ends without a `stop` (however it ends), when the
 //! harness stops, and when the daemon exits; `ffmpeg` dies with the daemon
 //! besides.
@@ -119,6 +120,9 @@ pub struct Recorder {
     open_run: RunFn,
     state: tokio::sync::Mutex<Option<Active>>,
     next: AtomicU64,
+    /// What the next tool answer of the run says about a recording that
+    /// reached its cap, until one says it.
+    note: Arc<Mutex<Option<String>>>,
 }
 
 impl Recorder {
@@ -129,7 +133,20 @@ impl Recorder {
             open_run,
             state: tokio::sync::Mutex::new(None),
             next: AtomicU64::new(1),
+            note: Arc::default(),
         }
+    }
+
+    /// The note on a recording that reached its cap, once.
+    pub fn take_note(&self) -> Option<String> {
+        lock(&self.note).take()
+    }
+
+    /// The run ended: its recording is discarded, and a note it did not
+    /// hear is dropped.
+    pub async fn run_ended(&self) {
+        self.discard().await;
+        self.take_note();
     }
 
     /// The open run, or the refusal of a `start` outside one.
@@ -159,7 +176,10 @@ impl Recorder {
         if let Some(active) = state.as_mut() {
             match active.done.try_recv() {
                 // It ended at its cap: say so, and start the new one.
-                Ok(outcome) => said = format!("{} ", describe(&outcome)),
+                Ok(outcome) => {
+                    self.take_note();
+                    said = format!("{} ", describe(&outcome));
+                }
                 Err(oneshot::error::TryRecvError::Closed) => {}
                 Err(oneshot::error::TryRecvError::Empty) => {
                     return Err(ErrorInfo::new(
@@ -210,6 +230,7 @@ impl Recorder {
             result: Err("the recorder ended without an answer".to_owned()),
             at_cap: false,
         });
+        self.take_note();
         match &outcome.result {
             Ok(published) => Ok(json!({
                 "text": describe(&outcome),
@@ -322,6 +343,7 @@ impl Recorder {
             title,
             run,
             open_run: self.open_run.clone(),
+            note: self.note.clone(),
             config: config.clone(),
             control: self.control.clone(),
         };
@@ -350,6 +372,7 @@ struct Job {
     /// The run it belongs to.
     run: Uuid,
     open_run: RunFn,
+    note: Arc<Mutex<Option<String>>>,
     config: RecorderConfig,
     control: ControlFn,
 }
@@ -397,7 +420,15 @@ impl Job {
             Ok(p) => tracing::info!(artifact_id = %p.artifact_id, bytes = p.bytes, "recording published"),
             Err(e) => tracing::warn!(error = %e, "a recording could not be published"),
         }
-        Outcome { result, at_cap }
+        let outcome = Outcome { result, at_cap };
+        // The agent hears of it in the next answer of its run, whatever tool.
+        if at_cap && (self.open_run)() == Some(self.run) {
+            *lock(&self.note) = Some(format!(
+                "{} Call record_screen with action start to record again.",
+                describe(&outcome)
+            ));
+        }
+        outcome
     }
 
     /// Asks `ffmpeg` to stop (`q`), which writes the index and moves it to
@@ -629,7 +660,7 @@ fn clean_title(title: Option<&str>) -> String {
         .collect()
 }
 
-fn lock(m: &Mutex<String>) -> std::sync::MutexGuard<'_, String> {
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
