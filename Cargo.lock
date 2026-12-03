@@ -1486,6 +1486,7 @@ dependencies = [
  "nanode-fakes",
  "nanode-proto",
  "nanode-sandbox",
+ "reqwest",
  "serde_json",
  "sqlx",
  "tempfile",

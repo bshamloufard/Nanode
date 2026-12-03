@@ -8,14 +8,15 @@ use std::sync::Once;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use nanode_control::config::{Config, GitHubAppConfig, LocalSandboxConfig, SandboxProviderConfig};
+use nanode_control::config::{Config, GitHubAppConfig, LocalSandboxConfig, S3Config, SandboxProviderConfig};
 use nanode_control::{Core, Deps, Tunables};
 use nanode_fakes::anthropic::{FakeAnthropic, FakeAnthropicConfig};
 use nanode_fakes::github::{AppInfo, FakeGitHub, FakeGitHubConfig};
+use nanode_fakes::s3::{FakeS3, FakeS3Config};
 use nanode_fakes::supabase_auth::{FakeSupabaseAuth, FakeSupabaseAuthConfig};
 use nanode_proto::Secret;
-use nanode_sandbox::SandboxProvider as _;
 use nanode_sandbox::local::{LocalConfig, LocalProvider};
+use nanode_sandbox::{LABEL_THREAD, SandboxInfo, SandboxProvider as _};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -46,8 +47,13 @@ const MACHINE_SOCKET_SUFFIX_LEN: usize =
 /// What to change from the defaults when starting a system.
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// Timings and limits of the control plane.
+    /// Timings and limits of the control plane. The default lets a user set
+    /// `idle_to_warm_secs` and `warm_to_cold_secs` as low as one second
+    /// (the product's lower bounds are a minute and an hour).
     pub tunables: Tunables,
+    /// How often the control plane's reaper ticks (`config.tick_interval`);
+    /// `None` keeps the configuration's default.
+    pub tick_interval: Option<Duration>,
     /// Sign the user in on [`System::device`] with `nanode login`.
     pub sign_in: bool,
 }
@@ -57,9 +63,23 @@ impl Default for Options {
         Self {
             tunables: Tunables {
                 create_auth_users: true,
+                min_idle_to_warm_secs: 1,
+                min_warm_to_cold_secs: 1,
                 ..Tunables::default()
             },
+            tick_interval: None,
             sign_in: true,
+        }
+    }
+}
+
+impl Options {
+    /// Options for the sleep tests: the reaper ticks every 200 ms, so a
+    /// thread moves within a fraction of a second of its interval.
+    pub fn sleepy() -> Self {
+        Self {
+            tick_interval: Some(Duration::from_millis(200)),
+            ..Self::default()
         }
     }
 }
@@ -75,6 +95,19 @@ pub struct StoredEvent {
     pub turn_id: Option<Uuid>,
     /// Its data.
     pub data: serde_json::Value,
+}
+
+/// The lifecycle columns of a thread's row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadRow {
+    /// `threads.state`.
+    pub state: String,
+    /// `threads.generation`.
+    pub generation: i64,
+    /// The latest capsule's number.
+    pub capsule_n: Option<i64>,
+    /// Whether the latest capsule is behind.
+    pub capsule_stale: bool,
 }
 
 /// A user known to the fake Supabase Auth.
@@ -99,6 +132,8 @@ pub struct System {
     pub auth: FakeSupabaseAuth,
     /// The fake GitHub.
     pub github: FakeGitHub,
+    /// The fake S3 bucket capsules are kept in.
+    pub s3: FakeS3,
     /// Nanode's App in the fake GitHub.
     pub app: AppInfo,
     /// The control plane's shared state.
@@ -114,6 +149,7 @@ pub struct System {
     control_addr: SocketAddr,
     relay: Relay,
     sandbox_root: PathBuf,
+    cron_secret: String,
     dir: Option<tempfile::TempDir>,
     serve: Option<JoinHandle<()>>,
     torn_down: bool,
@@ -251,6 +287,9 @@ impl System {
         })
         .await
         .context("starting the fake GitHub")?;
+        let s3 = FakeS3::start(FakeS3Config::default())
+            .await
+            .context("starting the fake S3")?;
         github
             .create_repo(REPO_OWNER, REPO_NAME, DEFAULT_BRANCH, &[(SEED_FILE, SEED_TEXT)])
             .context("seeding the repository")?;
@@ -294,6 +333,18 @@ impl System {
             pi_bin: Some(bins.pi.clone()),
             extension_dir: Some(bins.extension_dir.clone()),
         });
+        config.s3 = Some(S3Config {
+            endpoint: s3.endpoint().clone(),
+            region: s3.region().to_owned(),
+            bucket: s3.bucket().to_owned(),
+            access_key_id: s3.access_key_id().to_owned(),
+            secret_access_key: Secret::new(s3.secret_access_key().to_owned()),
+        });
+        let cron_secret = format!("nanode-dummy-cron-{}", Uuid::new_v4().simple());
+        config.cron_shared_secret = Some(Secret::new(cron_secret.clone()));
+        if let Some(tick) = options.tick_interval {
+            config.tick_interval = tick;
+        }
         // The local provider has one size class; the default names another.
         config.sandbox_size = nanode_sandbox::local::SIZE.to_owned();
         // Every vendor is on loopback: no proxy, whatever the environment says.
@@ -336,6 +387,7 @@ impl System {
             anthropic,
             auth,
             github,
+            s3,
             app,
             core,
             user: user.clone(),
@@ -345,6 +397,7 @@ impl System {
             control_addr,
             relay,
             sandbox_root,
+            cron_secret,
             dir: Some(dir),
             serve: Some(serve),
             torn_down: false,
@@ -511,6 +564,127 @@ impl System {
     /// The local provider's root.
     pub fn sandbox_root(&self) -> &Path {
         &self.sandbox_root
+    }
+
+    /// Every machine the local provider reports, of any thread.
+    pub async fn machines(&self) -> Vec<SandboxInfo> {
+        let provider = LocalProvider::new(LocalConfig::new(&self.sandbox_root, &self.bins.nanoded));
+        provider
+            .list(&BTreeMap::new())
+            .await
+            .expect("listing the local provider's machines")
+    }
+
+    /// The machines the local provider reports for `thread`.
+    pub async fn machines_of(&self, thread: Uuid) -> Vec<SandboxInfo> {
+        let id = thread.to_string();
+        self.machines()
+            .await
+            .into_iter()
+            .filter(|m| m.labels.get(LABEL_THREAD) == Some(&id))
+            .collect()
+    }
+
+    /// A machine's directory under the local provider's root.
+    pub fn machine_dir(&self, machine: &SandboxInfo) -> PathBuf {
+        self.sandbox_root.join(&machine.sandbox.id)
+    }
+
+    /// The thread's one machine; panics unless there is exactly one.
+    pub async fn only_machine(&self, thread: Uuid) -> SandboxInfo {
+        let mut machines = self.machines_of(thread).await;
+        assert_eq!(machines.len(), 1, "one machine for {thread}: {machines:?}");
+        machines.remove(0)
+    }
+
+    /// The thread's workspace in its one machine.
+    pub async fn workspace(&self, thread: Uuid) -> PathBuf {
+        let machine = self.only_machine(thread).await;
+        self.machine_dir(&machine).join("workspace")
+    }
+
+    /// The thread's row as the database holds it.
+    pub async fn thread_row(&self, thread: Uuid) -> Option<ThreadRow> {
+        sqlx::query_as::<_, (String, i64, Option<i64>, bool)>(
+            "SELECT state, generation, capsule_n, capsule_stale FROM threads WHERE id = $1",
+        )
+        .bind(thread)
+        .fetch_optional(&self.db.pool)
+        .await
+        .expect("reading the thread")
+        .map(|(state, generation, capsule_n, capsule_stale)| ThreadRow {
+            state,
+            generation,
+            capsule_n,
+            capsule_stale,
+        })
+    }
+
+    /// Waits until the thread is in `state` (checked every 50 ms) and
+    /// returns its row; panics after `limit`, naming the state it is in.
+    pub async fn wait_state(&self, thread: Uuid, state: &str, limit: Duration) -> ThreadRow {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let row = self.thread_row(thread).await;
+            if let Some(row) = row.as_ref().filter(|r| r.state == state) {
+                return row.clone();
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("thread {thread} not {state} within {limit:?}; it is {row:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Sets the signed-in user's `idle_to_warm_secs` and
+    /// `warm_to_cold_secs` with `nanode settings set`, as a user would.
+    pub async fn set_sleep_intervals(&self, idle_to_warm_secs: u64, warm_to_cold_secs: u64) {
+        for (key, value) in [
+            ("idle_to_warm_secs", idle_to_warm_secs),
+            ("warm_to_cold_secs", warm_to_cold_secs),
+        ] {
+            let out = self
+                .run_nanode(
+                    &self.device,
+                    &["settings", "set", key, &value.to_string(), "--json"],
+                    Duration::from_secs(30),
+                )
+                .await;
+            assert_eq!(out.code(), 0, "nanode settings set {key}: {}", out.stderr);
+            assert_eq!(
+                out.records().0.first().map(|s| s[key].clone()),
+                Some(value.into())
+            );
+        }
+    }
+
+    /// `POST /internal/cron/<which>` (`tick` or `sweep`) with the cron
+    /// secret; returns the answer's body.
+    pub async fn cron(&self, which: &str) -> serde_json::Value {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("an HTTP client");
+        let res = http
+            .post(format!("{}/internal/cron/{which}", self.direct_url()))
+            .bearer_auth(&self.cron_secret)
+            .send()
+            .await
+            .expect("calling the cron endpoint");
+        let status = res.status();
+        let body = res.text().await.unwrap_or_default();
+        assert!(status.is_success(), "cron {which}: {status} {body}");
+        serde_json::from_str(&body).unwrap_or(serde_json::Value::Null)
+    }
+
+    /// The object keys under the thread's capsule prefix in the fake S3.
+    pub fn capsule_keys(&self, thread: Uuid) -> Vec<String> {
+        let prefix = format!("capsules/{}/{thread}/", self.user.id);
+        self.s3
+            .keys()
+            .into_iter()
+            .filter(|k| k.starts_with(&prefix))
+            .collect()
     }
 
     /// Stops everything: the control plane, every sandbox process, the
