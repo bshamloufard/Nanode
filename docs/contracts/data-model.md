@@ -36,7 +36,7 @@ append) and so locked the user's row.
 | Table | One row per | Key columns |
 |---|---|---|
 | `user_settings` | user | `user_id`, `idle_to_warm_secs` (600), `warm_to_cold_secs` (259200), `max_active_threads` (5), `max_turn_secs` (7200), `thread_budget_usd_micros` (0), `monthly_budget_usd_micros` (0), `default_model`, `notify` |
-| `threads` | thread | `id` (chosen by the client), `user_id`, `title`, `repo` (json), `model`, `state`, `state_since`, `state_deadline`, `rev`, `generation`, `waiting_for_slot_at`, `capsule_stale`, `capsule_failures`, `capsule_retry_at`, `capsule_incomplete_n`, `last_seq`, `last_read_seq`, `delivered_input_seq`, `last_activity_at`, `last_used_at`, `open_turn_id`, `turn_started_at`, `last_daemon_output_at`, `pending_abort`, `daemon_boot_id`, `acked_event_n`, `sandbox_id`, `capsule_n`, `archived_at`, `created_at`, usage totals (the `Usage` fields of client-protocol.md) |
+| `threads` | thread | `id` (chosen by the client), `user_id`, `title`, `repo` (json), `model`, `state`, `state_since`, `state_deadline`, `rev`, `generation`, `waiting_for_slot_at`, `capsule_stale`, `capsule_failures`, `capsule_retry_at`, `capsule_incomplete_n`, `resume_failures`, `resume_retry_at`, `last_seq`, `last_read_seq`, `delivered_input_seq`, `last_activity_at`, `last_used_at`, `open_turn_id`, `turn_started_at`, `last_daemon_output_at`, `pending_abort`, `daemon_boot_id`, `acked_event_n`, `sandbox_id`, `capsule_n`, `archived_at`, `created_at`, usage totals (the `Usage` fields of client-protocol.md) |
 | `events` | durable event | `(thread_id, seq)` primary key, `user_id`, `ts`, `type`, `turn_id`, `data` (json), `boot_id`, `boot_n`; unique `(thread_id, boot_id, boot_n)` when `boot_id` is set |
 | `client_messages` | accepted client message | `(user_id, client_msg_id)` primary key, `thread_id`, `seq`. Makes resends idempotent. |
 | `daemon_requests` | daemon request answered | `(thread_id, key)` primary key, `method`, `result` (json), `created_at`. Makes daemon requests idempotent; rows older than 24 hours are deleted by the sweep. |
@@ -86,6 +86,10 @@ Notes on `threads`:
   The next committed capsule clears both.
 - `capsule_incomplete_n` is the capsule archiving found incomplete. While
   it equals `capsule_n` the thread is not archived.
+- `resume_failures` counts the failed resumes of a paused machine that
+  holds unsaved work, and `resume_retry_at` is when the next may start
+  (Rules, Waking prefers the cheapest path). Both are cleared when the
+  thread is next `active`.
 
 Notes on `capsule_blobs`: `capsule.begin` answers from this table, inserting
 a row, with `unreferenced_since` set to now, for each named blob that has
@@ -148,7 +152,7 @@ event. A thread **has pending inputs** when an input event has a `seq` above
 | `pausing` | running | The final capsule is being written, then the provider pauses the VM. |
 | `warm` | paused | Disk only. |
 | `archiving` | paused, being destroyed | The latest capsule is verified, then the VM is destroyed. |
-| `failed` | none | A transition failed more times than allowed. Every sandbox of the thread was destroyed on entry. A new message retries from `cold`. |
+| `failed` | none (or a kept paused VM) | A transition failed more times than allowed. Every sandbox of the thread was destroyed on entry, except a paused VM kept because it holds unsaved work (Rules). A new message retries from `cold`, or resumes the kept VM. |
 | `deleting` | being destroyed | The thread is being removed (below). |
 
 `waiting_for_slot_at` is set instead of entering `waking` when the user is
@@ -182,6 +186,14 @@ slot frees, the thread that has waited longest wakes.
   create a VM, `start_daemon`, and restore. When a thread with
   `capsule_stale` set has to be restored, the work since its last capsule
   is lost, and the control plane posts a `notice` (`restored_older_capsule`).
+  A paused VM that holds the only copy of work is never destroyed because a
+  resume failed: when `resume` fails with anything but `NotFound` and
+  `capsule_stale` is set, the VM is kept, the thread goes back to `warm` on
+  the same generation, and the resume is tried again after one minute,
+  doubling each time (`resume_retry_at`; nothing wakes it sooner). After
+  the allowed attempts (three) the thread is `failed` with the VM kept, and
+  a `notice` (`unavailable`) says so. A thread whose capsule is not stale
+  is restored from its capsule as above.
 - **Pausing never waits on a failed capsule.** `pausing` asks the daemon for
   a capsule (`capsule.write`, reason `pause`, or `repair` when
   `capsule_stale` is set). If that fails or times out, the thread pauses
@@ -214,7 +226,10 @@ slot frees, the thread that has waited longest wakes.
   again), and that one is then verified as usual. Deleting the thread is
   not affected.
 - **Entering `failed` destroys every sandbox the thread has.** Work since the
-  last committed capsule is then lost.
+  last committed capsule is then lost. The one exception is a paused VM
+  kept because its resumes failed while `capsule_stale` was set (above):
+  the generation is not bumped, the sweep leaves that VM alone, and the
+  next wake of the `failed` thread resumes it.
 - **No stranded messages.** After any move into `warm`, `cold` or `failed`,
   the writer checks again for pending inputs and, if there are any, wakes the
   thread (from `failed` by way of `cold`). The reaper's first step catches

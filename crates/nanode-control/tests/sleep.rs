@@ -559,6 +559,110 @@ async fn an_incomplete_capsule_keeps_the_machine_until_a_later_capsule() {
     assert_eq!(app.provider.with(|s| s.destroyed.clone()), ["m-1"]);
 }
 
+/// `resume_failures` and the seconds from now to `resume_retry_at`.
+async fn resume_retry(app: &TestApp, thread: Uuid) -> (i32, f64) {
+    sqlx::query_as(
+        "SELECT resume_failures,
+                COALESCE(EXTRACT(EPOCH FROM resume_retry_at - now())::float8, 0)
+         FROM threads WHERE id = $1",
+    )
+    .bind(thread)
+    .fetch_one(&app.db.pool)
+    .await
+    .unwrap()
+}
+
+/// A paused machine that holds work no capsule has is never destroyed
+/// because resuming it failed: the thread goes back to `warm` and tries
+/// again later, then `failed` with the machine kept, which the sweep leaves
+/// alone and a later message resumes.
+#[tokio::test]
+async fn a_resume_error_never_destroys_the_only_copy_of_unsaved_work() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| {
+        sleepy(t);
+        t.max_wake_attempts = 2;
+        t.resume_retry_backoff = Duration::from_secs(3600);
+    })
+    .await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+    assert_eq!(pause(&app, &mut d, thread, false, mark).await, None);
+    assert!(row(&app, thread).await.capsule_stale);
+    let generation = row(&app, thread).await.generation;
+    app.provider.with(|s| s.resume_fails = true);
+
+    // A message: the resume fails, the thread is `warm` again, the machine
+    // is kept, and the next try is put off.
+    app.message(&token, thread, "m-1", "one").await;
+    eventually("the resume failed", || async {
+        app.provider.with(|s| s.resume_calls) >= 1 && row(&app, thread).await.state == "warm"
+    })
+    .await;
+    assert!(app.provider.with(|s| s.destroyed.is_empty()));
+    assert_eq!(app.provider.total_creates(), 1);
+    assert_eq!(row(&app, thread).await.generation, generation);
+    let (failures, wait) = resume_retry(&app, thread).await;
+    assert_eq!(failures, 1);
+    assert!((3590.0..=3600.0).contains(&wait), "{wait}");
+    let calls = app.provider.with(|s| s.resume_calls);
+    app.core.tick().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        app.provider.with(|s| s.resume_calls),
+        calls,
+        "tried again before its time"
+    );
+
+    // Due again, it fails again: the attempts are used up. `failed`, and
+    // the machine is kept.
+    sqlx::query("UPDATE threads SET resume_retry_at = now() - interval '1 second' WHERE id = $1")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    app.core.tick().await.unwrap();
+    app.wait_state(thread, "failed").await;
+    assert!(app.provider.with(|s| s.destroyed.is_empty()));
+    assert!(app.provider.with(|s| s.live.contains_key("m-1")));
+    assert_eq!(app.provider.total_creates(), 1);
+    let kept: String = sqlx::query_scalar(
+        "SELECT data->>'message' FROM events WHERE thread_id = $1 AND type = 'notice' ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(thread)
+    .fetch_one(&app.db.pool)
+    .await
+    .unwrap();
+    assert!(kept.contains("kept"), "{kept}");
+
+    // The sweep leaves it alone, even when old.
+    app.provider.with(|s| {
+        s.created_at
+            .insert("m-1".to_owned(), Utc::now() - chrono::Duration::days(1));
+    });
+    app.core.sweep().await.unwrap();
+    assert!(app.provider.with(|s| s.live.contains_key("m-1")));
+
+    // A later message resumes it.
+    app.provider.with(|s| s.resume_fails = false);
+    let seq = app.message(&token, thread, "m-2", "two").await;
+    let boot = app.provider.boot(2).await;
+    assert_eq!(app.provider.with(|s| s.resumed.clone()), ["m-1"]);
+    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token))
+        .await
+        .expect("daemon accepted");
+    let mut h = hello(Uuid::new_v4(), mark, 1, None);
+    h.start = StartKind::Restarted;
+    assert!(d.hello(h).await.restore.is_none());
+    d.send(&DaemonToControl::Status(status(None, mark))).await;
+    d.until(|m| matches!(m, ControlToDaemon::Input(i) if i.seq == seq).then_some(()))
+        .await;
+    app.wait_state(thread, "active").await;
+    assert_eq!(app.provider.total_creates(), 1);
+    assert_eq!(resume_retry(&app, thread).await, (0, 0.0));
+}
+
 #[tokio::test]
 async fn a_wake_from_warm_resumes_the_same_machine() {
     let db = need_db!();

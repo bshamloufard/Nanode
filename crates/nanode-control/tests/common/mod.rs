@@ -263,6 +263,10 @@ pub struct StubState {
     pub pause_fails: bool,
     /// `resume` answers `NotFound` while set.
     pub resume_not_found: bool,
+    /// `resume` fails with `Fatal` while set.
+    pub resume_fails: bool,
+    /// `resume` calls, whatever they answered.
+    pub resume_calls: u32,
     /// What `list` reports as a machine's creation time; none when absent.
     pub created_at: HashMap<String, DateTime<Utc>>,
     next_id: u32,
@@ -414,8 +418,12 @@ impl SandboxProvider for StubProvider {
     async fn resume(&self, sandbox: &SandboxRef, boot: &BootFile) -> Result<ResumeOutcome, ProviderError> {
         {
             let mut s = self.state.lock().unwrap();
+            s.resume_calls += 1;
             if s.resume_not_found || !s.live.contains_key(&sandbox.id) {
                 return Err(ProviderError::NotFound);
+            }
+            if s.resume_fails {
+                return Err(ProviderError::fatal("scripted resume failure"));
             }
             s.resumed.push(sandbox.id.clone());
             s.boots.push(boot.clone());

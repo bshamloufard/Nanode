@@ -27,7 +27,8 @@ use crate::capsule::{CapsuleThread, VerifyOutcome};
 use crate::core::Core;
 use crate::hub::DaemonCmd;
 use crate::store::{
-    Committed, DueThreads, Move, RestoreFailed, StoreResult, ThreadRow, WakeBegin, WakeStep, WakeWay,
+    Committed, DueThreads, Move, RestoreFailed, ResumeRetry, StoreResult, ThreadRow, WakeBegin, WakeStep,
+    WakeWay,
 };
 use crate::tokens::TokenKind;
 
@@ -43,6 +44,9 @@ enum Attempt {
     NoCapacity,
     /// The attempt failed; another may follow.
     Failed(String),
+    /// Resuming a paused machine that holds work no capsule has failed:
+    /// the machine is kept and the resume tried again later.
+    ResumeFailed(String),
     /// The thread moved on meanwhile; nothing more to do.
     Superseded,
 }
@@ -134,6 +138,10 @@ impl Core {
                     .await?;
                     return Ok(());
                 }
+                Attempt::ResumeFailed(detail) => {
+                    tracing::warn!(%thread_id, generation = step.generation, %detail, "resume failed; the machine is kept");
+                    return self.resume_failed(thread_id, &step, detail).await;
+                }
                 Attempt::Failed(detail) => {
                     tracing::warn!(%thread_id, generation = step.generation, %detail, "wake attempt failed");
                     match self.next_attempt(thread_id, &step, detail).await? {
@@ -167,6 +175,44 @@ impl Core {
                 &self.config.sandbox_size,
             )
             .await
+    }
+
+    /// A resume failed on a machine that holds work no capsule has: back to
+    /// `warm` to try again later, or, once the attempts are used up,
+    /// `failed` with the machine kept (data-model.md, Rules).
+    async fn resume_failed(&self, thread_id: Uuid, step: &WakeStep, detail: String) -> StoreResult<()> {
+        let (generation, max, backoff) = (
+            step.generation,
+            self.tunables.max_wake_attempts,
+            self.tunables.resume_retry_backoff,
+        );
+        let why = detail.clone();
+        let retry = self
+            .commit(thread_id, move |store| async move {
+                let retry = store
+                    .resume_failed(thread_id, generation, max, backoff, why)
+                    .await?;
+                let c = match &retry {
+                    Some(ResumeRetry::Later(c)) => (**c).clone(),
+                    _ => Committed::none(),
+                };
+                Ok((retry, c))
+            })
+            .await?;
+        if !matches!(retry, Some(ResumeRetry::Exhausted)) {
+            return Ok(());
+        }
+        let failed = self
+            .commit(thread_id, move |store| async move {
+                let c = store.fail_keeping_machine(thread_id, generation, detail).await?;
+                Ok((c.is_some(), c.unwrap_or_default()))
+            })
+            .await?;
+        if failed {
+            tracing::warn!(%thread_id, "thread failed; its paused machine is kept");
+            self.destroy_sandboxes(thread_id, Some(generation)).await;
+        }
+        Ok(())
     }
 
     /// A boot file with a fresh boot token for `step`'s machine; the token is
@@ -268,8 +314,10 @@ impl Core {
 
     /// Resume the paused machine of `step`'s generation with a fresh boot
     /// file. The daemon reconnects by itself (data-model.md, Rules: waking
-    /// prefers the cheapest path). A machine that is gone, or any failure,
-    /// leads to a new generation that restores the capsule.
+    /// prefers the cheapest path). A machine that is gone, or any failure
+    /// when the thread's capsule is fresh, leads to a new generation that
+    /// restores the capsule. Any other failure with `capsule_stale` set
+    /// keeps the machine, which holds the only copy of the latest work.
     async fn resume_attempt(&self, thread_id: Uuid, step: &WakeStep) -> StoreResult<Attempt> {
         let Some(thread) = self.still_waking(thread_id, step).await? else {
             return Ok(Attempt::Superseded);
@@ -304,6 +352,7 @@ impl Core {
                 self.store.sandbox_destroyed(row.id).await?;
                 Ok(Attempt::Failed("resume: the paused machine is gone".to_owned()))
             }
+            Err(e) if thread.capsule_stale => Ok(Attempt::ResumeFailed(format!("resume: {e}"))),
             Err(e) => Ok(Attempt::Failed(format!("resume: {e}"))),
         }
     }
@@ -1234,9 +1283,13 @@ impl Core {
             let unwanted = match &known {
                 None => true,
                 Some((row, state, generation)) => {
+                    // A `failed` thread's paused machine at its generation
+                    // was kept on purpose: it holds unsaved work.
+                    let kept = state == "failed" && row.generation == *generation && row.paused_at.is_some();
                     row.destroyed_at.is_some()
                         || row.generation < *generation
-                        || matches!(state.as_str(), "cold" | "failed" | "deleting")
+                        || matches!(state.as_str(), "cold" | "deleting")
+                        || (state == "failed" && !kept)
                 }
             };
             if !unwanted {
