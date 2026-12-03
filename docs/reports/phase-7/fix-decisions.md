@@ -59,6 +59,20 @@ The orchestrator's decisions on the [review of this phase's code](review.md)
 | S4 notes on the scripts | The wait for the fakes gets a liveness check; `stop` no longer kills by a pattern that matches other programs. The fixed dev password stays (it is printed, and the stack listens on this computer only). | scripts fixer |
 | Promises with no test | The account fixer adds the tests for A2, A3 and a daemon that reconnects during a deletion. The rest are listed in the phase report as untested. | account fixer |
 
+## GitHub's CI, read at the end
+
+Found by the orchestrator when it read GitHub's own check runs instead of
+its container's; the account is in the [phase report](../phase-7.md),
+"What GitHub's CI really said".
+
+| Fault | Decision | Who |
+|---|---|---|
+| The capsule's capture fails on git 2.56 in a repository with no tracked file | Fix: `git add --update` with no pathspec. Carried back to the phase 3 branch and merged forward. | orchestrator |
+| CI stopped at the first failing test binary | Fix: `--no-fail-fast`. Carried back likewise. | orchestrator |
+| On GitHub the tests that need root or the screen skipped themselves and counted as passed | Fix: CI installs the screen's programs, runs the tests as root and fails on any `SKIPPED` line. This branch only. | orchestrator |
+| A screen test took its screenshot after a fixed half second | Fix: it waits until the page is in the screenshot. | orchestrator |
+| The reports of phases 3 to 6 named CI as evidence | Corrected in each report. | orchestrator |
+
 ## The newcomer test
 
 What was done about each fault in the [newcomer's report](newcomer.md),
