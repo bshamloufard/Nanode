@@ -235,7 +235,12 @@ impl LocalProvider {
             .current_dir(machine.workspace())
             .env_clear()
             .envs(self.base_env(machine))
-            .envs(self.config.daemon_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .envs(
+                self.config
+                    .daemon_env
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str())),
+            )
             .env("NANODE_HOME", machine.nanode_home())
             .env("NANODE_WORKSPACE", machine.workspace())
             .stdin(Stdio::null())
