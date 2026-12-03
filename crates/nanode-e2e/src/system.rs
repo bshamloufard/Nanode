@@ -449,6 +449,7 @@ impl System {
             pi_bin: Some(bins.pi.clone()),
             extension_dir: Some(bins.extension_dir.clone()),
             agent_user: agent_user.as_ref().map(|u| u.name.clone()),
+            chromium_bin: None,
         });
         config.s3 = Some(S3Config {
             endpoint: s3.endpoint().clone(),

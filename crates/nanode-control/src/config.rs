@@ -54,6 +54,10 @@ pub struct LocalSandboxConfig {
     /// for a control plane running as root. Without one the agent runs as
     /// the daemon's own user.
     pub agent_user: Option<String>,
+    /// The browser the screen tools start (`NANODE_LOCAL_CHROMIUM_BIN`),
+    /// handed to the daemon as `NANODE_CHROMIUM_BIN`. Without it the daemon
+    /// looks for one on `PATH`.
+    pub chromium_bin: Option<PathBuf>,
 }
 
 /// GitHub App settings. Present only when an App is configured.
@@ -331,6 +335,7 @@ impl Config {
                     pi_bin: opt("NANODE_LOCAL_PI_BIN").map(Into::into),
                     extension_dir: opt("NANODE_LOCAL_EXTENSION_DIR").map(Into::into),
                     agent_user: opt("NANODE_LOCAL_AGENT_USER"),
+                    chromium_bin: opt("NANODE_LOCAL_CHROMIUM_BIN").map(Into::into),
                 })
             }
             Some(other) => {

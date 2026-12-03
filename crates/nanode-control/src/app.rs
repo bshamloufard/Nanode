@@ -140,6 +140,10 @@ fn local_config(local: &crate::config::LocalSandboxConfig) -> nanode_sandbox::lo
         cfg.daemon_env
             .push(("NANODE_EXTENSION_DIR".to_owned(), dir.display().to_string()));
     }
+    if let Some(chromium) = &local.chromium_bin {
+        cfg.daemon_env
+            .push(("NANODE_CHROMIUM_BIN".to_owned(), chromium.display().to_string()));
+    }
     cfg.agent_user.clone_from(&local.agent_user);
     if local.agent_user.is_none() {
         cfg.daemon_env
@@ -359,6 +363,7 @@ mod tests {
             pi_bin: None,
             extension_dir: None,
             agent_user: None,
+            chromium_bin: None,
         };
         let cfg = local_config(&local);
         assert!(
@@ -376,6 +381,7 @@ mod tests {
             pi_bin: None,
             extension_dir: None,
             agent_user: Some("agent".to_owned()),
+            chromium_bin: None,
         };
         let cfg = local_config(&local);
         assert_eq!(cfg.agent_user.as_deref(), Some("agent"));
@@ -384,6 +390,25 @@ mod tests {
                 .iter()
                 .any(|(name, _)| name == "NANODE_ALLOW_ROOT_AGENT")
         );
+    }
+
+    /// The daemon reads the browser's path only from its own settings, and
+    /// the provider passes it nothing else of this process's environment.
+    #[test]
+    fn the_local_provider_hands_the_daemon_the_browser() {
+        let local = crate::config::LocalSandboxConfig {
+            root: "/tmp/sandboxes".into(),
+            daemon_bin: "/usr/local/bin/nanoded".into(),
+            pi_bin: None,
+            extension_dir: None,
+            agent_user: None,
+            chromium_bin: Some("/opt/browsers/chrome".into()),
+        };
+        let cfg = local_config(&local);
+        assert!(cfg.daemon_env.contains(&(
+            "NANODE_CHROMIUM_BIN".to_owned(),
+            "/opt/browsers/chrome".to_owned()
+        )));
     }
 
     #[tokio::test]
