@@ -243,13 +243,18 @@ fn apply(st: &mut St, piece: Piece) {
                 let rest = c.utf8.finish();
                 c.emit(rest);
                 let mut status = status;
-                if !c.started
-                    && let Some(syntax) = c.syntax.take()
-                {
-                    // The shell did not run it: the status is a syntax
-                    // error's, not the last command's.
-                    c.emit(format!("{syntax}\n"));
-                    status = 2;
+                if !c.started {
+                    // The shell ran nothing, and the status it gives is the
+                    // last command's: a command that does not parse fails
+                    // as bash fails it; an empty one, or a comment, does
+                    // nothing and succeeds.
+                    status = match c.syntax.take() {
+                        Some(syntax) => {
+                            c.emit(format!("{syntax}\n"));
+                            2
+                        }
+                        None => 0,
+                    };
                 }
                 c.status = Some(status);
             }

@@ -375,3 +375,16 @@ async fn an_incomplete_command_fails_at_once_with_bash_s_complaint() {
     assert_eq!(run(&terms, "echo next", None).await.output, "next\n");
     terms.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_command_or_a_comment_exits_0() {
+    let Some((_dir, terms)) = agent_terminals("an_empty_command_or_a_comment_exits_0") else {
+        return;
+    };
+    for command in ["", "   ", "# a note", "\n", "  # a note\n# another"] {
+        assert_eq!(run(&terms, "false", None).await.exit_code, 1);
+        let r = run(&terms, command, None).await;
+        assert_eq!((r.exit_code, r.output.as_str()), (0, ""), "{command:?}: {r:?}");
+    }
+    terms.shutdown().await;
+}
