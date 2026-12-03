@@ -1,0 +1,7 @@
+//! Fakes of the vendors Nanode talks to. Each vendor has its own module;
+//! [`serve`] holds the shared "serve this router on port 0" helper.
+//!
+//! A test that passes only against a fake says so in its name or doc.
+
+pub mod daytona;
+pub mod serve;

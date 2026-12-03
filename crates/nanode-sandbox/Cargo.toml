@@ -18,3 +18,11 @@ serde_json.workspace = true
 thiserror.workspace = true
 url.workspace = true
 uuid.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+nanode-fakes = { path = "../nanode-fakes" }
+tempfile.workspace = true
+axum.workspace = true
