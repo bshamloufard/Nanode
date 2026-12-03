@@ -8,6 +8,8 @@
 //! Each line is `NAME=value`. The GitHub App's private key is printed with
 //! its newlines written as `\n`, which the control plane's configuration
 //! turns back into newlines. Every key is generated at start unless passed.
+//! The last two lines give the created users' ids and the installations'
+//! ids, which `scripts/dev-up.sh` uses to link them.
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -81,11 +83,13 @@ async fn main() -> anyhow::Result<()> {
     .await
     .context("starting the fake GitHub")?;
 
+    let mut user_ids = Vec::new();
     for u in &args.users {
         let Some((email, password)) = u.split_once(':') else {
             bail!("--user takes email:password, got {u:?}");
         };
-        auth.create_user(email, password);
+        let user = auth.create_user(email, password);
+        user_ids.push(format!("{email}:{}", user.id));
     }
     let app = github.create_app(&args.app_slug);
     let mut owners: Vec<&str> = Vec::new();
@@ -100,8 +104,9 @@ async fn main() -> anyhow::Result<()> {
             owners.push(owner);
         }
     }
+    let mut installations = Vec::new();
     for owner in owners {
-        github
+        let id = github
             .create_installation(
                 app.id,
                 owner,
@@ -113,6 +118,7 @@ async fn main() -> anyhow::Result<()> {
                 ],
             )
             .with_context(|| format!("installing the App on {owner}"))?;
+        installations.push(format!("{owner}:{id}"));
     }
 
     let trim = |u: &url::Url| u.as_str().trim_end_matches('/').to_owned();
@@ -134,6 +140,10 @@ async fn main() -> anyhow::Result<()> {
         ("GITHUB_APP_CLIENT_ID", app.client_id.clone()),
         ("GITHUB_APP_SLUG", app.slug.clone()),
         ("GITHUB_APP_PRIVATE_KEY", app.private_key_pem.replace('\n', "\\n")),
+        // Not read by the control plane: what a dev setup needs to link a
+        // user to an installation (`email:id,…` and `owner:id,…`).
+        ("NANODE_FAKES_USERS", user_ids.join(",")),
+        ("NANODE_FAKES_INSTALLATIONS", installations.join(",")),
     ];
     for (name, value) in lines {
         println!("{name}={value}");
