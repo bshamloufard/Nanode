@@ -5,6 +5,7 @@
 
 pub mod anthropic;
 pub mod daytona;
+pub mod github;
 mod keys;
 pub mod serve;
 pub mod supabase_auth;
