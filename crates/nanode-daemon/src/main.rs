@@ -21,11 +21,13 @@ mod piconfig;
 mod record;
 mod redact;
 mod screen;
+mod secrets;
 mod settings;
 mod socket;
 mod state;
 mod tools;
 mod users;
+mod workspace;
 
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
@@ -374,7 +376,8 @@ fn init_tracing() {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(std::io::stderr)
+        // Every record is scrubbed of the tokens and secrets the core knows.
+        .with_writer(redact::LogWriter)
         .with_ansi(false)
         .init();
 }
