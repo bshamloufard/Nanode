@@ -154,9 +154,9 @@ Cron, with a shared secret) and an in-process timer while the service is
 up (`NANODE_TICK_INTERVAL_SECS`, default 10). An hourly
 `POST /internal/cron/sweep` finds orphan machines by label, sweeps
 unreferenced blobs and expired artifact bytes, and deletes old
-idempotency rows. The Supabase Cron job itself is not created by any
-migration; the deployer sets it up (`docs/research/platform.md` has the
-SQL).
+idempotency rows. The Supabase Cron jobs are not created by any
+migration; the deployer runs `scripts/install-cron.sh` once. The sweep
+has no in-process timer, so without those jobs it never runs.
 
 ## 4. The event log
 
@@ -611,9 +611,12 @@ Daytona VM snapshot, the GitHub App's settings, the decisions still open)
 and [`.env.example`](../.env.example) (every setting, no real value).
 Besides those, the control plane reads `NANODE_MAX_SANDBOXES`,
 `NANODE_MAX_ACTIVE_THREADS_LIMIT`, `NANODE_RATES_FILE` and
-`NANODE_TICK_INTERVAL_SECS` (`config.rs`). The deployer also creates the
-Supabase Cron jobs for the tick and the sweep. There is no control-plane
-container image in the repository yet; the sandbox image is built with
+`NANODE_TICK_INTERVAL_SECS` (`config.rs`); `.env.example` lists every
+variable and `nanode-control --check-config` reports on them. The
+deployer also creates the Supabase Cron jobs for the tick and the sweep
+with `scripts/install-cron.sh`. The control plane's image is
+`images/control/Dockerfile`, built and checked with
+`scripts/build-control-image.sh`; the sandbox image is built with
 `scripts/build-sandbox-image.sh`.
 
 ## 12. Known gaps and deliberate limits
