@@ -401,24 +401,6 @@ fn allowed_betas(client: &HeaderMap, allowed: &[String]) -> Option<HeaderValue> 
     HeaderValue::from_str(&kept.join(",")).ok()
 }
 
-#[cfg(test)]
-mod beta_tests {
-    use super::*;
-
-    #[test]
-    fn only_allowed_betas_pass() {
-        let allowed = ["a-1".to_owned(), "b-2".to_owned()];
-        let mut h = HeaderMap::new();
-        assert_eq!(allowed_betas(&h, &allowed), None);
-        h.append("anthropic-beta", HeaderValue::from_static("x-9"));
-        assert_eq!(allowed_betas(&h, &allowed), None);
-        h.append("anthropic-beta", HeaderValue::from_static("b-2 , x-8,a-1"));
-        h.append("anthropic-beta", HeaderValue::from_static("a-1"));
-        assert_eq!(allowed_betas(&h, &allowed).unwrap(), "b-2,a-1");
-        assert_eq!(allowed_betas(&h, &[]), None);
-    }
-}
-
 /// The provider's headers, less what must not reach the sandbox or does not
 /// survive re-framing.
 fn response_headers(upstream: &HeaderMap) -> HeaderMap {
@@ -455,4 +437,22 @@ fn response_headers(upstream: &HeaderMap) -> HeaderMap {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod beta_tests {
+    use super::*;
+
+    #[test]
+    fn only_allowed_betas_pass() {
+        let allowed = ["a-1".to_owned(), "b-2".to_owned()];
+        let mut h = HeaderMap::new();
+        assert_eq!(allowed_betas(&h, &allowed), None);
+        h.append("anthropic-beta", HeaderValue::from_static("x-9"));
+        assert_eq!(allowed_betas(&h, &allowed), None);
+        h.append("anthropic-beta", HeaderValue::from_static("b-2 , x-8,a-1"));
+        h.append("anthropic-beta", HeaderValue::from_static("a-1"));
+        assert_eq!(allowed_betas(&h, &allowed).unwrap(), "b-2,a-1");
+        assert_eq!(allowed_betas(&h, &[]), None);
+    }
 }
