@@ -371,11 +371,15 @@ async fn a_closed_turn_is_dropped_and_repair_deltas_follow_welcome() {
         item(&message)["text"].as_str().expect("text")
     );
 
-    // `closed_turn_id`: the control plane closed the open turn while away.
+    // `closed_turn_id`: the control plane closed the open turn while away,
+    // without taking its events. Input 2 started it and input 3 was
+    // consumed into it.
     s.cp.set_auto_ack(false);
-    s.cp.input(2, MessageMode::Queue, "BASH:sleep 30");
+    s.cp.input(2, MessageMode::Queue, "BASH:sleep 1");
     let open = s.cp.wait_nth("turn.started", 1).await.turn_id.expect("turn");
-    s.cp.wait_event("item.started", |e| e.turn_id == Some(open)).await;
+    s.cp.input(3, MessageMode::Queue, "SLOW");
+    s.cp.wait_event("input.consumed", |e| e.data["input_seq"] == 3)
+        .await;
     s.cp.set_next_welcome(NextWelcome {
         closed_turn_id: Some(open),
         ..NextWelcome::default()
@@ -385,17 +389,27 @@ async fn a_closed_turn_is_dropped_and_repair_deltas_follow_welcome() {
         .await;
     s.cp.set_auto_ack(true);
     // The daemon stops the run; nothing of that turn comes again.
-    s.cp.wait_status(|st| st.turn_id.is_none() && st.last_input_seq == 2)
+    s.cp.wait_status(|st| st.turn_id.is_none() && st.last_input_seq == 3)
         .await;
-    s.cp.input(3, MessageMode::Queue, "next");
+    s.cp.input(4, MessageMode::Queue, "next");
     let next =
-        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([3]))
+        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([4]))
             .await;
     completed(&s.cp, next.turn_id.expect("turn")).await;
+    let after = s.cp.events_on(3);
     assert!(
-        s.cp.events_on(3).iter().all(|e| e.turn_id != Some(open)),
+        after.iter().all(|e| e.turn_id != Some(open)),
         "no event of the closed turn after welcome"
     );
+    // But the fates of its inputs come, without the turn.
+    for seq in [2, 3] {
+        assert!(
+            after.iter().any(|e| e.event_type == "input.consumed"
+                && e.data["input_seq"] == seq
+                && e.turn_id.is_none()),
+            "input {seq} has its fate: {after:#?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -682,6 +696,128 @@ async fn the_input_mark_survives_sigkill_of_the_daemon() {
             .all(|e| e.event_type != "turn.started"),
         "input 2 is not run twice"
     );
+}
+
+/// The mark in `state.json` (0 when there is none yet).
+fn saved_mark(sb: &common::Sandbox) -> i64 {
+    std::fs::read_to_string(sb.home.join("state.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|v| v["last_input_seq"].as_i64())
+        .unwrap_or(0)
+}
+
+async fn wait_saved_mark(cp: &Cp, sb: &common::Sandbox, at: i64) {
+    cp.wait(&format!("mark {at} in state.json"), |_| {
+        (saved_mark(sb) >= at).then_some(())
+    })
+    .await;
+}
+
+/// Every input's fates in the events the control plane took, in order:
+/// `turn.started` and `input.consumed` say consumed, `input.cancelled`
+/// cancelled.
+fn fates(cp: &Cp) -> std::collections::BTreeMap<i64, Vec<&'static str>> {
+    let mut fates = std::collections::BTreeMap::<i64, Vec<&'static str>>::new();
+    for e in cp.taken() {
+        let (seqs, fate) = match e.event_type.as_str() {
+            "turn.started" => (e.data["input_seqs"].clone(), "consumed"),
+            "input.consumed" => (json!([e.data["input_seq"]]), "consumed"),
+            "input.cancelled" => (e.data["input_seqs"].clone(), "cancelled"),
+            _ => continue,
+        };
+        for seq in seqs.as_array().into_iter().flatten().filter_map(Value::as_i64) {
+            fates.entry(seq).or_default().push(fate);
+        }
+    }
+    fates
+}
+
+/// Starts the daemon again and waits until Pi runs under it.
+async fn restart(s: &mut Setup, env: &[(&str, &str)]) {
+    let conn = s.cp.connections() + 1;
+    s.daemon = s.sb.spawn(env);
+    s.cp.wait("Pi running under the restarted daemon", |cp| {
+        cp.statuses_on(conn)
+            .into_iter()
+            .find(|st| st.harness == HarnessStatus::Running)
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_input_keeps_one_fate_when_the_daemon_dies_before_the_control_plane_takes_it() {
+    let pi = pi_or_skip!("every_input_keeps_one_fate_when_the_daemon_dies_before_the_control_plane_takes_it");
+    let mut s = Setup::start(pi, false, &[ROOT_AGENT]).await;
+    // Nothing is taken until the last daemon: each one dies after the
+    // mark passed an input and before its fate was acknowledged.
+    s.cp.set_auto_ack(false);
+
+    // 1: an input that started a turn (its fate is `turn.started`).
+    s.cp.input(1, MessageMode::Queue, "say hello");
+    let turn =
+        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([1]))
+            .await
+            .turn_id
+            .expect("turn");
+    completed(&s.cp, turn).await;
+    wait_saved_mark(&s.cp, &s.sb, 1).await;
+    s.daemon.kill().await;
+
+    // 2 starts a turn and 3, queued behind it, is cancelled by an abort.
+    restart(&mut s, &[ROOT_AGENT]).await;
+    s.cp.input(2, MessageMode::Queue, "BASH:sleep 30");
+    let turn =
+        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([2]))
+            .await
+            .turn_id
+            .expect("turn");
+    s.cp.input(3, MessageMode::Queue, "say later");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    s.cp.abort(3);
+    completed(&s.cp, turn).await;
+    wait_saved_mark(&s.cp, &s.sb, 3).await;
+    s.daemon.kill().await;
+
+    // 4 starts a turn and 5, queued behind it, is consumed into it.
+    restart(&mut s, &[ROOT_AGENT]).await;
+    s.cp.input(4, MessageMode::Queue, "BASH:sleep 1");
+    let turn =
+        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([4]))
+            .await
+            .turn_id
+            .expect("turn");
+    s.cp.input(5, MessageMode::Queue, "say hi");
+    s.cp.wait_event("input.consumed", |e| e.data["input_seq"] == 5)
+        .await;
+    completed(&s.cp, turn).await;
+    wait_saved_mark(&s.cp, &s.sb, 5).await;
+    s.daemon.kill().await;
+
+    s.cp.set_auto_ack(true);
+    restart(&mut s, &[ROOT_AGENT]).await;
+    assert_eq!(s.cp.hellos().last().expect("hello").last_input_seq, 5);
+    s.cp.wait("a fate for every input", |cp| {
+        (fates(cp).len() == 5).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let fates = fates(&s.cp);
+    let expected: Vec<(i64, Vec<&str>)> = vec![
+        (1, vec!["consumed"]),
+        (2, vec!["consumed"]),
+        (3, vec!["cancelled"]),
+        (4, vec!["consumed"]),
+        (5, vec!["consumed"]),
+    ];
+    assert_eq!(fates.into_iter().collect::<Vec<_>>(), expected);
+    // Taken, they are forgotten.
+    s.cp.wait("state.json without fates", |_| {
+        let text = std::fs::read_to_string(s.sb.home.join("state.json")).ok()?;
+        let v: Value = serde_json::from_str(&text).ok()?;
+        v["outcomes"].as_array().is_some_and(Vec::is_empty).then_some(())
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

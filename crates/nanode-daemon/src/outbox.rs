@@ -12,12 +12,31 @@ pub const MAX_EVENTS: usize = 10_000;
 /// The most bytes of events the daemon holds unacknowledged.
 pub const MAX_BYTES: usize = 64 * 1024 * 1024;
 
+/// One held event: the event, its encoded size, and a tag that names it in
+/// this process for good (its `n` changes on `rebase`).
+#[derive(Debug)]
+struct Entry {
+    event: DaemonEvent,
+    size: usize,
+    tag: u64,
+}
+
+/// What `rebase` did with the events it did not keep as they were.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Rebased {
+    /// Tags of the events the control plane acknowledged.
+    pub acked: Vec<u64>,
+    /// Tags of the events dropped unacknowledged (of the closed turn).
+    pub dropped: Vec<u64>,
+}
+
 /// The unacknowledged events and the next `n`.
 #[derive(Debug)]
 pub struct Outbox {
-    events: VecDeque<(DaemonEvent, usize)>,
+    events: VecDeque<Entry>,
     bytes: usize,
     next_n: i64,
+    next_tag: u64,
 }
 
 impl Default for Outbox {
@@ -26,8 +45,15 @@ impl Default for Outbox {
             events: VecDeque::new(),
             bytes: 0,
             next_n: 1,
+            next_tag: 1,
         }
     }
+}
+
+/// Whether an event of a closed turn is kept: an input's fate is, without
+/// the turn (events.md: every input gets exactly one fate).
+fn is_fate(event: &DaemonEvent) -> bool {
+    matches!(event.event_type.as_str(), "input.consumed" | "input.cancelled")
 }
 
 impl Outbox {
@@ -37,13 +63,20 @@ impl Outbox {
     }
 
     /// Takes the next `n` and keeps `event` (whose `n` is set here).
-    pub fn push(&mut self, mut event: DaemonEvent) -> DaemonEvent {
+    /// Returns the event and its tag.
+    pub fn push(&mut self, mut event: DaemonEvent) -> (DaemonEvent, u64) {
         event.n = self.next_n;
         self.next_n += 1;
+        let tag = self.next_tag;
+        self.next_tag += 1;
         let size = serde_json::to_vec(&event).map(|v| v.len()).unwrap_or(0);
         self.bytes += size;
-        self.events.push_back((event.clone(), size));
-        event
+        self.events.push_back(Entry {
+            event: event.clone(),
+            size,
+            tag,
+        });
+        (event, tag)
     }
 
     /// Whether the buffer has reached either limit.
@@ -51,36 +84,57 @@ impl Outbox {
         self.events.len() >= MAX_EVENTS || self.bytes >= MAX_BYTES
     }
 
-    /// Forgets every event up to `n`.
-    pub fn ack(&mut self, n: i64) {
-        while self.events.front().is_some_and(|(e, _)| e.n <= n) {
-            if let Some((_, size)) = self.events.pop_front() {
-                self.bytes -= size;
+    /// Whether the event tagged `tag` is still held.
+    pub fn holds(&self, tag: u64) -> bool {
+        self.events.iter().any(|e| e.tag == tag)
+    }
+
+    /// Forgets every event up to `n`. Returns their tags.
+    pub fn ack(&mut self, n: i64) -> Vec<u64> {
+        let mut tags = Vec::new();
+        while self.events.front().is_some_and(|e| e.event.n <= n) {
+            if let Some(entry) = self.events.pop_front() {
+                self.bytes -= entry.size;
+                tags.push(entry.tag);
             }
         }
+        tags
     }
 
     /// What `welcome` asks for: forget everything up to `acked`, drop every
-    /// event of `closed_turn`, and number what is left from `acked + 1`.
-    /// Returns the events to resend, in order.
-    pub fn rebase(&mut self, acked: i64, closed_turn: Option<Uuid>) -> Vec<DaemonEvent> {
-        self.ack(acked);
+    /// event of `closed_turn` but the inputs' fates (kept without the
+    /// turn), and number what is left from `acked + 1`.
+    pub fn rebase(&mut self, acked: i64, closed_turn: Option<Uuid>) -> Rebased {
+        let mut done = Rebased {
+            acked: self.ack(acked),
+            dropped: Vec::new(),
+        };
         if let Some(turn) = closed_turn {
-            self.events.retain(|(e, _)| e.turn_id != Some(turn));
-            self.bytes = self.events.iter().map(|(_, size)| size).sum();
+            self.events.retain_mut(|e| {
+                if e.event.turn_id != Some(turn) {
+                    return true;
+                }
+                if is_fate(&e.event) {
+                    e.event.turn_id = None;
+                    return true;
+                }
+                done.dropped.push(e.tag);
+                false
+            });
+            self.bytes = self.events.iter().map(|e| e.size).sum();
         }
         let mut n = acked;
-        for (event, _) in &mut self.events {
+        for entry in &mut self.events {
             n += 1;
-            event.n = n;
+            entry.event.n = n;
         }
         self.next_n = n + 1;
-        self.events.iter().map(|(e, _)| e.clone()).collect()
+        done
     }
 
     /// Every event held, in order.
     pub fn held(&self) -> Vec<DaemonEvent> {
-        self.events.iter().map(|(e, _)| e.clone()).collect()
+        self.events.iter().map(|e| e.event.clone()).collect()
     }
 
     /// The number of events held.
@@ -96,10 +150,14 @@ mod tests {
     use chrono::Utc;
 
     fn ev(turn: Option<Uuid>) -> DaemonEvent {
+        typed("notice", turn)
+    }
+
+    fn typed(event_type: &str, turn: Option<Uuid>) -> DaemonEvent {
         DaemonEvent {
             n: 0,
             ts: Utc::now(),
-            event_type: "notice".into(),
+            event_type: event_type.into(),
             turn_id: turn,
             data: serde_json::json!({}),
         }
@@ -109,23 +167,47 @@ mod tests {
     fn numbers_acks_and_rebases() {
         let mut o = Outbox::default();
         let t = Uuid::new_v4();
+        let mut tags = Vec::new();
         for turn in [None, Some(t), None, Some(t), None] {
-            o.push(ev(turn));
+            tags.push(o.push(ev(turn)).1);
         }
         assert_eq!(o.next_n(), 6);
-        o.ack(1);
+        assert_eq!(o.ack(1), vec![tags[0]]);
         assert_eq!(o.len(), 4);
         // Nothing closed: the same numbers come back.
-        let again: Vec<i64> = o.rebase(1, None).iter().map(|e| e.n).collect();
+        assert_eq!(o.rebase(1, None), Rebased::default());
+        let again: Vec<i64> = o.held().iter().map(|e| e.n).collect();
         assert_eq!(again, vec![2, 3, 4, 5]);
         // The turn was closed: its events go and the rest close up.
-        let left = o.rebase(1, Some(t));
+        let done = o.rebase(1, Some(t));
+        assert_eq!(done.dropped, vec![tags[1], tags[3]]);
+        let left = o.held();
         assert_eq!(left.iter().map(|e| e.n).collect::<Vec<_>>(), vec![2, 3]);
         assert!(left.iter().all(|e| e.turn_id.is_none()));
         assert_eq!(o.next_n(), 4);
+        assert!(o.holds(tags[2]) && !o.holds(tags[1]));
         // A new boot id starts again at 1.
         let mut fresh = Outbox::default();
         fresh.push(ev(None));
-        assert_eq!(fresh.rebase(0, None)[0].n, 1);
+        fresh.rebase(0, None);
+        assert_eq!(fresh.held()[0].n, 1);
+    }
+
+    #[test]
+    fn a_closed_turn_keeps_the_fates_of_its_inputs_without_the_turn() {
+        let mut o = Outbox::default();
+        let t = Uuid::new_v4();
+        let started = o.push(typed("turn.started", Some(t))).1;
+        o.push(typed("input.consumed", Some(t)));
+        o.push(typed("item.started", Some(t)));
+        let done = o.rebase(0, Some(t));
+        assert_eq!(done.dropped.len(), 2);
+        assert!(done.dropped.contains(&started));
+        let left = o.held();
+        assert_eq!(left.len(), 1);
+        assert_eq!(
+            (left[0].event_type.as_str(), left[0].turn_id, left[0].n),
+            ("input.consumed", None, 1)
+        );
     }
 }

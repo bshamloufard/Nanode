@@ -294,6 +294,9 @@ struct Inner {
     bearers: Vec<String>,
     /// `(connection, event)`, every event received, resends included.
     events: Vec<(usize, DaemonEvent)>,
+    /// The events acknowledged, each once: what a real control plane
+    /// would have stored.
+    taken: Vec<DaemonEvent>,
     deltas: Vec<(usize, DaemonDelta)>,
     statuses: Vec<(usize, Status)>,
     requests: Vec<DaemonRequest>,
@@ -343,6 +346,7 @@ impl Cp {
                 hellos: Vec::new(),
                 bearers: Vec::new(),
                 events: Vec::new(),
+                taken: Vec::new(),
                 deltas: Vec::new(),
                 statuses: Vec::new(),
                 requests: Vec::new(),
@@ -485,6 +489,11 @@ impl Cp {
             .filter(|(c, _)| *c == connection)
             .map(|(_, e)| e.clone())
             .collect()
+    }
+
+    /// The events the control plane acknowledged, each once, in order.
+    pub fn taken(&self) -> Vec<DaemonEvent> {
+        lock(&self.inner).taken.clone()
     }
 
     pub fn deltas(&self) -> Vec<DaemonDelta> {
@@ -715,8 +724,11 @@ async fn serve(cp: Cp, socket: WebSocket, bearer: String) {
                     inner.unparsed.push(text.to_string());
                 }
                 let n = event.n;
-                inner.events.push((conn, event));
+                inner.events.push((conn, event.clone()));
                 if inner.auto_ack {
+                    if n > inner.acked {
+                        inner.taken.push(event);
+                    }
                     inner.acked = inner.acked.max(n);
                     let _ = tx.send(Out::Msg(Box::new(ControlToDaemon::EventAck(EventAck {
                         n,

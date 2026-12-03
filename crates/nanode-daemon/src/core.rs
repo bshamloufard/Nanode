@@ -42,7 +42,7 @@ use crate::piconfig::PiFiles;
 use crate::redact::Redactor;
 use crate::settings::Settings;
 use crate::socket::{self, LocalReply};
-use crate::state::InputMark;
+use crate::state::{InputMark, Outcome};
 use crate::users::{Resolution, Runner};
 
 /// Messages from the connection to the core.
@@ -190,6 +190,9 @@ pub fn start(
         next_key: 0,
         stopping: false,
     };
+    // Fates an earlier daemon saved and the control plane did not take go
+    // out first, without a turn (that daemon's turn is closed by now).
+    core.resend_fates(&[]);
     if let Some((level, message)) = user_problem {
         tracing::warn!(%message, "agent user");
         if fatal {
@@ -225,6 +228,21 @@ struct Held {
     started: bool,
     /// Its `turn.started` was emitted.
     in_turn_started: bool,
+    /// Pi wrote it to the session before its `turn.started` was emitted:
+    /// settled when that is.
+    seen: bool,
+}
+
+/// What became of the `turn.started` that records the fate of the inputs
+/// that started the turn.
+enum StartedFate {
+    /// Not acknowledged yet: the event with this tag carries the fates.
+    Held(u64),
+    /// The control plane took it.
+    Taken,
+    /// It was dropped unacknowledged (or never emitted): the fates must go
+    /// out as `input.consumed`.
+    Dropped,
 }
 
 /// A command to Pi that expects a response.
@@ -246,6 +264,10 @@ struct Turn {
     /// The control plane closed it (`welcome.closed_turn_id`): its events
     /// are not sent.
     closed_by_control: bool,
+    /// The outbox tag of its `turn.started`.
+    started_tag: Option<u64>,
+    /// That event was dropped unacknowledged.
+    started_dropped: bool,
 }
 
 /// Who waits for an approval's decision.
@@ -443,7 +465,15 @@ impl Core {
         let closed = welcome
             .closed_turn_id
             .filter(|t| self.turn.as_ref().is_some_and(|turn| turn.id == *t));
-        let _ = self.outbox.rebase(welcome.acked_event_n, welcome.closed_turn_id);
+        let rebased = self.outbox.rebase(welcome.acked_event_n, welcome.closed_turn_id);
+        self.acknowledge(&rebased.acked);
+        if let Some(turn) = self.turn.as_mut()
+            && turn.started_tag.is_some_and(|t| rebased.dropped.contains(&t))
+        {
+            turn.started_dropped = true;
+        }
+        // Fates carried by dropped events go out again, without the turn.
+        self.resend_fates(&rebased.dropped);
         if let Some(turn) = closed.and(self.turn.as_mut()) {
             turn.closed_by_control = true;
             self.closed_turn = Some(turn.id);
@@ -484,7 +514,10 @@ impl Core {
 
     fn on_control(&mut self, msg: ControlToDaemon) {
         match msg {
-            ControlToDaemon::EventAck(ack) => self.outbox.ack(ack.n),
+            ControlToDaemon::EventAck(ack) => {
+                let tags = self.outbox.ack(ack.n);
+                self.acknowledge(&tags);
+            }
             ControlToDaemon::Input(input) => self.on_input(Waiting {
                 seq: input.seq,
                 kind: input.kind,
@@ -563,12 +596,21 @@ impl Core {
 
     // ---- Events --------------------------------------------------------
 
-    fn emit(&mut self, mut turn_id: Option<Uuid>, data: EventData) {
+    /// Emits an event: kept in the outbox and sent. Returns its outbox tag
+    /// (`None` when it is not sent at all).
+    fn emit(&mut self, turn_id: Option<Uuid>, data: EventData) -> Option<u64> {
+        let (event, tag) = self.stage(turn_id, data)?;
+        self.transmit(event);
+        Some(tag)
+    }
+
+    /// Puts an event in the outbox without sending it.
+    fn stage(&mut self, mut turn_id: Option<Uuid>, data: EventData) -> Option<(DaemonEvent, u64)> {
         if turn_id.is_some() && turn_id == self.closed_turn {
             // The control plane closed this turn: its events are not sent,
             // but an input's fate still is, without the turn.
             if !matches!(data, EventData::InputConsumed(_)) {
-                return;
+                return None;
             }
             turn_id = None;
         }
@@ -576,12 +618,16 @@ impl Core {
             Ok(event) => event,
             Err(e) => {
                 tracing::error!(error = %e, "cannot encode an event");
-                return;
+                return None;
             }
         };
         event.data = self.redactor.json(&event.data);
-        let event = self.outbox.push(event);
         self.last_activity = Utc::now();
+        Some(self.outbox.push(event))
+    }
+
+    /// Sends a staged event, when events may be sent.
+    fn transmit(&mut self, event: DaemonEvent) {
         if self.link_ready {
             self.send(DaemonToControl::Event(event));
         }
@@ -594,7 +640,9 @@ impl Core {
         let visible = self.visible_turn().is_some();
         for out in outs {
             match out {
-                Out::Event(data) => self.emit(Some(turn), data),
+                Out::Event(data) => {
+                    self.emit(Some(turn), data);
+                }
                 Out::Delta(delta) if visible && self.link_ready => self.send(DaemonToControl::Delta(delta)),
                 Out::Delta(_) => {}
             }
@@ -614,11 +662,81 @@ impl Core {
         );
     }
 
-    /// Records inputs as settled in `state.json`, before the event that
-    /// says so is emitted.
-    fn settle(&mut self, seqs: &[i64]) {
-        if let Err(e) = self.mark.settle(seqs) {
+    /// Records inputs as settled in `state.json`, with the fates that are
+    /// not yet acknowledged, before an event that says so is sent.
+    fn settle(&mut self, seqs: &[i64], outcomes: Vec<(u64, Outcome)>) {
+        if let Err(e) = self.mark.settle(seqs, outcomes) {
             tracing::error!(error = %e, "cannot write state.json");
+        }
+    }
+
+    /// Settles the inputs `outcome` names and emits the event that carries
+    /// it: staged first, saved with the mark, then sent.
+    fn settle_with(&mut self, turn_id: Option<Uuid>, outcome: Outcome) {
+        let seqs = match &outcome {
+            Outcome::Consumed { input_seq } => vec![*input_seq],
+            Outcome::Cancelled { input_seqs, .. } => input_seqs.clone(),
+        };
+        let staged = self.stage(turn_id, outcome_event(&outcome));
+        let kept = staged
+            .as_ref()
+            .map(|(_, tag)| vec![(*tag, outcome)])
+            .unwrap_or_default();
+        self.settle(&seqs, kept);
+        if let Some((event, _)) = staged {
+            self.transmit(event);
+        }
+    }
+
+    /// What became of the open turn's `turn.started`.
+    fn started_fate(&self) -> StartedFate {
+        match &self.turn {
+            Some(turn) if !turn.started_dropped => match turn.started_tag {
+                Some(tag) if self.outbox.holds(tag) => StartedFate::Held(tag),
+                Some(_) => StartedFate::Taken,
+                None => StartedFate::Dropped,
+            },
+            _ => StartedFate::Dropped,
+        }
+    }
+
+    /// Settles inputs whose fate `turn.started` recorded.
+    fn settle_started(&mut self, fate: StartedFate, seqs: Vec<i64>) {
+        match fate {
+            StartedFate::Held(tag) => {
+                let outcomes = seqs
+                    .iter()
+                    .map(|&input_seq| (tag, Outcome::Consumed { input_seq }))
+                    .collect();
+                self.settle(&seqs, outcomes);
+            }
+            StartedFate::Taken => self.settle(&seqs, Vec::new()),
+            StartedFate::Dropped => {
+                for input_seq in seqs {
+                    self.settle_with(None, Outcome::Consumed { input_seq });
+                }
+            }
+        }
+    }
+
+    /// The control plane took the events with these tags.
+    fn acknowledge(&mut self, tags: &[u64]) {
+        if tags.is_empty() {
+            return;
+        }
+        if let Err(e) = self.mark.acknowledge(tags) {
+            tracing::error!(error = %e, "cannot write state.json");
+        }
+    }
+
+    /// Sends again, without a turn, the kept fates whose events are gone
+    /// (tags in `gone`) or were never sent by this daemon (read at start).
+    fn resend_fates(&mut self, gone: &[u64]) {
+        for (index, outcome) in self.mark.unsent(gone) {
+            if let Some((event, tag)) = self.stage(None, outcome_event(&outcome)) {
+                self.mark.resent(index, tag);
+                self.transmit(event);
+            }
         }
     }
 
@@ -626,13 +744,12 @@ impl Core {
         if seqs.is_empty() {
             return;
         }
-        self.settle(&seqs);
-        self.emit(
+        self.settle_with(
             None,
-            EventData::InputCancelled(InputCancelled {
+            Outcome::Cancelled {
                 input_seqs: seqs,
                 reason,
-            }),
+            },
         );
     }
 
@@ -1038,11 +1155,11 @@ impl Core {
                     sent,
                     started: true,
                     in_turn_started: false,
+                    seen: false,
                 });
             }
             "handled" => {
-                self.settle(&[seq]);
-                self.emit(None, EventData::InputConsumed(InputConsumed { input_seq: seq }));
+                self.settle_with(None, Outcome::Consumed { input_seq: seq });
                 self.notice(
                     NoticeLevel::Info,
                     codes::INPUT_HANDLED,
@@ -1054,6 +1171,7 @@ impl Core {
                 sent,
                 started: false,
                 in_turn_started: false,
+                seen: false,
             }),
         }
     }
@@ -1080,16 +1198,34 @@ impl Core {
             usage: HarnessUsage::default(),
             last_error: None,
             closed_by_control: false,
+            started_tag: None,
+            started_dropped: false,
         });
         self.items = Items::default();
         self.target.send_modify(|t| t.turn_id = Some(id));
-        self.emit(
+        let tag = self.emit(
             Some(id),
             EventData::TurnStarted(TurnStarted {
                 trigger,
                 input_seqs: seqs,
             }),
         );
+        if let Some(turn) = self.turn.as_mut() {
+            turn.started_tag = tag;
+        }
+        // Inputs Pi wrote to the session before this point are settled now
+        // that the event recording their fate exists.
+        let seen: Vec<i64> = self
+            .handed
+            .iter()
+            .filter(|h| h.seen && h.in_turn_started)
+            .map(|h| h.input.seq)
+            .collect();
+        if !seen.is_empty() {
+            self.handed.retain(|h| !(h.seen && h.in_turn_started));
+            let fate = self.started_fate();
+            self.settle_started(fate, seen);
+        }
     }
 
     fn on_assistant_end(&mut self, message: &Value) {
@@ -1125,19 +1261,22 @@ impl Core {
                 .join(""),
             _ => return,
         };
-        let Some(i) = self.handed.iter().position(|h| h.sent == text) else {
+        let Some(i) = self.handed.iter().position(|h| !h.seen && h.sent == text) else {
             return;
         };
+        if self.handed[i].started && !self.handed[i].in_turn_started {
+            // Its fate is the `turn.started` still to come.
+            self.handed[i].seen = true;
+            return;
+        }
         let held = self.handed.remove(i);
         let seq = held.input.seq;
-        self.settle(&[seq]);
-        if !held.started
-            && let Some(turn) = self.turn.as_ref().map(|t| t.id)
-        {
-            self.emit(
-                Some(turn),
-                EventData::InputConsumed(InputConsumed { input_seq: seq }),
-            );
+        if held.in_turn_started {
+            let fate = self.started_fate();
+            self.settle_started(fate, vec![seq]);
+        } else {
+            let turn = self.turn.as_ref().map(|t| t.id);
+            self.settle_with(turn, Outcome::Consumed { input_seq: seq });
         }
     }
 
@@ -1146,6 +1285,7 @@ impl Core {
         let outs = self.items.close_all();
         self.emit_outs(outs);
         let by = self.run_abort.take();
+        let fate = self.started_fate();
         let Some(turn) = self.turn.take() else {
             return;
         };
@@ -1176,7 +1316,7 @@ impl Core {
             .collect();
         self.handed.retain(|h| !h.in_turn_started);
         if !recorded.is_empty() {
-            self.settle(&recorded);
+            self.settle_started(fate, recorded);
         }
     }
 
@@ -1194,6 +1334,7 @@ impl Core {
         }
         let outs = self.items.close_all();
         self.emit_outs(outs);
+        let fate = self.started_fate();
         if let Some(turn) = self.turn.take() {
             self.target.send_modify(|t| t.turn_id = None);
             let data = EventData::TurnCompleted(TurnCompleted {
@@ -1222,7 +1363,7 @@ impl Core {
             }
         }
         if !recorded.is_empty() {
-            self.settle(&recorded);
+            self.settle_started(fate, recorded);
         }
 
         let now = Instant::now();
@@ -1758,6 +1899,19 @@ fn prompt_text(text: &str) -> String {
         format!(" {text}")
     } else {
         text.to_owned()
+    }
+}
+
+/// The event that carries an input's fate.
+fn outcome_event(outcome: &Outcome) -> EventData {
+    match outcome {
+        Outcome::Consumed { input_seq } => EventData::InputConsumed(InputConsumed {
+            input_seq: *input_seq,
+        }),
+        Outcome::Cancelled { input_seqs, reason } => EventData::InputCancelled(InputCancelled {
+            input_seqs: input_seqs.clone(),
+            reason: reason.clone(),
+        }),
     }
 }
 
