@@ -422,6 +422,24 @@ async fn an_agent_user_is_named_to_the_daemon_and_can_pass_its_directories() {
     );
 }
 
+/// The local provider's daemons run on this computer and must never change
+/// its firewall: `NANODE_FIREWALL` reaches them by no route.
+#[tokio::test]
+async fn the_daemon_is_never_asked_for_a_firewall() {
+    let fx = Fixture::with(|c| {
+        c.pass_env.push("NANODE_FIREWALL".to_owned());
+        c.daemon_env
+            .push(("NANODE_FIREWALL".to_owned(), "metadata".to_owned()));
+    });
+    let m = fx.create().await;
+    fx.provider.start_daemon(&m, &boot()).await.expect("start_daemon");
+    fx.counter_grows(&m, 0).await;
+    assert_eq!(
+        members_env(fx.pgid(&m), "nanoded.lock", "NANODE_FIREWALL"),
+        vec![None]
+    );
+}
+
 #[tokio::test]
 async fn lose_paused_loses_the_machine() {
     let fx = Fixture::with(|c| c.lose_paused = true);

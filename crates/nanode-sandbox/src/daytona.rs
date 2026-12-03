@@ -110,7 +110,10 @@ impl DaytonaProvider {
             pause: Some(PauseKind::Memory),
             isolation: Isolation::Vm,
             live_view_kind: Some(LiveViewKind::NoVncPage),
-            // Daytona v0 has no denylist; the daemon adds a firewall rule.
+            // Daytona v0 has no denylist. The daemon is started with
+            // NANODE_FIREWALL=metadata (`daemon_command`): it refuses the
+            // metadata addresses with nftables before the agent runs, and
+            // does not run the agent when it cannot.
             blocks_metadata: false,
             sizes: config.sizes.clone(),
             regions: config.target.iter().cloned().collect(),
@@ -373,13 +376,17 @@ impl DaytonaProvider {
 
     /// The command line that starts the daemon, as root: the session runs
     /// as the sandbox's user, so through `sudo -n` unless that is root.
-    /// The argv is fixed; nothing in it comes from a caller.
+    /// The argv is fixed; nothing in it comes from a caller. `env` sets
+    /// `NANODE_FIREWALL=metadata` after sudo has reset the environment:
+    /// Daytona does not block the cloud metadata addresses
+    /// (`blocks_metadata` is false), so the daemon does.
     fn daemon_command(&self, sb: &WireSandbox) -> Result<String, ProviderError> {
         let user = sb.user.as_deref().unwrap_or(&self.config.agent_user);
-        let mut argv = Vec::with_capacity(5);
+        let mut argv = Vec::with_capacity(7);
         if user != "root" {
             argv.extend(["sudo", "-n"]);
         }
+        argv.extend(["/usr/bin/env", "NANODE_FIREWALL=metadata"]);
         argv.extend([self.config.daemon_path.as_str(), "--boot-file", BOOT_FILE_PATH]);
         quote_argv(&argv)
     }

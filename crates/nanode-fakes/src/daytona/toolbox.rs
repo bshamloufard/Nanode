@@ -77,6 +77,10 @@ impl Running {
     }
 
     fn map_command(&self, s: &Shared, command: &str) -> String {
+        // The sandboxes are processes on this computer: the daemon the
+        // adapter starts with NANODE_FIREWALL=metadata must not change this
+        // computer's firewall.
+        let command = &command.replace("NANODE_FIREWALL=metadata", "NANODE_FIREWALL=off");
         let daemon = s
             .cfg
             .daemon_bin
