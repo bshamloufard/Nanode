@@ -992,3 +992,31 @@ async fn a_restore_plan_that_fails_leaves_the_boot_token_usable() {
     restored(&mut d, 1, mark).await;
     app.wait_state(thread, "active").await;
 }
+
+#[tokio::test]
+async fn inputs_settled_after_the_capsule_are_not_sent_again_after_a_restore() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+    assert_eq!(d.commit_capsule(thread, mark).await, 1);
+
+    // An input after the capsule runs to the end of its turn.
+    let seq = app.message(&token, thread, "m-ran", "ran").await;
+    assert_eq!(next_input(&mut d).await, seq);
+    let turn = Uuid::new_v4();
+    d.event(turn_started(1, turn, &[seq])).await.unwrap();
+    d.event(common::turn_completed(2, turn)).await.unwrap();
+
+    // The machine is lost; the new one restores the capsule, whose mark is
+    // below that input.
+    let generation = row(&app, thread).await.generation;
+    app.core.daemon_lost(thread, generation).await.unwrap();
+    let (mut d, w) = fresh_daemon(&app, 2).await;
+    assert_eq!(w.restore.expect("a restore").manifest.n, Some(1));
+    restored(&mut d, 1, mark).await;
+    app.wait_state(thread, "active").await;
+    let later = app.message(&token, thread, "m-new", "new").await;
+    let sent = inputs(&d.drain(Duration::from_millis(500)).await);
+    assert_eq!(sent, [later]);
+}

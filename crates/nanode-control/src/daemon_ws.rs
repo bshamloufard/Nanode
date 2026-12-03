@@ -567,14 +567,21 @@ impl Session {
     }
 
     /// Send every input above what this connection sent (the daemon's mark
-    /// to begin with).
+    /// to begin with), except those the log already gave an outcome: after
+    /// a restore the mark can be below inputs a lost machine settled.
     async fn send_inputs(&mut self, sink: &mut Sink) -> Result<(), Close> {
-        for event in self
+        let events = self
             .core
             .store
             .inputs_after(self.thread_id, self.last_input_sent)
-            .await?
-        {
+            .await?;
+        let seqs: Vec<i64> = events.iter().map(|e| e.seq).collect();
+        let settled = self.core.store.inputs_with_outcome(self.thread_id, &seqs).await?;
+        for event in events {
+            if settled.contains(&event.seq) {
+                self.last_input_sent = self.last_input_sent.max(event.seq);
+                continue;
+            }
             self.send_input(sink, &event).await?;
         }
         Ok(())
