@@ -215,10 +215,11 @@ every agent gets as `$DEMO_KEY`, shown as `[redacted:DEMO_KEY]` in events);
 `nanode account delete` (deletes your account: every thread, its machines
 and stored data, your secrets and your GitHub link; on the fake stack it
 also ends the dev user, so stop and start the stack to get it back).
-The stack's start-up message lists the rest. `scripts/demo.sh` runs the
-whole flow above by itself, on a second stack of its own that it starts
-and stops, and prints a transcript
-([docs/reports/phase-7/demo.txt](docs/reports/phase-7/demo.txt)).
+The stack's start-up message lists the rest. `scripts/demo.sh` starts a
+stack of its own (on the first free port from 8200), runs the whole flow
+above by itself and prints a transcript
+([docs/reports/phase-7/demo.txt](docs/reports/phase-7/demo.txt)); it
+stops that stack and removes its files at the end, or when interrupted.
 
 ## Run it with your own keys
 
@@ -303,7 +304,9 @@ a Daytona sandbox cannot reach a laptop. Real threads need the control
 plane on a public address ("The control plane's image" below). It
 reads `.env` as `NAME=value` lines and never runs it as shell; the header
 of `scripts/setup.sh` says which quoting it accepts, and a line it cannot
-read is named by its number only.
+read is named by its number and the kind of thing wrong with it (for
+example "space around the =" or "unbalanced quotes"), never by its
+content.
 `scripts/setup.sh --fake` runs the fake stack even when a `.env` exists.
 Keys that are PEM files (`GITHUB_APP_PRIVATE_KEY`, `APNS_PRIVATE_KEY`) go
 on one line with `\n` for each newline.
@@ -338,10 +341,11 @@ that call `POST /internal/cron/tick` (every minute) and
 `POST /internal/cron/sweep` (hourly) with `CRON_SHARED_SECRET`; each
 route starts its work and answers 202 at once. Run it, with psql 16 or
 newer, once the control plane has its public `https` address. It reads
-three variables from its environment and does not read `.env`:
+three settings from its environment, and from `.env` only when asked:
 
 ```text
 DATABASE_URL='postgres://…' PUBLIC_BASE_URL='https://…' CRON_SHARED_SECRET='…' scripts/install-cron.sh
+scripts/install-cron.sh --env-file .env    # reads .env as setup.sh does and takes only those three
 ```
 
 **The control plane's image.** `scripts/build-control-image.sh` builds
@@ -364,6 +368,9 @@ Dockerfile: push the image to a registry, create a snapshot of class
 `linux-vm` from it (`POST /api/snapshots`, see
 [docs/research/daytona.md](docs/research/daytona.md) section 4), and name
 it in `DAYTONA_SNAPSHOTS`, for example `{"default": {"medium": "nanode-vm-1"}}`.
+The setting is required with the Daytona provider: Daytona's own
+snapshots have no `nanoded`, so the control plane does not start without
+it, and `--check-config` names it missing on its sandbox line.
 
 ## The repository
 

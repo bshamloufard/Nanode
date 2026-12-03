@@ -58,3 +58,23 @@ The orchestrator's decisions on the [review of this phase's code](review.md)
 | S3 `setup.sh` can print part of a secret from a malformed `.env` | Fix: `.env` is read as `NAME=value` lines, never run as shell. | scripts fixer |
 | S4 notes on the scripts | The wait for the fakes gets a liveness check; `stop` no longer kills by a pattern that matches other programs. The fixed dev password stays (it is printed, and the stack listens on this computer only). | scripts fixer |
 | Promises with no test | The account fixer adds the tests for A2, A3 and a daemon that reconnects during a deletion. The rest are listed in the phase report as untested. | account fixer |
+
+## The newcomer test
+
+What was done about each fault in the [newcomer's report](newcomer.md),
+by its number there.
+
+| # | Decision | Who |
+|---|---|---|
+| 1 the check called the sandbox ready with no snapshot of Nanode's image | Fix: `DAYTONA_SNAPSHOTS` is required with the Daytona provider; the service does not start without it and the check names it. | newcomer fixer |
+| 2 the README did not say what `--start` on your own computer is for | README: it is a check that the service boots and migrates, not a deployment. | orchestrator |
+| 3 `install-cron.sh` does not read `.env`; `cron: ok` with an `http` address | Fix: `--env-file`, read as `setup.sh` reads it; the check says the jobs need `https`; README shows both forms. | newcomer fixer, orchestrator |
+| 4 the check never mentioned `SUPABASE_SECRET_KEY` | Fix: an "account deletion" line. | newcomer fixer |
+| 5 no port or browser option in "Try it" | README. | orchestrator |
+| 6 the video of demo 3 was written into the clone | README: written to `/tmp`. | orchestrator |
+| 7 vendor steps left to searching | README: where each value is found, marked as read from the vendors' sites and not tried; which settings are optional; that the Free plan of Supabase is enough to try. | orchestrator |
+| 8 `openssl` lengths differ; "item none" for the allowlist; a trailing slash | Fix: one command everywhere; items 16 and 17 named; a trailing slash is dropped and `.env.example` says so. | newcomer fixer |
+| 9 `demo.sh --help` started the demo; a killed run left its stack | Fix: `--help`, unknown arguments refused, SIGTERM and SIGHUP stop the stack. The leftover could not be reproduced with a signal a script can catch. | newcomer fixer |
+| 10 `account delete` ends the fake stack's user | README says so. | orchestrator |
+| 11 small messages | Fixed: the build message, the reason for a bad `.env` line (never its content), the URL parser's wording, `whoami` saying its message twice. Left: `nanode-dev-ci-fail` printing only the status, `term --exec` printing escape sequences when piped. | newcomer fixer |
+| 12 the owner's list is written to one owner | A paragraph at its top says how someone else reads it. | orchestrator |
