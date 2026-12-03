@@ -124,9 +124,17 @@ For every request the proxy:
    repository, compared case-insensitively (else 404 `repo_not_attached`).
 3. For `git-receive-pack`, reads the ref-update commands at the head of the
    request body (`<old-sha> <new-sha> <ref>` pkt-lines up to the first flush).
+   Only branches can be pushed: an update of any ref outside `refs/heads/`
+   (a tag, a note, a pull-request ref) is refused as below with
+   `ng <ref> ref_not_allowed: only branches can be pushed`.
    For each update of `refs/heads/<default branch>` it needs an `approved`
    approval of this thread with `kind: push_default_branch` and `details`
-   equal to `{repo: "<owner>/<repo>", ref, new_sha}`. The default branch is
+   equal to `{repo: "<owner>/<repo>", ref, old_sha, new_sha}`, `old_sha`
+   being the commit the branch is at now, as the push states it (forty
+   zeros when the branch is being created). An approval is used once: the
+   proxy marks it used in the same statement that finds it, before anything
+   is sent to GitHub, so it cannot authorise a second push, and a push that
+   then fails at GitHub needs a new approval. The default branch is
    the one GitHub reports for the repository (`default_branch`), which the
    proxy may cache for five minutes. If any update lacks a matching approval
    the proxy sends nothing to GitHub, reads and discards the rest of the
@@ -220,8 +228,11 @@ seconds to 10 seconds, with jitter, forever.
 - `closed_turn_id`, when present, is the daemon's open turn, which the
   control plane has already closed. The daemon aborts that run, cancels the
   inputs queued in it (`input.cancelled`, reason `turn_closed`), drops every
-  unacknowledged event that carries that `turn_id`, and numbers the events
-  it still holds from `acked_event_n + 1`.
+  unacknowledged event that carries that `turn_id` except `input.consumed`,
+  and numbers the events it still holds from `acked_event_n + 1`. An
+  unacknowledged `input.consumed` of that turn is kept and sent without a
+  `turn_id`: the harness did take the input, and every input must end with
+  an outcome (events.md, guarantee 12).
 - `resolved_approvals` gives the decision for each of `open_approvals` that
   was resolved while the daemon was away (including `cancelled`). It is
   always written, possibly empty.

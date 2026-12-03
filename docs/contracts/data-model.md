@@ -33,7 +33,7 @@ row-level security and is the only writer.
 | `usage_ledger` | metered amount | `id`, `user_id`, `thread_id` (cleared when the thread is deleted), `turn_id`, `kind` (`model`, `sandbox`, `storage`), quantity fields, `cost_usd_micros`, `ts`, `meta` |
 | `devices` | client device | `(user_id, device_id)` primary key, `apns_token` (unique across all rows, empty when none), `environment`, `bundle_id`, `updated_at`, `disabled_at` |
 | `user_secrets` | user secret | `(user_id, name)`, `ciphertext`, `nonce`, `key_version` |
-| `github_installations` | GitHub App installation | `installation_id`, `user_id`, `account_login` |
+| `github_installations` | GitHub App installation linked to a user | `installation_id`, `user_id`, `account_login`. A thread may use a repository only when the installation GitHub reports for it has a row here for the thread's user; that the App is installed on the repository is not enough. Rows are written by the linking flow (phase 6), which proves the user controls the installation. |
 | `thread_watches` | branch a thread cares about | `thread_id`, `repo_full_name`, `branch`, `pr_number`, `head_sha` |
 | `webhook_deliveries` | webhook received | `(source, delivery_id)` primary key, `received_at`. Makes webhooks idempotent. |
 
