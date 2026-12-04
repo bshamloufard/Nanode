@@ -2,8 +2,9 @@
 //! order to subscribed client sockets, the gate and coalescing of deltas,
 //! and the open-item text a subscriber gets in `caught_up` (events.md,
 //! guarantees 2 and 7 to 10). Also the registry of client sockets per user
-//! (for `thread.patch` and one socket per device) and of the one daemon
-//! connection per thread (for inputs and control messages).
+//! (for `thread.patch`, one socket per device, and each socket's
+//! `presence`, which push decisions read) and of the one daemon connection
+//! per thread (for inputs and control messages).
 //!
 //! Everything here is synchronous under one lock and never awaits, so the
 //! order in which callers publish is the order subscribers see. Callers
@@ -406,6 +407,9 @@ struct HubInner {
     users: HashMap<Uuid, HashMap<SocketId, ClientSink>>,
     /// The socket of each `(user, device)`.
     devices: HashMap<(Uuid, Uuid), SocketId>,
+    /// The thread on screen of each socket whose last `presence` was
+    /// `foreground` with a thread. Push decisions read it.
+    on_screen: HashMap<SocketId, Uuid>,
     /// The daemon connection of each thread.
     daemons: HashMap<Uuid, DaemonLink>,
 }
@@ -471,6 +475,7 @@ impl Hub {
         if inner.devices.get(&(sink.user_id, device_id)) == Some(&sink.id) {
             inner.devices.remove(&(sink.user_id, device_id));
         }
+        inner.on_screen.remove(&sink.id);
         if let Some(m) = inner.users.get_mut(&sink.user_id) {
             m.remove(&sink.id);
             if m.is_empty() {
@@ -480,6 +485,31 @@ impl Hub {
         for t in inner.threads.values_mut() {
             t.subscribers.remove(&sink.id);
         }
+    }
+
+    /// Record a socket's `presence`: the thread on screen when the app is
+    /// in the foreground with a thread open, else `None`.
+    pub fn set_presence(&self, sink: &ClientSink, on_screen: Option<Uuid>) {
+        let mut inner = self.lock();
+        match on_screen {
+            Some(thread_id) => inner.on_screen.insert(sink.id, thread_id),
+            None => inner.on_screen.remove(&sink.id),
+        };
+    }
+
+    /// The user's devices whose open socket last said it is in the
+    /// foreground on `thread_id` (client-protocol.md, Push notifications:
+    /// the devices a push about the thread skips).
+    pub fn devices_on_screen(&self, user_id: Uuid, thread_id: Uuid) -> Vec<Uuid> {
+        let inner = self.lock();
+        inner
+            .devices
+            .iter()
+            .filter(|((user, _), socket)| {
+                *user == user_id && inner.on_screen.get(*socket) == Some(&thread_id)
+            })
+            .map(|((_, device), _)| *device)
+            .collect()
     }
 
     /// Every open client socket.

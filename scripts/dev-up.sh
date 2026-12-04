@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # A whole Nanode on this computer, for trying the `nanode` client by hand:
-# the vendor fakes (the S3 bucket for capsules among them), the dev
-# Postgres, and a control plane whose sandboxes are local processes (no
-# isolation). Every vendor is a fake. Ctrl-C stops
-# it all. Needs Postgres (see dev-db.sh), psql, curl and `npm ci
-# --ignore-scripts` in harness/. Usage: scripts/dev-up.sh [port]
+# the vendor fakes (the S3 bucket for capsules and Apple's push service
+# among them), the dev Postgres, and a control plane whose sandboxes are
+# local processes (no isolation). Every vendor is a fake. Local machines
+# get a price, so `nanode usage` shows sandbox cost. Ctrl-C stops it all.
+# Needs Postgres (see dev-db.sh), psql, curl and `npm ci --ignore-scripts`
+# in harness/. Usage: [NANODE_MAX_SANDBOXES=n] scripts/dev-up.sh [port]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -38,14 +39,23 @@ trap 'exit 130' INT TERM
 target/debug/nanode-fakes --user "$EMAIL:$PASSWORD" --repo acme/web >"$RUN/fakes.env" &
 pids+=($!)
 until grep -q '^NANODE_FAKES_INSTALLATIONS=' "$RUN/fakes.env" 2>/dev/null; do sleep 0.2; done
-# Every NAME=value line, the S3_* settings of the fake bucket included.
+# Every NAME=value line: the S3_* settings of the fake bucket and the
+# APNS_* settings of the fake push service included, so the control plane
+# pushes to the fake.
 while IFS='=' read -r name value; do export "$name=$value"; done <"$RUN/fakes.env"
 CRON_SHARED_SECRET="$(head -c 24 /dev/urandom | base64)"
+# $0.36 an hour for a local machine, running or paused, as the e2e tests use.
+cat >"$RUN/rates.json" <<'EOF'
+{ "providers": { "local": {
+  "running": { "vcpu_hour": 0.36 }, "paused": { "disk_gib_hour": 0.36 },
+  "sizes": { "local": { "vcpus": 1, "memory_gib": 1, "disk_gib": 1 } } } } }
+EOF
 
 PORT="$PORT" PUBLIC_BASE_URL="http://127.0.0.1:$PORT" DATABASE_URL="$DATABASE_URL" \
   NANODE_SANDBOX_PROVIDER=local NANODE_ALLOW_INSECURE_LOCAL_PROVIDER=1 NANODE_SANDBOX_SIZE=local \
   NANODE_LOCAL_SANDBOX_ROOT="$RUN/sb" NANODE_LOCAL_DAEMON_BIN="$PWD/target/debug/nanoded" \
   NANODE_LOCAL_PI_BIN="$PWD/harness/node_modules/.bin/pi" NANODE_LOCAL_EXTENSION_DIR="$PWD/extensions/nanode" \
+  NANODE_RATES_FILE="$RUN/rates.json" NANODE_MAX_SANDBOXES="${NANODE_MAX_SANDBOXES:-0}" \
   DAEMON_TOKEN_SIGNING_KEY="$(head -c 32 /dev/urandom | base64)" \
   PROXY_TOKEN_SIGNING_KEY="$(head -c 32 /dev/urandom | base64)" \
   CRON_SHARED_SECRET="$CRON_SHARED_SECRET" \
@@ -85,6 +95,17 @@ and goes cold after warm_to_cold_secs (at least 3600). To run the reaper by
 hand:
 
   curl -X POST -H "Authorization: Bearer $CRON_SHARED_SECRET" http://127.0.0.1:$PORT/internal/cron/tick
+
+At most max_active_threads threads run at once (nanode settings set
+max_active_threads 2); the rest wait, and \`nanode threads\` shows them as
+waiting. \`nanode usage\` shows the account by thread (--from, --to: a date
+or an RFC 3339 time) and \`nanode usage --thread <id>\` one thread.
+
+Pushes go to the fake APNs at $APNS_BASE_URL (sandbox devices:
+$APNS_SANDBOX_BASE_URL). A device is pushed to once it is registered
+with PUT /v1/devices/<device id> and the body
+{"apns_token": "<hex>", "environment": "production" or "sandbox",
+"bundle_id": "$NANODE_FAKES_APNS_TOPIC"}.
 Ctrl-C stops everything.
 EOF
 wait

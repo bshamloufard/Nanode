@@ -89,6 +89,22 @@ pub struct Tunables {
     pub min_warm_to_cold_secs: u64,
     /// How long a daemon request's stored answer is kept (24 hours).
     pub daemon_request_ttl: Duration,
+    /// The first wait after a provider says it has no room (15 s). Doubles
+    /// each time, up to [`Tunables::capacity_backoff_max`].
+    pub capacity_backoff: Duration,
+    /// The longest wait between two tries at a full provider (5 minutes).
+    pub capacity_backoff_max: Duration,
+    /// How long a wake with a user's input waiting keeps trying a full
+    /// provider before the thread fails (1 hour).
+    pub capacity_wait: Duration,
+    /// Under the service-wide cap, how long a thread must have been idle
+    /// before it is paused early to give its slot to a waiting user (60 s).
+    pub fair_share_grace: Duration,
+    /// Model calls one thread may have in flight (4).
+    pub model_calls_per_thread: usize,
+    /// How long an input may be offered to a connected daemon, with no
+    /// turn open, before the thread stops holding its machine (10 minutes).
+    pub unanswered_input_limit: Duration,
 }
 
 impl Default for Tunables {
@@ -126,6 +142,12 @@ impl Default for Tunables {
             min_idle_to_warm_secs: 60,
             min_warm_to_cold_secs: 3600,
             daemon_request_ttl: Duration::from_secs(24 * 60 * 60),
+            capacity_backoff: Duration::from_secs(15),
+            capacity_backoff_max: Duration::from_secs(5 * 60),
+            capacity_wait: Duration::from_secs(60 * 60),
+            fair_share_grace: Duration::from_secs(60),
+            model_calls_per_thread: 4,
+            unanswered_input_limit: Duration::from_secs(10 * 60),
         }
     }
 }
@@ -171,6 +193,8 @@ pub struct CoreInner {
     pub github: Arc<dyn GitHubApi>,
     /// Capsules.
     pub capsules: Arc<dyn crate::capsule::Capsules>,
+    /// Push notifications.
+    pub push: Arc<dyn crate::push::Pusher>,
     /// Model calls in flight, shared with the model proxy.
     pub in_flight: InFlight,
     /// Serialises append and fan-out per thread.
@@ -185,6 +209,8 @@ pub struct CoreInner {
     pub started_at: chrono::DateTime<chrono::Utc>,
     /// Wakes the in-process reaper timer after it stopped for lack of work.
     timer: tokio::sync::Notify,
+    /// Queue starts asked for and not yet run, coalesced.
+    pub(crate) promotions: crate::lifecycle::Promotions,
 }
 
 impl std::ops::Deref for Core {
@@ -218,6 +244,8 @@ pub struct CoreParts {
     pub github: Arc<dyn GitHubApi>,
     /// Capsules.
     pub capsules: Arc<dyn crate::capsule::Capsules>,
+    /// Push notifications.
+    pub push: Arc<dyn crate::push::Pusher>,
     /// Model calls in flight.
     pub in_flight: InFlight,
 }
@@ -235,12 +263,14 @@ impl Core {
             provider: parts.provider,
             github: parts.github,
             capsules: parts.capsules,
+            push: parts.push,
             in_flight: parts.in_flight,
             thread_locks: Mutex::new(HashMap::new()),
             seen_users: Mutex::new(std::collections::HashSet::new()),
             shutdown: tokio_util::sync::CancellationToken::new(),
             started_at: chrono::Utc::now(),
             timer: tokio::sync::Notify::new(),
+            promotions: crate::lifecycle::Promotions::default(),
         }))
     }
 
@@ -313,6 +343,9 @@ impl Core {
         self.hub.publish(thread_id, &committed.events);
         if let Some(thread) = &committed.thread {
             self.hub.thread_patch(&thread.to_api(), thread.user_id);
+            if !committed.events.is_empty() {
+                self.push.committed(self, thread.user_id, &committed.events);
+            }
         }
     }
 

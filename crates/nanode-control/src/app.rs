@@ -58,14 +58,17 @@ async fn request_timeout(
 }
 
 /// Start the reaper timer again on any request (it stops when the service
-/// is idle).
+/// is idle). After the handler, not before: a tick that ran while the
+/// handler was queueing a thread could find nothing due and stop the timer
+/// again, with the thread queued and nothing to start it.
 async fn poke_timer(
     State(core): State<Core>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    let response = next.run(req).await;
     core.poke();
-    next.run(req).await
+    response
 }
 
 /// What [`build`] takes besides the configuration. Every field has a
@@ -91,6 +94,8 @@ pub struct Deps {
     pub objects: Option<Arc<dyn crate::objects::ObjectStore>>,
     /// A capsule service to use instead of the real one over `objects`.
     pub capsules: Option<Arc<dyn crate::capsule::Capsules>>,
+    /// A push sender to use instead of the configured one.
+    pub push: Option<Arc<dyn crate::push::Pusher>>,
 }
 
 /// The built service.
@@ -139,6 +144,15 @@ fn local_config(local: &crate::config::LocalSandboxConfig) -> nanode_sandbox::lo
     cfg
 }
 
+/// The name of the provider `Config::sandbox` names, as the rate table and
+/// the `sandboxes` rows know it.
+pub fn configured_provider_name(config: &Config) -> &'static str {
+    match &config.sandbox {
+        SandboxProviderConfig::Local(_) => "local",
+        SandboxProviderConfig::Daytona => "daytona",
+    }
+}
+
 /// The provider `Config::sandbox` names.
 pub fn configured_provider(config: &Config) -> anyhow::Result<ProviderHandle> {
     match &config.sandbox {
@@ -169,13 +183,22 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         Some(http) => http,
         None => http_client()?,
     };
+    let rates =
+        crate::metering::RateTable::load(config.rates_path.as_deref()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if deps.provider.is_none() {
+        // A configured machine with no rate would run free of charge. (A
+        // provider handed in through `Deps` is a test's own and not checked.)
+        rates
+            .check_priced(configured_provider_name(&config), &config.sandbox_size)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
     let pool = match deps.pool {
         Some(pool) => pool,
         None => crate::store::connect(&config)
             .await
             .context("connecting to Postgres")?,
     };
-    let store = Store::new(pool);
+    let store = Store::new(pool).with_rates(rates);
     if deps.local_auth_schema {
         store
             .apply_local_auth()
@@ -210,6 +233,7 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         .map_err(|e| anyhow::anyhow!("token signing keys: {e}"))?;
     let in_flight = InFlight::new();
     let tunables = deps.tunables.unwrap_or_default();
+    let calls_per_thread = tunables.model_calls_per_thread;
     let capsules = match deps.capsules {
         Some(c) => c,
         None => {
@@ -221,6 +245,10 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
             crate::capsule::service(store.clone(), objects, tunables.capsule.clone())
         }
     };
+    let push = match deps.push {
+        Some(p) => p,
+        None => crate::push::from_config(&config, &http).map_err(|e| anyhow::anyhow!("push: {e}"))?,
+    };
     let core = Core::new(CoreParts {
         config: config.clone(),
         tunables,
@@ -230,6 +258,7 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         provider,
         github: github.clone(),
         capsules,
+        push,
         in_flight: in_flight.clone(),
     });
     let backend: Arc<dyn ProxyBackend> = Arc::new(StoreBackend::new(core.clone()));
@@ -253,6 +282,7 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
             in_flight,
             prices: Arc::new(prices),
             http: http.clone(),
+            calls_per_thread,
         }))
         .merge(crate::git_proxy::router(GitProxyState {
             config: config.clone(),

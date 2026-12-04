@@ -101,7 +101,12 @@ The harness never holds a token. It calls a forwarder the daemon serves on
 - refuses with 403 any request that carries an `Origin` header, so a web
   page open in the sandbox's browser cannot use it;
 - adds the current proxy token, and `x-nanode-turn: <turn_id>` while a turn
-  is open, which the control plane's usage ledger records;
+  is open, which the control plane's usage ledger records. A call that
+  arrives while a turn is about to open (the daemon has handed the harness
+  a prompt and not yet read the harness's start of the run) waits up to 2
+  seconds for that turn, so the turn's first call is tagged too; any other
+  call is sent at once. A call carries the turn open when it is sent, even
+  if the turn closes while it runs;
 - on a 401 from the proxy waits up to 60 seconds for a fresh proxy token and
   retries once, and passes the 401 on only if that fails too.
 
@@ -388,10 +393,25 @@ in 60 seconds (300 for `capsule.write`) has failed.
   `turn.started`, `input.consumed` or `input.cancelled` (events.md).
 - The daemon reports its mark in `status` whenever it moves. The control
   plane mirrors it into `threads.delivered_input_seq`, and uses that only to
-  decide whether a thread has inputs waiting.
+  decide whether a thread has inputs waiting. A mark lower than the one
+  recorded is ignored, and one past the newest input is taken as the newest.
 - The daemon emits `turn.started` when the harness begins a run and
   `turn.completed` when the run has settled with nothing queued. Then it
   writes a capsule.
+- A `turn.started` must name, in `input_seqs`, at least one input still
+  owed a turn: one with no fate in the log, as above (an input sent again
+  after a loss or a restore is owed one). One that names inputs and none of
+  them is owed, or names none while no input above the daemon's mark is
+  owed, is refused like any invalid event (close 4400). A turn that names
+  none is accepted while some input above the mark is owed (the harness
+  may start a run for a prompt the daemon has not matched yet); it serves
+  an input only once it takes one in (`input.consumed`), and until then
+  its end does not move the thread's idle clock.
+- A daemon that leaves an input untaken (no turn serving an input, mark
+  not moved) for 10 minutes loses the thread's machine: the control plane
+  cancels the inputs it owes a turn (`input.cancelled`, reason
+  `no_events`, written by the control plane), sends `abort`, pauses the
+  machine and fails the thread (data-model.md, The reaper).
 - On `abort` the daemon cancels the inputs queued in the harness
   (`input.cancelled` with the abort's `reason`), stops the harness's current
   work, and emits `turn.completed` with `status: aborted` and `aborted_by`

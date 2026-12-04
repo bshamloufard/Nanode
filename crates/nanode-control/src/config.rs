@@ -124,6 +124,24 @@ pub struct S3Config {
     pub secret_access_key: Secret,
 }
 
+/// Apple's push service, with token-based authentication.
+#[derive(Debug, Clone)]
+pub struct ApnsConfig {
+    /// The Apple developer team (`APNS_TEAM_ID`).
+    pub team_id: String,
+    /// The id of the signing key (`APNS_KEY_ID`).
+    pub key_id: String,
+    /// The `.p8` key, PEM (`APNS_PRIVATE_KEY`). Never leaves this process.
+    pub private_key: Secret,
+    /// Where production devices are pushed to (`APNS_BASE_URL`).
+    pub base_url: Url,
+    /// Where development devices are pushed to (`APNS_SANDBOX_BASE_URL`).
+    pub sandbox_base_url: Url,
+    /// The bundle ids pushes may go to (`APNS_TOPICS`, comma-separated).
+    /// Never empty. A device can register only with one of them.
+    pub topics: Vec<String>,
+}
+
 /// Every setting of the control plane.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -175,6 +193,16 @@ pub struct Config {
     /// How often the in-process lifecycle tick runs
     /// (`NANODE_TICK_INTERVAL_SECS`).
     pub tick_interval: Duration,
+    /// The most sandboxes that may run at once across all users
+    /// (`NANODE_MAX_SANDBOXES`); 0 is no limit. For an account whose
+    /// provider pool is small.
+    pub max_sandboxes: u32,
+    /// A JSON file that overrides the built-in sandbox and storage rates
+    /// (`NANODE_RATES_FILE`).
+    pub rates_path: Option<std::path::PathBuf>,
+    /// Apple's push service. `None` when `APNS_TEAM_ID` is unset: no push
+    /// is sent.
+    pub apns: Option<ApnsConfig>,
 }
 
 const DEFAULT_MODEL: &str = "claude-opus-5-5";
@@ -254,6 +282,25 @@ impl Config {
                 // Hosts often store a PEM with literal "\n" in place of newlines.
                 private_key: Secret::new(req("GITHUB_APP_PRIVATE_KEY")?.replace("\\n", "\n")),
                 webhook_secret: opt("GITHUB_WEBHOOK_SECRET").map(Secret::new),
+            }),
+        };
+
+        let apns = match opt("APNS_TEAM_ID") {
+            None => None,
+            Some(team_id) => Some(ApnsConfig {
+                team_id,
+                key_id: req("APNS_KEY_ID")?,
+                private_key: Secret::new(req("APNS_PRIVATE_KEY")?.replace("\\n", "\n")),
+                base_url: url(
+                    "APNS_BASE_URL",
+                    opt("APNS_BASE_URL").unwrap_or_else(|| "https://api.push.apple.com".to_owned()),
+                )?,
+                sandbox_base_url: url(
+                    "APNS_SANDBOX_BASE_URL",
+                    opt("APNS_SANDBOX_BASE_URL")
+                        .unwrap_or_else(|| "https://api.sandbox.push.apple.com".to_owned()),
+                )?,
+                topics: apns_topics(&req("APNS_TOPICS")?)?,
             }),
         };
 
@@ -343,6 +390,9 @@ impl Config {
             max_active_threads_limit: u32::try_from(number("NANODE_MAX_ACTIVE_THREADS_LIMIT", 20)?)
                 .unwrap_or(20),
             tick_interval: Duration::from_secs(number("NANODE_TICK_INTERVAL_SECS", 10)?.max(1)),
+            max_sandboxes: u32::try_from(number("NANODE_MAX_SANDBOXES", 0)?).unwrap_or(u32::MAX),
+            rates_path: opt("NANODE_RATES_FILE").map(Into::into),
+            apns,
         })
     }
 
@@ -390,6 +440,27 @@ impl Config {
 /// A URL as text without its trailing slash.
 fn trimmed(url: &Url) -> &str {
     url.as_str().trim_end_matches('/')
+}
+
+/// `APNS_TOPICS`: bundle ids separated by commas; at least one, each a
+/// bundle id ([`crate::push::is_bundle_id`]).
+fn apns_topics(value: &str) -> Result<Vec<String>, ConfigError> {
+    let mut topics: Vec<String> = Vec::new();
+    for topic in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        if !crate::push::is_bundle_id(topic) {
+            return Err(ConfigError::Invalid {
+                name: "APNS_TOPICS",
+                why: "every entry must be a bundle id (letters, digits, dots and dashes)".to_owned(),
+            });
+        }
+        if !topics.iter().any(|t| t == topic) {
+            topics.push(topic.to_owned());
+        }
+    }
+    if topics.is_empty() {
+        return Err(ConfigError::Missing("APNS_TOPICS"));
+    }
+    Ok(topics)
 }
 
 #[cfg(test)]
@@ -458,6 +529,45 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn push_needs_its_topics() {
+        let with = |topics: Option<&'static str>| {
+            move |name: &str| match name {
+                "APNS_TEAM_ID" => Some("TEAM000001".to_owned()),
+                "APNS_KEY_ID" => Some("KEY0000001".to_owned()),
+                "APNS_PRIVATE_KEY" => Some("pem".to_owned()),
+                "APNS_TOPICS" => topics.map(str::to_owned),
+                "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            Config::from_lookup(with(None)).unwrap_err(),
+            ConfigError::Missing("APNS_TOPICS")
+        );
+        assert_eq!(
+            Config::from_lookup(with(Some(" , "))).unwrap_err(),
+            ConfigError::Missing("APNS_TOPICS")
+        );
+        assert!(matches!(
+            Config::from_lookup(with(Some("dev.nanode.app, not a bundle"))),
+            Err(ConfigError::Invalid {
+                name: "APNS_TOPICS",
+                ..
+            })
+        ));
+        let config = Config::from_lookup(with(Some(" dev.nanode.app,dev.nanode.app-beta ,dev.nanode.app")))
+            .expect("config");
+        assert_eq!(
+            config.apns.expect("push on").topics,
+            ["dev.nanode.app", "dev.nanode.app-beta"]
+        );
+        // Without a team, push is off and no topic is needed.
+        assert!(Config::for_tests().apns.is_none());
     }
 
     #[test]

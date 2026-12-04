@@ -418,10 +418,24 @@ async fn walking_skeleton_with_an_agent_user() {
 }
 
 /// Every path under `dir` (not following links) with its owner.
+///
+/// The machine is still running while this walks it, and the daemon's
+/// capsule write makes and removes temporary files (git's lock files, for
+/// one). A path that is gone by the time it is looked at is skipped.
 fn owners(dir: &Path, out: &mut Vec<(PathBuf, u32)>) {
-    for entry in std::fs::read_dir(dir).expect("reading a directory").flatten() {
+    use std::io::ErrorKind::NotFound;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == NotFound => return,
+        Err(e) => panic!("reading {}: {e}", dir.display()),
+    };
+    for entry in entries.flatten() {
         let path = entry.path();
-        let meta = std::fs::symlink_metadata(&path).expect("metadata");
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == NotFound => continue,
+            Err(e) => panic!("metadata of {}: {e}", path.display()),
+        };
         out.push((path.clone(), meta.uid()));
         if meta.is_dir() {
             owners(&path, out);

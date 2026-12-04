@@ -512,17 +512,22 @@ async fn delete_removes_everything() {
         sys.thread_row(active).await.map(|r| r.state).as_deref(),
         Some("active")
     );
+    // Model rows only: destroying the machines and deleting the objects
+    // write sandbox and storage rows of their own.
     let usage_rows = |thread: Uuid| {
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM usage_ledger WHERE thread_id = $1")
-            .bind(thread)
-            .fetch_one(&sys.db.pool)
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM usage_ledger WHERE thread_id = $1 AND kind = 'model'",
+        )
+        .bind(thread)
+        .fetch_one(&sys.db.pool)
     };
     let usage_before = usage_rows(warm).await.expect("usage") + usage_rows(active).await.expect("usage");
     assert!(usage_before > 0, "the turns were metered");
-    let kept_before: i64 = sqlx::query_scalar("SELECT count(*) FROM usage_ledger WHERE thread_id IS NULL")
-        .fetch_one(&sys.db.pool)
-        .await
-        .expect("usage");
+    let kept_before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM usage_ledger WHERE thread_id IS NULL AND kind = 'model'")
+            .fetch_one(&sys.db.pool)
+            .await
+            .expect("usage");
 
     for thread in [warm, active] {
         let out = sys
@@ -563,10 +568,11 @@ async fn delete_removes_everything() {
     }
     assert!(sys.machines().await.is_empty(), "no machine at all");
     // What was spent is kept, without its thread.
-    let kept_after: i64 = sqlx::query_scalar("SELECT count(*) FROM usage_ledger WHERE thread_id IS NULL")
-        .fetch_one(&sys.db.pool)
-        .await
-        .expect("usage");
+    let kept_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM usage_ledger WHERE thread_id IS NULL AND kind = 'model'")
+            .fetch_one(&sys.db.pool)
+            .await
+            .expect("usage");
     assert_eq!(
         kept_after - kept_before,
         usage_before,

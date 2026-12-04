@@ -1,14 +1,24 @@
 //! Lifecycle moves (data-model.md, Thread lifecycle). Every move is a
-//! compare-and-swap on `(id, state)`; every move into `waking` from a
-//! sleeping state first takes the user's transaction-scoped advisory lock
-//! and counts the user's awake threads.
+//! compare-and-swap on `(id, state)`.
+//!
+//! The slot gate is [`Store::begin_wake`], the only move that makes a
+//! thread start holding a slot: it takes the user's transaction-scoped
+//! advisory lock (and, under `NANODE_MAX_SANDBOXES`, the lock of all
+//! slots), counts the threads that hold a slot ([`holds_slot`]: `waking`,
+//! `active` or `pausing`, or with a machine that may be running), and
+//! either moves the thread into `waking` or queues it
+//! (`waiting_for_slot_at`). Every other move into `waking` starts from
+//! `waking`, `active` or `pausing`, so it keeps the slot the thread already
+//! holds.
 
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use nanode_proto::common::{ErrorInfo, ResolvedBy, ThreadState, ThreadStateReason, TurnStatus};
+use nanode_proto::common::{CancelReason, ErrorInfo, ResolvedBy, ThreadState, ThreadStateReason, TurnStatus};
 use nanode_proto::daemon::RestoreDone;
-use nanode_proto::events::{Notice, NoticeLevel, ThreadRestored, ThreadStateChanged, TurnCompleted};
+use nanode_proto::events::{
+    InputCancelled, Notice, NoticeLevel, ThreadRestored, ThreadStateChanged, TurnCompleted,
+};
 use nanode_proto::{ErrorCode, EventData};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -25,13 +35,81 @@ use crate::capsule::{CAPSULE_FAILING, CAPSULE_INCOMPLETE};
 pub enum WakeBegin {
     /// Moved into `waking`, with the generation to drive.
     Woken(WakeStep),
-    /// The user is at `max_active_threads`: `waiting_for_slot_at` is set.
-    Waiting(Committed),
+    /// Queued: `waiting_for_slot_at` is set.
+    Waiting {
+        /// What was committed.
+        committed: Committed,
+        /// Why it waits.
+        why: WaitWhy,
+        /// The thread's owner.
+        user_id: Uuid,
+    },
     /// Already `waking`, `active` or `pausing`.
     Awake,
     /// `archiving` or `deleting` (the step in flight wakes it when it ends),
     /// or gone.
     NotNow,
+}
+
+/// Why a thread was queued instead of moving into `waking`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitWhy {
+    /// The user is at `max_active_threads`.
+    UserCap,
+    /// `NANODE_MAX_SANDBOXES` threads hold a slot across all users.
+    GlobalCap,
+    /// A slot is free, but a thread queued before this one goes first (or
+    /// one waiting for a user's input, when this one only needs a capsule).
+    Behind,
+    /// The provider had no machine for it, and its next try is not due.
+    Backoff,
+}
+
+/// What the provider's `Capacity` answer to a wake leads to.
+#[derive(Debug)]
+pub enum CapacityWait {
+    /// Back to sleep and queued; started again by the queue once
+    /// `capacity_retry_at` has passed.
+    Waiting(Box<Committed>),
+    /// A user's input waited through `capacity_wait` of such answers: the
+    /// thread is `failed`, any paused machine kept.
+    Failed(Box<Committed>),
+}
+
+/// The timings of the provider's backoff after `Capacity`.
+#[derive(Debug, Clone, Copy)]
+pub struct CapacityTimes {
+    /// The first wait; doubles with each answer.
+    pub backoff: Duration,
+    /// The longest wait.
+    pub backoff_max: Duration,
+    /// How long a wake with an input waiting keeps trying.
+    pub wait: Duration,
+}
+
+/// What, besides idleness, makes an `active` thread due to pause.
+#[derive(Debug, Clone, Copy)]
+pub struct PauseRule {
+    /// `NANODE_MAX_SANDBOXES` (0: none, and no fair share).
+    pub max_sandboxes: u32,
+    /// How long a thread must be idle before it gives its slot to another
+    /// user under the service-wide cap.
+    pub fair_share_grace: Duration,
+    /// The waking deadline, for [`holds_slot`].
+    pub waking_deadline: Duration,
+}
+
+/// A queued thread, for the promotion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waiter {
+    /// The thread.
+    pub thread_id: Uuid,
+    /// Its owner.
+    pub user_id: Uuid,
+    /// It waits for a user's input, not only to write a capsule.
+    pub for_input: bool,
+    /// `capsule_stale`.
+    pub capsule_stale: bool,
 }
 
 /// How a generation gets its machine.
@@ -181,6 +259,200 @@ async fn lock_user(conn: &mut PgConnection, user_id: Uuid) -> StoreResult<()> {
     Ok(())
 }
 
+/// The key of the lock on all slots, taken after the user's while
+/// `NANODE_MAX_SANDBOXES` is set. It is in the one-key space of the user
+/// locks, whose key is the first eight bytes of the user's id; no RFC 9562
+/// id has those all zero (byte 6 holds the version), so no user shares it.
+const ALL_SLOTS_LOCK: i64 = 0;
+
+async fn lock_all_slots(conn: &mut PgConnection) -> StoreResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(ALL_SLOTS_LOCK)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Thread `t` (an alias) holds a slot: it is `waking`, `active` or
+/// `pausing`, or a machine of it may be running, that is a sandbox row
+/// neither paused nor destroyed whose create returned, or was asked for
+/// within `waking_deadline` (it may have made a machine the row does not
+/// name yet; the sweep clears older ones). So a `failed`, `deleting` or
+/// `archiving` thread whose machine is still being destroyed, or could not
+/// be, keeps its slot until the machine is gone. The one definition of a
+/// slot, for both caps.
+pub(crate) fn holds_slot(t: &str, waking_deadline: Duration) -> String {
+    format!(
+        "({t}.state IN ('waking', 'active', 'pausing')
+          OR EXISTS (SELECT 1 FROM sandboxes m
+                     WHERE m.thread_id = {t}.id AND m.destroyed_at IS NULL AND m.paused_at IS NULL
+                       AND (m.provider_ref <> ''
+                            OR m.created_at > now() - make_interval(secs => {secs}::float8))))",
+        secs = secs(waking_deadline)
+    )
+}
+
+/// How many slots user `u` (an SQL expression) holds, not counting thread
+/// `except` (an SQL expression, or `NULL`).
+fn held_by(u: &str, except: &str, waking_deadline: Duration) -> String {
+    let holds = holds_slot("h", waking_deadline);
+    format!(
+        "(SELECT count(*) FROM threads h WHERE h.user_id = {u} AND h.id IS DISTINCT FROM {except} AND {holds})"
+    )
+}
+
+/// A queued thread that may be started now, for a query over `threads w`:
+/// asleep, and held back neither by the provider's backoff nor by a resume
+/// retry.
+const STARTABLE: &str = "w.waiting_for_slot_at IS NOT NULL AND w.state IN ('cold', 'warm', 'failed')
+      AND NOT COALESCE(w.capacity_retry_at > now(), false)
+      AND NOT (w.state = 'warm' AND COALESCE(w.resume_retry_at > now(), false))";
+
+/// The thread waits for a user's input (a message or a trigger). Only a
+/// reaper-initiated `capsule_stale` wake waits without one.
+const FOR_INPUT: &str = "(w.last_input_seq > w.delivered_input_seq)";
+
+/// The user of `threads w` has a free slot.
+fn user_has_room(waking_deadline: Duration) -> String {
+    let held = held_by("w.user_id", "w.id", waking_deadline);
+    format!(
+        "({held} < COALESCE((SELECT max_active_threads FROM user_settings s WHERE s.user_id = w.user_id), 5))"
+    )
+}
+
+/// The thread waking under the gate, as the gate sees it.
+struct Candidate {
+    thread_id: Uuid,
+    user_id: Uuid,
+    waiting_since: Option<DateTime<Utc>>,
+    for_input: bool,
+    backoff: bool,
+    /// The wake makes a new machine (from `cold`): a machine the thread
+    /// still has (one being destroyed, or that could not be) runs beside
+    /// it, so it counts. A wake that reuses the thread's machine (from
+    /// `warm`) does not count its own.
+    counts_itself: bool,
+}
+
+/// Why `c` must wait, or `None` when it may take a slot. Under the user's
+/// lock, and the lock of all slots when `max_sandboxes` is set: the one
+/// place slots are counted. The candidate's own machine counts only when
+/// the wake makes a new one ([`Candidate::counts_itself`]).
+async fn wait_reason(
+    conn: &mut PgConnection,
+    c: &Candidate,
+    max_sandboxes: u32,
+    waking_deadline: Duration,
+) -> StoreResult<Option<WaitWhy>> {
+    if c.backoff {
+        return Ok(Some(WaitWhy::Backoff));
+    }
+    let (held, cap) = held_and_cap(conn, c, waking_deadline).await?;
+    if held >= cap {
+        return Ok(Some(WaitWhy::UserCap));
+    }
+    let global = max_sandboxes > 0;
+    if global {
+        let holds = holds_slot("t", waking_deadline);
+        let sql = format!("SELECT count(*) FROM threads t WHERE t.id IS DISTINCT FROM $1 AND {holds}");
+        let all: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind((!c.counts_itself).then_some(c.thread_id))
+            .fetch_one(&mut *conn)
+            .await?;
+        if all >= i64::from(max_sandboxes) {
+            return Ok(Some(WaitWhy::GlobalCap));
+        }
+    }
+    // Queue order: a queued thread that could start goes before this one.
+    // One waiting for an input goes before one woken for `capsule_stale`
+    // whatever their ages, then the oldest. Other users' queues count only
+    // under the global cap, and only while their user has room (read
+    // without their lock, so only an order, never a count of slots); there
+    // the user holding fewer slots goes first, and the order above breaks
+    // ties.
+    let room = user_has_room(waking_deadline);
+    let w_held = held_by("w.user_id", "w.id", waking_deadline);
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 FROM threads w
+           WHERE w.id <> $1 AND {STARTABLE}
+             AND (w.user_id = $2 OR ($3 AND {room}))
+             AND (w.user_id = $2 OR {w_held} <= $6)
+             AND ((w.user_id <> $2 AND {w_held} < $6)
+                  OR ({FOR_INPUT} AND NOT $4)
+                  OR ({FOR_INPUT} = $4
+                      AND (w.waiting_for_slot_at, w.id) < (COALESCE($5, 'infinity'::timestamptz), $1))))"
+    );
+    let behind: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(c.thread_id)
+        .bind(c.user_id)
+        .bind(global)
+        .bind(c.for_input)
+        .bind(c.waiting_since)
+        .bind(held)
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(behind.then_some(WaitWhy::Behind))
+}
+
+/// Queue the thread (it keeps its place if it was queued already) and, when
+/// the service-wide cap is the reason, post `provider_busy` once per wait.
+async fn enqueue(
+    conn: &mut PgConnection,
+    thread_id: Uuid,
+    why: WaitWhy,
+    committed: &mut Committed,
+) -> StoreResult<()> {
+    let sql = format!(
+        "UPDATE threads SET waiting_for_slot_at = COALESCE(waiting_for_slot_at, clock_timestamp()),
+           rev = rev + CASE WHEN waiting_for_slot_at IS NULL THEN 1 ELSE 0 END
+         WHERE id = $1 RETURNING {THREAD_COLS}"
+    );
+    committed.thread = Some(
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(thread_id)
+            .fetch_one(&mut *conn)
+            .await?,
+    );
+    if why == WaitWhy::GlobalCap {
+        busy_notice(conn, thread_id, BUSY_SERVICE, committed).await?;
+    }
+    Ok(())
+}
+
+/// `provider_busy` when the provider answered `Capacity`.
+const BUSY_PROVIDER: &str =
+    "The sandbox provider has no machine free. The thread waits, and starts as soon as one is.";
+/// `provider_busy` when the service runs as many machines as it allows.
+const BUSY_SERVICE: &str = "The service is running as many sandboxes as it allows. The thread waits, and starts as soon as one is free.";
+
+/// Post `provider_busy` with `message` unless the thread has for its
+/// current wait.
+async fn busy_notice(
+    conn: &mut PgConnection,
+    thread_id: Uuid,
+    message: &str,
+    committed: &mut Committed,
+) -> StoreResult<()> {
+    let first = sqlx::query("UPDATE threads SET busy_noticed = true WHERE id = $1 AND NOT busy_noticed")
+        .bind(thread_id)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected()
+        == 1;
+    if first {
+        let notice = NewEvent::control(
+            None,
+            &EventData::Notice(Notice {
+                level: NoticeLevel::Info,
+                code: ErrorCode::ProviderBusy,
+                message: message.to_owned(),
+            }),
+        )?;
+        append_into(conn, thread_id, &notice, committed).await?;
+    }
+    Ok(())
+}
+
 fn secs(d: Duration) -> f64 {
     d.as_secs_f64()
 }
@@ -259,6 +531,13 @@ async fn cas_state(
            restore_n = CASE WHEN $3 IN ('cold', 'failed', 'deleting', 'warm') THEN NULL ELSE restore_n END,
            restore_fallback_n = CASE WHEN $3 IN ('cold', 'failed', 'deleting', 'warm') THEN NULL
                                      ELSE restore_fallback_n END,
+           waiting_for_slot_at = CASE WHEN $3 IN ('waking', 'active', 'pausing', 'failed', 'deleting') THEN NULL
+                                      ELSE waiting_for_slot_at END,
+           capacity_failures = CASE WHEN $3 IN ('active', 'failed', 'deleting') THEN 0 ELSE capacity_failures END,
+           capacity_retry_at = CASE WHEN $3 IN ('active', 'failed', 'deleting') THEN NULL
+                                    ELSE capacity_retry_at END,
+           capacity_since = CASE WHEN $3 IN ('active', 'failed', 'deleting') THEN NULL ELSE capacity_since END,
+           busy_noticed = CASE WHEN $3 IN ('active', 'failed', 'deleting') THEN false ELSE busy_noticed END,
            rev = rev + 1
          WHERE id = $1 AND state = ANY($2)",
     )
@@ -284,22 +563,23 @@ async fn cas_state(
     Ok(true)
 }
 
-/// The user's `max_active_threads`, and how many of their threads are
-/// `waking`, `active` or `pausing`. Under the user's lock.
-async fn awake_and_cap(conn: &mut PgConnection, user_id: Uuid) -> StoreResult<(i64, i64)> {
-    let max_active: i32 = sqlx::query_scalar(
-        "SELECT COALESCE((SELECT max_active_threads FROM user_settings WHERE user_id = $1), 5)",
-    )
-    .bind(user_id)
-    .fetch_one(&mut *conn)
-    .await?;
-    let awake: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM threads WHERE user_id = $1 AND state IN ('waking', 'active', 'pausing')",
-    )
-    .bind(user_id)
-    .fetch_one(&mut *conn)
-    .await?;
-    Ok((awake, i64::from(max_active)))
+/// How many slots the candidate's user holds (besides the candidate, unless
+/// it counts itself), and their `max_active_threads`. Under the user's
+/// lock.
+async fn held_and_cap(
+    conn: &mut PgConnection,
+    c: &Candidate,
+    waking_deadline: Duration,
+) -> StoreResult<(i64, i64)> {
+    let held = held_by("$1", "$2::uuid", waking_deadline);
+    let sql = format!(
+        "SELECT {held}, COALESCE((SELECT max_active_threads FROM user_settings WHERE user_id = $1), 5)::bigint"
+    );
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(c.user_id)
+        .bind((!c.counts_itself).then_some(c.thread_id))
+        .fetch_one(&mut *conn)
+        .await?)
 }
 
 /// The user's `idle_to_warm_secs`, for a query over `threads t`.
@@ -355,21 +635,75 @@ type RestoreRow = (String, i64, Option<i64>, Option<i64>, Option<i64>);
 /// `state, generation, restore_n, capsule_n, capsule_stale`.
 type RestoreDoneRow = (String, i64, Option<i64>, Option<i64>, bool);
 
-const PAUSE_DUE: &str = "t.state = 'active' AND t.open_turn_id IS NULL
+/// An `active` thread `t` that may pause: no turn open, nothing waiting, no
+/// restore pending.
+const MAY_PAUSE: &str = "t.state = 'active' AND t.open_turn_id IS NULL
       AND t.last_input_seq <= t.delivered_input_seq AND t.restore_n IS NULL";
 
+/// An `active` thread `t` whose daemon has left an input untaken for `$1`
+/// seconds: no turn that serves an input is open, an input waits above the
+/// daemon's mark, and neither an input nor the end of a turn that served one
+/// has moved the idle clock since.
+const UNANSWERED: &str = "t.state = 'active' AND NOT (t.open_turn_id IS NOT NULL AND t.open_turn_for_input)
+      AND t.last_input_seq > t.delivered_input_seq
+      AND GREATEST(t.last_used_at, t.state_since) < now() - make_interval(secs => $1)";
+
+/// An `active` thread `t` that is due to pause ([`MAY_PAUSE`]): woken to
+/// write a capsule, idle for its user's `idle_to_warm_secs`, or, under the
+/// service-wide cap while another user waits for a slot, idle for
+/// `fair_share_grace` while its user holds more than their share (the cap
+/// divided by the users holding or waiting for a slot, at least 1). Of such
+/// a user's threads, only as many as they hold above their share are due,
+/// the longest idle first, less those already pausing. An open turn is
+/// never interrupted.
+fn pause_due(rule: &PauseRule) -> String {
+    let idle = "GREATEST(t.last_used_at, t.state_since)";
+    let fair = if rule.max_sandboxes == 0 {
+        String::new()
+    } else {
+        let wd = rule.waking_deadline;
+        let room = user_has_room(wd);
+        let held = held_by("t.user_id", "NULL", wd);
+        let holds_u = holds_slot("u", wd);
+        format!(
+            "OR ({idle} < now() - make_interval(secs => {grace}::float8)
+                AND EXISTS (SELECT 1 FROM threads w WHERE w.user_id <> t.user_id AND {STARTABLE} AND {room})
+                AND (SELECT count(*) FROM threads y
+                     WHERE y.user_id = t.user_id AND y.state = 'active' AND y.open_turn_id IS NULL
+                       AND y.last_input_seq <= y.delivered_input_seq AND y.restore_n IS NULL
+                       AND (GREATEST(y.last_used_at, y.state_since), y.id) <= ({idle}, t.id))
+                    <= {held}
+                       - (SELECT count(*) FROM threads p WHERE p.user_id = t.user_id AND p.state = 'pausing')
+                       - GREATEST(1, {cap} / GREATEST(1, (SELECT count(DISTINCT u.user_id) FROM threads u
+                           WHERE {holds_u}
+                              OR (u.waiting_for_slot_at IS NOT NULL AND u.state IN ('cold', 'warm', 'failed'))))))",
+            grace = secs(rule.fair_share_grace),
+            cap = rule.max_sandboxes,
+        )
+    };
+    format!(
+        "{MAY_PAUSE}
+         AND (t.woken_for = 'capsule_stale'
+              OR {idle} < now() - make_interval(secs => {IDLE_SECS})
+              {fair})"
+    )
+}
+
 impl Store {
-    /// Move a sleeping thread into `waking` under the user's lock, or mark
-    /// it waiting for a slot. From `cold` (and `failed`, by way of `cold`) a
-    /// new generation is made; from `warm` the paused machine is resumed when
-    /// its row says it is there.
+    /// The slot gate. Move a sleeping thread into `waking` under the user's
+    /// lock (and the lock of all slots when `max_sandboxes`, the global cap,
+    /// is not 0), or queue it: when the user is at `max_active_threads`,
+    /// `max_sandboxes` threads hold a slot, an older queued thread should go
+    /// first, or the provider's backoff has not passed. From `cold` (and
+    /// `failed`, by way of `cold`) a new generation is made; from `warm` the
+    /// paused machine is resumed when its row says it is there.
     pub async fn begin_wake(
         &self,
         thread_id: Uuid,
         reason: ThreadStateReason,
         deadline: Duration,
-        provider: &str,
-        size: &str,
+        (provider, size): (&str, &str),
+        max_sandboxes: u32,
     ) -> StoreResult<WakeBegin> {
         let Some(user_id): Option<Uuid> = sqlx::query_scalar("SELECT user_id FROM threads WHERE id = $1")
             .bind(thread_id)
@@ -380,14 +714,19 @@ impl Store {
         };
         let mut tx = self.pool.begin().await?;
         lock_user(&mut tx, user_id).await?;
-        let row: Option<(String, i64, bool)> = sqlx::query_as(
-            "SELECT state, generation, COALESCE(resume_retry_at > now(), false) FROM threads
-             WHERE id = $1 FOR UPDATE",
+        if max_sandboxes > 0 {
+            lock_all_slots(&mut tx).await?;
+        }
+        type GateRow = (String, i64, bool, Option<DateTime<Utc>>, bool, bool);
+        let row: Option<GateRow> = sqlx::query_as(
+            "SELECT state, generation, COALESCE(resume_retry_at > now(), false), waiting_for_slot_at,
+                    last_input_seq > delivered_input_seq, COALESCE(capacity_retry_at > now(), false)
+             FROM threads WHERE id = $1 FOR UPDATE",
         )
         .bind(thread_id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((state, generation, resume_later)) = row else {
+        let Some((state, generation, resume_later, waiting_since, for_input, backoff)) = row else {
             return Ok(WakeBegin::NotNow);
         };
         let mut committed = Committed::none();
@@ -417,27 +756,31 @@ impl Store {
             ThreadState::Waking | ThreadState::Active | ThreadState::Pausing => return Ok(WakeBegin::Awake),
             _ => return Ok(WakeBegin::NotNow),
         };
-        let (awake, cap) = awake_and_cap(&mut tx, user_id).await?;
-        if awake >= cap {
-            let sql = format!(
-                "UPDATE threads SET waiting_for_slot_at = COALESCE(waiting_for_slot_at, now()),
-                   rev = rev + CASE WHEN waiting_for_slot_at IS NULL THEN 1 ELSE 0 END
-                 WHERE id = $1 RETURNING {THREAD_COLS}"
-            );
-            let thread = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-                .bind(thread_id)
-                .fetch_one(&mut *tx)
-                .await?;
+        let candidate = Candidate {
+            thread_id,
+            user_id,
+            waiting_since,
+            for_input,
+            backoff,
+            counts_itself: from == "cold",
+        };
+        if let Some(why) = wait_reason(&mut tx, &candidate, max_sandboxes, deadline).await? {
+            enqueue(&mut tx, thread_id, why, &mut committed).await?;
             tx.commit().await?;
-            committed.thread = Some(thread);
-            return Ok(WakeBegin::Waiting(committed));
+            return Ok(WakeBegin::Waiting {
+                committed,
+                why,
+                user_id,
+            });
         }
+        // The move clears `waiting_for_slot_at` in the same statement, so
+        // the thread's patch leaves the queue with it.
         let from_states = [from];
         let waking = Move::new(&from_states, ThreadState::Waking, reason).deadline(deadline);
         if !cas_state(&mut tx, thread_id, &waking, &mut committed).await? {
             return Err(StoreError::Corrupt("thread moved under its row lock".into()));
         }
-        sqlx::query("UPDATE threads SET waiting_for_slot_at = NULL, wake_attempts = 0 WHERE id = $1")
+        sqlx::query("UPDATE threads SET wake_attempts = 0 WHERE id = $1")
             .bind(thread_id)
             .execute(&mut *tx)
             .await?;
@@ -589,20 +932,75 @@ impl Store {
         Ok(Some(committed))
     }
 
-    /// Move to `cold` from `waking` (the provider has no capacity): the
-    /// thread waits, and is woken again by the tick while inputs are pending.
-    pub async fn back_to_cold(
+    /// The provider answered `Capacity` to the wake of `generation`. The
+    /// streak of such answers is timed from its first (`capacity_since`)
+    /// and ends when the thread is next `active`. When a user's input waits
+    /// and the streak has lasted `times.wait`, the thread fails
+    /// ([`CapacityWait::Failed`]), keeping any paused machine. Otherwise it
+    /// gives its slot back and is queued at the back, with a `notice`
+    /// (`provider_busy`) the first time in this wait: a fresh machine's
+    /// thread goes back to `cold` (bumping the generation), a paused one to
+    /// `warm` with its machine kept. It may start again after
+    /// `times.backoff`, doubling with each answer up to `times.backoff_max`
+    /// (`capacity_retry_at`). A wake with no input waiting never fails this
+    /// way. `None` when the thread is no longer `waking` at `generation`.
+    pub async fn capacity_wait(
         &self,
         thread_id: Uuid,
         generation: i64,
-        reason: ThreadStateReason,
-    ) -> StoreResult<Option<Committed>> {
-        self.transition(
-            thread_id,
-            Some(generation),
-            &Move::new(&["waking"], ThreadState::Cold, reason).bump(),
+        way: WakeWay,
+        times: CapacityTimes,
+    ) -> StoreResult<Option<CapacityWait>> {
+        let mut tx = self.pool.begin().await?;
+        let row: Option<(String, i64, bool, bool)> = sqlx::query_as(
+            "SELECT state, generation, last_input_seq > delivered_input_seq,
+                    COALESCE(capacity_since <= now() - make_interval(secs => $2), false)
+             FROM threads WHERE id = $1 FOR UPDATE",
         )
-        .await
+        .bind(thread_id)
+        .bind(secs(times.wait))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((state, at, for_input, waited_out)) = row else {
+            return Ok(None);
+        };
+        if state != "waking" || at != generation {
+            return Ok(None);
+        }
+        let mut committed = Committed::none();
+        if for_input && waited_out {
+            let detail = "The sandbox provider had no machine free for an hour. A new message tries again.";
+            let m = Move::new(&["waking"], ThreadState::Failed, ThreadStateReason::Capacity).detail(detail);
+            // A fresh machine's generation is retired; a paused machine
+            // keeps its generation, so the next wake resumes it.
+            let m = if way == WakeWay::Fresh { m.bump() } else { m };
+            cas_state(&mut tx, thread_id, &m, &mut committed).await?;
+            tx.commit().await?;
+            return Ok(Some(CapacityWait::Failed(Box::new(committed))));
+        }
+        // Queued at the back. In the statement, `capacity_failures` is the
+        // count before this answer.
+        sqlx::query(
+            "UPDATE threads SET capacity_failures = capacity_failures + 1,
+               capacity_since = COALESCE(capacity_since, now()),
+               capacity_retry_at = now() + make_interval(secs => LEAST($2 * power(2, LEAST(capacity_failures, 20)), $3)),
+               waiting_for_slot_at = clock_timestamp()
+             WHERE id = $1",
+        )
+        .bind(thread_id)
+        .bind(secs(times.backoff))
+        .bind(secs(times.backoff_max))
+        .execute(&mut *tx)
+        .await?;
+        let m = match way {
+            WakeWay::Fresh => Move::new(&["waking"], ThreadState::Cold, ThreadStateReason::Capacity).bump(),
+            WakeWay::Resume => Move::new(&["waking"], ThreadState::Warm, ThreadStateReason::Capacity),
+        }
+        .detail("The sandbox provider has no machine free.");
+        cas_state(&mut tx, thread_id, &m, &mut committed).await?;
+        busy_notice(&mut tx, thread_id, BUSY_PROVIDER, &mut committed).await?;
+        tx.commit().await?;
+        Ok(Some(CapacityWait::Waiting(Box::new(committed))))
     }
 
     /// The resume of the paused machine at `generation`, which holds work no
@@ -701,23 +1099,24 @@ impl Store {
         self.transition(thread_id, None, &m).await
     }
 
-    /// `active` → `pausing`, if the thread has no open turn, no input
-    /// waiting and no restore pending, and either was woken for
-    /// `capsule_stale` or has been idle for the user's `idle_to_warm_secs`.
-    /// Clears `woken_for`. Returns the reason with what was committed.
+    /// `active` → `pausing`, if the thread is due ([`pause_due`]), or, with
+    /// `given_up`, as soon as it may pause at all (the reaper gave up on
+    /// inputs its daemon never took). Clears `woken_for`. Returns the
+    /// reason with what was committed.
     pub async fn begin_pause(
         &self,
         thread_id: Uuid,
         deadline: Duration,
+        rule: &PauseRule,
+        given_up: bool,
     ) -> StoreResult<Option<(ThreadStateReason, Committed)>> {
         let mut tx = self.pool.begin().await?;
-        let sql = format!(
-            "SELECT t.woken_for FROM threads t
-             WHERE t.id = $1 AND {PAUSE_DUE}
-               AND (t.woken_for = 'capsule_stale'
-                    OR GREATEST(t.last_used_at, t.state_since) < now() - make_interval(secs => {IDLE_SECS}))
-             FOR UPDATE"
-        );
+        let due = if given_up {
+            MAY_PAUSE.to_owned()
+        } else {
+            pause_due(rule)
+        };
+        let sql = format!("SELECT t.woken_for FROM threads t WHERE t.id = $1 AND {due} FOR UPDATE OF t");
         let row: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(thread_id)
             .fetch_optional(&mut *tx)
@@ -725,7 +1124,9 @@ impl Store {
         let Some(woken_for) = row else {
             return Ok(None);
         };
-        let reason = if woken_for.as_deref() == Some("capsule_stale") {
+        let reason = if given_up {
+            ThreadStateReason::Error
+        } else if woken_for.as_deref() == Some("capsule_stale") {
             ThreadStateReason::CapsuleStale
         } else {
             ThreadStateReason::Idle
@@ -1062,19 +1463,22 @@ impl Store {
 
     /// The reaper's first query: whether any step of the tick has
     /// anything to do, whether any thread is awake or in a transition, and
-    /// when the next `warm` thread ages.
+    /// when the next `warm` thread ages. A queued thread is always due, so
+    /// the in-process timer keeps running while anything waits.
     pub async fn due_threads(&self) -> StoreResult<DueThreads> {
         let sql = format!(
             "SELECT count(*) FILTER (WHERE
                       t.state IN ('waking', 'active', 'pausing', 'archiving', 'deleting')
                    OR (t.state IN ('warm', 'cold') AND t.last_input_seq > t.delivered_input_seq)
                    OR ({FAILED_WAKES})
-                   OR (t.state = 'warm' AND {WARM_DUE} AND {WARM_DUE_AT} < now())),
+                   OR (t.state = 'warm' AND {WARM_DUE} AND {WARM_DUE_AT} < now())
+                   OR t.waiting_for_slot_at IS NOT NULL),
                     count(*) FILTER (WHERE
                       t.state IN ('waking', 'active', 'pausing', 'archiving', 'deleting')),
                     min({WARM_DUE_AT}) FILTER (WHERE t.state = 'warm' AND {WARM_DUE})
              FROM threads t
-             WHERE t.state <> 'cold' OR t.last_input_seq > t.delivered_input_seq"
+             WHERE t.state <> 'cold' OR t.last_input_seq > t.delivered_input_seq
+                OR t.waiting_for_slot_at IS NOT NULL"
         );
         let (due, busy, next_at): (i64, i64, Option<DateTime<Utc>>) =
             sqlx::query_as(sqlx::AssertSqlSafe(sql))
@@ -1083,18 +1487,96 @@ impl Store {
         Ok(DueThreads { due, busy, next_at })
     }
 
-    /// `active` threads the reaper starts pausing: idle past the user's
-    /// `idle_to_warm_secs` with no open turn, or woken for `capsule_stale`.
-    pub async fn threads_to_pause(&self) -> StoreResult<Vec<ThreadRow>> {
-        let sql = format!(
-            "SELECT {THREAD_COLS} FROM threads t
-             WHERE {PAUSE_DUE}
-               AND (t.woken_for = 'capsule_stale'
-                    OR GREATEST(t.last_used_at, t.state_since) < now() - make_interval(secs => {IDLE_SECS}))"
-        );
+    /// `active` threads the reaper starts pausing ([`pause_due`]).
+    pub async fn threads_to_pause(&self, rule: &PauseRule) -> StoreResult<Vec<ThreadRow>> {
+        let due = pause_due(rule);
+        let sql = format!("SELECT {THREAD_COLS} FROM threads t WHERE {due}");
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .fetch_all(&self.pool)
             .await?)
+    }
+
+    /// `active` threads whose daemon has left an input untaken: no turn
+    /// serving inputs is open, an input waits above the daemon's mark, and
+    /// nothing has moved the idle clock for `limit` (an input, or the end of
+    /// a turn that served one). Whether the daemon is connected is the
+    /// caller's to check.
+    pub async fn unanswered_inputs(&self, limit: Duration) -> StoreResult<Vec<ThreadRow>> {
+        let sql = format!(
+            "SELECT {THREAD_COLS} FROM threads t
+             WHERE {UNANSWERED}"
+        );
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(secs(limit))
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    /// Give up on the inputs the daemon of `generation` has left untaken
+    /// for `limit` (see [`Store::unanswered_inputs`]): the inputs it owes a
+    /// turn get an outcome (`input.cancelled`, reason `no_events`, written
+    /// by the control plane), the mark passes them so they wake nothing, a
+    /// turn open that serves no input is closed, and a `notice` says so.
+    /// The caller then stops the thread (pause, then `failed`). Returns what
+    /// was committed and the newest input's `seq`; `None` when the thread no
+    /// longer qualifies.
+    pub async fn give_up_inputs(
+        &self,
+        thread_id: Uuid,
+        generation: i64,
+        limit: Duration,
+    ) -> StoreResult<Option<(Committed, i64)>> {
+        let mut tx = self.pool.begin().await?;
+        let sql = format!(
+            "SELECT t.open_turn_id, t.delivered_input_seq, t.last_input_seq FROM threads t
+             WHERE t.id = $2 AND t.generation = $3 AND {UNANSWERED}
+             FOR UPDATE OF t"
+        );
+        let row: Option<(Option<Uuid>, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(secs(limit))
+            .bind(thread_id)
+            .bind(generation)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some((open, mark, last)) = row else {
+            return Ok(None);
+        };
+        let mut committed = Committed::none();
+        if let Some(turn) = open {
+            let error = ErrorInfo::new(
+                ErrorCode::Unavailable,
+                "The sandbox did not take the thread's messages.",
+            );
+            close_turn_in(&mut tx, thread_id, turn, error, false, &mut committed).await?;
+        }
+        let owed = super::events::owed_inputs(&mut tx, thread_id, None, mark).await?;
+        if !owed.is_empty() {
+            let cancelled = NewEvent::control(
+                None,
+                &EventData::InputCancelled(InputCancelled {
+                    input_seqs: owed,
+                    reason: CancelReason::NoEvents,
+                }),
+            )?;
+            append_into(&mut tx, thread_id, &cancelled, &mut committed).await?;
+        }
+        let notice = NewEvent::control(
+            None,
+            &EventData::Notice(Notice {
+                level: NoticeLevel::Error,
+                code: ErrorCode::Unavailable,
+                message: "The sandbox did not take the thread's messages, so they were cancelled and the \
+                          thread was stopped. A new message starts it again."
+                    .to_owned(),
+            }),
+        )?;
+        append_into(&mut tx, thread_id, &notice, &mut committed).await?;
+        sqlx::query("UPDATE threads SET delivered_input_seq = last_input_seq WHERE id = $1")
+            .bind(thread_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some((committed, last)))
     }
 
     /// `warm` threads older than the user's `warm_to_cold_secs` (and, when
@@ -1148,59 +1630,10 @@ impl Store {
         error: ErrorInfo,
     ) -> StoreResult<Option<Committed>> {
         let mut tx = self.pool.begin().await?;
-        let row: Option<(Option<Uuid>, Option<DateTime<Utc>>)> =
-            sqlx::query_as("SELECT open_turn_id, turn_started_at FROM threads WHERE id = $1 FOR UPDATE")
-                .bind(thread_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some((Some(open), started)) = row else {
-            return Ok(None);
-        };
-        if open != turn_id {
+        let mut committed = Committed::none();
+        if !close_turn_in(&mut tx, thread_id, turn_id, error, true, &mut committed).await? {
             return Ok(None);
         }
-        let totals: LedgerTotals = sqlx::query_as(
-            "SELECT COALESCE(sum(input_tokens), 0)::bigint AS input_tokens,
-                    COALESCE(sum(output_tokens), 0)::bigint AS output_tokens,
-                    COALESCE(sum(cache_read_tokens), 0)::bigint AS cache_read_tokens,
-                    COALESCE(sum(cache_write_tokens), 0)::bigint AS cache_write_tokens,
-                    count(*)::bigint AS model_calls,
-                    COALESCE(sum(cost_usd_micros), 0)::bigint AS cost_usd_micros
-             FROM usage_ledger WHERE thread_id = $1 AND turn_id = $2 AND kind = 'model'",
-        )
-        .bind(thread_id)
-        .bind(turn_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        let duration_ms = started
-            .map(|s| u64::try_from((Utc::now() - s).num_milliseconds()).unwrap_or(0))
-            .unwrap_or(0);
-        let mut committed = Committed::none();
-        let completed = NewEvent::control(
-            Some(turn_id),
-            &EventData::TurnCompleted(TurnCompleted {
-                status: TurnStatus::Failed,
-                error: Some(error),
-                aborted_by: None,
-                usage: Some(totals.to_turn_usage()),
-                harness_usage: None,
-                duration_ms,
-            }),
-        )?;
-        append_into(&mut tx, thread_id, &completed, &mut committed).await?;
-        cancel_turn(
-            &mut tx,
-            thread_id,
-            turn_id,
-            &ResolvedBy::TurnClosed,
-            &mut committed,
-        )
-        .await?;
-        sqlx::query("UPDATE threads SET recovery_turn_id = $2 WHERE id = $1")
-            .bind(thread_id)
-            .bind(turn_id)
-            .execute(&mut *tx)
-            .await?;
         tx.commit().await?;
         Ok(Some(committed))
     }
@@ -1316,17 +1749,53 @@ impl Store {
     /// waiting, and `failed` threads with an input newer than the failure
     /// (a new message retries; the inputs that were waiting when the thread
     /// failed do not by themselves, or a thread that cannot start would
-    /// loop). Longest waiting for a slot first.
+    /// loop). Not queued ones: [`Store::waiting_to_start`] has those, in
+    /// order.
     pub async fn threads_to_wake(&self) -> StoreResult<Vec<ThreadRow>> {
         let sql = format!(
             "SELECT {THREAD_COLS} FROM threads t
-             WHERE (t.state IN ('cold', 'warm') AND t.last_input_seq > t.delivered_input_seq)
-                OR ({FAILED_WAKES})
-             ORDER BY t.waiting_for_slot_at NULLS LAST, t.state_since"
+             WHERE t.waiting_for_slot_at IS NULL
+               AND ((t.state IN ('cold', 'warm') AND t.last_input_seq > t.delivered_input_seq)
+                    OR ({FAILED_WAKES}))
+             ORDER BY t.state_since"
         );
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .fetch_all(&self.pool)
             .await?)
+    }
+
+    /// The queue of `user` (of every user when `None`), in the order the
+    /// threads start: those waiting for a user's input before those woken
+    /// for `capsule_stale`, each oldest `waiting_for_slot_at` first. With
+    /// `fair` (the waking deadline, under the service-wide cap), the threads
+    /// of the user holding the fewest slots come first, and that order
+    /// breaks ties. Only threads that may start now; whether a slot is free
+    /// is the gate's business.
+    pub async fn waiting_to_start(
+        &self,
+        user: Option<Uuid>,
+        fair: Option<Duration>,
+    ) -> StoreResult<Vec<Waiter>> {
+        // A bare `0` would name a column of the select list.
+        let held = fair.map_or_else(|| "(0)::bigint".to_owned(), |wd| held_by("w.user_id", "NULL", wd));
+        let sql = format!(
+            "SELECT w.id, w.user_id, {FOR_INPUT}, w.capsule_stale FROM threads w
+             WHERE {STARTABLE} AND ($1::uuid IS NULL OR w.user_id = $1)
+             ORDER BY {held}, {FOR_INPUT} DESC, w.waiting_for_slot_at, w.id"
+        );
+        let rows: Vec<(Uuid, Uuid, bool, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(user)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(thread_id, user_id, for_input, capsule_stale)| Waiter {
+                thread_id,
+                user_id,
+                for_input,
+                capsule_stale,
+            })
+            .collect())
     }
 
     /// `active` threads whose current sandbox has not been seen for
@@ -1361,4 +1830,66 @@ impl Store {
             .rows_affected();
         Ok(requests + artifacts)
     }
+}
+
+/// Close the open turn `turn_id` in `conn`: `turn.completed` with `status:
+/// failed`, its usage from the ledger, then its open approvals resolved
+/// `cancelled` by `turn_closed`. `recovery`: the turn is owed a recovery
+/// trigger. `false` when `turn_id` is not the open turn.
+async fn close_turn_in(
+    conn: &mut PgConnection,
+    thread_id: Uuid,
+    turn_id: Uuid,
+    error: ErrorInfo,
+    recovery: bool,
+    committed: &mut Committed,
+) -> StoreResult<bool> {
+    let row: Option<(Option<Uuid>, Option<DateTime<Utc>>)> =
+        sqlx::query_as("SELECT open_turn_id, turn_started_at FROM threads WHERE id = $1 FOR UPDATE")
+            .bind(thread_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((Some(open), started)) = row else {
+        return Ok(false);
+    };
+    if open != turn_id {
+        return Ok(false);
+    }
+    let totals: LedgerTotals = sqlx::query_as(
+        "SELECT COALESCE(sum(input_tokens), 0)::bigint AS input_tokens,
+                COALESCE(sum(output_tokens), 0)::bigint AS output_tokens,
+                COALESCE(sum(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+                COALESCE(sum(cache_write_tokens), 0)::bigint AS cache_write_tokens,
+                count(*)::bigint AS model_calls,
+                COALESCE(sum(cost_usd_micros), 0)::bigint AS cost_usd_micros
+         FROM usage_ledger WHERE thread_id = $1 AND turn_id = $2 AND kind = 'model'",
+    )
+    .bind(thread_id)
+    .bind(turn_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let duration_ms = started
+        .map(|s| u64::try_from((Utc::now() - s).num_milliseconds()).unwrap_or(0))
+        .unwrap_or(0);
+    let completed = NewEvent::control(
+        Some(turn_id),
+        &EventData::TurnCompleted(TurnCompleted {
+            status: TurnStatus::Failed,
+            error: Some(error),
+            aborted_by: None,
+            usage: Some(totals.to_turn_usage()),
+            harness_usage: None,
+            duration_ms,
+        }),
+    )?;
+    append_into(conn, thread_id, &completed, committed).await?;
+    cancel_turn(conn, thread_id, turn_id, &ResolvedBy::TurnClosed, committed).await?;
+    if recovery {
+        sqlx::query("UPDATE threads SET recovery_turn_id = $2 WHERE id = $1")
+            .bind(thread_id)
+            .bind(turn_id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(true)
 }

@@ -1,7 +1,8 @@
 //! The HTTP API (client-protocol.md, HTTP API) and the reaper's cron
-//! endpoints (data-model.md, The reaper). Routes of later phases answer 404
-//! `not_found` until they are written: artifacts, files, diff, desktop,
-//! account usage, devices, secrets, GitHub.
+//! endpoints (data-model.md, The reaper). The usage routes are in
+//! `metering` and the device routes in `push`. Routes of later phases
+//! answer 404 `not_found` until they are written: artifacts, files, diff,
+//! desktop, secrets, GitHub.
 
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{FromRequest, FromRequestParts, Request, State};
@@ -111,12 +112,13 @@ pub fn router() -> Router<Core> {
         .route("/v1/threads/{id}/messages", post(send_message))
         .route("/v1/threads/{id}/abort", post(abort))
         .route("/v1/threads/{id}/approvals/{approval_id}", post(decide))
-        .route("/v1/threads/{id}/usage", get(usage))
         .route("/v1/me", get(me))
         .route("/v1/me/settings", axum::routing::patch(patch_settings))
         .route("/v1/models", get(models))
         .route("/internal/cron/tick", post(cron_tick))
         .route("/internal/cron/sweep", post(cron_sweep))
+        .merge(crate::metering::routes())
+        .merge(crate::push::routes())
 }
 
 /// 404 `not_found` for any route not served, and for a method a route does
@@ -273,7 +275,7 @@ async fn list_threads(
 }
 
 /// The user's thread, hiding one being deleted.
-async fn visible_thread(core: &Core, user: Uuid, id: Uuid) -> ApiResult<ThreadRow> {
+pub(crate) async fn visible_thread(core: &Core, user: Uuid, id: Uuid) -> ApiResult<ThreadRow> {
     core.store
         .user_thread(user, id)
         .await?
@@ -470,14 +472,6 @@ async fn decide(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn usage(
-    State(core): State<Core>,
-    User(user): User,
-    P(id): P<Uuid>,
-) -> ApiResult<Json<nanode_proto::common::Usage>> {
-    Ok(Json(visible_thread(&core, user, id).await?.usage()))
-}
-
 fn limits(core: &Core) -> Limits {
     Limits {
         max_active_threads: core.config.max_active_threads_limit,
@@ -538,6 +532,10 @@ async fn patch_settings(
     // A user who never chose a model keeps following the server default.
     let model = patch.default_model.as_deref().or(row.default_model.as_deref());
     let row = core.store.put_settings(user, &settings, model).await?;
+    if patch.max_active_threads.is_some() {
+        // A raised cap starts queued threads at once.
+        core.slot_freed(user);
+    }
     Ok(Json(row.to_api(&core.config.anthropic.default_model)))
 }
 

@@ -120,6 +120,10 @@ None hides a test that fails today.
    the `ready` race above (it showed in this same test before its fix), a
    leftover from the build that ran just before, or something not yet
    found. Every later run keeps its output.
+   **Explained in phase 4:** it failed once more with its output kept. The
+   test walked a running machine's files while the daemon wrote a capsule,
+   and a temporary file vanished under it. The test was at fault and is
+   fixed ([phase 4 report](phase-4.md)).
 2. The local provider pauses a sandbox by stopping its process group. Pi
    starts its own group, so Pi itself is not stopped. A real provider
    pauses the whole VM.

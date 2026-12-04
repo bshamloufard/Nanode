@@ -36,7 +36,7 @@ append) and so locked the user's row.
 | Table | One row per | Key columns |
 |---|---|---|
 | `user_settings` | user | `user_id`, `idle_to_warm_secs` (600), `warm_to_cold_secs` (259200), `max_active_threads` (5), `max_turn_secs` (7200), `thread_budget_usd_micros` (0), `monthly_budget_usd_micros` (0), `default_model`, `notify` |
-| `threads` | thread | `id` (chosen by the client), `user_id`, `title`, `repo` (json), `model`, `state`, `state_since`, `state_deadline`, `rev`, `generation`, `waiting_for_slot_at`, `capsule_stale`, `capsule_failures`, `capsule_retry_at`, `capsule_incomplete_n`, `resume_failures`, `resume_retry_at`, `last_seq`, `last_read_seq`, `delivered_input_seq`, `last_activity_at`, `last_used_at`, `open_turn_id`, `turn_started_at`, `last_daemon_output_at`, `pending_abort`, `daemon_boot_id`, `acked_event_n`, `sandbox_id`, `capsule_n`, `archived_at`, `created_at`, usage totals (the `Usage` fields of client-protocol.md) |
+| `threads` | thread | `id` (chosen by the client), `user_id`, `title`, `repo` (json), `model`, `state`, `state_since`, `state_deadline`, `rev`, `generation`, `waiting_for_slot_at`, `capsule_stale`, `capsule_failures`, `capsule_retry_at`, `capsule_incomplete_n`, `resume_failures`, `resume_retry_at`, `capacity_failures`, `capacity_retry_at`, `capacity_since`, `busy_noticed`, `budget_notice`, `budget_notice_month`, `last_seq`, `last_read_seq`, `delivered_input_seq`, `last_activity_at`, `last_used_at`, `open_turn_id`, `open_turn_for_input`, `turn_started_at`, `last_daemon_output_at`, `pending_abort`, `daemon_boot_id`, `acked_event_n`, `sandbox_id`, `capsule_n`, `archived_at`, `created_at`, usage totals (the `Usage` fields of client-protocol.md) |
 | `events` | durable event | `(thread_id, seq)` primary key, `user_id`, `ts`, `type`, `turn_id`, `data` (json), `boot_id`, `boot_n`; unique `(thread_id, boot_id, boot_n)` when `boot_id` is set |
 | `client_messages` | accepted client message | `(user_id, client_msg_id)` primary key, `thread_id`, `seq`. Makes resends idempotent. |
 | `daemon_requests` | daemon request answered | `(thread_id, key)` primary key, `method`, `result` (json), `created_at`. Makes daemon requests idempotent; rows older than 24 hours are deleted by the sweep. |
@@ -46,7 +46,7 @@ append) and so locked the user's row.
 | `capsule_blobs` | stored capsule blob | `(thread_id, sha256)` primary key, `bytes` (as storage reports it; empty until the first commit that uses it), `claimed_bytes` (the size `capsule.begin` was told, while `bytes` is empty), `created_at`, `verified_at`, `unreferenced_since` |
 | `artifacts` | artifact | `id`, `thread_id`, `user_id`, `kind`, `title`, `mime`, `bytes`, `storage_key`, `url`, `seq`, `expires_at` |
 | `approvals` | approval request | `id`, `thread_id`, `user_id`, `turn_id`, `item_id`, `kind`, `summary`, `details`, `decision` (empty while pending), `resolved_by`, `requested_seq`, `expires_at`, `resolved_at`, `used_at` (when an approved `push_default_branch` authorised its one push) |
-| `usage_ledger` | metered amount | `id`, `user_id` (cleared when the user is deleted), `thread_id` (cleared when the thread is deleted), `turn_id`, `kind` (`model`, `sandbox`, `storage`), quantity fields, `cost_usd_micros`, `ts`, `meta` |
+| `usage_ledger` | metered amount | `id`, `user_id` (cleared when the user is deleted), `thread_id` (cleared when the thread is deleted), `turn_id`, `kind` (`model`, `sandbox`, `storage`), quantity fields, `cost_usd_micros`, `ts` (for a sandbox row, the start of its span), `sandbox_id`, `span_from`, `span_bytes`, `estimated` (a model call cut short, charged by estimate), `meta` |
 | `devices` | client device | `(user_id, device_id)` primary key, `apns_token` (unique across all rows, empty when none), `environment`, `bundle_id`, `updated_at`, `disabled_at` |
 | `user_secrets` | user secret | `(user_id, name)`, `ciphertext`, `nonce`, `key_version` |
 | `github_installations` | GitHub App installation linked to a user | `installation_id`, `user_id`, `account_login`. A thread may use a repository only when the installation GitHub reports for it has a row here for the thread's user; that the App is installed on the repository is not enough. Rows are written by the linking flow (phase 6), which proves the user controls the installation. |
@@ -59,9 +59,12 @@ Notes on `threads`:
   `Thread`, in the same statement.
 - `last_activity_at` moves only when an input is appended or the daemon
   appends an event. `last_used_at` is the idle clock: it moves when an input
-  is appended, when a turn ends (`turn.completed`), on terminal traffic (at
-  most once a minute) and on live-view requests. Other daemon events and
-  daemon reports (`status`, deltas) do not move it.
+  is appended, when a turn that served an input ends (`turn.completed`), on
+  terminal traffic (at most once a minute) and on live-view requests. Other
+  daemon events and daemon reports (`status`, deltas) do not move it.
+- `open_turn_for_input` is set while the open turn serves an input: its
+  `turn.started` named an input still owed a turn, or it took one in
+  (`input.consumed`). Only such a turn moves the idle clock when it ends.
 - `open_turn_id` and `turn_started_at` are set by `turn.started` and
   cleared by `turn.completed`. `last_daemon_output_at` moves on every event
   or delta the daemon sends for the open turn, and on a `status` whose
@@ -77,7 +80,8 @@ Notes on `threads`:
   highest `n` taken from it.
 - `delivered_input_seq` mirrors the daemon's input mark (from `status`,
   `restore.done` and each committed manifest). It is used only to decide
-  whether the thread has inputs waiting.
+  whether the thread has inputs waiting. A daemon's report never moves it
+  backwards, nor past the newest input.
 - `capsule_stale` is set when a pause went ahead without a fresh capsule,
   or the latest capsule did not verify, and cleared by the next committed
   capsule. A `skipped` answer to `capsule.write` clears nothing.
@@ -91,6 +95,10 @@ Notes on `threads`:
   holds unsaved work, and `resume_retry_at` is when the next may start
   (Rules, Waking prefers the cheapest path). Both are cleared when the
   thread is next `active`.
+- `capacity_since` is when the current run of `Capacity` answers began,
+  `capacity_failures` how many there were, and `capacity_retry_at` when the
+  next try may start (Thread lifecycle). All three are cleared when the
+  thread is next `active`, `failed` or `deleting`.
 
 Notes on `capsule_blobs`: `capsule.begin` answers from this table, inserting
 a row, with `unreferenced_since` set to now, for each named blob that has
@@ -156,9 +164,49 @@ event. A thread **has pending inputs** when an input event has a `seq` above
 | `failed` | none (or a kept paused VM) | A transition failed more times than allowed. Every sandbox of the thread was destroyed on entry, except a paused VM kept because it holds unsaved work (Rules). A new message retries from `cold`, or resumes the kept VM. |
 | `deleting` | being destroyed | The thread is being removed (below). |
 
-`waiting_for_slot_at` is set instead of entering `waking` when the user is
-at `max_active_threads` (counting `waking`, `active` and `pausing`). When a
-slot frees, the thread that has waited longest wakes.
+A thread **holds a slot** while it is `waking`, `active` or `pausing`, or
+while it has a sandbox row that is neither paused nor destroyed and either
+names a machine (`provider_ref` set) or was written less than the `waking`
+deadline ago (its create may still be making one). So a `failed`,
+`deleting`, `archiving` or `warm` thread whose machine still runs, is
+still being destroyed, or could not be destroyed keeps its slot until the
+machine is paused or gone; a destroy that never succeeds keeps it until
+the sweep destroys the machine. Both caps count slots this one way. A
+`failed` thread's kept paused machine holds no slot.
+
+`waiting_for_slot_at` is set instead of entering `waking` when the thread
+cannot have a machine yet. That is when the user holds
+`max_active_threads` slots, when the whole service holds
+`NANODE_MAX_SANDBOXES`, when the provider answered that it has no room, or
+when a thread that has waited longer is ahead. A wake that makes a new
+machine (from `cold`, or `failed` by way of `cold`) counts any machine the
+thread still has besides it; a wake that reuses the thread's machine does
+not count it twice. A re-drive (a lost daemon, a missed deadline) that
+makes a new machine while the old one could not be destroyed keeps its one
+slot: a known overshoot of one machine until the old one is gone. The
+queue starts by itself: as soon as a slot frees, the first waiting thread
+wakes, with no request from a client. The order is threads with an input
+waiting first, then threads woken only to save their work
+(`capsule_stale`); within each, the one that has waited longest. Under the
+service-wide limit, another user's thread is only ahead if that user has
+room for it, and the next thread started belongs to the waiting user who
+holds the fewest slots, the order above breaking ties. Requests to start
+the queue are coalesced: at most one runs and one waits per user, or one
+for everyone under the service-wide limit.
+
+When the provider has no room (`Capacity`), the thread waits with one
+`notice` (`provider_busy`) per wait and is tried again after
+`capacity_backoff` (15 seconds), doubling with each answer up to
+`capacity_backoff_max` (5 minutes). The run of such answers is timed from
+its first (`capacity_since`) and ends when the thread is next `active`;
+other failed attempts in between neither end it nor count toward it. A
+wake with a user's input waiting fails once the run has lasted
+`capacity_wait` (one hour); the user's next message tries again, as for
+any `failed` thread. A wake with no input waiting (one the reaper started,
+such as a repair for `capsule_stale`) never fails this way. Nothing is
+destroyed on `Capacity`: a thread that was being resumed goes back to
+`warm` (or into `failed`) and keeps its paused machine. The `notice` says
+whether the provider or the service's own limit made the thread wait.
 
 ### Rules
 
@@ -168,9 +216,15 @@ slot frees, the thread that has waited longest wakes.
   and decides again. No in-memory state is trusted across an `await`.
 - **The cap is enforced under a per-user lock.** Every move into `waking`
   first takes a transaction-scoped advisory lock on the user, counts the
-  user's `waking`, `active` and `pausing` threads, and either moves the
-  thread or sets `waiting_for_slot_at`. Simultaneous wakes cannot exceed
-  the cap.
+  slots the user holds (Thread lifecycle), and either moves the thread or
+  sets `waiting_for_slot_at`. Simultaneous wakes cannot exceed the cap.
+  When `NANODE_MAX_SANDBOXES` is set, a second lock, one for the whole
+  service, is taken after the user's and the same count is made across all
+  users. Slots are counted nowhere else. A `failed` thread's kept paused
+  machine holds no slot; resuming it takes one. Every step that gives a
+  slot back (a pause, a move out of `waking`, `active` or `pausing`, and a
+  destroy of a machine whose thread is in none of them, the sweep's
+  included) starts the queue afterwards.
 - **Sandbox rows are written before the provider is called.** Creating a
   sandbox bumps `threads.generation`, writes a `sandboxes` row with that
   generation and `key` `nanode-{thread_id}-{generation}`, and only then
@@ -192,13 +246,16 @@ slot frees, the thread that has waited longest wakes.
   `capsule_stale` set has to be restored, the work since its last capsule
   is lost, and the control plane posts a `notice` (`restored_older_capsule`).
   A paused VM that holds the only copy of work is never destroyed because a
-  resume failed: when `resume` fails with anything but `NotFound` and
-  `capsule_stale` is set, the VM is kept, the thread goes back to `warm` on
+  resume failed. A VM **holds unsaved work** when `capsule_stale` is set or
+  its latest capsule was found incomplete (`capsule_incomplete_n` equals
+  `capsule_n`); every choice between keeping and destroying a VM after a
+  failure uses this one test. When `resume` fails with anything but
+  `NotFound` and the VM holds unsaved work, it is kept, the thread goes back to `warm` on
   the same generation, and the resume is tried again after one minute,
   doubling each time (`resume_retry_at`; nothing wakes it sooner). After
   the allowed attempts (three) the thread is `failed` with the VM kept, and
-  a `notice` (`unavailable`) says so. A thread whose capsule is not stale
-  is restored from its capsule as above.
+  a `notice` (`unavailable`) says so. A thread whose VM holds no unsaved
+  work is restored from its capsule as above.
 - **Pausing never waits on a failed capsule.** `pausing` asks the daemon for
   a capsule (`capsule.write`, reason `pause`, or `repair` when
   `capsule_stale` is set). If that fails or times out, the thread pauses
@@ -231,10 +288,13 @@ slot frees, the thread that has waited longest wakes.
   again), and that one is then verified as usual. Deleting the thread is
   not affected.
 - **Entering `failed` destroys every sandbox the thread has.** Work since the
-  last committed capsule is then lost. The one exception is a paused VM
-  kept because its resumes failed while `capsule_stale` was set (above):
-  the generation is not bumped, the sweep leaves that VM alone, and the
-  next wake of the `failed` thread resumes it.
+  last committed capsule is then lost. The exception is a paused VM kept
+  because it holds unsaved work: after its resumes failed (above), after
+  `Capacity` answers outlasted `capacity_wait` on a resume (Thread
+  lifecycle), or when the reaper stopped a thread whose daemon left its
+  inputs untaken (The reaper, step 3b). The generation is not bumped, the
+  sweep leaves that VM alone, and the next wake of the `failed` thread
+  resumes it.
 - **No stranded messages.** After any move into `warm`, `cold` or `failed`,
   the writer checks again for pending inputs and, if there are any, wakes the
   thread (from `failed` by way of `cold`). The reaper's first step catches
@@ -247,9 +307,12 @@ slot frees, the thread that has waited longest wakes.
   cannot be read to verify the capsule the thread goes back to `warm`,
   nothing destroyed, and is archived on a later try.
 - **Activity resets the idle clock** (`last_used_at`): a user input, the
-  end of a turn, terminal traffic, or a live-view request. A turn in
-  progress blocks pausing entirely; with no turn open, nothing the daemon
-  reports keeps the thread awake.
+  end of a turn that served an input, terminal traffic, or a live-view
+  request. A turn in progress blocks pausing entirely; with no turn open,
+  nothing the daemon reports keeps the thread awake. A daemon cannot hold
+  its machine by itself: it may open a turn only for an input still owed
+  one (daemon-protocol.md, Inputs and turns), and an input it never takes
+  is given up on (The reaper, step 3b).
 - **Daemon tokens are accepted only while** the thread is `waking`,
   `active` or `pausing` (daemon-protocol.md, Tokens). A revoked session
   token presented again bumps `generation` and re-drives the thread.
@@ -274,28 +337,46 @@ order, each step idempotent:
 shared secret, and by an in-process timer while the service is up. It is
 safe to run concurrently and does, in order:
 
-1. `warm`, `cold` and `failed` threads with pending inputs: wake.
+1. `warm`, `cold` and `failed` threads with pending inputs that are not
+   already waiting for a slot: wake.
 2. Open turns past `max_turn_secs`, or with nothing from the daemon for 15
    minutes (`last_daemon_output_at`): send `abort` (or keep it in
    `pending_abort`). A turn still open 60 seconds after such an abort: treat
    the daemon as lost (daemon-protocol.md, Turn limits).
 3. `active` threads whose daemon has not been seen for 120 seconds
    (`sandboxes.last_seen_at`, no socket connected): declare the daemon lost.
-
+   3b. `active` threads whose connected daemon has left an input untaken
+   for `unanswered_input_limit` (10 minutes: no turn serving an input is
+   open, an input waits above `delivered_input_seq`, and the idle clock has
+   not moved). The inputs it owes a turn get an outcome (`input.cancelled`,
+   reason `no_events`, written by the control plane), the mark passes them,
+   a turn open that serves no input is closed, a `notice` (`unavailable`)
+   says so, and the daemon is sent an `abort`. The thread then pauses as
+   usual (a capsule asked for first) and moves to `failed`: its paused
+   machine is kept when it holds unsaved work, and destroyed otherwise. The
+   user's next message starts it again.
 4. `active` threads idle past the user's `idle_to_warm_secs` with no open
    turn, and `active` threads woken for `capsule_stale`: start pausing. An
    input appended to a thread clears its mark of being woken for
-   `capsule_stale`, so it then pauses only once idle.
+   `capsule_stale`, so it then pauses only once idle. Under
+   `NANODE_MAX_SANDBOXES`, while another user waits for a slot they have
+   room for, a user holding more than their share (the limit divided by the
+   users holding or waiting for a slot, at least 1) has threads idle for
+   `fair_share_grace` (60 seconds), with no open turn and nothing waiting,
+   paused now: the longest idle first, only as many as they hold above
+   their share. An open turn is never interrupted for this.
 5. `warm` threads older than `warm_to_cold_secs`: start archiving, or wake
    them if `capsule_stale` is set and `capsule_retry_at` has passed. A
-   thread whose latest capsule was found incomplete is left alone.
+   thread whose latest capsule was found incomplete is left alone, and so
+   is one waiting for a slot.
 6. Transitional threads past `state_deadline`: re-drive.
 7. `deleting` threads: carry the deletion on.
-8. Threads waiting for a slot, when the user has a free slot: wake, longest
-   waiting first.
+8. Threads waiting for a slot: start those that may start now, in the
+   order given under "Thread lifecycle". This catches any start that was
+   missed when a slot freed.
 
-Steps 2 and 3 count silence and absence from no earlier than the start of
-the control-plane process, so that after a restart every daemon has the full
+Steps 2, 3 and 3b count silence and absence from no earlier than the start
+of the control-plane process, so that after a restart every daemon has the full
 interval to reconnect and no turn is aborted for the outage.
 
 `POST /internal/cron/sweep`, hourly, with the same secret:
@@ -314,6 +395,8 @@ interval to reconnect and no turn is aborted for the outage.
   forgets it once the delete succeeds.
 - Delete artifacts past `expires_at`, and `daemon_requests` rows older than
   24 hours.
+- When it destroyed a machine or cleared a row, start the queue: each may
+  have held a slot.
 
 ## Usage
 
@@ -326,6 +409,29 @@ Three meters write to `usage_ledger`, and each write also bumps the totals on
 | `sandbox` | A sandbox leaves a billed state, and every few minutes while it runs | seconds in each state, with the provider's per-state, per-resource rates for its size |
 | `storage` | A capsule or artifact is committed or deleted | bytes now stored for the thread |
 
+A `model` row holds the provider's own counts when the call ran to its
+final usage. A streamed call cut short before it (the client went, or the
+provider stalled past the idle timeout) closes the provider's connection
+and is charged an estimate, marked `estimated` on the row: output tokens
+are the larger of what the provider had reported and one per 3 bytes of
+content seen (text, thinking and tool input), at most the request's
+`max_tokens`; input tokens are the provider's from `message_start`, or one
+per 3 bytes of the request body if none came. A stream the provider ended
+with an `error` event is charged what it reported, not estimated. A
+non-streamed call whose client goes is read to its end, for the provider's
+usage, before its row is written. The provider's request id is kept in the
+row's `meta`, so an estimate can be checked against the provider's bill.
+
+A thread has at most `model_calls_per_thread` (4) model calls in flight,
+counted from the moment the proxy accepts the call until its row is
+written. One more is refused at once with 429, code `rate_limited`,
+`retry-after: 1` and error type `api_error`, which the harness retries.
+
+A `sandbox` row covers a span of whole seconds and is dated (`ts`) by the
+span's start. A span is cut where a calendar month (UTC) begins, so each
+row lies in one month. Spans end at the database's clock, never the
+control plane's.
+
 A turn's `usage` (events.md) is the sum of the `model` rows with its
 `turn_id`, taken after the control plane has waited up to 5 seconds for the
 thread's model calls still in flight.
@@ -335,3 +441,12 @@ against `thread_budget_usd_micros` and the user's month against
 `monthly_budget_usd_micros`, where 0 means no budget. Over budget, the proxy
 answers 402 with code `budget_exceeded`, the turn fails with that code, and
 the thread posts a `notice` (`budget_exceeded`).
+
+The check reads what the ledger holds when the call starts, so calls
+racing at the edge of a budget may all go through: spend can end past the
+budget by at most the cost of the calls in flight, which the cap above
+bounds. A thread posts the notice once per budget period: once per thread
+budget amount, and once per month and monthly amount, each remembered on
+its own (`threads.budget_notice` and `threads.budget_notice_month`), so
+moving between the two posts nothing new. A call refused for a budget
+whose notice is already posted writes nothing and takes no lock.

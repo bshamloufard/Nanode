@@ -544,6 +544,9 @@ impl Core {
             self.check_outbox();
             self.pump();
             self.maybe_status(false);
+            // Whatever the message changed, the forwarder ends up with the
+            // turn as it is now: no change of `turn_expected` is missed.
+            self.publish_turn();
         }
     }
 
@@ -1008,6 +1011,25 @@ impl Core {
         matches!(self.in_flight, Some((_, Cmd::Prompt(_))))
     }
 
+    /// Pi holds a prompt that will open a turn (it is unanswered, or was
+    /// answered `started`) and no turn is open yet.
+    fn turn_expected(&self) -> bool {
+        self.turn.is_none() && (self.prompt_in_flight() || !self.pending_starts.is_empty())
+    }
+
+    /// Tells the forwarder the open turn and whether one is about to open,
+    /// so it tags each model call with its turn (events.md, Usage).
+    fn publish_turn(&self) {
+        let turn_id = self.turn.as_ref().map(|t| t.id);
+        let expected = self.turn_expected();
+        self.target.send_if_modified(|t| {
+            let changed = t.turn_id != turn_id || t.turn_expected != expected;
+            t.turn_id = turn_id;
+            t.turn_expected = expected;
+            changed
+        });
+    }
+
     // ---- Pi ------------------------------------------------------------
 
     fn start_setup(&mut self) {
@@ -1183,6 +1205,16 @@ impl Core {
                 Cmd::Prompt(input)
             }
         };
+        if matches!(cmd, Cmd::Prompt(_)) && self.turn.is_none() {
+            // Before Pi can read the prompt: its first model call follows
+            // `agent_start` closely and may reach the forwarder before the
+            // core reads `agent_start`. The call then waits for the turn.
+            self.target.send_if_modified(|t| {
+                let changed = !t.turn_expected;
+                t.turn_expected = true;
+                changed
+            });
+        }
         if let Some(id) = self.write_cmd(&cmd) {
             self.in_flight = Some((id, cmd));
         }
@@ -1439,7 +1471,7 @@ impl Core {
             started_dropped: false,
         });
         self.items = Items::default();
-        self.target.send_modify(|t| t.turn_id = Some(id));
+        self.publish_turn();
         let tag = self.emit(
             Some(id),
             EventData::TurnStarted(TurnStarted {
@@ -1526,7 +1558,7 @@ impl Core {
         let Some(turn) = self.turn.take() else {
             return;
         };
-        self.target.send_modify(|t| t.turn_id = None);
+        self.publish_turn();
         let (status, error, aborted_by) = if aborted {
             (TurnStatus::Aborted, None, by)
         } else if let Some(message) = &turn.last_error {
@@ -1577,7 +1609,6 @@ impl Core {
         self.emit_outs(outs);
         let fate = self.started_fate();
         if let Some(turn) = self.turn.take() {
-            self.target.send_modify(|t| t.turn_id = None);
             let data = EventData::TurnCompleted(TurnCompleted {
                 status: TurnStatus::Failed,
                 error: Some(ErrorInfo::new(
@@ -1593,6 +1624,7 @@ impl Core {
         }
         self.run_abort = None;
         self.pending_starts.clear();
+        self.publish_turn();
         // Inputs Pi held and had not consumed go back, in order; those whose
         // fate `turn.started` recorded are settled.
         let mut recorded = Vec::new();

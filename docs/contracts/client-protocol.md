@@ -36,7 +36,9 @@ that belongs to another user is answered exactly as one that does not exist
 Each client install generates a `device_id` (a UUID) once and keeps it. The
 device names itself on the WebSocket and, if it can receive pushes,
 registers its APNs token under that id. The command-line client has a
-`device_id` too and never registers a token.
+`device_id` too and never registers a token. A user has at most 10 devices
+with a token, and a device registers with the bundle id of one of the apps
+the service sends pushes to (both in `PUT /v1/devices/{device_id}`).
 
 ## HTTP API
 
@@ -119,8 +121,16 @@ desktop stops or the thread leaves `active`.
   reorder the thread list.
 - `last_read_seq` is what the user has seen, set by `PUT …/read`. Unread
   means `last_seq > last_read_seq`.
-- `waiting_for_slot` is true when the thread should be awake but the user
-  is at `max_active_threads`; it wakes when a slot frees.
+- `waiting_for_slot` is true when the thread should be awake but has no
+  machine yet: the user is at `max_active_threads`, the service is at its
+  own limit, or the provider has no room. It wakes by itself when it can.
+  Its place in the queue is not promised. A message that has waited an
+  hour for a provider with no room fails the thread (`state: failed`); the
+  user's next message tries again.
+- A thread whose sandbox leaves a message untaken for 10 minutes has that
+  message (and any others it owes a turn) cancelled (`input.cancelled`,
+  reason `no_events`), gets a `notice` (`unavailable`), and is `failed`;
+  the user's next message starts it again.
 - `title` is always present (see `POST /v1/threads` for the server's choice
   when the client gives none).
 - `repo` is omitted for a thread without a repository. Its `base_branch` is
@@ -132,6 +142,14 @@ desktop stops or the thread leaves `active`.
 `sandbox_cost_usd_micros` meter compute; `stored_bytes` is what the thread
 holds in storage now.
 
+`GET /v1/usage` sums the ledger between `from` (inclusive) and `to`
+(exclusive); `from` after `to` is 400 `invalid_request`. `threads` lists
+the user's threads that still exist. What deleted threads spent is in
+`total` and nowhere else, so `total` can be more than the sum of
+`threads`. `stored_bytes` is always the amount stored now, whatever the
+period. The cost of storage has no field of its own: it counts toward the
+monthly budget only.
+
 ### Account
 
 | Method and path | Body or query | Returns | Repeat |
@@ -140,7 +158,7 @@ holds in storage now.
 | `PATCH /v1/me/settings` | any of the settings below; `notify` may hold only some of its flags | `settings` | Sets values; repeating has no further effect |
 | `GET /v1/usage` | query `from?`, `to?` (RFC 3339 timestamps) | `{total: Usage, threads: [{thread_id, title, usage}]}` | Safe |
 | `GET /v1/models` | | `{models: [{id, name}]}`: the models a thread may use | Safe |
-| `PUT /v1/devices/{device_id}` | `apns_token`, `environment` (`sandbox`, `production`), `bundle_id` | 204. Registers the device for push. An APNs token belongs to one device of one user at a time: registering it removes it from any other device row, of any user. | Upsert; repeating has no further effect |
+| `PUT /v1/devices/{device_id}` | `apns_token` (hex), `environment` (`sandbox`, `production`; anything else is 400 `invalid_request`), `bundle_id` (one of the apps the service is configured to push to; any other is 400 `invalid_request`. When the service sends no pushes, any bundle id is stored) | 204. A `device_id` that is not a UUID is 400 `invalid_request`. Registers the device for push. An APNs token belongs to one device of one user at a time: registering it removes it from any other device row, of any user. A user has at most 10 devices with a token: registering an eleventh is 400 `invalid_request`, while registering a `device_id` the user already has is always allowed. | Upsert; repeating has no further effect |
 | `DELETE /v1/devices/{device_id}` | | 204 | 204 whether or not the device exists |
 | `GET /v1/secrets` | | `{secrets: [{name, updated_at}]}`; values are never returned | Safe |
 | `PUT /v1/secrets/{name}` | `value` (at most 64 KiB) | 204. `name` matches `[A-Z_][A-Z0-9_]{0,63}`. | Upsert |
@@ -334,7 +352,21 @@ its own socket is open, its last `presence` is `foreground`, and its
 `thread_id`, `seq` and a `kind` (`turn_done`, `needs_input`, `artifact`) as
 top-level keys beside `aps`, so the app can open the thread and resume from
 its own last `seq`. A token APNs
-reports as unregistered is removed from its device.
+reports as unregistered, invalid, or not for the app's bundle id is removed
+from its device, unless the device registered again after that push was
+sent.
+
+A turn the user aborted sends no push; every other end of a turn does. Each
+event that qualifies is its own push, but a push still waiting to be sent is
+replaced by a newer one about the same thread and `kind`. A user's pushes
+are sent one at a time, in the order their events were committed, and at
+about one a second after a burst of five; at most 32 wait per user, and
+beyond that the user's oldest waiting push is dropped. Waiting pushes are
+held in memory only and are lost if the service restarts. The alert text
+is fixed per `kind` and never holds a thread's title, a message, a file
+name or a repository name: what a thread is about stays off the lock screen
+and out of Apple's hands. Pushes of one thread and `kind` replace each other on the device
+(`apns-collapse-id`) and group by thread (`aps.thread-id`).
 
 ## Codes
 
@@ -386,6 +418,7 @@ the op failed for that reason), `turn` for `turn.completed.error.code`, and
 | `restored_older_capsule` | notice | The thread was restored from a capsule older than its latest work |
 | `capsule_incomplete` | notice | The thread's latest capsule could not carry everything (the paths are named in `message`); its machine is kept until a complete capsule is saved |
 | `capsule_failing` | notice | The thread's work could not be saved; its machine is kept and saving is tried again, less and less often |
+| `provider_busy` | notice | No machine is free for the thread now: the sandbox provider has none, or the service runs as many as it allows (`message` says which). The thread waits (`waiting_for_slot`) and is started as soon as one is |
 | `agent_runs_as_root` | notice | The agent's processes run as root; only the local development provider allows this |
 
 Close codes are listed under [Closing](#closing).

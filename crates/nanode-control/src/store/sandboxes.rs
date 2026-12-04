@@ -4,7 +4,22 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use super::{Store, StoreResult};
+use super::usage::lock_owner;
+use super::{Store, StoreResult, THREAD_COLS, ThreadRow};
+use crate::metering::{billed_spans, span_cost};
+
+/// What happens to a machine when its ledger rows are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    /// The provider paused it.
+    Paused,
+    /// The provider resumed it.
+    Resumed,
+    /// It is gone.
+    Destroyed,
+    /// The periodic row while it runs.
+    Tick,
+}
 
 /// A `sandboxes` row.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -41,11 +56,14 @@ pub struct SandboxRow {
     pub session_jti: Option<Uuid>,
     /// The session token of the last `welcome`, unconfirmed.
     pub pending_session_jti: Option<Uuid>,
+    /// Where the ledger's rows for the machine end; `None` while it is not
+    /// billed.
+    pub metered_at: Option<DateTime<Utc>>,
 }
 
 const SANDBOX_COLS: &str = "id, thread_id, generation, key, provider, provider_ref, state, size, created_at, \
      paused_at, destroyed_at, \
-     last_seen_at, boot_jti, boot_used_at, session_jti, pending_session_jti";
+     last_seen_at, boot_jti, boot_used_at, session_jti, pending_session_jti, metered_at";
 
 /// How a session token stands against the sandbox row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,14 +97,19 @@ impl Store {
             .await?)
     }
 
-    /// Record what `create` returned.
+    /// Record what `create` returned. The machine is billed from the row's
+    /// `created_at`: the provider bills one being created as running.
     pub async fn sandbox_created(&self, id: Uuid, provider: &str, provider_ref: &str) -> StoreResult<()> {
-        sqlx::query("UPDATE sandboxes SET provider = $2, provider_ref = $3, state = 'running' WHERE id = $1")
-            .bind(id)
-            .bind(provider)
-            .bind(provider_ref)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE sandboxes SET provider = $2, provider_ref = $3, state = 'running',
+               metered_at = COALESCE(metered_at, created_at)
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(provider)
+        .bind(provider_ref)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -101,15 +124,15 @@ impl Store {
         Ok(())
     }
 
-    /// Mark the sandbox destroyed.
+    /// Mark the sandbox destroyed; its last ledger row goes with the change.
     pub async fn sandbox_destroyed(&self, id: Uuid) -> StoreResult<()> {
-        sqlx::query(
-            "UPDATE sandboxes SET state = 'destroyed', destroyed_at = COALESCE(destroyed_at, now()) WHERE id = $1",
-        )
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        self.sandbox_change(id, Change::Destroyed, None).await.map(drop)
+    }
+
+    /// [`Store::sandbox_destroyed`] at a given time. Returns the thread when
+    /// its totals moved.
+    pub async fn sandbox_destroyed_at(&self, id: Uuid, at: DateTime<Utc>) -> StoreResult<Option<ThreadRow>> {
+        self.sandbox_change(id, Change::Destroyed, Some(at)).await
     }
 
     /// Use a boot token: true exactly once per token, for the current
@@ -252,22 +275,182 @@ impl Store {
             .await?)
     }
 
-    /// The provider paused the machine.
+    /// The provider paused the machine; the ledger row for its running time
+    /// goes with the change.
     pub async fn sandbox_paused(&self, id: Uuid) -> StoreResult<()> {
-        sqlx::query("UPDATE sandboxes SET paused_at = COALESCE(paused_at, now()) WHERE id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        self.sandbox_change(id, Change::Paused, None).await.map(drop)
     }
 
-    /// The provider resumed the machine.
+    /// [`Store::sandbox_paused`] at a given time. Returns the thread when
+    /// its totals moved.
+    pub async fn sandbox_paused_at(&self, id: Uuid, at: DateTime<Utc>) -> StoreResult<Option<ThreadRow>> {
+        self.sandbox_change(id, Change::Paused, Some(at)).await
+    }
+
+    /// The provider resumed the machine; the ledger row for its paused time
+    /// goes with the change.
     pub async fn sandbox_resumed(&self, id: Uuid) -> StoreResult<()> {
-        sqlx::query("UPDATE sandboxes SET paused_at = NULL WHERE id = $1")
-            .bind(id)
-            .execute(&self.pool)
+        self.sandbox_change(id, Change::Resumed, None).await.map(drop)
+    }
+
+    /// [`Store::sandbox_resumed`] at a given time. Returns the thread when
+    /// its totals moved.
+    pub async fn sandbox_resumed_at(&self, id: Uuid, at: DateTime<Utc>) -> StoreResult<Option<ThreadRow>> {
+        self.sandbox_change(id, Change::Resumed, Some(at)).await
+    }
+
+    /// The periodic row of a running machine, up to `at`. Returns the
+    /// thread when its totals moved.
+    pub async fn sandbox_tick_at(&self, id: Uuid, at: DateTime<Utc>) -> StoreResult<Option<ThreadRow>> {
+        self.sandbox_change(id, Change::Tick, Some(at)).await
+    }
+
+    /// The periodic row of a running machine, up to `at`, or the
+    /// database's clock when `None`. Returns the thread when its totals
+    /// moved.
+    pub async fn sandbox_tick_to(
+        &self,
+        id: Uuid,
+        at: Option<DateTime<Utc>>,
+    ) -> StoreResult<Option<ThreadRow>> {
+        self.sandbox_change(id, Change::Tick, at).await
+    }
+
+    /// Running, billed machines, with where their ledger rows end.
+    pub async fn running_sandboxes(&self) -> StoreResult<Vec<(Uuid, DateTime<Utc>)>> {
+        Ok(sqlx::query_as(
+            "SELECT id, metered_at FROM sandboxes
+             WHERE destroyed_at IS NULL AND paused_at IS NULL AND metered_at IS NOT NULL
+             ORDER BY metered_at",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Apply `change` to the sandbox and, in the same transaction, write the
+    /// ledger rows for its billed time up to then (`at`, or the database's
+    /// clock) and add them to the thread's totals. A change the row already
+    /// shows does nothing. Locks in the order the data model requires: the
+    /// user's row (which the ledger's foreign key needs), then the thread,
+    /// then the sandbox.
+    async fn sandbox_change(
+        &self,
+        id: Uuid,
+        change: Change,
+        at: Option<DateTime<Utc>>,
+    ) -> StoreResult<Option<ThreadRow>> {
+        let mut tx = self.pool.begin().await?;
+        let owner: Option<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT s.thread_id, t.user_id FROM sandboxes s JOIN threads t ON t.id = s.thread_id WHERE s.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((thread_id, user_id)) = owner else {
+            return Ok(None);
+        };
+        let user_exists = lock_owner(&mut tx, user_id).await?;
+        sqlx::query("SELECT 1 FROM threads WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(thread_id)
+            .execute(&mut *tx)
             .await?;
-        Ok(())
+        let sql = format!("SELECT {SANDBOX_COLS} FROM sandboxes WHERE id = $1 FOR UPDATE");
+        let Some(row): Option<SandboxRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let applies = row.destroyed_at.is_none()
+            && match change {
+                Change::Paused | Change::Tick => row.paused_at.is_none(),
+                Change::Resumed => row.paused_at.is_some(),
+                Change::Destroyed => true,
+            };
+        if !applies {
+            return Ok(None);
+        }
+        let now: DateTime<Utc> = match at {
+            Some(at) => at,
+            None => sqlx::query_scalar("SELECT now()").fetch_one(&mut *tx).await?,
+        };
+        // Without a user row the ledger cannot hold the rows (the user is
+        // being deleted); the change goes ahead unmetered.
+        let (spans, metered_to) = match row.metered_at {
+            Some(from) if user_exists => billed_spans(from, row.paused_at, now),
+            other => (Vec::new(), other.unwrap_or(now)),
+        };
+        let rates = self.meter().rates().sandbox(&row.provider, &row.size);
+        if rates.is_none() && !spans.is_empty() && row.provider != "local" {
+            tracing::warn!(provider = %row.provider, size = %row.size, "sandbox meter: no rate for this machine; charged nothing");
+        }
+        let rates = rates.unwrap_or_default();
+        let (mut secs, mut cost) = (0i64, 0i64);
+        for span in &spans {
+            let per_hour = rates.of(span.state);
+            let charge = span_cost(span.secs, per_hour);
+            let meta = serde_json::json!({
+                "state": span.state.as_str(),
+                "provider": row.provider,
+                "size": row.size,
+                "usd_micros_per_hour": per_hour,
+            });
+            let written = sqlx::query(
+                "INSERT INTO usage_ledger (user_id, thread_id, kind, seconds, cost_usd_micros, ts,
+                   sandbox_id, span_from, meta)
+                 VALUES ($1, $2, 'sandbox', $3, $4, $5, $6, $7, $8)
+                 ON CONFLICT (sandbox_id, span_from) WHERE sandbox_id IS NOT NULL DO NOTHING",
+            )
+            .bind(user_id)
+            .bind(thread_id)
+            .bind(span.secs)
+            .bind(charge)
+            // Dated by its start: a span belongs to the month it was in.
+            .bind(span.from)
+            .bind(id)
+            .bind(span.from)
+            .bind(meta)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if written == 1 {
+                secs += span.secs;
+                cost += charge;
+            }
+        }
+        let metered = row.metered_at.map(|_| metered_to);
+        let sql = match change {
+            Change::Paused => "UPDATE sandboxes SET paused_at = $2, metered_at = $3 WHERE id = $1",
+            Change::Resumed => "UPDATE sandboxes SET paused_at = NULL, metered_at = $3 WHERE id = $1",
+            Change::Destroyed => {
+                "UPDATE sandboxes SET state = 'destroyed', destroyed_at = $2, metered_at = $3 WHERE id = $1"
+            }
+            Change::Tick => "UPDATE sandboxes SET metered_at = $3 WHERE id = $1",
+        };
+        sqlx::query(sql)
+            .bind(id)
+            .bind(now)
+            .bind(metered)
+            .execute(&mut *tx)
+            .await?;
+        let thread = if secs > 0 || cost > 0 {
+            let sql = format!(
+                "UPDATE threads SET sandbox_secs = sandbox_secs + $2,
+                   sandbox_cost_usd_micros = sandbox_cost_usd_micros + $3, rev = rev + 1
+                 WHERE id = $1 RETURNING {THREAD_COLS}"
+            );
+            sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .bind(thread_id)
+                .bind(secs)
+                .bind(cost)
+                .fetch_optional(&mut *tx)
+                .await?
+        } else {
+            None
+        };
+        tx.commit().await?;
+        Ok(thread)
     }
 
     /// The daemon showed a sign of life.

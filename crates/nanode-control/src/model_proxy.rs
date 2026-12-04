@@ -15,6 +15,10 @@
 //! - back: the provider's status, body and headers, less hop-by-hop headers,
 //!   cookies and the headers that name the account.
 //!
+//! A thread may have `calls_per_thread` calls in flight; more are refused
+//! with 429 `rate_limited` before any database work. A call the client
+//! leaves is still metered (`model_proxy/stream.rs`).
+//!
 //! The route has no total deadline (an answer may stream for a long time),
 //! only an idle-read deadline, so it must not sit under a request-timeout
 //! layer, nor under a body-size layer (it has its own 32 MiB limit).
@@ -79,6 +83,9 @@ pub struct ModelProxyState {
     pub prices: Arc<PriceTable>,
     /// The client used for the provider. Must not follow redirects.
     pub http: reqwest::Client,
+    /// Calls one thread may have in flight; more are refused with 429
+    /// (`Tunables::model_calls_per_thread`).
+    pub calls_per_thread: usize,
 }
 
 /// The HTTP client the proxies and the GitHub client should be given: no
@@ -225,6 +232,12 @@ async fn handle(shared: &Shared, req: Request) -> Result<Response, Response> {
             tracing::info!(reason = %e, "model proxy: token refused");
             unauthorized()
         })?;
+    // The cap on calls in flight comes before any database work, so calls
+    // past it cost nothing but this answer (data-model.md, Usage).
+    let guard = s
+        .in_flight
+        .try_start(claims.thread_id, s.calls_per_thread)
+        .ok_or_else(too_many_calls)?;
     let grant = s.backend.authorize(&claims).await.map_err(|e| gate_refusal(&e))?;
     s.backend
         .check_budget(&grant)
@@ -271,24 +284,70 @@ async fn handle(shared: &Shared, req: Request) -> Result<Response, Response> {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| Uuid::parse_str(v.trim()).ok());
 
-    let mut meter = Meter::new(CallInfo {
+    let meter = Meter::new(CallInfo {
         backend: Arc::clone(&s.backend),
         prices: Arc::clone(&s.prices),
-        guard: s.in_flight.start(grant.thread_id),
+        guard,
         thread_id: grant.thread_id,
         user_id: grant.user_id,
         turn_id,
         model: grant.model.clone(),
         started_at,
+        request_bytes: checked.body.len(),
+        max_tokens: checked.max_tokens,
     });
 
+    // The call runs in its own task, so a client that goes away before the
+    // provider answers does not cancel it half sent: the answer is then
+    // dropped as it arrives (a stream stops; a JSON answer is read for its
+    // usage), and metered either way.
     let upstream = upstream_request(s, &parts.headers, checked.body);
-    let sent = tokio::time::timeout(shared.limits.idle, upstream.send()).await;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (idle, thread_id, rewritten) = (shared.limits.idle, grant.thread_id, checked.rewritten);
+    tokio::spawn(async move {
+        let answer = forward(upstream, meter, idle, thread_id, rewritten).await;
+        // A client gone drops the answer here.
+        let _ = tx.send(answer);
+    });
+    match rx.await {
+        Ok(answer) => answer,
+        Err(_) => Err(refuse(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            codes::INTERNAL,
+            "The model call failed inside the proxy.",
+        )),
+    }
+}
+
+/// 429 `rate_limited`: the thread is at its cap of calls in flight. The
+/// provider answers its own rate limits with the same status, which the
+/// harness retries after a pause.
+fn too_many_calls() -> Response {
+    let mut r = refuse(
+        StatusCode::TOO_MANY_REQUESTS,
+        codes::RATE_LIMITED,
+        "This thread has too many model calls in flight; retry when one ends.",
+    );
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    r
+}
+
+/// Send the call to the provider and turn its answer into the response for
+/// the client, metered.
+async fn forward(
+    upstream: reqwest::RequestBuilder,
+    mut meter: Meter,
+    idle: Duration,
+    thread_id: Uuid,
+    rewritten: bool,
+) -> Result<Response, Response> {
+    let sent = tokio::time::timeout(idle, upstream.send()).await;
     let resp = match sent {
         Ok(Ok(resp)) => resp,
         Ok(Err(e)) => {
             // The error names the provider's URL, which holds no credential.
-            tracing::warn!(thread_id = %grant.thread_id, error = %e, "model proxy: provider unreachable");
+            tracing::warn!(%thread_id, error = %e, "model proxy: provider unreachable");
             drop(meter);
             return Err(refuse(
                 StatusCode::BAD_GATEWAY,
@@ -297,7 +356,7 @@ async fn handle(shared: &Shared, req: Request) -> Result<Response, Response> {
             ));
         }
         Err(_) => {
-            tracing::warn!(thread_id = %grant.thread_id, "model proxy: provider sent no answer in time");
+            tracing::warn!(%thread_id, "model proxy: provider sent no answer in time");
             drop(meter);
             return Err(refuse(
                 StatusCode::GATEWAY_TIMEOUT,
@@ -314,10 +373,10 @@ async fn handle(shared: &Shared, req: Request) -> Result<Response, Response> {
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     tracing::info!(
-        thread_id = %grant.thread_id,
+        %thread_id,
         status = status.as_u16(),
         request_id = request_id.as_deref().unwrap_or(""),
-        rewritten = checked.rewritten,
+        rewritten,
         "model proxy: provider answered"
     );
     if status.is_redirection() {
@@ -350,7 +409,7 @@ async fn handle(shared: &Shared, req: Request) -> Result<Response, Response> {
     meter.answered(status.as_u16(), request_id, kind);
 
     let headers = response_headers(resp.headers());
-    let body = Metered::new(IdleTimeout::new(resp.bytes_stream(), shared.limits.idle), meter);
+    let body = Metered::new(IdleTimeout::new(resp.bytes_stream(), idle), meter);
     let mut out = Response::new(Body::from_stream(body));
     *out.status_mut() = status;
     *out.headers_mut() = headers;

@@ -6,6 +6,9 @@
 //! - a request with an `Origin` header is refused with 403;
 //! - the proxy token replaces whatever key the caller sent, and
 //!   `x-nanode-turn` names the open turn;
+//! - a call that arrives while a turn is about to open (the core handed Pi
+//!   a prompt and has not yet read Pi's `agent_start`) waits up to two
+//!   seconds for it, so the turn's first call is tagged too;
 //! - on a 401 it waits up to 60 seconds for a fresh proxy token and retries
 //!   once, passing the 401 on only if that fails too.
 
@@ -29,6 +32,11 @@ pub struct Target {
     pub control_url: Option<Url>,
     pub proxy_token: Option<Secret>,
     pub turn_id: Option<Uuid>,
+    /// A turn is about to open: the core handed Pi a prompt (or Pi answered
+    /// it `started`) and has not yet read the `agent_start` that opens the
+    /// turn. Pi sends its first model call right after `agent_start`, so
+    /// that call can arrive here before the core has read it.
+    pub turn_expected: bool,
 }
 
 /// The header that names the open turn.
@@ -36,6 +44,14 @@ pub const TURN_HEADER: &str = "x-nanode-turn";
 
 /// How long a 401 waits for a fresh proxy token.
 const TOKEN_WAIT: Duration = Duration::from_secs(60);
+
+/// How long a call that arrives while a turn is expected waits for it to
+/// open. Pi has written `agent_start` before it sends the call, so the wait
+/// is only the core's lag in reading Pi's output: milliseconds, unless the
+/// core is busy (it does not read Pi while its outbox is full). The bound
+/// caps the delay a turn that never opens adds to a call; a call still
+/// waiting then goes out without a turn.
+const TURN_WAIT: Duration = Duration::from_secs(2);
 
 /// The largest request body accepted (a long conversation is resent whole).
 const BODY_LIMIT: usize = 256 * 1024 * 1024;
@@ -45,14 +61,19 @@ struct Shared {
     target: watch::Receiver<Target>,
     client: reqwest::Client,
     token_wait: Duration,
+    turn_wait: Duration,
 }
 
 /// Starts the forwarder on `127.0.0.1` at a port the OS picks.
 pub async fn start(target: watch::Receiver<Target>) -> std::io::Result<SocketAddr> {
-    start_with(target, TOKEN_WAIT).await
+    start_with(target, TOKEN_WAIT, TURN_WAIT).await
 }
 
-async fn start_with(target: watch::Receiver<Target>, token_wait: Duration) -> std::io::Result<SocketAddr> {
+async fn start_with(
+    target: watch::Receiver<Target>,
+    token_wait: Duration,
+    turn_wait: Duration,
+) -> std::io::Result<SocketAddr> {
     let client = reqwest::Client::builder()
         // The control plane is dialled directly, like the WebSocket.
         .no_proxy()
@@ -63,6 +84,7 @@ async fn start_with(target: watch::Receiver<Target>, token_wait: Duration) -> st
         target,
         client,
         token_wait,
+        turn_wait,
     };
     let app = Router::new()
         .route("/v1/messages", post(messages).fallback(not_found))
@@ -131,7 +153,7 @@ async fn forward(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Result<reqwest::Response, Response> {
-    let target = s.target.borrow().clone();
+    let target = settled_target(s).await;
     let (Some(base), Some(token)) = (target.control_url, target.proxy_token) else {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "the daemon is not connected yet").into_response());
     };
@@ -168,6 +190,25 @@ async fn forward(
             tracing::warn!(error = %e, "the model proxy could not be reached");
             (StatusCode::BAD_GATEWAY, "the model proxy could not be reached").into_response()
         })
+}
+
+/// The target to forward with. While a turn is expected and none is open,
+/// waits (up to `turn_wait`) until one opens or none is expected any more.
+/// A call that arrives with no turn expected, or with one open, never waits.
+async fn settled_target(s: &Shared) -> Target {
+    let opening = |t: &Target| t.turn_id.is_none() && t.turn_expected;
+    let mut target = s.target.clone();
+    let waits = opening(&target.borrow_and_update());
+    if waits {
+        let waited = tokio::time::timeout(s.turn_wait, target.wait_for(|t| !opening(t))).await;
+        if waited.is_err() {
+            tracing::warn!(
+                wait_ms = s.turn_wait.as_millis() as u64,
+                "a turn was expected but did not open; the model call goes out without one"
+            );
+        }
+    }
+    target.borrow().clone()
 }
 
 /// Headers never sent on: the caller's key (the dummy), hop-by-hop headers
@@ -261,6 +302,7 @@ mod tests {
             control_url: Some(base),
             proxy_token: Some(Secret::new("nanode-dummy-proxy-good")),
             turn_id: Some(turn),
+            turn_expected: false,
         });
         let addr = start(rx).await.unwrap();
         let c = client();
@@ -314,8 +356,9 @@ mod tests {
             control_url: Some(base),
             proxy_token: Some(Secret::new("nanode-dummy-proxy-bad")),
             turn_id: None,
+            turn_expected: false,
         });
-        let addr = start_with(rx, Duration::from_secs(5)).await.unwrap();
+        let addr = start_with(rx, Duration::from_secs(5), TURN_WAIT).await.unwrap();
         let c = client();
         let call = tokio::spawn({
             let c = c.clone();
@@ -336,7 +379,7 @@ mod tests {
 
         // No fresh token: the 401 is passed on after the wait.
         tx.send_modify(|t| t.proxy_token = Some(Secret::new("nanode-dummy-proxy-bad")));
-        let addr = start_with(tx.subscribe(), Duration::from_millis(200))
+        let addr = start_with(tx.subscribe(), Duration::from_millis(200), TURN_WAIT)
             .await
             .unwrap();
         let res = c
@@ -346,5 +389,114 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), 401);
+    }
+
+    /// Sends one call through the forwarder at `addr`; returns its status
+    /// and how long it took.
+    async fn timed_call(c: &reqwest::Client, addr: SocketAddr) -> (u16, Duration) {
+        let started = std::time::Instant::now();
+        let status = c
+            .post(format!("http://{addr}/v1/messages"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16();
+        (status, started.elapsed())
+    }
+
+    fn turn_of(seen: &Mutex<Seen>, i: usize) -> Option<String> {
+        let seen = seen.lock().unwrap();
+        seen.requests[i]
+            .1
+            .get(TURN_HEADER)
+            .map(|v| v.to_str().unwrap().to_owned())
+    }
+
+    #[tokio::test]
+    async fn a_call_waits_for_an_expected_turn_and_no_other_call_waits() {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let base = proxy(seen.clone()).await;
+        let (tx, rx) = watch::channel(Target {
+            control_url: Some(base),
+            proxy_token: Some(Secret::new("nanode-dummy-proxy-good")),
+            turn_id: None,
+            turn_expected: true,
+        });
+        let addr = start_with(rx, TOKEN_WAIT, Duration::from_secs(10)).await.unwrap();
+        let c = client();
+
+        // A prompt was handed over and `agent_start` not read yet: the call
+        // is held until the turn opens, then carries it.
+        let call = tokio::spawn({
+            let c = c.clone();
+            async move { timed_call(&c, addr).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            seen.lock().unwrap().requests.is_empty(),
+            "held until the turn opens"
+        );
+        let turn = Uuid::new_v4();
+        tx.send_modify(|t| {
+            t.turn_id = Some(turn);
+            t.turn_expected = false;
+        });
+        let (status, _) = call.await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(turn_of(&seen, 0), Some(turn.to_string()));
+
+        // No turn open and none expected: out at once, without a turn.
+        tx.send_modify(|t| t.turn_id = None);
+        let (status, took) = timed_call(&c, addr).await;
+        assert_eq!(status, 200);
+        assert!(took < Duration::from_secs(2), "not delayed: {took:?}");
+        assert_eq!(turn_of(&seen, 1), None);
+
+        // A turn open and another expected (a follow-up handed over):
+        // tagged with the open turn, at once.
+        tx.send_modify(|t| {
+            t.turn_id = Some(turn);
+            t.turn_expected = true;
+        });
+        let (status, took) = timed_call(&c, addr).await;
+        assert_eq!(status, 200);
+        assert!(took < Duration::from_secs(2), "not delayed: {took:?}");
+        assert_eq!(turn_of(&seen, 2), Some(turn.to_string()));
+
+        // The prompt was handled without a turn: the held call goes out
+        // as soon as the expectation is withdrawn, without a turn.
+        tx.send_modify(|t| t.turn_id = None);
+        let call = tokio::spawn({
+            let c = c.clone();
+            async move { timed_call(&c, addr).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(seen.lock().unwrap().requests.len(), 3, "held");
+        tx.send_modify(|t| t.turn_expected = false);
+        let (status, took) = call.await.unwrap();
+        assert_eq!(status, 200);
+        assert!(took < Duration::from_secs(5), "released when withdrawn: {took:?}");
+        assert_eq!(turn_of(&seen, 3), None);
+    }
+
+    #[tokio::test]
+    async fn an_expected_turn_that_never_opens_holds_a_call_only_for_the_bound() {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let base = proxy(seen.clone()).await;
+        let (_tx, rx) = watch::channel(Target {
+            control_url: Some(base),
+            proxy_token: Some(Secret::new("nanode-dummy-proxy-good")),
+            turn_id: None,
+            turn_expected: true,
+        });
+        let bound = Duration::from_millis(500);
+        let addr = start_with(rx, TOKEN_WAIT, bound).await.unwrap();
+        let (status, took) = timed_call(&client(), addr).await;
+        assert_eq!(status, 200);
+        assert!(took >= bound, "held for the bound: {took:?}");
+        assert!(took < bound * 6, "released after the bound: {took:?}");
+        assert_eq!(turn_of(&seen, 0), None);
     }
 }

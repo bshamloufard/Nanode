@@ -90,6 +90,9 @@ pub const AGENT_RUNS_AS_ROOT: &str = "agent_runs_as_root";
 pub const CAPSULE_FAILING: &str = "capsule_failing";
 /// Notice. The latest capsule left something out, so the machine is kept.
 pub const CAPSULE_INCOMPLETE: &str = "capsule_incomplete";
+/// Notice. The sandbox provider has no room; the thread waits and is tried
+/// again.
+pub const PROVIDER_BUSY: &str = "provider_busy";
 
 // Daemon protocol only (daemon-protocol.md, Codes).
 
@@ -156,6 +159,7 @@ pub const ALL: &[&str] = &[
     AGENT_RUNS_AS_ROOT,
     CAPSULE_FAILING,
     CAPSULE_INCOMPLETE,
+    PROVIDER_BUSY,
     UNKNOWN_METHOD,
     QUOTA_EXCEEDED,
     MANIFEST_INVALID,
@@ -256,6 +260,8 @@ string_enum! {
         CapsuleFailing => "capsule_failing",
         /// See [`CAPSULE_INCOMPLETE`].
         CapsuleIncomplete => "capsule_incomplete",
+        /// See [`PROVIDER_BUSY`].
+        ProviderBusy => "provider_busy",
         /// See [`UNKNOWN_METHOD`].
         UnknownMethod => "unknown_method",
         /// See [`QUOTA_EXCEEDED`].

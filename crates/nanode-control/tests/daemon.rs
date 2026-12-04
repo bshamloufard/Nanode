@@ -444,6 +444,7 @@ async fn turn_completed_carries_usage_from_the_ledger() {
             provider_request_id: None,
             started_at: Utc::now(),
             finished_at: Utc::now(),
+            estimated: false,
         })
         .await
         .unwrap();

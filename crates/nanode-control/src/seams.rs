@@ -107,6 +107,9 @@ pub struct ModelCall {
     pub started_at: DateTime<Utc>,
     /// When it ended.
     pub finished_at: DateTime<Utc>,
+    /// Whether the call was cut short before the provider's final usage, so
+    /// part of `usage` is the proxy's estimate (data-model.md, Usage).
+    pub estimated: bool,
 }
 
 /// What the proxies need from the rest of the control plane.
@@ -150,7 +153,8 @@ pub struct RefUpdate<'a> {
 }
 
 /// Counts model calls in flight per thread, so that closing a turn can wait
-/// for the ledger to be complete (events.md, Usage).
+/// for the ledger to be complete (events.md, Usage), and so that the model
+/// proxy can cap a thread's calls in flight ([`InFlight::try_start`]).
 #[derive(Debug, Clone, Default)]
 pub struct InFlight {
     inner: Arc<InFlightInner>,
@@ -176,6 +180,24 @@ impl InFlight {
             inner: Arc::clone(&self.inner),
             thread_id,
         }
+    }
+
+    /// [`InFlight::start`], unless the thread already has `limit` calls in
+    /// flight: then `None`, and nothing is counted.
+    pub fn try_start(&self, thread_id: Uuid, limit: usize) -> Option<InFlightGuard> {
+        let mut counts = self.lock();
+        let n = counts.entry(thread_id).or_insert(0);
+        if *n >= limit {
+            if *n == 0 {
+                counts.remove(&thread_id);
+            }
+            return None;
+        }
+        *n += 1;
+        Some(InFlightGuard {
+            inner: Arc::clone(&self.inner),
+            thread_id,
+        })
     }
 
     /// How many calls the thread has in flight.

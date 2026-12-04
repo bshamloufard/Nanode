@@ -1,22 +1,24 @@
 //! Serves the fake Anthropic API, Supabase Auth, Supabase Storage's S3
-//! endpoint and GitHub for manual runs,
+//! endpoint, GitHub and Apple's push service for manual runs,
 //! and prints the environment that points a control plane at them:
 //!
 //! ```text
 //! nanode-fakes --user ada@example.test:pw-1 --repo acme/web > fakes.env
 //! ```
 //!
-//! Each line is `NAME=value`. The GitHub App's private key is printed with
-//! its newlines written as `\n`, which the control plane's configuration
-//! turns back into newlines. Every key is generated at start unless passed.
-//! The last two lines give the created users' ids and the installations'
-//! ids, which `scripts/dev-up.sh` uses to link them.
+//! Each line is `NAME=value`. The GitHub App's and the push service's
+//! private keys are printed with their newlines written as `\n`, which the
+//! control plane's configuration turns back into newlines. Every key is
+//! generated at start unless passed. The last three lines give the bundle id
+//! the push fake accepts, the created users' ids and the installations' ids,
+//! which `scripts/dev-up.sh` uses to link them.
 
 use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{Context, bail};
 use clap::Parser;
 use nanode_fakes::anthropic::{FakeAnthropic, FakeAnthropicConfig};
+use nanode_fakes::apns::{FakeApns, FakeApnsConfig};
 use nanode_fakes::github::{FakeGitHub, FakeGitHubConfig};
 use nanode_fakes::s3::{FakeS3, FakeS3Config};
 use nanode_fakes::supabase_auth::{FakeSupabaseAuth, FakeSupabaseAuthConfig};
@@ -49,6 +51,14 @@ struct Args {
     /// The largest object the S3 endpoint stores, in bytes.
     #[arg(long, default_value_t = 52_428_800)]
     s3_max_object_bytes: u64,
+    /// Port of Apple's push service (h2c; development devices under
+    /// `/sandbox`).
+    #[arg(long, default_value_t = 0)]
+    apns_port: u16,
+    /// The bundle id the push service accepts as a topic. Must be a bundle
+    /// id: it is printed as `APNS_TOPICS`, which the control plane checks.
+    #[arg(long, default_value = nanode_fakes::apns::DEFAULT_TOPIC)]
+    apns_topic: String,
     /// The model API key to accept; generated when absent.
     #[arg(long, env = "NANODE_FAKES_ANTHROPIC_API_KEY")]
     anthropic_api_key: Option<String>,
@@ -101,6 +111,13 @@ async fn main() -> anyhow::Result<()> {
     })
     .await
     .context("starting the fake S3")?;
+    let apns = FakeApns::start(FakeApnsConfig {
+        addr: at(args.apns_port),
+        topics: vec![args.apns_topic.clone()],
+        ..FakeApnsConfig::default()
+    })
+    .await
+    .context("starting the fake APNs")?;
 
     let mut user_ids = Vec::new();
     for u in &args.users {
@@ -164,8 +181,20 @@ async fn main() -> anyhow::Result<()> {
         ("S3_BUCKET", s3.bucket().to_owned()),
         ("S3_ACCESS_KEY_ID", s3.access_key_id().to_owned()),
         ("S3_SECRET_ACCESS_KEY", s3.secret_access_key().to_owned()),
-        // Not read by the control plane: what a dev setup needs to link a
-        // user to an installation (`email:id,…` and `owner:id,…`).
+        ("APNS_TEAM_ID", apns.team_id().to_owned()),
+        ("APNS_KEY_ID", apns.key_id().to_owned()),
+        ("APNS_PRIVATE_KEY", apns.private_key_pem().replace('\n', "\\n")),
+        ("APNS_BASE_URL", trim(apns.url())),
+        ("APNS_SANDBOX_BASE_URL", trim(apns.sandbox_url())),
+        // The bundle ids the control plane may push to: the fake's topic.
+        ("APNS_TOPICS", args.apns_topic.clone()),
+        // Not read by the control plane: the bundle id a device must
+        // register with to be pushed to (the same as `APNS_TOPICS`), and
+        // what a dev setup needs to link a user to an installation
+        // (`email:id,…` and `owner:id,…`).
+        // `NANODE_FAKES_INSTALLATIONS` stays last: `scripts/dev-up.sh`
+        // waits for it.
+        ("NANODE_FAKES_APNS_TOPIC", args.apns_topic.clone()),
         ("NANODE_FAKES_USERS", user_ids.join(",")),
         ("NANODE_FAKES_INSTALLATIONS", installations.join(",")),
     ];
@@ -183,5 +212,6 @@ async fn main() -> anyhow::Result<()> {
     auth.shutdown().await;
     github.shutdown().await;
     s3.shutdown().await;
+    apns.shutdown().await;
     Ok(())
 }
