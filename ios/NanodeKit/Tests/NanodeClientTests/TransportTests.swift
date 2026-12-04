@@ -67,4 +67,27 @@ final class RedirectingProtocol: URLProtocol, @unchecked Sendable {
         #expect(data == Data("ok".utf8))
         #expect(RedirectingProtocol.seen.withLock { $0 }.contains("http://elsewhere.test/redirect/object"))
     }
+
+    /// The streaming download on the real transport: redirects followed for
+    /// it, refused for anything else.
+    @Test func theStreamingDownloadFollowsOnlyItsOwnRedirect() async throws {
+        RedirectingProtocol.seen.withLock { $0.removeAll() }
+        let http = transport()
+        let config = ServerConfig(
+            nanodeURL: URL(string: "http://nanode.test")!, supabaseURL: URL(string: "http://supabase.test")!,
+            publishableKey: "k")
+        let auth = AuthSession(config: config, keychain: InMemoryKeychain(), http: http, clock: InstantClock())
+        let api = APIClient(config: config, auth: auth, http: http, clock: InstantClock())
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("nanode-stream-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let (bytes, _) = try await api.download(Secret("http://storage.test/redirect/object"), to: file)
+        #expect(bytes == 2)
+        #expect(try Data(contentsOf: file) == Data("ok".utf8))
+        #expect(RedirectingProtocol.seen.withLock { $0 }.contains("http://elsewhere.test/redirect/object"))
+
+        let (response, body) = try await http.stream(
+            URLRequest(url: URL(string: "http://nanode.test/redirect/v1/me")!), followRedirects: false)
+        #expect(response.statusCode == 302)
+        for try await _ in body {}
+    }
 }

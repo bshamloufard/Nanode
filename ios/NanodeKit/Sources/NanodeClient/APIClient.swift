@@ -297,6 +297,70 @@ public final class APIClient: Sendable {
         return (data, response.value(forHTTPHeaderField: "Content-Type"))
     }
 
+    /// The bytes behind a signed URL, written to `destination` as they
+    /// arrive (never whole in memory), and their `Content-Type`. As
+    /// ``download(_:)``: no `Authorization` header, redirects followed, the
+    /// URL in no error. The file is created "complete until first user
+    /// authentication" on iOS (replacing one already there). On any failure
+    /// or cancellation, or when the body would pass `maxBytes`
+    /// (`payload_too_large`), the partial file is removed.
+    public func download(_ url: Secret, to destination: URL, maxBytes: Int64? = nil) async throws
+        -> (bytes: Int64, mime: String?)
+    {
+        guard let target = URL(string: url.value) else {
+            throw APIError(status: 0, code: .invalidRequest, message: "The signed URL does not parse.")
+        }
+        var request = URLRequest(url: target)
+        request.timeoutInterval = 120
+        let response: HTTPURLResponse
+        let body: AsyncThrowingStream<Data, any Error>
+        do {
+            (response, body) = try await http.stream(request, followRedirects: true)
+        } catch {
+            throw APIError.network(error)
+        }
+        guard (200..<300).contains(response.statusCode) else {
+            throw APIError(
+                status: response.statusCode, code: "download_failed", message: "The storage refused the URL.")
+        }
+        let tooLarge = APIError(
+            status: 0, code: .payloadTooLarge, message: "The download is larger than \(maxBytes ?? 0) bytes.")
+        if let maxBytes, response.expectedContentLength > maxBytes { throw tooLarge }
+
+        let fm = FileManager.default
+        var attributes: [FileAttributeKey: Any] = [:]
+        #if os(iOS)
+            attributes[.protectionKey] = FileProtectionType.completeUntilFirstUserAuthentication
+        #endif
+        try? fm.removeItem(at: destination)
+        guard fm.createFile(atPath: destination.path, contents: nil, attributes: attributes),
+            let file = try? FileHandle(forWritingTo: destination)
+        else {
+            throw APIError(status: 0, code: .clientStore, message: "Cannot create the download's file.")
+        }
+        var written: Int64 = 0
+        do {
+            for try await chunk in body {
+                try Task.checkCancellation()
+                written += Int64(chunk.count)
+                if let maxBytes, written > maxBytes { throw tooLarge }
+                try file.write(contentsOf: chunk)
+            }
+            // A cancelled reader's stream just ends: that is not a whole file.
+            try Task.checkCancellation()
+            try file.close()
+        } catch {
+            try? file.close()
+            try? fm.removeItem(at: destination)
+            switch error {
+            case let e as APIError: throw e
+            case is CocoaError: throw APIError(status: 0, code: .clientStore, message: "Cannot write the download.")
+            default: throw APIError.network(error)
+            }
+        }
+        return (written, response.value(forHTTPHeaderField: "Content-Type"))
+    }
+
     // MARK: - The call
 
     private func typed<T: Decodable>(
