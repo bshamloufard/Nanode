@@ -156,6 +156,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         PushCoordinator.shared.configure()
+        // Rule lists from earlier builds named the live view's host.
+        LiveViewScreen.removeRetiredRuleLists()
         #if DEBUG
         PushCoordinator.shared.simulateTapFromLaunchArguments()
         #endif

@@ -11,6 +11,7 @@ struct Composer: View {
     @State private var draft = ""
     @State private var mode: SendMode = .queue
     @FocusState private var focused: Bool
+    @Environment(\.mainPanelDisplaced) private var displaced
 
     private var canSend: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
@@ -44,6 +45,9 @@ struct Composer: View {
         .navGlass(in: .rect(cornerRadius: 28, style: .continuous))
         .shadow(color: .black.opacity(0.4), radius: 15, y: 10)
         .animation(.spring(duration: 0.35, bounce: 0.3), value: turnOpen)
+        .onChange(of: displaced) { _, away in
+            if away { focused = false }
+        }
         .onChange(of: focusRequest) { _, wants in
             if wants {
                 focused = true

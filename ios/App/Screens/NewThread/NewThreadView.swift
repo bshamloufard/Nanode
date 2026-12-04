@@ -16,6 +16,7 @@ struct NewThreadView: View {
     @State private var editingBranch = false
     @State private var branchDraft = ""
     @FocusState private var composerFocused: Bool
+    @Environment(\.mainPanelDisplaced) private var displaced
 
     private var repo: RepoChoice? {
         guard let repoID else { return nil }
@@ -62,6 +63,9 @@ struct NewThreadView: View {
                 .padding(.bottom, 4)
         }
         .onAppear(perform: chooseDefaultRepo)
+        .onChange(of: displaced) { _, away in
+            if away { composerFocused = false }
+        }
         .onChange(of: state.repos) { _, _ in chooseDefaultRepo() }
         .alert("Base branch", isPresented: $editingBranch) {
             TextField("main", text: $branchDraft)

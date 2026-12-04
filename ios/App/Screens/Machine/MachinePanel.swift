@@ -19,6 +19,8 @@ struct MachinePanel<Screen: View>: View {
     let visible: Bool
     /// The page's keyboard: keys and text go here while in control.
     let remote: LiveViewRemote?
+    /// The screen is connected and can be driven.
+    var screenConnected = true
     @ViewBuilder var screen: () -> Screen
 
     @State private var warned = false
@@ -30,9 +32,15 @@ struct MachinePanel<Screen: View>: View {
     @State private var latched: Set<LiveViewRemote.Key> = []
     @FocusState private var fieldFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
-    private var inControl: Bool { view.userInControl }
-    private var tone: Tone { inControl ? .user : state.tone }
+    /// This visit drives: the backend says so, this visit asked after its
+    /// warning, and the screen is connected.
+    private var inControl: Bool { view.userInControl && screenConnected }
+    /// The backend says the user holds control, whatever the page shows:
+    /// Hand back stays reachable.
+    private var userHolds: Bool { view.control == .user }
+    private var tone: Tone { userHolds ? .user : state.tone }
 
     var body: some View {
         ZStack {
@@ -50,8 +58,8 @@ struct MachinePanel<Screen: View>: View {
                     .padding(.top, 4)
 
                 screen()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .aspectRatio(16 / 10, contentMode: .fit)
-                    .frame(maxWidth: .infinity)
                     .clipShape(.rect(cornerRadius: 20, style: .continuous))
                     .overlay {
                         RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -62,6 +70,8 @@ struct MachinePanel<Screen: View>: View {
                     .padding(.horizontal, 8)
                     .padding(.top, 16)
                     .animation(.easeInOut(duration: 0.6), value: inControl)
+                    // Full width first; only the keyboard may squeeze it.
+                    .layoutPriority(keyboardUp && fieldFocused ? 0 : 2)
 
                 statusLine
                     .padding(.horizontal, 20)
@@ -88,15 +98,32 @@ struct MachinePanel<Screen: View>: View {
                         .transition(.asymmetric(
                             insertion: .scale(scale: 0.92, anchor: .bottom).combined(with: .opacity),
                             removal: .opacity))
+                } else if userHolds {
+                    heldBar
+                        .transition(.opacity.combined(with: .offset(y: 12)))
                 } else {
                     watchBar
                         .transition(.opacity.combined(with: .offset(y: 12)))
                 }
             }
             .animation(Motion.arrive(reduced: reduceMotion), value: inControl)
+            .animation(Motion.arrive(reduced: reduceMotion), value: userHolds)
         }
         // Over the bottom bar too.
         .overlay { warningSheet }
+        // The app switcher's snapshot shows neither the desktop nor what was
+        // typed: covered whenever the app is not active.
+        .overlay {
+            if scenePhase != .active {
+                ZStack {
+                    Palette.machineBackground
+                    Image(systemName: "display")
+                        .font(.system(size: 28, weight: .light))
+                        .foregroundStyle(Palette.text(0.3))
+                }
+                .ignoresSafeArea()
+            }
+        }
         .onChange(of: visible) { _, now in
             if !now {
                 warned = false
@@ -109,6 +136,7 @@ struct MachinePanel<Screen: View>: View {
         }
         .onChange(of: inControl) { _, now in
             if !now {
+                remote?.cancelTyping()
                 keyboardUp = false
                 fieldFocused = false
                 typed = ""
@@ -157,10 +185,10 @@ struct MachinePanel<Screen: View>: View {
     private var statusLine: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                StatusDot(color: tone.color, size: 8, pulsing: inControl || state.pulsing)
-                Text(inControl ? "You're in control" : statusText)
+                StatusDot(color: tone.color, size: 8, pulsing: userHolds || state.pulsing)
+                Text(userHolds ? (view.takenHere ? "You're in control" : "In control from elsewhere") : statusText)
                     .type(.button)
-                    .foregroundStyle(state.status == .asleep && !inControl ? Palette.text(0.5) : tone.color)
+                    .foregroundStyle(state.status == .asleep && !userHolds ? Palette.text(0.5) : tone.color)
                 if view.offline {
                     Text("· Offline").type(.button).foregroundStyle(Palette.text(0.45))
                 }
@@ -182,6 +210,11 @@ struct MachinePanel<Screen: View>: View {
     }
 
     private var detailText: String {
+        if view.handBackPending { return "Control has not been handed back yet. Nanode keeps trying." }
+        if userHolds && !view.takenHere {
+            return "Control was taken on another device or in an earlier visit. Hand it back, or continue here."
+        }
+        if userHolds && !inControl { return "The screen is not showing. You can still hand control back." }
         if inControl {
             return keyboardUp ? "Typing goes to the machine. The agent sees it too."
                 : "Tap the screen to click. The agent still sees everything here."
@@ -192,7 +225,7 @@ struct MachinePanel<Screen: View>: View {
     // MARK: Watching: Take control, Back to thread
 
     private var canTakeControl: Bool {
-        guard !view.offline, !view.controlPending else { return false }
+        guard !view.offline, !view.controlPending, screenConnected else { return false }
         switch view.phase {
         case .showing, .sample: return view.control != .user
         default: return false
@@ -233,6 +266,33 @@ struct MachinePanel<Screen: View>: View {
         .padding(.bottom, 4)
     }
 
+    // MARK: Held without a live screen here: Hand back, or Continue
+
+    private var heldBar: some View {
+        HStack(spacing: 8) {
+            if !view.takenHere {
+                Button("Continue") {
+                    withAnimation(Motion.arrive(reduced: reduceMotion)) { warningUp = true }
+                }
+                .buttonStyle(AmberRingButtonStyle(height: 46, weight: .semibold))
+                .disabled(!screenConnected || view.controlPending)
+            }
+            Button(action: actions.handBack) {
+                HStack(spacing: 6) {
+                    if view.controlPending { ProgressView().controlSize(.small).tint(Palette.onPrimary) }
+                    Text("Hand back")
+                }
+            }
+            .buttonStyle(PrimaryButtonStyle(height: 46, fullWidth: view.takenHere))
+            .disabled(view.controlPending)
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 62)
+        .navGlass(in: .capsule)
+        .padding(.horizontal, 10)
+        .padding(.bottom, 4)
+    }
+
     // MARK: In control: keys, text, Hand back
 
     private var controlBar: some View {
@@ -252,6 +312,7 @@ struct MachinePanel<Screen: View>: View {
                     .onChange(of: typed) { _, new in send(to: new) }
                     .onSubmit {
                         remote?.press(.enter, modifiers: takeLatched())
+                        remote?.resetCount()
                         typed = ""
                         sent = ""
                         fieldFocused = true
@@ -284,6 +345,9 @@ struct MachinePanel<Screen: View>: View {
                 }
             }
             .scrollIndicators(.hidden)
+            // Its own row: a horizontal scroll view would otherwise give up
+            // its height when the keyboard squeezes the bar.
+            .frame(height: 44)
 
             HStack(spacing: 8) {
                 Button {
@@ -319,6 +383,8 @@ struct MachinePanel<Screen: View>: View {
             }
         }
         .padding(10)
+        // The bar keeps its rows; the screen above gives way instead.
+        .fixedSize(horizontal: false, vertical: true)
         .navGlass(in: .rect(cornerRadius: 30, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 30, style: .continuous).strokeBorder(Palette.amber.opacity(0.35), lineWidth: 1)
@@ -348,6 +414,13 @@ struct MachinePanel<Screen: View>: View {
     private func send(to new: String) {
         let old = sent
         sent = new
+        if new.isEmpty, !old.isEmpty, let remote {
+            // Cleared: stop what is still queued, and take back only what
+            // reached the page.
+            remote.backspace(remote.cancelTyping())
+            remote.resetCount()
+            return
+        }
         let common = zip(old, new).prefix { $0 == $1 }.count
         let removed = old.count - common
         let added = String(new.dropFirst(common))
@@ -472,6 +545,7 @@ private struct TakeControlWarning: View {
 struct MachineScreenMessage: View {
     let phase: LiveViewPhase
     let retry: () -> Void
+    var allowsRetry = true
 
     var body: some View {
         ZStack {
@@ -546,9 +620,10 @@ struct MachineScreenMessage: View {
     }
 
     private var canRetry: Bool {
+        guard allowsRetry else { return false }
         switch phase {
-        case .unavailable, .error: true
-        default: false
+        case .unavailable, .error: return true
+        default: return false
         }
     }
 }

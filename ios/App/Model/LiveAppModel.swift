@@ -49,6 +49,8 @@ final class LiveAppModel: AppModel {
     @ObservationIgnored private let push = PushCoordinator.shared
     /// A thread a push's tap asked for before the session was running.
     @ObservationIgnored private var pushThread: String?
+    /// A thread a push's tap asked for that the list did not hold yet.
+    @ObservationIgnored private var waitingPush: String?
     /// The token last sent with `PUT /v1/devices/{id}` in this session.
     @ObservationIgnored private var registeredToken: String?
 
@@ -201,6 +203,7 @@ final class LiveAppModel: AppModel {
         settings = SettingsState(email: email, server: server.controlPlaneURL, version: Self.version)
 
         machine.attach(api: nano?.api)
+        ArtifactOpener.sweepExpired()
         let engine = signedIn.engine
         let updates = engine.updates
         updatesTask?.cancel()
@@ -258,7 +261,8 @@ final class LiveAppModel: AppModel {
         fallToSignIn()
         if let nano, let signedIn {
             Task {
-                await handBack?.value
+                // Wait for the hand-back, but not past five seconds.
+                if let handBack { await Self.wait(for: handBack, atMost: .seconds(5)) }
                 await nano.signOut(signedIn)
             }
         }
@@ -285,6 +289,7 @@ final class LiveAppModel: AppModel {
 
     private func tearDown() {
         machine.attach(api: nil)
+        waitingPush = nil
         artifacts.close()
         ArtifactOpener.wipeCache()
         registeredToken = nil
@@ -328,6 +333,7 @@ final class LiveAppModel: AppModel {
 
         case .threads(let list):
             threads = list
+            openWaitingPush()
             restoreLastThread()
             rebuildLists()
             if open != nil { redrawThread() }
@@ -384,6 +390,7 @@ final class LiveAppModel: AppModel {
 
         case .threadRemoved(let threadID):
             needsDecision.remove(threadID.rawValue)
+            ArtifactOpener.removeCache(thread: threadID.rawValue)
             if open?.id == threadID { showNewThread() }
 
         case .sessionEnded(let reason):
@@ -623,9 +630,23 @@ final class LiveAppModel: AppModel {
         if threads.contains(where: { $0.id.rawValue == target.threadID }) {
             select(target.threadID)
         } else {
-            // thread_not_found: the list stays on screen.
-            show("That thread is no longer here")
+            // Not in the list yet: wait for the next refresh (a few seconds)
+            // before saying it is gone.
+            waitingPush = target.threadID
+            let id = target.threadID
+            Task {
+                try? await Task.sleep(for: .seconds(8))
+                guard self.waitingPush == id else { return }
+                self.waitingPush = nil
+                self.show("That thread is no longer here")
+            }
         }
+    }
+
+    private func openWaitingPush() {
+        guard let id = waitingPush, threads.contains(where: { $0.id.rawValue == id }) else { return }
+        waitingPush = nil
+        select(id)
     }
 
     /// The `client_msg_id` the server will echo in `message.user` for this
@@ -769,6 +790,26 @@ final class LiveAppModel: AppModel {
         return NanodeClient.ServerConfig(
             nanodeURL: nanode, supabaseURL: supabase,
             publishableKey: server.publishableKey.trimmingCharacters(in: .whitespaces))
+    }
+}
+
+extension LiveAppModel {
+    /// Waits for `task`, or for `limit`, whichever comes first.
+    static func wait(for task: Task<Void, Never>, atMost limit: Duration) async {
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            let once = Once()
+            Task { await task.value; once.run { done.resume() } }
+            Task { try? await Task.sleep(for: limit); once.run { done.resume() } }
+        }
+    }
+
+    private final class Once {
+        private var ran = false
+        func run(_ body: () -> Void) {
+            guard !ran else { return }
+            ran = true
+            body()
+        }
     }
 }
 

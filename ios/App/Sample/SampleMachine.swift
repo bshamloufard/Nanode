@@ -10,7 +10,13 @@ enum DemoLaunch {
 
     /// `-demoScene machine` and `-demoScene machine-control` open the
     /// machine panel at launch.
-    static var opensMachine: Bool { scene?.hasPrefix("machine") ?? false }
+    static var opensMachine: Bool {
+        #if DEBUG
+        scene?.hasPrefix("machine") ?? false
+        #else
+        false
+        #endif
+    }
 }
 
 /// The demo's stand-in for the live view: a drawn desktop with a browser

@@ -12,17 +12,20 @@ enum AppEnvironment {
     /// The real backend, unless the app is launched with `-demoScene …`
     /// (sample data and a scripted agent, for judging the design).
     static var current: AppEnvironment {
+        #if DEBUG
         ProcessInfo.processInfo.arguments.contains("-demoScene") ? .demo : .live
+        #else
+        // Release builds always talk to a server; the demo is not reachable.
+        .live
+        #endif
     }
 
     @MainActor
     static func makeModel() -> any AppModel {
-        switch current {
-        case .demo:
-            DemoAppModel(launchArguments: ProcessInfo.processInfo.arguments)
-        case .live:
-            LiveAppModel()
-        }
+        #if DEBUG
+        if current == .demo { return DemoAppModel(launchArguments: ProcessInfo.processInfo.arguments) }
+        #endif
+        return LiveAppModel()
     }
 }
 

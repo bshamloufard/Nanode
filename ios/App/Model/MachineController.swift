@@ -1,6 +1,7 @@
 import Foundation
 import NanodeClient
 import NanodeProto
+import UIKit
 
 /// The machine panel's live view and control, against the backend.
 ///
@@ -24,6 +25,7 @@ final class MachineController {
     var onMessage: (String) -> Void = { _ in }
 
     private var api: APIClient?
+    private let defaults: UserDefaults
     private var threadID: UUIDString?
     private var thread: NanodeThread?
     private var visible = false
@@ -40,10 +42,25 @@ final class MachineController {
     /// Bumped on every leave: an answer to an older ask is thrown away
     /// (its URL never reaches the screen).
     private var generation = 0
+    /// Every control request, one after another: a hand-back waits for a
+    /// take-control still in flight, so the last one asked is the one applied.
+    private var controlChain: Task<Void, Never>?
+    /// The thread whose hand-back is being retried.
+    private var handingBack: UUIDString?
+
+    /// "This device took control of thread X": the thread id only, kept
+    /// until the hand-back is confirmed, so a kill or a lost request is
+    /// handed back at the next launch or return to the foreground.
+    private static let takenKey = "controlTakenThread"
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
 
     func attach(api: APIClient?) {
         if api == nil { _ = leave() }
         self.api = api
+        if api != nil { resumeHandBack() }
     }
 
     // MARK: Inputs
@@ -69,6 +86,14 @@ final class MachineController {
         next.control = Self.control(desktop)
         // A request is settled when the backend says what was asked.
         if next.controlPending, askedForUser == (next.control == .user) { next.controlPending = false }
+        next.takenHere = askedForUser
+        // The backend says the agent has it (or the desktop stopped): no
+        // hand-back is owed for this thread any more.
+        if next.control != .user, !askedForUser, let threadID, defaults.string(forKey: Self.takenKey) == threadID.rawValue,
+           desktop != nil {
+            defaults.removeObject(forKey: Self.takenKey)
+            next.handBackPending = false
+        }
         state = next
         if thread?.state == .active, !wasActive { parked = false }
         evaluate()
@@ -91,6 +116,7 @@ final class MachineController {
         foreground = value
         if value {
             parked = false
+            resumeHandBack()
             evaluate()
         } else {
             let keep = visible
@@ -101,39 +127,36 @@ final class MachineController {
 
     // MARK: Actions
 
+    /// Asked only from the warning's "Take control" (or "Continue" after
+    /// it): this visit then drives, once the backend says the user has it.
     func takeControl() {
-        guard let api, let threadID, case .showing = state.phase, state.control != .user else { return }
+        guard let api, let threadID, case .showing = state.phase else { return }
         askedForUser = true
-        state.controlPending = true
+        state.takenHere = true
+        state.controlPending = state.control != .user
+        defaults.set(threadID.rawValue, forKey: Self.takenKey)
         let generation = self.generation
-        Task {
+        enqueueControl { 
             do {
                 try await api.desktopControl(threadID, holder: .user)
                 self.expirePending(generation)
             } catch {
                 guard generation == self.generation else { return }
                 self.askedForUser = false
+                self.state.takenHere = false
                 self.state.controlPending = false
+                if self.state.control != .user { self.defaults.removeObject(forKey: Self.takenKey) }
                 self.onMessage(Self.controlMessage(error))
             }
         }
     }
 
     func handBack() {
-        guard let api, let threadID else { return }
+        guard let threadID else { return }
         askedForUser = false
+        state.takenHere = false
         state.controlPending = state.control == .user
-        let generation = self.generation
-        Task {
-            do {
-                try await api.desktopControl(threadID, holder: .agent)
-                self.expirePending(generation)
-            } catch {
-                guard generation == self.generation else { return }
-                self.state.controlPending = false
-                self.onMessage(Self.controlMessage(error))
-            }
-        }
+        handBackUntilConfirmed(threadID)
     }
 
     func retry() {
@@ -144,8 +167,8 @@ final class MachineController {
     }
 
     /// Hands control back if this visit may have taken it, and drops the
-    /// page. Returns the hand-back request, for a caller that must wait for
-    /// it (signing out).
+    /// page. Returns the first hand-back attempt, for a caller that must
+    /// wait for it (signing out).
     @discardableResult
     func leave() -> Task<Void, Never>? {
         generation += 1
@@ -161,9 +184,79 @@ final class MachineController {
         parked = false
         state.phase = .idle
         state.controlPending = false
+        state.takenHere = false
         visible = false
-        guard mustHandBack, let api, let threadID else { return nil }
-        return Task { try? await api.desktopControl(threadID, holder: .agent) }
+        guard mustHandBack, let threadID else { return nil }
+        return handBackUntilConfirmed(threadID)
+    }
+
+    // MARK: Control requests
+
+    private func enqueueControl(_ body: @escaping @MainActor () async -> Void) {
+        let previous = controlChain
+        controlChain = Task {
+            await previous?.value
+            await body()
+        }
+    }
+
+    /// `holder: agent`, after whatever is in flight, retried with backoff
+    /// until it is accepted (about two minutes at most), under a background
+    /// task so going to the background does not suspend it half-way. Stops
+    /// when the session ends; a thread that is asleep or has no screen has
+    /// given control back by itself. If it never gets through, the panel
+    /// and a toast say so, and the next launch or return to the foreground
+    /// tries again.
+    @discardableResult
+    private func handBackUntilConfirmed(_ threadID: UUIDString) -> Task<Void, Never>? {
+        guard api != nil else { return nil }
+        handingBack = threadID
+        enqueueControl {
+            let background = UIApplication.shared.beginBackgroundTask(withName: "nanode.handBack")
+            defer { if background != .invalid { UIApplication.shared.endBackgroundTask(background) } }
+            let delays: [Double] = [0, 1, 2, 4, 8, 15, 30, 60]
+            for (attempt, delay) in delays.enumerated() {
+                if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+                guard let api = self.api else { return }
+                do {
+                    try await api.desktopControl(threadID, holder: .agent)
+                    self.handBackConfirmed(threadID)
+                    return
+                } catch let error as APIError where ["thread_not_active", "desktop_unavailable", "thread_not_found"]
+                    .contains(error.code.rawValue) || error.code == .clientSignedOut
+                {
+                    // Asleep, no desktop, gone or signed out: nothing holds control.
+                    if error.code != .clientSignedOut { self.handBackConfirmed(threadID) }
+                    return
+                } catch {
+                    if attempt == 0, self.threadID == threadID { self.state.handBackPending = true }
+                }
+            }
+            if self.threadID == threadID {
+                self.state.handBackPending = true
+                self.state.controlPending = false
+            }
+            self.onMessage("Control has not been handed back yet")
+        }
+        return controlChain
+    }
+
+    private func handBackConfirmed(_ threadID: UUIDString) {
+        if defaults.string(forKey: Self.takenKey) == threadID.rawValue {
+            defaults.removeObject(forKey: Self.takenKey)
+        }
+        if handingBack == threadID { handingBack = nil }
+        if self.threadID == threadID {
+            state.handBackPending = false
+            expirePending(generation)
+        }
+    }
+
+    /// A hand-back owed from an earlier run or a lost request.
+    private func resumeHandBack() {
+        guard api != nil, let raw = defaults.string(forKey: Self.takenKey), let id = UUIDString(raw),
+              handingBack != id, !(askedForUser && threadID == id && visible) else { return }
+        handBackUntilConfirmed(id)
     }
 
     // MARK: Asking for the page
@@ -266,7 +359,10 @@ final class MachineController {
     /// Asks again a minute before the URL expires while the panel stays open.
     private func scheduleRefresh(before expiry: Date, generation: Int) {
         refreshTask?.cancel()
-        let delay = max(30, expiry.timeIntervalSinceNow - 60)
+        // A minute before it expires, by the device's clock, but between 5
+        // and 14 minutes: a clock that is ahead or behind can neither make
+        // it ask every few seconds nor wait past the usual 15-minute life.
+        let delay = min(14 * 60, max(5 * 60, expiry.timeIntervalSinceNow - 60))
         refreshTask = Task {
             try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled, generation == self.generation, self.wanted else { return }

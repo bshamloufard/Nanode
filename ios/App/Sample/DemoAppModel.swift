@@ -83,7 +83,8 @@ final class DemoAppModel: AppModel {
                 if visible {
                     self.machineView = MachineViewState(
                         phase: .sample, control: self.demoStartsInControl ? .user : .agent, controlPending: false,
-                        offline: false, lastToolLine: self.thread?.machine.detail)
+                        offline: false, lastToolLine: self.thread?.machine.detail,
+                        takenHere: self.demoStartsInControl)
                     self.demoStartsInControl = false
                 } else {
                     self.machineView = .idle
@@ -102,6 +103,7 @@ final class DemoAppModel: AppModel {
             try? await Task.sleep(for: .milliseconds(600))
             guard let self, self.machineView.phase == .sample else { return }
             self.machineView.control = holder
+            self.machineView.takenHere = holder == .user
             self.machineView.controlPending = false
             self.toast = ToastState(text: holder == .user ? "You're driving. The agent still sees the screen." : "Back to the agent")
         }

@@ -62,6 +62,14 @@ enum SampleArtifacts {
             let body: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 13)]
             ("1,000 requests from 50 addresses. 5 per minute per address accepted; the rest answered 429 with Retry-After."
                 as NSString).draw(in: CGRect(x: 56, y: 110, width: 500, height: 80), withAttributes: body)
+            // A link, to show that it is not opened without asking.
+            let link: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 13), .foregroundColor: UIColor.systemBlue,
+                                                       .underlineStyle: NSUnderlineStyle.single.rawValue]
+            let linkRect = CGRect(x: 56, y: 190, width: 400, height: 20)
+            ("Rate limiting guide (example.com)" as NSString).draw(in: linkRect, withAttributes: link)
+            // The link's rectangle is in PDF space (origin at the bottom).
+            let pdfRect = CGRect(x: linkRect.minX, y: page.height - linkRect.maxY, width: linkRect.width, height: linkRect.height)
+            if let url = URL(string: "https://example.com/rate-limits") { ctx.setURL(url, for: pdfRect) }
         }
         try? data.write(to: file)
         return file

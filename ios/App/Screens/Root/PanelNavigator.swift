@@ -136,12 +136,22 @@ struct PanelNavigator: View {
                 },
                 decisionSheetUp: $decisionSheetUp
             )
-            // The scrim: tap to close the sidebar.
+            // Displaced, the main panel takes no taps (a tap meant for the
+            // sliding sidebar must not land on a composer) and its fields
+            // give up the keyboard.
+            .allowsHitTesting(sidebar == 0 && machine == 0)
+            .environment(\.mainPanelDisplaced, sidebar > 0 || machine > 0)
+            // The scrim: tap to close the sidebar. Its colour fades in from
+            // nothing, so a clear layer with a shape takes the taps.
             Color.black
                 .opacity(sidebar * 0.5)
                 .clipShape(shape)
                 .ignoresSafeArea()
-                .allowsHitTesting(sidebar > 0.01)
+                .allowsHitTesting(false)
+            Color.clear
+                .contentShape(.rect)
+                .ignoresSafeArea()
+                .allowsHitTesting(sidebar > 0)
                 .onTapGesture { settle(sidebar: 0) }
                 .accessibilityAddTraits(.isButton)
                 .accessibilityLabel("Close threads")
@@ -296,16 +306,27 @@ private struct MachineHost: View {
     let visible: Bool
     let close: () -> Void
     @State private var remote = LiveViewRemote()
+    @State private var pageState: LiveViewRemote.PageState = .loading
 
     var body: some View {
         if let thread = model.thread {
             let view = model.machineView
             MachinePanel(
                 state: thread.machine, view: view, actions: model.machineActions, close: close,
-                visible: visible, remote: remote
+                visible: visible, remote: remote, screenConnected: screenConnected(view)
             ) {
-                MachineScreen(view: view, remote: remote, retry: model.machineActions.retry)
+                MachineScreen(view: view, remote: remote, pageState: $pageState, retry: model.machineActions.retry)
             }
+        }
+    }
+
+    /// Whether the screen can take control: the page is connected (or the
+    /// demo's sample is showing).
+    private func screenConnected(_ view: MachineViewState) -> Bool {
+        switch view.phase {
+        case .showing: pageState == .ready
+        case .sample: true
+        default: false
         }
     }
 }
@@ -315,22 +336,27 @@ private struct MachineHost: View {
 private struct MachineScreen: View {
     let view: MachineViewState
     let remote: LiveViewRemote
+    @Binding var pageState: LiveViewRemote.PageState
     let retry: () -> Void
-    @State private var pageState: LiveViewRemote.PageState = .loading
 
     var body: some View {
         switch view.phase {
         case .showing(let page):
             ZStack {
                 Palette.well
-                LiveViewScreen(page: page, interactive: view.userInControl, remote: remote,
+                LiveViewScreen(page: page, interactive: view.userInControl && pageState == .ready, remote: remote,
                                onState: { state in pageState = state })
                     .id(page.id)
-                if pageState != .ready {
-                    MachineScreenMessage(
-                        phase: pageState == .failed ? .error("The screen stopped answering") : .loading,
-                        retry: retry)
-                        .allowsHitTesting(pageState == .failed)
+                switch pageState {
+                case .ready:
+                    EmptyView()
+                case .loading:
+                    MachineScreenMessage(phase: .loading, retry: retry).allowsHitTesting(false)
+                case .failed:
+                    MachineScreenMessage(phase: .error("The screen stopped answering"), retry: retry)
+                case .disconnected:
+                    // noVNC's own overlay is hidden; nothing to do but wait or leave.
+                    MachineScreenMessage(phase: .unavailable, retry: retry, allowsRetry: false)
                 }
             }
             .onChange(of: page.id) { _, _ in pageState = .loading }
@@ -340,4 +366,10 @@ private struct MachineScreen: View {
             MachineScreenMessage(phase: view.phase, retry: retry)
         }
     }
+}
+
+extension EnvironmentValues {
+    /// The sidebar or the machine panel is opening or open: the main
+    /// panel's text fields resign.
+    @Entry var mainPanelDisplaced = false
 }

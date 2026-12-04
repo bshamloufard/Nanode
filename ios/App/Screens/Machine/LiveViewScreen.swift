@@ -58,12 +58,16 @@ struct LiveViewScreen: UIViewRepresentable {
 
         let origin = page.origin
         Task { @MainActor in
-            // The rule list names only the origin, never the path that is
-            // the credential.
-            if let rules = await Self.originRules(origin) {
-                webView.configuration.userContentController.add(rules)
+            // The rule list names the page's origin, so it is compiled into a
+            // store of its own in a fresh temporary directory, removed as
+            // soon as the list is in use: the host is never left on disk. A
+            // list that does not compile means no page at all.
+            guard let rules = await Self.originRules(origin) else {
+                context.coordinator.onState(.disconnected)
+                return
             }
             guard context.coordinator.webView === webView else { return }
+            webView.configuration.userContentController.add(rules)
             context.coordinator.load()
         }
         return webView
@@ -112,12 +116,15 @@ struct LiveViewScreen: UIViewRepresentable {
         (function () {
           var style = document.createElement('style');
           style.textContent = '#noVNC_control_bar_anchor, #noVNC_hint_anchor, #noVNC_connect_dlg, \
-        #noVNC_credentials_dlg, #noVNC_fallback_error { display: none !important; } \
+        #noVNC_credentials_dlg, #noVNC_fallback_error, #noVNC_status, #noVNC_transition, \
+        #noVNC_bell { display: none !important; } \
         body { background: #111113 !important; }';
           document.documentElement.appendChild(style);
         })();
         """
 
+    /// Blocks every load that is not on the page's own origin (scheme, host
+    /// and port), WebSockets included; nothing else of the URL is in it.
     private static func originRules(_ origin: String) async -> WKContentRuleList? {
         let escaped = NSRegularExpression.escapedPattern(for: origin + "/")
         let ws = NSRegularExpression.escapedPattern(
@@ -130,8 +137,28 @@ struct LiveViewScreen: UIViewRepresentable {
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: rules),
               let json = String(data: data, encoding: .utf8) else { return nil }
-        return try? await WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "nanode-live-view-origin", encodedContentRuleList: json)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nanode-rules-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        guard (try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)) != nil,
+              let store = WKContentRuleListStore(url: directory) else { return nil }
+        // The compiled list is mapped into memory; the directory goes at once.
+        return try? await store.compileContentRuleList(forIdentifier: "live-view", encodedContentRuleList: json)
+    }
+
+    /// Identifiers earlier builds compiled into the default store; one of
+    /// them named a live view's host.
+    private static let retiredRuleListIDs = ["nanode-live-view-origin", "nanode-live-view-first-party"]
+
+    /// At launch: removes them, and any temporary rule stores left behind.
+    static func removeRetiredRuleLists() {
+        if let store = WKContentRuleListStore.default() {
+            for id in retiredRuleListIDs { store.removeContentRuleList(forIdentifier: id) { _ in } }
+        }
+        let tmp = FileManager.default.temporaryDirectory
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: tmp.path)) ?? [] where name.hasPrefix("nanode-rules-") {
+            try? FileManager.default.removeItem(at: tmp.appendingPathComponent(name))
+        }
     }
 
     // MARK: Delegate
@@ -174,8 +201,8 @@ struct LiveViewScreen: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             guard LiveViewScreen.isThePage(webView.url, page) else { return }
-            onState(.ready)
-            remote.pageReady()
+            // Ready once noVNC says it is connected (the remote watches).
+            remote.pageReady { [weak self] state in self?.onState(state) }
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
@@ -217,7 +244,7 @@ struct LiveViewScreen: UIViewRepresentable {
 /// call back.
 @MainActor
 final class LiveViewRemote {
-    enum PageState: Equatable { case loading, ready, failed }
+    enum PageState: Equatable { case loading, ready, failed, disconnected }
 
     /// The keys of the design's key row.
     enum Key: String, CaseIterable, Identifiable {
@@ -246,11 +273,55 @@ final class LiveViewRemote {
         ready = false
         chain?.cancel()
         chain = nil
+        watch?.cancel()
+        watch = nil
     }
 
-    func pageReady() {
+    private var watch: Task<Void, Never>?
+
+    /// The page loaded: watch noVNC's connection state (the class it puts
+    /// on the document) until it connects, then while it stays connected.
+    /// The answer is checked against the four states noVNC has.
+    func pageReady(_ report: @escaping (PageState) -> Void) {
         ready = true
-        apply()
+        watch?.cancel()
+        watch = Task { [weak self] in
+            var connected = false
+            var waited = 0.0
+            while !Task.isCancelled {
+                guard let self, let state = await self.connectionState() else { return }
+                if state == "connected" {
+                    if !connected {
+                        connected = true
+                        self.apply()
+                        report(.ready)
+                    }
+                } else if state == "connecting" {
+                    if !connected, waited > 30 { report(.disconnected); return }
+                } else if connected || waited > 30 {
+                    // noVNC's own disconnected overlay is hidden; the panel says it.
+                    report(.disconnected)
+                    return
+                }
+                waited += 1
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    private func connectionState() async -> String? {
+        guard ready, let webView, let page, LiveViewScreen.isThePage(webView.url, page) else { return nil }
+        let answer = try? await webView.callAsyncJavaScript("""
+            const c = document.documentElement.classList;
+            if (c.contains('noVNC_connected')) return 'connected';
+            if (c.contains('noVNC_connecting') || c.contains('noVNC_reconnecting')) return 'connecting';
+            if (c.contains('noVNC_disconnecting')) return 'disconnecting';
+            return 'other';
+            """, arguments: [:], in: nil, contentWorld: .page)
+        guard let text = answer as? String, ["connected", "connecting", "disconnecting", "other"].contains(text) else {
+            return "other"
+        }
+        return text
     }
 
     func setViewOnly(_ value: Bool) {
@@ -271,38 +342,66 @@ final class LiveViewRemote {
     }
 
     /// Text typed character by character (a newline is Return).
+    /// Text typed one character per call, so it can be stopped between
+    /// characters (``cancelTyping()``). A newline is Return.
     func type(_ text: String, modifiers: [Key] = []) {
         guard !text.isEmpty else { return }
-        run("""
-            const k = await keys();
-            if (!k) return false;
-            let first = true;
-            for (const ch of text) {
-              const held = first ? modifiers : [];
-              for (const m of held) k.rfb.sendKey(k.map[m][0], k.map[m][1], true);
-              if (ch === '\\n') k.rfb.sendKey(k.map.enter[0], k.map.enter[1]);
-              else k.rfb.sendKey(k.syms.lookup(ch.codePointAt(0)));
-              for (const m of held.slice().reverse()) k.rfb.sendKey(k.map[m][0], k.map[m][1], false);
-              first = false;
-              // Paced: the desktop's server drops keys sent back to back.
-              await k.pause();
-            }
-            return true;
-            """, ["text": text, "modifiers": modifiers.map(\.rawValue)])
+        let generation = typingGeneration
+        var first = true
+        for ch in text {
+            let held = first ? modifiers.map(\.rawValue) : []
+            first = false
+            run("""
+                const k = await keys();
+                if (!k) return false;
+                for (const m of held) k.rfb.sendKey(k.map[m][0], k.map[m][1], true);
+                if (ch === '\\n') k.rfb.sendKey(k.map.enter[0], k.map.enter[1]);
+                else k.rfb.sendKey(k.syms.lookup(ch.codePointAt(0)));
+                for (const m of held.slice().reverse()) k.rfb.sendKey(k.map[m][0], k.map[m][1], false);
+                // Paced: the desktop's server drops keys sent back to back.
+                await k.pause();
+                return true;
+                """, ["ch": String(ch), "held": held], typing: generation, delivered: 1)
+        }
     }
 
     func backspace(_ count: Int) {
         guard count > 0 else { return }
-        run("""
-            const k = await keys();
-            if (!k) return false;
-            for (let i = 0; i < count; i++) {
-              k.rfb.sendKey(k.map.backspace[0], k.map.backspace[1]);
-              await k.pause();
-            }
-            return true;
-            """, ["count": count])
+        let generation = typingGeneration
+        for _ in 0..<count {
+            run("""
+                const k = await keys();
+                if (!k) return false;
+                k.rfb.sendKey(k.map.backspace[0], k.map.backspace[1]);
+                await k.pause();
+                return true;
+                """, [:], typing: generation, delivered: -1)
+        }
     }
+
+    /// Stops sending what is still queued of earlier typing (the field was
+    /// cleared, control was lost). Returns how many characters reached the
+    /// page since the last reset, and starts counting again.
+    @discardableResult
+    func cancelTyping() -> Int {
+        typingGeneration += 1
+        defer { delivered = 0 }
+        return delivered
+    }
+
+    /// Starts counting again once everything queued so far has been sent.
+    func resetCount() {
+        let previous = chain
+        chain = Task { [weak self] in
+            await previous?.value
+            self?.delivered = 0
+        }
+    }
+
+    /// Characters typed into the page since the last reset (backspaces
+    /// subtract).
+    private(set) var delivered = 0
+    private var typingGeneration = 0
 
     private func apply() {
         run("""
@@ -317,7 +416,7 @@ final class LiveViewRemote {
     /// Runs `body` in the page, after a prelude that finds noVNC's objects
     /// (the same module instances the page loaded), only while the web view
     /// shows the page this remote was given.
-    private func run(_ body: String, _ arguments: [String: Any]) {
+    private func run(_ body: String, _ arguments: [String: Any], typing generation: Int? = nil, delivered count: Int = 0) {
         guard ready, let webView, let page, LiveViewScreen.isThePage(webView.url, page) else { return }
         let prelude = """
             const keys = async () => {
@@ -339,10 +438,13 @@ final class LiveViewRemote {
 
             """
         let previous = chain
-        chain = Task { [weak webView] in
+        chain = Task { [weak self, weak webView] in
             await previous?.value
             guard let webView, !Task.isCancelled, LiveViewScreen.isThePage(webView.url, page) else { return }
-            _ = try? await webView.callAsyncJavaScript(prelude + body, arguments: arguments, in: nil, contentWorld: .page)
+            if let generation, generation != self?.typingGeneration { return }
+            let sent = try? await webView.callAsyncJavaScript(
+                prelude + body, arguments: arguments, in: nil, contentWorld: .page)
+            if count != 0, (sent as? Bool) == true { self?.delivered += count }
         }
     }
 }

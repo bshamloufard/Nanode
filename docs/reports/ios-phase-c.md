@@ -107,10 +107,47 @@ what WebKit logs of the page's console; whether `AVPlayer` follows
 remote references inside a video file; whether Xcode's export rewrites
 the push entitlement from `development` for a release build.
 
-## Open at this checkpoint
+## After the fixes
 
-The review's findings and five small faults seen during the exit test
-(the typing field drawn over the key row, noVNC's own status toast, the
-keyboard left up under a side panel, an untested scrolling hint, and R1
-again) are being fixed; this file's next revision says what became of
-each.
+The review's findings and the five faults seen during the exit test
+were fixed by the phase's implementer. "On the stack" means it was seen
+working against the local stand-ins; "in code" means it was changed and
+builds, and was not exercised.
+
+| # | What was done | Shown |
+|---|---|---|
+| R1 | The rule list is compiled into a store under a fresh temporary directory that is deleted as soon as the list is in use; a failed compile loads nothing; at launch the identifiers earlier builds wrote are removed from WebKit's default store | On the stack: the default store's folder is empty, no temporary rule directory is left, and a search of the app's data for the live view's port finds nothing while the view is open and after it closes |
+| R2 | Every control request goes through one chain, so a hand-back waits for a take-control in flight | In code; the race could not be produced by hand |
+| R3 | The hand-back runs under a background task and retries with backoff until the backend says the agent holds control; the device remembers the thread it took control of (the id only) and hands back at the next launch or return to the foreground; an unconfirmed hand-back is said on screen | On the stack for the kill: the app killed in control left the log at `control: user`; relaunching handed back within seconds. The offline and background retries: in code |
+| R4 | The panel is interactive only when this visit asked for control after its warning; otherwise "In control from elsewhere", with Hand back and Continue (which warns first) | On the stack |
+| R5 | A link in a PDF shows its full address and opens outside the app only on a tap; only `http` and `https` are offered | On sample bytes |
+| R6 | The panel's screen and the artifact viewer are covered whenever the app is not active | In code |
+| R7 | Renewal is counted from when the answer arrived and cannot re-ask more often than every five minutes | In code |
+| R8 | Hand back is on screen whenever the backend says the user holds control, whatever the page shows; a dropped noVNC connection becomes the panel's own "No screen right now" | On the stack |
+| R9 | The text viewer reads at most the first MiB; images are downsampled; Save to Files reads lazily. **Not done:** the download itself is still whole in memory before it is written | Partly |
+| R10 | The artifact cache is kept per thread and expiry, removed with the thread and swept at sign-in; file names lose control characters and are capped; a push for a thread not yet listed waits for the list; typing can be cancelled; the demo is compiled out of release builds | In code, except typing |
+
+The five faults: the typing field has its own row above the keys; the
+noVNC page's own toast, overlays and bell are hidden, and its connection
+state is read once a second and shown as the panel's own; a side panel
+opening resigns the keyboard, and the main panel takes no taps while it
+is moved aside; scrolling the desktop with two fingers was tried on a
+long page and works.
+
+**What happens to control when the app is killed while in control.** On
+the server it stays the user's until the thread's last live view ends:
+by expiry (15 minutes by default, an hour at most), by a newer live
+view, or when the thread goes to sleep. The page's connection closing
+does not end a live view. With R3 the app hands back the next time it
+runs; if it never runs again, the server's expiry is the only backstop.
+That window, in which the agent has no input tools, is worth a look on
+the backend (a live view could end when its last connection has been
+gone for a minute).
+
+## Still open
+
+- The download of an artifact into memory (R9), which needs a
+  file-returning download in the package.
+- The push entitlement says `development`; whether Xcode's export
+  rewrites it for a release build is unchecked until the first archive.
+- Everything under "What this does not show".

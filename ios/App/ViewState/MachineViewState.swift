@@ -70,14 +70,23 @@ nonisolated struct MachineViewState: Sendable, Equatable {
     var offline: Bool
     /// The newest tool line, for the terminal area.
     var lastToolLine: String?
+    /// This visit asked for control, after its warning.
+    var takenHere = false
+    /// A hand-back has not been confirmed yet.
+    var handBackPending = false
 
     static let idle = MachineViewState(phase: .idle, control: .none, controlPending: false, offline: false,
                                        lastToolLine: nil)
 
+    /// The backend says the user holds control, but not because this visit
+    /// asked (an earlier run, or another device).
+    var controlFromElsewhere: Bool { control == .user && !takenHere }
+
     /// Whether the user may type and touch: the backend says the user
-    /// holds control and a page is showing.
+    /// holds control, this visit asked for it after the warning, and a page
+    /// is showing.
     var userInControl: Bool {
-        guard control == .user else { return false }
+        guard control == .user, takenHere else { return false }
         switch phase {
         case .showing, .sample: return true
         default: return false

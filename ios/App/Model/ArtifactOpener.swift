@@ -47,7 +47,7 @@ final class ArtifactOpener {
         -> ArtifactViewerState.Phase
     {
         let id = artifact.artifactID.rawValue
-        if let cached = cachedFile(id), let content = content(of: artifact, file: cached, mime: artifact.mime) {
+        if let cached = cachedFile(id, thread: threadID), let content = content(of: artifact, file: cached, mime: artifact.mime) {
             return .ready(content)
         }
         do {
@@ -55,7 +55,7 @@ final class ArtifactOpener {
             let signed = try await api.artifactURL(threadID, artifactID: artifact.artifactID)
             let (data, served) = try await api.download(signed.url)
             let mime = artifact.mime ?? served.map { $0.split(separator: ";")[0].trimmingCharacters(in: .whitespaces) }
-            let file = try store(data, id: id, mime: mime)
+            let file = try store(data, id: id, thread: threadID, expires: artifact.expiresAt?.date, mime: mime)
             guard let content = content(of: artifact, file: file, mime: mime) else {
                 return .failed("This file can't be shown.")
             }
@@ -79,10 +79,13 @@ final class ArtifactOpener {
         case "image/png", "image/jpeg": return .image(file: file)
         case "application/pdf": return .pdf(file: file)
         case "text/plain":
-            guard let data = try? Data(contentsOf: file) else { return nil }
-            let limit = 1_000_000
-            let text = String(decoding: data.prefix(limit), as: UTF8.self)
-            return .text(text, diff: artifact.kind == .diff, truncated: data.count > limit)
+            // At most the first MiB is read and shown, with a line saying so.
+            let limit = 1 << 20
+            guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+            defer { try? handle.close() }
+            let data = (try? handle.read(upToCount: limit)) ?? Data()
+            let text = String(decoding: data, as: UTF8.self)
+            return .text(text, diff: artifact.kind == .diff, truncated: size > Int64(limit))
         default:
             if type.isEmpty {
                 switch artifact.kind {
@@ -91,11 +94,15 @@ final class ArtifactOpener {
                 default: break
                 }
             }
-            return .file(file: file, name: fileName(artifact, mime: type), bytes: size)
+            return .file(file: file, name: Self.fileName(artifact, mime: type), bytes: size)
         }
     }
 
     // MARK: The cache
+    //
+    // Caches/Artifacts/<thread id>/<artifact id>.<expiry seconds>.<ext>: by
+    // thread, so a thread's bytes go with it; with the expiry in the name,
+    // so expired bytes are swept without reading anything.
 
     static var cacheDirectory: URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -107,22 +114,50 @@ final class ArtifactOpener {
         try? FileManager.default.removeItem(at: cacheDirectory)
     }
 
-    private static func cachedFile(_ id: String) -> URL? {
-        guard isSafeID(id), let names = try? FileManager.default.contentsOfDirectory(atPath: cacheDirectory.path) else {
-            return nil
-        }
-        return names.first { $0.hasPrefix(id + ".") }.map { cacheDirectory.appendingPathComponent($0) }
+    /// Removes a thread's downloaded artifacts (the thread is gone).
+    static func removeCache(thread: String) {
+        guard UUID(uuidString: thread) != nil else { return }
+        try? FileManager.default.removeItem(at: cacheDirectory.appendingPathComponent(thread, isDirectory: true))
     }
 
-    private static func store(_ data: Data, id: String, mime: String?) throws -> URL {
-        guard isSafeID(id) else { throw CocoaError(.fileWriteInvalidFileName) }
-        try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
-        let file = cacheDirectory.appendingPathComponent("\(id).\(fileExtension(mime))")
+    /// Removes bytes whose `expires_at` has passed (at launch).
+    static func sweepExpired(now: Date = Date()) {
+        let fm = FileManager.default
+        for thread in (try? fm.contentsOfDirectory(atPath: cacheDirectory.path)) ?? [] {
+            let dir = cacheDirectory.appendingPathComponent(thread, isDirectory: true)
+            for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] {
+                let parts = name.split(separator: ".")
+                if parts.count == 3, let expiry = TimeInterval(parts[1]), expiry > 0, expiry < now.timeIntervalSince1970 {
+                    try? fm.removeItem(at: dir.appendingPathComponent(name))
+                }
+            }
+        }
+    }
+
+    private static func cachedFile(_ id: String, thread: UUIDString) -> URL? {
+        guard isSafeID(id), isSafeID(thread.rawValue) else { return nil }
+        let dir = cacheDirectory.appendingPathComponent(thread.rawValue, isDirectory: true)
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path),
+              let name = names.first(where: { $0.hasPrefix(id + ".") }) else { return nil }
+        let parts = name.split(separator: ".")
+        if parts.count == 3, let expiry = TimeInterval(parts[1]), expiry > 0, expiry < Date().timeIntervalSince1970 {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+            return nil
+        }
+        return dir.appendingPathComponent(name)
+    }
+
+    private static func store(_ data: Data, id: String, thread: UUIDString, expires: Date?, mime: String?) throws -> URL {
+        guard isSafeID(id), isSafeID(thread.rawValue) else { throw CocoaError(.fileWriteInvalidFileName) }
+        let dir = cacheDirectory.appendingPathComponent(thread.rawValue, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let expiry = Int64(expires?.timeIntervalSince1970 ?? 0)
+        let file = dir.appendingPathComponent("\(id).\(expiry).\(fileExtension(mime))")
         try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         return file
     }
 
-    /// Artifact ids are UUIDs; anything else never names a file.
+    /// Artifact and thread ids are UUIDs; anything else never names a file.
     private static func isSafeID(_ id: String) -> Bool {
         UUID(uuidString: id) != nil
     }
@@ -139,12 +174,16 @@ final class ArtifactOpener {
         }
     }
 
-    private static func fileName(_ artifact: ArtifactCreated, mime: String) -> String {
-        let base = artifact.title
-            .components(separatedBy: CharacterSet(charactersIn: "/\\:?%*|\"<>"))
-            .joined(separator: "-")
+    /// The name offered to "Save to Files": the title without path
+    /// separators, control characters or bidirectional overrides (which
+    /// could disguise the extension), at most 80 characters.
+    static func fileName(_ artifact: ArtifactCreated, mime: String) -> String {
+        let banned = CharacterSet(charactersIn: "/\\:?%*|\"<>")
+            .union(.controlCharacters)
+            .union(CharacterSet(charactersIn: "\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}\u{061C}"))
+        let cleaned = String(String.UnicodeScalarView(artifact.title.unicodeScalars.map { banned.contains($0) ? "-" : $0 }))
             .trimmingCharacters(in: .whitespaces)
-        let ext = fileExtension(mime)
-        return (base.isEmpty ? "artifact" : base) + "." + ext
+        let base = String((cleaned.isEmpty ? "artifact" : cleaned).prefix(80))
+        return base + "." + fileExtension(mime)
     }
 }
