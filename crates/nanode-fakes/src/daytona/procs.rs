@@ -60,7 +60,6 @@ pub fn home(dir: &Path, user: &str) -> PathBuf {
 
 /// Lays out a new sandbox directory.
 pub async fn make_sandbox_dir(dir: &Path, user: &str) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     for d in [
         home(dir, user),
         dir.join("run/nanode"),
@@ -71,9 +70,12 @@ pub async fn make_sandbox_dir(dir: &Path, user: &str) -> std::io::Result<()> {
     ] {
         tokio::fs::create_dir_all(&d).await?;
     }
+    // Run as soon as a process starts, maybe while this process starts
+    // another sandbox's: see [`crate::executable`].
     let sudo = fake_dir(dir).join("bin/sudo");
-    tokio::fs::write(&sudo, SUDO_SHIM).await?;
-    tokio::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).await?;
+    tokio::task::spawn_blocking(move || crate::executable::write(&sudo, SUDO_SHIM))
+        .await
+        .map_err(std::io::Error::other)??;
     Ok(())
 }
 

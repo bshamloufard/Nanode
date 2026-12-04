@@ -1132,12 +1132,11 @@ fn live_descendants(root: i32) -> Vec<i32> {
 async fn a_harness_a_killed_daemon_left_running_is_ended_by_the_next() {
     let fakes = tempfile::tempdir().expect("tmp");
     let hung = fakes.path().join("hung-harness");
-    std::fs::write(
+    nanode_fakes::executable::write(
         &hung,
         "#!/bin/sh\ntrap '' HUP TERM\nsleep 1000 &\nif command -v setsid >/dev/null; then setsid sleep 1001 & fi\nwait\n",
     )
     .expect("write");
-    std::fs::set_permissions(&hung, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("chmod");
     let mut sb = common::Sandbox::new(hung);
     let cp = Cp::start(&sb.git_root).await;
     sb.write_boot(&cp, "tok-boot-1");

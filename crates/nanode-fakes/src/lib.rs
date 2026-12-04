@@ -6,6 +6,7 @@
 pub mod anthropic;
 pub mod apns;
 pub mod daytona;
+pub mod executable;
 pub mod github;
 mod keys;
 pub mod s3;
