@@ -28,6 +28,8 @@ enum AppEnvironment {
 
 @main
 struct NanodeApp: App {
+    /// The device token and the notification centre's delegate.
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var model: any AppModel = AppEnvironment.makeModel()
     @Environment(\.scenePhase) private var scenePhase
 

@@ -249,6 +249,8 @@ enum SampleData {
                 .artifact(ArtifactState(id: "art-shot", kind: .screenshot, title: "Login page, locked", detail: "1280×800 · 214 KB", expired: false, link: nil)),
                 .artifact(ArtifactState(id: "art-diff", kind: .diff, title: "Changes", detail: "+86 −4 · 3 files", expired: false, link: nil)),
                 .artifact(ArtifactState(id: "art-file", kind: .file, title: "load-test.txt", detail: "12 KB", expired: false, link: nil)),
+                .artifact(ArtifactState(id: "art-pdf", kind: .file, title: "Load test report", detail: "1 page · 18 KB", expired: false, link: nil)),
+                .artifact(ArtifactState(id: "art-zip", kind: .file, title: "Playwright traces", detail: "2.3 MB", expired: false, link: nil)),
                 .artifact(ArtifactState(id: "art-pr", kind: .pullRequest, title: "Rate-limit POST /login (#489)", detail: "github.com", expired: false, link: URL(string: "https://github.com/northwind/api/pull/489"))),
                 .artifact(ArtifactState(id: "art-preview", kind: .preview, title: "Preview deployment", detail: "login-rl.preview.northwind.dev", expired: false, link: URL(string: "https://login-rl.preview.northwind.dev"))),
                 .artifact(ArtifactState(id: "art-old", kind: .video, title: "First attempt (before the fix)", detail: "1:10 · 5.4 MB", expired: true, link: nil)),

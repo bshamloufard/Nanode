@@ -28,6 +28,8 @@ nonisolated struct ThreadInputs: Sendable {
     /// A pending approval the user has already answered here; its card
     /// stops offering buttons until the log says how it ended.
     var answeredApprovals: Set<String> = []
+    /// Stored artifacts the server answered 404 `artifact_not_found` for.
+    var expiredArtifacts: Set<String> = []
 }
 
 /// Pure functions from what the backend sent to what the screens show.
@@ -107,7 +109,9 @@ nonisolated enum ThreadMapper {
 
             case .artifact(let artifact):
                 flushSteps()
-                entries.append(.artifact(self.artifact(artifact, now: now)))
+                var card = self.artifact(artifact, now: now)
+                if input.expiredArtifacts.contains(card.id) { card.expired = true }
+                entries.append(.artifact(card))
 
             case .notice(let notice):
                 flushSteps()

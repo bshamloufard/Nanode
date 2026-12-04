@@ -15,7 +15,13 @@ protocol AppModel: AnyObject, Observable {
     var thread: ThreadScreenState? { get }
     var settings: SettingsState { get }
     var toast: ToastState? { get }
+    /// The open thread's machine panel: its live view and who holds control.
+    var machineView: MachineViewState { get }
+    /// A stored artifact being shown, or nil.
+    var artifactViewer: ArtifactViewerState? { get }
 
     var appActions: AppActions { get }
     var threadActions: ThreadActions { get }
+    var machineActions: MachineActions { get }
+    var artifactActions: ArtifactViewerActions { get }
 }

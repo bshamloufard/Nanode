@@ -36,6 +36,12 @@ targets:
       - path: App
         excludes:
           - "**/.DS_Store"
+    # Push: APNs' development environment (the simulator registers with it
+    # too). A release build signed for the App Store needs "production".
+    entitlements:
+      path: App/Resources/Nanode.entitlements
+      properties:
+        aps-environment: development
     info:
       path: App/Resources/Info.plist
       properties:

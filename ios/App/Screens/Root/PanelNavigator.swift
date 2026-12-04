@@ -64,7 +64,7 @@ struct PanelNavigator: View {
                 .accessibilityHidden(sidebar < 0.5)
 
                 if hasThread {
-                    MachineHost(model: model, close: { settle(machine: 0) })
+                    MachineHost(model: model, visible: machine == 1, close: { settle(machine: 0) })
                         .frame(width: width)
                         .offset(x: (1 - machine) * (width + 40))
                         .shadow(color: .black.opacity(machine > 0 ? 0.6 : 0), radius: 30, x: -20)
@@ -82,8 +82,31 @@ struct PanelNavigator: View {
             .onChange(of: hasThread) { _, has in
                 if !has { machine = 0 }
             }
+            // Another thread (from the list or a push): the machine panel
+            // belongs to the old one and closes.
+            .onChange(of: model.sidebar.selectedID) { _, _ in
+                if machine > 0 { machine = 0 }
+            }
+            // The panel settled on screen, or left it: the live view is
+            // asked for only while it is there, and leaving hands back.
+            .onChange(of: machine == 1) { _, settled in
+                if settled { model.machineActions.panelVisible(true) }
+            }
+            .onChange(of: machine == 0) { _, gone in
+                if gone { model.machineActions.panelVisible(false) }
+            }
         }
         .background(Color.black.ignoresSafeArea())
+        .fullScreenCover(item: Binding(
+            get: { model.artifactViewer },
+            set: { if $0 == nil { model.artifactActions.close() } }
+        )) { viewer in
+            ArtifactViewer(state: viewer, close: model.artifactActions.close)
+        }
+        .task {
+            // The demo's machine scenes open the panel at launch.
+            if DemoLaunch.opensMachine { settle(machine: 1) }
+        }
         .sheet(isPresented: $showSettings) {
             SettingsSheet(state: model.settings, signOut: {
                 showSettings = false
@@ -270,19 +293,51 @@ private struct MainBackground: View {
 /// The machine panel for the open thread.
 private struct MachineHost: View {
     let model: any AppModel
+    let visible: Bool
     let close: () -> Void
+    @State private var remote = LiveViewRemote()
 
     var body: some View {
         if let thread = model.thread {
+            let view = model.machineView
             MachinePanel(
-                state: thread.machine,
-                tone: thread.machine.tone,
-                close: close
+                state: thread.machine, view: view, actions: model.machineActions, close: close,
+                visible: visible, remote: remote
             ) {
-                MachineScreenPlaceholder()
-            } terminal: {
-                MachineTerminalPlaceholder()
+                MachineScreen(view: view, remote: remote, retry: model.machineActions.retry)
             }
+        }
+    }
+}
+
+/// The screen area: the live page, the demo's sample, or what is said when
+/// there is nothing to show.
+private struct MachineScreen: View {
+    let view: MachineViewState
+    let remote: LiveViewRemote
+    let retry: () -> Void
+    @State private var pageState: LiveViewRemote.PageState = .loading
+
+    var body: some View {
+        switch view.phase {
+        case .showing(let page):
+            ZStack {
+                Palette.well
+                LiveViewScreen(page: page, interactive: view.userInControl, remote: remote,
+                               onState: { state in pageState = state })
+                    .id(page.id)
+                if pageState != .ready {
+                    MachineScreenMessage(
+                        phase: pageState == .failed ? .error("The screen stopped answering") : .loading,
+                        retry: retry)
+                        .allowsHitTesting(pageState == .failed)
+                }
+            }
+            .onChange(of: page.id) { _, _ in pageState = .loading }
+        case .sample:
+            SampleMachineScreen(inControl: view.userInControl)
+        default:
+            MachineScreenMessage(phase: view.phase, retry: retry)
         }
     }
 }

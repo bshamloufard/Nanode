@@ -1,0 +1,43 @@
+Change the status page to say the change is done, send me a video of it, then open a form and wait for me.
+
+[[nanode-fake-script
+1:
+  say: I'll serve the page first.
+  bash: printf '%s\n' '<!doctype html>' '<html><head><title>Status page</title>' '<style>html, body { margin: 0; height: 100%; background: #c01010; color: #fff; font: 48px sans-serif; }</style>' '</head><body><h1 id="status">Before the change</h1></body></html>' > index.html
+  | nohup python3 -m http.server 8765 --bind 127.0.0.1 > /dev/null 2>&1 &
+  | echo $! > .server.pid
+  | for i in $(seq 1 200); do curl -sf -o /dev/null http://127.0.0.1:8765/index.html && break; sleep 0.05; done
+  | curl -sf http://127.0.0.1:8765/index.html | grep -o 'Before the change'
+2:
+  tool: record_screen {"action": "start"}
+3:
+  tool: browser_open {"url": "http://127.0.0.1:8765/index.html"}
+4:
+  tool: browser_snapshot {}
+5:
+  bash: sleep 1 && sed -i 's/#c01010/#10a010/; s/Before the change/After the change/' index.html && grep -o 'After the change' index.html
+6:
+  tool: browser_open {"url": "http://127.0.0.1:8765/index.html"}
+7:
+  tool: browser_snapshot {}
+8:
+  tool: browser_eval {"expression": "document.getElementById('status').textContent + ' on ' + getComputedStyle(document.body).backgroundColor"}
+9:
+  bash: sleep 1
+10:
+  tool: record_screen {"action": "stop", "title": "The status page after the change"}
+11:
+  echo-result
+  bash: kill $(cat .server.pid) && rm .server.pid
+12:
+  say: The page says the change is done; the video shows it. Now a form for you.
+  tool: browser_open {"url": "data:text/html,<title>Form</title><input id=note aria-label=Note autofocus style=font-size:40px;width:100vw;height:60vh;box-sizing:border-box>"}
+13:
+  tool: screen_click {"x": 640, "y": 300}
+14:
+  bash: sleep 300
+15:
+  tool: browser_eval {"expression": "'The field says: ' + document.getElementById('note').value"}
+16:
+  echo-result
+]]

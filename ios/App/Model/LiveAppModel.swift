@@ -17,6 +17,8 @@ final class LiveAppModel: AppModel {
     var thread: ThreadScreenState?
     var settings: SettingsState
     var toast: ToastState?
+    var machineView: MachineViewState = .idle
+    var artifactViewer: ArtifactViewerState?
 
     // MARK: What the engine gave us
 
@@ -40,6 +42,15 @@ final class LiveAppModel: AppModel {
     /// The thread to reopen at launch, until the list has it or the user
     /// goes somewhere else.
     @ObservationIgnored private var restoreThread: String?
+    /// The machine panel's live view and control (phase C).
+    @ObservationIgnored private let machine = MachineController()
+    /// Stored artifacts opened from their cards.
+    @ObservationIgnored private let artifacts = ArtifactOpener()
+    @ObservationIgnored private let push = PushCoordinator.shared
+    /// A thread a push's tap asked for before the session was running.
+    @ObservationIgnored private var pushThread: String?
+    /// The token last sent with `PUT /v1/devices/{id}` in this session.
+    @ObservationIgnored private var registeredToken: String?
 
     private struct OpenThread {
         var id: UUIDString
@@ -51,6 +62,7 @@ final class LiveAppModel: AppModel {
         var isLoadingOlder = false
         var loaded = false
         var answered: Set<String> = []
+        var expiredArtifacts: Set<String> = []
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -67,6 +79,19 @@ final class LiveAppModel: AppModel {
         newThread = NewThreadState(repos: [], models: [], defaultModelID: nil, recent: [],
                                    connection: .connecting, githubLinked: false, isLoadingRepos: false)
         settings = SettingsState(email: lastEmail ?? "", server: server.controlPlaneURL, version: Self.version)
+        machine.onChange = { [weak self] state in self?.machineView = state }
+        machine.onMessage = { [weak self] text in self?.show(text) }
+        artifacts.onChange = { [weak self] state in self?.artifactViewer = state }
+        artifacts.onExpired = { [weak self] id in
+            self?.open?.expiredArtifacts.insert(id)
+            self?.redrawThread()
+        }
+        push.onToken = { [weak self] _ in self?.registerDevice() }
+        push.visibleThreadID = { [weak self] in
+            guard let self, self.foreground else { return nil }
+            return self.open?.id.rawValue
+        }
+        push.onOpen = { [weak self] target in self?.openFromPush(target) }
         Task { await self.bootstrap(server: server) }
     }
 
@@ -94,17 +119,32 @@ final class LiveAppModel: AppModel {
             send: { [weak self] text, mode in self?.send(text, mode: mode) },
             abort: { [weak self] in self?.abort() },
             decide: { [weak self] approvalID, approve in self?.decide(approvalID, approve: approve) },
-            openArtifact: { [weak self] _ in self?.show("Viewing videos and files arrives with the machine's screen") },
+            openArtifact: { [weak self] id in self?.openArtifact(id) },
             loadOlder: { [weak self] in self?.loadOlder() },
             openMachine: {},
             markRead: { [weak self] in self?.markRead() }
         )
     }
 
+    var machineActions: MachineActions {
+        MachineActions(
+            panelVisible: { [weak self] visible in self?.machine.setVisible(visible) },
+            takeControl: { [weak self] in self?.machine.takeControl() },
+            handBack: { [weak self] in self?.machine.handBack() },
+            retry: { [weak self] in self?.machine.retry() }
+        )
+    }
+
+    var artifactActions: ArtifactViewerActions {
+        ArtifactViewerActions(close: { [weak self] in self?.artifacts.close() })
+    }
+
     /// The app moved between the foreground and the background.
     func setForeground(_ value: Bool) {
         guard value != foreground else { return }
         foreground = value
+        // Going to the background hands control back and drops the page.
+        machine.setForeground(value)
         guard let engine = signedIn?.engine else { return }
         Task { await engine.setForeground(value) }
         if value { markRead() }
@@ -160,6 +200,7 @@ final class LiveAppModel: AppModel {
         defaults.set(email, forKey: Keys.email)
         settings = SettingsState(email: email, server: server.controlPlaneURL, version: Self.version)
 
+        machine.attach(api: nano?.api)
         let engine = signedIn.engine
         let updates = engine.updates
         updatesTask?.cancel()
@@ -175,11 +216,17 @@ final class LiveAppModel: AppModel {
         rebuildLists()
         // Back where the user was: the thread that was on screen when the
         // app last ran, once the list shows it is still theirs.
-        restoreThread = defaults.string(forKey: Keys.lastThread)
+        restoreThread = pushThread ?? defaults.string(forKey: Keys.lastThread)
+        pushThread = nil
         restoreLastThread()
         await engine.setForeground(foreground)
         await engine.start()
         Task { await self.refreshAccount() }
+        // Every launch and sign-in sends the token again (when permission
+        // was given before; otherwise it is asked at the first send).
+        registeredToken = nil
+        push.registerIfAuthorized()
+        registerDevice()
         #if DEBUG
         startDebugThread()
         #endif
@@ -204,9 +251,17 @@ final class LiveAppModel: AppModel {
 
     private func signOut() {
         let nano = nano, signedIn = signedIn
+        // Control goes back to the agent before the session ends; the
+        // device is deleted by `NanodeSession.signOut` before the token is.
+        let handBack = machine.leave()
         tearDown()
         fallToSignIn()
-        if let nano, let signedIn { Task { await nano.signOut(signedIn) } }
+        if let nano, let signedIn {
+            Task {
+                await handBack?.value
+                await nano.signOut(signedIn)
+            }
+        }
     }
 
     private func sessionEnded(_ reason: SessionEndReason) {
@@ -229,6 +284,10 @@ final class LiveAppModel: AppModel {
     }
 
     private func tearDown() {
+        machine.attach(api: nil)
+        artifacts.close()
+        ArtifactOpener.wipeCache()
+        registeredToken = nil
         updatesTask?.cancel()
         updatesTask = nil
         signedIn = nil
@@ -388,6 +447,7 @@ final class LiveAppModel: AppModel {
                            baseBranch: (base?.isEmpty ?? true) || base == choice.defaultBranch ? nil : base)
         }
         restoreThread = nil
+        push.requestPermissionIfNeeded()
         let previous = open?.id
         open = OpenThread(id: id)
         sidebar.selectedID = id.rawValue
@@ -425,6 +485,7 @@ final class LiveAppModel: AppModel {
         guard !trimmed.isEmpty else { return }
         let turnOpen = thread?.turnOpen ?? false
         let wire: MessageMode? = turnOpen ? (mode == .steer ? .steer : .queue) : nil
+        push.requestPermissionIfNeeded()
         Task { _ = await engine.send(threadID: current.id, text: trimmed, mode: wire) }
     }
 
@@ -480,6 +541,7 @@ final class LiveAppModel: AppModel {
     private func redrawThread() {
         guard let current = open else {
             thread = nil
+            machine.update(threadID: nil, thread: nil, desktop: nil, connection: connection, lastToolLine: nil)
             return
         }
         let pending = current.outbox.compactMap { row -> PendingSend? in
@@ -500,8 +562,70 @@ final class LiveAppModel: AppModel {
             connection: connection,
             isLoadingOlder: current.isLoadingOlder,
             hasOlder: current.hasOlder,
-            answeredApprovals: current.answered))
+            answeredApprovals: current.answered,
+            expiredArtifacts: current.expiredArtifacts))
         if thread != next { thread = next }
+        machine.update(
+            threadID: current.id, thread: threads.first { $0.id == current.id },
+            desktop: current.desktop.map { DesktopInfo(running: $0.running, control: $0.control) }
+                ?? current.timeline.desktop.map { DesktopInfo(running: $0.running, control: $0.control) },
+            connection: connection, lastToolLine: next.machine.detail)
+    }
+
+    // MARK: Artifacts
+
+    private func openArtifact(_ id: String) {
+        guard let current = open, let api = nano?.api else { return }
+        for entry in current.timeline.entries {
+            if case .artifact(let artifact) = entry.kind, artifact.artifactID.rawValue == id {
+                // Linked artifacts open outside the app from their card; only
+                // stored bytes come here.
+                guard artifact.stored else { return }
+                artifacts.open(api: api, threadID: current.id, artifact: artifact)
+                return
+            }
+        }
+    }
+
+    // MARK: Push
+
+    /// `PUT /v1/devices/{device_id}` with the token, once per session and
+    /// token. A refusal is not shown.
+    private func registerDevice() {
+        guard let token = push.token, token != registeredToken, signedIn != nil,
+              let nano else { return }
+        registeredToken = token
+        let body = RegisterDeviceRequest(
+            apnsToken: Secret(token), environment: Self.apnsEnvironment,
+            bundleID: Bundle.main.bundleIdentifier ?? "dev.nanode.app")
+        Task {
+            do { try await nano.api.putDevice(nano.deviceID, body) } catch {
+                if self.registeredToken == token { self.registeredToken = nil }
+            }
+        }
+    }
+
+    private static var apnsEnvironment: APNSEnvironment {
+        #if DEBUG
+        .sandbox
+        #else
+        .production
+        #endif
+    }
+
+    /// A tap on a push: open its thread (once the list shows it is still
+    /// the user's). The thread subscribes from the device's own position.
+    private func openFromPush(_ target: PushTarget) {
+        guard signedIn != nil else {
+            pushThread = target.threadID
+            return
+        }
+        if threads.contains(where: { $0.id.rawValue == target.threadID }) {
+            select(target.threadID)
+        } else {
+            // thread_not_found: the list stays on screen.
+            show("That thread is no longer here")
+        }
     }
 
     /// The `client_msg_id` the server will echo in `message.user` for this

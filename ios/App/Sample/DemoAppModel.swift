@@ -5,7 +5,9 @@ import Observation
 /// `AppEnvironment.demo`.
 ///
 /// Launch arguments pick a starting scene (for screenshots and reviews):
-/// `-demoScene signin | notallowed | new | run | decision | done | <thread id>`.
+/// `-demoScene signin | notallowed | new | run | decision | done | machine |
+/// machine-control | artifact-video | artifact-image | artifact-text |
+/// artifact-diff | artifact-pdf | artifact-file | <thread id>`.
 @Observable
 final class DemoAppModel: AppModel {
     var session: SessionState
@@ -14,6 +16,8 @@ final class DemoAppModel: AppModel {
     var thread: ThreadScreenState?
     var settings: SettingsState
     var toast: ToastState?
+    var machineView: MachineViewState = .idle
+    var artifactViewer: ArtifactViewerState?
 
     @ObservationIgnored private var store: [String: ThreadScreenState] = [:]
     @ObservationIgnored private var rows: [String: ThreadRowState] = [:]
@@ -53,12 +57,61 @@ final class DemoAppModel: AppModel {
         case "done":
             startDemo(text: "Retry the Safari checkout flake", repo: SampleData.repos[0], jumpTo: .sent)
             if let id = sidebar.selectedID { scripts[id]?.finishInstantly() }
+        case "machine": select("node22")
+        case "machine-control":
+            select("node22")
+            demoStartsInControl = true
+        case let name where name.hasPrefix("artifact-"):
+            select("ratelimit")
+            let ids = ["artifact-video": "art-video", "artifact-image": "art-shot", "artifact-text": "art-file",
+                       "artifact-diff": "art-diff", "artifact-pdf": "art-pdf", "artifact-file": "art-zip"]
+            if let id = ids[name] { openArtifact(id) }
         default: if store[scene] != nil { select(scene) }
         }
         self.demoServer = demoServer
     }
 
     @ObservationIgnored private var demoServer: ServerConfig = .empty
+    @ObservationIgnored private var demoStartsInControl = false
+
+    // MARK: The machine panel (a drawn sample screen; no network)
+
+    var machineActions: MachineActions {
+        MachineActions(
+            panelVisible: { [weak self] visible in
+                guard let self else { return }
+                if visible {
+                    self.machineView = MachineViewState(
+                        phase: .sample, control: self.demoStartsInControl ? .user : .agent, controlPending: false,
+                        offline: false, lastToolLine: self.thread?.machine.detail)
+                    self.demoStartsInControl = false
+                } else {
+                    self.machineView = .idle
+                }
+            },
+            takeControl: { [weak self] in self?.changeControl(to: .user) },
+            handBack: { [weak self] in self?.changeControl(to: .agent) },
+            retry: {}
+        )
+    }
+
+    private func changeControl(to holder: ControlState) {
+        guard machineView.phase == .sample else { return }
+        machineView.controlPending = true
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard let self, self.machineView.phase == .sample else { return }
+            self.machineView.control = holder
+            self.machineView.controlPending = false
+            self.toast = ToastState(text: holder == .user ? "You're driving. The agent still sees the screen." : "Back to the agent")
+        }
+    }
+
+    // MARK: Artifacts (bytes made on the phone)
+
+    var artifactActions: ArtifactViewerActions {
+        ArtifactViewerActions(close: { [weak self] in self?.artifactViewer = nil })
+    }
 
     private static var version: String {
         let info = Bundle.main.infoDictionary
@@ -337,8 +390,18 @@ final class DemoAppModel: AppModel {
     }
 
     private func openArtifact(_ id: String) {
-        // The real model fetches a fresh URL and shows the bytes natively.
-        toast = ToastState(text: "Artifacts open in the next phase")
+        var title = "Artifact"
+        for t in [thread].compactMap({ $0 }) + Array(store.values) {
+            for case .artifact(let a) in t.entries where a.id == id { title = a.title }
+        }
+        artifactViewer = ArtifactViewerState(id: id, title: title, phase: .loading)
+        Task { [weak self] in
+            async let content = SampleArtifacts.content(for: id)
+            try? await Task.sleep(for: .milliseconds(500))
+            let ready = await content
+            guard let self, self.artifactViewer?.id == id else { return }
+            self.artifactViewer?.phase = ready.map { .ready($0) } ?? .expired
+        }
     }
 
     private func loadOlder() {

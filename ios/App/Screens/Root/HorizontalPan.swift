@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import WebKit
 
 /// A pan that only starts when the finger moves sideways, so vertical
 /// scrolling underneath keeps working. Touches that start in a text field
@@ -61,6 +62,9 @@ struct HorizontalPan: UIGestureRecognizerRepresentable {
             var view = touch.view
             while let v = view {
                 if v is UITextField || v is UITextView { return false }
+                // The live view while the user drives it: drags are the
+                // desktop's mouse, not navigation.
+                if v is WKWebView { return false }
                 view = v.superview
             }
             return true
