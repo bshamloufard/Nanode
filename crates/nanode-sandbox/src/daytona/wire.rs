@@ -35,6 +35,8 @@ pub struct WireSandbox {
     #[serde(default)]
     pub auto_pause_interval: Option<f64>,
     #[serde(default)]
+    pub auto_archive_interval: Option<f64>,
+    #[serde(default)]
     pub auto_delete_interval: Option<f64>,
 }
 
@@ -114,7 +116,12 @@ pub struct CreateSandbox<'a> {
     pub labels: &'a BTreeMap<String, String>,
     pub public: bool,
     pub auto_stop_interval: i64,
-    pub auto_pause_interval: i64,
+    /// VM only; never sent for a container (decision 0021).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_pause_interval: Option<i64>,
+    /// Container only (Daytona does not archive a VM); never sent for a VM.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_archive_interval: Option<i64>,
     pub auto_delete_interval: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<&'a str>,

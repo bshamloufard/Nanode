@@ -23,8 +23,12 @@ services.** What is real so far:
   set, the private bucket `nanode` exists, the site URL is the Railway
   address.
 - **Railway** (project `nanode`, service `nanode-control`,
-  `https://nanode-control-production.up.railway.app`): connected to this
-  repository's `main`. Railway builds the image. The service then stops
+  `https://nanode-control-production.up.railway.app`): its source is this
+  repository's `main`, but **a push does not deploy by itself yet**:
+  Railway says "no one in the project has access to" the repository, so
+  it reads it as any public repository and gets no notice of a push
+  (needed item 3 below). Until then a deploy is started by API. Railway
+  builds the image. The service then stops
   at start and names what it lacks: who may sign in, the model key, the
   Daytona key and snapshot, the two storage keys. It reports the database,
   sign-in and secrets settings as ok. That is a refusal to start, not a
@@ -32,34 +36,52 @@ services.** What is real so far:
 - **The sandbox image** is in the registry:
   `ghcr.io/bshamloufard/nanode-sandbox:<git sha>`, pushed by the workflow
   on `main`. The package is private.
-- **Daytona**: the key works, but the account has no Linux VM sandboxes
-  (no quota for that class, and the VM snapshots are offered in no
-  region), which is the only kind Nanode asks for.
-- **GitHub's CI** is green on `main`. Five tests have failed there at one
-  time or another because they assumed a faster machine than GitHub's
-  two-core runner; each was a fault in the test and each is fixed, and
-  there may be more of the kind (item 23).
+- **Daytona**: the key works. The account has no Linux VM sandboxes (no
+  quota for that class, and the VM snapshots are offered in no region),
+  and **you decided on 2026-12-04 to use container sandboxes instead**
+  (decision 0021). Nanode now takes either, by `DAYTONA_SANDBOX_CLASS`.
+  On a real container sandbox the daemon's kind of firewall rules load
+  and take effect and the Railway address answers. The image package is
+  public now and Daytona pulled it: the container snapshot
+  `nanode-ctr-ce322032d63c` exists, and in a sandbox made from it the
+  browser, a screenshot and a screen recording worked when started by
+  hand. The daemon itself has not run there yet; that needs the service
+  running on Railway. Four things a container changes: Chrome's own
+  sandbox does not start in it, so the browser runs without that layer
+  (the daemon does this by itself and says so in its log); it shares the host's kernel (weaker
+  isolation than a VM); it cannot be paused with its memory, so an idle
+  thread's processes and terminals end and the daemon starts again on
+  resume (files are kept); and on this account's tier a sandbox reaches
+  only a list of common hosts (GitHub, npm, PyPI and the like), not the
+  open web, so the agent's browser cannot open arbitrary sites.
+- **GitHub's CI is not reliably green on `main`.** Ten tests have failed
+  there at one time or another, a different one each run, because they
+  assume a faster machine than GitHub's two-core runner. Four are fixed;
+  the rest, and the pattern behind them, are being worked on (item 23).
+  The last two runs on `main` were red for this reason.
 
 What is needed from you now, in order:
 
-1. **Daytona** (item 1): Linux VM access for the account (ask Daytona, or
-   raise the tier if that is what unlocks it; their docs do not say which
-   tier does), or your decision to use container sandboxes instead, which
-   changes "each thread in its own cloud VM" and is yours to make. Also a
-   key with no expiry for the service: the present one ends 2026-12-11.
-2. **Let Daytona pull the sandbox image**: either make the package
-   `nanode-sandbox` public (GitHub, your profile, Packages, the package,
-   Package settings, Change visibility; the image holds no secret, and a
-   check in its build says so), or add `ghcr.io` under Registries in
-   Daytona with a GitHub token that has `read:packages`.
-3. **Who may sign in** (item 16): the email addresses.
-4. **Three values pasted into Railway's variables** (project `nanode`,
+1. **Daytona** (item 1): a key with no expiry for the service; the
+   present one ends 2026-12-11. (Containers are decided; nothing else is
+   needed from Daytona. A higher tier would open the web to the agent's
+   browser and raise the limit of two machines at once; that is a paid
+   step and yours to choose later.)
+2. ~~Let Daytona pull the sandbox image~~ Done 2026-12-04: the package
+   is public and the snapshot is made.
+3. **Railway's access to the repository**, so that a push to `main`
+   deploys: in Railway, Account Settings, connect your GitHub account;
+   and at github.com/settings/installations give the Railway app access
+   to `bshamloufard/Nanode`. Then, in the service's Settings, Source,
+   disconnect and connect the repository again (or tell me and I will).
+4. **Who may sign in** (item 16): the email addresses.
+5. **Three values pasted into Railway's variables** (project `nanode`,
    service `nanode-control`, Variables): `ANTHROPIC_API_KEY` (item 4),
    `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` (item 7; Supabase,
    Storage, S3 Configuration, New access key).
-5. **The GitHub App** (item 12), one click from the manifest
+6. **The GitHub App** (item 12), one click from the manifest
    (`docs/github-app-manifest.json`; the README says how).
-6. Later: the Supabase plan (item 7), and the items of the iOS track.
+7. Later: the Supabase plan (item 7), and the items of the iOS track.
 
 ## In what order (as first written)
 
@@ -82,7 +104,7 @@ What is needed from you now, in order:
 
 | # | What | Why | Blocks |
 |---|---|---|---|
-| 1 | **Blocked 2026-12-04: your Daytona account has no Linux VM sandboxes.** The key works, but the account's quota is for container sandboxes only (10 vCPU, 10 GiB, 30 GiB in region `us`: Daytona's Tier 1) and Daytona's VM snapshots are available to it in no region. Nanode asks for VM sandboxes (a thread's machine has its own kernel; the daemon runs as root and sets firewall rules). Either get Linux VM access from Daytona (their docs speak of "a tier upgrade for VM access" without naming the tier; Tier 2 is a card and a $25 top-up), or tell me to make Nanode accept container sandboxes, which is weaker isolation and must first be shown to work. Also: the key you gave expires on 2026-12-11 and cannot make other keys, so the deployed service needs a key of its own with no expiry, pasted into Railway's variables as `DAYTONA_API_KEY`. Original item: **A Daytona account and API key** (`DAYTONA_API_KEY`, and the organisation id if the key spans several), with a spend cap you are comfortable with | The provider check has only run against a fake Daytona that I wrote from Daytona's documentation. The fake encodes 34 guesses about how the real service behaves (listed in [docs/reports/phase-0.md](docs/reports/phase-0.md)); one run of `nanode-provider-check --provider daytona` against a real account confirms or corrects them in a few minutes and costs cents. The same account settles one security question the fake cannot: whether a process inside a Daytona VM can call Daytona's toolbox on a local port without credentials and so become root ([decision 0015](docs/decisions/0015-two-users-in-the-sandbox.md)). | Trusting the sandbox layer; real pause and resume timings |
+| 1 | **Decided 2026-12-04: container sandboxes** (decision 0021; see "Where things stand"). What remains of this item is a key with no expiry. As first found: **your Daytona account has no Linux VM sandboxes.** The key works, but the account's quota is for container sandboxes only (10 vCPU, 10 GiB, 30 GiB in region `us`: Daytona's Tier 1) and Daytona's VM snapshots are available to it in no region. Nanode asks for VM sandboxes (a thread's machine has its own kernel; the daemon runs as root and sets firewall rules). Either get Linux VM access from Daytona (their docs speak of "a tier upgrade for VM access" without naming the tier; Tier 2 is a card and a $25 top-up), or tell me to make Nanode accept container sandboxes, which is weaker isolation and must first be shown to work. Also: the key you gave expires on 2026-12-11 and cannot make other keys, so the deployed service needs a key of its own with no expiry, pasted into Railway's variables as `DAYTONA_API_KEY`. Original item: **A Daytona account and API key** (`DAYTONA_API_KEY`, and the organisation id if the key spans several), with a spend cap you are comfortable with | The provider check has only run against a fake Daytona that I wrote from Daytona's documentation. The fake encodes 34 guesses about how the real service behaves (listed in [docs/reports/phase-0.md](docs/reports/phase-0.md)); one run of `nanode-provider-check --provider daytona` against a real account confirms or corrects them in a few minutes and costs cents. The same account settles one security question the fake cannot: whether a process inside a Daytona VM can call Daytona's toolbox on a local port without credentials and so become root ([decision 0015](docs/decisions/0015-two-users-in-the-sandbox.md)). | Trusting the sandbox layer; real pause and resume timings |
 | 2 | **A decision on the Daytona tier.** Tier 1 and 2 sandboxes can only reach a fixed list of hosts, which includes `*.railway.app`, `*.supabase.co` and `*.anthropic.com`. A custom domain for the control plane needs Tier 3 (a $500 top-up). Tier 1 also caps the account at 10 vCPU in total, which is five 2-vCPU sandboxes at once. | The daemon dials out from the sandbox to the control plane. On Tier 1 or 2 the control plane must stay on its `*.railway.app` address. The ten-thread exit test of phase 4 needs more than Tier 1's pool, or 1-vCPU sandboxes. | A custom domain; ten real threads in parallel |
 | 3 | **A VM snapshot in the Daytona account** built from Nanode's image (the steps are in the README under "Run it with your own keys"; a Daytona VM snapshot cannot be built from a Dockerfile, it is made from a registry image or by snapshotting a prepared sandbox) | Daytona decides VM or container, and the machine's size, from the snapshot. `DAYTONA_SNAPSHOTS` names it, and the control plane does not start without it. The adapter refuses to start on a snapshot that is not of class `linux-vm`. | Any real sandbox |
 | 4 | **Yours, 2026-12-04:** paste it into Railway's variables as `ANTHROPIC_API_KEY` (the secure form of this session cannot hold a key for Anthropic's hosts, and the service needs it there anyway). Original item: **An Anthropic API key** (`ANTHROPIC_API_KEY`) | The model proxy adds it to the agent's calls. Before anything else it is used for one check: that the requests the Pi harness sends are accepted by `claude-opus-5-5` (decision 0010; so far only verified against a fake model server). A second check, added in phase 4: what Anthropic bills for an answer the agent stops reading part-way. Its documentation says such a request "is still charged" but not how much. Nanode charges an estimate for those calls and marks them, so they can be compared with a real bill. | Any real agent run; trusting budgets to the cent |

@@ -5,7 +5,8 @@ Written 2026-12-03, and revised after phase 6 and again after phase 7
 Nanode iOS app on a Mac.
 
 Nanode is a mobile-first cloud coding agent. Each thread is an agent
-working in its own cloud VM; the user watches it, steers it and gets video
+working in its own cloud machine (a VM, or a container where the Daytona
+account has no VMs: decision 0021); the user watches it, steers it and gets video
 proof from a phone. The backend was built in a cloud container with no Mac
 (decision 0001), so the app does not exist yet. Phase 2 ("iOS core") and
 the app screens of phases 5 and 6 were skipped, and their exit tests are
@@ -48,7 +49,7 @@ plane only verifies the resulting JWT.
 | Part | State |
 |---|---|
 | Control plane (`crates/nanode-control`): HTTP API, client WebSocket, lifecycle, model proxy, git proxy, metering, budgets, push sender, artifacts, live view, terminal relay, secrets, GitHub linking, webhooks and CI triggers | Built. Every external vendor is a fake in every test so far. |
-| In-VM daemon (`crates/nanode-daemon`), Pi harness, harness extension, terminals and the shared shell | Built; run as real programs against fakes. |
+| In-machine daemon (`crates/nanode-daemon`), Pi harness, harness extension, terminals and the shared shell | Built; run as real programs against fakes. |
 | Fakes (`crates/nanode-fakes`): model API, Supabase Auth, GitHub (with its linking pages, CI and signed webhooks), S3 storage, Apple push, Daytona | Built. Written from vendor documentation; each test that passes against them proves Nanode's side only. |
 | Command-line client (`crates/nanode-cli`) | Built. Your working example of every call, phase 6 included: `nanode term` (`term.rs`), `secrets`, `github`, `files` and `diff` (`cli.rs`). |
 | iOS app | Not started. |

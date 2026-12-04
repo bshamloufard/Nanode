@@ -151,6 +151,8 @@ pub struct SandboxView {
     pub auto_stop: i64,
     /// `autoPauseInterval`.
     pub auto_pause: i64,
+    /// `autoArchiveInterval`.
+    pub auto_archive: i64,
     /// `autoDeleteInterval`.
     pub auto_delete: i64,
     /// `target`.
@@ -161,6 +163,8 @@ pub struct SandboxView {
     pub pgid: Option<i32>,
     /// Session id → (command, exit code) of each command.
     pub sessions: BTreeMap<String, Vec<(String, Option<i32>)>>,
+    /// The top-level fields its create request carried.
+    pub create_fields: std::collections::BTreeSet<String>,
 }
 
 /// A running fake Daytona.
@@ -378,6 +382,7 @@ impl FakeDaytona {
             labels: sb.labels.clone(),
             auto_stop: sb.auto_stop,
             auto_pause: sb.auto_pause,
+            auto_archive: sb.auto_archive,
             auto_delete: sb.auto_delete,
             target: sb.target.clone(),
             dir: sb.dir.clone(),
@@ -395,6 +400,7 @@ impl FakeDaytona {
                     )
                 })
                 .collect(),
+            create_fields: sb.create_fields.clone(),
         })
     }
 
