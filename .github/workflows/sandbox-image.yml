@@ -1,0 +1,104 @@
+name: Sandbox image
+
+# Builds Nanode's sandbox image (images/sandbox/Dockerfile) for linux/amd64
+# with scripts/build-sandbox-image.sh, runs that script's checks, and
+# pushes it to GitHub's container registry as
+# ghcr.io/<owner, lower case>/nanode-sandbox:<full git sha>. Daytona makes
+# a linux-vm snapshot only from an image in a registry, with an explicit
+# tag; scripts/daytona-snapshot.sh makes that snapshot from the pushed
+# reference (README.md, "The sandbox image").
+#
+# It runs on a push to main that changes a file the image is built from
+# (the Dockerfile's COPY lines, the build script, the build context's
+# ignore file, and this file), and by hand (workflow_dispatch). It never
+# runs for a pull request, so code from a fork never runs with the
+# package-write token.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - images/sandbox/Dockerfile
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - rustfmt.toml
+      - crates/**
+      - harness/package.json
+      - harness/package-lock.json
+      - extensions/nanode/**
+      - scripts/build-sandbox-image.sh
+      - .dockerignore
+      - .github/workflows/sandbox-image.yml
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sandbox-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    name: Build, check and push
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # The image holds toolchains, Chromium and a desktop; the runner's
+      # preinstalled SDKs that Nanode does not use make room for it.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Name the image
+        id: name
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "image=ghcr.io/${owner}/nanode-sandbox:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+      - name: Build and check
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+          NANODE_IMAGE_SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          NANODE_IMAGE_REVISION: ${{ github.sha }}
+        run: scripts/build-sandbox-image.sh "$IMAGE"
+      - name: Push
+        id: push
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE" | tee "$RUNNER_TEMP/push.log"
+          digest="$(grep -Eo 'digest: sha256:[0-9a-f]{64}' "$RUNNER_TEMP/push.log" | tail -n 1 | cut -d' ' -f2)"
+          test -n "$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          docker logout ghcr.io
+      - name: Summary
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          {
+            echo "## Sandbox image pushed"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Reference | \`$IMAGE\` |"
+            echo "| Digest | \`$DIGEST\` |"
+            echo "| By digest | \`${IMAGE%:*}@$DIGEST\` |"
+            echo "| Platform | \`linux/amd64\` |"
+            echo
+            echo "Make the Daytona snapshot from it (README.md, \"The sandbox image\"):"
+            echo
+            echo '```sh'
+            echo "DAYTONA_TARGET=us scripts/daytona-snapshot.sh $IMAGE"
+            echo '```'
+            echo
+            echo "A new package on ghcr.io is private. Either make it public in the package's settings, or add ghcr.io to Daytona's Registries with a token that has read:packages."
+          } >> "$GITHUB_STEP_SUMMARY"

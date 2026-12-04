@@ -33,11 +33,19 @@ done
 
 args=(-f "$DOCKERFILE" -t "$TAG")
 [ -n "${NANODE_BUILD_NETWORK:-}" ] && args+=(--network "$NANODE_BUILD_NETWORK")
-[ -n "${NANODE_BUILD_CA_BUNDLE:-}" ] && args+=(--secret "id=extra_ca,src=${NANODE_BUILD_CA_BUNDLE}")
+# The Dockerfile uses no mounts (Railway's builder refuses them), so a CA
+# bundle reaches the build stage as a file in the build context, there only
+# while the image builds.
+EXTRA_CA=images/control/extra-ca.crt
+if [ -n "${NANODE_BUILD_CA_BUNDLE:-}" ]; then
+  cp -- "$NANODE_BUILD_CA_BUNDLE" "$EXTRA_CA"
+  trap 'rm -f "$EXTRA_CA"' EXIT
+fi
 for v in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy CARGO_BUILD_JOBS; do
   [ -n "${!v:-}" ] && args+=(--build-arg "$v=${!v}")
 done
 DOCKER_BUILDKIT=1 docker build "${args[@]}" .
+rm -f "$EXTRA_CA"
 
 fail=0
 result() { # result <description> <0 or not>
@@ -71,8 +79,8 @@ result "no .env file" $?
 result "no source tree" $?
 ! grep -Eq '(^|/)(s?bin)/(cargo|rustc|rustup|gcc|cc|c\+\+|ld|make|cmake|apt|apt-get|dpkg|sh|bash|curl|wget)$' "$scratch/files"
 result "no build tools, shell or package manager" $?
-! grep -Eq '^run/secrets/' "$scratch/files"
-result "no build secret left in it" $?
+! grep -Eq '^(run/secrets|build-extra)/' "$scratch/files"
+result "no build secret or CA bundle left in it" $?
 env_names="$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$TAG" | cut -d= -f1 | tr '\n' ' ')"
 ! printf '%s' "$env_names" | grep -Eqi 'key|secret|token|password|database_url'
 result "no setting in its environment ($env_names)" $?

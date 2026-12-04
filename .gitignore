@@ -13,3 +13,6 @@
 
 # Agent worktrees (local only)
 /.claude/worktrees/
+
+# A CA bundle copied in for one image build (scripts/build-control-image.sh).
+images/control/extra-ca.crt

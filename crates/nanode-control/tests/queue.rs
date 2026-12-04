@@ -653,8 +653,13 @@ async fn a_full_provider_is_waited_for_by_time_not_by_count() {
     let thread = app.thread(&token).await;
     app.provider.with(|s| s.capacity = true);
     app.message(&token, thread, "m-1", "go").await;
-    // Far more answers than `max_wake_attempts`, well inside the wait.
-    tick_for(&app, Duration::from_millis(800)).await;
+    // Far more answers than `max_wake_attempts`, well inside the wait. The
+    // count is what is waited for: a slow machine gets through fewer ticks
+    // in the same length of time.
+    let end = Instant::now() + Duration::from_secs(4);
+    while app.provider.total_creates() <= 5 && Instant::now() < end {
+        tick_for(&app, Duration::from_millis(100)).await;
+    }
     let tries = app.provider.total_creates();
     assert!(tries > 5, "{tries} tries");
     assert_ne!(app.state(thread).await, "failed");

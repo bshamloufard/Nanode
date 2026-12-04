@@ -1099,6 +1099,7 @@ async fn a_recording_is_h264_mp4_of_its_length_published_once() {
 
     let e = rig.err("record.stop", json!({})).await;
     assert_eq!(e.code.as_str(), "invalid_request");
+    let asked = Instant::now();
     rig.ok("record.start", json!({})).await;
     let started = Instant::now();
     let pid = rig.tools.processes().await.1.expect("recording");
@@ -1111,6 +1112,10 @@ async fn a_recording_is_h264_mp4_of_its_length_published_once() {
     let stopped = rig
         .ok("record.stop", json!({ "title": "The page counting" }))
         .await;
+    // The recorder ran for at least `recorded` (start answered to stop asked)
+    // and at most `whole` (start asked to stop answered). On a slow machine
+    // the two calls themselves take a second or more.
+    let whole = asked.elapsed();
     let id: Uuid = serde_json::from_value(stopped["artifact_id"].clone()).expect("artifact id");
 
     let (bytes, begun) = {
@@ -1138,9 +1143,10 @@ async fn a_recording_is_h264_mp4_of_its_length_published_once() {
     assert!(probe["format"]["format_name"].as_str().unwrap().contains("mp4"));
     let duration: f64 = probe["format"]["duration"].as_str().unwrap().parse().unwrap();
     assert!(
-        (duration - recorded.as_secs_f64()).abs() < 1.0,
-        "the video is {duration} s long; {} s were recorded",
-        recorded.as_secs_f64()
+        duration > recorded.as_secs_f64() - 1.0 && duration < whole.as_secs_f64() + 1.0,
+        "the video is {duration} s long; the recorder ran between {} s and {} s",
+        recorded.as_secs_f64(),
+        whole.as_secs_f64()
     );
     let reported = begun.duration_ms.expect("duration_ms") as f64 / 1000.0;
     assert!(

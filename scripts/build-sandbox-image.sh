@@ -5,11 +5,23 @@
 #   NANODE_BUILD_CA_BUNDLE  a CA bundle for builds behind a TLS-inspecting proxy
 #   NANODE_BUILD_NETWORK    passed to `docker build --network` (for example `host`)
 #   CARGO_BUILD_JOBS        how many jobs the daemon's build may use
+#   NANODE_IMAGE_SOURCE     a repository URL for the image's
+#                           org.opencontainers.image.source label (GitHub's
+#                           registry links the package to that repository)
+#   NANODE_IMAGE_REVISION   the git commit, for org.opencontainers.image.revision
+# The image is always built for linux/amd64, the only architecture Daytona
+# runs (its snapshots page: "--platform=linux/amd64 ... is required when
+# building the Docker image if your machine is running on a different
+# architecture"). On another architecture Docker builds and runs it under
+# emulation, which is slow.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 TAG="${1:-nanode-sandbox:dev}"
-args=(-f images/sandbox/Dockerfile -t "$TAG" --build-arg "NANODE_BASE_IMAGE=$TAG")
+PLATFORM=linux/amd64
+args=(--platform "$PLATFORM" -f images/sandbox/Dockerfile -t "$TAG" --build-arg "NANODE_BASE_IMAGE=$TAG")
+[ -n "${NANODE_IMAGE_SOURCE:-}" ] && args+=(--label "org.opencontainers.image.source=$NANODE_IMAGE_SOURCE")
+[ -n "${NANODE_IMAGE_REVISION:-}" ] && args+=(--label "org.opencontainers.image.revision=$NANODE_IMAGE_REVISION")
 [ -n "${NANODE_BUILD_NETWORK:-}" ] && args+=(--network "$NANODE_BUILD_NETWORK")
 [ -n "${NANODE_BUILD_CA_BUNDLE:-}" ] && args+=(--secret "id=extra_ca,src=${NANODE_BUILD_CA_BUNDLE}")
 for v in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy CARGO_BUILD_JOBS; do
@@ -18,9 +30,15 @@ done
 DOCKER_BUILDKIT=1 docker build "${args[@]}" .
 
 fail=0
+arch="$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$TAG")"
+if [ "$arch" = "$PLATFORM" ]; then echo "ok    the image is for $PLATFORM"; else echo "FAIL  the image is for $arch, not $PLATFORM"; fail=1; fi
+if [ -n "${NANODE_IMAGE_SOURCE:-}" ]; then
+  label="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.source"}}' "$TAG")"
+  if [ "$label" = "$NANODE_IMAGE_SOURCE" ]; then echo "ok    it names its source ($label)"; else echo "FAIL  its source label is \"$label\""; fail=1; fi
+fi
 check() { # check <description> <command...>   passes when the command succeeds
   local what="$1"; shift
-  if docker run --rm --network none --entrypoint /bin/bash "$TAG" -c "$*" >/dev/null 2>&1; then
+  if docker run --rm --platform "$PLATFORM" --network none --entrypoint /bin/bash "$TAG" -c "$*" >/dev/null 2>&1; then
     echo "ok    $what"
   else
     echo "FAIL  $what"; fail=1
@@ -69,7 +87,7 @@ as_agent "Chromium runs on the display"       'chromium --no-sandbox --no-first-
 check_net() { # check_net <description> <docker run options> <command>
   local what="$1" opts="$2"; shift 2
   # shellcheck disable=SC2086
-  if docker run --rm $opts --user root --entrypoint /bin/bash "$TAG" -c "$*" >/dev/null 2>&1; then
+  if docker run --rm --platform "$PLATFORM" $opts --user root --entrypoint /bin/bash "$TAG" -c "$*" >/dev/null 2>&1; then
     echo "ok    $what"
   else
     echo "FAIL  $what"; fail=1

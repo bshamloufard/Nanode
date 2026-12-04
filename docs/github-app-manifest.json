@@ -1,0 +1,20 @@
+{
+  "name": "Nanode (OWNER)",
+  "url": "PUBLIC_BASE_URL",
+  "description": "Nanode cloud coding agent: clones, pushes branches, opens pull requests, watches CI.",
+  "public": false,
+  "hook_attributes": {
+    "url": "PUBLIC_BASE_URL/v1/webhooks/github",
+    "active": true
+  },
+  "redirect_url": "PUBLIC_BASE_URL/healthz",
+  "callback_urls": ["PUBLIC_BASE_URL/v1/github/callback"],
+  "request_oauth_on_install": true,
+  "default_permissions": {
+    "contents": "write",
+    "pull_requests": "write",
+    "actions": "read",
+    "metadata": "read"
+  },
+  "default_events": ["pull_request", "workflow_run"]
+}
