@@ -1782,8 +1782,12 @@ impl Core {
         });
         self.items = Items::default();
         self.publish_turn();
-        // Staged, then the mark saved, then sent: a daemon killed right
-        // after the control plane has the event has the mark on disk too.
+        // Staged, then the inputs Pi already wrote to its session settled
+        // (below), then sent. The usual input is not written yet (Pi emits
+        // `agent_start` before the user `message_end`) and is settled after
+        // this event has gone, in `on_user_message`: a daemon killed in
+        // between keeps the mark below it and is sent it again
+        // (events.md, guarantee 12).
         let staged = self.stage(
             Some(id),
             EventData::TurnStarted(TurnStarted {
