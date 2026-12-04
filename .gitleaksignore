@@ -1,0 +1,10 @@
+# Findings the secret scan may pass over. Each line is one finding's
+# fingerprint (commit:file:rule:line), so nothing else is excused: a new
+# finding, or the same text in another commit, still fails the scan.
+#
+# Both are the same made-up idempotency key of a test fixture
+# ("capsule-" and a short id), which the generic-api-key rule takes for a
+# key. The first is the fixture as first written, in the old
+# phase-0-contracts branch; the second is the owner's list quoting it.
+639c44e8ad6aa46d309ff59bf2933eab7bababf5:crates/nanode-proto/fixtures/daemon/to_control/req__capsule.begin.json:generic-api-key:4
+a83cc1c89eac5e52994212c21a56d2744a3a448e:NEEDS_FROM_OWNER.md:generic-api-key:14
