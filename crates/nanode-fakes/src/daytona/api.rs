@@ -102,6 +102,7 @@ pub fn insert_record(w: &mut World, name: &str, labels: BTreeMap<String, String>
         sessions: BTreeMap::new(),
         owners: BTreeMap::new(),
         preview_token: uuid::Uuid::new_v4().simple().to_string(),
+        create_fields: Default::default(),
     };
     w.sandboxes.insert(id.clone(), sb);
     id
@@ -152,7 +153,9 @@ pub async fn create(State(s): St, uri: Uri, body: Bytes) -> Response {
         }
         let stop = int_field(&body, "autoStopInterval")?;
         let pause = int_field(&body, "autoPauseInterval")?;
-        let archive = int_field(&body, "autoArchiveInterval")?;
+        let archive = int_field(&body, "autoArchiveInterval")?
+            .map(super::model::auto_archive)
+            .transpose()?;
         let delete = int_field(&body, "autoDeleteInterval")?;
         Ok((
             name, snapshot, user, labels, env, target, public, stop, pause, archive, delete,
@@ -185,6 +188,9 @@ pub async fn create(State(s): St, uri: Uri, body: Bytes) -> Response {
                 "At most one of autoStopInterval and autoPauseInterval may be non-zero",
             );
         }
+        // A container accepts `autoPauseInterval: 0` (seen on a real
+        // account, 2026-12-04); a non-zero one is refused here by guess.
+        // `Sandbox::create_fields` records whether the field was sent.
         if pause.unwrap_or(0) > 0 && !class_can_pause(&snap.class) {
             return api_error(400, path, "Auto-pause is not supported for this sandbox class");
         }
@@ -221,6 +227,10 @@ pub async fn create(State(s): St, uri: Uri, body: Bytes) -> Response {
             archive,
             delete,
             dir: dir.clone(),
+            create_fields: body
+                .as_object()
+                .map(|o| o.keys().cloned().collect())
+                .unwrap_or_default(),
         },
     );
     match inserted {
@@ -248,6 +258,8 @@ struct Created {
     archive: Option<i64>,
     delete: Option<i64>,
     dir: std::path::PathBuf,
+    /// The body's top-level field names.
+    create_fields: std::collections::BTreeSet<String>,
 }
 
 /// Inserts the sandbox and starts its process group; `Err` carries the
@@ -268,6 +280,7 @@ fn insert_created(s: &Shared, path: &str, c: Created) -> Result<Response, Respon
         archive,
         delete,
         dir,
+        create_fields,
     } = c;
     let mut w = s.world();
     // Guess: Daytona answers a duplicate name with 409; the code is unconfirmed.
@@ -312,11 +325,8 @@ fn insert_created(s: &Shared, path: &str, c: Created) -> Result<Response, Respon
         recoverable: false,
         auto_stop,
         auto_pause,
-        auto_archive: match archive {
-            None => 10080,
-            Some(0) => 43200,
-            Some(a) => a,
-        },
+        // Daytona's default is 7 days.
+        auto_archive: archive.unwrap_or(10080),
         auto_delete: delete.unwrap_or(-1),
         created_at: now,
         updated_at: now,
@@ -329,6 +339,7 @@ fn insert_created(s: &Shared, path: &str, c: Created) -> Result<Response, Respon
         sessions: BTreeMap::new(),
         owners: BTreeMap::new(),
         preview_token: uuid::Uuid::new_v4().simple().to_string(),
+        create_fields,
     };
     if let Some(reason) = error_reason {
         sb.transit("creating", "error", "started", s.cfg.transition);
@@ -488,7 +499,8 @@ pub async fn stop(State(s): St, uri: Uri, Path(id): Path<String>) -> Response {
         return api_error(409, path, BUSY);
     }
     if !matches!(sb.state.as_str(), "started" | "paused") {
-        return api_error(400, path, "Sandbox is not in valid state");
+        // The words of a real container's answer when already stopped.
+        return api_error(400, path, "Sandbox is not in a stoppable state");
     }
     // Memory is lost; the disk stays. A stop changes the preview token.
     sb.kill_processes();
@@ -512,15 +524,16 @@ pub async fn pause(State(s): St, uri: Uri, Path(id): Path<String>) -> Response {
     let Some(sb) = w.sandboxes.get_mut(&key) else {
         return not_found(path, &id);
     };
-    // Guess: the class check comes before the state check.
-    if !class_can_pause(&sb.class) {
-        return api_error(422, path, "Pausing is not supported for this sandbox");
-    }
     if sb.is_transitional() {
         return api_error(409, path, BUSY);
     }
+    // Seen on a real container (2026-12-04): stopped, it is refused with
+    // this 400; started, with the 422 below. So the state check comes first.
     if sb.state != "started" {
         return api_error(400, path, "Sandbox must be in started state to pause");
+    }
+    if !class_can_pause(&sb.class) {
+        return api_error(422, path, "Pausing is not supported for this sandbox");
     }
     if let Some(pgid) = sb.pgid {
         procs::signal_group(pgid, Signal::SIGSTOP);
@@ -589,7 +602,10 @@ fn set_timer(s: &Shared, path: &str, id: &str, minutes: &str, which: Timer) -> R
             }
             sb.auto_pause = minutes;
         }
-        Timer::Archive => sb.auto_archive = if minutes == 0 { 43200 } else { minutes },
+        Timer::Archive => match super::model::auto_archive(minutes) {
+            Ok(m) => sb.auto_archive = m,
+            Err(message) => return api_error(400, path, message),
+        },
         Timer::Delete => sb.auto_delete = minutes,
     }
     sb.touch();
