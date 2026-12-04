@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use super::Shared;
 use super::model::{CommandRec, SessionRec, iso, toolbox_error};
+use super::perms::{self, Acting};
 use super::procs::{self, Launch};
 
 type St = State<Arc<Shared>>;
@@ -52,7 +53,8 @@ fn running(s: &Shared, sid: &str, path: &str, method: &str) -> Result<Running, R
     match (&sb.dir, sb.pgid) {
         (Some(dir), Some(pgid)) => Ok(Running {
             id: sb.id.clone(),
-            dir: dir.clone(),
+            // Canonical, so the permission checks compare like with like.
+            dir: std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone()),
             user: sb.user.clone(),
             pgid,
         }),
@@ -106,6 +108,41 @@ impl Running {
     fn file(&self, path: &str) -> Option<PathBuf> {
         procs::map_file_path(&self.dir, &self.user, path)
     }
+
+    /// The file API acts as the sandbox's user (`perms.rs`).
+    fn acting(&self) -> Acting<'_> {
+        Acting {
+            dir: &self.dir,
+            user: &self.user,
+        }
+    }
+}
+
+/// Daytona's 400 for a file call the sandbox's user may not make, as a
+/// real container answered it (2026-12-04): `bad request: <op> <path>:
+/// permission denied`.
+fn denied(path: &str, method: &str, op: &str, shown: &str) -> Response {
+    toolbox_error(
+        400,
+        path,
+        method,
+        &format!("bad request: {op} {shown}: permission denied"),
+    )
+}
+
+/// Every directory `MkdirAll` would make for `host`, outermost first.
+fn missing_dirs(host: &FsPath) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut at = Some(host);
+    while let Some(p) = at {
+        if p.exists() {
+            break;
+        }
+        out.push(p.to_path_buf());
+        at = p.parent();
+    }
+    out.reverse();
+    out
 }
 
 async fn read_lossy(path: &FsPath) -> String {
@@ -462,6 +499,19 @@ pub async fn upload(
             Err(_) => return toolbox_error(400, &path, "POST", "body too large"),
         }
     };
+    // As the sandbox's user: into a directory it may write, or over a file
+    // it may write.
+    let me = rb.acting();
+    let exists = tokio::fs::symlink_metadata(&host).await.is_ok();
+    let allowed = if exists {
+        me.may_write(&host)
+    } else {
+        me.may_create(&host)
+    };
+    if !allowed {
+        return denied(&path, "POST", "open", &shown);
+    }
+    let made = host.parent().map(missing_dirs).unwrap_or_default();
     if let Some(parent) = host.parent()
         && let Err(e) = tokio::fs::create_dir_all(parent).await
     {
@@ -474,6 +524,12 @@ pub async fn upload(
     }
     if let Err(e) = tokio::fs::write(&host, &data).await {
         return toolbox_error(400, &path, "POST", &format!("cannot write file: {e}"));
+    }
+    for d in &made {
+        me.made(d);
+    }
+    if !exists {
+        me.made(&host);
     }
     let name = host
         .file_name()
@@ -488,10 +544,14 @@ pub async fn download(State(s): St, uri: Uri, Path(sid): Path<String>, RawQuery(
         Ok(r) => r,
         Err(e) => return e,
     };
-    let (_, host) = match file_path(&rb, &query(raw.as_deref()), path, "GET") {
+    let (shown, host) = match file_path(&rb, &query(raw.as_deref()), path, "GET") {
         Ok(p) => p,
         Err(e) => return e,
     };
+    if host.exists() && !rb.acting().may_read(&host) {
+        // As a real container answered a read of /etc/shadow.
+        return toolbox_error(403, path, "GET", &format!("open {shown}: permission denied"));
+    }
     match tokio::fs::read(&host).await {
         Ok(b) => ([(header::CONTENT_TYPE, "application/octet-stream")], b).into_response(),
         Err(_) => toolbox_error(404, path, "GET", "file not found"),
@@ -504,20 +564,17 @@ pub async fn info(State(s): St, uri: Uri, Path(sid): Path<String>, RawQuery(raw)
         Ok(r) => r,
         Err(e) => return e,
     };
-    let (_, host) = match file_path(&rb, &query(raw.as_deref()), path, "GET") {
+    let (shown, host) = match file_path(&rb, &query(raw.as_deref()), path, "GET") {
         Ok(p) => p,
         Err(e) => return e,
     };
+    if !rb.acting().may_reach(&host) {
+        return toolbox_error(403, path, "GET", &format!("stat {shown}: permission denied"));
+    }
     let Ok(meta) = tokio::fs::metadata(&host).await else {
         return toolbox_error(404, path, "GET", "file not found");
     };
-    let owner = {
-        let w = s.world();
-        w.sandboxes
-            .get(&rb.id)
-            .and_then(|sb| sb.owners.get(&host).cloned())
-    }
-    .unwrap_or_else(|| rb.user.clone());
+    let owner = rb.acting().owner(&host);
     let perm = meta.permissions().mode() & 0o7777;
     let modified: DateTime<Utc> = meta.modified().map(DateTime::from).unwrap_or_else(|_| Utc::now());
     Json(json!({
@@ -542,18 +599,31 @@ pub async fn folder(State(s): St, uri: Uri, Path(sid): Path<String>, RawQuery(ra
         Err(e) => return e,
     };
     let q = query(raw.as_deref());
-    let (_, host) = match file_path(&rb, &q, path, "POST") {
+    let (shown, host) = match file_path(&rb, &q, path, "POST") {
         Ok(p) => p,
         Err(e) => return e,
     };
     let Some(mode) = parse_mode(q.get("mode").map(String::as_str).unwrap_or("0755")) else {
         return toolbox_error(400, path, "POST", "invalid mode");
     };
+    // `MkdirAll` as the sandbox's user: an existing directory is left as
+    // it is; a missing one needs a writable parent.
+    let me = rb.acting();
+    let made = missing_dirs(&host);
+    if made.is_empty() {
+        return StatusCode::CREATED.into_response();
+    }
+    if !me.may_create(&host) {
+        return denied(path, "POST", "mkdir", &shown);
+    }
     if let Err(e) = tokio::fs::create_dir_all(&host).await {
         return toolbox_error(400, path, "POST", &format!("cannot create folder: {e}"));
     }
-    if let Err(e) = tokio::fs::set_permissions(&host, std::fs::Permissions::from_mode(mode)).await {
-        return toolbox_error(400, path, "POST", &format!("cannot set mode: {e}"));
+    for d in &made {
+        me.made(d);
+        if let Err(e) = tokio::fs::set_permissions(d, std::fs::Permissions::from_mode(mode)).await {
+            return toolbox_error(400, path, "POST", &format!("cannot set mode: {e}"));
+        }
     }
     StatusCode::CREATED.into_response()
 }
@@ -571,9 +641,14 @@ pub async fn move_file(State(s): St, uri: Uri, Path(sid): Path<String>, RawQuery
     let (Some(source), Some(dest)) = (q.get("source"), q.get("destination")) else {
         return toolbox_error(400, path, "POST", "source and destination paths are required");
     };
+    let shown_dest = dest.clone();
     let (Some(source), Some(dest)) = (rb.file(source), rb.file(dest)) else {
         return toolbox_error(400, path, "POST", "invalid path");
     };
+    let me = rb.acting();
+    if !me.may_reach(&source) {
+        return toolbox_error(404, path, "POST", "source not found");
+    }
     if tokio::fs::symlink_metadata(&source).await.is_err() {
         return toolbox_error(404, path, "POST", "source not found");
     }
@@ -583,16 +658,23 @@ pub async fn move_file(State(s): St, uri: Uri, Path(sid): Path<String>, RawQuery
     if tokio::fs::symlink_metadata(&dest).await.is_ok() {
         return toolbox_error(409, path, "POST", "destination already exists");
     }
+    // As the sandbox's user: both directories must be writable (a real
+    // container answered "failed to move file: open /run/x.json:
+    // permission denied").
+    let writable = |p: &PathBuf| p.parent().is_some_and(|d| me.may_write_in(d));
+    if !writable(&source) || !writable(&dest) {
+        return toolbox_error(
+            400,
+            path,
+            "POST",
+            &format!("bad request: failed to move file: open {shown_dest}: permission denied"),
+        );
+    }
     if let Err(e) = tokio::fs::rename(&source, &dest).await {
         return toolbox_error(400, path, "POST", &format!("failed to move file: {e}"));
     }
+    perms::rename(&rb.dir, &source, &dest);
     let mut w = s.world();
-    if let Some(sb) = w.sandboxes.get_mut(&rb.id) {
-        match sb.owners.remove(&source) {
-            Some(owner) => sb.owners.insert(dest, owner),
-            None => sb.owners.remove(&dest),
-        };
-    }
     w.count("files.move");
     StatusCode::OK.into_response()
 }
@@ -611,13 +693,20 @@ pub async fn delete_file(
         Err(e) => return e,
     };
     let q = query(raw.as_deref());
-    let (_, host) = match file_path(&rb, &q, path, "DELETE") {
+    let (shown, host) = match file_path(&rb, &q, path, "DELETE") {
         Ok(p) => p,
         Err(e) => return e,
     };
+    let me = rb.acting();
+    if !me.may_reach(&host) {
+        return toolbox_error(404, path, "DELETE", "file not found");
+    }
     let Ok(meta) = tokio::fs::symlink_metadata(&host).await else {
         return toolbox_error(404, path, "DELETE", "file not found");
     };
+    if host.parent().is_none_or(|d| !me.may_write_in(d)) {
+        return denied(path, "DELETE", "remove", &shown);
+    }
     let removed = if meta.is_dir() {
         if q.get("recursive").map(String::as_str) != Some("true") {
             return toolbox_error(
@@ -634,10 +723,7 @@ pub async fn delete_file(
     if let Err(e) = removed {
         return toolbox_error(400, path, "DELETE", &e.to_string());
     }
-    let mut w = s.world();
-    if let Some(sb) = w.sandboxes.get_mut(&rb.id) {
-        sb.owners.retain(|p, _| !p.starts_with(&host));
-    }
+    perms::forget(&rb.dir, &host);
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -653,25 +739,49 @@ pub async fn permissions(
         Err(e) => return e,
     };
     let q = query(raw.as_deref());
-    let (_, host) = match file_path(&rb, &q, path, "POST") {
+    let (shown, host) = match file_path(&rb, &q, path, "POST") {
         Ok(p) => p,
         Err(e) => return e,
     };
-    if tokio::fs::metadata(&host).await.is_err() {
-        return toolbox_error(404, path, "POST", "file not found");
+    let me = rb.acting();
+    if !me.may_reach(&host) || tokio::fs::metadata(&host).await.is_err() {
+        return toolbox_error(
+            404,
+            path,
+            "POST",
+            &format!("stat {shown}: no such file or directory"),
+        );
     }
+    // As a real container did it: the mode first, then the owner, each
+    // as the sandbox's user, each a 403 when Linux would refuse it (so a
+    // refused owner change can leave the new mode behind).
     if let Some(m) = q.get("mode") {
         let Some(mode) = parse_mode(m) else {
             return toolbox_error(400, path, "POST", "invalid mode");
         };
+        if !me.may_chmod(&host) {
+            return toolbox_error(
+                403,
+                path,
+                "POST",
+                &format!("failed to change mode for {shown}: chmod {shown}: operation not permitted"),
+            );
+        }
         if let Err(e) = tokio::fs::set_permissions(&host, std::fs::Permissions::from_mode(mode)).await {
             return toolbox_error(400, path, "POST", &format!("cannot set mode: {e}"));
         }
     }
     if let Some(owner) = q.get("owner").filter(|o| !o.is_empty()) {
-        let mut w = s.world();
-        if let Some(sb) = w.sandboxes.get_mut(&rb.id) {
-            sb.owners.insert(host, owner.clone());
+        if !me.may_chown(&host, owner) {
+            return toolbox_error(
+                403,
+                path,
+                "POST",
+                &format!("failed to change ownership for {shown}: chown {shown}: operation not permitted"),
+            );
+        }
+        if let Err(e) = perms::record(&rb.dir, &host, owner) {
+            return toolbox_error(500, path, "POST", &format!("cannot record the owner: {e}"));
         }
     }
     StatusCode::OK.into_response()

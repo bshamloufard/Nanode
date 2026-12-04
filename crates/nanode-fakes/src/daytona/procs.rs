@@ -43,6 +43,40 @@ cd "$HOME" 2>/dev/null || true
 exec "$@"
 "#;
 
+/// A stand-in for `chown`. The fake runs every command as one user, so it
+/// cannot really give a file away; it records the new owner in the file
+/// the toolbox's file API reads (`$FAKE_DAYTONA_OWNERS`, see `perms.rs`).
+/// As on Linux, only root (`USER=root`, which the `sudo` shim sets) may
+/// give a file to another user. Options are ignored, `-R` included.
+pub const CHOWN_SHIM: &str = r#"#!/bin/sh
+# chown for the fake Daytona: records the owner instead of changing it.
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+spec="$1"; shift
+owner="${spec%%:*}"
+if [ -z "$owner" ] || [ $# -eq 0 ]; then echo "fake chown: usage: chown OWNER[:GROUP] FILE..." >&2; exit 1; fi
+for p in "$@"; do
+  if [ ! -e "$p" ]; then echo "chown: cannot access '$p': No such file or directory" >&2; exit 1; fi
+  if [ "$USER" != root ] && [ "$owner" != "$USER" ]; then
+    echo "chown: changing ownership of '$p': Operation not permitted" >&2; exit 1
+  fi
+  printf '%s\t%s\n' "$owner" "$(realpath "$p")" >> "$FAKE_DAYTONA_OWNERS"
+done
+"#;
+
+/// A stand-in for `mount`: the fake mounts nothing (it may run as root on
+/// the test machine, where a real mount would outlive the test). Fails as
+/// `mount` does when it may not mount.
+pub const MOUNT_SHIM: &str = r#"#!/bin/sh
+echo "mount: the fake Daytona does not mount filesystems" >&2
+exit 32
+"#;
+
 /// Where a sandbox keeps the fake's own files.
 pub fn fake_dir(dir: &Path) -> PathBuf {
     dir.join(".fake")
@@ -58,22 +92,39 @@ pub fn home(dir: &Path, user: &str) -> PathBuf {
     dir.join("home").join(user)
 }
 
-/// Lays out a new sandbox directory.
+/// Lays out a new sandbox directory as Nanode's image has it: `/run` but
+/// no `/run/nanode` (the adapter makes that), `/var/lib/nanode`, the
+/// user's home, `/workspace`, and `/dev/shm` and `/tmp` open to everyone
+/// with the sticky bit. Ownership is logical (`perms.rs`); the real modes
+/// are set here so the fake's permission checks can read them.
 pub async fn make_sandbox_dir(dir: &Path, user: &str) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     for d in [
         home(dir, user),
-        dir.join("run/nanode"),
+        dir.join("run"),
         nanode_home(dir),
         dir.join("workspace"),
+        dir.join("dev/shm"),
+        dir.join("tmp"),
         fake_dir(dir).join("bin"),
         fake_dir(dir).join("out"),
     ] {
         tokio::fs::create_dir_all(&d).await?;
     }
-    let sudo = fake_dir(dir).join("bin/sudo");
-    tokio::fs::write(&sudo, SUDO_SHIM).await?;
-    tokio::fs::set_permissions(&sudo, std::fs::Permissions::from_mode(0o755)).await?;
+    for (d, mode) in [
+        (dir.to_path_buf(), 0o755),
+        (dir.join("run"), 0o755),
+        (dir.join("dev"), 0o755),
+        (dir.join("dev/shm"), 0o1777),
+        (dir.join("tmp"), 0o1777),
+    ] {
+        tokio::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode)).await?;
+    }
+    for (name, text) in [("sudo", SUDO_SHIM), ("chown", CHOWN_SHIM), ("mount", MOUNT_SHIM)] {
+        let shim = fake_dir(dir).join("bin").join(name);
+        tokio::fs::write(&shim, text).await?;
+        tokio::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).await?;
+    }
     Ok(())
 }
 
@@ -174,6 +225,10 @@ impl Launch {
             (
                 "FAKE_DAYTONA_HOME_ROOT".to_owned(),
                 dir.join("home").to_string_lossy().into_owned(),
+            ),
+            (
+                "FAKE_DAYTONA_OWNERS".to_owned(),
+                super::perms::owners_file(dir).to_string_lossy().into_owned(),
             ),
         ]);
         env.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));

@@ -140,9 +140,6 @@ pub struct Sandbox {
     pub pgid: Option<i32>,
     pub anchor: Option<Child>,
     pub sessions: BTreeMap<String, SessionRec>,
-    /// Owners set through `/files/permissions` (the fake cannot chown to
-    /// users that do not exist on this machine, so it records them).
-    pub owners: BTreeMap<PathBuf, String>,
     pub preview_token: String,
     /// The top-level fields of the create request, so a test can tell
     /// that a field was never sent (a VM-only one for a container, say).
