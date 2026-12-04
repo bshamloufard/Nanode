@@ -302,10 +302,11 @@ from knowledge and not tried with a real account; these pages move):
   image needs no credentials, a private registry is added under
   Registries (for ghcr.io, a GitHub user name and a token with
   `read:packages`).
-- **GitHub App**: after you create it, its settings page shows the App
-  ID and the Client ID and has "Generate a new client secret" and
-  "Generate a private key" (a `.pem` file). The slug is the last part of
-  the App's public address, `https://github.com/apps/<slug>`.
+- **GitHub App**: made from the manifest (below), GitHub returns every
+  value once. Made by hand, its settings page shows the App ID and the
+  Client ID and has "Generate a new client secret" and "Generate a
+  private key" (a `.pem` file). The slug is the last part of the App's
+  public address, `https://github.com/apps/<slug>`.
 - **Apple**: Certificates, Identifiers & Profiles, Keys (an APNs key);
   the team id is in Membership details.
 
@@ -342,16 +343,69 @@ The `nanode` client reads its own three settings from its environment:
 `SUPABASE_PUBLISHABLE_KEY` (the project's publishable key, which is
 public by design; the control plane does not read it).
 
-**The GitHub App.** Register one (Settings, Developer settings, GitHub
-Apps) with: webhook active at `<PUBLIC_BASE_URL>/v1/webhooks/github` with
-a secret (`GITHUB_WEBHOOK_SECRET`); repository permissions Contents read
-and write, Pull requests read and write, Actions read, Metadata read;
-events Pull request and Workflow run; "Request user authorization (OAuth)
-during installation" on, with `<PUBLIC_BASE_URL>/v1/github/callback` as
-its only callback URL and a client secret (`GITHUB_APP_CLIENT_SECRET`);
-"Expire user authorization tokens" on. Then generate a private key. The
-source of these settings is
-[docs/contracts/webhooks.md](docs/contracts/webhooks.md).
+**The GitHub App.** It needs: webhook active at
+`<PUBLIC_BASE_URL>/v1/webhooks/github` with a secret
+(`GITHUB_WEBHOOK_SECRET`); repository permissions Contents read and
+write, Pull requests read and write, Actions read, Metadata read; events
+Pull request and Workflow run; "Request user authorization (OAuth) during
+installation" on, with `<PUBLIC_BASE_URL>/v1/github/callback` as its only
+callback URL and a client secret (`GITHUB_APP_CLIENT_SECRET`); "Expire
+user authorization tokens" on; and a private key. The source of these
+settings is [docs/contracts/webhooks.md](docs/contracts/webhooks.md).
+Register it either from the manifest below, where GitHub generates the
+client secret, the private key and the webhook secret and returns them
+once, or by hand (Settings, Developer settings, GitHub Apps), where you
+choose the webhook secret and generate the other two.
+
+**The GitHub App from its manifest.**
+[docs/github-app-manifest.json](docs/github-app-manifest.json) holds the
+settings above in the form of GitHub's App manifest ("Registering a GitHub
+App from a manifest" in GitHub's documentation). It has two placeholders:
+`PUBLIC_BASE_URL` (the control plane's address, with no trailing slash)
+and `OWNER` (in the App's name, which must be unique on GitHub and at
+most 34 characters). Its `redirect_url` is `/healthz`, which only serves
+to show GitHub's `code` in the browser's address bar. `public: false`
+means the App can be installed only on the account that registers it, so
+register it under the account or organisation that owns the repositories.
+
+1. Make a page that posts the manifest to GitHub, and open it in a
+   browser signed in to GitHub (for an organisation, use
+   `https://github.com/organizations/<org>/settings/apps/new` as the
+   action):
+
+   ```text
+   state=$(openssl rand -hex 16); echo "$state"
+   sed -e 's#PUBLIC_BASE_URL#https://<name>.up.railway.app#g' -e 's#OWNER#<you>#' \
+     docs/github-app-manifest.json | jq -c . | python3 -c 'import html, sys
+   print(f"<form method=post action=\"https://github.com/settings/apps/new?state={sys.argv[1]}\">"
+         f"<input type=hidden name=manifest value=\"{html.escape(sys.stdin.read().strip())}\">"
+         "<button>Register the Nanode App</button></form>")' "$state" > nanode-app.html
+   ```
+
+2. Press the button, then "Create GitHub App" on GitHub's page. GitHub
+   sends the browser to `<PUBLIC_BASE_URL>/healthz?code=...&state=...`.
+   Check that `state` is the one printed above, and copy `code`. GitHub
+   allows one hour for the whole flow.
+3. Turn the code into the App's values. GitHub's example of this call
+   sends no `Authorization` header. The answer holds secrets: keep it in a
+   file only you can read, and delete it once the values are stored.
+
+   ```text
+   (umask 077; curl -fsS -X POST -H 'Accept: application/vnd.github+json' \
+     https://api.github.com/app-manifests/<code>/conversions > app.json)
+   jq -r '"GITHUB_APP_ID=\(.id)\nGITHUB_APP_SLUG=\(.slug)\nGITHUB_APP_CLIENT_ID=\(.client_id)"' app.json
+   ```
+
+   The other three come from the same file: `client_secret` is
+   `GITHUB_APP_CLIENT_SECRET`, `webhook_secret` is `GITHUB_WEBHOOK_SECRET`,
+   and `pem` is `GITHUB_APP_PRIVATE_KEY` with each newline written as `\n`
+   (`jq -r '.pem | gsub("\n"; "\\n")' app.json`). Put them into the
+   service's variables without printing them, then `shred -u app.json`.
+4. In the App's settings, check what a manifest cannot set: user access
+   token expiry shows as on (GitHub's default for new Apps), webhook SSL
+   verification is on, and, if `webhook_secret` came back empty, set a
+   webhook secret there and the same value in `GITHUB_WEBHOOK_SECRET`.
+   Then install the App on the repositories Nanode may work on.
 
 **The migrations.** The control plane applies `supabase/migrations/` to
 `DATABASE_URL` itself when it starts (recorded in `_sqlx_migrations`);
