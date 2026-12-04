@@ -13,11 +13,19 @@
 //! only. Where the fake had to guess Daytona's behaviour the code says so
 //! ("Guess:").
 //!
+//! The toolbox's file API acts as the sandbox's OS user, as Daytona's does
+//! (seen on a real container, 2026-12-04): it cannot write root's
+//! directories, give a file to root or read root's files unless that user
+//! is root. Ownership is logical, shared with commands through a `chown`
+//! shim that only root may use (`daytona/perms.rs`). The layout follows
+//! Nanode's image: `/run` exists, `/run/nanode` does not.
+//!
 //! It is not a security boundary: commands run as the test's own user,
 //! share this machine's network, and can reach any file.
 
 mod api;
 mod model;
+mod perms;
 mod preview;
 mod procs;
 mod toolbox;
@@ -84,9 +92,16 @@ impl Default for FakeDaytonaConfig {
             api_key: None,
             daemon_bin: None,
             daemon_path: DEFAULT_DAEMON_PATH.into(),
-            mapped_prefixes: ["/run/nanode", "/var/lib/nanode", "/home", "/workspace"]
-                .map(String::from)
-                .to_vec(),
+            mapped_prefixes: [
+                "/run/nanode",
+                "/var/lib/nanode",
+                "/home",
+                "/workspace",
+                "/dev/shm",
+                "/tmp",
+            ]
+            .map(String::from)
+            .to_vec(),
             root: None,
             transition: Duration::from_millis(150),
             destroyed_linger: Duration::from_millis(150),
@@ -422,12 +437,17 @@ impl FakeDaytona {
         procs::map_file_path(sb.dir.as_ref()?, &sb.user, path)
     }
 
-    /// The owner recorded by `/files/permissions` for a sandbox path.
+    /// The owner of a sandbox path as the fake models it (`perms.rs`): the
+    /// one recorded by `/files/permissions`, by the file API for what it
+    /// made, or by `chown` run as root in a command; else the image's owner
+    /// of that place. `None` when the path does not exist.
     pub fn file_owner(&self, id_or_name: &str, path: &str) -> Option<String> {
         let host = self.host_path(id_or_name, path)?;
         let w = self.shared.world();
         let sb = w.sandboxes.get(&w.resolve(id_or_name)?)?;
-        sb.owners.get(&host).cloned()
+        let dir = sb.dir.as_ref()?;
+        host.symlink_metadata().ok()?;
+        Some(perms::owner_of(dir, &sb.user, &host))
     }
 }
 

@@ -71,10 +71,16 @@ daemon:
   page, and a screenshot and a three-second H.264 recording of the
   screen were made.
 
-Not yet seen: the daemon itself running in a container under the control
-plane (boot file, hello, a turn), a stop and start of that, and an
-archived container started again. These need the service running on
-Railway.
+The first real thread then failed at the boot file: the adapter assumed
+the toolbox's file API acts as root, and in a container it acts as the
+sandbox's user ("mkdir /run/nanode: permission denied"). The adapter now
+stages the file as that user and has root install it (the contract's
+`start_daemon` row). Driven through the adapter on a real container, the
+daemon then started, switched users, set its firewall, read the boot
+file and sent `hello` to the real control plane (which refused the dummy
+token, as it should), and did so again after a stop and a start.
+
+Not yet seen: a turn, and an archived container started again.
 
 ## Rules
 

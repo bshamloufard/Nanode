@@ -157,6 +157,40 @@ fn no_proxy_client() -> reqwest::Client {
     reqwest::Client::builder().no_proxy().build().expect("client")
 }
 
+/// The names in a sandbox directory, sorted.
+fn dir_names(env: &Env, sb: &SandboxRef, path: &str) -> Vec<String> {
+    let dir = env.fake.host_path(&sb.id, path).expect("path");
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A download of `path` through the toolbox, which acts as the sandbox's
+/// user, is refused.
+async fn assert_toolbox_cannot_read(env: &Env, sb: &SandboxRef, path: &str) {
+    let r = no_proxy_client()
+        .get(format!("{}toolbox/{}/files/download", env.fake.base_url(), sb.id))
+        .query(&[("path", path)])
+        .bearer_auth(env.fake.api_key())
+        .send()
+        .await
+        .expect("download");
+    assert_eq!(r.status(), 403, "the sandbox's user read {path}");
+}
+
+/// The mode bits of a sandbox path.
+fn mode(env: &Env, sb: &SandboxRef, path: &str) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(env.fake.host_path(&sb.id, path).expect("path"))
+        .expect("metadata")
+        .permissions()
+        .mode()
+        & 0o7777
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_is_idempotent_under_two_concurrent_calls_fake_only() {
     let env = Env::new().await;
@@ -405,14 +439,12 @@ async fn start_daemon_is_idempotent_and_writes_a_private_boot_file_fake_only() {
     );
     let written: BootFile = serde_json::from_slice(&std::fs::read(&file).expect("read")).expect("json");
     assert_eq!(written, second, "the second call refreshed the file");
-    // Each write went to a temporary name and was moved into place; none
-    // is left behind.
-    assert_eq!(env.fake.count("files.move"), 2);
-    let names: Vec<String> = std::fs::read_dir(file.parent().expect("dir"))
-        .expect("dir")
-        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(names, ["boot.json"]);
+    // Each write was staged and moved into place; nothing is left behind,
+    // neither a temporary name beside the file nor a staging directory.
+    assert_eq!(dir_names(&env, &sb, "/run/nanode"), ["boot.json"]);
+    assert!(dir_names(&env, &sb, "/dev/shm").is_empty());
+    // The sandbox's own user, which the file API acts as, cannot read it.
+    assert_toolbox_cannot_read(&env, &sb, BOOT_FILE_PATH).await;
 
     // The daemon was started as root, through sudo since the sandbox's
     // user is not root, with the boot-file path, and asked to refuse the
@@ -434,23 +466,105 @@ async fn start_daemon_is_idempotent_and_writes_a_private_boot_file_fake_only() {
     env.finish().await;
 }
 
+/// The toolbox's file API acts as the sandbox's user, which is not root
+/// (as on the real service, where the first real thread failed with
+/// "mkdir /run/nanode: permission denied"). The boot file is staged in a
+/// directory of that user's own and installed by root through `sudo`;
+/// the result is root's alone, in root's 0700 directory, whether the
+/// sandbox's user is root or not, and the same steps serve both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_boot_file_is_installed_by_root_when_the_toolbox_user_is_not_root_fake_only() {
+    for user in [AGENT, "root"] {
+        let env = Env::with(|_| {}, |c| c.agent_user = user.into()).await;
+        let sb = env.create().await;
+        assert_eq!(env.fake.sandbox(&sb.id).expect("sandbox").user, user);
+        let first = boot();
+        env.p.start_daemon(&sb, &first).await.expect("start daemon");
+        assert_eq!(
+            env.fake.file_owner(&sb.id, "/run/nanode").as_deref(),
+            Some("root")
+        );
+        assert_eq!(
+            env.fake.file_owner(&sb.id, BOOT_FILE_PATH).as_deref(),
+            Some("root")
+        );
+        assert_eq!(mode(&env, &sb, "/run/nanode"), 0o700, "{user}");
+        assert_eq!(mode(&env, &sb, BOOT_FILE_PATH), 0o600, "{user}");
+        assert_eq!(dir_names(&env, &sb, "/run/nanode"), ["boot.json"]);
+        assert!(dir_names(&env, &sb, "/dev/shm").is_empty(), "{user}");
+        let written: BootFile = serde_json::from_slice(
+            &std::fs::read(env.fake.host_path(&sb.id, BOOT_FILE_PATH).expect("path")).expect("read"),
+        )
+        .expect("json");
+        assert_eq!(written, first);
+        // Two commands (make the staging directory, install as root) and
+        // one upload; the old file calls are not used.
+        assert_eq!(env.fake.count("execute"), 2);
+        assert_eq!(env.fake.count("files.move"), 0);
+        if user != "root" {
+            assert_toolbox_cannot_read(&env, &sb, BOOT_FILE_PATH).await;
+        }
+        // The daemon is started as root: through sudo only when needed.
+        let session = env.fake.sandbox(&sb.id).expect("sandbox").sessions["nanode"].clone();
+        assert_eq!(
+            session[0].0.starts_with("sudo -n "),
+            user != "root",
+            "{}",
+            session[0].0
+        );
+        env.finish().await;
+    }
+}
+
+/// Root refuses a `/run/nanode` that is not a directory of its own (a
+/// file, or a symlink that could send the token elsewhere), and the
+/// staged copy is removed when the install fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_boot_directory_that_is_not_a_directory_is_refused_and_nothing_is_left_fake_only() {
+    let env = Env::new().await;
+    let sb = env.create().await;
+    for (setup, undo) in [
+        (
+            "sudo -n sh -c 'echo x > /run/nanode'",
+            "sudo -n rm -f /run/nanode",
+        ),
+        ("sudo -n ln -s /tmp /run/nanode", "sudo -n rm -f /run/nanode"),
+    ] {
+        assert_eq!(env.sh(&sb, setup).await.0, 0, "{setup}");
+        match env.p.start_daemon(&sb, &boot()).await {
+            Err(ProviderError::Fatal { message }) => {
+                assert!(message.contains("not a directory"), "{setup}: {message}");
+                assert!(!message.contains("nanode-dummy-boot"), "{message}");
+            }
+            other => panic!("{setup}: expected Fatal, got {other:?}"),
+        }
+        assert!(dir_names(&env, &sb, "/dev/shm").is_empty(), "{setup}");
+        assert!(dir_names(&env, &sb, "/tmp").is_empty(), "{setup}");
+        assert_eq!(env.sh(&sb, undo).await.0, 0);
+    }
+    assert_eq!(live_daemons(&env.fake, &sb.id), 0);
+    env.p
+        .start_daemon(&sb, &boot())
+        .await
+        .expect("start once it is fixed");
+    env.finish().await;
+}
+
 /// A toolbox 404 names a missing file, folder or session; it used to be
 /// reported as the machine being gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_toolbox_404_is_not_found_only_when_the_sandbox_is_gone_fake_only() {
     let env = Env::new().await;
     let sb = env.create().await;
-    // A first 404 on the directory's permissions means "make it", so that
-    // path answers 404 for good.
-    for (path, times) in [
-        ("/files/upload-v2", 1),
-        ("/files/permissions", 1000),
-        ("/files/move", 1),
-        ("/process/execute", 1),
+    // start_daemon's boot file goes through both a command and an upload.
+    for (path, through_exec) in [
+        ("/files/upload-v2", false),
+        ("/process/execute", false),
+        ("/process/execute", true),
     ] {
         env.fake
-            .fail(Fault::status(404, times).path(path).message("file not found"));
-        let r = if path == "/process/execute" {
+            .fail(Fault::status(404, 1).path(path).message("file not found"));
+        let r = if through_exec {
             env.p.exec(&sb, &exec(&["true"], None)).await.map(|_| ())
         } else {
             env.p.start_daemon(&sb, &boot()).await
@@ -461,6 +575,8 @@ async fn a_toolbox_404_is_not_found_only_when_the_sandbox_is_gone_fake_only() {
             other => panic!("{path}: expected Fatal, got {other:?}"),
         }
     }
+    // A failed upload left no staged copy behind.
+    assert!(dir_names(&env, &sb, "/dev/shm").is_empty());
     // The boot file is still written once nothing fails.
     env.p.start_daemon(&sb, &boot()).await.expect("start");
     // Gone for real: the toolbox's 404 is now NotFound.

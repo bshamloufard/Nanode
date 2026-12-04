@@ -7,9 +7,12 @@
 //! every call reads what it needs from Daytona, so a restarted control
 //! plane loses nothing.
 //!
-//! Proved against the fake in `nanode-fakes` only. A few facts of
-//! Daytona's API that shaped the container path (decision 0021) were seen
-//! on a real account with plain HTTP calls; the contract marks them.
+//! Proved against the fake in `nanode-fakes`. A few facts of Daytona's API
+//! that shaped the container path (decision 0021) were seen on a real
+//! account with plain HTTP calls; the contract marks them. On 2026-12-04
+//! `create`, `start_daemon`, `exec`, `pause` (a stop), `resume` and
+//! `destroy` also ran against one real container sandbox
+//! (`tests/daytona_real.rs`, ignored by default).
 //!
 //! `DAYTONA_SANDBOX_CLASS` picks the class: `linux-vm` (the default; a VM
 //! with its own kernel, paused with memory) or `container` (the host's
@@ -79,6 +82,23 @@ pub const AGENT_CLOSED_PORTS: [u16; 4] = [2280, 22220, 22222, 33333];
 /// account, 2026-12-04; larger values are clamped to it, negative ones
 /// refused). Archiving keeps the disk: `start` restores it.
 pub const MAX_AUTO_ARCHIVE_MINUTES: f64 = 43_200.0;
+
+/// Where [`DaytonaProvider::write_boot_file`] stages the boot file, in
+/// order of preference: `/dev/shm` is a tmpfs in a Daytona container (and
+/// on any systemd machine); `/tmp` is there when it is not.
+const STAGING_BASES: [&str; 2] = ["/dev/shm", "/tmp"];
+
+/// The boot file's name in its directory and in the staging directory.
+const BOOT_FILE_NAME: &str = "boot.json";
+
+/// The toolbox timeout of each boot-file command.
+const BOOT_STEP_TIMEOUT_SECS: u64 = 60;
+
+/// What [`boot_install_script`] prints when it has installed the file.
+const BOOT_INSTALLED: &str = "nanode-boot-installed";
+
+/// What it prints when root could not mount a tmpfs at `/run/nanode`.
+const BOOT_NOT_TMPFS: &str = "nanode-boot-not-on-tmpfs";
 
 /// Most pages `list` reads (200 sandboxes each).
 const MAX_LIST_PAGES: usize = 500;
@@ -427,17 +447,13 @@ impl DaytonaProvider {
     /// `NANODE_FIREWALL_CLOSED_PORTS` with [`AGENT_CLOSED_PORTS`], so the
     /// agent cannot reach Daytona's own daemon inside the machine.
     fn daemon_command(&self, sb: &WireSandbox) -> Result<String, ProviderError> {
-        let user = sb.user.as_deref().unwrap_or(&self.config.agent_user);
         let closed = AGENT_CLOSED_PORTS
             .iter()
             .map(u16::to_string)
             .collect::<Vec<_>>()
             .join(",");
         let closed = format!("NANODE_FIREWALL_CLOSED_PORTS={closed}");
-        let mut argv = Vec::with_capacity(8);
-        if user != "root" {
-            argv.extend(["sudo", "-n"]);
-        }
+        let mut argv: Vec<&str> = self.as_root(sb);
         argv.extend(["/usr/bin/env", "NANODE_FIREWALL=metadata", closed.as_str()]);
         argv.extend([self.config.daemon_path.as_str(), "--boot-file", BOOT_FILE_PATH]);
         quote_argv(&argv)
@@ -516,72 +532,99 @@ impl DaytonaProvider {
         Ok(true)
     }
 
-    /// Writes [`BOOT_FILE_PATH`], mode 0600, owned by root, in a directory
-    /// of mode 0700 owned by root (the contract's `/run/nanode`).
+    /// Writes [`BOOT_FILE_PATH`]: mode 0600, owned by root, in root's 0700
+    /// `/run/nanode`, on a tmpfs where root can mount one.
     ///
-    /// The toolbox's upload has no mode parameter and cannot replace a file
-    /// in one step, so the file is uploaded under a temporary name in the
-    /// same directory, narrowed there with `POST /files/permissions`, and
-    /// only then moved onto the boot file's name with `POST /files/move`.
-    /// The daemon never reads a half-written or wider file, and the
-    /// directory is narrowed first so no unprivileged user can read the
-    /// temporary one either. The move refuses an existing destination
-    /// (409), so an old boot file is deleted just before it.
+    /// The toolbox's file API acts as the sandbox's user, not as root (a
+    /// real container answered "mkdir /run/nanode: permission denied"), and
+    /// that user is the only one besides root that the adapter can act as.
+    /// So the token takes three steps, and at no step can any other user
+    /// read it ([`boot_install_script`] has the argument):
+    ///
+    /// 1. `process/execute`, as the sandbox's user: make a fresh directory
+    ///    of its own, mode 0700 from the start (`mkdir -m 0700`, which
+    ///    fails on anything already there), in `/dev/shm` (a tmpfs), or in
+    ///    `/tmp` when there is none.
+    /// 2. `files/upload-v2` of the boot file into it.
+    /// 3. `process/execute` of [`boot_install_script`] as root (through
+    ///    `sudo -n` unless the sandbox's user is root): root makes
+    ///    `/run/nanode` and mounts the tmpfs, copies the file in under a
+    ///    temporary name (0600, root), renames it onto `boot.json`, and
+    ///    removes the staging directory whatever happens.
+    ///
+    /// The token is never on a command line or in an environment: only
+    /// the upload carries it. One path for every user: when the sandbox's
+    /// user is root the same steps run without `sudo`.
     async fn write_boot_file(
         &self,
         sb: &WireSandbox,
         boot: &BootFile,
         deadline: Instant,
     ) -> Result<(), ProviderError> {
-        let (dir, _) = BOOT_FILE_PATH
-            .rsplit_once('/')
-            .filter(|(d, _)| !d.is_empty())
-            .ok_or_else(|| ProviderError::fatal("boot file path has no directory"))?;
-        match self.set_permissions(sb, dir, "0700", deadline).await {
-            Ok(()) => {}
-            Err(f) if f.code() == Some(404) => {
-                let mut url = self.toolbox(sb, &["files", "folder"])?;
-                url.query_pairs_mut()
-                    .append_pair("path", dir)
-                    .append_pair("mode", "0700");
-                if let Err(f) = self
-                    .http
-                    .send(self.http.request(Method::POST, url), deadline)
-                    .await
-                {
-                    return Err(self.toolbox_error(sb, f, deadline).await);
-                }
-                if let Err(f) = self.set_permissions(sb, dir, "0700", deadline).await {
-                    return Err(self.toolbox_error(sb, f, deadline).await);
-                }
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let stage = self.make_staging_dir(sb, &nonce, deadline).await?;
+        let installed = self.stage_and_install(sb, boot, &stage, &nonce, deadline).await;
+        if installed.is_err() {
+            // Best effort, as the user that owns it (the install script
+            // removes it itself once it runs). Holds the token at most.
+            if let Ok(rm) = quote_argv(&["rm", "-rf", "--", stage.as_str()]) {
+                let _ = self.run_command(sb, &rm, BOOT_STEP_TIMEOUT_SECS, deadline).await;
             }
-            Err(f) => return Err(f.to_error()),
         }
-        let temp = format!("{dir}/.boot.json.{}", uuid::Uuid::new_v4().simple());
-        let written = self.place_boot_file(sb, boot, &temp, deadline).await;
-        if written.is_err() {
-            // Best effort: a leftover holds a token only root can read.
-            let _ = self.delete_file(sb, &temp, deadline).await;
-        }
-        written?;
+        installed?;
         tracing::info!(sandbox = %sb.id, "boot file written");
         Ok(())
     }
 
-    /// Uploads the boot file as `temp`, narrows it, and moves it into place.
-    async fn place_boot_file(
+    /// Step 1: a fresh 0700 directory of the sandbox's user. Returns its
+    /// path. Nothing of the caller's is in the command.
+    async fn make_staging_dir(
+        &self,
+        sb: &WireSandbox,
+        nonce: &str,
+        deadline: Instant,
+    ) -> Result<String, ProviderError> {
+        let candidates: Vec<String> = STAGING_BASES
+            .iter()
+            .map(|base| format!("{base}/nanode-boot.{nonce}"))
+            .collect();
+        // `if mkdir …; then echo 0; elif mkdir …; then echo 1; …; fi`: the
+        // index says which was made (the path itself is not echoed).
+        let mut command = String::new();
+        for (i, path) in candidates.iter().enumerate() {
+            let kw = if i == 0 { "if" } else { "elif" };
+            let mkdir = quote_argv(&["mkdir", "-m", "0700", "--", path.as_str()])?;
+            command.push_str(&format!("{kw} {mkdir} 2>/dev/null; then echo {i}; "));
+        }
+        command.push_str("else echo 'nanode: cannot make a staging directory' >&2; exit 1; fi");
+        let (code, output) = self
+            .run_command(sb, &command, BOOT_STEP_TIMEOUT_SECS, deadline)
+            .await?;
+        let chosen = output.trim().parse::<usize>().ok().filter(|_| code == 0);
+        chosen.and_then(|i| candidates.get(i).cloned()).ok_or_else(|| {
+            ProviderError::fatal(format!(
+                "cannot stage the boot file (exit {code}): {}",
+                output.trim()
+            ))
+        })
+    }
+
+    /// Steps 2 and 3: upload into `stage`, then install as root.
+    async fn stage_and_install(
         &self,
         sb: &WireSandbox,
         boot: &BootFile,
-        temp: &str,
+        stage: &str,
+        nonce: &str,
         deadline: Instant,
     ) -> Result<(), ProviderError> {
         let json =
             serde_json::to_vec(boot).map_err(|_| ProviderError::fatal("cannot serialise the boot file"))?;
         let mut url = self.toolbox(sb, &["files", "upload-v2"])?;
-        url.query_pairs_mut().append_pair("path", temp);
+        url.query_pairs_mut()
+            .append_pair("path", &format!("{stage}/{BOOT_FILE_NAME}"));
         let part = reqwest::multipart::Part::bytes(json)
-            .file_name("boot.json")
+            .file_name(BOOT_FILE_NAME)
             .mime_str("application/octet-stream")
             .map_err(|_| ProviderError::fatal("cannot build the upload"))?;
         let form = reqwest::multipart::Form::new().part("file", part);
@@ -592,64 +635,66 @@ impl DaytonaProvider {
         {
             return Err(self.toolbox_error(sb, f, deadline).await);
         }
-        if let Err(f) = self.set_permissions(sb, temp, "0600", deadline).await {
-            return Err(self.toolbox_error(sb, f, deadline).await);
+        let script = boot_install_script(stage, nonce)?;
+        let mut argv: Vec<&str> = self.as_root(sb);
+        argv.extend(["sh", "-c", script.as_str()]);
+        let command = quote_argv(&argv)?;
+        let (code, output) = self
+            .run_command(sb, &command, BOOT_STEP_TIMEOUT_SECS, deadline)
+            .await?;
+        if code != 0 || !output.contains(BOOT_INSTALLED) {
+            return Err(ProviderError::fatal(format!(
+                "installing the boot file failed (exit {code}): {}",
+                output.trim()
+            )));
         }
-        // Delete, then move; a concurrent write can slip a file in
-        // between, so the pair is tried a few times.
-        for _ in 0..3 {
-            match self.delete_file(sb, BOOT_FILE_PATH, deadline).await {
-                Ok(()) => {}
-                Err(f) if f.code() == Some(404) => {}
-                Err(f) => return Err(self.toolbox_error(sb, f, deadline).await),
-            }
-            let mut url = self.toolbox(sb, &["files", "move"])?;
-            url.query_pairs_mut()
-                .append_pair("source", temp)
-                .append_pair("destination", BOOT_FILE_PATH);
-            match self
-                .http
-                .send(self.http.request(Method::POST, url), deadline)
-                .await
-            {
-                Ok(_) => return Ok(()),
-                Err(f) if f.code() == Some(409) => continue,
-                Err(f) => return Err(self.toolbox_error(sb, f, deadline).await),
-            }
+        if output.contains(BOOT_NOT_TMPFS) {
+            // The file is still root's alone; it is only on the disk.
+            tracing::warn!(
+                sandbox = %sb.id,
+                "could not mount a tmpfs at /run/nanode; the boot file is on the sandbox's disk"
+            );
         }
-        Err(ProviderError::transient())
+        Ok(())
     }
 
-    /// `DELETE /files?path=`.
-    async fn delete_file(&self, sb: &WireSandbox, path: &str, deadline: Instant) -> Result<(), Failure> {
-        let mut url = self.toolbox(sb, &["files"]).map_err(local_failure)?;
-        url.query_pairs_mut().append_pair("path", path);
-        self.http
-            .send(self.http.request(Method::DELETE, url), deadline)
-            .await
-            .map(|_| ())
+    /// The prefix that runs a command as root: `sudo -n` unless the
+    /// sandbox's user (the toolbox's) is root already.
+    fn as_root(&self, sb: &WireSandbox) -> Vec<&'static str> {
+        let user = sb.user.as_deref().unwrap_or(&self.config.agent_user);
+        if user == "root" {
+            Vec::new()
+        } else {
+            vec!["sudo", "-n"]
+        }
     }
 
-    /// `POST /files/permissions`: `mode`, owner and group root.
-    async fn set_permissions(
+    /// One `process/execute` of a command line (already quoted), as the
+    /// sandbox's user. Returns the exit code (124 for Daytona's timeout)
+    /// and the output.
+    async fn run_command(
         &self,
         sb: &WireSandbox,
-        path: &str,
-        mode: &str,
+        command: &str,
+        timeout_secs: u64,
         deadline: Instant,
-    ) -> Result<(), Failure> {
-        let mut url = self
-            .toolbox(sb, &["files", "permissions"])
-            .map_err(local_failure)?;
-        url.query_pairs_mut()
-            .append_pair("path", path)
-            .append_pair("owner", "root")
-            .append_pair("group", "root")
-            .append_pair("mode", mode);
-        self.http
-            .send(self.http.request(Method::POST, url), deadline)
+    ) -> Result<(i32, String), ProviderError> {
+        let url = self.toolbox(sb, &["process", "execute"])?;
+        let body = ExecuteRequest {
+            command,
+            timeout: timeout_secs,
+        };
+        let limit = Instant::now() + Duration::from_secs(timeout_secs) + self.config.deadlines.exec_margin;
+        let deadline = deadline.min(limit);
+        match self
+            .http
+            .send_json::<ExecuteResponse>(self.http.request(Method::POST, url).json(&body), deadline)
             .await
-            .map(|_| ())
+        {
+            Ok(r) => Ok((r.exit_code.unwrap_or(-1), r.result)),
+            Err(f) if f.code() == Some(408) => Ok((EXEC_TIMEOUT_EXIT_CODE, String::new())),
+            Err(f) => Err(self.toolbox_error(sb, f, deadline).await),
+        }
     }
 
     /// The sandbox, which must be `started`: nothing here resumes one.
@@ -697,6 +742,77 @@ fn timers_off(class: SandboxClass, sb: &WireSandbox) -> bool {
                         .is_some_and(|a| a >= MAX_AUTO_ARCHIVE_MINUTES)
             }
         }
+}
+
+/// The script root runs to install a staged boot file (step 3 of
+/// [`DaytonaProvider::write_boot_file`]). It holds paths only, never the
+/// token: `stage` is the staging directory of step 1 and `nonce` the
+/// hex that named it.
+///
+/// Who can read the token, step by step:
+///
+/// - In `stage` (made 0700 by the sandbox's user before the upload, in a
+///   sticky directory, so no one else can enter it, rename it or put
+///   anything in it): that user and root. The sandbox's user is the
+///   adapter's alone (decision 0015); the agent's user cannot become it.
+/// - `/run/nanode` is made, or found, root's and 0700 before anything goes
+///   in (a symlink or a file there stops the script; only root can write
+///   `/run`). When it is not on a tmpfs, it is emptied (so nothing stays
+///   hidden under the mount) and a tmpfs of root's, mode 0700, `nosuid`,
+///   `nodev` and `noexec`, is mounted on it. If root cannot mount, the
+///   file goes on the disk, still root's alone, and the adapter warns.
+/// - The copy is made under a temporary name with umask 077 (0600 from
+///   its first byte), given to root and renamed onto `boot.json`, in the
+///   same directory and filesystem, so the daemon never reads half a file.
+/// - The staging directory is removed on every exit, success or not.
+fn boot_install_script(stage: &str, nonce: &str) -> Result<String, ProviderError> {
+    let (dir, name) = BOOT_FILE_PATH
+        .rsplit_once('/')
+        .filter(|(d, n)| !d.is_empty() && *n == BOOT_FILE_NAME)
+        .ok_or_else(|| ProviderError::fatal("unexpected boot file path"))?;
+    // Every path goes into the script unquoted, so each must be a plain
+    // word that no shell reads specially; this also refuses a staging
+    // path the adapter did not make.
+    let plain = |s: &str| !s.is_empty() && quote_arg(s) == s;
+    let known_stage = STAGING_BASES
+        .iter()
+        .any(|base| stage == format!("{base}/nanode-boot.{nonce}"));
+    let nonce_ok = !nonce.is_empty() && nonce.chars().all(|c| c.is_ascii_alphanumeric());
+    if !nonce_ok || !known_stage || !plain(stage) || !plain(dir) {
+        return Err(ProviderError::fatal("refusing an unexpected staging path"));
+    }
+    Ok(format!(
+        r#"set -eu
+umask 077
+dir={dir}
+stage={stage}
+tmp={dir}/.{name}.{nonce}
+cleanup() {{ rm -rf -- "$stage"; }}
+trap cleanup EXIT
+if [ -L "$dir" ] || {{ [ -e "$dir" ] && [ ! -d "$dir" ]; }}; then
+  echo "nanode: $dir is not a directory" >&2
+  exit 1
+fi
+mkdir -p -- "$dir"
+chown -- root:root "$dir"
+chmod 0700 -- "$dir"
+if [ "$(stat -f -c %T -- "$dir")" != tmpfs ]; then
+  find "$dir" -mindepth 1 -delete
+  if ! mount -t tmpfs -o size=1m,mode=0700,uid=0,gid=0,nosuid,nodev,noexec nanode-boot "$dir"; then
+    echo {BOOT_NOT_TMPFS}
+  fi
+fi
+if [ -L "$stage" ] || [ ! -d "$stage" ] || [ -L "$stage/{name}" ] || [ ! -f "$stage/{name}" ]; then
+  echo "nanode: the staged boot file is missing" >&2
+  exit 1
+fi
+cp -- "$stage/{name}" "$tmp"
+chown -- root:root "$tmp"
+chmod 0600 -- "$tmp"
+mv -f -- "$tmp" "$dir/{name}"
+echo {BOOT_INSTALLED}
+"#
+    ))
 }
 
 fn local_failure(e: ProviderError) -> Failure {
@@ -1407,6 +1523,35 @@ mod tests {
     fn the_ports_closed_to_the_agent_include_every_reserved_one() {
         for port in RESERVED_PORTS {
             assert!(AGENT_CLOSED_PORTS.contains(&port), "{port}");
+        }
+    }
+
+    /// The install script takes only a staging path of the adapter's own
+    /// making (it goes into the script unquoted, and root removes it), and
+    /// is valid `sh`.
+    #[test]
+    fn the_install_script_takes_only_the_staging_paths_it_made() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        for base in STAGING_BASES {
+            let script = boot_install_script(&format!("{base}/nanode-boot.{nonce}"), nonce).expect("script");
+            assert!(script.contains(&format!("stage={base}/nanode-boot.{nonce}\n")));
+            assert!(script.contains("dir=/run/nanode\n"));
+            let parsed = std::process::Command::new("sh")
+                .args(["-n", "-c", &script])
+                .status()
+                .expect("sh");
+            assert!(parsed.success());
+        }
+        for (stage, nonce) in [
+            ("/tmp/x", nonce),
+            ("/dev/shm/nanode-boot.other", nonce),
+            ("/home/daytona/nanode-boot.0123", "0123"),
+            ("/dev/shm/nanode-boot.a b", "a b"),
+            ("/dev/shm/nanode-boot.a;rm -rf /", "a;rm -rf /"),
+            ("/dev/shm/nanode-boot.$(id)", "$(id)"),
+            ("/dev/shm/nanode-boot.", ""),
+        ] {
+            assert!(boot_install_script(stage, nonce).is_err(), "{stage}");
         }
     }
 
