@@ -35,8 +35,7 @@ impl Fixture {
     fn with(configure: impl FnOnce(&mut LocalConfig)) -> Self {
         let tmp = tempfile::tempdir().expect("temporary directory");
         let stand_in = tmp.path().join("stand-in-daemon");
-        std::fs::write(&stand_in, STAND_IN).expect("write the stand-in daemon");
-        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        nanode_fakes::executable::write(&stand_in, STAND_IN).expect("write the stand-in daemon");
         let mut config = LocalConfig::new(tmp.path().join("machines"), stand_in);
         configure(&mut config);
         Self {

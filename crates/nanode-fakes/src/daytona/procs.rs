@@ -98,7 +98,6 @@ pub fn home(dir: &Path, user: &str) -> PathBuf {
 /// with the sticky bit. Ownership is logical (`perms.rs`); the real modes
 /// are set here so the fake's permission checks can read them.
 pub async fn make_sandbox_dir(dir: &Path, user: &str) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     for d in [
         home(dir, user),
         dir.join("run"),
@@ -111,20 +110,29 @@ pub async fn make_sandbox_dir(dir: &Path, user: &str) -> std::io::Result<()> {
     ] {
         tokio::fs::create_dir_all(&d).await?;
     }
-    for (d, mode) in [
-        (dir.to_path_buf(), 0o755),
-        (dir.join("run"), 0o755),
-        (dir.join("dev"), 0o755),
-        (dir.join("dev/shm"), 0o1777),
-        (dir.join("tmp"), 0o1777),
-    ] {
-        tokio::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode)).await?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (d, mode) in [
+            (dir.to_path_buf(), 0o755),
+            (dir.join("run"), 0o755),
+            (dir.join("dev"), 0o755),
+            (dir.join("dev/shm"), 0o1777),
+            (dir.join("tmp"), 0o1777),
+        ] {
+            tokio::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode)).await?;
+        }
     }
-    for (name, text) in [("sudo", SUDO_SHIM), ("chown", CHOWN_SHIM), ("mount", MOUNT_SHIM)] {
-        let shim = fake_dir(dir).join("bin").join(name);
-        tokio::fs::write(&shim, text).await?;
-        tokio::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).await?;
-    }
+    // Run as soon as a process starts, maybe while this process starts
+    // another sandbox's: see [`crate::executable`].
+    let bin = fake_dir(dir).join("bin");
+    tokio::task::spawn_blocking(move || {
+        for (name, text) in [("sudo", SUDO_SHIM), ("chown", CHOWN_SHIM), ("mount", MOUNT_SHIM)] {
+            crate::executable::write(&bin.join(name), text)?;
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(std::io::Error::other)??;
     Ok(())
 }
 
