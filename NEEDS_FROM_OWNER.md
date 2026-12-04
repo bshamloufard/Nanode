@@ -23,8 +23,12 @@ services.** What is real so far:
   set, the private bucket `nanode` exists, the site URL is the Railway
   address.
 - **Railway** (project `nanode`, service `nanode-control`,
-  `https://nanode-control-production.up.railway.app`): connected to this
-  repository's `main`. Railway builds the image. The service then stops
+  `https://nanode-control-production.up.railway.app`): its source is this
+  repository's `main`, but **a push does not deploy by itself yet**:
+  Railway says "no one in the project has access to" the repository, so
+  it reads it as any public repository and gets no notice of a push
+  (needed item 3 below). Until then a deploy is started by API. Railway
+  builds the image. The service then stops
   at start and names what it lacks: who may sign in, the model key, the
   Daytona key and snapshot, the two storage keys. It reports the database,
   sign-in and secrets settings as ok. That is a refusal to start, not a
@@ -52,14 +56,19 @@ What is needed from you now, in order:
    Package settings, Change visibility; the image holds no secret, and a
    check in its build says so), or add `ghcr.io` under Registries in
    Daytona with a GitHub token that has `read:packages`.
-3. **Who may sign in** (item 16): the email addresses.
-4. **Three values pasted into Railway's variables** (project `nanode`,
+3. **Railway's access to the repository**, so that a push to `main`
+   deploys: in Railway, Account Settings, connect your GitHub account;
+   and at github.com/settings/installations give the Railway app access
+   to `bshamloufard/Nanode`. Then, in the service's Settings, Source,
+   disconnect and connect the repository again (or tell me and I will).
+4. **Who may sign in** (item 16): the email addresses.
+5. **Three values pasted into Railway's variables** (project `nanode`,
    service `nanode-control`, Variables): `ANTHROPIC_API_KEY` (item 4),
    `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` (item 7; Supabase,
    Storage, S3 Configuration, New access key).
-5. **The GitHub App** (item 12), one click from the manifest
+6. **The GitHub App** (item 12), one click from the manifest
    (`docs/github-app-manifest.json`; the README says how).
-6. Later: the Supabase plan (item 7), and the items of the iOS track.
+7. Later: the Supabase plan (item 7), and the items of the iOS track.
 
 ## In what order (as first written)
 
