@@ -7,10 +7,67 @@ use std::time::Duration;
 use serde::Deserialize;
 use url::Url;
 
-use crate::{DAEMON_PATH, ProviderError, Rates, ResourcePool, ResourceRates, SizeClass};
+use crate::{
+    DAEMON_PATH, Isolation, PauseKind, ProviderError, Rates, ResourcePool, ResourceRates, SizeClass,
+};
 
 /// Daytona v0's public API. Only a default: `DAYTONA_API_URL` overrides it.
 pub const DEFAULT_API_URL: &str = "https://app.daytona.io/api";
+
+/// The Daytona sandbox class Nanode asks for (`DAYTONA_SANDBOX_CLASS`,
+/// decision 0021). Every configured snapshot must be of this class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SandboxClass {
+    /// `linux-vm`: a virtual machine with its own kernel; pauses with
+    /// memory. The default.
+    #[default]
+    LinuxVm,
+    /// `container`: shares the host's kernel; cannot pause, so it is
+    /// stopped instead (the disk is kept, the processes are lost).
+    Container,
+}
+
+impl SandboxClass {
+    /// Daytona's name for it, as a snapshot's `sandboxClass` says it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SandboxClass::LinuxVm => "linux-vm",
+            SandboxClass::Container => "container",
+        }
+    }
+
+    /// `linux-vm` or `container`; anything else is `None`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "linux-vm" => Some(SandboxClass::LinuxVm),
+            "container" => Some(SandboxClass::Container),
+            _ => None,
+        }
+    }
+
+    /// The isolation a sandbox of this class has.
+    pub fn isolation(self) -> Isolation {
+        match self {
+            SandboxClass::LinuxVm => Isolation::Vm,
+            SandboxClass::Container => Isolation::Container,
+        }
+    }
+
+    /// What the adapter's `pause` reports for this class: a memory pause
+    /// for a VM, a stop for a container (Daytona's `pause` is for VMs only).
+    pub fn pause_kind(self) -> PauseKind {
+        match self {
+            SandboxClass::LinuxVm => PauseKind::Memory,
+            SandboxClass::Container => PauseKind::Disk,
+        }
+    }
+}
+
+impl std::fmt::Display for SandboxClass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Deadlines of the adapter's operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +104,9 @@ pub struct DaytonaConfig {
     pub organization_id: Option<String>,
     /// Region used when a spec names none (`DAYTONA_TARGET`).
     pub target: Option<String>,
+    /// The sandbox class every snapshot must be of (`DAYTONA_SANDBOX_CLASS`,
+    /// `linux-vm` by default).
+    pub sandbox_class: SandboxClass,
     /// Image handle → size name → snapshot name (`DAYTONA_SNAPSHOTS`, JSON).
     /// Sizing comes from the snapshot on Daytona.
     pub snapshots: BTreeMap<String, BTreeMap<String, String>>,
@@ -89,6 +149,7 @@ impl std::fmt::Debug for DaytonaConfig {
             .field("api_key", &"[redacted]")
             .field("organization_id", &self.organization_id)
             .field("target", &self.target)
+            .field("sandbox_class", &self.sandbox_class)
             .field("snapshots", &self.snapshots)
             .field("sizes", &self.sizes)
             .field("agent_user", &self.agent_user)
@@ -155,9 +216,22 @@ pub fn default_sizes() -> Vec<SizeClass> {
 
 /// Image `default` mapped to Daytona's stock VM snapshots, one per size.
 pub fn default_snapshots() -> BTreeMap<String, BTreeMap<String, String>> {
+    default_snapshots_for(SandboxClass::LinuxVm)
+}
+
+/// Image `default` mapped to Daytona's stock snapshots of `class`, one per
+/// size: `daytona-vm-{size}` for a VM, `daytona-{size}` for a container.
+/// Of the container ones only `daytona-small` has been seen (1 vCPU, 1 GiB,
+/// 3 GiB, like `daytona-vm-small`); the others are assumed to match the VM
+/// sizes, and the start-up check warns when they do not.
+pub fn default_snapshots_for(class: SandboxClass) -> BTreeMap<String, BTreeMap<String, String>> {
+    let prefix = match class {
+        SandboxClass::LinuxVm => "daytona-vm-",
+        SandboxClass::Container => "daytona-",
+    };
     let sizes = ["small", "medium", "large"]
         .into_iter()
-        .map(|s| (s.to_owned(), format!("daytona-vm-{s}")))
+        .map(|s| (s.to_owned(), format!("{prefix}{s}")))
         .collect();
     BTreeMap::from([("default".to_owned(), sizes)])
 }
@@ -184,6 +258,7 @@ impl DaytonaConfig {
             api_key: api_key.into(),
             organization_id: None,
             target: None,
+            sandbox_class: SandboxClass::LinuxVm,
             snapshots: default_snapshots(),
             sizes: default_sizes(),
             agent_user: "daytona".into(),
@@ -259,6 +334,14 @@ impl DaytonaConfig {
         let mut config = Self::new(api_url, api_key);
         config.organization_id = get("DAYTONA_ORGANIZATION_ID");
         config.target = get("DAYTONA_TARGET");
+        if let Some(class) = get("DAYTONA_SANDBOX_CLASS") {
+            config.sandbox_class = SandboxClass::parse(&class).ok_or_else(|| {
+                ProviderError::fatal(format!(
+                    "DAYTONA_SANDBOX_CLASS must be linux-vm or container: {class:?} is neither"
+                ))
+            })?;
+            config.snapshots = default_snapshots_for(config.sandbox_class);
+        }
         if let Some(json) = get("DAYTONA_SNAPSHOTS") {
             config.snapshots = serde_json::from_str(&json).map_err(|e| {
                 ProviderError::fatal(format!(
@@ -442,6 +525,44 @@ mod tests {
         // A deadline that would overflow `Instant + Duration` is refused.
         assert!(with(("DAYTONA_LIFECYCLE_TIMEOUT_SECS", "18446744073709551615")).is_err());
         assert!(with(("DAYTONA_LIFECYCLE_TIMEOUT_SECS", "600")).is_ok());
+    }
+
+    #[test]
+    fn the_sandbox_class_is_linux_vm_by_default_or_container() {
+        let key = ("DAYTONA_API_KEY", "nanode-dummy-key");
+        let c = DaytonaConfig::from_lookup(lookup(&[key])).unwrap();
+        assert_eq!(c.sandbox_class, SandboxClass::LinuxVm);
+        assert_eq!(c.snapshot_for("default", "small"), Some("daytona-vm-small"));
+        let c = DaytonaConfig::from_lookup(lookup(&[key, ("DAYTONA_SANDBOX_CLASS", "linux-vm")])).unwrap();
+        assert_eq!(c.sandbox_class, SandboxClass::LinuxVm);
+
+        let c = DaytonaConfig::from_lookup(lookup(&[key, ("DAYTONA_SANDBOX_CLASS", " container ")])).unwrap();
+        assert_eq!(c.sandbox_class, SandboxClass::Container);
+        assert_eq!(c.sandbox_class.isolation(), Isolation::Container);
+        assert_eq!(c.sandbox_class.pause_kind(), PauseKind::Disk);
+        assert_eq!(c.snapshot_for("default", "small"), Some("daytona-small"));
+        assert!(format!("{c:?}").contains("Container"));
+        // A configured mapping wins over the class's stock snapshots.
+        let c = DaytonaConfig::from_lookup(lookup(&[
+            key,
+            ("DAYTONA_SANDBOX_CLASS", "container"),
+            ("DAYTONA_SNAPSHOTS", r#"{"nanode":{"medium":"nanode-ctr-v1"}}"#),
+        ]))
+        .unwrap();
+        assert_eq!(c.snapshot_for("nanode", "medium"), Some("nanode-ctr-v1"));
+        assert_eq!(c.snapshot_for("default", "small"), None);
+
+        for bad in ["vm", "Container", "windows", "linux_vm"] {
+            match DaytonaConfig::from_lookup(lookup(&[key, ("DAYTONA_SANDBOX_CLASS", bad)])) {
+                Err(ProviderError::Fatal { message }) => {
+                    assert!(
+                        message.starts_with("DAYTONA_SANDBOX_CLASS must be linux-vm or container"),
+                        "{message}"
+                    );
+                }
+                other => panic!("{bad:?} must be refused: {other:?}"),
+            }
+        }
     }
 
     #[test]

@@ -11,10 +11,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use nanode_fakes::daytona::{FakeDaytona, FakeDaytonaConfig, Fault};
-use nanode_sandbox::daytona::{DaytonaConfig, DaytonaProvider, Deadlines};
+use nanode_sandbox::daytona::{DaytonaConfig, DaytonaProvider, Deadlines, SandboxClass};
 use nanode_sandbox::{
-    BOOT_FILE_PATH, BootFile, ExecSpec, PauseKind, ProviderCheckHooks, ProviderError, ResumeOutcome,
-    SandboxProvider, SandboxRef, SandboxSpec, SandboxState, sandbox_key, standard_labels,
+    BOOT_FILE_PATH, BootFile, ExecSpec, Isolation, PauseKind, ProviderCheckHooks, ProviderError,
+    ResumeOutcome, SandboxProvider, SandboxRef, SandboxSpec, SandboxState, sandbox_key, standard_labels,
 };
 use tokio::time::Instant;
 use url::Url;
@@ -920,5 +920,173 @@ async fn deadlines_are_honoured_when_the_fake_hangs_fake_only() {
         "pause took {:?}",
         started.elapsed()
     );
+    env.finish().await;
+}
+
+// ---- The container class (decision 0021) ----
+
+/// An adapter configured with `DAYTONA_SANDBOX_CLASS=container`.
+async fn container_env() -> Env {
+    Env::with(|_| {}, |c| c.sandbox_class = SandboxClass::Container).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_takes_only_snapshots_of_the_configured_class_fake_only() {
+    let env = container_env().await;
+    let only = |class: SandboxClass, img: &'static str, snap: &'static str| {
+        env.provider(move |c| {
+            c.sandbox_class = class;
+            c.snapshots = BTreeMap::from([image(img, snap)]);
+        })
+    };
+    only(SandboxClass::Container, "container", "nanode-ctr")
+        .verify()
+        .await
+        .expect("a container snapshot passes when containers are asked for");
+    // Each direction of a mismatch is refused, naming both classes.
+    for (asked, snap, found) in [
+        (SandboxClass::Container, "nanode-vm", "linux-vm"),
+        (SandboxClass::LinuxVm, "nanode-ctr", "container"),
+    ] {
+        match only(asked, "x", snap).verify().await {
+            Err(ProviderError::Fatal { message }) => {
+                assert!(message.contains(snap), "{message}");
+                assert!(message.contains(&format!("class {found:?}")), "{message}");
+                assert!(
+                    message.contains(&format!("asks for {}", asked.as_str())),
+                    "{message}"
+                );
+            }
+            other => panic!("{snap} must be refused when {asked} is asked for: {other:?}"),
+        }
+    }
+    // An inactive container snapshot is activated, as a VM one is.
+    env.fake.add_snapshot("nanode-ctr-old", "container", "inactive");
+    only(SandboxClass::Container, "container", "nanode-ctr-old")
+        .verify()
+        .await
+        .expect("an inactive container snapshot is activated");
+    assert_eq!(env.fake.count("activate:nanode-ctr-old"), 1);
+    // The test configuration maps VM snapshots too: classes are never mixed.
+    assert!(env.p.verify().await.is_err());
+    env.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_class_is_sent_only_its_own_timers_and_they_read_back_off_fake_only() {
+    let env = container_env().await;
+    let caps = env.p.capabilities();
+    assert_eq!(caps.isolation, Isolation::Container);
+    assert_eq!(caps.pause, Some(PauseKind::Disk));
+
+    let sb = env.p.create(&spec("container")).await.expect("create");
+    let v = env.fake.sandbox(&sb.id).expect("in fake");
+    assert_eq!(v.class, "container");
+    assert!(
+        !v.create_fields.contains("autoPauseInterval"),
+        "a VM-only field was sent for a container: {:?}",
+        v.create_fields
+    );
+    assert!(v.create_fields.contains("autoArchiveInterval"));
+    assert_eq!((v.auto_stop, v.auto_delete, v.auto_archive), (0, -1, 43200));
+    assert!(env.p.timers_off(&sb).await.expect("timers"));
+
+    // A timer changed behind the adapter's back reads back as on: auto-stop,
+    // or an auto-archive shorter than the longest.
+    let set = |what: &str, minutes: &str| {
+        let url = format!("{}/sandbox/{}/{what}/{minutes}", env.fake.api_url(), sb.id);
+        let key = env.fake.api_key().to_owned();
+        async move {
+            let r = no_proxy_client()
+                .post(url)
+                .bearer_auth(key)
+                .send()
+                .await
+                .expect("setter");
+            assert!(r.status().is_success());
+        }
+    };
+    set("autostop", "15").await;
+    assert!(!env.p.timers_off(&sb).await.expect("timers"));
+    set("autostop", "0").await;
+    set("autoarchive", "60").await;
+    assert!(!env.p.timers_off(&sb).await.expect("timers"));
+    set("autoarchive", "0").await;
+    assert!(env.p.timers_off(&sb).await.expect("timers"));
+
+    // And a VM is sent its auto-pause and no auto-archive, as before.
+    let vm = env.provider(|_| {});
+    let vm_sb = vm.create(&spec("nanode")).await.expect("create");
+    let v = env.fake.sandbox(&vm_sb.id).expect("in fake");
+    assert!(v.create_fields.contains("autoPauseInterval"));
+    assert!(!v.create_fields.contains("autoArchiveInterval"));
+    env.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_container_is_stopped_for_pause_and_restarted_on_resume_fake_only() {
+    let env = container_env().await;
+    let sb = env.p.create(&spec("container")).await.expect("create");
+    env.p.start_daemon(&sb, &boot()).await.expect("start daemon");
+    eventually("the stand-in daemon to run", || {
+        env.fake
+            .host_path(&sb.id, "/var/lib/nanode/stand-in-daemon.log")
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .is_some_and(|s| s.lines().count() == 1)
+    })
+    .await;
+    let (code, _) = env.sh(&sb, "echo kept > marker.txt").await;
+    assert_eq!(code, 0);
+    let (_, pid) = env.sh(&sb, "sleep 1000 >/dev/null 2>&1 & echo $!").await;
+    let pid: u32 = pid.trim().parse().expect("pid");
+
+    assert_eq!(env.p.pause(&sb).await, Ok(PauseKind::Disk));
+    assert_eq!(
+        env.fake.count("pause"),
+        0,
+        "Daytona's pause was called for a container"
+    );
+    assert_eq!(env.fake.count("stop"), 1);
+    assert_eq!(env.p.get(&sb).await.expect("get").state, SandboxState::Stopped);
+    eventually(
+        "the process to die with the stop",
+        || !matches!(proc_state(pid), Some(s) if s != 'Z'),
+    )
+    .await;
+    // Idempotent: a stopped container is left as it is.
+    assert_eq!(env.p.pause(&sb).await, Ok(PauseKind::Disk));
+    assert_eq!(env.fake.count("stop"), 1);
+    assert_eq!(env.fake.count("pause"), 0);
+    // Nothing resumes it but `resume`.
+    let r = env.p.exec(&sb, &exec(&["true"], None)).await;
+    assert!(matches!(r, Err(ProviderError::Fatal { .. })), "{r:?}");
+    assert_eq!(env.p.get(&sb).await.expect("get").state, SandboxState::Stopped);
+
+    let fresh = boot();
+    assert_eq!(env.p.resume(&sb, &fresh).await, Ok(ResumeOutcome::Restarted));
+    assert_eq!(env.p.get(&sb).await.expect("get").state, SandboxState::Running);
+    assert_eq!(env.fake.count("start"), 1);
+    assert_eq!(env.fake.count("pause"), 0);
+    // The disk was kept; the daemon was started again with the new file.
+    let (code, text) = env.sh(&sb, "cat marker.txt").await;
+    assert_eq!((code, text.trim()), (0, "kept"));
+    assert_eq!(live_daemons(&env.fake, &sb.id), 1);
+    assert_eq!(env.fake.count("session_exec"), 2);
+    eventually("the daemon to run again", || {
+        env.fake
+            .host_path(&sb.id, "/var/lib/nanode/stand-in-daemon.log")
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .is_some_and(|s| s.lines().count() == 2)
+    })
+    .await;
+    let written =
+        std::fs::read(env.fake.host_path(&sb.id, BOOT_FILE_PATH).expect("path")).expect("boot file");
+    let written: BootFile = serde_json::from_slice(&written).expect("boot json");
+    assert_eq!(written, fresh);
+
+    // The provider check's stop hook still stops it too.
+    env.p.force_stop(&sb).await.expect("force stop");
+    assert_eq!(env.p.get(&sb).await.expect("get").state, SandboxState::Stopped);
+    assert_eq!(env.fake.count("pause"), 0);
     env.finish().await;
 }
