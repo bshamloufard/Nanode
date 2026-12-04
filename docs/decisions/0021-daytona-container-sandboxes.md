@@ -47,10 +47,34 @@ sandbox"; `stop` reaches `stopped` within seconds, a file written before
 it is still there after `start`, and a process started before it is
 gone. The full list is in `docs/contracts/sandbox-provider.md`.
 
-Not yet seen, because Daytona cannot yet pull Nanode's image: the daemon
-itself in a container, Chrome and the screen in a container, a stop and
-start with the real image, an archived container started again, and
-whether a container can mount the tmpfs the boot file is kept on.
+And on a container made from Nanode's own image (snapshot
+`nanode-ctr-ce322032d63c`, 2 vCPU, 4 GB, created with the adapter's
+timers all in one request), by commands through the toolbox, not by the
+daemon:
+
+- the image's `nanoded`, `nft`, `node`, `chromium`, `Xvfb` and `ffmpeg`
+  are there; the toolbox user is `daytona` with `sudo`, and `agent` is a
+  separate user with no capabilities;
+- root can mount a tmpfs at `/run/nanode` (`/run` itself is on the
+  container's disk, not a tmpfs);
+- the firewall rules load, the `agent` user is refused on the toolbox's
+  port and root is answered;
+- **Chrome's own sandbox does not start in the container** ("No usable
+  sandbox": the container allows no unprivileged user namespaces). The
+  daemon already starts the browser without it in that case
+  (`browser.rs`, with a warning). So in a container a page that breaks
+  out of Chrome's renderer has the `agent` user's rights inside the
+  sandbox at once; the agent already runs anything it likes as that
+  user, so the boundary is the same one, the container, but there is one
+  layer fewer in front of it than on a VM where Chrome's sandbox works;
+- started that way, Chrome answered in half a second, loaded a GitHub
+  page, and a screenshot and a three-second H.264 recording of the
+  screen were made.
+
+Not yet seen: the daemon itself running in a container under the control
+plane (boot file, hello, a turn), a stop and start of that, and an
+archived container started again. These need the service running on
+Railway.
 
 ## Rules
 

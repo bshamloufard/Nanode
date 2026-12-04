@@ -41,9 +41,14 @@ services.** What is real so far:
   and **you decided on 2026-12-04 to use container sandboxes instead**
   (decision 0021). Nanode now takes either, by `DAYTONA_SANDBOX_CLASS`.
   On a real container sandbox the daemon's kind of firewall rules load
-  and take effect and the Railway address answers; Nanode's own image has
-  not run there yet, because Daytona cannot pull it (needed item 2).
-  Three things a container changes: it shares the host's kernel (weaker
+  and take effect and the Railway address answers. The image package is
+  public now and Daytona pulled it: the container snapshot
+  `nanode-ctr-ce322032d63c` exists, and in a sandbox made from it the
+  browser, a screenshot and a screen recording worked when started by
+  hand. The daemon itself has not run there yet; that needs the service
+  running on Railway. Four things a container changes: Chrome's own
+  sandbox does not start in it, so the browser runs without that layer
+  (the daemon does this by itself and says so in its log); it shares the host's kernel (weaker
   isolation than a VM); it cannot be paused with its memory, so an idle
   thread's processes and terminals end and the daemon starts again on
   resume (files are kept); and on this account's tier a sandbox reaches
@@ -62,11 +67,8 @@ What is needed from you now, in order:
    needed from Daytona. A higher tier would open the web to the agent's
    browser and raise the limit of two machines at once; that is a paid
    step and yours to choose later.)
-2. **Let Daytona pull the sandbox image**: either make the package
-   `nanode-sandbox` public (GitHub, your profile, Packages, the package,
-   Package settings, Change visibility; the image holds no secret, and a
-   check in its build says so), or add `ghcr.io` under Registries in
-   Daytona with a GitHub token that has `read:packages`.
+2. ~~Let Daytona pull the sandbox image~~ Done 2026-12-04: the package
+   is public and the snapshot is made.
 3. **Railway's access to the repository**, so that a push to `main`
    deploys: in Railway, Account Settings, connect your GitHub account;
    and at github.com/settings/installations give the Railway app access
