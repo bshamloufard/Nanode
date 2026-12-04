@@ -36,6 +36,13 @@ public final class Store: @unchecked Sendable {
     private var db: SQLiteDatabase?
     /// Tests: fail between writing an event and its position.
     var failAfterEventInsert = false
+    /// Tests: fail after the first row of ``updateOutbox(_:)-([OutboxRow])``.
+    var failAfterFirstOutboxUpdate = false
+
+    /// Tests: run raw SQL.
+    func execForTests(_ sql: String) throws {
+        try locked { try $0.exec(sql) }
+    }
 
     /// The default root: `Application Support/Nanode/stores`.
     public static func defaultRoot() throws -> URL {
@@ -52,6 +59,18 @@ public final class Store: @unchecked Sendable {
         try makeDirectory(base)
         try makeDirectory(dir)
         return try Store(url: dir.appendingPathComponent("\(userID.rawValue).sqlite"))
+    }
+
+    /// Delete the store file of `userID` on the server of `config` (for
+    /// ``StoreError/unsupportedVersion(_:)``: wipe and resync).
+    public static func removeStore(config: ServerConfig, userID: UUIDString, root: URL? = nil) throws {
+        let base = try root ?? defaultRoot()
+        let file = base.appendingPathComponent(config.cacheKey, isDirectory: true)
+            .appendingPathComponent("\(userID.rawValue).sqlite")
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let path = file.path + suffix
+            if FileManager.default.fileExists(atPath: path) { try FileManager.default.removeItem(atPath: path) }
+        }
     }
 
     /// Remove every other server's and user's store under `root`: the cache
@@ -102,9 +121,23 @@ public final class Store: @unchecked Sendable {
         try migrate()
     }
 
+    /// The schema version this build writes (`PRAGMA user_version`).
+    public static let schemaVersion: Int64 = 1
+
     private func migrate() throws {
         try locked { db in
             if url != nil { try db.exec("PRAGMA journal_mode=WAL") }
+            var version: Int64 = 0
+            try db.query("PRAGMA user_version") { version = $0.int(0) ?? 0 }
+            switch version {
+            case 0, 1:
+                // 0: a new file. 1: this schema (the statements below are
+                // idempotent). A later version adds its steps here.
+                break
+            default:
+                // Written by a newer build: the app wipes it and resyncs.
+                throw StoreError.unsupportedVersion(version)
+            }
             try db.exec(
                 """
                 CREATE TABLE IF NOT EXISTS threads (
@@ -204,13 +237,14 @@ public final class Store: @unchecked Sendable {
         }
     }
 
-    /// Remove a thread: its row, its events and its outbox rows.
-    public func deleteThread(_ id: UUIDString) throws {
+    /// Remove a thread: its row, its events and (unless `keepOutbox`) its
+    /// outbox rows.
+    public func deleteThread(_ id: UUIDString, keepOutbox: Bool = false) throws {
         try locked { db in
             try db.transaction {
                 try db.run("DELETE FROM events WHERE thread_id = ?", [.text(id.rawValue)])
                 try db.run("DELETE FROM threads WHERE id = ?", [.text(id.rawValue)])
-                try db.run("DELETE FROM outbox WHERE thread_id = ?", [.text(id.rawValue)])
+                if !keepOutbox { try db.run("DELETE FROM outbox WHERE thread_id = ?", [.text(id.rawValue)]) }
             }
         }
     }
@@ -395,27 +429,70 @@ public final class Store: @unchecked Sendable {
         }
     }
 
+    /// Replace several rows in one transaction (all or none).
+    public func updateOutbox(_ rows: [OutboxRow]) throws {
+        let encoded = try rows.map { row in (row, try Self.encodeKind(row.kind)) }
+        try locked { db in
+            try db.transaction {
+                for (i, (row, (kind, body))) in encoded.enumerated() {
+                    if i > 0 && failAfterFirstOutboxUpdate { throw StoreError.injected }
+                    _ = try db.run(
+                        """
+                        UPDATE outbox SET thread_id = ?, kind = ?, body = ?, state = ?, error_code = ?, error_message = ?
+                        WHERE client_msg_id = ?
+                        """,
+                        [.text(row.threadID.rawValue), .text(kind), .text(body)] + Self.stateValues(row.state)
+                            + [.text(row.clientMsgID)])
+                }
+            }
+        }
+    }
+
     /// Remove a row (acknowledged, or discarded).
     public func deleteOutbox(_ clientMsgID: String) throws {
         try locked { db in _ = try db.run("DELETE FROM outbox WHERE client_msg_id = ?", [.text(clientMsgID)]) }
     }
 
-    /// Every row, in the order written.
+    /// Every row, in the order written. A row that does not parse is left
+    /// out (see ``outboxRowsReporting()``).
     public func outboxRows() throws -> [OutboxRow] {
+        try outboxRowsReporting().rows
+    }
+
+    /// Every row that parses, in the order written, and the ids of those
+    /// that do not (kept in the table, never sent).
+    public func outboxRowsReporting() throws -> (rows: [OutboxRow], skipped: [String]) {
         try locked { db in
             var out: [OutboxRow] = []
+            var skipped: [String] = []
             try db.query(
                 """
                 SELECT client_msg_id, thread_id, kind, body, created_at, state, error_code, error_message
                 FROM outbox ORDER BY ord
                 """
             ) { row in
-                guard let id = row.text(0), let thread = row.text(1).flatMap(UUIDString.init) else { return }
+                let id = row.text(0) ?? ""
+                guard let thread = row.text(1).flatMap(UUIDString.init) else {
+                    skipped.append(id)
+                    return
+                }
                 let kind: OutboxRow.Kind
                 switch row.text(2) {
-                case "message": kind = .message(try Self.decode(NewMessage.self, row.text(3)))
-                case "create_thread": kind = .createThread(try Self.decode(CreateThreadRequest.self, row.text(3)))
-                default: return
+                case "message":
+                    guard let m = try? Self.decode(NewMessage.self, row.text(3)) else {
+                        skipped.append(id)
+                        return
+                    }
+                    kind = .message(m)
+                case "create_thread":
+                    guard let c = try? Self.decode(CreateThreadRequest.self, row.text(3)) else {
+                        skipped.append(id)
+                        return
+                    }
+                    kind = .createThread(c)
+                default:
+                    skipped.append(id)
+                    return
                 }
                 let state: OutboxRow.State =
                     row.text(5) == "failed"
@@ -426,7 +503,7 @@ public final class Store: @unchecked Sendable {
                         clientMsgID: id, threadID: thread, kind: kind,
                         createdAt: Timestamp(millisecondsSince1970: row.int(4) ?? 0), state: state))
             }
-            return out
+            return (out, skipped)
         }
     }
 

@@ -61,7 +61,14 @@ public struct NanodeSession: Sendable {
 
     private func open(_ user: SessionUser) throws -> SignedIn {
         try? Store.removeOtherStores(keeping: config, userID: user.userID, root: storeRoot)
-        let store = try Store.open(config: config, userID: user.userID, root: storeRoot)
+        let store: Store
+        do {
+            store = try Store.open(config: config, userID: user.userID, root: storeRoot)
+        } catch StoreError.unsupportedVersion {
+            // Written by a newer build: it is a cache, so wipe and resync.
+            try Store.removeStore(config: config, userID: user.userID, root: storeRoot)
+            store = try Store.open(config: config, userID: user.userID, root: storeRoot)
+        }
         api.attach(store: store)
         let engine = SyncEngine(
             config: config, auth: auth, api: api, store: store, deviceID: deviceID, socket: socket, clock: clock,

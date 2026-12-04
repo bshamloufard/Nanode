@@ -39,6 +39,18 @@ final class FakeServer: Sendable {
         var sendFailure: (Int, String)?
         var socketsRefused = false
         var answerPings = true
+        var eventsFailure: Int?
+        var listFailure: Int?
+        var holdLists = false
+        var subscribeErrors: [UUIDString: String] = [:]
+        var gapOnReplay: Set<UUIDString> = []
+        var failSendOnce: Set<String> = []
+        var messagesHTTPDown = false
+        var always401Suffixes: [String] = []
+        var meNetworkFailures = 0
+        var readFailures = 0
+        var takeAll = false
+        var closeAfterReady: [Int] = []
         var keychainCheck: (@Sendable (String) -> Bool)?
         var tokenUseViolations = 0
     }
@@ -47,6 +59,17 @@ final class FakeServer: Sendable {
     let clock: any EngineClock
     let userID = UUIDString.random()
     let refreshGate = AsyncQueue<Int>()
+    let listGate = AsyncQueue<Int>()
+
+    /// Let every held `GET /v1/threads` answer.
+    func releaseLists() {
+        while listGate.waiting > 0 { listGate.push(0) }
+    }
+
+    /// `client_msg_id`s in the order the server accepted them.
+    var acceptedOrder: [String] {
+        state.withLock { s in s.clientMsgIDs.sorted { $0.value < $1.value }.map(\.key) }
+    }
     let config = ServerConfig(
         nanodeURL: URL(string: "http://nanode.test")!, supabaseURL: URL(string: "http://supabase.test")!,
         publishableKey: "pk-test")
@@ -206,6 +229,9 @@ final class FakeServer: Sendable {
             return
         }
         c.push(.ready(Ready(userID: userID, deviceID: "00000000-0000-0000-0000-0000000000d1", serverTime: Timestamp(clock.now()))))
+        if let after = state.withLock({ $0.closeAfterReady.isEmpty ? nil : $0.closeAfterReady.removeFirst() }) {
+            c.serverClose(after)
+        }
     }
 
     private func onSend(_ c: FakeConnection, _ text: String) {
@@ -221,7 +247,10 @@ final class FakeServer: Sendable {
             state.withLock { _ = $0.subscribed[c.id]?.remove(u.threadID) }
         case .send(let m):
             log("ws> send \(m.clientMsgID)")
-            let (ack, failure) = state.withLock { ($0.ackSends, $0.sendFailure) }
+            let (ack, failure) = state.withLock { s -> (Bool, (Int, String)?) in
+                if s.failSendOnce.remove(m.clientMsgID) != nil { return (s.ackSends, (503, "unavailable")) }
+                return (s.ackSends, s.sendFailure)
+            }
             if let failure {
                 c.push(.error(ServerError(code: ErrorCode(rawValue: failure.1), message: "no", ref: m.clientMsgID)))
                 return
@@ -252,6 +281,10 @@ final class FakeServer: Sendable {
             guard let thread = st.threads[tid] else { return nil }
             return (thread, st.events[tid] ?? [], st.resyncThreshold, st.dropAfterReplayEvents, st.openItems[tid] ?? [])
         }
+        if let code = state.withLock({ $0.subscribeErrors[tid] }) {
+            c.push(.error(ServerError(code: ErrorCode(rawValue: code), message: "no", ref: tid.rawValue)))
+            return
+        }
         guard let (thread, events, threshold, dropAfter, open) = snapshot else {
             c.push(.error(ServerError(code: .threadNotFound, message: "No such thread.", ref: tid.rawValue)))
             return
@@ -262,6 +295,12 @@ final class FakeServer: Sendable {
             return
         }
         c.push(.baseline(Baseline(threadID: tid, thread: thread)))
+        if state.withLock({ $0.gapOnReplay.contains(tid) }) {
+            // A broken server: an event past the next one, then caught_up.
+            c.push(.event(Event(threadID: tid, seq: last + 2, ts: Timestamp(clock.now()), type: "notice")))
+            c.push(.caughtUp(CaughtUp(threadID: tid, seq: last)))
+            return
+        }
         let replay = s.afterSeq.map { a in events.filter { $0.seq > a } } ?? []
         for (i, event) in replay.enumerated() {
             if let dropAfter, i == dropAfter {
@@ -353,20 +392,26 @@ final class FakeServer: Sendable {
             (s.accessTokens.contains(bearer), s.force401Once.remove(path) != nil, s.keychainCheck)
         }
         if let check, !check(bearer) { state.withLock { $0.tokenUseViolations += 1 } }
-        guard valid, !forced else { return (401, [:], errorBody("unauthorized")) }
+        let always401 = state.withLock { s in s.always401Suffixes.contains { path.hasSuffix($0) } }
+        guard valid, !forced, !always401 else { return (401, [:], errorBody("unauthorized")) }
 
         let segments = path.split(separator: "/").map(String.init)
         let route = method + " " + segments.enumerated().map { i, s in i == 2 && UUIDString(s) != nil ? "{id}" : s }.joined(separator: "/")
         let pathID = segments.count > 2 ? UUIDString(segments[2]) : nil
         switch route {
         case "GET v1/threads":
+            if let status = state.withLock({ $0.listFailure }) { return (status, [:], errorBody("internal")) }
+            // The list as it is when the request arrives, answered when released.
             let threads = state.withLock { Array($0.threads.values) }.sorted { $0.lastActivityAt > $1.lastActivityAt }
+            if state.withLock({ $0.holdLists }) { _ = try await listGate.pop() }
             return (200, [:], encoded(ThreadList(threads: threads)))
         case "POST v1/threads":
             guard let create = try? NanodeJSON.decode(CreateThreadRequest.self, from: request.httpBody ?? Data()) else {
                 return (400, [:], errorBody("invalid_request"))
             }
-            if state.withLock({ $0.takenIDs.contains(create.id) }) { return (409, [:], errorBody("thread_id_taken")) }
+            if state.withLock({ $0.takeAll || $0.takenIDs.contains(create.id) }) {
+                return (409, [:], errorBody("thread_id_taken"))
+            }
             if let existing = thread(create.id) { return (200, [:], encoded(existing)) }
             let now = Timestamp(clock.now())
             state.withLock {
@@ -383,6 +428,7 @@ final class FakeServer: Sendable {
             guard let tid = pathID, let all = state.withLock({ $0.events[tid] }) else {
                 return (404, [:], errorBody("thread_not_found"))
             }
+            if let status = state.withLock({ $0.eventsFailure }) { return (status, [:], errorBody("internal")) }
             let limit = min(max(Int(query["limit"] ?? "") ?? 500, 1), 2000)
             let page: [Event]
             if let before = query["before_seq"].flatMap({ Int64($0) }) {
@@ -393,6 +439,7 @@ final class FakeServer: Sendable {
             }
             return (200, [:], encoded(EventsPage(events: page, lastSeq: all.last?.seq ?? 0)))
         case "POST v1/threads/{id}/messages":
+            if state.withLock({ $0.messagesHTTPDown }) { throw URLError(.notConnectedToInternet) }
             guard let tid = pathID, thread(tid) != nil else { return (404, [:], errorBody("thread_not_found")) }
             if let failure = state.withLock({ $0.sendFailure }) { return (failure.0, [:], errorBody(failure.1)) }
             guard let m = try? NanodeJSON.decode(NewMessage.self, from: request.httpBody ?? Data()) else {
@@ -400,8 +447,19 @@ final class FakeServer: Sendable {
             }
             return (202, [:], encoded(MessageAccepted(seq: accept(tid, m))))
         case "PUT v1/threads/{id}/read":
-            return (204, [:], Data())
+            let fail = state.withLock { s -> Bool in
+                guard s.readFailures > 0 else { return false }
+                s.readFailures -= 1
+                return true
+            }
+            return fail ? (500, [:], errorBody("internal")) : (204, [:], Data())
         case "GET v1/me":
+            let down = state.withLock { s -> Bool in
+                guard s.meNetworkFailures > 0 else { return false }
+                s.meNetworkFailures -= 1
+                return true
+            }
+            if down { throw URLError(.notConnectedToInternet) }
             if let e = state.withLock({ $0.meError }) { return (e.0, [:], errorBody(e.1)) }
             return (
                 200, [:],

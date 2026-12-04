@@ -85,10 +85,12 @@ public struct APIError: Error, Hashable, Sendable, CustomStringConvertible {
     }
 
     /// A refusal that will not change if the same request is sent again.
+    /// `client.signed_out` is not one: the server never refused anything (a
+    /// Keychain failure, or a session that ended and stops the engine).
     var isPermanent: Bool {
         switch code {
         case .invalidRequest, .payloadTooLarge, .threadNotFound, .threadDeleting, .notAllowed, .accountDeleting,
-            .settingOutOfRange, .unknownModel, .repoNotAccessible, .clientSignedOut:
+            .settingOutOfRange, .unknownModel, .repoNotAccessible:
             return true
         default:
             if status == 0 { return false }
@@ -141,6 +143,9 @@ public enum StoreError: Error, Hashable, Sendable, CustomStringConvertible {
     case corrupt(String)
     /// A failure injected by a test.
     case injected
+    /// The file was written by a newer build (its `user_version`): wipe it
+    /// and resync.
+    case unsupportedVersion(Int64)
 
     public var description: String {
         switch self {
@@ -150,6 +155,7 @@ public enum StoreError: Error, Hashable, Sendable, CustomStringConvertible {
             "Event \(got) does not continue thread \(thread)'s stored range (expected \(expected))."
         case .corrupt(let what): "A stored row does not parse: \(what)."
         case .injected: "An injected failure."
+        case .unsupportedVersion(let v): "The store was written by a newer version of the app (schema \(v))."
         }
     }
 }

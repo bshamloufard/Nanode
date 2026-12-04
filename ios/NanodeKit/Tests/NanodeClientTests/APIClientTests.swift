@@ -46,11 +46,23 @@ import Testing
         #expect(gets.map { $0.value(forHTTPHeaderField: "Authorization") } == ["Bearer at-1", "Bearer at-2"])
     }
 
-    @Test func aSecond401IsReturned() async throws {
+    /// Finding 6: refused again right after a refresh ends the session.
+    @Test func aSecond401EndsTheSession() async throws {
         let (api, stub) = scripted([(401, [:], errorBody("unauthorized")), (401, [:], errorBody("unauthorized"))])
         try await api.auth.signIn(email: "dev@example.test", password: "pw-dev")
+        let events = collectAuthEvents(api.auth)
+        await settle(10)
         await #expect(throws: APIError(status: 401, code: .unauthorized, message: "m")) { try await api.me() }
         #expect(stub.requests.filter { $0.url?.host == "nanode.test" }.count == 2)
+        #expect(await api.auth.user == nil)
+        try await eventually("ended") { events.all.last == .ended(.signInAgain) }
+    }
+
+    /// Finding 9: a Keychain or ended-session failure is not a refusal.
+    @Test func signedOutIsNotPermanent() {
+        #expect(!APIError.signedOut.isPermanent)
+        #expect(!APIError(status: 0, code: .clientSignedOut, message: "keychain").isPermanent)
+        #expect(APIError(status: 400, code: .invalidRequest, message: "m").isPermanent)
     }
 
     @Test func retryAfterIsHonouredThreeAttemptsInAll() async throws {

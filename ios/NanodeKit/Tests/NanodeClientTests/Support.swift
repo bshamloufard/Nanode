@@ -147,12 +147,12 @@ func errorBody(_ code: String, _ message: String = "m") -> Data {
 
 // MARK: - Async queue
 
-/// A queue one consumer awaits. ``finish(throwing:)`` delivers what is
-/// buffered first, then throws.
+/// A queue consumers await, first come first served. ``finish(throwing:)``
+/// delivers what is buffered first, then throws.
 final class AsyncQueue<Element: Sendable>: Sendable {
     private struct State {
         var buffer: [Element] = []
-        var waiter: CheckedContinuation<Element, any Error>?
+        var waiters: [CheckedContinuation<Element, any Error>] = []
         var failure: (any Error)?
     }
 
@@ -161,10 +161,7 @@ final class AsyncQueue<Element: Sendable>: Sendable {
     func push(_ value: Element) {
         let waiter = state.withLock { s -> CheckedContinuation<Element, any Error>? in
             guard s.failure == nil else { return nil }
-            if let w = s.waiter {
-                s.waiter = nil
-                return w
-            }
+            if !s.waiters.isEmpty { return s.waiters.removeFirst() }
             s.buffer.append(value)
             return nil
         }
@@ -172,23 +169,24 @@ final class AsyncQueue<Element: Sendable>: Sendable {
     }
 
     func finish(throwing error: any Error) {
-        let waiter = state.withLock { s -> CheckedContinuation<Element, any Error>? in
-            guard s.failure == nil else { return nil }
+        let waiters = state.withLock { s -> [CheckedContinuation<Element, any Error>] in
+            guard s.failure == nil else { return [] }
             s.failure = error
-            defer { s.waiter = nil }
-            return s.buffer.isEmpty ? s.waiter : nil
+            defer { s.waiters.removeAll() }
+            return s.waiters
         }
-        waiter?.resume(throwing: error)
+        for w in waiters { w.resume(throwing: error) }
     }
 
     var isFinished: Bool { state.withLock { $0.failure != nil } }
+    var waiting: Int { state.withLock { $0.waiters.count } }
 
     func pop() async throws -> Element {
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Element, any Error>) in
             let ready = state.withLock { s -> Result<Element, any Error>? in
                 if !s.buffer.isEmpty { return .success(s.buffer.removeFirst()) }
                 if let f = s.failure { return .failure(f) }
-                s.waiter = c
+                s.waiters.append(c)
                 return nil
             }
             if let ready { c.resume(with: ready) }

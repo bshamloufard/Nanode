@@ -171,4 +171,37 @@ func collectAuthEvents(_ auth: AuthSession) -> AuthEventBox {
         let logout = server.httpTransport.requests.last { $0.url?.path == "/auth/v1/logout" }
         #expect(logout?.url?.query == "scope=local")
     }
+
+    /// Finding 12: a superseded refresh's clean-up must not clear the newer
+    /// refresh, or the next caller starts a second one with the same token.
+    @Test func aSupersededRefreshDoesNotClearTheNewerOne() async throws {
+        try await auth.signIn(email: "dev@example.test", password: "pw-dev")
+        server.update { $0.refreshMode = .gated }
+        clock.advance(by: .seconds(3600))
+        let auth = auth
+        let a = Task { try await auth.accessToken() }
+        try await eventually("refresh A out") { self.server.refreshCount == 1 }
+        try await auth.signIn(email: "dev@example.test", password: "pw-dev")
+        clock.advance(by: .seconds(3600))
+        let b = Task { try await auth.accessToken() }
+        try await eventually("refresh B out") { self.server.refreshCount == 2 && self.server.refreshGate.waiting == 2 }
+        server.releaseRefresh()
+        _ = await a.result
+        let c = Task { try await auth.accessToken() }
+        await settle()
+        #expect(server.refreshCount == 2)
+        server.releaseRefresh()
+        server.releaseRefresh()
+        let tb = try await b.value
+        let tc = try await c.value
+        #expect(tb == tc)
+        #expect(await auth.user != nil)
+    }
+
+    /// A device clock far ahead of the server's must not make every token
+    /// look expired: the expiry is `expires_in` from now.
+    @Test func expiryIsCountedFromThisDevicesClock() async throws {
+        let user = try await auth.signIn(email: "dev@example.test", password: "pw-dev")
+        #expect(user.expiresAt == clock.unixSeconds() + 3600)
+    }
 }

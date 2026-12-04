@@ -289,7 +289,7 @@ public final class APIClient: Sendable {
         }
         var request = URLRequest(url: target)
         request.timeoutInterval = 120
-        let (data, response) = try await send(request)
+        let (data, response) = try await send(request, followRedirects: true)
         guard (200..<300).contains(response.statusCode) else {
             throw APIError(
                 status: response.statusCode, code: "download_failed", message: "The storage refused the URL.")
@@ -376,7 +376,10 @@ public final class APIClient: Sendable {
                 }
                 continue
             }
-            if error.code == .accountDeleting {
+            if status == 401 {
+                // Refused again with a token just refreshed: sign in again.
+                await auth.end(.signInAgain)
+            } else if error.code == .accountDeleting {
                 await auth.end(.accountDeleting)
             } else if error.code == .notAllowed {
                 await auth.end(.notAllowed)
@@ -385,9 +388,9 @@ public final class APIClient: Sendable {
         }
     }
 
-    private func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    private func send(_ request: URLRequest, followRedirects: Bool = false) async throws -> (Data, HTTPURLResponse) {
         do {
-            return try await http.send(request)
+            return try await http.send(request, followRedirects: followRedirects)
         } catch {
             throw APIError.network(error)
         }

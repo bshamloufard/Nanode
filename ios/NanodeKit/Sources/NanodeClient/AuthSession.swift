@@ -74,6 +74,7 @@ public actor AuthSession {
     /// The current session could not be written to the Keychain yet.
     private var unsaved = false
     private var refreshTask: Task<StoredSession, any Error>?
+    private var refreshGeneration = 0
     private var endedReported = true
 
     public init(
@@ -123,6 +124,7 @@ public actor AuthSession {
         }
         refreshTask?.cancel()
         refreshTask = nil
+        refreshGeneration += 1
         current = session
         unsaved = false
         endedReported = false
@@ -175,6 +177,7 @@ public actor AuthSession {
     public func end(_ reason: SessionEndReason) {
         refreshTask?.cancel()
         refreshTask = nil
+        refreshGeneration += 1
         current = nil
         unsaved = false
         try? keychain.delete(keychainAccount)
@@ -189,8 +192,11 @@ public actor AuthSession {
     private func refresh() async throws -> StoredSession {
         if let running = refreshTask { return try await running.value }
         guard let session = current else { throw AuthError.notSignedIn }
+        refreshGeneration += 1
+        let generation = refreshGeneration
         let task = Task<StoredSession, any Error> {
-            defer { self.refreshTask = nil }
+            // Clear only this refresh: a newer one may have replaced it.
+            defer { if self.refreshGeneration == generation { self.refreshTask = nil } }
             return try await self.performRefresh(from: session)
         }
         refreshTask = task
@@ -265,11 +271,14 @@ public actor AuthSession {
             let user = object["user"]?.objectValue,
             let id = user["id"]?.stringValue.flatMap(UUIDString.init)
         else { throw AuthError.server(status: response.statusCode, message: "the answer is not a session") }
+        // `expires_in` against this device's clock first: `expires_at` is
+        // the server's clock, and a device clock an hour ahead would make
+        // every token look expired (a refresh on every call).
         let expiresAt: Int64
-        if let at = object["expires_at"]?.int64Value {
-            expiresAt = at
-        } else if let inSecs = object["expires_in"]?.int64Value {
+        if let inSecs = object["expires_in"]?.int64Value {
             expiresAt = clock.unixSeconds() + inSecs
+        } else if let at = object["expires_at"]?.int64Value {
+            expiresAt = at
         } else {
             throw AuthError.server(status: response.statusCode, message: "the session has no expiry")
         }

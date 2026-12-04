@@ -133,6 +133,58 @@ func th(_ tid: UUIDString, rev: Int64, lastSeq: Int64 = 0, title: String = "t") 
         #expect(try store.outboxRows().map(\.clientMsgID) == ["b"])
     }
 
+    /// Finding 13: one row that does not parse is skipped and reported,
+    /// the rest load.
+    @Test func anUndecodableOutboxRowIsSkipped() throws {
+        let store = try Store()
+        for id in ["a", "b"] {
+            try store.insertOutbox(
+                OutboxRow(
+                    clientMsgID: id, threadID: tid, kind: .message(NewMessage(clientMsgID: id, text: id)), createdAt: t0))
+        }
+        try store.execForTests("UPDATE outbox SET body = 'not json' WHERE client_msg_id = 'a'")
+        #expect(try store.outboxRows().map(\.clientMsgID) == ["b"])
+        #expect(try store.outboxRowsReporting().skipped == ["a"])
+    }
+
+    /// Finding 13: the schema version is read at open; a newer one is a
+    /// clear error, and removing the file lets it open again.
+    @Test func aNewerSchemaIsRefusedAndCanBeWiped() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("nanode-version-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let config = ServerConfig(
+            nanodeURL: URL(string: "http://nanode.test")!, supabaseURL: URL(string: "http://s.test")!, publishableKey: "k")
+        let user = UUIDString.random()
+        let store = try Store.open(config: config, userID: user, root: root)
+        try store.apply(event: ev(tid, 1), lastApplied: 1)
+        try store.execForTests("PRAGMA user_version = 2")
+        #expect(throws: StoreError.unsupportedVersion(2)) { try Store.open(config: config, userID: user, root: root) }
+        try Store.removeStore(config: config, userID: user, root: root)
+        let fresh = try Store.open(config: config, userID: user, root: root)
+        #expect(try fresh.events(tid).isEmpty)
+    }
+
+    /// Finding 11: several outbox rows change in one transaction.
+    @Test func outboxRowsUpdateTogetherOrNotAtAll() throws {
+        let store = try Store()
+        let rows = ["a", "b"].map {
+            OutboxRow(clientMsgID: $0, threadID: tid, kind: .message(NewMessage(clientMsgID: $0, text: $0)), createdAt: t0)
+        }
+        for row in rows { try store.insertOutbox(row) }
+        let other = UUIDString.random()
+        let moved = rows.map { r -> OutboxRow in
+            var r = r
+            r.threadID = other
+            return r
+        }
+        store.failAfterFirstOutboxUpdate = true
+        #expect(throws: StoreError.injected) { try store.updateOutbox(moved) }
+        #expect(try store.outboxRows().map(\.threadID) == [tid, tid])
+        store.failAfterFirstOutboxUpdate = false
+        try store.updateOutbox(moved)
+        #expect(try store.outboxRows().map(\.threadID) == [other, other])
+    }
+
     @Test func completedItemsAreFound() throws {
         let store = try Store()
         try store.apply(
@@ -182,17 +234,25 @@ func th(_ tid: UUIDString, rev: Int64, lastSeq: Int64 = 0, title: String = "t") 
     }
 }
 
+/// Whether this process may use the data-protection keychain (a
+/// `swift test` run without a signing identity gets errSecMissingEntitlement,
+/// -34018; the app has the entitlement).
+let systemKeychainUsable: Bool = {
+    let keychain = SystemKeychain(service: "dev.nanode.tests.probe")
+    do {
+        try keychain.write("probe", Data("1".utf8))
+        try? keychain.delete("probe")
+        return true
+    } catch {
+        return false
+    }
+}()
+
 @Suite struct KeychainTests {
-    /// The system Keychain, where this process may use it (a `swift test`
-    /// run without a signing identity gets errSecMissingEntitlement from the
-    /// data-protection keychain; the app has the entitlement).
-    @Test func theSystemKeychainRoundTrips() throws {
+    @Test(.enabled(if: systemKeychainUsable, "the data-protection keychain needs an entitlement this process lacks"))
+    func theSystemKeychainRoundTrips() throws {
         let keychain = SystemKeychain(service: "dev.nanode.tests.\(UUID())")
-        do {
-            try keychain.write("a", Data("1".utf8))
-        } catch let error as KeychainError where error.status == -34018 {
-            return
-        }
+        try keychain.write("a", Data("1".utf8))
         defer { try? keychain.delete("a") }
         #expect(try keychain.read("a") == Data("1".utf8))
         try keychain.write("a", Data("2".utf8))

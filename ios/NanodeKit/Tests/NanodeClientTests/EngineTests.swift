@@ -220,24 +220,28 @@ struct Harness {
         let id = await engine.send(threadID: tid, text: "hi")
         try await eventually("sent") { h.server.sent("send").count == 1 }
         #expect(await engine.snapshot(threadID: tid) == nil)
-        h.server.update { $0.ackSends = true }
+        // The ack is lost with the socket; HTTP is down too, so the resend
+        // goes on the next socket.
+        h.server.update {
+            $0.ackSends = true
+            $0.messagesHTTPDown = true
+        }
         h.server.dropSockets()
         try await h.reconnect(engine)
         try await eventually("acked") {
             updates.all.last { if case .outbox(tid, _) = $0 { true } else { false } } == .outbox(threadID: tid, rows: [])
         }
-        let ids = h.server.sent("send").compactMap { m -> String? in
-            if case .send(let s) = m { return s.clientMsgID }
-            return nil
+        let sockets = h.server.transport.connections
+        #expect(sockets.count == 2)
+        for socket in sockets {
+            #expect(socket.sentMessages.map(\.op) == ["presence", "send"])
+            #expect(h.sentIDs(socket) == [id])
         }
-        // Sent again with the same id: over HTTP while the socket was down,
-        // or on the socket once it was back.
         let posted = h.server.httpTransport.requests.filter { $0.url?.path.hasSuffix("/messages") == true }
             .compactMap { $0.httpBody.flatMap { try? NanodeJSON.decode(NewMessage.self, from: $0) }?.clientMsgID }
-        #expect(ids.first == id)
-        #expect((ids.dropFirst() + posted).allSatisfy { $0 == id })
-        #expect(ids.count + posted.count >= 2)
+        #expect(posted.allSatisfy { $0 == id })
         #expect(h.server.messageCount == 1)
+        #expect(h.server.acceptedOrder == [id])
         #expect(try h.store.outboxRows().isEmpty)
         await engine.stop()
     }
@@ -304,17 +308,26 @@ struct Harness {
         await engine.stop()
     }
 
+    /// A killed app: the old engine is never stopped, it just stops doing
+    /// anything (every call it makes hangs), and a new process opens the
+    /// same store file with a session restored from the Keychain.
     @Test func aKillAndRelaunchResumesFromTheStoredPosition() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("nanode-relaunch-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let h = try await Harness()
         let file = root.appendingPathComponent("s.sqlite")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let first = try Store(url: file)
         let tid = h.server.addThread(events: 3)
+        let kill = Killswitch()
+        let http1 = KillableHTTP(h.server.httpTransport, kill)
+        let auth1 = AuthSession(config: h.server.config, keychain: h.keychain, http: http1, clock: h.clock)
+        try await auth1.restore()
+        let first = try Store(url: file)
         let engine1 = SyncEngine(
-            config: h.server.config, auth: h.auth, api: h.api, store: first, deviceID: "00000000-0000-0000-0000-0000000000d1",
-            socket: h.server.transport, clock: h.clock, options: h.options)
+            config: h.server.config, auth: auth1,
+            api: APIClient(config: h.server.config, auth: auth1, http: http1, clock: h.clock), store: first,
+            deviceID: "00000000-0000-0000-0000-0000000000d1",
+            socket: KillableSocket(h.server.transport, kill), clock: h.clock, options: h.options)
         await engine1.open(tid)
         await engine1.start()
         try await h.waitLive(engine1, tid)
@@ -323,16 +336,19 @@ struct Harness {
         h.server.update { $0.ackSends = false }
         let pending = await engine1.send(threadID: tid, text: "unacked")
         try await eventually("applied 5") { try first.thread(tid)?.lastApplied == 5 }
-        // Killed: nothing is closed or flushed.
-        h.server.dropSockets()
-        await engine1.stop()
+        // Killed: nothing is closed, flushed or stopped.
+        kill.kill()
         h.server.append(tid, "notice", ["level": "info", "code": "extension_notify", "message": "6"])
         h.server.update { $0.ackSends = true }
 
+        let auth2 = AuthSession(config: h.server.config, keychain: h.keychain, http: h.server.httpTransport, clock: h.clock)
+        #expect(try await auth2.restore()?.userID == h.server.userID)
         let second = try Store(url: file)
         let engine2 = SyncEngine(
-            config: h.server.config, auth: h.auth, api: h.api, store: second, deviceID: "00000000-0000-0000-0000-0000000000d1",
-            socket: h.server.transport, clock: h.clock, options: h.options)
+            config: h.server.config, auth: auth2,
+            api: APIClient(config: h.server.config, auth: auth2, http: h.server.httpTransport, clock: h.clock),
+            store: second, deviceID: "00000000-0000-0000-0000-0000000000d1", socket: h.server.transport, clock: h.clock,
+            options: h.options)
         await engine2.open(tid)
         #expect(await engine2.snapshot(threadID: tid)?.events.map(\.seq) == [1, 2, 3, 4, 5])
         await engine2.start()
@@ -345,9 +361,10 @@ struct Harness {
         }
         #expect(sends == [pending, pending])
         #expect(h.server.messageCount == 1)
+        try await eventually("stored 1…6") { try second.allEvents(tid).map(\.seq) == Array(1...6) }
         #expect(try await engine2.verify(tid).ok)
-        #expect(try second.allEvents(tid).map(\.seq) == Array(1...6))
         await engine2.stop()
+        _ = engine1  // abandoned, never stopped
     }
 
     @Test func close4401RefreshesThenReconnectsAtOnce() async throws {
@@ -656,5 +673,63 @@ struct Harness {
         await settle()
         #expect(h.server.httpTransport.requests.filter { $0.url?.path.hasSuffix("/read") == true }.count == seqs.count)
         await engine.stop()
+    }
+}
+
+/// Stands for the process being killed: once set, everything a killable
+/// transport is asked to do hangs (an abandoned engine does nothing more).
+final class Killswitch: Sendable {
+    private let on = Mutex(false)
+    var isKilled: Bool { on.withLock { $0 } }
+    func kill() { on.withLock { $0 = true } }
+}
+
+func hangForever() async throws -> Never {
+    while true { try await Task.sleep(for: .seconds(3600)) }
+}
+
+final class KillableHTTP: HTTPTransport {
+    let inner: any HTTPTransport
+    let kill: Killswitch
+    init(_ inner: any HTTPTransport, _ kill: Killswitch) {
+        self.inner = inner
+        self.kill = kill
+    }
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        if kill.isKilled { try await hangForever() }
+        let answer = try await inner.send(request)
+        if kill.isKilled { try await hangForever() }
+        return answer
+    }
+}
+
+final class KillableSocket: SocketTransport {
+    final class Connection: SocketConnection {
+        let inner: any SocketConnection
+        let kill: Killswitch
+        init(_ inner: any SocketConnection, _ kill: Killswitch) {
+            self.inner = inner
+            self.kill = kill
+        }
+        func receive() async throws -> SocketFrame {
+            if kill.isKilled { try await hangForever() }
+            let frame = try await inner.receive()
+            if kill.isKilled { try await hangForever() }
+            return frame
+        }
+        func send(text: String) { if !kill.isKilled { inner.send(text: text) } }
+        func send(data: Data) { if !kill.isKilled { inner.send(data: data) } }
+        func close(code: Int) { if !kill.isKilled { inner.close(code: code) } }
+    }
+
+    let inner: any SocketTransport
+    let kill: Killswitch
+    init(_ inner: any SocketTransport, _ kill: Killswitch) {
+        self.inner = inner
+        self.kill = kill
+    }
+    func connect(url: URL, headers: [String: String]) async throws -> any SocketConnection {
+        if kill.isKilled { try await hangForever() }
+        return Connection(try await inner.connect(url: url, headers: headers), kill)
     }
 }
