@@ -100,7 +100,6 @@ pub fn insert_record(w: &mut World, name: &str, labels: BTreeMap<String, String>
         pgid: None,
         anchor: None,
         sessions: BTreeMap::new(),
-        owners: BTreeMap::new(),
         preview_token: uuid::Uuid::new_v4().simple().to_string(),
         create_fields: Default::default(),
     };
@@ -337,7 +336,6 @@ fn insert_created(s: &Shared, path: &str, c: Created) -> Result<Response, Respon
         pgid: Some(pgid),
         anchor: Some(anchor),
         sessions: BTreeMap::new(),
-        owners: BTreeMap::new(),
         preview_token: uuid::Uuid::new_v4().simple().to_string(),
         create_fields,
     };

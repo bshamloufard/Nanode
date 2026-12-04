@@ -166,10 +166,16 @@ where the daemon learns it. An `exec` with `user` set runs as that user.
 
 The boot token is never put in the create environment, in labels or on a
 command line, where vendors log and display them. `start_daemon` and
-`resume` write `BootFile` as JSON to `BOOT_FILE_PATH`, on a tmpfs the image
-mounts at `/run/nanode`, with mode 0600 and owned by root, which the daemon
-runs as, and `start_daemon` then runs
-`nanoded --boot-file /run/nanode/boot.json`. The daemon reads the file,
+`resume` write `BootFile` as JSON to `BOOT_FILE_PATH`, with mode 0600 and
+owned by root, which the daemon runs as, in root's 0700 `/run/nanode`, on
+a tmpfs (the image does not mount one; where `/run/nanode` is not on a
+tmpfs, the adapter mounts one there as root, and says so in a warning when
+it cannot), and `start_daemon` then runs
+`nanoded --boot-file /run/nanode/boot.json`. No user but root may be able
+to read the file at any moment, nor any copy of it on its way there: an
+adapter whose vendor channel runs as a user other than root stages it
+where only that user can read it and has root install it (Daytona's row
+below). The daemon reads the file,
 deletes it, and scrubs its own environment before it starts anything
 (daemon-protocol.md, Boot file). On the local provider, which has no
 isolation, the path is inside the machine's temporary directory and the
@@ -315,7 +321,7 @@ setting stops the start with a message naming the two.
 | Operation | Daytona v0 |
 |---|---|
 | `create` | `POST /api/sandbox` with `name` = `spec.key`, the snapshot, `labels`, `autoStopInterval: 0`, `autoDeleteInterval: -1`, `target` = region, and for a VM `autoPauseInterval: 0`, for a container `autoArchiveInterval: 0` (each class is sent only the timer it has); then poll `GET /api/sandbox/{name}` until `started`. A name already taken is answered by fetching that sandbox. |
-| `start_daemon` | Toolbox: make `/run/nanode` (0700, root); upload the boot file under a temporary name there, set it to 0600 and root, then move it onto `boot.json`, so the daemon never reads half a file. Then `POST /process/session` (`nanode`) and `POST /process/session/nanode/exec` with `runAsync: true` running `/usr/bin/env NANODE_FIREWALL=metadata NANODE_FIREWALL_CLOSED_PORTS=2280,22220,22222,33333 /opt/nanode/bin/nanoded --boot-file /run/nanode/boot.json` as root (through `sudo -n` when the toolbox's user is not root). The ports are Daytona's own daemon in the machine (toolbox 2280, SSH 22220, web terminal 22222, recording dashboard 33333), which by its published source (v0.190) listens on every address and does not authenticate callers inside the machine. Daytona's documentation (its preview and custom preview proxy pages) lists only 2280, 22222 and 33333; 22220 comes from the source alone, and closing it to the agent user costs nothing. Whether the hosted service uses these ports, and whether they answer unauthenticated callers inside the machine, is to be confirmed on a real sandbox. A session that already runs the daemon is left alone. A 404 from a toolbox file call is `NotFound` only when the sandbox itself is gone; otherwise `Fatal`. |
+| `start_daemon` | The toolbox's file API acts as the sandbox's user (`daytona`), not root, so the boot file takes three toolbox calls, the same whether that user is root or not: (1) `POST /process/execute` as that user, `mkdir -m 0700 /dev/shm/nanode-boot.<random>` (or under `/tmp` when that fails): a directory only it can enter, made before anything is in it; (2) `POST /files/upload-v2` of the boot file into it; (3) `POST /process/execute` of `sudo -n sh -c '<script>'` (no `sudo` when the user is root), where the script, which holds paths only, refuses a `/run/nanode` that is a symlink or not a directory, makes it root's and 0700, mounts a tmpfs there (`size=1m,mode=0700,nosuid,nodev,noexec`) when it is not on one (emptying it first), copies the staged file in under a temporary name with umask 077, gives it to root, renames it onto `boot.json` (so the daemon never reads half a file), and removes the staging directory on every exit. A failed step removes the staging directory too. Then `POST /process/session` (`nanode`) and `POST /process/session/nanode/exec` with `runAsync: true` running `/usr/bin/env NANODE_FIREWALL=metadata NANODE_FIREWALL_CLOSED_PORTS=2280,22220,22222,33333 /opt/nanode/bin/nanoded --boot-file /run/nanode/boot.json` as root (through `sudo -n` when the toolbox's user is not root). The ports are Daytona's own daemon in the machine (toolbox 2280, SSH 22220, web terminal 22222, recording dashboard 33333), which by its published source (v0.190) listens on every address and does not authenticate callers inside the machine. Daytona's documentation (its preview and custom preview proxy pages) lists only 2280, 22222 and 33333; 22220 comes from the source alone, and closing it to the agent user costs nothing. Whether the hosted service uses these ports, and whether they answer unauthenticated callers inside the machine, is to be confirmed on a real sandbox. A session that already runs the daemon is left alone. A 404 from a toolbox file call is `NotFound` only when the sandbox itself is gone; otherwise `Fatal`. |
 | `pause` | VM: `POST /api/sandbox/{id}/pause`, poll until `paused`. `Memory`. A rollback to `started` is `Transient`. Container: Daytona's `pause` is never called (it is for VMs only); `POST /api/sandbox/{id}/stop`, poll until `stopped`. `Disk`. Either class: a sandbox found `stopped` or `archived` is left as it is, `Disk`. |
 | `resume` | `POST /api/sandbox/{id}/start` (the toolbox does not answer while the sandbox is paused), poll until `started`, then upload a fresh boot file. From `paused`: `Memory`. From `stopped` or `archived` (a container's pause, or a VM stopped by anyone): `start_daemon`, `Restarted`. |
 | `destroy` | `DELETE /api/sandbox/{id}`, poll until `destroyed` or 404. |
@@ -368,6 +374,56 @@ Nanode code), on two container sandboxes made from Daytona's
 - Inside, the toolbox ran commands as `daytona` (uid 1001), and
   `/proc/sys/kernel/random/boot_id` did not change across the stop and
   start (the host's kernel). `/run` is not a tmpfs on that image.
+
+**Seen on a real account, 2026-12-04, later**, on containers made from
+Nanode's image (snapshot `nanode-ctr-ce322032d63c`, toolbox daemon
+version 0.238.0), first with plain HTTP calls and then through the
+adapter itself (`crates/nanode-sandbox/tests/daytona_real.rs`):
+
+- **The file API acts as the sandbox's user**, `daytona` (uid 1000), not
+  root, like `process/execute`. As that user: `POST /files/folder` of
+  `/run/nanode` is 400 `bad request: mkdir /run/nanode: permission denied`
+  (the error the first real thread failed with); `upload-v2` into `/run`
+  is 400 `bad request: open /run/probe-up.txt: permission denied`; a file
+  it uploads is `daytona`'s, mode 0644; `POST /files/permissions` with
+  `owner=root` on its own file is 403, code `FILE_ACCESS_DENIED`,
+  `failed to change ownership for … : chown …: operation not permitted`,
+  **and the mode in the same call was applied anyway** (the mode is set
+  before the owner); a mode change of a root file is 403 `failed to
+  change mode …: operation not permitted`; a missing path is 404, code
+  `FILE_NOT_FOUND`, `stat …: no such file or directory`; `files/move`
+  into `/run` is 400 `bad request: failed to move file: open …:
+  permission denied`; `DELETE /files` of a root file is 400 `bad request:
+  remove …: permission denied`; a download of `/etc/shadow` is 403 `open
+  /etc/shadow: permission denied`. Toolbox errors carry `statusCode`,
+  `message`, `source: "DAYTONA_DAEMON"`, `code`, `path` and `method`.
+- `process/execute` runs the command through a shell as `daytona`:
+  `$HOME` unquoted is expanded, `'$HOME'` is not, `;` and pipes work.
+  `sudo -n` works; under it `HOME=/root`, `PATH` is sudo's secure path,
+  and everything else of the caller's environment is gone.
+- `/run` is root's, 0755, on the container's overlay disk; `/dev/shm` is
+  a tmpfs (64 MiB, 1777, `nosuid,nodev,noexec`); `/tmp` is on the disk,
+  1777. Root, in a user namespace (uid 0 is a high host uid), can mount a
+  tmpfs at `/run/nanode`; the mount is gone after a stop and start, and
+  the adapter mounts it again.
+- The adapter's boot file: `/run/nanode` `root:root 700`, a tmpfs;
+  `boot.json` `root:root 600`; no staging directory or temporary copy
+  left; `cat` and `ls` as `agent` and as `daytona` refused; a search of
+  the whole disk for the token as root found it in `boot.json` alone, and
+  as `agent` nowhere.
+- Daytona keeps a session command's output in
+  `/home/daytona/.daytona/sessions/<session>/<command>/output.log`, mode
+  0644 in `daytona`'s 0750 home, so `agent` cannot read the daemon's
+  output. Daytona's own request log, `/tmp/daytona-daemon.log`, is 0644
+  and readable by `agent`: it has every toolbox request's method, path
+  and query string and the caller's address, not the bodies (the boot
+  file and command lines are in bodies).
+- The daemon, started by the adapter: switched the agent to `agent` (uid
+  1001), loaded and read back its firewall (`agent` is refused on
+  127.0.0.1:2280), read and deleted the boot file, dialled the control
+  plane and sent `hello`. After a stop and a start through `pause` and
+  `resume` (`Disk`, then `Restarted`) it did the same again with a fresh
+  file.
 
 State mapping:
 

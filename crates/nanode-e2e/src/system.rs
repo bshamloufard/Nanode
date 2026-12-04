@@ -88,6 +88,9 @@ pub struct Options {
     /// Give the control plane the fake Supabase Auth's secret key, so
     /// deleting an account deletes the sign-in user too.
     pub delete_sign_in: bool,
+    /// Start this instead of the real `nanoded`: a path that does not
+    /// exist gives machines whose daemon never connects.
+    pub daemon_bin: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -107,6 +110,7 @@ impl Default for Options {
             sign_in: true,
             agent_user: None,
             delete_sign_in: false,
+            daemon_bin: None,
         }
     }
 }
@@ -514,7 +518,7 @@ impl System {
         config.secrets_keys = Some(secrets_key_ring()?);
         config.sandbox = SandboxProviderConfig::Local(LocalSandboxConfig {
             root: sandbox_root.clone(),
-            daemon_bin: bins.nanoded.clone(),
+            daemon_bin: options.daemon_bin.clone().unwrap_or_else(|| bins.nanoded.clone()),
             pi_bin: Some(bins.pi.clone()),
             extension_dir: Some(bins.extension_dir.clone()),
             agent_user: agent_user.as_ref().map(|u| u.name.clone()),

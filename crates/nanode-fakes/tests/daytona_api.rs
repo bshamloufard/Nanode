@@ -207,3 +207,198 @@ async fn a_containers_timers_and_pause_answers_follow_daytona_fake_only() {
     assert_eq!(api.call(reqwest::Method::POST, &stop, None).await.0, 400);
     api.fake.shutdown().await;
 }
+
+impl Api {
+    /// A started container whose OS user (the toolbox's) is `user`; its id
+    /// and toolbox base URL.
+    async fn started_as(&self, name: &str, user: &str) -> (String, String) {
+        let (status, body) = self
+            .call(
+                reqwest::Method::POST,
+                &self.url("/sandbox"),
+                Some(json!({"name": name, "snapshot": "nanode-ctr", "user": user})),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let id = body["id"].as_str().expect("id").to_owned();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let sb = self.sandbox(&id).await;
+            if sb["state"] == "started" {
+                let toolbox = format!("{}/{id}", sb["toolboxProxyUrl"].as_str().expect("toolbox"));
+                return (id, toolbox);
+            }
+            assert!(tokio::time::Instant::now() < deadline, "never started: {sb}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn upload(&self, toolbox: &str, path: &str, data: &'static [u8]) -> (u16, Value) {
+        let form = reqwest::multipart::Form::new().part("file", reqwest::multipart::Part::bytes(data));
+        let r = self
+            .http
+            .post(format!("{toolbox}/files/upload-v2"))
+            .query(&[("path", path)])
+            .bearer_auth(self.fake.api_key())
+            .multipart(form)
+            .send()
+            .await
+            .expect("upload");
+        let status = r.status().as_u16();
+        (status, r.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn file_call(&self, method: reqwest::Method, url: &str, query: &[(&str, &str)]) -> (u16, Value) {
+        let r = self
+            .http
+            .request(method, url)
+            .query(query)
+            .bearer_auth(self.fake.api_key())
+            .send()
+            .await
+            .expect("request");
+        let status = r.status().as_u16();
+        (status, r.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn execute(&self, toolbox: &str, command: &str) -> (i64, String) {
+        let (status, body) = self
+            .call(
+                reqwest::Method::POST,
+                &format!("{toolbox}/process/execute"),
+                Some(json!({ "command": command })),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        (
+            body["exitCode"].as_i64().expect("exit code"),
+            body["result"].as_str().unwrap_or("").to_owned(),
+        )
+    }
+}
+
+/// The file API acts as the sandbox's user, as on a real container made
+/// from Nanode's image (2026-12-04): it cannot make `/run/nanode`, write
+/// into `/run`, give a file to root, or read root's files, and the answers
+/// carry the real ones' status and message. The fake used to act as root,
+/// which is how the adapter's boot-file bug passed every fake test.
+#[tokio::test]
+async fn the_file_api_acts_as_the_sandboxs_user_fake_only() {
+    use reqwest::Method;
+    let api = Api::start().await;
+    let (id, tb) = api.started_as("as-user", "daytona").await;
+    let folder = format!("{tb}/files/folder");
+    let perms = format!("{tb}/files/permissions");
+
+    let (status, body) = api
+        .file_call(
+            Method::POST,
+            &folder,
+            &[("path", "/run/nanode"), ("mode", "0700")],
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(
+        body["message"],
+        "bad request: mkdir /run/nanode: permission denied"
+    );
+    let (status, body) = api.upload(&tb, "/run/x.json", b"{}").await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(
+        body["message"],
+        "bad request: open /run/x.json: permission denied"
+    );
+
+    // Its own file: it may change the mode, not give it to root (and, as
+    // on the real one, the mode changes although the call fails).
+    assert_eq!(api.upload(&tb, "/tmp/mine.txt", b"x").await.0, 200);
+    assert_eq!(
+        api.fake.file_owner(&id, "/tmp/mine.txt").as_deref(),
+        Some("daytona")
+    );
+    let (status, body) = api
+        .file_call(
+            Method::POST,
+            &perms,
+            &[("path", "/tmp/mine.txt"), ("owner", "root"), ("mode", "0600")],
+        )
+        .await;
+    assert_eq!(status, 403, "{body}");
+    let message = body["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("chown /tmp/mine.txt: operation not permitted"),
+        "{message}"
+    );
+    assert_eq!(
+        api.fake.file_owner(&id, "/tmp/mine.txt").as_deref(),
+        Some("daytona")
+    );
+    let (status, _) = api
+        .file_call(
+            Method::POST,
+            &perms,
+            &[("path", "/tmp/mine.txt"), ("mode", "0640")],
+        )
+        .await;
+    assert_eq!(status, 200);
+    let (status, _) = api
+        .file_call(Method::POST, &perms, &[("path", "/run"), ("mode", "0777")])
+        .await;
+    assert_eq!(status, 403);
+    let (status, _) = api
+        .file_call(
+            Method::POST,
+            &format!("{tb}/files/move"),
+            &[("source", "/tmp/mine.txt"), ("destination", "/run/x.json")],
+        )
+        .await;
+    assert_eq!(status, 400);
+    let (status, _) = api
+        .file_call(
+            Method::DELETE,
+            &format!("{tb}/files"),
+            &[("path", "/run/adduser")],
+        )
+        .await;
+    assert!(status == 400 || status == 404, "{status}");
+
+    // What root makes (through sudo in a command) is root's, and the file
+    // API cannot read into root's 0700 directory.
+    let (code, out) = api
+        .execute(
+            &tb,
+            "sudo -n sh -c 'mkdir -m 0700 /run/nanode && echo s > /run/nanode/f && chown -- root:root /run/nanode'",
+        )
+        .await;
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(api.fake.file_owner(&id, "/run/nanode").as_deref(), Some("root"));
+    let (status, body) = api
+        .file_call(
+            Method::GET,
+            &format!("{tb}/files/download"),
+            &[("path", "/run/nanode/f")],
+        )
+        .await;
+    assert_eq!(status, 403, "{body}");
+    // Without sudo, a chown to root is refused, as Linux would.
+    let (code, out) = api.execute(&tb, "chown -- root:root /tmp/mine.txt").await;
+    assert_ne!(code, 0);
+    assert!(out.contains("Operation not permitted"), "{out}");
+
+    // A sandbox whose user is root may do all of it.
+    let (rid, rtb) = api.started_as("as-root", "root").await;
+    let (status, body) = api
+        .file_call(
+            Method::POST,
+            &format!("{rtb}/files/folder"),
+            &[("path", "/run/nanode"), ("mode", "0700")],
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(api.upload(&rtb, "/run/nanode/f", b"x").await.0, 200);
+    assert_eq!(
+        api.fake.file_owner(&rid, "/run/nanode/f").as_deref(),
+        Some("root")
+    );
+    api.fake.shutdown().await;
+}
