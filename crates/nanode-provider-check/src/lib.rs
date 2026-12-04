@@ -594,15 +594,27 @@ impl Run {
         {
             step.fail(format!("region {region:?} is not one of the provider's regions"));
         }
-        if caps.isolation == Isolation::Vm {
+        // A VM's claim is also checked in step 4 (its own kernel); a
+        // container claims no more than the class of its image, which the
+        // adapter's probe checks all the same.
+        let claim = match caps.isolation {
+            Isolation::Vm => Some(("VM", "; step 4's kernel comparison is the only check")),
+            Isolation::Container => Some(("container", "")),
+            Isolation::Process => None,
+        };
+        if let Some((what, otherwise)) = claim {
             match &self.target.verify_isolation {
                 Some(verify) => match verify().await {
-                    Ok(()) => step.note("the configured image yields VM isolation (adapter's verify)"),
-                    Err(e) => step.fail(format!("the configured image does not yield VM isolation: {e}")),
+                    Ok(()) => step.note(format!(
+                        "the configured image yields {what} isolation (adapter's verify)"
+                    )),
+                    Err(e) => step.fail(format!(
+                        "the configured image does not yield {what} isolation: {e}"
+                    )),
                 },
-                None => step.not_checked(
-                    "the configured image yields VM isolation (no isolation probe given; step 4's kernel comparison is the only check)",
-                ),
+                None => step.not_checked(format!(
+                    "the configured image yields {what} isolation (no isolation probe given{otherwise})"
+                )),
             }
         }
         step
@@ -885,9 +897,22 @@ impl Run {
                 return step;
             }
         }
+        // A memory pause leaves the machine `Paused`. A disk pause (a
+        // provider that stops the machine, such as a Daytona container)
+        // loses its memory, which the contract calls `Stopped`; `Paused`
+        // is accepted too, since that state does not say whether memory
+        // was kept.
+        let paused = |state: &SandboxState| match kind {
+            PauseKind::Memory => *state == SandboxState::Paused,
+            PauseKind::Disk => matches!(state, SandboxState::Paused | SandboxState::Stopped),
+        };
+        let want = match kind {
+            PauseKind::Memory => "Paused",
+            PauseKind::Disk => "Stopped or Paused",
+        };
         match self.get_state(&sandbox).await {
-            Ok(SandboxState::Paused) => {}
-            Ok(state) => step.fail(format!("get reports {state:?} after pause, not Paused")),
+            Ok(state) if paused(&state) => step.note(format!("get reports {state:?}")),
+            Ok(state) => step.fail(format!("get reports {state:?} after pause, not {want}")),
             Err(e) => step.fail(format!("get failed: {e}")),
         }
         match self.exec(&sandbox, &["true"], None).await {
@@ -896,9 +921,9 @@ impl Run {
             Err(e) => step.fail(format!("exec on the paused machine failed with {e:?}, not Fatal")),
         }
         match self.get_state(&sandbox).await {
-            Ok(SandboxState::Paused) => {}
+            Ok(state) if paused(&state) => {}
             Ok(state) => step.fail(format!(
-                "after the refused exec, get reports {state:?}, not Paused"
+                "after the refused exec, get reports {state:?}, not {want}"
             )),
             Err(e) => step.fail(format!("get failed: {e}")),
         }

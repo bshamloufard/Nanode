@@ -1,15 +1,17 @@
 //! The whole provider check through the Daytona adapter, against the fake
-//! Daytona, with the real `nanoded`. **Fake only**: no real Daytona account
-//! has seen this code. The fake runs each sandbox as a process group on this
-//! computer, so it cannot switch users or give a machine its own kernel;
-//! the check reports those two points as not checked (`simulated`).
+//! Daytona, with the real `nanoded`, for each sandbox class. **Fake only**:
+//! no real Daytona account has seen this code. The fake runs each sandbox
+//! as a process group on this computer, so it cannot switch users or give
+//! a machine its own kernel; the check reports those points as not checked
+//! (`simulated`).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use nanode_fakes::daytona::{FakeDaytona, FakeDaytonaConfig};
-use nanode_provider_check::{CheckConfig, CheckTarget, Desktop, Outcome, run_check};
-use nanode_sandbox::daytona::{DaytonaConfig, DaytonaProvider};
+use nanode_provider_check::{CheckConfig, CheckReport, CheckTarget, Desktop, Outcome, run_check};
+use nanode_sandbox::daytona::{DaytonaConfig, DaytonaProvider, SandboxClass};
 use tokio::net::TcpListener;
 use url::Url;
 
@@ -31,8 +33,9 @@ fn free_port() -> u16 {
     panic!("no free port between 20000 and 32000");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_provider_check_passes_through_the_daytona_adapter_fake_only() {
+/// Runs the whole check through an adapter that `configure` adjusts, and
+/// says whether step 10 had a desktop to serve.
+async fn check(configure: impl FnOnce(&mut DaytonaConfig)) -> (CheckReport, bool) {
     let fake = FakeDaytona::start(FakeDaytonaConfig {
         daemon_bin: Some(env!("CARGO_BIN_EXE_nanoded").into()),
         transition: Duration::from_millis(100),
@@ -43,6 +46,7 @@ async fn the_provider_check_passes_through_the_daytona_adapter_fake_only() {
 
     let mut daytona = DaytonaConfig::new(fake.api_url(), fake.api_key());
     daytona.poll_interval = Duration::from_millis(50);
+    configure(&mut daytona);
     let provider = Arc::new(DaytonaProvider::new(daytona).expect("adapter"));
     let verifier = provider.clone();
     let target = CheckTarget {
@@ -74,15 +78,18 @@ async fn the_provider_check_passes_through_the_daytona_adapter_fake_only() {
     let report = run_check(target, config, listener, |step| eprintln!("{step}")).await;
     eprintln!("{report}");
     fake.shutdown().await;
+    (report, has_python)
+}
 
+/// Every step passes, except step 4, which passes in part naming
+/// `not_checked` points, and step 10, skipped only without python.
+fn assert_passes(report: &CheckReport, has_python: bool, not_checked: usize) {
     for step in &report.steps {
         match &step.outcome {
             Outcome::Pass => assert_ne!(step.number, 4, "a simulated vendor cannot pass step 4 in full"),
-            // A simulated vendor can neither switch users nor have its own
-            // kernel: step 4 passes in part, naming both.
             Outcome::Partial(points) => {
                 assert_eq!(step.number, 4, "step {} not checked: {points:?}", step.number);
-                assert_eq!(points.len(), 2, "{points:?}");
+                assert_eq!(points.len(), not_checked, "{points:?}");
             }
             Outcome::Skip(reason) => {
                 assert!(
@@ -98,6 +105,14 @@ async fn the_provider_check_passes_through_the_daytona_adapter_fake_only() {
     assert!(report.passed());
     assert!(!report.fully_checked());
     assert!(report.verdict().starts_with("PASS with "), "{}", report.verdict());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_provider_check_passes_through_the_daytona_adapter_fake_only() {
+    let (report, has_python) = check(|_| {}).await;
+    // A simulated vendor can neither switch users nor have its own kernel:
+    // step 4 names both.
+    assert_passes(&report, has_python, 2);
 
     let first = report.first_hello.clone().expect("step 5's hello");
     let resumed = report.resumed_hello.clone().expect("step 8's hello");
@@ -110,4 +125,48 @@ async fn the_provider_check_passes_through_the_daytona_adapter_fake_only() {
         restarted.boot_id, first.boot_id,
         "stop and start need a new daemon"
     );
+}
+
+/// With `DAYTONA_SANDBOX_CLASS=container` (decision 0021): step 1 checks
+/// that the snapshot is a container's, step 4 has no own kernel to check,
+/// step 7's pause stops the machine, and step 8's resume starts a new
+/// daemon.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_provider_check_passes_through_the_daytona_adapter_with_containers_fake_only() {
+    let (report, has_python) = check(|c| {
+        c.sandbox_class = SandboxClass::Container;
+        c.snapshots = BTreeMap::from([(
+            "default".to_owned(),
+            BTreeMap::from([("small".to_owned(), "nanode-ctr".to_owned())]),
+        )]);
+    })
+    .await;
+    // Only the user switch is not checked: a container claims no kernel.
+    assert_passes(&report, has_python, 1);
+    let notes = |n: u8| {
+        report
+            .steps
+            .iter()
+            .find(|s| s.number == n)
+            .expect("step")
+            .notes
+            .join("\n")
+    };
+    assert!(
+        notes(1).contains("isolation Container, pause Some(Disk)"),
+        "{}",
+        notes(1)
+    );
+    assert!(notes(1).contains("yields container isolation"), "{}", notes(1));
+    assert!(notes(4).contains("no claim of an own kernel"), "{}", notes(4));
+    assert!(notes(7).contains("get reports Stopped"), "{}", notes(7));
+
+    let first = report.first_hello.clone().expect("step 5's hello");
+    let resumed = report.resumed_hello.clone().expect("step 8's hello");
+    let restarted = report.restarted_hello.clone().expect("step 9's hello");
+    assert_ne!(
+        resumed.boot_id, first.boot_id,
+        "a container's pause is a stop: its resume needs a new daemon"
+    );
+    assert_ne!(restarted.boot_id, resumed.boot_id);
 }
