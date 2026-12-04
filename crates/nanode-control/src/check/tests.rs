@@ -151,7 +151,7 @@ fn the_minimum_starts_with_the_optional_features_off() {
     assert_eq!(line(&report, Feature::Database), "database (required): ok");
     assert_eq!(
         line(&report, Feature::Sandbox),
-        "sandbox (required): ok (Daytona)"
+        "sandbox (required): ok (Daytona, sandbox class linux-vm: each machine is a VM with its own kernel)"
     );
     assert!(Config::from_lookup(env(MINIMUM)).is_ok());
 }
@@ -384,6 +384,46 @@ fn daytona_settings_are_read_by_the_adapter() {
     assert_eq!(invalid[1].1, "must be a whole number");
 }
 
+/// Decision 0021: the class is shown, a container's shared kernel is said,
+/// and a value that is neither class stops the start, naming both.
+#[test]
+fn the_daytona_sandbox_class_is_reported_and_checked() {
+    let report = check(&env(&with(&[])));
+    assert!(report.would_start(), "{}", report.render());
+    let shown = line(&report, Feature::Sandbox);
+    assert!(shown.contains("sandbox class linux-vm"), "{shown}");
+    assert!(shown.contains("own kernel"), "{shown}");
+
+    let report = check(&env(&with(&[("DAYTONA_SANDBOX_CLASS", "container")])));
+    assert!(report.would_start(), "{}", report.render());
+    let shown = line(&report, Feature::Sandbox);
+    assert!(shown.contains("sandbox class container"), "{shown}");
+    assert!(shown.contains("share the host's kernel"), "{shown}");
+    assert!(shown.contains("not VMs"), "{shown}");
+    assert!(!shown.contains("own kernel"), "{shown}");
+
+    let report = check(&env(&with(&[("DAYTONA_SANDBOX_CLASS", "vm")])));
+    assert!(!report.would_start());
+    assert_eq!(
+        status(&report, Feature::Sandbox),
+        &Status::Problems {
+            missing: vec![],
+            invalid: vec![(
+                "DAYTONA_SANDBOX_CLASS",
+                "must be linux-vm or container".to_owned()
+            )],
+        }
+    );
+    // The service itself refuses it with the same words.
+    let err = crate::config::daytona_config(env(&with(&[("DAYTONA_SANDBOX_CLASS", "vm")])))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("DAYTONA_SANDBOX_CLASS must be linux-vm or container"),
+        "{err}"
+    );
+}
+
 #[test]
 fn the_size_and_its_rate_are_checked() {
     let report = check(&env(&with(&[("NANODE_SANDBOX_SIZE", "huge")])));
@@ -497,6 +537,7 @@ fn markers_that_read() -> Vec<(String, String)> {
             | "DAYTONA_LIFECYCLE_TIMEOUT_SECS" => "60".to_owned(),
             "DAYTONA_POLL_INTERVAL_MS" => "500".to_owned(),
             "NANODE_SANDBOX_PROVIDER" => "daytona".to_owned(),
+            "DAYTONA_SANDBOX_CLASS" => "container".to_owned(),
             "NANODE_ALLOW_INSECURE_LOCAL_PROVIDER" => "0".to_owned(),
             "NANODE_SANDBOX_SIZE" => "medium".to_owned(),
             "GITHUB_APP_ID" => "12345".to_owned(),

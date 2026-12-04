@@ -28,6 +28,7 @@ use std::str::FromStr as _;
 
 use crate::config::vars::{self, Feature, Need, ReadBy};
 use crate::config::{Config, ConfigError, SandboxProviderConfig};
+use nanode_sandbox::daytona::SandboxClass;
 
 /// How one feature stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -376,10 +377,12 @@ fn report(
 }
 
 /// Removes every value set from a text: a secret's when it is four
-/// characters or more, any other's when it is eight or more.
+/// characters or more, any other's when it is eight or more, except a
+/// plain one (a word of a fixed list, such as the sandbox class).
 fn scrubber(get: &dyn Fn(&str) -> Option<String>) -> impl Fn(&str) -> String {
     let mut values: Vec<String> = vars::VARS
         .iter()
+        .filter(|v| !v.plain)
         .filter_map(|v| {
             let value = get(v.name)?.trim().to_owned();
             let shortest = if v.secret { 4 } else { 8 };
@@ -411,7 +414,23 @@ fn detail(feature: Feature, config: &Config, get: &dyn Fn(&str) -> Option<String
             SandboxProviderConfig::Local(_) => {
                 "the local provider: no isolation, for development only".to_owned()
             }
-            SandboxProviderConfig::Daytona => "Daytona".to_owned(),
+            SandboxProviderConfig::Daytona => {
+                // Read as the adapter reads it; a bad value is a problem
+                // reported before this.
+                let class = crate::config::daytona_config(get)
+                    .map(|c| c.sandbox_class)
+                    .unwrap_or_default();
+                match class {
+                    SandboxClass::LinuxVm => {
+                        "Daytona, sandbox class linux-vm: each machine is a VM with its own kernel".to_owned()
+                    }
+                    SandboxClass::Container => {
+                        "Daytona, sandbox class container: machines share the host's kernel, they are not VMs \
+                         (decision 0021)"
+                            .to_owned()
+                    }
+                }
+            }
         },
         Feature::Storage => {
             config.s3.as_ref()?;
