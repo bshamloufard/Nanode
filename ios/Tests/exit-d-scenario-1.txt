@@ -1,0 +1,9 @@
+Count slowly so I can watch.
+
+[[nanode-fake-script
+1:
+  say: Counting in the terminal.
+  bash: for i in $(seq 45); do echo tick $i; sleep 1; done
+2:
+  say: Counted to forty-five.
+]]

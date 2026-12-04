@@ -1,0 +1,9 @@
+Now show me what the phone set.
+
+[[nanode-fake-script
+1:
+  say: Reading the environment.
+  bash: echo "from phone: $NANODE_FROM_PHONE"; echo "token: $DEMO_TOKEN"
+2:
+  say: That is what the shell has.
+]]
