@@ -24,4 +24,6 @@ protocol AppModel: AnyObject, Observable {
     var threadActions: ThreadActions { get }
     var machineActions: MachineActions { get }
     var artifactActions: ArtifactViewerActions { get }
+    var settingsActions: SettingsActions { get }
+    var workspaceActions: WorkspaceActions { get }
 }

@@ -42,6 +42,9 @@ struct NanodeApp: App {
                 .preferredColorScheme(.dark)
                 .tint(Palette.text)
                 .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                // `nanode://github-link?code=…`: taken only while a GitHub
+                // linking this app started is in progress; ignored otherwise.
+                .onOpenURL { url in (model as? LiveAppModel)?.handleIncomingURL(url) }
         }
         .onChange(of: scenePhase) { _, phase in
             // In the background the socket closes and pushes take over.

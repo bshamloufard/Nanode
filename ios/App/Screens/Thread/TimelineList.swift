@@ -6,6 +6,10 @@ struct TimelineHandlers {
     var review: (_ approvalID: String) -> Void
     var openArtifact: (_ artifact: ArtifactState) -> Void
     var loadOlder: () -> Void
+    /// The "Changes" card came on screen.
+    var loadChanges: (_ turnEndID: String) -> Void
+    /// A tap on the "Changes" card: the whole diff.
+    var openChanges: () -> Void
 }
 
 /// The timeline. Built for streaming: a lazy stack, stable ids and
@@ -136,6 +140,8 @@ struct TimelineRow: View, Equatable {
         case .notice(let s): NoticeRow(state: s)
         case .quiet(let s): QuietRow(state: s)
         case .turnEnd(let s): TurnEndRow(state: s)
+        case .changes(let s):
+            ChangesCard(state: s, load: { handlers.loadChanges(s.id) }, open: handlers.openChanges)
         }
     }
 }

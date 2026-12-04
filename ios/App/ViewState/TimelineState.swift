@@ -14,6 +14,8 @@ nonisolated enum TimelineEntry: Identifiable, Sendable, Equatable {
     case notice(NoticeState)
     case quiet(QuietState)
     case turnEnd(TurnEndState)
+    /// The files the turn changed (an awake thread's latest turn only).
+    case changes(ChangesState)
 
     var id: String {
         switch self {
@@ -27,6 +29,7 @@ nonisolated enum TimelineEntry: Identifiable, Sendable, Equatable {
         case .notice(let s): "notice:\(s.id)"
         case .quiet(let s): "quiet:\(s.id)"
         case .turnEnd(let s): "turnEnd:\(s.id)"
+        case .changes(let s): "changes:\(s.id)"
         }
     }
 }

@@ -45,12 +45,3 @@ nonisolated struct ServerConfig: Sendable, Hashable {
         return !string.hasSuffix(":")
     }
 }
-
-/// The settings sheet.
-nonisolated struct SettingsState: Sendable, Equatable {
-    var email: String
-    /// The control plane's URL, shown monospaced.
-    var server: String
-    /// "0.1.0 (1)".
-    var version: String
-}

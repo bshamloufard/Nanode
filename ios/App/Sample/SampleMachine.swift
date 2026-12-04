@@ -17,6 +17,39 @@ enum DemoLaunch {
         false
         #endif
     }
+
+    /// `-demoScene settings | github | secrets | delete-account` open
+    /// Settings at launch (on that page).
+    static var settings: (open: Bool, page: SettingsPage?) {
+        #if DEBUG
+        switch scene {
+        case "settings": (true, nil)
+        case "github": (true, .github)
+        case "secrets": (true, .secrets)
+        case "delete-account": (true, .deleteAccount)
+        default: (false, nil)
+        }
+        #else
+        (false, nil)
+        #endif
+    }
+
+    /// `-demoScene files | diff` open the thread's workspace at launch, once.
+    @MainActor static func takeWorkspaceMode() -> WorkspaceMode? {
+        #if DEBUG
+        guard !workspaceTaken else { return nil }
+        workspaceTaken = true
+        switch scene {
+        case "files": return .files
+        case "diff": return .changes
+        default: return nil
+        }
+        #else
+        return nil
+        #endif
+    }
+
+    @MainActor private static var workspaceTaken = false
 }
 
 /// The demo's stand-in for the live view: a drawn desktop with a browser

@@ -7,6 +7,8 @@ struct NewThreadView: View {
     let openSidebar: () -> Void
     let selectThread: (String) -> Void
     let create: (RepoChoice?, String?, String?, String) -> Void
+    /// Opens Settings on the GitHub page.
+    let linkGitHub: () -> Void
 
     @State private var draft = ""
     @State private var repoID: String?
@@ -15,6 +17,7 @@ struct NewThreadView: View {
     @State private var modelID: String?
     @State private var editingBranch = false
     @State private var branchDraft = ""
+    @State private var pickingRepo = false
     @FocusState private var composerFocused: Bool
     @Environment(\.mainPanelDisplaced) private var displaced
 
@@ -67,6 +70,14 @@ struct NewThreadView: View {
             if away { composerFocused = false }
         }
         .onChange(of: state.repos) { _, _ in chooseDefaultRepo() }
+        .sheet(isPresented: $pickingRepo) {
+            RepoPickerSheet(repos: state.repos, selectedID: repoID) { id in
+                repoID = id
+                repoChosen = true
+                branch = nil
+                pickingRepo = false
+            }
+        }
         .alert("Base branch", isPresented: $editingBranch) {
             TextField("main", text: $branchDraft)
                 .textInputAutocapitalization(.never)
@@ -111,11 +122,23 @@ struct NewThreadView: View {
             .type(.mono)
             .foregroundStyle(Palette.text(0.4))
             .frame(minHeight: 28)
-        } else if !state.githubLinked {
-            Text("No GitHub account linked")
+        } else if !state.githubLinked || state.repos.isEmpty {
+            Button(action: linkGitHub) {
+                HStack(spacing: 6) {
+                    Image(systemName: "link")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text(state.githubLinked ? "No repositories · Add some" : "Link GitHub to pick a repository")
+                }
                 .type(.mono)
-                .foregroundStyle(Palette.text(0.4))
+                .foregroundStyle(Palette.text(0.55))
                 .frame(minHeight: 28)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.press(0.96))
+        } else if state.repos.count > RepoPickerSheet.menuLimit {
+            Button { pickingRepo = true } label: { repoLabel }
+                .buttonStyle(.press(0.96))
+                .accessibilityLabel("Repository: \(repo?.fullName ?? "none")")
         } else {
             Menu {
                 Picker("Repository", selection: Binding(
@@ -128,18 +151,24 @@ struct NewThreadView: View {
                     }
                 }
             } label: {
-                HStack(spacing: 5) {
-                    Text(repo?.fullName ?? "No repository")
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                }
-                .type(.mono)
-                .foregroundStyle(Palette.text(0.45))
-                .frame(minHeight: 28)
-                .contentShape(.rect)
+                repoLabel
             }
             .accessibilityLabel("Repository: \(repo?.fullName ?? "none")")
         }
+    }
+
+    private var repoLabel: some View {
+        HStack(spacing: 5) {
+            Text(repo?.fullName ?? "No repository")
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 10, weight: .semibold))
+        }
+        .type(.mono)
+        .foregroundStyle(Palette.text(0.45))
+        .frame(minHeight: 28)
+        .contentShape(.rect)
     }
 
     // MARK: Recent

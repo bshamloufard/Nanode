@@ -234,6 +234,7 @@ final class DemoScript {
     private func finish(subtitle: String) {
         finished = true
         entries.append(.turnEnd(TurnEndState(id: "end", outcome: .completed, detail: "\(elapsedText) · $0.34")))
+        entries.append(.changes(ChangesState(id: "end", files: nil)))
         push { t in
             t.status = StatusPillState(tone: .done, pulsing: false, text: "Done in \(StatusPill.clock(Date.now.timeIntervalSince(self.startedAt)))", since: nil, action: nil)
             t.turnOpen = false

@@ -31,11 +31,10 @@ final class LiveAppModel: AppModel {
     /// Threads known, from their own log on this device, to have an
     /// approval waiting.
     @ObservationIgnored private var needsDecision: Set<String> = []
-    @ObservationIgnored private var me: Me?
-    @ObservationIgnored private var models: [ModelInfo] = []
-    @ObservationIgnored private var repos: GitHubRepos?
-    @ObservationIgnored private var loadingRepos = false
-    @ObservationIgnored private var monthSpendMicros: Int64?
+    /// `me`, its settings, usage, GitHub and secrets (phase D).
+    @ObservationIgnored private let account: AccountController
+    /// Set while `DELETE /v1/me` runs: the session's end is ours to handle.
+    @ObservationIgnored private var deletingAccount = false
     @ObservationIgnored private var email = ""
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var foreground = true
@@ -65,6 +64,8 @@ final class LiveAppModel: AppModel {
         var loaded = false
         var answered: Set<String> = []
         var expiredArtifacts: Set<String> = []
+        /// The "Changes" card's files per turn end (nil: read, nothing to show).
+        var changes: [String: [FileChangeState]?] = [:]
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -81,6 +82,11 @@ final class LiveAppModel: AppModel {
         newThread = NewThreadState(repos: [], models: [], defaultModelID: nil, recent: [],
                                    connection: .connecting, githubLinked: false, isLoadingRepos: false)
         settings = SettingsState(email: lastEmail ?? "", server: server.controlPlaneURL, version: Self.version)
+        account = AccountController(email: lastEmail ?? "", server: server.controlPlaneURL, version: Self.version)
+        account.onChange = { [weak self] state in self?.settings = state }
+        account.onListsChanged = { [weak self] in self?.rebuildLists() }
+        account.onMessage = { [weak self] text in self?.show(text) }
+        account.onAccountGone = { [weak self] in self?.sessionEnded(.accountDeleting) }
         machine.onChange = { [weak self] state in self?.machineView = state }
         machine.onMessage = { [weak self] text in self?.show(text) }
         artifacts.onChange = { [weak self] state in self?.artifactViewer = state }
@@ -112,7 +118,7 @@ final class LiveAppModel: AppModel {
                 try await self?.signIn(email: email, password: password, server: server)
             },
             signOut: { [weak self] in self?.signOut() },
-            openSettings: {}
+            openSettings: { [weak self] in self?.account.sheetOpened() }
         )
     }
 
@@ -124,8 +130,52 @@ final class LiveAppModel: AppModel {
             openArtifact: { [weak self] id in self?.openArtifact(id) },
             loadOlder: { [weak self] in self?.loadOlder() },
             openMachine: {},
-            markRead: { [weak self] in self?.markRead() }
+            markRead: { [weak self] in self?.markRead() },
+            loadChanges: { [weak self] id in self?.loadChanges(after: id) }
         )
+    }
+
+    var settingsActions: SettingsActions {
+        let account = account
+        return SettingsActions(
+            change: { change in account.change(change) },
+            refreshUsage: { account.refreshUsage() },
+            requestNotifications: { account.requestNotifications() },
+            refreshNotifications: { account.refreshNotifications() },
+            github: GitHubActions(
+                refresh: { account.refreshRepos() },
+                link: { target in account.linker.start(target) },
+                submitCode: { code in account.linker.submit(pasted: code) },
+                cancelLink: { account.linker.cancel() },
+                unlink: { account.unlink() }
+            ),
+            secrets: SecretsActions(
+                load: { account.loadSecrets() },
+                save: { name, value in await account.saveSecret(name: name, value: value) },
+                delete: { name in account.deleteSecret(name) }
+            ),
+            deleteAccount: { [weak self] in await self?.deleteAccount() }
+        )
+    }
+
+    var workspaceActions: WorkspaceActions {
+        WorkspaceActions(
+            list: { [weak self] threadID, path in
+                guard let self else { return .failure(.unavailable) }
+                return await self.listWorkspace(threadID, path: path)
+            },
+            diff: { [weak self] threadID in
+                guard let self else { return .failure(.unavailable) }
+                return await self.readDiff(threadID)
+            }
+        )
+    }
+
+    /// An incoming `nanode://…` link. Only a GitHub link code for a linking
+    /// this app started is taken; anything else does nothing.
+    func handleIncomingURL(_ url: URL) {
+        guard signedIn != nil else { return }
+        account.linker.incoming(url)
     }
 
     var machineActions: MachineActions {
@@ -200,7 +250,7 @@ final class LiveAppModel: AppModel {
         email = signedIn.user.email
         defaults.set(true, forKey: Keys.signedIn)
         defaults.set(email, forKey: Keys.email)
-        settings = SettingsState(email: email, server: server.controlPlaneURL, version: Self.version)
+        account.attach(api: nano?.api, email: email, server: server.controlPlaneURL, version: Self.version)
 
         machine.attach(api: nano?.api)
         ArtifactOpener.sweepExpired()
@@ -214,7 +264,6 @@ final class LiveAppModel: AppModel {
             }
         }
         threads = await engine.currentThreads()
-        loadCachedAccount()
         session = .signedIn
         rebuildLists()
         // Back where the user was: the thread that was on screen when the
@@ -224,7 +273,7 @@ final class LiveAppModel: AppModel {
         restoreLastThread()
         await engine.setForeground(foreground)
         await engine.start()
-        Task { await self.refreshAccount() }
+        Task { await self.account.refresh() }
         // Every launch and sign-in sends the token again (when permission
         // was given before; otherwise it is asked at the first send).
         registeredToken = nil
@@ -269,6 +318,9 @@ final class LiveAppModel: AppModel {
     }
 
     private func sessionEnded(_ reason: SessionEndReason) {
+        // Deleting the account ends the session; `deleteAccount` finishes.
+        if deletingAccount { return }
+        guard signedIn != nil else { return }
         let nano = nano, signedIn = signedIn
         let server = Self.storedServer(defaults)
         tearDown()
@@ -299,10 +351,7 @@ final class LiveAppModel: AppModel {
         threads = []
         open = nil
         needsDecision = []
-        me = nil
-        models = []
-        repos = nil
-        monthSpendMicros = nil
+        account.attach(api: nil, email: email, server: Self.storedServer(defaults).controlPlaneURL, version: Self.version)
         thread = nil
         defaults.set(false, forKey: Keys.signedIn)
         defaults.removeObject(forKey: Keys.lastThread)
@@ -442,7 +491,7 @@ final class LiveAppModel: AppModel {
             if let previous { await engine.close(previous) }
             await engine.setVisibleThread(nil)
         }
-        if repos == nil { Task { await self.refreshAccount() } }
+        if account.repos == nil { Task { await self.account.refresh() } }
     }
 
     private func createThread(repo: RepoChoice?, branch: String?, modelID: String?, text: String) {
@@ -559,7 +608,7 @@ final class LiveAppModel: AppModel {
             if case .failed(let code, _) = row.state { failure = code.rawValue }
             return PendingSend(clientMsgID: Self.messageID(row), text: text, isSteer: steer, failure: failure)
         }
-        let next = ThreadMapper.screen(ThreadInputs(
+        var next = ThreadMapper.screen(ThreadInputs(
             threadID: current.id.rawValue,
             thread: threads.first { $0.id == current.id },
             timeline: current.timeline,
@@ -571,6 +620,7 @@ final class LiveAppModel: AppModel {
             hasOlder: current.hasOlder,
             answeredApprovals: current.answered,
             expiredArtifacts: current.expiredArtifacts))
+        next.entries = withChanges(next.entries, current: current, turnOpen: next.turnOpen)
         if thread != next { thread = next }
         machine.update(
             threadID: current.id, thread: threads.first { $0.id == current.id },
@@ -667,54 +717,149 @@ final class LiveAppModel: AppModel {
             .compactMap { ThreadMapper.row($0, needsDecision: needsDecision.contains($0.id.rawValue), now: now) }
         let next = SidebarState(
             rows: rows, selectedID: open?.id.rawValue, accountName: email,
-            spendText: monthSpendMicros.map { "\(ThreadMapper.money($0)) this month" } ?? "",
+            spendText: account.monthSpendMicros.map { "\(Formats.money($0)) this month" } ?? "",
             budgetFraction: budgetFraction, connection: connection)
         if sidebar != next { sidebar = next }
 
+        let repos = account.repos
         let choices = (repos?.installations ?? []).flatMap { $0.repos }.map {
             RepoChoice(owner: $0.owner, name: $0.name, defaultBranch: $0.defaultBranch)
         }
         let form = NewThreadState(
-            repos: choices, models: models.map { ModelChoice(id: $0.id, name: $0.name) },
-            defaultModelID: me?.settings.defaultModel, recent: Array(rows.prefix(3)),
-            connection: connection, githubLinked: repos?.githubLogin != nil, isLoadingRepos: loadingRepos)
+            repos: choices, models: account.models.map { ModelChoice(id: $0.id, name: $0.name) },
+            defaultModelID: account.me?.settings.defaultModel, recent: Array(rows.prefix(3)),
+            connection: connection, githubLinked: repos?.githubLogin != nil, isLoadingRepos: account.loadingRepos)
         if newThread != form { newThread = form }
     }
 
     private var budgetFraction: Double? {
-        guard let budget = me?.settings.monthlyBudgetUSDMicros, budget > 0, let spent = monthSpendMicros else {
+        guard let budget = account.me?.settings.monthlyBudgetUSDMicros, budget > 0,
+              let spent = account.monthSpendMicros else {
             return nil
         }
         return min(1, Double(spent) / Double(budget))
     }
 
-    // MARK: Account
+    // MARK: Deleting the account
 
-    private func loadCachedAccount() {
-        guard let api = nano?.api else { return }
-        me = api.cachedMe()
-        models = api.cachedModels() ?? []
-        repos = api.cachedGitHubRepos()
-        monthSpendMicros = api.cachedUsage().map(Self.spend)
+    /// `DELETE /v1/me` with a token refreshed just before (once more on
+    /// 403 `recent_sign_in_required`), then signed out here. The devices
+    /// are gone with the account: no device call follows.
+    private func deleteAccount() async -> String? {
+        guard let nano, let signedIn else { return "Not signed in." }
+        deletingAccount = true
+        defer { deletingAccount = false }
+        do {
+            do {
+                try await nano.deleteAccount(signedIn)
+            } catch let error as APIError where error.code == .recentSignInRequired {
+                try await nano.deleteAccount(signedIn)
+            }
+        } catch let error as APIError where error.code == .accountDeleting {
+            // Already being deleted (another device): the same end.
+        } catch {
+            return Self.message(error)
+        }
+        _ = machine.leave()
+        tearDown()
+        fallToSignIn()
+        show("Your account is being deleted")
+        return nil
     }
 
-    private func refreshAccount() async {
-        guard let api = nano?.api, signedIn != nil else { return }
-        loadingRepos = repos == nil
-        rebuildLists()
-        if let value = try? await api.me() { me = value }
-        if let value = try? await api.models() { models = value }
-        rebuildLists()
-        if let value = try? await api.githubRepos() { repos = value }
-        loadingRepos = false
-        rebuildLists()
-        let month = Calendar.current.dateInterval(of: .month, for: Date())?.start
-        if let value = try? await api.usage(from: month, to: nil) { monthSpendMicros = Self.spend(value) }
-        rebuildLists()
+    // MARK: Files and changes
+
+    private func listWorkspace(_ threadID: String, path: String) async -> Result<WorkspaceListing, WorkspaceProblem> {
+        guard let api = nano?.api, let id = UUIDString(threadID) else { return .failure(.unavailable) }
+        do {
+            let answer = try await api.files(id, path: path.isEmpty ? nil : path)
+            switch answer {
+            case .directory(let listing):
+                let entries = listing.entries.map { entry in
+                    WorkspaceEntry(
+                        name: entry.name, kind: Self.entryKind(entry.kind),
+                        size: entry.kind == .directory ? nil : entry.bytes.map(Formats.bytes))
+                }
+                return .success(.directory(entries: entries, truncated: listing.truncated))
+            case .file(let file):
+                return .success(.file(path: file.path, size: Formats.bytes(file.bytes), text: file.text,
+                                      truncated: file.truncated))
+            }
+        } catch {
+            return .failure(workspaceProblem(error))
+        }
     }
 
-    private static func spend(_ report: UsageReport) -> Int64 {
-        report.total.modelCostUSDMicros + report.total.sandboxCostUSDMicros
+    private func readDiff(_ threadID: String) async -> Result<[RepoDiffState], WorkspaceProblem> {
+        guard let api = nano?.api, let id = UUIDString(threadID) else { return .failure(.unavailable) }
+        do {
+            let answer = try await api.diff(id)
+            let repos = await Task.detached(priority: .userInitiated) { answer.repos.map(DiffParser.repo) }.value
+            return .success(repos)
+        } catch {
+            return .failure(workspaceProblem(error))
+        }
+    }
+
+    private static func entryKind(_ kind: FileKind) -> WorkspaceEntryKind {
+        switch kind {
+        case .file: .file
+        case .directory: .directory
+        case .symlink: .symlink
+        default: .other
+        }
+    }
+
+    private func workspaceProblem(_ error: any Error) -> WorkspaceProblem {
+        guard let api = error as? APIError else { return .other("Something went wrong. Try again.") }
+        if api.isNetwork { return .offline }
+        switch api.code {
+        case .threadNotActive: return .asleep
+        case .pathNotFound: return .notFound
+        case .unavailable: return .unavailable
+        case .accountDeleting:
+            sessionEnded(.accountDeleting)
+            return .other("This account is being deleted.")
+        default: return .other(api.message.isEmpty ? api.code.rawValue : api.message)
+        }
+    }
+
+    /// The "Changes" card after `turnEndID` came on screen: read the diff
+    /// once for that turn end, only while the thread is awake. A failure
+    /// or an empty diff shows nothing.
+    private func loadChanges(after turnEndID: String) {
+        guard let current = open, current.changes.index(forKey: turnEndID) == nil,
+              threads.first(where: { $0.id == current.id })?.state == .active else { return }
+        open?.changes[turnEndID] = .some(nil)
+        let threadID = current.id
+        Task {
+            let result = await self.readDiff(threadID.rawValue)
+            guard self.open?.id == threadID else { return }
+            if case .success(let repos) = result {
+                let files = DiffParser.changedFiles(repos)
+                self.open?.changes[turnEndID] = files.isEmpty ? .some(nil) : .some(files)
+            }
+            self.redrawThread()
+        }
+    }
+
+    /// The "Changes" card goes after the latest turn end: as a marker that
+    /// asks for the diff while the thread is awake and it was never read,
+    /// with its files once read.
+    private func withChanges(_ entries: [TimelineEntry], current: OpenThread, turnOpen: Bool) -> [TimelineEntry] {
+        guard let index = entries.lastIndex(where: { if case .turnEnd = $0 { true } else { false } }),
+              case .turnEnd(let end) = entries[index] else { return entries }
+        let card: ChangesState
+        if let read = current.changes[end.id] {
+            guard let files = read else { return entries }
+            card = ChangesState(id: end.id, files: files)
+        } else {
+            guard !turnOpen, threads.first(where: { $0.id == current.id })?.state == .active else { return entries }
+            card = ChangesState(id: end.id, files: nil)
+        }
+        var result = entries
+        result.insert(.changes(card), at: index + 1)
+        return result
     }
 
     private static func desktop(_ info: DesktopInfo) -> DesktopState {

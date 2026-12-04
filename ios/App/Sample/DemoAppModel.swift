@@ -7,7 +7,8 @@ import Observation
 /// Launch arguments pick a starting scene (for screenshots and reviews):
 /// `-demoScene signin | notallowed | new | run | decision | done | machine |
 /// machine-control | artifact-video | artifact-image | artifact-text |
-/// artifact-diff | artifact-pdf | artifact-file | <thread id>`.
+/// artifact-diff | artifact-pdf | artifact-file | settings | github | secrets |
+/// delete-account | files | diff | <thread id>`.
 @Observable
 final class DemoAppModel: AppModel {
     var session: SessionState
@@ -36,7 +37,7 @@ final class DemoAppModel: AppModel {
                                spendText: "$18.40 this month", budgetFraction: 0.46, connection: .live)
         newThread = NewThreadState(repos: SampleData.repos, models: SampleData.models, defaultModelID: "opus",
                                    recent: [], connection: .live, githubLinked: true, isLoadingRepos: false)
-        settings = SettingsState(email: SampleData.account, server: SampleData.server, version: Self.version)
+        settings = SampleSettings.state(email: SampleData.account, server: SampleData.server, version: Self.version)
 
         for t in SampleData.threads() {
             store[t.id] = t
@@ -57,7 +58,7 @@ final class DemoAppModel: AppModel {
         case "done":
             startDemo(text: "Retry the Safari checkout flake", repo: SampleData.repos[0], jumpTo: .sent)
             if let id = sidebar.selectedID { scripts[id]?.finishInstantly() }
-        case "machine": select("node22")
+        case "machine", "files", "diff": select("node22")
         case "machine-control":
             select("node22")
             demoStartsInControl = true
@@ -158,6 +159,21 @@ final class DemoAppModel: AppModel {
             markRead: { [weak self] in
                 guard let self, let id = self.thread?.id, self.rows[id]?.unread == true else { return }
                 self.updateRow(id) { $0.unread = false }
+            },
+            loadChanges: { [weak self] turnEndID in
+                guard let self, let id = self.thread?.id else { return }
+                Task {
+                    try? await Task.sleep(for: .milliseconds(900))
+                    let files = DiffParser.changedFiles(SampleSettings.diff)
+                    self.mutate(id) { t in
+                        t.entries = t.entries.map { entry in
+                            if case .changes(let c) = entry, c.id == turnEndID {
+                                return .changes(ChangesState(id: c.id, files: files))
+                            }
+                            return entry
+                        }
+                    }
+                }
             }
         )
     }

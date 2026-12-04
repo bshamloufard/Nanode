@@ -256,6 +256,11 @@ enum SampleData {
                 .artifact(ArtifactState(id: "art-old", kind: .video, title: "First attempt (before the fix)", detail: "1:10 · 5.4 MB", expired: true, link: nil)),
                 .agentText(AgentTextState(id: "a1", text: "Logins are limited to **5 a minute** per IP and per account; the sixth gets `429` with `Retry-After`. The video shows the lockout and the recovery after a minute.", streaming: false)),
                 .turnEnd(TurnEndState(id: "e1", outcome: .completed, detail: "3m 12s · $0.41")),
+                .changes(ChangesState(id: "e1", files: [
+                    FileChangeState(path: "src/auth/limiter.ts", added: 38, removed: 0),
+                    FileChangeState(path: "src/auth/routes.ts", added: 4, removed: 1),
+                    FileChangeState(path: "test/auth/limiter.test.ts", added: 52, removed: 0),
+                ])),
             ],
             status: StatusPillState(tone: .idle, pulsing: false, text: "Asleep", since: nil, action: nil),
             pendingApproval: nil,

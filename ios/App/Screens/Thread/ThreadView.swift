@@ -5,6 +5,7 @@ import SwiftUI
 struct ThreadView: View {
     let state: ThreadScreenState
     let actions: ThreadActions
+    let workspace: WorkspaceActions
     let openSidebar: () -> Void
     let openMachine: () -> Void
     @Binding var sheetUp: Bool
@@ -12,6 +13,7 @@ struct ThreadView: View {
     @State private var presentedApprovalID: String?
     @State private var pendingLink: URL?
     @State private var focusComposer = false
+    @State private var workspaceMode: WorkspaceMode?
     @Environment(\.openURL) private var systemOpenURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -38,7 +40,9 @@ struct ThreadView: View {
                     openArtifact: { artifact in
                         if let link = artifact.link { pendingLink = link } else { actions.openArtifact(artifact.id) }
                     },
-                    loadOlder: actions.loadOlder
+                    loadOlder: actions.loadOlder,
+                    loadChanges: actions.loadChanges,
+                    openChanges: { workspaceMode = .changes }
                 )
             )
             .environment(\.openURL, OpenURLAction { url in
@@ -63,11 +67,20 @@ struct ThreadView: View {
         .animation(.easeInOut(duration: 0.4), value: state.machine.status == .agentDriving)
         // An approval that was already waiting does not spring up when the
         // thread opens; the pill's Review and the card open it.
-        .onAppear { actions.markRead() }
+        .onAppear {
+            actions.markRead()
+            if let mode = DemoLaunch.takeWorkspaceMode() { workspaceMode = mode }
+        }
         .onChange(of: state.entries.count) { _, _ in actions.markRead() }
         .onChange(of: state.pendingApproval?.id) { old, new in
             // A decision that arrives while the thread is open springs up.
             if let new, new != old { present(new) }
+        }
+        .sheet(item: $workspaceMode) { mode in
+            WorkspaceSheet(
+                threadID: state.id, mode: mode,
+                asleep: state.machine.status == .asleep || state.machine.status == .failed,
+                actions: workspace)
         }
         .confirmationDialog(
             "Open this link outside Nanode?",
@@ -116,6 +129,7 @@ struct ThreadView: View {
             .frame(maxWidth: .infinity)
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isHeader)
+            WorkspaceButton(open: { workspaceMode = $0 })
             MachineButton(machine: state.machine, action: openMachine)
         }
         .padding(.horizontal, 16)
@@ -198,6 +212,25 @@ struct ThreadView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         .ignoresSafeArea(edges: .bottom)
+    }
+}
+
+/// The header's workspace button: the files and the changes.
+private struct WorkspaceButton: View {
+    let open: (WorkspaceMode) -> Void
+
+    var body: some View {
+        Menu {
+            Button("Files", systemImage: "folder") { open(.files) }
+            Button("Changes", systemImage: "plusminus") { open(.changes) }
+        } label: {
+            Image(systemName: "folder")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Palette.text)
+                .frame(width: 44, height: 44)
+                .glassEffect(.regular.interactive(), in: .circle)
+        }
+        .accessibilityLabel("Workspace")
     }
 }
 

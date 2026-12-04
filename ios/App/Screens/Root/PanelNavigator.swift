@@ -20,7 +20,8 @@ struct PanelNavigator: View {
     @State private var machine: CGFloat = 0
     @State private var drag: DragSession?
     @State private var decisionSheetUp = false
-    @State private var showSettings = false
+    /// The settings sheet, and the page it opens on.
+    @State private var settingsSheet: SettingsPresentation?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private struct DragSession {
@@ -56,7 +57,7 @@ struct PanelNavigator: View {
                     delete: model.appActions.delete,
                     openSettings: {
                         model.appActions.openSettings()
-                        showSettings = true
+                        settingsSheet = SettingsPresentation(startPage: nil)
                     }
                 )
                 .frame(width: sidebarWidth)
@@ -106,12 +107,15 @@ struct PanelNavigator: View {
         .task {
             // The demo's machine scenes open the panel at launch.
             if DemoLaunch.opensMachine { settle(machine: 1) }
+            if DemoLaunch.settings.open {
+                settingsSheet = SettingsPresentation(startPage: DemoLaunch.settings.page)
+            }
         }
-        .sheet(isPresented: $showSettings) {
-            SettingsSheet(state: model.settings, signOut: {
-                showSettings = false
+        .sheet(item: $settingsSheet) { presentation in
+            SettingsSheet(state: model.settings, actions: model.settingsActions, signOut: {
+                settingsSheet = nil
                 model.appActions.signOut()
-            })
+            }, startPage: presentation.startPage)
         }
     }
 
@@ -134,7 +138,11 @@ struct PanelNavigator: View {
                     model.threadActions.openMachine()
                     settle(machine: 1)
                 },
-                decisionSheetUp: $decisionSheetUp
+                decisionSheetUp: $decisionSheetUp,
+                openGitHub: {
+                    model.appActions.openSettings()
+                    settingsSheet = SettingsPresentation(startPage: .github)
+                }
             )
             // Displaced, the main panel takes no taps (a tap meant for the
             // sliding sidebar must not land on a composer) and its fields
@@ -237,6 +245,11 @@ struct PanelNavigator: View {
     }
 }
 
+struct SettingsPresentation: Identifiable {
+    var startPage: SettingsPage?
+    let id = UUID()
+}
+
 /// The main panel's content: the glow, then a thread or the new-thread screen.
 /// Reads `model.thread` itself so streaming does not re-render the navigator.
 private struct MainPanel: View {
@@ -244,6 +257,7 @@ private struct MainPanel: View {
     let openSidebar: () -> Void
     let openMachine: () -> Void
     @Binding var decisionSheetUp: Bool
+    let openGitHub: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -253,6 +267,7 @@ private struct MainPanel: View {
                 ThreadView(
                     state: thread,
                     actions: model.threadActions,
+                    workspace: model.workspaceActions,
                     openSidebar: openSidebar,
                     openMachine: openMachine,
                     sheetUp: $decisionSheetUp
@@ -270,7 +285,8 @@ private struct MainPanel: View {
                     state: model.newThread,
                     openSidebar: openSidebar,
                     selectThread: model.appActions.selectThread,
-                    create: model.appActions.createThread
+                    create: model.appActions.createThread,
+                    linkGitHub: openGitHub
                 )
                 .transition(
                     .asymmetric(

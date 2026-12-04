@@ -18,10 +18,13 @@ struct ThreadActions {
     var openMachine: @MainActor () -> Void
     /// The thread is on screen: mark everything shown as read.
     var markRead: @MainActor () -> Void
+    /// The "Changes" card after `turnEndID` came on screen: read the diff
+    /// (at most once per turn end, never for a sleeping thread).
+    var loadChanges: @MainActor (_ turnEndID: String) -> Void
 
     static let none = ThreadActions(
         send: { _, _ in }, abort: {}, decide: { _, _ in }, openArtifact: { _ in },
-        loadOlder: {}, openMachine: {}, markRead: {}
+        loadOlder: {}, openMachine: {}, markRead: {}, loadChanges: { _ in }
     )
 }
 

@@ -58,6 +58,11 @@ targets:
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UIUserInterfaceStyle: Dark
         UIStatusBarStyle: UIStatusBarStyleLightContent
+        # GitHub linking's callback, `nanode://github-link` (handoff section 6).
+        # The control plane's NANODE_APP_LINK_URL is set to that address.
+        CFBundleURLTypes:
+          - CFBundleURLName: dev.nanode.app.github-link
+            CFBundleURLSchemes: [nanode]
         # The local stack (scripts/dev-up.sh) serves plain HTTP on 127.0.0.1.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true

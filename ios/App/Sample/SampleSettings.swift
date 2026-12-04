@@ -1,0 +1,176 @@
+import Foundation
+import NanodeProto
+
+/// The demo's settings, GitHub, secrets and workspace: sample values
+/// changed in memory, no network.
+enum SampleSettings {
+    static func state(email: String, server: String, version: String) -> SettingsState {
+        var state = SettingsState(email: email, server: server, version: version)
+        state.values = SettingsValues(
+            idleToWarmSecs: 600, warmToColdSecs: 259_200, maxActiveThreads: 3, maxActiveThreadsLimit: 5,
+            maxTurnSecs: 7_200, threadBudgetMicros: 5_000_000, monthlyBudgetMicros: 40_000_000, defaultModelID: "opus",
+            notifyTurnDone: true, notifyNeedsInput: true, notifyArtifact: false, deletesSignIn: false)
+        state.models = SampleData.models
+        state.notifications = .allowed
+        state.usage = UsageState(
+            period: "December 2026",
+            total: UsageFigures(cost: "$18.40", modelCost: "$15.92", machineCost: "$2.48", tokens: "4.1M tokens",
+                                machineTime: "6h 12m", stored: "2.3 GB"),
+            threads: [
+                ThreadUsageRow(id: "stripe", title: "Stripe webhook retries", figures: UsageFigures(
+                    cost: "$7.10", modelCost: "$6.20", machineCost: "$0.90", tokens: "1.6M tokens", machineTime: "2h 4m", stored: "640 MB")),
+                ThreadUsageRow(id: "node22", title: "Upgrade to Node 22", figures: UsageFigures(
+                    cost: "$5.32", modelCost: "$4.70", machineCost: "$0.62", tokens: "1.2M tokens", machineTime: "1h 40m", stored: "820 MB")),
+                ThreadUsageRow(id: "ratelimit", title: "Rate-limit the login route", figures: UsageFigures(
+                    cost: "$2.86", modelCost: "$2.40", machineCost: "$0.46", tokens: "610K tokens", machineTime: "58m", stored: "410 MB")),
+            ])
+        state.github = GitHubState(login: "maya-chen", installations: installations, known: true)
+        state.secrets = SecretsState(secrets: [
+            SecretRowState(name: "OPENAI_API_KEY", updated: "Updated 3 days ago"),
+            SecretRowState(name: "SENTRY_DSN", updated: "Updated 2 weeks ago"),
+            SecretRowState(name: "STRIPE_TEST_KEY", updated: "Updated just now"),
+        ], loaded: true)
+        return state
+    }
+
+    static let installations: [GitHubInstallationState] = [
+        GitHubInstallationState(id: "1", account: "northwind", repos: SampleData.repos.filter { $0.owner == "northwind" }),
+        GitHubInstallationState(id: "2", account: "maya-chen", repos: [
+            RepoChoice(owner: "maya-chen", name: "dotfiles", defaultBranch: "main"),
+        ]),
+    ]
+
+    // MARK: Workspace
+
+    static func listing(_ path: String) -> WorkspaceListing? {
+        switch path {
+        case "":
+            return .directory(entries: [
+                WorkspaceEntry(name: "checkout-web", kind: .directory),
+            ], truncated: false)
+        case "checkout-web":
+            return .directory(entries: [
+                WorkspaceEntry(name: ".github", kind: .directory),
+                WorkspaceEntry(name: "e2e", kind: .directory),
+                WorkspaceEntry(name: "node_modules", kind: .symlink),
+                WorkspaceEntry(name: "package.json", kind: .file, size: "2 KB"),
+                WorkspaceEntry(name: "README.md", kind: .file, size: "4 KB"),
+                WorkspaceEntry(name: "src", kind: .directory),
+                WorkspaceEntry(name: "logo.png", kind: .file, size: "18 KB"),
+            ], truncated: false)
+        case "checkout-web/src", "checkout-web/e2e", "checkout-web/.github":
+            return .directory(entries: [
+                WorkspaceEntry(name: "cart", kind: .directory),
+                WorkspaceEntry(name: "index.ts", kind: .file, size: "1 KB"),
+            ], truncated: false)
+        case "checkout-web/logo.png":
+            return .file(path: path, size: "18 KB", text: nil, truncated: false)
+        case let p where p.hasSuffix(".md") || p.hasSuffix(".ts") || p.hasSuffix(".json"):
+            return .file(path: path, size: "4 KB", text: SampleArtifacts.loadTest, truncated: false)
+        default:
+            return nil
+        }
+    }
+
+    static var diff: [RepoDiffState] {
+        [DiffParser.repo(.init(path: "checkout-web", base: "8f3a2c1d9e0b", diff: SampleArtifacts.diff))]
+    }
+}
+
+extension DemoAppModel {
+    var settingsActions: SettingsActions {
+        SettingsActions(
+            change: { [weak self] change in self?.demoChange(change) },
+            refreshUsage: {},
+            requestNotifications: { [weak self] in self?.settings.notifications = .allowed },
+            refreshNotifications: {},
+            github: GitHubActions(
+                refresh: {},
+                link: { [weak self] _ in self?.demoLink() },
+                submitCode: { _ in },
+                cancelLink: { [weak self] in self?.settings.github.linking = GitHubLinkingState() },
+                unlink: { [weak self] in
+                    self?.settings.github = GitHubState(known: true)
+                    self?.newThread.githubLinked = false
+                    self?.newThread.repos = []
+                    self?.toast = ToastState(text: "GitHub is unlinked")
+                }
+            ),
+            secrets: SecretsActions(
+                load: {},
+                save: { [weak self] name, _ in
+                    try? await Task.sleep(for: .milliseconds(500))
+                    if let problem = AccountController.nameProblem(name) { return problem }
+                    guard let self else { return nil }
+                    self.settings.secrets.secrets.removeAll { $0.name == name }
+                    self.settings.secrets.secrets.append(SecretRowState(name: name, updated: "Updated just now"))
+                    self.settings.secrets.secrets.sort { $0.name < $1.name }
+                    return nil
+                },
+                delete: { [weak self] name in self?.settings.secrets.secrets.removeAll { $0.name == name } }
+            ),
+            deleteAccount: { [weak self] in
+                try? await Task.sleep(for: .seconds(1))
+                guard let self else { return nil }
+                self.session = .signedOut(SignInState(server: .empty, lastEmail: self.settings.email))
+                self.toast = ToastState(text: "Your account is being deleted")
+                return nil
+            }
+        )
+    }
+
+    var workspaceActions: WorkspaceActions {
+        WorkspaceActions(
+            list: { _, path in
+                try? await Task.sleep(for: .milliseconds(350))
+                if let listing = SampleSettings.listing(path) { return .success(listing) }
+                return .failure(.notFound)
+            },
+            diff: { _ in
+                try? await Task.sleep(for: .seconds(1.2))
+                return .success(SampleSettings.diff)
+            }
+        )
+    }
+
+    private func demoChange(_ change: SettingChange) {
+        guard var values = settings.values else { return }
+        let limits = (values.maxActiveThreadsLimit)
+        let field = change.field
+        func out(_ inRange: Bool) -> Bool {
+            if inRange { settings.errors[field] = nil; return false }
+            settings.errors[field] = SettingRanges.text(field, limit: limits)
+            return true
+        }
+        switch change {
+        case .idleToWarm(let v): if out(SettingRanges.idleToWarm.contains(v)) { return }; values.idleToWarmSecs = v
+        case .warmToCold(let v): if out(SettingRanges.warmToCold.contains(v)) { return }; values.warmToColdSecs = v
+        case .maxTurn(let v): if out(SettingRanges.maxTurn.contains(v)) { return }; values.maxTurnSecs = v
+        case .maxActiveThreads(let v): if out((1...limits).contains(v)) { return }; values.maxActiveThreads = v
+        case .threadBudget(let v): values.threadBudgetMicros = v
+        case .monthlyBudget(let v):
+            values.monthlyBudgetMicros = v
+            sidebar.budgetFraction = v > 0 ? min(1, 18.40 / (Double(v) / 1_000_000)) : nil
+        case .defaultModel(let id):
+            values.defaultModelID = id
+            newThread.defaultModelID = id
+        case .notifyTurnDone(let v): values.notifyTurnDone = v
+        case .notifyNeedsInput(let v): values.notifyNeedsInput = v
+        case .notifyArtifact(let v): values.notifyArtifact = v
+        }
+        settings.values = values
+    }
+
+    private func demoLink() {
+        settings.github.linking = GitHubLinkingState(phase: .starting)
+        Task {
+            try? await Task.sleep(for: .milliseconds(700))
+            settings.github.linking = GitHubLinkingState(phase: .sending)
+            try? await Task.sleep(for: .milliseconds(700))
+            settings.github = GitHubState(login: "maya-chen", installations: SampleSettings.installations, known: true)
+            newThread.githubLinked = true
+            newThread.repos = SampleData.repos
+            toast = ToastState(text: "GitHub is linked")
+        }
+    }
+}
