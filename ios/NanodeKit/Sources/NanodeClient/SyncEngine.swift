@@ -112,6 +112,10 @@ public actor SyncEngine {
     private var subscribeFailures: [UUIDString: Int] = [:]
     private var resubscribeTimers: [UUIDString: Task<Void, Never>] = [:]
     private var listTask: Task<Void, Never>?
+    /// Thread-list reads started so far, and the number of the one out.
+    private var listSerial = 0
+    private var listTaskSerial = 0
+    private var removedDuringList: Set<UUIDString> = []
     /// A 4403 was answered by a working `GET /v1/me`: reconnect once.
     private var forbiddenRetried = false
     private var readOut: [UUIDString: Int64] = [:]
@@ -159,6 +163,7 @@ public actor SyncEngine {
     public func start() {
         guard !started, ended == nil else { return }
         started = true
+        forbiddenRetried = false
         do {
             for row in try store.threads() {
                 if let thread = row.thread, thread.state != .deleting { threads[row.id] = thread }
@@ -215,6 +220,10 @@ public actor SyncEngine {
         if isForeground {
             foreground = true
             replacedHold = false
+            // Coming to the foreground connects at once, counting from zero,
+            // even if a reconnect was backing off.
+            if case .waiting = state { stopLoop(code: CloseCode.normal) }
+            forbiddenRetried = false
             connectIfWanted()
         } else {
             guard foreground else { return }
@@ -310,12 +319,13 @@ public actor SyncEngine {
                 // Whoever ended it, release it (its URLSession and delegate).
                 connection.close(code: CloseCode.normal)
                 code = closed
-                if reachedReady {
+                // Only a socket that reached `ready` and then stayed up starts
+                // the counts again: one closed right after every `ready`
+                // (any code, 4401 and 4403 included) keeps backing off.
+                if reachedReady && lasted >= options.silenceLimit {
                     failures = 0
+                    unauthorized = 0
                     forbiddenRetried = false
-                    // A token refused right after `ready` still counts
-                    // toward the three, so 4401 cannot loop without a wait.
-                    if code != CloseCode.unauthorized || lasted >= options.silenceLimit { unauthorized = 0 }
                 }
             } catch AuthError.notSignedIn {
                 endSession(.signInAgain)
@@ -403,10 +413,11 @@ public actor SyncEngine {
                     message: "The control plane refused the socket request (\(code)).")))
     }
 
-    /// 4403: ask `GET /v1/me` to tell which, then end the session. When it
-    /// gets no answer it asks again (three tries, with backoff), then ends
-    /// the session as signed out (the cache is wiped: the account may be
-    /// going). Returns true when `/v1/me` answered 200, which contradicts the
+    /// 4403: ask `GET /v1/me` to tell which, then end the session: 403
+    /// `not_allowed` and 409 `account_deleting` decide; no answer, 429 or 5xx
+    /// asks again (three tries, with backoff); anything else, or no decision
+    /// in three, ends it as signed out (the cache is wiped: the account may
+    /// be going). Returns true when `/v1/me` answered 200, which contradicts the
     /// 4403: the caller reconnects once.
     private func forbidden() async -> Bool {
         var reason = SessionEndReason.signedOut
@@ -414,16 +425,23 @@ public actor SyncEngine {
             do {
                 _ = try await api.me()
                 return true
-            } catch let error as APIError where error.status == 0 || error.status >= 500 {
-                if error.code == .clientSignedOut {
-                    reason = .signInAgain
+            } catch let error as APIError {
+                if error.code == .notAllowed {
+                    reason = .notAllowed
                     break
                 }
-                guard attempt < 2 else { break }
-                do { try await clock.sleep(for: backoff(attempt)) } catch { return false }
-            } catch let error as APIError {
-                reason = error.code == .accountDeleting ? .accountDeleting : .notAllowed
-                break
+                if error.code == .accountDeleting {
+                    reason = .accountDeleting
+                    break
+                }
+                // No answer, 429 or 5xx: ask again (within the bound).
+                // Anything else cannot tell: signed out (which wipes).
+                let retryable =
+                    (error.status == 0 && error.code != .clientSignedOut) || error.status == 429
+                    || error.status >= 500
+                guard retryable, attempt < 2 else { break }
+                let wait = Swift.min(error.retryAfter ?? backoff(attempt), APIClient.maxRetryAfter)
+                do { try await clock.sleep(for: wait) } catch { return false }
             } catch {
                 break
             }
@@ -478,7 +496,8 @@ public actor SyncEngine {
                     // Frames keep being read while the list loads, so a slow
                     // read cannot starve the silence watchdog.
                     sendOp(.presence(Presence(state: .foreground, threadID: visibleThread)))
-                    Task { await self.opening(id) }
+                    let floor = listSerial
+                    Task { await self.opening(id, listNewerThan: floor) }
                     continue
                 }
                 await handle(message, raw: text, connection: id)
@@ -574,8 +593,8 @@ public actor SyncEngine {
 
     /// After `ready` (and its `presence`): `GET /v1/threads`, then one
     /// `subscribe` per open thread, then the outbox.
-    private func opening(_ id: Int) async {
-        await refreshThreadList()
+    private func opening(_ id: Int, listNewerThan floor: Int) async {
+        await refreshThreadList(newerThan: floor)
         guard id == connID, conn != nil else { return }
         live = true
         setState(.connected)
@@ -868,7 +887,9 @@ public actor SyncEngine {
         if let tid = UUIDString(ref), logs[tid] != nil {
             if error.code == .threadNotFound || error.code == .threadDeleting {
                 removeThread(tid)
-            } else if error.code == .rateLimited {
+            } else if !apiError.isPermanent {
+                // `rate_limited`, `unavailable`, `internal`, an unknown code:
+                // the subscription is not open; ask again after a wait.
                 resubscribe(tid, atLeast: .seconds(1))
             } else {
                 emit(.failure(context: "subscribe", apiError))
@@ -905,20 +926,30 @@ public actor SyncEngine {
     /// rows stay: only `thread_not_found`, the deleted patch or `deleting`
     /// removes those). One read at a time: a caller during a read waits for
     /// it.
-    private func refreshThreadList() async {
-        if let running = listTask {
+    /// With `newerThan`, a read that started at or before that read number
+    /// does not do (the opening after `ready` needs one that started after
+    /// it): wait for it, then read again.
+    private func refreshThreadList(newerThan floor: Int? = nil) async {
+        while let running = listTask {
+            let serial = listTaskSerial
             await running.value
-            return
+            if floor.map({ serial > $0 }) ?? true { return }
         }
-        let task = Task { await self.readThreadList() }
+        listSerial += 1
+        let serial = listSerial
+        let task = Task {
+            await self.readThreadList()
+            if self.listTaskSerial == serial { self.listTask = nil }
+        }
         listTask = task
+        listTaskSerial = serial
         await task.value
-        listTask = nil
     }
 
     private func readThreadList() async {
         listInFlight = true
         addedDuringList = []
+        removedDuringList = []
         defer { listInFlight = false }
         let list: [(thread: NanodeThread, raw: Data)]
         do {
@@ -929,8 +960,11 @@ public actor SyncEngine {
         } catch {
             return
         }
-        let listed = Set(list.map(\.thread.id))
-        for (thread, raw) in list { applyServerThread(thread, raw: raw) }
+        // A thread removed while the read was out (a deleted patch) stays
+        // removed: the list is older than that.
+        let fresh = list.filter { !removedDuringList.contains($0.thread.id) }
+        let listed = Set(fresh.map(\.thread.id))
+        for (thread, raw) in fresh { applyServerThread(thread, raw: raw) }
         for tid in Array(threads.keys) where !listed.contains(tid) && !addedDuringList.contains(tid) {
             removeThread(tid, emitList: false, keepOutbox: true)
         }
@@ -943,6 +977,7 @@ public actor SyncEngine {
     }
 
     private func removeThread(_ tid: UUIDString, emitList: Bool = true, keepOutbox: Bool = false) {
+        if listInFlight { removedDuringList.insert(tid) }
         let known = threads.removeValue(forKey: tid) != nil
         let wasOpen = logs.removeValue(forKey: tid) != nil
         openOrder.removeAll { $0 == tid }

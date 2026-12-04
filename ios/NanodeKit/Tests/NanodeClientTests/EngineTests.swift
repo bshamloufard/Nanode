@@ -429,7 +429,10 @@ struct Harness {
         let (engine, updates) = h.engine()
         await engine.start()
         try await eventually("refused") { await engine.connectionState == .refused(closeCode: 4400) }
-        #expect(updates.all.contains { if case .failure("socket", _) = $0 { true } else { false } })
+        // The update is delivered on its stream a moment after the state is set.
+        try await eventually("reported") {
+            updates.all.contains { if case .failure("socket", _) = $0 { true } else { false } }
+        }
         h.clock.advance(by: .seconds(60))
         await settle()
         #expect(h.server.transport.connections.count == 1)

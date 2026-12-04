@@ -23,6 +23,16 @@ extension Harness {
         }
     }
 
+    /// Wait until the engine backs off for attempt `n`, then move the clock
+    /// past the wait.
+    func passWait(_ engine: SyncEngine, attempt n: Int) async throws {
+        try await eventually("wait \(n)") {
+            if case .waiting(let attempt, _) = await engine.connectionState { return attempt == n }
+            return false
+        }
+        clock.advance(by: .seconds(16))
+    }
+
     func sentIDs(_ connection: FakeConnection) -> [String] {
         connection.sentMessages.compactMap { m -> String? in
             if case .send(let s) = m { return s.clientMsgID }
@@ -314,8 +324,9 @@ extension Harness {
 
     // MARK: 10
 
-    /// Finding 10: a connection that reached `ready` resets the backoff, also
-    /// when the silence watchdog ended it.
+    /// Finding 10 (with N5's rule): a connection that reached `ready` and
+    /// stayed up for the silence limit resets the backoff, also when the
+    /// silence watchdog is what ended it.
     @Test func theWatchdogStillResetsTheBackoff() async throws {
         let h = try await Harness()
         h.server.update {
@@ -324,7 +335,7 @@ extension Harness {
         }
         let (engine, _) = h.engine()
         await engine.start()
-        for _ in 0..<3 { try await h.reconnect(engine) }
+        for n in 1...3 { try await h.passWait(engine, attempt: n) }
         h.server.update { $0.socketsRefused = false }
         try await h.reconnect(engine)
         try await h.waitLive(engine)
@@ -390,5 +401,162 @@ extension Harness {
         #expect(updates.ended == .signInAgain)
         #expect(h.server.transport.connections.count == 3)
         #expect(h.server.refreshCount == 2)
+    }
+
+    // MARK: - Second round
+
+    /// N1: a subscribe refused for now (`unavailable`) is asked again after
+    /// a wait, and the thread goes live.
+    @Test func aSubscribeRefusedForNowIsAskedAgain() async throws {
+        let h = try await Harness()
+        let tid = h.server.addThread(events: 2)
+        try h.storeFirst(2, of: tid)
+        h.server.update { $0.subscribeErrorOnce[tid] = "unavailable" }
+        let (engine, _) = h.engine()
+        await engine.open(tid)
+        await engine.start()
+        try await h.waitLive(engine)
+        try await eventually("refused") { h.server.subscribes(tid).count == 1 }
+        await settle(100)
+        #expect(h.server.subscribes(tid).count == 1)
+        await h.tick(1)
+        try await eventually("live") { await engine.snapshot(threadID: tid)?.phase == .live }
+        #expect(h.server.subscribes(tid) == [2, 2])
+        await engine.stop()
+    }
+
+    /// N2: the opening after `ready` does not make do with a list read that
+    /// was already out before the socket: a thread created meanwhile shows.
+    @Test func theOpeningReadsTheListAfterReady() async throws {
+        let h = try await Harness()
+        let (engine, _) = h.engine()
+        await engine.start()
+        try await h.waitLive(engine)
+        h.server.update { $0.holdLists = true }
+        let early = Task { await engine.refreshThreads() }
+        try await eventually("early read out") { h.server.listGate.waiting == 1 }
+        h.server.dropSockets()
+        let created = h.server.addThread(title: "while down", events: 1)
+        try await h.reconnect(engine)
+        try await eventually("second socket") { h.server.transport.connections.count == 2 }
+        await settle(100)
+        h.server.update { $0.holdLists = false }
+        h.server.releaseLists()
+        await early.value
+        try await h.waitLive(engine)
+        try await eventually("listed") { await engine.currentThreads().contains { $0.id == created } }
+        await engine.stop()
+    }
+
+    /// N3: a thread deleted (patch) while a list read is out stays deleted.
+    @Test func aDeletedPatchDuringAListReadStaysDeleted() async throws {
+        let h = try await Harness()
+        let tid = h.server.addThread(events: 1)
+        let (engine, _) = h.engine()
+        await engine.start()
+        try await h.waitLive(engine)
+        h.server.update { $0.holdLists = true }
+        let read = Task { await engine.refreshThreads() }
+        try await eventually("read out") { h.server.listGate.waiting == 1 }
+        h.server.current?.push(.threadPatch(.deleted(threadID: tid, rev: 99)))
+        try await eventually("removed") { await engine.currentThreads().isEmpty }
+        h.server.releaseLists()
+        await read.value
+        #expect(await engine.currentThreads().isEmpty)
+        #expect(try h.store.thread(tid) == nil)
+        await engine.stop()
+    }
+
+    /// N4: after a 4403, `/v1/me` answering 429 is asked again within the
+    /// bound, then the session ends as signed out (the cache is wiped).
+    @Test func a4403With429FromMeEndsAsSignedOut() async throws {
+        let h = try await Harness()
+        h.server.update {
+            $0.closeOnConnect = [4403]
+            $0.meError = (429, "rate_limited")
+        }
+        let (engine, updates) = h.engine()
+        await engine.start()
+        try await eventually("asked") { h.requests("/v1/me") >= 1 }
+        await h.tick(12, by: .seconds(2))
+        try await eventually("ended") { updates.ended != nil }
+        #expect(updates.ended == .signedOut)
+        // Three tries, each with the client's own three attempts on 429.
+        #expect(h.requests("/v1/me") == 9)
+    }
+
+    /// N4: an answer that cannot tell (404 here) ends the session as signed
+    /// out, not as "not allowed".
+    @Test func a4403WithAnUnclearAnswerEndsAsSignedOut() async throws {
+        let h = try await Harness()
+        h.server.update {
+            $0.closeOnConnect = [4403]
+            $0.meError = (404, "not_found")
+        }
+        let (engine, updates) = h.engine()
+        await engine.start()
+        try await eventually("ended") { updates.ended != nil }
+        #expect(updates.ended == .signedOut)
+        #expect(h.requests("/v1/me") == 1)
+    }
+
+    /// N5: a server that closes right after every `ready` gets fewer and
+    /// fewer reconnects, doubling to the cap.
+    @Test func aCloseRightAfterEveryReadyBacksOff() async throws {
+        let h = try await Harness()
+        h.server.update { $0.closeAfterReady = Array(repeating: 1011, count: 50) }
+        let (engine, updates) = h.engine()
+        await engine.start()
+        try await eventually("waiting") {
+            if case .waiting = await engine.connectionState { return true }
+            return false
+        }
+        await settle(100)
+        #expect(h.server.transport.connections.count == 1)
+        for n in 1...7 { try await h.passWait(engine, attempt: n) }
+        try await eventually("eighth wait") {
+            if case .waiting(let attempt, _) = await engine.connectionState { return attempt == 8 }
+            return false
+        }
+        #expect(h.server.transport.connections.count == 8)
+        let waits = updates.states.compactMap { s -> (Int, Duration)? in
+            if case .waiting(let a, let d) = s { return (a, d) }
+            return nil
+        }
+        #expect(waits.map(\.0) == Array(1...8))
+        #expect(waits.last!.1 >= .milliseconds(7500))
+        await engine.stop()
+    }
+
+    /// N5: a 4403 after every `ready` with `/v1/me` answering 200 reconnects
+    /// once, then ends as not allowed.
+    @Test func a4403AfterEveryReadyEndsAsNotAllowed() async throws {
+        let h = try await Harness()
+        h.server.update { $0.closeAfterReady = Array(repeating: 4403, count: 10) }
+        let (engine, updates) = h.engine()
+        await engine.start()
+        try await eventually("asked") { h.requests("/v1/me") == 1 }
+        try await h.reconnect(engine)
+        try await eventually("ended") { updates.ended != nil }
+        #expect(updates.ended == .notAllowed)
+        #expect(h.server.transport.connections.count == 2)
+    }
+
+    /// N5: coming to the foreground connects at once, counting from zero,
+    /// even while a reconnect is backing off.
+    @Test func theForegroundConnectsAtOnce() async throws {
+        let h = try await Harness()
+        h.server.update { $0.socketsRefused = true }
+        let (engine, _) = h.engine()
+        await engine.start()
+        for n in 1...3 { try await h.passWait(engine, attempt: n) }
+        try await eventually("fourth wait") {
+            if case .waiting(let attempt, _) = await engine.connectionState { return attempt == 4 }
+            return false
+        }
+        h.server.update { $0.socketsRefused = false }
+        await engine.setForeground(true)
+        try await h.waitLive(engine)
+        await engine.stop()
     }
 }

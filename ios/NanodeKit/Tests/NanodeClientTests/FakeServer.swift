@@ -51,6 +51,7 @@ final class FakeServer: Sendable {
         var readFailures = 0
         var takeAll = false
         var closeAfterReady: [Int] = []
+        var subscribeErrorOnce: [UUIDString: String] = [:]
         var keychainCheck: (@Sendable (String) -> Bool)?
         var tokenUseViolations = 0
     }
@@ -281,7 +282,7 @@ final class FakeServer: Sendable {
             guard let thread = st.threads[tid] else { return nil }
             return (thread, st.events[tid] ?? [], st.resyncThreshold, st.dropAfterReplayEvents, st.openItems[tid] ?? [])
         }
-        if let code = state.withLock({ $0.subscribeErrors[tid] }) {
+        if let code = state.withLock({ $0.subscribeErrorOnce.removeValue(forKey: tid) ?? $0.subscribeErrors[tid] }) {
             c.push(.error(ServerError(code: ErrorCode(rawValue: code), message: "no", ref: tid.rawValue)))
             return
         }
@@ -341,7 +342,9 @@ final class FakeServer: Sendable {
         }
         return json([
             "access_token": .string(access), "refresh_token": .string(refresh), "token_type": "bearer",
-            "expires_in": 3600, "expires_at": .int(clock.unixSeconds() + 3600),
+            // `expires_at` on a server clock an hour off this device's, so a
+            // test can tell which of the two the client used.
+            "expires_in": 3600, "expires_at": .int(clock.unixSeconds() + 7200),
             "user": ["id": .string(userID.rawValue), "email": "dev@example.test"],
         ])
     }

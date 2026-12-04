@@ -39,13 +39,11 @@ Everything above is proven against stand-ins only.
 ## Open at this checkpoint
 
 - **The second-agent review** of sign-in, stored credentials and resume
-  is in `ios-phase-a-b-review.md`. The store and the resume path stand;
-  it found one blocker (a `resync` whose page fails loops without
-  backoff) and seven faults to fix around it (message order after a
-  transient error, a thread-list race that can delete unsent messages,
-  redirects on the sign-in request, and four smaller ones). **None is
-  fixed yet**; fixing them is the next piece of work, before the pull
-  request merges.
+  is in `ios-phase-a-b-review.md`. The store and the resume path stood
+  as written. Its one blocker (a `resync` whose page fails looped
+  without backoff) and its other findings are fixed, each with a test,
+  and the reviewer checked the fixes; the six smaller things its second
+  look found are fixed too.
 - **Not built in phase B's scope:** nothing known. **Thin:** Settings is
   account, server and sign out only; artifacts show as cards but do not
   open (phase C); "Needs you" knows only the approvals of threads opened

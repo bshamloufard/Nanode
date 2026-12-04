@@ -4,7 +4,8 @@
 `ios/NanodeKit/Sources/NanodeClient` and `NanodeSync` at commit 09dd1cf
 against the client protocol, `events.md`, the command-line client and
 the handoff. "Proved" means it wrote a throwaway test or ran a local
-server that showed the fault. **None of these is fixed yet.**
+server that showed the fault. All fourteen were then fixed and the fixes
+reviewed again; see "After the fixes" at the end.
 
 ## What it found sound
 
@@ -43,3 +44,31 @@ the SQL and the timeline reducer were checked and stand.
 The real Keychain and file protection on a device, how
 `URLSessionWebSocketTask` reports close codes and redirects, and what
 iOS does to the socket when it suspends the app.
+
+## After the fixes
+
+Findings 1 to 13 were fixed in commit 2ce49bd, each with a test, and the
+four weak tests of finding 14 were tightened. The reviewer then checked
+the fixes: it reverted each fix in a copy of the package and saw its test
+fail, and ran its first probes against the new code. **All thirteen are
+closed.** With the events route answering 500, the blocker's loop went
+from 3,228 subscribes in 300 ms to one.
+
+The second look found six more things, the first already there before
+the fixes and the rest brought in or left open by them:
+
+| # | Severity | What goes wrong |
+|---|---|---|
+| N1 | Should fix | A subscribe answered with `unavailable` or `internal` leaves the thread waiting until the next reconnect: only `rate_limited` was retried |
+| N2 | Should fix, low | After a reconnect the opening could reuse a thread-list read started on the connection before, and miss a thread made while the socket was down |
+| N3 | Should fix, low | A list read that was out while a thread was deleted brought the thread back until the next refresh |
+| N4 | Should fix, low | After a 4403 close, any answer from `/v1/me` other than silence (a 429, say) still ended the session as "not allowed", without wiping the cache |
+| N5 | Note | A 4403 after `ready` with `/v1/me` answering 200 each time reconnected forever; and a server that closes straight after every `ready` got about three connections a second |
+| N6 | Note | The test of "expiry is counted on this device's clock" passed with its fix reverted |
+
+For N5 the rule adopted is the reviewer's: the backoff starts again only
+after a socket that reached `ready` and then stayed up for the silence
+limit (45 seconds); the app coming to the foreground connects at once.
+This reads the handoff's "reset after a socket reaches `ready`" as
+"reached `ready` and proved usable". These six are fixed in the commit
+that follows this note.
