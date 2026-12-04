@@ -250,6 +250,17 @@ impl Browser {
             .count()
     }
 
+    /// How many notes wait for the next answer (kept and counted), without
+    /// taking them.
+    #[cfg(test)]
+    pub async fn notes_waiting(&self) -> u64 {
+        let mut state = self.state.lock().await;
+        state.live().map_or(0, |r| {
+            let notes = r.notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            notes.kept.len() as u64 + notes.dropped
+        })
+    }
+
     /// Refuses `browser_open` before the desktop is started for it when no
     /// browser is running and none is installed.
     pub async fn check_installed(&self) -> Result<(), ErrorInfo> {
@@ -939,6 +950,9 @@ async fn attach_page(running: &mut Running) -> Result<(), String> {
 /// How long a new tab is given to name the address it is opening.
 const NEW_TAB_WAIT: Duration = Duration::from_millis(1000);
 
+/// How long closed tabs are given to be gone before the answer.
+const TAB_CLOSE_WAIT: Duration = Duration::from_secs(5);
+
 /// Closes every page but the agent's (a link or script that opened a new
 /// tab or a popup), noting each with the address it was opening.
 async fn close_new_tabs(running: &Running) {
@@ -971,11 +985,13 @@ async fn close_new_tabs(running: &Running) {
         tokio::time::sleep(Duration::from_millis(100)).await;
         tabs = others().await;
     }
+    let mut closing = Vec::with_capacity(tabs.len());
     for (id, url) in tabs {
         let _ = running
             .cdp
             .call(None, "Target.closeTarget", json!({ "targetId": id }))
             .await;
+        closing.push(id);
         let note = if url.is_empty() || url == "about:blank" {
             "the page opened a new tab or window; it was closed.".to_owned()
         } else {
@@ -990,6 +1006,21 @@ async fn close_new_tabs(running: &Running) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(note);
+    }
+    // `Target.closeTarget` answers when the close has begun; the page goes
+    // a little later (its unload runs first). Until then the next call
+    // would find it again and report it twice.
+    let deadline = tokio::time::Instant::now() + TAB_CLOSE_WAIT;
+    loop {
+        let left = others().await;
+        if !left.iter().any(|(id, _)| closing.contains(id)) {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!(tabs = left.len(), "a closed tab is still open");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let _ = running
         .cdp

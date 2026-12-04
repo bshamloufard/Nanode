@@ -298,8 +298,16 @@ async fn input_for_a_program_that_does_not_read_is_bounded() {
             taken += chunk.len();
         }
     }
-    assert!(taken <= MAX_QUEUED_INPUT, "{taken} bytes queued");
-    assert!(taken >= MAX_QUEUED_INPUT / 2, "{taken} bytes queued");
+    // The terminal itself takes a little while the rest is queued (more of
+    // it when the machine is busy and the writer gets there first): the
+    // bound is on what waits in the daemon.
+    let waiting = term.queued.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(waiting <= MAX_QUEUED_INPUT, "{waiting} bytes queued");
+    assert!(
+        taken <= MAX_QUEUED_INPUT + 1024 * 1024,
+        "{taken} bytes taken, {waiting} queued"
+    );
+    assert!(taken >= MAX_QUEUED_INPUT / 2, "{taken} bytes taken");
     terms.shutdown().await;
 }
 

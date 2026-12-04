@@ -76,10 +76,7 @@ fn fake_pi(dir: &Path, test: &str) -> Option<PathBuf> {
         return None;
     }
     let bin = dir.join("fake-pi.js");
-    std::fs::write(&bin, FAKE_PI).expect("write the stand-in");
-    let mut perms = std::fs::metadata(&bin).expect("stat").permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-    std::fs::set_permissions(&bin, perms).expect("chmod");
+    nanode_fakes::executable::write(&bin, FAKE_PI).expect("write the stand-in");
     Some(bin)
 }
 

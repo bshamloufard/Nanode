@@ -310,9 +310,12 @@ async fn a_reconnect_keeps_the_terminal_and_its_scrollback() {
 
 /// The number a shell loop keeps writing to `path` with `echo $i >`; 0
 /// before the first. The file is empty for a moment while it is
-/// rewritten, so that is read again.
+/// rewritten, so that is read again. The shell can be put aside by a busy
+/// machine between emptying the file and writing it for longer than a
+/// fixed number of quick tries lasts, so the wait is by the clock.
 fn count_in(path: &Path) -> u64 {
-    for _ in 0..1000 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while std::time::Instant::now() < deadline {
         match std::fs::read_to_string(path) {
             Err(_) => return 0,
             Ok(text) => {
@@ -424,20 +427,35 @@ async fn only_output_to_an_attach_and_input_move_the_last_activity() {
     let moved = cp.wait_status(|s| s.last_activity_at > quiet).await;
     assert!(cp.output(again.number).contains("tick"));
 
-    // Attached and silent, it does not; input does.
+    // Attached and silent, it does not; input does. The loop's end and
+    // the new shell's first prompt are output to an attach: both are
+    // waited for, however long a busy machine takes to print them.
     cp.send_input(again.number, b"\x03");
-    settle().await;
+    cp.wait("the loop to stop at a prompt", |cp| {
+        let out = cp.output(again.number);
+        (out.contains("^C") && at_prompt(&out)).then_some(())
+    })
+    .await;
     let res = cp
         .term_request(ControlCall::TermDetach(TermDetach { number: again.number }))
         .await;
     assert!(res.ok);
     let silent = cp.term_open(None, 80, 24).await.expect("a second terminal");
+    cp.wait("the second terminal's prompt", |cp| {
+        at_prompt(&cp.output(silent.number)).then_some(())
+    })
+    .await;
     let before = settled_activity(cp).await;
     assert!(before >= moved.last_activity_at);
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(cp.statuses().last().expect("a status").last_activity_at, before);
     cp.send_input(silent.number, b" ");
     cp.wait_status(|s| s.last_activity_at > before).await;
+}
+
+/// Whether a terminal's output ends at a shell's prompt.
+fn at_prompt(out: &str) -> bool {
+    out.ends_with("$ ") || out.ends_with("# ")
 }
 
 /// The last activity once what came before has reached a status: the
@@ -694,7 +712,13 @@ async fn abort_and_the_timeout_stop_a_command_and_the_shell_carries_on() {
     let done =
         s.cp.wait_event("turn.completed", |e| e.turn_id == Some(turn))
             .await;
-    assert_eq!(done.data["status"], "aborted");
+    assert_eq!(
+        done.data["status"],
+        "aborted",
+        "{}; its command: {:?}",
+        done.data,
+        bash_items(&s.cp)
+    );
     s.cp.wait("the command to stop", |_| {
         running("sleep 4170021").is_empty().then_some(())
     })
@@ -812,7 +836,7 @@ async fn a_busy_terminal_fails_the_command_and_a_dead_shell_is_replaced() {
             .await;
     assert_eq!(closed.data["exit_code"], 0);
     let item = agent_runs(&s.cp, 2, "BASH:echo alive-$((2+3))").await;
-    assert_eq!(item["exit_code"], 0);
+    assert_eq!(item["exit_code"], 0, "{item}");
     let text = item["output"]["text"].as_str().expect("text");
     assert!(text.starts_with("alive-5\n"), "{text}");
     assert!(text.contains("shell was started again"), "{text}");

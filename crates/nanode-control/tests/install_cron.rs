@@ -298,14 +298,14 @@ fn install_cron_takes_http_only_for_this_computer() {
 fn install_cron_refuses_a_psql_without_bind() {
     let dir = std::env::temp_dir().join(format!("nanode-cron-psql-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir(&dir).expect("temp dir");
-    let stub = dir.join("psql");
-    std::fs::write(
-        &stub,
+    // Not written by this process: the other tests here start `psql` while
+    // it would be open, and running it then fails with "Text file busy".
+    nanode_fakes::executable::write(
+        &dir.join("psql"),
         "#!/bin/sh\n[ \"$1\" = --version ] && { echo 'psql (PostgreSQL) 15.8'; exit 0; }\n\
          echo 'psql was asked to connect' >&2; exit 3\n",
     )
     .expect("stub");
-    std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("chmod");
     let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default());
     let out = Command::new("bash")
         .arg(script())

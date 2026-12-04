@@ -957,7 +957,10 @@ async fn a_daemon_lost_mid_turn_is_restored_into_a_new_generation() {
     let before = row(&app, thread).await.generation;
 
     drop(d);
+    // Unseen for longer than `daemon_lost_after`, and no longer connected:
+    // the server sees the close a moment after the test makes it.
     tokio::time::sleep(Duration::from_millis(500)).await;
+    app.wait_daemon_gone(thread).await;
     app.core.tick().await.unwrap();
     app.wait_state(thread, "waking").await;
     assert!(row(&app, thread).await.generation > before);

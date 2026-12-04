@@ -2,7 +2,6 @@
 //! programs: what they print and when they fail is set by files in their
 //! directory, so starts, restarts and failures happen when a test wants.
 
-use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 use nix::sys::signal::{Signal, kill, killpg};
@@ -26,8 +25,9 @@ impl Fake {
         let d = dir.path().display().to_string();
         let script = |name: &str, body: &str| {
             let path = dir.path().join(name);
-            std::fs::write(&path, format!("#!/bin/sh\nD='{d}'\n{body}")).expect("write");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            // Run at once while other tests start processes: see
+            // `nanode_fakes::executable`.
+            nanode_fakes::executable::write(&path, &format!("#!/bin/sh\nD='{d}'\n{body}")).expect("write");
             path
         };
         // Xvfb: `:N` asks for a display; `-displayfd 1` prints it.

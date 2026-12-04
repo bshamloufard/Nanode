@@ -265,12 +265,13 @@ async fn the_diff_holds_edits_and_new_files_of_each_repository_and_runs_no_progr
     std::fs::create_dir_all(&marks).expect("dir");
     std::fs::set_permissions(&marks, std::fs::Permissions::from_mode(0o777)).expect("mode");
     let prog = s.sb.tmp.path().join("prog.sh");
-    std::fs::write(
+    // Written by another process: one that could not run would leave no
+    // mark either, and the checks below would pass for the wrong reason.
+    nanode_fakes::executable::write(
         &prog,
-        format!("#!/bin/sh\necho \"$0 $*\" >> {}/ran\ncat\n", marks.display()),
+        &format!("#!/bin/sh\necho \"$0 $*\" >> {}/ran\ncat\n", marks.display()),
     )
     .expect("write");
-    std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).expect("mode");
     let prog = prog.to_string_lossy().into_owned();
     for (key, value) in [
         ("diff.external", prog.as_str()),

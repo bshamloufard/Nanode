@@ -188,6 +188,13 @@ impl Recorder {
         lock(&self.note).take()
     }
 
+    /// Whether a note waits for the next answer, without taking it. A
+    /// recording that reaches its cap is committed before the note is made.
+    #[cfg(test)]
+    pub fn has_note(&self) -> bool {
+        lock(&self.note).is_some()
+    }
+
     /// The run ended: its recording is discarded, and a note it did not
     /// hear is dropped.
     pub async fn run_ended(&self) {
