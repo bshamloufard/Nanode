@@ -74,9 +74,24 @@ macro_rules! need_programs {
 struct Display {
     _xvfb: tokio::process::Child,
     screen: Screen,
+    /// This test's turn among those with a screen, given back last.
+    _turn: tokio::sync::OwnedSemaphorePermit,
 }
 
+/// How many tests have a screen at once: half the CPUs, at least one.
+/// Each is an X server, a browser of several processes, often an encoder.
+/// On GitHub's runner four browsers started together, none of the first
+/// three answered within its 20 s, and the fourth's test took four times
+/// as long as usual; once those three were ended, browsers started in
+/// seconds again. The daemon runs one browser; the tests should not
+/// measure it against three others starting beside it.
+static SCREENS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> = std::sync::LazyLock::new(|| {
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    Arc::new(tokio::sync::Semaphore::new((cpus / 2).max(1)))
+});
+
 async fn display(width: u32, height: u32) -> Display {
+    let turn = SCREENS.clone().acquire_owned().await.expect("never closed");
     let mut xvfb = tokio::process::Command::new("Xvfb")
         .args(["-displayfd", "1", "-screen", "0", &format!("{width}x{height}x24")])
         .args(["-nolisten", "tcp", "-noreset"])
@@ -101,6 +116,7 @@ async fn display(width: u32, height: u32) -> Display {
             width,
             height,
         },
+        _turn: turn,
     }
 }
 
