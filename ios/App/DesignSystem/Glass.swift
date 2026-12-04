@@ -24,12 +24,14 @@ extension View {
 struct TopFade: View {
     var height: CGFloat = 120
     var color: Color = Palette.background
+    /// How far down the fade stays opaque, as a fraction of its height.
+    var solid: CGFloat = 0.45
 
     var body: some View {
         LinearGradient(
             stops: [
                 .init(color: color, location: 0),
-                .init(color: color, location: 0.45),
+                .init(color: color, location: solid),
                 .init(color: color.opacity(0), location: 1),
             ],
             startPoint: .top, endPoint: .bottom

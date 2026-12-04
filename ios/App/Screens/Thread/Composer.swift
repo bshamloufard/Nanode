@@ -33,6 +33,8 @@ struct Composer: View {
             .padding(.leading, turnOpen ? 0 : 8)
             .padding(.vertical, 12)
             .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .onTapGesture { focused = true }
             .accessibilityLabel("Message")
             SendButton(enabled: canSend, action: submit)
         }

@@ -1,6 +1,7 @@
 import Foundation
 import NanodeProto
 import NanodeSync
+import NanodeClient
 
 /// A message the device has accepted from the user and the server has not
 /// acknowledged yet (an outbox row).
@@ -179,6 +180,11 @@ nonisolated enum ThreadMapper {
         let group: ThreadGroup
         let tone: Tone
         let subtitle: String
+        if thread.state == .pendingCreate {
+            return ThreadRowState(
+                id: thread.id.rawValue, title: thread.title.isEmpty ? "New thread" : thread.title,
+                subtitle: "Starting…", tone: .agent, pulsing: true, unread: false, group: .running)
+        }
         if thread.state == .failed {
             group = .needsYou; tone = .failed
             subtitle = "Failed · send a message to retry"
@@ -258,6 +264,9 @@ nonisolated enum ThreadMapper {
                 since: timeline.openTurn?.startedAt.date, action: .stop)
         }
         guard let thread else {
+            return StatusPillState(tone: .agent, pulsing: true, text: "Starting…", since: nil, action: nil)
+        }
+        if thread.state == .pendingCreate {
             return StatusPillState(tone: .agent, pulsing: true, text: "Starting…", since: nil, action: nil)
         }
         if thread.state == .failed {

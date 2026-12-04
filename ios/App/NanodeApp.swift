@@ -7,14 +7,21 @@ import SwiftUI
 /// return the real model from `makeModel()`, and make it `current`.
 enum AppEnvironment {
     case demo
+    case live
 
-    static let current: AppEnvironment = .demo
+    /// The real backend, unless the app is launched with `-demoScene …`
+    /// (sample data and a scripted agent, for judging the design).
+    static var current: AppEnvironment {
+        ProcessInfo.processInfo.arguments.contains("-demoScene") ? .demo : .live
+    }
 
     @MainActor
     static func makeModel() -> any AppModel {
         switch current {
         case .demo:
             DemoAppModel(launchArguments: ProcessInfo.processInfo.arguments)
+        case .live:
+            LiveAppModel()
         }
     }
 }
@@ -22,6 +29,7 @@ enum AppEnvironment {
 @main
 struct NanodeApp: App {
     @State private var model: any AppModel = AppEnvironment.makeModel()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
@@ -29,6 +37,11 @@ struct NanodeApp: App {
                 .preferredColorScheme(.dark)
                 .tint(Palette.text)
                 .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // In the background the socket closes and pushes take over.
+            guard let live = model as? LiveAppModel, phase != .inactive else { return }
+            live.setForeground(phase == .active)
         }
     }
 }

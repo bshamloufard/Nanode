@@ -27,6 +27,8 @@ targets:
         product: NanodeProto
       - package: NanodeKit
         product: NanodeSync
+      - package: NanodeKit
+        product: NanodeClient
     sources:
       - path: App
         excludes:

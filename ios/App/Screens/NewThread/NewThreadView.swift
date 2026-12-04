@@ -189,6 +189,9 @@ struct NewThreadView: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 4)
             .frame(minHeight: 44, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture { composerFocused = true }
             .accessibilityLabel("Task")
 
             HStack(spacing: 8) {

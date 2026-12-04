@@ -1,0 +1,656 @@
+import Foundation
+import NanodeClient
+import NanodeProto
+import NanodeSync
+import Observation
+
+/// The real model: NanodeKit's engine mapped onto the screens' view state.
+///
+/// It owns no protocol logic. The engine decides what is applied and
+/// stored; this class keeps what the engine emitted for the thread on
+/// screen and redraws the view state from it.
+@Observable
+final class LiveAppModel: AppModel {
+    var session: SessionState
+    var sidebar: SidebarState
+    var newThread: NewThreadState
+    var thread: ThreadScreenState?
+    var settings: SettingsState
+    var toast: ToastState?
+
+    // MARK: What the engine gave us
+
+    @ObservationIgnored private var nano: NanodeSession?
+    @ObservationIgnored private var signedIn: NanodeSession.SignedIn?
+    @ObservationIgnored private var updatesTask: Task<Void, Never>?
+    @ObservationIgnored private var threads: [NanodeThread] = []
+    @ObservationIgnored private var connection: ConnectionState = .connecting
+    @ObservationIgnored private var open: OpenThread?
+    /// Threads known, from their own log on this device, to have an
+    /// approval waiting.
+    @ObservationIgnored private var needsDecision: Set<String> = []
+    @ObservationIgnored private var me: Me?
+    @ObservationIgnored private var models: [ModelInfo] = []
+    @ObservationIgnored private var repos: GitHubRepos?
+    @ObservationIgnored private var loadingRepos = false
+    @ObservationIgnored private var monthSpendMicros: Int64?
+    @ObservationIgnored private var email = ""
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private var foreground = true
+    /// The thread to reopen at launch, until the list has it or the user
+    /// goes somewhere else.
+    @ObservationIgnored private var restoreThread: String?
+
+    private struct OpenThread {
+        var id: UUIDString
+        var timeline = ThreadTimeline()
+        var streaming: [String: [DeltaKind: String]] = [:]
+        var outbox: [OutboxRow] = []
+        var desktop: DesktopState?
+        var hasOlder = false
+        var isLoadingOlder = false
+        var loaded = false
+        var answered: Set<String> = []
+    }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let server = Self.storedServer(defaults)
+        let lastEmail = defaults.string(forKey: Keys.email)
+        email = lastEmail ?? ""
+        // Open on what is stored: a device that was signed in shows its
+        // threads at once and corrects itself if the session is gone.
+        session = defaults.bool(forKey: Keys.signedIn) && server.isComplete
+            ? .signedIn : .signedOut(SignInState(server: server, lastEmail: lastEmail))
+        sidebar = SidebarState(rows: [], selectedID: nil, accountName: lastEmail ?? "", spendText: "",
+                               budgetFraction: nil, connection: .connecting)
+        newThread = NewThreadState(repos: [], models: [], defaultModelID: nil, recent: [],
+                                   connection: .connecting, githubLinked: false, isLoadingRepos: false)
+        settings = SettingsState(email: lastEmail ?? "", server: server.controlPlaneURL, version: Self.version)
+        Task { await self.bootstrap(server: server) }
+    }
+
+    // MARK: Actions
+
+    var appActions: AppActions {
+        AppActions(
+            selectThread: { [weak self] id in self?.select(id) },
+            newThread: { [weak self] in self?.showNewThread() },
+            createThread: { [weak self] repo, branch, modelID, text in
+                self?.createThread(repo: repo, branch: branch, modelID: modelID, text: text)
+            },
+            archive: { [weak self] id in self?.archive(id) },
+            delete: { [weak self] id in self?.delete(id) },
+            signIn: { [weak self] email, password, server in
+                try await self?.signIn(email: email, password: password, server: server)
+            },
+            signOut: { [weak self] in self?.signOut() },
+            openSettings: {}
+        )
+    }
+
+    var threadActions: ThreadActions {
+        ThreadActions(
+            send: { [weak self] text, mode in self?.send(text, mode: mode) },
+            abort: { [weak self] in self?.abort() },
+            decide: { [weak self] approvalID, approve in self?.decide(approvalID, approve: approve) },
+            openArtifact: { [weak self] _ in self?.show("Viewing videos and files arrives with the machine's screen") },
+            loadOlder: { [weak self] in self?.loadOlder() },
+            openMachine: {},
+            markRead: { [weak self] in self?.markRead() }
+        )
+    }
+
+    /// The app moved between the foreground and the background.
+    func setForeground(_ value: Bool) {
+        guard value != foreground else { return }
+        foreground = value
+        guard let engine = signedIn?.engine else { return }
+        Task { await engine.setForeground(value) }
+        if value { markRead() }
+    }
+
+    // MARK: Session
+
+    private func bootstrap(server: ServerConfig) async {
+        guard let config = Self.clientConfig(server) else {
+            fallToSignIn()
+            return
+        }
+        do {
+            let nano = try NanodeSession.make(config: config)
+            self.nano = nano
+            if let restored = try await nano.restore() {
+                await start(restored, server: server)
+                return
+            }
+            #if DEBUG
+            // Launch arguments for the simulator: -devEmail … -devPassword …
+            if let email = defaults.string(forKey: "devEmail"), let password = defaults.string(forKey: "devPassword") {
+                try await signIn(email: email, password: password, server: server)
+                return
+            }
+            #endif
+        } catch {
+            show(Self.message(error))
+        }
+        fallToSignIn()
+    }
+
+    private func signIn(email: String, password: String, server: ServerConfig) async throws {
+        guard let config = Self.clientConfig(server) else {
+            throw ShownError("Check the server's addresses and key.")
+        }
+        do {
+            let nano = try NanodeSession.make(config: config)
+            let signedIn = try await nano.signIn(email: email, password: password)
+            self.nano = nano
+            Self.store(server, in: defaults)
+            defaults.set(email, forKey: Keys.email)
+            await start(signedIn, server: server)
+        } catch {
+            throw ShownError(Self.message(error))
+        }
+    }
+
+    private func start(_ signedIn: NanodeSession.SignedIn, server: ServerConfig) async {
+        self.signedIn = signedIn
+        email = signedIn.user.email
+        defaults.set(true, forKey: Keys.signedIn)
+        defaults.set(email, forKey: Keys.email)
+        settings = SettingsState(email: email, server: server.controlPlaneURL, version: Self.version)
+
+        let engine = signedIn.engine
+        let updates = engine.updates
+        updatesTask?.cancel()
+        updatesTask = Task { [weak self] in
+            for await update in updates {
+                guard let self, !Task.isCancelled else { return }
+                self.apply(update)
+            }
+        }
+        threads = await engine.currentThreads()
+        loadCachedAccount()
+        session = .signedIn
+        rebuildLists()
+        // Back where the user was: the thread that was on screen when the
+        // app last ran, once the list shows it is still theirs.
+        restoreThread = defaults.string(forKey: Keys.lastThread)
+        restoreLastThread()
+        await engine.setForeground(foreground)
+        await engine.start()
+        Task { await self.refreshAccount() }
+        #if DEBUG
+        startDebugThread()
+        #endif
+    }
+
+    #if DEBUG
+    /// For the exit tests: `-devNewThread <text> [-devRepo owner/name]`
+    /// starts one thread at launch, as a tap on send would. The text may
+    /// hold a script for the fake model, which has line breaks the
+    /// composer's field cannot take.
+    private func startDebugThread() {
+        let arguments = ProcessInfo.processInfo.arguments
+        func value(_ name: String) -> String? {
+            arguments.firstIndex(of: name).flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
+        }
+        guard let text = value("-devNewThread"), !text.isEmpty else { return }
+        let parts = (value("-devRepo") ?? "").split(separator: "/").map(String.init)
+        let repo = parts.count == 2 ? RepoChoice(owner: parts[0], name: parts[1], defaultBranch: "") : nil
+        createThread(repo: repo, branch: nil, modelID: nil, text: text)
+    }
+    #endif
+
+    private func signOut() {
+        let nano = nano, signedIn = signedIn
+        tearDown()
+        fallToSignIn()
+        if let nano, let signedIn { Task { await nano.signOut(signedIn) } }
+    }
+
+    private func sessionEnded(_ reason: SessionEndReason) {
+        let nano = nano, signedIn = signedIn
+        let server = Self.storedServer(defaults)
+        tearDown()
+        if let nano, let signedIn { Task { await nano.sessionEnded(signedIn, reason: reason) } }
+        switch reason {
+        case .notAllowed:
+            session = .notAllowed(email: email, server: server.controlPlaneURL)
+        case .accountDeleting:
+            fallToSignIn()
+            show("This account was deleted")
+        case .signInAgain:
+            fallToSignIn()
+            show("Sign in again to continue")
+        case .signedOut:
+            fallToSignIn()
+        }
+    }
+
+    private func tearDown() {
+        updatesTask?.cancel()
+        updatesTask = nil
+        signedIn = nil
+        threads = []
+        open = nil
+        needsDecision = []
+        me = nil
+        models = []
+        repos = nil
+        monthSpendMicros = nil
+        thread = nil
+        defaults.set(false, forKey: Keys.signedIn)
+        defaults.removeObject(forKey: Keys.lastThread)
+        sidebar.rows = []
+        sidebar.selectedID = nil
+    }
+
+    private func fallToSignIn() {
+        defaults.set(false, forKey: Keys.signedIn)
+        session = .signedOut(SignInState(
+            server: Self.storedServer(defaults), lastEmail: defaults.string(forKey: Keys.email)))
+    }
+
+    // MARK: Engine updates
+
+    private func apply(_ update: EngineUpdate) {
+        switch update {
+        case .connection(let state):
+            switch state {
+            case .connected: connection = .live
+            case .connecting: connection = .connecting
+            case .waiting(let attempt, _): connection = attempt >= 3 ? .offline : .connecting
+            case .idle, .replaced, .refused, .signedOut: connection = .offline
+            }
+            sidebar.connection = connection
+            newThread.connection = connection
+            if thread != nil { redrawThread() }
+
+        case .threads(let list):
+            threads = list
+            restoreLastThread()
+            rebuildLists()
+            if open != nil { redrawThread() }
+
+        case .threadOpened(let snapshot):
+            guard var current = open, current.id == snapshot.threadID else { return }
+            current.timeline = ThreadTimeline(events: snapshot.events)
+            current.streaming = [:]
+            for text in snapshot.streaming { current.streaming[text.itemID, default: [:]][text.kind] = text.text }
+            current.outbox = snapshot.outbox
+            current.desktop = snapshot.desktop.map(Self.desktop)
+            current.hasOlder = snapshot.hasOlder
+            current.isLoadingOlder = false
+            current.loaded = true
+            open = current
+            noteDecisions()
+            redrawThread()
+            markRead()
+
+        case .eventsAppended(let threadID, let events):
+            guard var current = open, current.id == threadID else { return }
+            for event in events {
+                current.timeline.apply(event)
+                if case .itemCompleted(let item) = event.body { current.streaming[item.id] = nil }
+            }
+            open = current
+            noteDecisions()
+            redrawThread()
+            markRead()
+
+        case .eventsPrepended(let threadID, let events, let hasOlder):
+            guard var current = open, current.id == threadID else { return }
+            current.timeline.prepend(events)
+            current.hasOlder = hasOlder
+            current.isLoadingOlder = false
+            open = current
+            noteDecisions()
+            redrawThread()
+
+        case .streaming(let threadID, let text):
+            guard open?.id == threadID else { return }
+            open?.streaming[text.itemID, default: [:]][text.kind] = text.text
+            redrawThread()
+
+        case .outbox(let threadID, let rows):
+            guard open?.id == threadID else { return }
+            open?.outbox = rows
+            redrawThread()
+
+        case .live(let threadID, _, let desktop):
+            guard open?.id == threadID else { return }
+            open?.desktop = desktop.map(Self.desktop)
+            redrawThread()
+
+        case .threadRemoved(let threadID):
+            needsDecision.remove(threadID.rawValue)
+            if open?.id == threadID { showNewThread() }
+
+        case .sessionEnded(let reason):
+            sessionEnded(reason)
+
+        case .failure(_, let error):
+            // A lost network is the connection pill's to say, not a toast's.
+            if !error.isNetwork { show(error.message.isEmpty ? error.code.rawValue : error.message) }
+        }
+    }
+
+    // MARK: Threads
+
+    private func restoreLastThread() {
+        guard let last = restoreThread, open == nil else {
+            if open != nil { restoreThread = nil }
+            return
+        }
+        guard threads.contains(where: { $0.id.rawValue == last }) else { return }
+        restoreThread = nil
+        select(last)
+    }
+
+    private func select(_ id: String) {
+        guard let threadID = UUIDString(id), let engine = signedIn?.engine else { return }
+        restoreThread = nil
+        if open?.id == threadID { return }
+        let previous = open?.id
+        open = OpenThread(id: threadID)
+        sidebar.selectedID = id
+        defaults.set(id, forKey: Keys.lastThread)
+        redrawThread()
+        Task {
+            if let previous { await engine.close(previous) }
+            await engine.open(threadID)
+            await engine.setVisibleThread(threadID)
+        }
+    }
+
+    private func showNewThread() {
+        restoreThread = nil
+        let previous = open?.id
+        open = nil
+        sidebar.selectedID = nil
+        thread = nil
+        defaults.removeObject(forKey: Keys.lastThread)
+        guard let engine = signedIn?.engine else { return }
+        Task {
+            if let previous { await engine.close(previous) }
+            await engine.setVisibleThread(nil)
+        }
+        if repos == nil { Task { await self.refreshAccount() } }
+    }
+
+    private func createThread(repo: RepoChoice?, branch: String?, modelID: String?, text: String) {
+        guard let engine = signedIn?.engine else { return }
+        let id = UUIDString.random()
+        let ref = repo.map { choice in
+            let base = branch?.trimmingCharacters(in: .whitespaces)
+            return RepoRef(owner: choice.owner, name: choice.name,
+                           baseBranch: (base?.isEmpty ?? true) || base == choice.defaultBranch ? nil : base)
+        }
+        restoreThread = nil
+        let previous = open?.id
+        open = OpenThread(id: id)
+        sidebar.selectedID = id.rawValue
+        defaults.set(id.rawValue, forKey: Keys.lastThread)
+        redrawThread()
+        Task {
+            if let previous { await engine.close(previous) }
+            _ = await engine.createThread(id: id, repo: ref, model: modelID, title: nil, message: text)
+            await engine.open(id)
+            await engine.setVisibleThread(id)
+        }
+    }
+
+    private func archive(_ id: String) {
+        guard let threadID = UUIDString(id), let engine = signedIn?.engine else { return }
+        if open?.id == threadID { showNewThread() }
+        Task {
+            do { try await engine.archive(threadID) } catch { self.show(Self.message(error)) }
+        }
+    }
+
+    private func delete(_ id: String) {
+        guard let threadID = UUIDString(id), let engine = signedIn?.engine else { return }
+        if open?.id == threadID { showNewThread() }
+        Task {
+            do { try await engine.delete(threadID) } catch { self.show(Self.message(error)) }
+        }
+    }
+
+    // MARK: The open thread
+
+    private func send(_ text: String, mode: SendMode) {
+        guard let current = open, let engine = signedIn?.engine else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let turnOpen = thread?.turnOpen ?? false
+        let wire: MessageMode? = turnOpen ? (mode == .steer ? .steer : .queue) : nil
+        Task { _ = await engine.send(threadID: current.id, text: trimmed, mode: wire) }
+    }
+
+    private func abort() {
+        guard let current = open, let engine = signedIn?.engine else { return }
+        Task {
+            do { try await engine.abort(current.id) } catch { self.show(Self.message(error)) }
+        }
+    }
+
+    /// Only ever called from a tap on the approval's own card or sheet.
+    private func decide(_ approvalID: String, approve: Bool) {
+        guard let current = open, let approval = UUIDString(approvalID), let engine = signedIn?.engine else { return }
+        open?.answered.insert(approvalID)
+        redrawThread()
+        Task {
+            do {
+                try await engine.decide(
+                    threadID: current.id, approvalID: approval, decision: approve ? .approved : .denied)
+            } catch {
+                if self.open?.id == current.id {
+                    self.open?.answered.remove(approvalID)
+                    self.redrawThread()
+                }
+                self.show(Self.message(error))
+            }
+        }
+    }
+
+    private func loadOlder() {
+        guard let current = open, current.hasOlder, !current.isLoadingOlder, let engine = signedIn?.engine else { return }
+        open?.isLoadingOlder = true
+        redrawThread()
+        Task { await engine.loadOlder(current.id) }
+    }
+
+    private func markRead() {
+        guard foreground, let current = open, let seq = current.timeline.highSeq,
+              let engine = signedIn?.engine else { return }
+        Task { await engine.markRead(threadID: current.id, seq: seq) }
+    }
+
+    private func noteDecisions() {
+        guard let current = open, current.loaded else { return }
+        let id = current.id.rawValue
+        let waiting = !current.timeline.pendingApprovals.isEmpty
+        if waiting != needsDecision.contains(id) {
+            if waiting { needsDecision.insert(id) } else { needsDecision.remove(id) }
+            rebuildLists()
+        }
+    }
+
+    private func redrawThread() {
+        guard let current = open else {
+            thread = nil
+            return
+        }
+        let pending = current.outbox.compactMap { row -> PendingSend? in
+            guard let text = row.text else { return nil }
+            var steer = false
+            if case .message(let message) = row.kind { steer = message.mode == .steer }
+            var failure: String?
+            if case .failed(let code, _) = row.state { failure = code.rawValue }
+            return PendingSend(clientMsgID: Self.messageID(row), text: text, isSteer: steer, failure: failure)
+        }
+        let next = ThreadMapper.screen(ThreadInputs(
+            threadID: current.id.rawValue,
+            thread: threads.first { $0.id == current.id },
+            timeline: current.timeline,
+            streaming: current.streaming,
+            pending: pending,
+            desktop: current.desktop,
+            connection: connection,
+            isLoadingOlder: current.isLoadingOlder,
+            hasOlder: current.hasOlder,
+            answeredApprovals: current.answered))
+        if thread != next { thread = next }
+    }
+
+    /// The `client_msg_id` the server will echo in `message.user` for this
+    /// row: a thread's creation carries its first message's id inside.
+    private static func messageID(_ row: OutboxRow) -> String {
+        switch row.kind {
+        case .message(let message): return message.clientMsgID
+        case .createThread(let create): return create.message?.clientMsgID ?? row.clientMsgID
+        }
+    }
+
+    // MARK: Lists
+
+    private func rebuildLists() {
+        let now = Date()
+        let rows = threads
+            .sorted { $0.lastActivityAt.millisecondsSince1970 > $1.lastActivityAt.millisecondsSince1970 }
+            .compactMap { ThreadMapper.row($0, needsDecision: needsDecision.contains($0.id.rawValue), now: now) }
+        let next = SidebarState(
+            rows: rows, selectedID: open?.id.rawValue, accountName: email,
+            spendText: monthSpendMicros.map { "\(ThreadMapper.money($0)) this month" } ?? "",
+            budgetFraction: budgetFraction, connection: connection)
+        if sidebar != next { sidebar = next }
+
+        let choices = (repos?.installations ?? []).flatMap { $0.repos }.map {
+            RepoChoice(owner: $0.owner, name: $0.name, defaultBranch: $0.defaultBranch)
+        }
+        let form = NewThreadState(
+            repos: choices, models: models.map { ModelChoice(id: $0.id, name: $0.name) },
+            defaultModelID: me?.settings.defaultModel, recent: Array(rows.prefix(3)),
+            connection: connection, githubLinked: repos?.githubLogin != nil, isLoadingRepos: loadingRepos)
+        if newThread != form { newThread = form }
+    }
+
+    private var budgetFraction: Double? {
+        guard let budget = me?.settings.monthlyBudgetUSDMicros, budget > 0, let spent = monthSpendMicros else {
+            return nil
+        }
+        return min(1, Double(spent) / Double(budget))
+    }
+
+    // MARK: Account
+
+    private func loadCachedAccount() {
+        guard let api = nano?.api else { return }
+        me = api.cachedMe()
+        models = api.cachedModels() ?? []
+        repos = api.cachedGitHubRepos()
+        monthSpendMicros = api.cachedUsage().map(Self.spend)
+    }
+
+    private func refreshAccount() async {
+        guard let api = nano?.api, signedIn != nil else { return }
+        loadingRepos = repos == nil
+        rebuildLists()
+        if let value = try? await api.me() { me = value }
+        if let value = try? await api.models() { models = value }
+        rebuildLists()
+        if let value = try? await api.githubRepos() { repos = value }
+        loadingRepos = false
+        rebuildLists()
+        let month = Calendar.current.dateInterval(of: .month, for: Date())?.start
+        if let value = try? await api.usage(from: month, to: nil) { monthSpendMicros = Self.spend(value) }
+        rebuildLists()
+    }
+
+    private static func spend(_ report: UsageReport) -> Int64 {
+        report.total.modelCostUSDMicros + report.total.sandboxCostUSDMicros
+    }
+
+    private static func desktop(_ info: DesktopInfo) -> DesktopState {
+        DesktopState(running: info.running, control: info.control, reason: "")
+    }
+
+    // MARK: Small things
+
+    private func show(_ text: String) {
+        toast = ToastState(text: text)
+    }
+
+    private static func message(_ error: any Error) -> String {
+        if let shown = error as? ShownError { return shown.text }
+        if let api = error as? APIError {
+            if api.isNetwork { return "Can't reach the server" }
+            return api.message.isEmpty ? api.code.rawValue : api.message
+        }
+        if let auth = error as? AuthError {
+            switch auth {
+            case .rejected(_, let message): return message.isEmpty ? "Wrong email or password" : message
+            case .network: return "Can't reach the sign-in server"
+            case .configuration: return "Check the server's addresses and key."
+            default: return String(describing: auth)
+            }
+        }
+        return String(describing: error)
+    }
+
+    private static var version: String {
+        let info = Bundle.main.infoDictionary
+        let short = info?["CFBundleShortVersionString"] as? String ?? "0"
+        let build = info?["CFBundleVersion"] as? String ?? "0"
+        return "\(short) (\(build))"
+    }
+
+    // MARK: Where the server's addresses are kept
+
+    /// Not secrets: the addresses and Supabase's publishable key. A launch
+    /// argument (`-nanodeURL …`) wins over what was saved, which wins over
+    /// the build's defaults (`Config/Local.xcconfig`).
+    private enum Keys {
+        static let nanodeURL = "nanodeURL"
+        static let supabaseURL = "supabaseURL"
+        static let publishableKey = "publishableKey"
+        static let email = "lastEmail"
+        static let signedIn = "signedIn"
+        static let lastThread = "lastThread"
+    }
+
+    private static func storedServer(_ defaults: UserDefaults) -> ServerConfig {
+        let info = Bundle.main.infoDictionary
+        func value(_ key: String, _ plist: String) -> String {
+            if let saved = defaults.string(forKey: key), !saved.isEmpty { return saved }
+            return (info?[plist] as? String) ?? ""
+        }
+        return ServerConfig(
+            controlPlaneURL: value(Keys.nanodeURL, "NanodeDefaultURL"),
+            supabaseURL: value(Keys.supabaseURL, "NanodeDefaultSupabaseURL"),
+            publishableKey: value(Keys.publishableKey, "NanodeDefaultPublishableKey"))
+    }
+
+    private static func store(_ server: ServerConfig, in defaults: UserDefaults) {
+        defaults.set(server.controlPlaneURL.trimmingCharacters(in: .whitespaces), forKey: Keys.nanodeURL)
+        defaults.set(server.supabaseURL.trimmingCharacters(in: .whitespaces), forKey: Keys.supabaseURL)
+        defaults.set(server.publishableKey.trimmingCharacters(in: .whitespaces), forKey: Keys.publishableKey)
+    }
+
+    private static func clientConfig(_ server: ServerConfig) -> NanodeClient.ServerConfig? {
+        guard server.isComplete,
+              let nanode = URL(string: server.controlPlaneURL.trimmingCharacters(in: .whitespaces)),
+              let supabase = URL(string: server.supabaseURL.trimmingCharacters(in: .whitespaces)) else { return nil }
+        return NanodeClient.ServerConfig(
+            nanodeURL: nanode, supabaseURL: supabase,
+            publishableKey: server.publishableKey.trimmingCharacters(in: .whitespaces))
+    }
+}
+
+/// An error whose words are meant for the person reading the screen.
+nonisolated struct ShownError: LocalizedError {
+    var text: String
+    init(_ text: String) { self.text = text }
+    var errorDescription: String? { text }
+}

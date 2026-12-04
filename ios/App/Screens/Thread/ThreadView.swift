@@ -123,7 +123,9 @@ struct ThreadView: View {
         .padding(.bottom, 8)
         .background(alignment: .bottom) {
             // Scrolled content fades out under the status bar and the header.
-            TopFade(height: 170).offset(y: 30)
+            // Opaque behind the title, so a long message scrolling under it
+            // cannot be read through it.
+            TopFade(height: 190, solid: 0.7).offset(y: 44)
         }
     }
 
