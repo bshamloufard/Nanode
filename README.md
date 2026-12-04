@@ -221,6 +221,36 @@ above by itself and prints a transcript
 ([docs/reports/phase-7/demo.txt](docs/reports/phase-7/demo.txt)); it
 stops that stack and removes its files at the end, or when interrupted.
 
+### Running the backend on a Mac
+
+The stack needs Linux (the daemon and the local sandboxes use `/proc`), so
+on a Mac it runs in a Linux container under Docker Desktop. Every port it
+listens on is reachable from the Mac on `127.0.0.1` at the same number, so
+the URLs it hands out (signed S3 links, live views, the fake GitHub's pages)
+work unchanged from the Mac and from the iOS Simulator.
+
+```text
+scripts/mac-dev-up.sh [port]     # Ctrl-C stops it; --stop from another terminal
+eval "$(scripts/mac-dev-env.sh)" # in another terminal: NANODE_URL, SUPABASE_*, PATH
+nanode run --repo acme/web 'Hello'
+```
+
+`scripts/mac-dev-up.sh` builds the image (`images/dev/Dockerfile`), starts
+the container in the foreground and runs `scripts/dev-up.sh` in it. The
+source is bind-mounted; the Linux build and the harness's Linux packages
+live in Docker volumes, so the Mac's `target/` and `harness/node_modules`
+are untouched. The first start builds everything (10 to 30 minutes). Once
+up it signs the Mac's `target/debug/nanode` in (its state is in
+`.nanode-dev/client`) and writes `.nanode-dev/app.env` (`NANODE_URL`,
+`SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `DEV_EMAIL`, `DEV_PASSWORD`)
+for debug builds of the iOS app; both go when it stops.
+`scripts/mac-dev-env.sh` prints the settings again, with the dev user's
+password, the fake GitHub's `user_session` cookie and the reaper's command
+as comments. The fakes and sandboxes use ports 42000 to 42499
+(`NANODE_DEV_PORTS` changes that); `NANODE_MAX_SANDBOXES` and
+`NANODE_APP_LINK_URL` are passed into the stack when set. Stopping takes
+about a minute, most of it Docker Desktop releasing the published ports.
+
 ## Run it with your own keys
 
 None of this has been run against the real services yet; the first run
