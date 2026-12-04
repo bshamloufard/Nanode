@@ -1275,10 +1275,13 @@ async fn the_next_answer_of_the_run_says_once_that_a_recording_reached_its_cap()
     let display = display(1280, 800).await;
     let rig = rig(bin, &display, None, Duration::from_secs(2)).await;
     rig.ok("record.start", json!({ "title": "Capped" })).await;
+    // The stand-in counts a commit as it is asked; the daemon makes the
+    // note once the answer is back, a moment later.
+    let published = |n: usize| rig.stand_in.lock().commits.len() == n && rig.tools.inner.recorder.has_note();
     eventually(
         "the capped recording to be published",
         Duration::from_secs(20),
-        || rig.stand_in.lock().commits.len() == 1,
+        || published(1),
     )
     .await;
     let id = rig.stand_in.lock().commits[0];
@@ -1296,10 +1299,7 @@ async fn the_next_answer_of_the_run_says_once_that_a_recording_reached_its_cap()
     assert_eq!(stopped["artifact_id"], json!(id));
 
     rig.ok("record.start", json!({})).await;
-    eventually("the second recording", Duration::from_secs(20), || {
-        rig.stand_in.lock().commits.len() == 2
-    })
-    .await;
+    eventually("the second recording", Duration::from_secs(20), || published(2)).await;
     let note = rig.text("record.note", json!({})).await;
     assert!(note.contains("reached its cap"), "{note}");
     let e = rig.err("browser.snapshot", json!({})).await;
@@ -1308,10 +1308,7 @@ async fn the_next_answer_of_the_run_says_once_that_a_recording_reached_its_cap()
     // A note not given by the end of its run is dropped with it.
     rig.tools.run_ended().await;
     rig.ok("record.start", json!({})).await;
-    eventually("the third recording", Duration::from_secs(20), || {
-        rig.stand_in.lock().commits.len() == 3
-    })
-    .await;
+    eventually("the third recording", Duration::from_secs(20), || published(3)).await;
     rig.tools.run_ended().await;
     assert_eq!(rig.text("record.note", json!({})).await, "");
 }
