@@ -74,9 +74,24 @@ macro_rules! need_programs {
 struct Display {
     _xvfb: tokio::process::Child,
     screen: Screen,
+    /// This test's turn among those with a screen, given back last.
+    _turn: tokio::sync::OwnedSemaphorePermit,
 }
 
+/// How many tests have a screen at once: half the CPUs, at least one.
+/// Each is an X server, a browser of several processes, often an encoder.
+/// On GitHub's runner four browsers started together, none of the first
+/// three answered within its 20 s, and the fourth's test took four times
+/// as long as usual; once those three were ended, browsers started in
+/// seconds again. The daemon runs one browser; the tests should not
+/// measure it against three others starting beside it.
+static SCREENS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> = std::sync::LazyLock::new(|| {
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    Arc::new(tokio::sync::Semaphore::new((cpus / 2).max(1)))
+});
+
 async fn display(width: u32, height: u32) -> Display {
+    let turn = SCREENS.clone().acquire_owned().await.expect("never closed");
     let mut xvfb = tokio::process::Command::new("Xvfb")
         .args(["-displayfd", "1", "-screen", "0", &format!("{width}x{height}x24")])
         .args(["-nolisten", "tcp", "-noreset"])
@@ -101,6 +116,7 @@ async fn display(width: u32, height: u32) -> Display {
             width,
             height,
         },
+        _turn: turn,
     }
 }
 
@@ -742,7 +758,16 @@ async fn the_browser_acts_by_reference_and_refuses_what_it_should() {
         json!({ "expression": "setTimeout(() => { for (let i = 0; i < 30; i++) alert('loop ' + i); }, 500); 1" }),
     )
     .await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Each dialog is closed in a round trip to the browser: on a busy
+    // computer the thirty take longer than any fixed wait.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while rig.tools.inner.browser.notes_waiting().await < 30 {
+        assert!(
+            Instant::now() < deadline,
+            "the page's thirty dialogs were not all closed"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let looped = rig.text("browser.snapshot", json!({})).await;
     assert_eq!(looped.matches("dialog saying").count(), 10, "{looped}");
     assert!(looped.contains("20 more dialogs"), "{looped}");
@@ -1071,6 +1096,33 @@ fn mp4_boxes(bytes: &[u8]) -> Vec<String> {
     out
 }
 
+/// The recording's file, once `ffmpeg` has written its header (`ftyp`),
+/// which it does with its first frame: some time after `record.start`
+/// answers, and on a busy computer later than any fixed wait.
+async fn recording_begun(rig: &Rig) -> PathBuf {
+    use std::io::Read as _;
+    let has_header = |file: &Path| {
+        let mut head = [0u8; 8];
+        std::fs::File::open(file)
+            .and_then(|mut f| f.read_exact(&mut head))
+            .is_ok()
+            && &head[4..] == b"ftyp"
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let file = std::fs::read_dir(&rig.record_dir)
+            .ok()
+            .and_then(|mut entries| entries.next())
+            .and_then(Result::ok)
+            .map(|entry| entry.path());
+        if let Some(file) = file.filter(|f| has_header(f)) {
+            return file;
+        }
+        assert!(Instant::now() < deadline, "the recorder wrote no header");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn ffprobe(file: &Path) -> Value {
     let out = tokio::process::Command::new("ffprobe")
         .args([
@@ -1275,10 +1327,13 @@ async fn the_next_answer_of_the_run_says_once_that_a_recording_reached_its_cap()
     let display = display(1280, 800).await;
     let rig = rig(bin, &display, None, Duration::from_secs(2)).await;
     rig.ok("record.start", json!({ "title": "Capped" })).await;
+    // The stand-in counts a commit as it is asked; the daemon makes the
+    // note once the answer is back, a moment later.
+    let published = |n: usize| rig.stand_in.lock().commits.len() == n && rig.tools.inner.recorder.has_note();
     eventually(
         "the capped recording to be published",
         Duration::from_secs(20),
-        || rig.stand_in.lock().commits.len() == 1,
+        || published(1),
     )
     .await;
     let id = rig.stand_in.lock().commits[0];
@@ -1296,10 +1351,7 @@ async fn the_next_answer_of_the_run_says_once_that_a_recording_reached_its_cap()
     assert_eq!(stopped["artifact_id"], json!(id));
 
     rig.ok("record.start", json!({})).await;
-    eventually("the second recording", Duration::from_secs(20), || {
-        rig.stand_in.lock().commits.len() == 2
-    })
-    .await;
+    eventually("the second recording", Duration::from_secs(20), || published(2)).await;
     let note = rig.text("record.note", json!({})).await;
     assert!(note.contains("reached its cap"), "{note}");
     let e = rig.err("browser.snapshot", json!({})).await;
@@ -1308,10 +1360,7 @@ async fn the_next_answer_of_the_run_says_once_that_a_recording_reached_its_cap()
     // A note not given by the end of its run is dropped with it.
     rig.tools.run_ended().await;
     rig.ok("record.start", json!({})).await;
-    eventually("the third recording", Duration::from_secs(20), || {
-        rig.stand_in.lock().commits.len() == 3
-    })
-    .await;
+    eventually("the third recording", Duration::from_secs(20), || published(3)).await;
     rig.tools.run_ended().await;
     assert_eq!(rig.text("record.note", json!({})).await, "");
 }
@@ -1346,7 +1395,7 @@ async fn a_publish_has_one_deadline_and_a_lost_commit_answer_may_have_published(
     )
     .await;
     rig.ok("record.start", json!({})).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    recording_begun(&rig).await;
     let stopping = Instant::now();
     let stopped = rig.ok("record.stop", json!({})).await;
     let text = stopped["text"].as_str().unwrap();
@@ -1371,15 +1420,10 @@ async fn a_recording_file_that_is_not_an_mp4_is_not_published() {
     let display = display(1280, 800).await;
     let rig = rig(bin, &display, None, crate::record::MAX_DURATION).await;
     rig.ok("record.start", json!({})).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
     // What any agent process can do: the file is the agent's. Its start
-    // (the `ftyp` box) is gone; `ffmpeg` writes on past the hole.
-    let file = std::fs::read_dir(&rig.record_dir)
-        .unwrap()
-        .next()
-        .expect("the recording's file")
-        .unwrap()
-        .path();
+    // (the `ftyp` box, once written) is gone; `ffmpeg` writes on past the
+    // hole.
+    let file = recording_begun(&rig).await;
     std::fs::OpenOptions::new()
         .write(true)
         .open(&file)
@@ -1438,7 +1482,7 @@ async fn the_browser_and_the_recorder_run_as_the_agent_user() {
         "{}",
         socket.display()
     );
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    recording_begun(&rig).await;
     let stopped = rig.ok("record.stop", json!({})).await;
     assert!(stopped["artifact_id"].is_string(), "{stopped}");
 

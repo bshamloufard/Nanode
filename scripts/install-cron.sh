@@ -128,7 +128,9 @@ if [ -n "$env_file" ]; then
 fi
 
 command -v psql >/dev/null || fail "psql is needed (the PostgreSQL client)"
-psql_version="$(psql --version 2>/dev/null | head -1)"
+# A psql that cannot run says why here, rather than ending the script
+# without a word (set -e).
+psql_version="$(psql --version 2>&1 | head -1 || true)"
 psql_major="$(printf '%s' "$psql_version" | sed -n 's/^psql (PostgreSQL) \([0-9][0-9]*\).*/\1/p')"
 [ -n "$psql_major" ] && [ "$psql_major" -ge 16 ] \
   || fail "psql 16 or newer is needed, to send the secret as a bind parameter (this one says: ${psql_version:-nothing}). Nothing was changed."

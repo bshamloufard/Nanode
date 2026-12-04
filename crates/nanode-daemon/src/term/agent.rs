@@ -630,18 +630,28 @@ impl Terminals {
     async fn wait_ready(&self, shell: &Shell, cancel: &mut watch::Receiver<bool>) -> Result<(), ErrorInfo> {
         let started_at = Instant::now();
         let busy_wait = self.inner.busy_wait;
-        let mut check = |st: &mut St| match st.phase {
-            Phase::Ready => Some(Ok(())),
-            Phase::Prompt(at) if at.elapsed() >= PROMPT_SETTLE => Some(Ok(())),
-            Phase::Gone => Some(Err(ErrorInfo::new(
-                "internal",
-                "the agent's shell exited before it could run the command",
-            ))),
-            Phase::Starting if started_at.elapsed() >= START_WAIT => {
-                Some(Err(ErrorInfo::new("internal", "the agent's shell did not start")))
+        // The busy wait counts from when the shell is seen started: a new
+        // shell slow to show its first prompt is not the user's program.
+        let mut up_at: Option<Instant> = None;
+        let mut check = |st: &mut St| {
+            if st.phase != Phase::Starting && up_at.is_none() {
+                up_at = Some(Instant::now());
             }
-            Phase::Busy | Phase::Prompt(_) if started_at.elapsed() >= busy_wait => Some(Err(busy())),
-            _ => None,
+            match st.phase {
+                Phase::Ready => Some(Ok(())),
+                Phase::Prompt(at) if at.elapsed() >= PROMPT_SETTLE => Some(Ok(())),
+                Phase::Gone => Some(Err(ErrorInfo::new(
+                    "internal",
+                    "the agent's shell exited before it could run the command",
+                ))),
+                Phase::Starting if started_at.elapsed() >= START_WAIT => {
+                    Some(Err(ErrorInfo::new("internal", "the agent's shell did not start")))
+                }
+                Phase::Busy | Phase::Prompt(_) if up_at.is_some_and(|t| t.elapsed() >= busy_wait) => {
+                    Some(Err(busy()))
+                }
+                _ => None,
+            }
         };
         // Looked at again on a timer too: a busy shell may print nothing.
         loop {

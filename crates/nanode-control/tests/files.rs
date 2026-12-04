@@ -195,7 +195,7 @@ async fn an_unanswered_request_times_out_cleanly() {
 
     // With no daemon connected, unavailable at once.
     d.close().await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    app.wait_daemon_gone(thread).await;
     let (status, body) = app.get(&token, &format!("/v1/threads/{thread}/diff")).await;
     assert_eq!(status, 503, "{body}");
 }

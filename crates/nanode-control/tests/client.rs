@@ -652,6 +652,15 @@ async fn subscribing_during_appends_misses_nothing() {
             _ => {}
         }
     }
+    // When the subscription is served after the last append (a busy
+    // machine), the replay holds every event and `caught_up` follows it.
+    while caught_up.is_none() {
+        match c.recv_skip_patches().await {
+            ServerMsg::Event(e) => seen.push(e.event.seq),
+            ServerMsg::CaughtUp(cu) => caught_up = Some(cu.seq),
+            _ => {}
+        }
+    }
     assert_eq!(baseline_first, Some(true));
     let expected: Vec<i64> = (1..=last).collect();
     assert_eq!(seen, expected, "every event once, in order");

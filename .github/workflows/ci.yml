@@ -89,6 +89,11 @@ jobs:
       # Every test binary runs even when one fails, and the output of
       # passing tests is shown, because a test that skips itself says so
       # there.
+      - name: Say what machine this is
+        run: |
+          nproc
+          grep -m1 'model name' /proc/cpuinfo || true
+          free -m | sed -n 2p
       - name: Test
         run: |
           set -o pipefail

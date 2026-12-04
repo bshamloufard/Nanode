@@ -209,9 +209,15 @@ pub fn spawn(
         }
     }
     cmd.envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-    let (pty, pts) = pty_process::open()?;
+    let (mut pty, mut pts) = pty_process::open()?;
     // The terminal's descriptor is used after the value is put on
-    // TOKEN_FD in the child: they must differ.
+    // TOKEN_FD in the child: they must differ. A new descriptor takes the
+    // lowest free number, which is TOKEN_FD whenever another thread has
+    // just closed it; then another terminal is opened while this one
+    // still holds that number, and this one is let go.
+    if rc.is_some() && pts.as_fd().as_raw_fd() == TOKEN_FD {
+        (pty, pts) = pty_process::open()?;
+    }
     anyhow::ensure!(
         rc.is_none() || pts.as_fd().as_raw_fd() != TOKEN_FD,
         "the terminal's descriptor is {TOKEN_FD}"
