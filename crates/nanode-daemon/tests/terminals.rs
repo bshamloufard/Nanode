@@ -310,9 +310,12 @@ async fn a_reconnect_keeps_the_terminal_and_its_scrollback() {
 
 /// The number a shell loop keeps writing to `path` with `echo $i >`; 0
 /// before the first. The file is empty for a moment while it is
-/// rewritten, so that is read again.
+/// rewritten, so that is read again. The shell can be put aside by a busy
+/// machine between emptying the file and writing it for longer than a
+/// fixed number of quick tries lasts, so the wait is by the clock.
 fn count_in(path: &Path) -> u64 {
-    for _ in 0..1000 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while std::time::Instant::now() < deadline {
         match std::fs::read_to_string(path) {
             Err(_) => return 0,
             Ok(text) => {
