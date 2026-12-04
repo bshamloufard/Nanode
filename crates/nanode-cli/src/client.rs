@@ -333,6 +333,16 @@ impl Connection {
                     log.apply_thread(*thread);
                 }
             }
+            ServerMsg::ThreadPatch(ThreadPatch::Deleted { thread_id, .. }) => {
+                // Nothing more will come for it; with nothing else followed,
+                // following is over.
+                if self.logs.remove(&thread_id).is_some() {
+                    handler.record(&json!({ "client": "deleted", "thread_id": thread_id }));
+                    if self.logs.is_empty() {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                }
+            }
             ServerMsg::Resync(r) => {
                 if self
                     .catch_up_over_http(r.thread_id, r.last_seq, handler)

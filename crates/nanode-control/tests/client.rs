@@ -42,7 +42,7 @@ async fn http_api_basics() {
     let id = Uuid::new_v4();
     let r = app
         .http
-        .delete(app.url(&format!("/v1/threads/{id}")))
+        .put(app.url(&format!("/v1/threads/{id}")))
         .bearer_auth(&token)
         .send()
         .await
@@ -51,6 +51,19 @@ async fn http_api_basics() {
     assert_eq!(
         r.json::<serde_json::Value>().await.unwrap()["error"]["code"],
         "not_found"
+    );
+    // Deleting a thread that does not exist (phase 3 serves the route).
+    let r = app
+        .http
+        .delete(app.url(&format!("/v1/threads/{id}")))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+        "thread_not_found"
     );
 
     // Create, repeat, title from the message.
@@ -434,6 +447,61 @@ async fn deleting_a_user_removes_their_rows_and_keeps_their_spend() {
             .await
             .unwrap();
     assert_eq!(kept, 1, "spend is kept");
+}
+
+/// The interleaving behind a deadlock seen about once in thirty runs: a
+/// transaction updates a thread row twice (a state move, then an event
+/// append), and the user is deleted in between. The second update must not
+/// need the user's row, which the deletion holds while it waits for the
+/// thread row.
+#[tokio::test]
+async fn deleting_a_user_between_two_updates_of_their_thread_does_not_deadlock() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let user = app.user_of(&token).await;
+    let thread = app.thread(&token).await;
+    let pool = app.db.pool.clone();
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("UPDATE threads SET rev = rev + 1 WHERE id = $1")
+        .bind(thread)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let deleting = {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            sqlx::query("DELETE FROM auth.users WHERE id = $1")
+                .bind(user)
+                .execute(&pool)
+                .await
+        })
+    };
+    // Let the deletion take the user's row and reach the thread's.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!deleting.is_finished());
+    sqlx::query("UPDATE threads SET rev = rev + 1 WHERE id = $1")
+        .bind(thread)
+        .execute(&mut *tx)
+        .await
+        .expect("the second update of the thread row");
+    tx.commit().await.unwrap();
+    deleting.await.unwrap().expect("the user's deletion");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM threads WHERE id = $1")
+        .bind(thread)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "the thread went with its user");
+
+    // A thread of no user is still refused.
+    let orphan = sqlx::query("INSERT INTO threads (id, user_id, title, model) VALUES ($1, $2, 't', 'm')")
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .execute(&pool)
+        .await;
+    assert!(orphan.is_err(), "a thread of no user was stored");
 }
 
 #[tokio::test]
@@ -896,6 +964,37 @@ async fn thread_patches_reach_every_socket_of_the_user() {
         })
         .await;
     assert_eq!(patched["thread"]["id"], thread.to_string());
+}
+
+/// `ready` is a socket's first message even while the user's threads change
+/// (client-protocol.md, Opening, step 1): a socket is registered for
+/// `thread.patch` only once `ready` is queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ready_comes_first_while_threads_change() {
+    let db = need_db!();
+    let app = std::sync::Arc::new(TestApp::start(db).await);
+    let (_, token) = app.user();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut storm = Vec::new();
+    for _ in 0..3 {
+        let (app, token, stop) = (app.clone(), token.clone(), stop.clone());
+        storm.push(tokio::spawn(async move {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                app.thread(&token).await;
+            }
+        }));
+    }
+    for _ in 0..150 {
+        let mut c = ClientConn::connect(&app, Some(&token), Some(Uuid::new_v4())).await;
+        match c.recv().await {
+            ServerMsg::Ready(_) => {}
+            other => panic!("the first message is not ready: {other:?}"),
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for task in storm {
+        task.await.expect("the thread storm");
+    }
 }
 
 #[tokio::test]

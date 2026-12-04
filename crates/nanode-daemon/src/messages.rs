@@ -50,6 +50,7 @@ pub fn status(
     last_input_seq: i64,
     last_activity_at: DateTime<Utc>,
     harness: HarnessStatus,
+    dirty: bool,
 ) -> DaemonToControl {
     DaemonToControl::Status(Status {
         turn_id,
@@ -60,7 +61,7 @@ pub fn status(
             running: false,
             control: ControlHolder::Agent,
         },
-        dirty: false,
+        dirty,
         harness,
     })
 }
@@ -112,7 +113,7 @@ mod tests {
         };
         for msg in [
             hello(Uuid::new_v4(), StartKind::Restarted, state.clone()),
-            status(None, 7, at, HarnessStatus::Running),
+            status(None, 7, at, HarnessStatus::Running, true),
         ] {
             let text = serde_json::to_string(&msg).expect("json");
             assert!(!text.contains("null"), "{text}");
@@ -127,7 +128,9 @@ mod tests {
             v["harness"],
             serde_json::json!({"name": "pi", "version": "1.7.0"})
         );
-        let v = serde_json::to_value(status(None, 0, Utc::now(), HarnessStatus::Unavailable)).expect("json");
+        let v = serde_json::to_value(status(None, 0, Utc::now(), HarnessStatus::Unavailable, false))
+            .expect("json");
+        assert_eq!(v["dirty"], false);
         assert_eq!(v["harness"], "unavailable");
         assert_eq!(
             v["desktop"],

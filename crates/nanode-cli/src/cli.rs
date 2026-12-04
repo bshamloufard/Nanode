@@ -75,7 +75,8 @@ pub enum Command {
         #[arg(long)]
         steer: bool,
     },
-    /// Follow a thread live (until interrupted).
+    /// Follow a thread live, its state changes included, until interrupted
+    /// or the thread is deleted.
     Watch {
         /// The thread.
         thread: Uuid,
@@ -89,6 +90,12 @@ pub enum Command {
     /// Start a thread with a message and follow it until the turn that
     /// message started ends. Exit status: 0 completed, 2 failed, 3 aborted.
     Run(NewArgs),
+    /// Delete a thread: its machines, capsules and history go, in the
+    /// background. Repeating it is harmless.
+    Delete {
+        /// The thread.
+        thread: Uuid,
+    },
     /// Abort the thread's running turn.
     Abort {
         /// The thread.
@@ -272,6 +279,13 @@ async fn dispatch(args: Args) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Run(a) => run(&ctx, &a).await,
+        Command::Delete { thread } => {
+            ctx.api.delete_thread(thread).await?;
+            ctx.print(&json!({ "thread_id": thread, "deleting": true }), |v| {
+                format!("Deleting thread {}.", v["thread_id"].as_str().unwrap_or(""))
+            });
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Abort { thread } => {
             ctx.api.abort(thread).await?;
             if !ctx.json {

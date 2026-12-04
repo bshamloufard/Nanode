@@ -23,8 +23,12 @@ use crate::tokens::TokenSigner;
 pub struct Tunables {
     /// How long a thread may stay `waking` (data-model.md: 10 minutes).
     pub waking_deadline: Duration,
-    /// Wake attempts (generations) before the thread is `failed`.
+    /// Wake attempts (generations) before the thread is `failed`. Also the
+    /// resume attempts of a paused machine that holds unsaved work.
     pub max_wake_attempts: i32,
+    /// After a resume of a paused machine holding unsaved work fails, the
+    /// next is tried this long later, doubling each time (one minute).
+    pub resume_retry_backoff: Duration,
     /// Provider calls retried on `Transient`, per step.
     pub provider_retries: u32,
     /// First backoff between provider retries; doubles each time.
@@ -67,6 +71,24 @@ pub struct Tunables {
     pub create_auth_users: bool,
     /// The identity the agent commits as (`welcome.config.git_user`).
     pub git_user: GitUser,
+    /// Capsule sizes and lifetimes.
+    pub capsule: crate::capsule::CapsuleLimits,
+    /// How long a thread may stay `pausing` (10 minutes).
+    pub pausing_deadline: Duration,
+    /// How long a thread may stay `archiving` (30 minutes). Also how long
+    /// one pass of a deletion has before the reaper takes it on again.
+    pub archiving_deadline: Duration,
+    /// How long `capsule.write` may take (300 s).
+    pub capsule_write_timeout: Duration,
+    /// How long `shutdown` is waited for before a deleted thread's machine
+    /// is destroyed anyway.
+    pub shutdown_wait: Duration,
+    /// The least `idle_to_warm_secs` a user may set (60).
+    pub min_idle_to_warm_secs: u64,
+    /// The least `warm_to_cold_secs` a user may set (3600).
+    pub min_warm_to_cold_secs: u64,
+    /// How long a daemon request's stored answer is kept (24 hours).
+    pub daemon_request_ttl: Duration,
 }
 
 impl Default for Tunables {
@@ -74,6 +96,7 @@ impl Default for Tunables {
         Self {
             waking_deadline: Duration::from_secs(600),
             max_wake_attempts: 3,
+            resume_retry_backoff: Duration::from_secs(60),
             provider_retries: 5,
             provider_backoff: Duration::from_secs(1),
             daemon_lost_after: Duration::from_secs(120),
@@ -95,6 +118,14 @@ impl Default for Tunables {
                 name: "Nanode agent".to_owned(),
                 email: "agent@nanode.invalid".to_owned(),
             },
+            capsule: crate::capsule::CapsuleLimits::default(),
+            pausing_deadline: Duration::from_secs(600),
+            archiving_deadline: Duration::from_secs(1800),
+            capsule_write_timeout: Duration::from_secs(nanode_proto::daemon::CAPSULE_WRITE_TIMEOUT_SECS),
+            shutdown_wait: Duration::from_secs(10),
+            min_idle_to_warm_secs: 60,
+            min_warm_to_cold_secs: 3600,
+            daemon_request_ttl: Duration::from_secs(24 * 60 * 60),
         }
     }
 }
@@ -138,6 +169,8 @@ pub struct CoreInner {
     pub provider: ProviderHandle,
     /// GitHub.
     pub github: Arc<dyn GitHubApi>,
+    /// Capsules.
+    pub capsules: Arc<dyn crate::capsule::Capsules>,
     /// Model calls in flight, shared with the model proxy.
     pub in_flight: InFlight,
     /// Serialises append and fan-out per thread.
@@ -150,6 +183,8 @@ pub struct CoreInner {
     /// a turn's silence from no earlier than this, so daemons get the full
     /// interval to reconnect after a restart.
     pub started_at: chrono::DateTime<chrono::Utc>,
+    /// Wakes the in-process reaper timer after it stopped for lack of work.
+    timer: tokio::sync::Notify,
 }
 
 impl std::ops::Deref for Core {
@@ -181,6 +216,8 @@ pub struct CoreParts {
     pub provider: ProviderHandle,
     /// GitHub.
     pub github: Arc<dyn GitHubApi>,
+    /// Capsules.
+    pub capsules: Arc<dyn crate::capsule::Capsules>,
     /// Model calls in flight.
     pub in_flight: InFlight,
 }
@@ -197,12 +234,25 @@ impl Core {
             verifier: parts.verifier,
             provider: parts.provider,
             github: parts.github,
+            capsules: parts.capsules,
             in_flight: parts.in_flight,
             thread_locks: Mutex::new(HashMap::new()),
             seen_users: Mutex::new(std::collections::HashSet::new()),
             shutdown: tokio_util::sync::CancellationToken::new(),
             started_at: chrono::Utc::now(),
+            timer: tokio::sync::Notify::new(),
         }))
+    }
+
+    /// Start the in-process reaper timer again if it stopped (any request
+    /// or socket does this).
+    pub fn poke(&self) {
+        self.timer.notify_one();
+    }
+
+    /// Wait for [`Core::poke`].
+    pub(crate) async fn poked(&self) {
+        self.timer.notified().await;
     }
 
     fn thread_lock(&self, thread_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {

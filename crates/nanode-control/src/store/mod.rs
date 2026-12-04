@@ -10,6 +10,7 @@
 //! can fan them out ([`crate::core::Core::commit`]).
 
 mod approvals;
+mod capsules;
 mod events;
 mod installations;
 mod lifecycle;
@@ -31,8 +32,9 @@ use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
 pub use approvals::{ApprovalRow, DecideOutcome, NewApproval};
+pub use capsules::{CapsuleRecord, CapsuleRecorded, CapsuleThreadRow, CapsuleTx};
 pub use events::{DaemonAppend, NewEvent, Origin};
-pub use lifecycle::{WakeBegin, WakeStep};
+pub use lifecycle::{ANY_STATE, DueThreads, Move, RestoreFailed, ResumeRetry, WakeBegin, WakeStep, WakeWay};
 pub use requests::{LinkedArtifact, StoredResponse};
 pub use sandboxes::{SandboxRow, SessionCheck};
 pub use settings::SettingsRow;
@@ -137,7 +139,8 @@ pub(crate) const THREAD_COLS: &str = "id, user_id, title, repo, model, state, st
      last_activity_at, last_used_at, open_turn_id, turn_started_at, last_daemon_output_at, pending_abort, \
      abort_requested_at, recovery_turn_id, daemon_boot_id, acked_event_n, wake_attempts, archived_at, \
      created_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, model_calls, \
-     model_cost_usd_micros, sandbox_secs, sandbox_cost_usd_micros, stored_bytes";
+     model_cost_usd_micros, sandbox_secs, sandbox_cost_usd_micros, stored_bytes, capsule_stale, capsule_n, \
+     woken_for, restore_n, restore_fallback_n";
 
 /// A `threads` row.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
@@ -216,6 +219,18 @@ pub struct ThreadRow {
     pub sandbox_cost_usd_micros: i64,
     /// Usage totals.
     pub stored_bytes: i64,
+    /// A pause went ahead without a fresh capsule; cleared by the next
+    /// committed capsule.
+    pub capsule_stale: bool,
+    /// The latest committed capsule.
+    pub capsule_n: Option<i64>,
+    /// Why the thread last entered `waking`.
+    pub woken_for: Option<String>,
+    /// The capsule the current generation is to restore, until
+    /// `restore.done`.
+    pub restore_n: Option<i64>,
+    /// The capsule to try if `restore_n` fails.
+    pub restore_fallback_n: Option<i64>,
 }
 
 fn unsigned(v: i64) -> u64 {

@@ -45,6 +45,7 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+nanode-fakes = { path = "../nanode-fakes" }
 aws-lc-rs.workspace = true
 tempfile.workspace = true
 tokio-tungstenite.workspace = true

@@ -50,6 +50,10 @@ pub struct LocalSandboxConfig {
     /// Nanode's Pi extension directory (`NANODE_LOCAL_EXTENSION_DIR`),
     /// handed to the daemon as `NANODE_EXTENSION_DIR`.
     pub extension_dir: Option<PathBuf>,
+    /// The user the daemon runs the agent as (`NANODE_LOCAL_AGENT_USER`),
+    /// for a control plane running as root. Without one the agent runs as
+    /// the daemon's own user.
+    pub agent_user: Option<String>,
 }
 
 /// GitHub App settings. Present only when an App is configured.
@@ -103,6 +107,23 @@ pub struct AnthropicConfig {
     pub pricing_table_path: Option<PathBuf>,
 }
 
+/// The S3-compatible bucket capsules are kept in. With Supabase Storage the
+/// endpoint is `https://<ref>.storage.supabase.co/storage/v1/s3`.
+#[derive(Debug, Clone)]
+pub struct S3Config {
+    /// The endpoint, possibly with a path prefix, without a trailing slash
+    /// (`S3_ENDPOINT`). Addressing is path-style: `{endpoint}/{bucket}/{key}`.
+    pub endpoint: Url,
+    /// The signing region (`S3_REGION`).
+    pub region: String,
+    /// The bucket (`S3_BUCKET`).
+    pub bucket: String,
+    /// The access key id (`S3_ACCESS_KEY_ID`).
+    pub access_key_id: String,
+    /// The secret key (`S3_SECRET_ACCESS_KEY`). Never leaves this process.
+    pub secret_access_key: Secret,
+}
+
 /// Every setting of the control plane.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -139,6 +160,9 @@ pub struct Config {
     pub github_api_version: String,
     /// The GitHub App, when configured.
     pub github_app: Option<GitHubAppConfig>,
+    /// Object storage for capsules. `None` when `S3_ENDPOINT` is unset:
+    /// the service runs, but no capsule can be written.
+    pub s3: Option<S3Config>,
     /// The sandbox provider.
     pub sandbox: SandboxProviderConfig,
     /// `SandboxSpec.image` (`NANODE_SANDBOX_IMAGE`).
@@ -233,6 +257,17 @@ impl Config {
             }),
         };
 
+        let s3 = match opt("S3_ENDPOINT") {
+            None => None,
+            Some(endpoint) => Some(S3Config {
+                endpoint: url("S3_ENDPOINT", endpoint)?,
+                region: req("S3_REGION")?,
+                bucket: req("S3_BUCKET")?,
+                access_key_id: req("S3_ACCESS_KEY_ID")?,
+                secret_access_key: Secret::new(req("S3_SECRET_ACCESS_KEY")?),
+            }),
+        };
+
         let sandbox = match opt("NANODE_SANDBOX_PROVIDER").as_deref() {
             None | Some("daytona") => SandboxProviderConfig::Daytona,
             Some("local") => {
@@ -248,6 +283,7 @@ impl Config {
                     daemon_bin: req("NANODE_LOCAL_DAEMON_BIN")?.into(),
                     pi_bin: opt("NANODE_LOCAL_PI_BIN").map(Into::into),
                     extension_dir: opt("NANODE_LOCAL_EXTENSION_DIR").map(Into::into),
+                    agent_user: opt("NANODE_LOCAL_AGENT_USER"),
                 })
             }
             Some(other) => {
@@ -300,6 +336,7 @@ impl Config {
             )?,
             github_api_version: opt("GITHUB_API_VERSION").unwrap_or_else(|| "2026-03-10".to_owned()),
             github_app,
+            s3,
             sandbox,
             sandbox_image: opt("NANODE_SANDBOX_IMAGE").unwrap_or_else(|| "default".to_owned()),
             sandbox_size: opt("NANODE_SANDBOX_SIZE").unwrap_or_else(|| "medium".to_owned()),
@@ -421,5 +458,35 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn the_local_agent_user_is_optional() {
+        let with = |agent_user: Option<&'static str>| {
+            move |name: &str| match name {
+                "NANODE_SANDBOX_PROVIDER" => Some("local".to_owned()),
+                "NANODE_ALLOW_INSECURE_LOCAL_PROVIDER" => Some("1".to_owned()),
+                "NANODE_LOCAL_SANDBOX_ROOT" => Some("/tmp/sandboxes".to_owned()),
+                "NANODE_LOCAL_DAEMON_BIN" => Some("/usr/local/bin/nanoded".to_owned()),
+                "NANODE_LOCAL_AGENT_USER" => agent_user.map(str::to_owned),
+                "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                _ => None,
+            }
+        };
+        let agent_user = |config: Config| match config.sandbox {
+            SandboxProviderConfig::Local(local) => local.agent_user,
+            other => panic!("not the local provider: {other:?}"),
+        };
+        assert_eq!(agent_user(Config::from_lookup(with(None)).expect("config")), None);
+        assert_eq!(
+            agent_user(Config::from_lookup(with(Some(" "))).expect("config")),
+            None
+        );
+        assert_eq!(
+            agent_user(Config::from_lookup(with(Some("agent"))).expect("config")).as_deref(),
+            Some("agent")
+        );
     }
 }

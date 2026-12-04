@@ -1,7 +1,7 @@
 //! The end-to-end harness: a whole Nanode system inside one test.
 //!
 //! [`System::start`] makes a fresh database, starts the fakes of Anthropic,
-//! Supabase Auth and GitHub, seeds `acme/web` with one file, starts the
+//! Supabase Auth, GitHub and S3, seeds `acme/web` with one file, starts the
 //! control plane on port 0 with the local provider (the real `nanoded`,
 //! the real Pi from `harness/node_modules`, the extension from
 //! `extensions/nanode`) and signs a user in with the real `nanode` binary.
@@ -15,12 +15,14 @@
 
 pub mod bins;
 pub mod db;
+pub mod git;
 pub mod nanode;
 pub mod relay;
 pub mod system;
 
+pub use git::RepoState;
 pub use nanode::{Device, Output, Records, Running, files_containing};
 pub use system::{
-    DEFAULT_BRANCH, Options, REPO_NAME, REPO_OWNER, SEED_FILE, SEED_TEXT, StartError, StoredEvent, System,
-    TestUser,
+    AgentUser, DEFAULT_BRANCH, Options, REPO_NAME, REPO_OWNER, SEED_FILE, SEED_TEXT, StartError, StoredEvent,
+    System, TestUser, ThreadRow,
 };

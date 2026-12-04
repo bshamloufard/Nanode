@@ -25,6 +25,10 @@ pub struct SandboxRow {
     pub state: String,
     /// Size class.
     pub size: String,
+    /// When the row was written, just before `create`.
+    pub created_at: DateTime<Utc>,
+    /// When the provider paused it; cleared on resume.
+    pub paused_at: Option<DateTime<Utc>>,
     /// When destroyed.
     pub destroyed_at: Option<DateTime<Utc>>,
     /// Last sign of its daemon.
@@ -39,7 +43,8 @@ pub struct SandboxRow {
     pub pending_session_jti: Option<Uuid>,
 }
 
-const SANDBOX_COLS: &str = "id, thread_id, generation, key, provider, provider_ref, state, size, destroyed_at, \
+const SANDBOX_COLS: &str = "id, thread_id, generation, key, provider, provider_ref, state, size, created_at, \
+     paused_at, destroyed_at, \
      last_seen_at, boot_jti, boot_used_at, session_jti, pending_session_jti";
 
 /// How a session token stands against the sandbox row.
@@ -109,6 +114,22 @@ impl Store {
 
     /// Use a boot token: true exactly once per token, for the current
     /// generation's sandbox.
+    /// Whether the boot token `jti` of `generation` is still unused. The
+    /// welcome spends it with [`Store::use_boot_token`] once it has all it
+    /// needs, so a failure before that leaves it usable.
+    pub async fn boot_token_unused(&self, thread_id: Uuid, generation: i64, jti: Uuid) -> StoreResult<bool> {
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM sandboxes
+                            WHERE thread_id = $1 AND generation = $2 AND boot_jti = $3
+                              AND boot_used_at IS NULL AND destroyed_at IS NULL)",
+        )
+        .bind(thread_id)
+        .bind(generation)
+        .bind(jti)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub async fn use_boot_token(&self, thread_id: Uuid, generation: i64, jti: Uuid) -> StoreResult<bool> {
         let used = sqlx::query(
             "UPDATE sandboxes SET boot_used_at = now(), last_seen_at = now()
@@ -181,6 +202,71 @@ impl Store {
         .bind(jti)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// The sandbox with this row id.
+    pub async fn sandbox_by_id(&self, id: Uuid) -> StoreResult<Option<SandboxRow>> {
+        let sql = format!("SELECT {SANDBOX_COLS} FROM sandboxes WHERE id = $1");
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    /// The sandbox with this key, with its thread's state and generation.
+    pub async fn sandbox_by_key(&self, key: &str) -> StoreResult<Option<(SandboxRow, String, i64)>> {
+        let sql = format!("SELECT {SANDBOX_COLS} FROM sandboxes WHERE key = $1");
+        let Some(row): Option<SandboxRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let thread: Option<(String, i64)> =
+            sqlx::query_as("SELECT state, generation FROM threads WHERE id = $1")
+                .bind(row.thread_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(thread.map(|(state, generation)| (row, state, generation)))
+    }
+
+    /// Live rows whose `create` never returned, written more than `older`
+    /// ago, and not the current generation of a `waking` thread.
+    pub async fn unconfirmed_sandboxes(&self, older: std::time::Duration) -> StoreResult<Vec<SandboxRow>> {
+        let cols = SANDBOX_COLS
+            .split(", ")
+            .map(|c| format!("s.{}", c.trim()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT {cols} FROM sandboxes s JOIN threads t ON t.id = s.thread_id
+             WHERE s.destroyed_at IS NULL AND s.provider_ref = ''
+               AND s.created_at < now() - make_interval(secs => $1)
+               AND NOT (t.state = 'waking' AND t.generation = s.generation)"
+        );
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(older.as_secs_f64())
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    /// The provider paused the machine.
+    pub async fn sandbox_paused(&self, id: Uuid) -> StoreResult<()> {
+        sqlx::query("UPDATE sandboxes SET paused_at = COALESCE(paused_at, now()) WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The provider resumed the machine.
+    pub async fn sandbox_resumed(&self, id: Uuid) -> StoreResult<()> {
+        sqlx::query("UPDATE sandboxes SET paused_at = NULL WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

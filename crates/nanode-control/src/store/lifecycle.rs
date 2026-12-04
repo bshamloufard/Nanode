@@ -1,42 +1,56 @@
 //! Lifecycle moves (data-model.md, Thread lifecycle). Every move is a
-//! compare-and-swap on `(id, state)`; every move into `waking` first takes
-//! the user's transaction-scoped advisory lock and counts the user's awake
-//! threads.
+//! compare-and-swap on `(id, state)`; every move into `waking` from a
+//! sleeping state first takes the user's transaction-scoped advisory lock
+//! and counts the user's awake threads.
 
 use std::time::Duration;
 
-use chrono::Utc;
-use nanode_proto::EventData;
+use chrono::{DateTime, Utc};
 use nanode_proto::common::{ErrorInfo, ResolvedBy, ThreadState, ThreadStateReason, TurnStatus};
-use nanode_proto::events::{ThreadStateChanged, TurnCompleted};
+use nanode_proto::daemon::RestoreDone;
+use nanode_proto::events::{Notice, NoticeLevel, ThreadRestored, ThreadStateChanged, TurnCompleted};
+use nanode_proto::{ErrorCode, EventData};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::approvals::cancel_turn;
 use super::events::append_into;
-use super::{Committed, LedgerTotals, NewEvent, Store, StoreError, StoreResult, user_lock_key};
+use super::{
+    Committed, LedgerTotals, NewEvent, Store, StoreError, StoreResult, THREAD_COLS, ThreadRow, user_lock_key,
+};
+use crate::capsule::{CAPSULE_FAILING, CAPSULE_INCOMPLETE};
 
 /// What an attempt to move a thread into `waking` did.
 #[derive(Debug)]
 pub enum WakeBegin {
-    /// Moved into `waking` with a new generation and its sandbox row.
+    /// Moved into `waking`, with the generation to drive.
     Woken(WakeStep),
     /// The user is at `max_active_threads`: `waiting_for_slot_at` is set.
     Waiting(Committed),
     /// Already `waking`, `active` or `pausing`.
     Awake,
-    /// In a state this phase does not wake from (`warm`, `archiving`,
-    /// `deleting`), or gone.
+    /// `archiving` or `deleting` (the step in flight wakes it when it ends),
+    /// or gone.
     NotNow,
 }
 
-/// A generation to drive: its sandbox row was written before any provider
-/// call (data-model.md, Rules).
+/// How a generation gets its machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeWay {
+    /// A new machine: create it, start the daemon, and restore
+    /// `threads.restore_n` when it is set.
+    Fresh,
+    /// The paused machine of this generation: resume it.
+    Resume,
+}
+
+/// A generation to drive. For [`WakeWay::Fresh`] its sandbox row was
+/// written before any provider call (data-model.md, Rules).
 #[derive(Debug)]
 pub struct WakeStep {
     /// What was committed.
     pub committed: Committed,
-    /// The new generation.
+    /// The generation.
     pub generation: i64,
     /// Its `sandboxes` row.
     pub sandbox_id: Uuid,
@@ -44,7 +58,105 @@ pub struct WakeStep {
     pub key: String,
     /// Attempts so far, this one included.
     pub attempts: i32,
+    /// Create or resume.
+    pub way: WakeWay,
 }
+
+/// What a failed restore leads to.
+#[derive(Debug)]
+pub enum RestoreFailed {
+    /// A new generation that restores the older capsule.
+    Retry(Box<WakeStep>),
+    /// Nothing older to try: the caller fails the thread.
+    Fail,
+    /// The thread moved on; nothing to do.
+    Stale,
+}
+
+/// What a failed resume of a paused machine holding unsaved work leads to.
+#[derive(Debug)]
+pub enum ResumeRetry {
+    /// Back to `warm`; the resume is tried again after `resume_retry_at`.
+    Later(Box<Committed>),
+    /// The attempts are used up: the caller fails the thread, keeping the
+    /// machine.
+    Exhausted,
+}
+
+/// What the reaper's first query found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DueThreads {
+    /// Threads some step of the tick may act on now.
+    pub due: i64,
+    /// Threads `waking`, `active`, `pausing`, `archiving` or `deleting`.
+    pub busy: i64,
+    /// When the next `warm` thread ages past its `warm_to_cold_secs`.
+    pub next_at: Option<DateTime<Utc>>,
+}
+
+/// One compare-and-swap move.
+#[derive(Debug, Clone)]
+pub struct Move<'a> {
+    /// The states it may start from.
+    pub from: &'a [&'a str],
+    /// The state it ends in.
+    pub to: ThreadState,
+    /// `thread.state.reason`.
+    pub reason: ThreadStateReason,
+    /// `thread.state.detail`.
+    pub detail: Option<String>,
+    /// The new state's deadline; `None` clears it.
+    pub deadline: Option<Duration>,
+    /// Bump the generation, so no token of the current machine is accepted
+    /// again.
+    pub bump_generation: bool,
+}
+
+impl<'a> Move<'a> {
+    /// A move with no detail, deadline or generation bump.
+    pub fn new(from: &'a [&'a str], to: ThreadState, reason: ThreadStateReason) -> Self {
+        Self {
+            from,
+            to,
+            reason,
+            detail: None,
+            deadline: None,
+            bump_generation: false,
+        }
+    }
+
+    /// With a deadline.
+    #[must_use]
+    pub fn deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    /// Bumping the generation.
+    #[must_use]
+    pub fn bump(mut self) -> Self {
+        self.bump_generation = true;
+        self
+    }
+
+    /// With a detail for people.
+    #[must_use]
+    pub fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+}
+
+/// Every state, for a move that may start anywhere.
+pub const ANY_STATE: &[&str] = &[
+    "cold",
+    "waking",
+    "active",
+    "pausing",
+    "warm",
+    "archiving",
+    "failed",
+];
 
 fn state_event(
     state: ThreadState,
@@ -69,27 +181,34 @@ async fn lock_user(conn: &mut PgConnection, user_id: Uuid) -> StoreResult<()> {
     Ok(())
 }
 
-/// Bump the generation, set the waking deadline and write the new sandbox
-/// row. The thread must be `waking` at generation `from_generation`.
+fn secs(d: Duration) -> f64 {
+    d.as_secs_f64()
+}
+
+/// Bump the generation, set the waking deadline, choose the capsule to
+/// restore (`restore`, or else the latest) and write the new sandbox row.
+/// The thread must be `waking` at generation `from_generation`.
 async fn new_generation(
     conn: &mut PgConnection,
     thread_id: Uuid,
     from_generation: i64,
     deadline: Duration,
-    provider: &str,
-    size: &str,
-) -> StoreResult<Option<(i64, Uuid, String, i32)>> {
+    (provider, size): (&str, &str),
+    restore: Option<i64>,
+) -> StoreResult<Option<WakeStep>> {
     let sandbox_id = Uuid::now_v7();
     let row: Option<(i64, i32)> = sqlx::query_as(
         "UPDATE threads SET generation = generation + 1, wake_attempts = wake_attempts + 1,
-           state_deadline = now() + make_interval(secs => $3), sandbox_id = $4
+           state_deadline = now() + make_interval(secs => $3), sandbox_id = $4,
+           restore_n = COALESCE($5, capsule_n), restore_fallback_n = NULL
          WHERE id = $1 AND state = 'waking' AND generation = $2
          RETURNING generation, wake_attempts",
     )
     .bind(thread_id)
     .bind(from_generation)
-    .bind(deadline.as_secs_f64())
+    .bind(secs(deadline))
     .bind(sandbox_id)
+    .bind(restore)
     .fetch_optional(&mut *conn)
     .await?;
     let Some((generation, attempts)) = row else {
@@ -108,34 +227,47 @@ async fn new_generation(
     .bind(size)
     .execute(&mut *conn)
     .await?;
-    Ok(Some((generation, sandbox_id, key, attempts)))
+    Ok(Some(WakeStep {
+        committed: Committed::none(),
+        generation,
+        sandbox_id,
+        key,
+        attempts,
+        way: WakeWay::Fresh,
+    }))
 }
 
-/// Move the thread from one of `from` to `to` (compare-and-swap) and append
-/// `thread.state`. `None` when the thread was not in one of `from`.
-#[allow(clippy::too_many_arguments)]
+/// Make `m` (compare-and-swap) and append `thread.state`. `false` when the
+/// thread was not in one of `m.from`.
 async fn cas_state(
     conn: &mut PgConnection,
     thread_id: Uuid,
-    from: &[&str],
-    to: &ThreadState,
-    reason: ThreadStateReason,
-    detail: Option<String>,
-    bump_generation: bool,
+    m: &Move<'_>,
     committed: &mut Committed,
 ) -> StoreResult<bool> {
-    let from: Vec<String> = from.iter().map(|s| (*s).to_owned()).collect();
+    let from: Vec<String> = m.from.iter().map(|s| (*s).to_owned()).collect();
     let moved = sqlx::query(
-        "UPDATE threads SET state = $3, state_since = now(), state_deadline = NULL,
+        "UPDATE threads SET state = $3, state_since = now(),
+           state_deadline = CASE WHEN $5::float8 IS NULL THEN NULL
+                                 ELSE now() + make_interval(secs => $5::float8) END,
            generation = generation + CASE WHEN $4 THEN 1 ELSE 0 END,
-           wake_attempts = CASE WHEN $3 IN ('active', 'cold') THEN 0 ELSE wake_attempts END,
+           wake_attempts = CASE WHEN $3 IN ('active', 'cold', 'warm', 'pausing', 'archiving', 'deleting')
+                                THEN 0 ELSE wake_attempts END,
+           woken_for = CASE WHEN $3 = 'waking' THEN $6 ELSE woken_for END,
+           resume_failures = CASE WHEN $3 IN ('active', 'cold', 'deleting') THEN 0 ELSE resume_failures END,
+           resume_retry_at = CASE WHEN $3 IN ('active', 'cold', 'deleting') THEN NULL ELSE resume_retry_at END,
+           restore_n = CASE WHEN $3 IN ('cold', 'failed', 'deleting', 'warm') THEN NULL ELSE restore_n END,
+           restore_fallback_n = CASE WHEN $3 IN ('cold', 'failed', 'deleting', 'warm') THEN NULL
+                                     ELSE restore_fallback_n END,
            rev = rev + 1
          WHERE id = $1 AND state = ANY($2)",
     )
     .bind(thread_id)
     .bind(&from)
-    .bind(to.as_str())
-    .bind(bump_generation)
+    .bind(m.to.as_str())
+    .bind(m.bump_generation)
+    .bind(m.deadline.map(secs))
+    .bind(m.reason.as_str())
     .execute(&mut *conn)
     .await?
     .rows_affected();
@@ -145,16 +277,92 @@ async fn cas_state(
     append_into(
         conn,
         thread_id,
-        &state_event(to.clone(), reason, detail)?,
+        &state_event(m.to.clone(), m.reason.clone(), m.detail.clone())?,
         committed,
     )
     .await?;
     Ok(true)
 }
 
+/// The user's `max_active_threads`, and how many of their threads are
+/// `waking`, `active` or `pausing`. Under the user's lock.
+async fn awake_and_cap(conn: &mut PgConnection, user_id: Uuid) -> StoreResult<(i64, i64)> {
+    let max_active: i32 = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT max_active_threads FROM user_settings WHERE user_id = $1), 5)",
+    )
+    .bind(user_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let awake: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM threads WHERE user_id = $1 AND state IN ('waking', 'active', 'pausing')",
+    )
+    .bind(user_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok((awake, i64::from(max_active)))
+}
+
+/// The user's `idle_to_warm_secs`, for a query over `threads t`.
+const IDLE_SECS: &str =
+    "COALESCE((SELECT idle_to_warm_secs FROM user_settings s WHERE s.user_id = t.user_id), 600)";
+/// The user's `warm_to_cold_secs`, for a query over `threads t`.
+const WARM_SECS: &str =
+    "COALESCE((SELECT warm_to_cold_secs FROM user_settings s WHERE s.user_id = t.user_id), 259200)";
+
+/// When a `warm` thread is due to be archived, or, with `capsule_stale`
+/// set, woken to write a capsule: once warm for the user's
+/// `warm_to_cold_secs`, and for a stale one not before `capsule_retry_at`.
+const WARM_DUE_AT: &str = "GREATEST(t.state_since + make_interval(secs => COALESCE(
+      (SELECT warm_to_cold_secs FROM user_settings s WHERE s.user_id = t.user_id), 259200)),
+      CASE WHEN t.capsule_stale THEN t.capsule_retry_at END)";
+
+/// A thread whose latest capsule was found incomplete: not archived until
+/// a later capsule.
+const HELD_INCOMPLETE: &str = "COALESCE(t.capsule_incomplete_n = t.capsule_n, false)";
+
+/// A `warm` thread the reaper has something to do for.
+const WARM_DUE: &str = "(t.capsule_stale OR NOT COALESCE(t.capsule_incomplete_n = t.capsule_n, false))";
+
+/// The longest delay between two capsule attempts of a stale thread.
+const CAPSULE_RETRY_MAX_SECS: i64 = 24 * 60 * 60;
+
+/// A `failed` thread wakes only for an input newer than its failure: the
+/// inputs that were waiting when it failed would make a thread that cannot
+/// start loop.
+const FAILED_WAKES: &str = "t.state = 'failed' AND t.last_input_seq > t.delivered_input_seq
+      AND t.last_input_seq > COALESCE(
+      (SELECT max(seq) FROM events e WHERE e.thread_id = t.id AND e.type = 'thread.state'), 0)";
+
+/// Whether the thread has a paused machine at `generation` that no
+/// destroy has taken.
+async fn paused_machine(conn: &mut PgConnection, thread_id: Uuid, generation: i64) -> StoreResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sandboxes
+           WHERE thread_id = $1 AND generation = $2 AND destroyed_at IS NULL
+             AND provider_ref <> '' AND paused_at IS NOT NULL)",
+    )
+    .bind(thread_id)
+    .bind(generation)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+/// `active` threads to pause: no turn, nothing waiting, no restore
+/// pending, and idle or woken to write a capsule.
+/// `state, generation, restore_n, restore_fallback_n, capsule_n`.
+type RestoreRow = (String, i64, Option<i64>, Option<i64>, Option<i64>);
+
+/// `state, generation, restore_n, capsule_n, capsule_stale`.
+type RestoreDoneRow = (String, i64, Option<i64>, Option<i64>, bool);
+
+const PAUSE_DUE: &str = "t.state = 'active' AND t.open_turn_id IS NULL
+      AND t.last_input_seq <= t.delivered_input_seq AND t.restore_n IS NULL";
+
 impl Store {
-    /// Move a `cold` (or `failed`, by way of `cold`) thread into `waking`
-    /// under the user's lock, or mark it waiting for a slot.
+    /// Move a sleeping thread into `waking` under the user's lock, or mark
+    /// it waiting for a slot. From `cold` (and `failed`, by way of `cold`) a
+    /// new generation is made; from `warm` the paused machine is resumed when
+    /// its row says it is there.
     pub async fn begin_wake(
         &self,
         thread_id: Uuid,
@@ -172,52 +380,49 @@ impl Store {
         };
         let mut tx = self.pool.begin().await?;
         lock_user(&mut tx, user_id).await?;
-        let row: Option<(String, i64)> =
-            sqlx::query_as("SELECT state, generation FROM threads WHERE id = $1 FOR UPDATE")
-                .bind(thread_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some((state, generation)) = row else {
+        let row: Option<(String, i64, bool)> = sqlx::query_as(
+            "SELECT state, generation, COALESCE(resume_retry_at > now(), false) FROM threads
+             WHERE id = $1 FOR UPDATE",
+        )
+        .bind(thread_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((state, generation, resume_later)) = row else {
             return Ok(WakeBegin::NotNow);
         };
         let mut committed = Committed::none();
-        match ThreadState::from(state.as_str()) {
-            ThreadState::Cold => {}
+        let from = match ThreadState::from(state.as_str()) {
+            ThreadState::Cold => "cold",
+            // A failed resume is tried again only after its delay.
+            ThreadState::Warm if resume_later => return Ok(WakeBegin::NotNow),
+            ThreadState::Warm => "warm",
+            // A machine kept when its resumes failed is resumed again.
+            ThreadState::Failed if paused_machine(&mut tx, thread_id, generation).await? => {
+                sqlx::query("UPDATE threads SET resume_failures = 0, resume_retry_at = NULL WHERE id = $1")
+                    .bind(thread_id)
+                    .execute(&mut *tx)
+                    .await?;
+                "failed"
+            }
             ThreadState::Failed => {
                 cas_state(
                     &mut tx,
                     thread_id,
-                    &["failed"],
-                    &ThreadState::Cold,
-                    reason.clone(),
-                    None,
-                    false,
+                    &Move::new(&["failed"], ThreadState::Cold, reason.clone()),
                     &mut committed,
                 )
                 .await?;
+                "cold"
             }
             ThreadState::Waking | ThreadState::Active | ThreadState::Pausing => return Ok(WakeBegin::Awake),
-            // Warm and archiving threads wake in phase 3 (resume or restore).
             _ => return Ok(WakeBegin::NotNow),
-        }
-        let max_active: i32 = sqlx::query_scalar(
-            "SELECT COALESCE((SELECT max_active_threads FROM user_settings WHERE user_id = $1), 5)",
-        )
-        .bind(user_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        let awake: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM threads WHERE user_id = $1 AND state IN ('waking', 'active', 'pausing')",
-        )
-        .bind(user_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if awake >= i64::from(max_active) {
+        };
+        let (awake, cap) = awake_and_cap(&mut tx, user_id).await?;
+        if awake >= cap {
             let sql = format!(
                 "UPDATE threads SET waiting_for_slot_at = COALESCE(waiting_for_slot_at, now()),
                    rev = rev + CASE WHEN waiting_for_slot_at IS NULL THEN 1 ELSE 0 END
-                 WHERE id = $1 RETURNING {}",
-                super::THREAD_COLS
+                 WHERE id = $1 RETURNING {THREAD_COLS}"
             );
             let thread = sqlx::query_as(sqlx::AssertSqlSafe(sql))
                 .bind(thread_id)
@@ -227,39 +432,55 @@ impl Store {
             committed.thread = Some(thread);
             return Ok(WakeBegin::Waiting(committed));
         }
-        sqlx::query(
-            "UPDATE threads SET state = 'waking', state_since = now(), waiting_for_slot_at = NULL,
-               wake_attempts = 0, rev = rev + 1
-             WHERE id = $1 AND state = 'cold'",
-        )
-        .bind(thread_id)
-        .execute(&mut *tx)
-        .await?;
-        append_into(
-            &mut tx,
-            thread_id,
-            &state_event(ThreadState::Waking, reason, None)?,
-            &mut committed,
-        )
-        .await?;
-        let Some((generation, sandbox_id, key, attempts)) =
-            new_generation(&mut tx, thread_id, generation, deadline, provider, size).await?
+        let from_states = [from];
+        let waking = Move::new(&from_states, ThreadState::Waking, reason).deadline(deadline);
+        if !cas_state(&mut tx, thread_id, &waking, &mut committed).await? {
+            return Err(StoreError::Corrupt("thread moved under its row lock".into()));
+        }
+        sqlx::query("UPDATE threads SET waiting_for_slot_at = NULL, wake_attempts = 0 WHERE id = $1")
+            .bind(thread_id)
+            .execute(&mut *tx)
+            .await?;
+        if from == "warm" || from == "failed" {
+            // The paused machine of this generation, if the row says it is
+            // still there; otherwise restore into a new one.
+            let paused: Option<(Uuid, String)> = sqlx::query_as(
+                "SELECT id, key FROM sandboxes
+                 WHERE thread_id = $1 AND generation = $2 AND destroyed_at IS NULL AND provider_ref <> ''",
+            )
+            .bind(thread_id)
+            .bind(generation)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((sandbox_id, key)) = paused {
+                sqlx::query("UPDATE threads SET wake_attempts = 1, restore_n = NULL WHERE id = $1")
+                    .bind(thread_id)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                return Ok(WakeBegin::Woken(WakeStep {
+                    committed,
+                    generation,
+                    sandbox_id,
+                    key,
+                    attempts: 1,
+                    way: WakeWay::Resume,
+                }));
+            }
+        }
+        let Some(mut step) =
+            new_generation(&mut tx, thread_id, generation, deadline, (provider, size), None).await?
         else {
             return Err(StoreError::Corrupt("waking thread lost its row".into()));
         };
         tx.commit().await?;
-        Ok(WakeBegin::Woken(WakeStep {
-            committed,
-            generation,
-            sandbox_id,
-            key,
-            attempts,
-        }))
+        step.committed = committed;
+        Ok(WakeBegin::Woken(step))
     }
 
     /// Start another attempt of a `waking` thread at `generation`: a new
-    /// generation and sandbox row, the deadline moved. `None` when the thread
-    /// moved meanwhile.
+    /// generation and sandbox row, the deadline moved, restoring the latest
+    /// capsule. `None` when the thread moved meanwhile.
     pub async fn redrive_waking(
         &self,
         thread_id: Uuid,
@@ -269,26 +490,61 @@ impl Store {
         size: &str,
     ) -> StoreResult<Option<WakeStep>> {
         let mut tx = self.pool.begin().await?;
-        let Some((generation, sandbox_id, key, attempts)) =
-            new_generation(&mut tx, thread_id, generation, deadline, provider, size).await?
+        let Some(step) =
+            new_generation(&mut tx, thread_id, generation, deadline, (provider, size), None).await?
         else {
             return Ok(None);
         };
         tx.commit().await?;
-        Ok(Some(WakeStep {
-            committed: Committed::none(),
-            generation,
-            sandbox_id,
-            key,
-            attempts,
-        }))
+        Ok(Some(step))
     }
 
-    /// `waking` at `generation` → `active`.
+    /// Re-drive a thread whose daemon is lost: from one of `from` into
+    /// `waking` with a new generation that restores the latest capsule
+    /// (data-model.md, Rules). The thread was already counted as awake, so
+    /// no slot is taken. `None` when it was not in `from` or no longer at
+    /// `generation`, the one the caller saw lost.
+    pub async fn redrive_lost(
+        &self,
+        thread_id: Uuid,
+        generation: i64,
+        from: &[&str],
+        detail: String,
+        deadline: Duration,
+        (provider, size): (&str, &str),
+    ) -> StoreResult<Option<WakeStep>> {
+        let mut tx = self.pool.begin().await?;
+        let current: Option<i64> =
+            sqlx::query_scalar("SELECT generation FROM threads WHERE id = $1 FOR UPDATE")
+                .bind(thread_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if current != Some(generation) {
+            return Ok(None);
+        }
+        let mut committed = Committed::none();
+        let waking = Move::new(from, ThreadState::Waking, ThreadStateReason::Error)
+            .deadline(deadline)
+            .detail(detail);
+        if !cas_state(&mut tx, thread_id, &waking, &mut committed).await? {
+            return Ok(None);
+        }
+        let Some(mut step) =
+            new_generation(&mut tx, thread_id, generation, deadline, (provider, size), None).await?
+        else {
+            return Err(StoreError::Corrupt("waking thread lost its row".into()));
+        };
+        tx.commit().await?;
+        step.committed = committed;
+        Ok(Some(step))
+    }
+
+    /// `waking` at `generation` → `active`, once no restore is pending.
     pub async fn activate(&self, thread_id: Uuid, generation: i64) -> StoreResult<Option<Committed>> {
         let mut tx = self.pool.begin().await?;
         let current: Option<i64> = sqlx::query_scalar(
-            "SELECT generation FROM threads WHERE id = $1 AND state = 'waking' FOR UPDATE",
+            "SELECT generation FROM threads WHERE id = $1 AND state = 'waking' AND restore_n IS NULL
+             FOR UPDATE",
         )
         .bind(thread_id)
         .fetch_optional(&mut *tx)
@@ -297,17 +553,38 @@ impl Store {
             return Ok(None);
         }
         let mut committed = Committed::none();
-        cas_state(
-            &mut tx,
-            thread_id,
+        let m = Move::new(
             &["waking"],
-            &ThreadState::Active,
+            ThreadState::Active,
             ThreadStateReason::from("daemon_connected"),
-            None,
-            false,
-            &mut committed,
-        )
-        .await?;
+        );
+        cas_state(&mut tx, thread_id, &m, &mut committed).await?;
+        tx.commit().await?;
+        Ok(Some(committed))
+    }
+
+    /// Make `m` for a thread at `generation` (any generation when `None`).
+    /// `None` when the thread was not in `m.from` at that generation.
+    pub async fn transition(
+        &self,
+        thread_id: Uuid,
+        generation: Option<i64>,
+        m: &Move<'_>,
+    ) -> StoreResult<Option<Committed>> {
+        let mut tx = self.pool.begin().await?;
+        let current: Option<(String, i64)> =
+            sqlx::query_as("SELECT state, generation FROM threads WHERE id = $1 FOR UPDATE")
+                .bind(thread_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((state, at)) = current else {
+            return Ok(None);
+        };
+        if !m.from.contains(&state.as_str()) || generation.is_some_and(|g| g != at) {
+            return Ok(None);
+        }
+        let mut committed = Committed::none();
+        cas_state(&mut tx, thread_id, m, &mut committed).await?;
         tx.commit().await?;
         Ok(Some(committed))
     }
@@ -320,28 +597,92 @@ impl Store {
         generation: i64,
         reason: ThreadStateReason,
     ) -> StoreResult<Option<Committed>> {
+        self.transition(
+            thread_id,
+            Some(generation),
+            &Move::new(&["waking"], ThreadState::Cold, reason).bump(),
+        )
+        .await
+    }
+
+    /// The resume of the paused machine at `generation`, which holds work no
+    /// capsule has, failed (not `NotFound`): back to `warm` with the next
+    /// resume put off by `backoff`, doubled for each earlier failure, or
+    /// [`ResumeRetry::Exhausted`] once `max` resumes have failed. `None`
+    /// when the thread is no longer `waking` at `generation`.
+    pub async fn resume_failed(
+        &self,
+        thread_id: Uuid,
+        generation: i64,
+        max: i32,
+        backoff: Duration,
+        detail: String,
+    ) -> StoreResult<Option<ResumeRetry>> {
         let mut tx = self.pool.begin().await?;
-        let current: Option<i64> = sqlx::query_scalar(
+        let row: Option<(String, i64, i32)> =
+            sqlx::query_as("SELECT state, generation, resume_failures FROM threads WHERE id = $1 FOR UPDATE")
+                .bind(thread_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((state, at, failures)) = row else {
+            return Ok(None);
+        };
+        if state != "waking" || at != generation {
+            return Ok(None);
+        }
+        if failures + 1 >= max {
+            return Ok(Some(ResumeRetry::Exhausted));
+        }
+        let mut committed = Committed::none();
+        let warm = Move::new(&["waking"], ThreadState::Warm, ThreadStateReason::Error).detail(detail);
+        cas_state(&mut tx, thread_id, &warm, &mut committed).await?;
+        sqlx::query(
+            "UPDATE threads SET resume_failures = resume_failures + 1,
+               resume_retry_at = now() + make_interval(secs => $2 * power(2, LEAST(resume_failures, 20)))
+             WHERE id = $1",
+        )
+        .bind(thread_id)
+        .bind(secs(backoff))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(ResumeRetry::Later(Box::new(committed))))
+    }
+
+    /// `waking` at `generation` → `failed` without bumping the generation
+    /// or touching the paused machine, which holds work no capsule has: the
+    /// sweep leaves it, and a later wake resumes it. A `notice` says so.
+    pub async fn fail_keeping_machine(
+        &self,
+        thread_id: Uuid,
+        generation: i64,
+        detail: String,
+    ) -> StoreResult<Option<Committed>> {
+        let mut tx = self.pool.begin().await?;
+        let at: Option<i64> = sqlx::query_scalar(
             "SELECT generation FROM threads WHERE id = $1 AND state = 'waking' FOR UPDATE",
         )
         .bind(thread_id)
         .fetch_optional(&mut *tx)
         .await?;
-        if current != Some(generation) {
+        if at != Some(generation) {
             return Ok(None);
         }
         let mut committed = Committed::none();
-        cas_state(
-            &mut tx,
-            thread_id,
-            &["waking"],
-            &ThreadState::Cold,
-            reason,
+        let failed = Move::new(&["waking"], ThreadState::Failed, ThreadStateReason::Error).detail(detail);
+        cas_state(&mut tx, thread_id, &failed, &mut committed).await?;
+        let notice = NewEvent::control(
             None,
-            true,
-            &mut committed,
-        )
-        .await?;
+            &EventData::Notice(Notice {
+                level: NoticeLevel::Error,
+                code: ErrorCode::Unavailable,
+                message:
+                    "The thread's machine could not be resumed. It is kept, with the work not yet saved; \
+                          a new message tries again."
+                        .to_owned(),
+            }),
+        )?;
+        append_into(&mut tx, thread_id, &notice, &mut committed).await?;
         tx.commit().await?;
         Ok(Some(committed))
     }
@@ -355,24 +696,429 @@ impl Store {
         from: &[&str],
         detail: Option<String>,
     ) -> StoreResult<Option<Committed>> {
+        let mut m = Move::new(from, ThreadState::Failed, ThreadStateReason::Error).bump();
+        m.detail = detail;
+        self.transition(thread_id, None, &m).await
+    }
+
+    /// `active` → `pausing`, if the thread has no open turn, no input
+    /// waiting and no restore pending, and either was woken for
+    /// `capsule_stale` or has been idle for the user's `idle_to_warm_secs`.
+    /// Clears `woken_for`. Returns the reason with what was committed.
+    pub async fn begin_pause(
+        &self,
+        thread_id: Uuid,
+        deadline: Duration,
+    ) -> StoreResult<Option<(ThreadStateReason, Committed)>> {
         let mut tx = self.pool.begin().await?;
-        let mut committed = Committed::none();
-        if !cas_state(
-            &mut tx,
-            thread_id,
-            from,
-            &ThreadState::Failed,
-            ThreadStateReason::Error,
-            detail,
-            true,
-            &mut committed,
-        )
-        .await?
-        {
+        let sql = format!(
+            "SELECT t.woken_for FROM threads t
+             WHERE t.id = $1 AND {PAUSE_DUE}
+               AND (t.woken_for = 'capsule_stale'
+                    OR GREATEST(t.last_used_at, t.state_since) < now() - make_interval(secs => {IDLE_SECS}))
+             FOR UPDATE"
+        );
+        let row: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(thread_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(woken_for) = row else {
             return Ok(None);
+        };
+        let reason = if woken_for.as_deref() == Some("capsule_stale") {
+            ThreadStateReason::CapsuleStale
+        } else {
+            ThreadStateReason::Idle
+        };
+        let mut committed = Committed::none();
+        let m = Move::new(&["active"], ThreadState::Pausing, reason.clone()).deadline(deadline);
+        cas_state(&mut tx, thread_id, &m, &mut committed).await?;
+        sqlx::query("UPDATE threads SET woken_for = NULL WHERE id = $1")
+            .bind(thread_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some((reason, committed)))
+    }
+
+    /// `warm` → `archiving`, if the thread has been warm for the user's
+    /// `warm_to_cold_secs` and its latest capsule is not stale.
+    pub async fn begin_archive(&self, thread_id: Uuid, deadline: Duration) -> StoreResult<Option<Committed>> {
+        let mut tx = self.pool.begin().await?;
+        let sql = format!(
+            "SELECT t.id FROM threads t
+             WHERE t.id = $1 AND t.state = 'warm' AND NOT t.capsule_stale AND NOT {HELD_INCOMPLETE}
+               AND t.state_since < now() - make_interval(secs => {WARM_SECS})
+             FOR UPDATE"
+        );
+        let found: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(thread_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if found.is_none() {
+            return Ok(None);
+        }
+        let mut committed = Committed::none();
+        let m = Move::new(&["warm"], ThreadState::Archiving, ThreadStateReason::Aged).deadline(deadline);
+        cas_state(&mut tx, thread_id, &m, &mut committed).await?;
+        tx.commit().await?;
+        Ok(Some(committed))
+    }
+
+    /// Any state but `deleting` → `deleting`, bumping the generation so no
+    /// daemon token is accepted again. `None` when already `deleting` or
+    /// gone.
+    pub async fn begin_delete(&self, thread_id: Uuid, deadline: Duration) -> StoreResult<Option<Committed>> {
+        self.transition(
+            thread_id,
+            None,
+            &Move::new(ANY_STATE, ThreadState::Deleting, ThreadStateReason::Deleted)
+                .deadline(deadline)
+                .bump(),
+        )
+        .await
+    }
+
+    /// Delete a `deleting` thread's row. Every row that refers to it goes
+    /// with it (the foreign keys cascade), except its `usage_ledger` rows,
+    /// whose `thread_id` becomes null. Returns the last `rev` and the owner,
+    /// or `None` when there was no such `deleting` thread.
+    pub async fn delete_thread_row(&self, thread_id: Uuid) -> StoreResult<Option<(i64, Uuid)>> {
+        Ok(
+            sqlx::query_as("DELETE FROM threads WHERE id = $1 AND state = 'deleting' RETURNING rev, user_id")
+                .bind(thread_id)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    /// A capsule attempt failed: a pause went ahead without a fresh
+    /// capsule, or the latest capsule did not verify. Set `capsule_stale`,
+    /// count the failure, and put the next attempt off by the user's
+    /// `idle_to_warm_secs` doubled for each earlier failure, up to a day.
+    /// The first failure since the last committed capsule posts a `notice`
+    /// (`capsule_failing`). `capsule_stale` is not part of the client's
+    /// `Thread`.
+    pub async fn capsule_failed(&self, thread_id: Uuid) -> StoreResult<Committed> {
+        let mut tx = self.pool.begin().await?;
+        let sql = format!(
+            "UPDATE threads t SET capsule_stale = true, capsule_failures = capsule_failures + 1,
+               capsule_retry_at = now() + make_interval(secs => LEAST($2::float8,
+                 {IDLE_SECS} * power(2, LEAST(capsule_failures, 30))))
+             WHERE id = $1 RETURNING capsule_failures"
+        );
+        let failures: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(thread_id)
+            .bind(CAPSULE_RETRY_MAX_SECS as f64)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let mut committed = Committed::none();
+        if failures == Some(1) {
+            let notice = NewEvent::control(
+                None,
+                &EventData::Notice(Notice {
+                    level: NoticeLevel::Warning,
+                    code: ErrorCode::from(CAPSULE_FAILING),
+                    message: "The thread's work could not be saved. Its machine is kept, and saving is \
+                              tried again later."
+                        .to_owned(),
+                }),
+            )?;
+            append_into(&mut tx, thread_id, &notice, &mut committed).await?;
+        }
+        tx.commit().await?;
+        Ok(committed)
+    }
+
+    /// Verification found capsule `n` incomplete (`paths` not captured):
+    /// hold the thread from archiving until a later capsule, and post a
+    /// `notice` (`capsule_incomplete`) the first time for `n`. Nothing when
+    /// `n` is no longer the latest.
+    pub async fn capsule_incomplete(
+        &self,
+        thread_id: Uuid,
+        n: i64,
+        paths: &[String],
+    ) -> StoreResult<Committed> {
+        let mut tx = self.pool.begin().await?;
+        let marked = sqlx::query(
+            "UPDATE threads SET capsule_incomplete_n = $2
+             WHERE id = $1 AND capsule_n = $2 AND capsule_incomplete_n IS DISTINCT FROM $2",
+        )
+        .bind(thread_id)
+        .bind(n)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let mut committed = Committed::none();
+        if marked == 1 {
+            const NAMED: usize = 3;
+            let mut named = paths.iter().take(NAMED).cloned().collect::<Vec<_>>().join(", ");
+            if paths.len() > NAMED {
+                named.push_str(&format!(" and {} more", paths.len() - NAMED));
+            }
+            let notice = NewEvent::control(
+                None,
+                &EventData::Notice(Notice {
+                    level: NoticeLevel::Warning,
+                    code: ErrorCode::from(CAPSULE_INCOMPLETE),
+                    message: format!(
+                        "The thread's latest capsule could not carry {named}. Its machine is kept until a \
+                         complete capsule is saved."
+                    ),
+                }),
+            )?;
+            append_into(&mut tx, thread_id, &notice, &mut committed).await?;
+        }
+        tx.commit().await?;
+        Ok(committed)
+    }
+
+    /// Take the re-drive of a thread in `state` past its deadline: the
+    /// deadline moves on and the attempt is counted, so a concurrent tick
+    /// does not drive it too. The attempts so far, this one included, or
+    /// `None` when another caller took it or the thread moved.
+    pub async fn claim_redrive(
+        &self,
+        thread_id: Uuid,
+        state: &str,
+        deadline: Duration,
+    ) -> StoreResult<Option<i32>> {
+        Ok(sqlx::query_scalar(
+            "UPDATE threads SET state_deadline = now() + make_interval(secs => $3),
+               wake_attempts = wake_attempts + 1
+             WHERE id = $1 AND state = $2 AND state_deadline < now()
+             RETURNING wake_attempts",
+        )
+        .bind(thread_id)
+        .bind(state)
+        .bind(secs(deadline))
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// The daemon restored its capsule: clear the pending restore and
+    /// `capsule_stale`, mirror the input mark, append `thread.restored`, and
+    /// a `notice` (`restored_older_capsule`) when the restored capsule is
+    /// older than the thread's latest work. The same result again, once
+    /// recorded for `generation`, changes nothing. `None` when `generation`
+    /// is not waking with that restore pending or done.
+    pub async fn restore_done(
+        &self,
+        thread_id: Uuid,
+        generation: i64,
+        done: &RestoreDone,
+    ) -> StoreResult<Option<Committed>> {
+        let mut tx = self.pool.begin().await?;
+        let row: Option<RestoreDoneRow> = sqlx::query_as(
+            "SELECT state, generation, restore_n, capsule_n, capsule_stale FROM threads
+             WHERE id = $1 FOR UPDATE",
+        )
+        .bind(thread_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((state, at, pending, latest, stale)) = row else {
+            return Ok(None);
+        };
+        if at != generation {
+            return Ok(None);
+        }
+        let Some(restore_n) = pending else {
+            // Restored already at this generation: the only way a pending
+            // restore clears without a new generation or leaving the
+            // running states.
+            if !matches!(state.as_str(), "waking" | "active" | "pausing") {
+                return Ok(None);
+            }
+            let last: Option<i64> = sqlx::query_scalar(
+                "SELECT (data->>'capsule_n')::bigint FROM events
+                 WHERE thread_id = $1 AND type = 'thread.restored' ORDER BY seq DESC LIMIT 1",
+            )
+            .bind(thread_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            return Ok((last == Some(done.capsule_n)).then(Committed::none));
+        };
+        if state != "waking" || done.capsule_n != restore_n {
+            return Ok(None);
+        }
+        let at_seq: i64 = sqlx::query_scalar("SELECT at_seq FROM capsules WHERE thread_id = $1 AND n = $2")
+            .bind(thread_id)
+            .bind(restore_n)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(0);
+        sqlx::query(
+            "UPDATE threads SET restore_n = NULL, restore_fallback_n = NULL, capsule_stale = false,
+               capsule_failures = 0, capsule_retry_at = NULL, delivered_input_seq = $2
+             WHERE id = $1",
+        )
+        .bind(thread_id)
+        .bind(done.last_input_seq)
+        .execute(&mut *tx)
+        .await?;
+        let mut committed = Committed::none();
+        let restored = NewEvent::control(
+            None,
+            &EventData::ThreadRestored(ThreadRestored {
+                capsule_n: restore_n,
+                at_seq,
+            }),
+        )?;
+        append_into(&mut tx, thread_id, &restored, &mut committed).await?;
+        if stale || latest.is_some_and(|l| restore_n < l) {
+            let notice = NewEvent::control(
+                None,
+                &EventData::Notice(Notice {
+                    level: NoticeLevel::Warning,
+                    code: ErrorCode::RestoredOlderCapsule,
+                    message: "The thread was restored from an older capsule; later work was lost.".to_owned(),
+                }),
+            )?;
+            append_into(&mut tx, thread_id, &notice, &mut committed).await?;
         }
         tx.commit().await?;
         Ok(Some(committed))
+    }
+
+    /// Record the older capsule the restore plan named, for when the
+    /// pending restore fails.
+    pub async fn set_restore_fallback(
+        &self,
+        thread_id: Uuid,
+        generation: i64,
+        fallback: Option<i64>,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE threads SET restore_fallback_n = $3
+             WHERE id = $1 AND generation = $2 AND restore_n IS NOT NULL",
+        )
+        .bind(thread_id)
+        .bind(generation)
+        .bind(fallback)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The pending restore has nothing to restore (the capsule service
+    /// knows no capsule): the machine starts fresh.
+    pub async fn drop_restore(&self, thread_id: Uuid, generation: i64) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE threads SET restore_n = NULL, restore_fallback_n = NULL
+             WHERE id = $1 AND generation = $2",
+        )
+        .bind(thread_id)
+        .bind(generation)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The daemon of `generation` could not restore: a new generation that
+    /// restores the older capsule the plan named, unless the failed one was
+    /// already older than the latest.
+    pub async fn restore_failed(
+        &self,
+        thread_id: Uuid,
+        generation: i64,
+        deadline: Duration,
+        provider: &str,
+        size: &str,
+    ) -> StoreResult<RestoreFailed> {
+        let mut tx = self.pool.begin().await?;
+        let row: Option<RestoreRow> = sqlx::query_as(
+            "SELECT state, generation, restore_n, restore_fallback_n, capsule_n FROM threads
+             WHERE id = $1 FOR UPDATE",
+        )
+        .bind(thread_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((state, at, Some(failed), fallback, latest)) = row else {
+            return Ok(RestoreFailed::Stale);
+        };
+        if state != "waking" || at != generation {
+            return Ok(RestoreFailed::Stale);
+        }
+        let already_older = latest.is_some_and(|l| failed < l);
+        let Some(older) = fallback.filter(|f| *f < failed && !already_older) else {
+            return Ok(RestoreFailed::Fail);
+        };
+        let Some(step) = new_generation(
+            &mut tx,
+            thread_id,
+            generation,
+            deadline,
+            (provider, size),
+            Some(older),
+        )
+        .await?
+        else {
+            return Ok(RestoreFailed::Stale);
+        };
+        tx.commit().await?;
+        Ok(RestoreFailed::Retry(Box::new(step)))
+    }
+
+    /// The reaper's first query: whether any step of the tick has
+    /// anything to do, whether any thread is awake or in a transition, and
+    /// when the next `warm` thread ages.
+    pub async fn due_threads(&self) -> StoreResult<DueThreads> {
+        let sql = format!(
+            "SELECT count(*) FILTER (WHERE
+                      t.state IN ('waking', 'active', 'pausing', 'archiving', 'deleting')
+                   OR (t.state IN ('warm', 'cold') AND t.last_input_seq > t.delivered_input_seq)
+                   OR ({FAILED_WAKES})
+                   OR (t.state = 'warm' AND {WARM_DUE} AND {WARM_DUE_AT} < now())),
+                    count(*) FILTER (WHERE
+                      t.state IN ('waking', 'active', 'pausing', 'archiving', 'deleting')),
+                    min({WARM_DUE_AT}) FILTER (WHERE t.state = 'warm' AND {WARM_DUE})
+             FROM threads t
+             WHERE t.state <> 'cold' OR t.last_input_seq > t.delivered_input_seq"
+        );
+        let (due, busy, next_at): (i64, i64, Option<DateTime<Utc>>) =
+            sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(DueThreads { due, busy, next_at })
+    }
+
+    /// `active` threads the reaper starts pausing: idle past the user's
+    /// `idle_to_warm_secs` with no open turn, or woken for `capsule_stale`.
+    pub async fn threads_to_pause(&self) -> StoreResult<Vec<ThreadRow>> {
+        let sql = format!(
+            "SELECT {THREAD_COLS} FROM threads t
+             WHERE {PAUSE_DUE}
+               AND (t.woken_for = 'capsule_stale'
+                    OR GREATEST(t.last_used_at, t.state_since) < now() - make_interval(secs => {IDLE_SECS}))"
+        );
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    /// `warm` threads older than the user's `warm_to_cold_secs` (and, when
+    /// stale, past `capsule_retry_at`).
+    pub async fn aged_warm(&self) -> StoreResult<Vec<ThreadRow>> {
+        let sql = format!(
+            "SELECT {THREAD_COLS} FROM threads t
+             WHERE t.state = 'warm' AND {WARM_DUE} AND {WARM_DUE_AT} < now()"
+        );
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    /// Transitional threads (and `deleting` ones) past their deadline.
+    pub async fn overdue(&self) -> StoreResult<Vec<ThreadRow>> {
+        let sql = format!(
+            "SELECT {THREAD_COLS} FROM threads
+             WHERE state IN ('waking', 'pausing', 'archiving', 'deleting')
+               AND COALESCE(state_deadline, state_since) < now()"
+        );
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&self.pool)
+            .await?)
     }
 
     /// Bump the generation without changing state: every token of the
@@ -402,7 +1148,7 @@ impl Store {
         error: ErrorInfo,
     ) -> StoreResult<Option<Committed>> {
         let mut tx = self.pool.begin().await?;
-        let row: Option<(Option<Uuid>, Option<chrono::DateTime<Utc>>)> =
+        let row: Option<(Option<Uuid>, Option<DateTime<Utc>>)> =
             sqlx::query_as("SELECT open_turn_id, turn_started_at FROM threads WHERE id = $1 FOR UPDATE")
                 .bind(thread_id)
                 .fetch_optional(&mut *tx)
@@ -535,10 +1281,9 @@ impl Store {
     }
 
     /// Threads in `state`, for the tick.
-    pub async fn threads_in_state(&self, state: &str) -> StoreResult<Vec<super::ThreadRow>> {
+    pub async fn threads_in_state(&self, state: &str) -> StoreResult<Vec<ThreadRow>> {
         let sql = format!(
-            "SELECT {} FROM threads WHERE state = $1 ORDER BY waiting_for_slot_at NULLS LAST, state_since",
-            super::THREAD_COLS
+            "SELECT {THREAD_COLS} FROM threads WHERE state = $1 ORDER BY waiting_for_slot_at NULLS LAST, state_since"
         );
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(state)
@@ -547,12 +1292,11 @@ impl Store {
     }
 
     /// Threads with an open turn, for the turn limits.
-    pub async fn threads_with_open_turn(&self) -> StoreResult<Vec<(super::ThreadRow, i32)>> {
+    pub async fn threads_with_open_turn(&self) -> StoreResult<Vec<(ThreadRow, i32)>> {
         let sql = format!(
-            "SELECT {}, COALESCE((SELECT max_turn_secs FROM user_settings s WHERE s.user_id = threads.user_id), 7200)
+            "SELECT {THREAD_COLS}, COALESCE((SELECT max_turn_secs FROM user_settings s WHERE s.user_id = threads.user_id), 7200)
                AS max_turn_secs
-             FROM threads WHERE open_turn_id IS NOT NULL",
-            super::THREAD_COLS
+             FROM threads WHERE open_turn_id IS NOT NULL"
         );
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .fetch_all(&self.pool)
@@ -561,27 +1305,24 @@ impl Store {
             .map(|r| {
                 use sqlx::Row;
                 Ok((
-                    <super::ThreadRow as sqlx::FromRow<_>>::from_row(r)?,
+                    <ThreadRow as sqlx::FromRow<_>>::from_row(r)?,
                     r.try_get::<i32, _>("max_turn_secs")?,
                 ))
             })
             .collect()
     }
 
-    /// Threads the reaper wakes: `cold` threads with inputs waiting, and
-    /// `failed` threads with an input newer than the failure (a new message
-    /// retries; the inputs that were waiting when the thread failed do not
-    /// by themselves, or a thread that cannot start would loop). Longest
-    /// waiting for a slot first.
-    pub async fn threads_to_wake(&self) -> StoreResult<Vec<super::ThreadRow>> {
+    /// Threads the reaper wakes: `warm` and `cold` threads with inputs
+    /// waiting, and `failed` threads with an input newer than the failure
+    /// (a new message retries; the inputs that were waiting when the thread
+    /// failed do not by themselves, or a thread that cannot start would
+    /// loop). Longest waiting for a slot first.
+    pub async fn threads_to_wake(&self) -> StoreResult<Vec<ThreadRow>> {
         let sql = format!(
-            "SELECT {} FROM threads t
-             WHERE t.last_input_seq > t.delivered_input_seq
-               AND (t.state = 'cold'
-                    OR (t.state = 'failed' AND t.last_input_seq > COALESCE(
-                          (SELECT max(seq) FROM events e WHERE e.thread_id = t.id AND e.type = 'thread.state'), 0)))
-             ORDER BY t.waiting_for_slot_at NULLS LAST, t.state_since",
-            super::THREAD_COLS
+            "SELECT {THREAD_COLS} FROM threads t
+             WHERE (t.state IN ('cold', 'warm') AND t.last_input_seq > t.delivered_input_seq)
+                OR ({FAILED_WAKES})
+             ORDER BY t.waiting_for_slot_at NULLS LAST, t.state_since"
         );
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .fetch_all(&self.pool)
@@ -590,30 +1331,34 @@ impl Store {
 
     /// `active` threads whose current sandbox has not been seen for
     /// `after` (or never, and the thread has been active that long).
-    pub async fn unseen_active(&self, after: Duration) -> StoreResult<Vec<super::ThreadRow>> {
+    pub async fn unseen_active(&self, after: Duration) -> StoreResult<Vec<ThreadRow>> {
         let sql = format!(
-            "SELECT {} FROM threads t
+            "SELECT {THREAD_COLS} FROM threads t
              WHERE t.state = 'active'
                AND t.state_since < now() - make_interval(secs => $1)
                AND COALESCE((SELECT s.last_seen_at FROM sandboxes s
                               WHERE s.thread_id = t.id AND s.generation = t.generation), t.state_since)
-                   < now() - make_interval(secs => $1)",
-            super::THREAD_COLS
+                   < now() - make_interval(secs => $1)"
         );
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(after.as_secs_f64())
+            .bind(secs(after))
             .fetch_all(&self.pool)
             .await?)
     }
 
-    /// `waking` threads past their deadline.
-    pub async fn overdue_waking(&self) -> StoreResult<Vec<super::ThreadRow>> {
-        let sql = format!(
-            "SELECT {} FROM threads WHERE state = 'waking' AND state_deadline < now()",
-            super::THREAD_COLS
-        );
-        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .fetch_all(&self.pool)
-            .await?)
+    /// Delete `daemon_requests` rows older than `ttl` and artifacts past
+    /// `expires_at`. Returns how many rows went.
+    pub async fn delete_expired(&self, ttl: Duration) -> StoreResult<u64> {
+        let requests =
+            sqlx::query("DELETE FROM daemon_requests WHERE created_at < now() - make_interval(secs => $1)")
+                .bind(secs(ttl))
+                .execute(&self.pool)
+                .await?
+                .rows_affected();
+        let artifacts = sqlx::query("DELETE FROM artifacts WHERE expires_at < now()")
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(requests + artifacts)
     }
 }

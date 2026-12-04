@@ -23,12 +23,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
+use nanode_proto::capsule::Manifest;
 use nanode_proto::daemon::{
-    ApprovalRequestResult, ControlRequest, ControlToDaemon, DaemonCall, DaemonConfig, DaemonDelta,
-    DaemonEvent, DaemonRequest, DaemonToControl, EventAck, GitUser, Hello, Input, InputKind, PrOpenResult,
-    Response as Res, Status, Welcome,
+    ApprovalRequestResult, CapsuleBeginResult, CapsuleCommitResult, ControlRequest, ControlToDaemon,
+    DaemonCall, DaemonConfig, DaemonDelta, DaemonEvent, DaemonRequest, DaemonToControl, EventAck, GitUser,
+    Hello, Input, InputKind, MissingBlob, PrOpenResult, Response as Res, Restore, RestoreDone, Status,
+    Welcome,
 };
-use nanode_proto::{MessageMode, RepoProvider, RepoRef, Secret};
+use nanode_proto::{ErrorInfo, MessageMode, RepoProvider, RepoRef, Secret};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
@@ -275,6 +277,26 @@ pub struct NextWelcome {
     pub closed_turn_id: Option<Uuid>,
     pub abort: Option<nanode_proto::daemon::Abort>,
     pub acked_event_n: Option<i64>,
+    pub restore: Option<Restore>,
+}
+
+/// The capsule store: blobs by digest, behind signed-looking URLs on the
+/// control plane's own listener, and the committed manifests.
+#[derive(Default)]
+struct Store {
+    blobs: std::collections::HashMap<String, Vec<u8>>,
+    /// Committed, each with its `n` (from 1).
+    manifests: Vec<Manifest>,
+    /// PUTs that stored a blob.
+    puts: usize,
+    /// Every PUT fails with 500.
+    fail_puts: bool,
+    /// Each PUT is answered this late.
+    put_delay: Duration,
+    /// GETs served.
+    gets: usize,
+    /// Each GET is answered this late.
+    get_delay: Duration,
 }
 
 struct Inner {
@@ -311,6 +333,9 @@ struct Inner {
     git_auth: Vec<Option<String>>,
     next_control_req: u64,
     approval_ids: std::collections::HashMap<String, Uuid>,
+    limits: serde_json::Map<String, Value>,
+    store: Store,
+    restore_dones: Vec<RestoreDone>,
 }
 
 /// The in-test control plane.
@@ -362,12 +387,16 @@ impl Cp {
                 git_auth: Vec::new(),
                 next_control_req: 1,
                 approval_ids: std::collections::HashMap::new(),
+                limits: serde_json::Map::new(),
+                store: Store::default(),
+                restore_dones: Vec::new(),
             })),
         };
         let app = Router::new()
             .route("/v1/daemon/ws", get(upgrade))
             .route("/v1/proxy/anthropic/v1/messages", post(model))
             .route("/v1/git/github/{*rest}", any(git))
+            .route("/store/{key}", get(blob_get).put(blob_put))
             .with_state(cp.clone());
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -431,6 +460,107 @@ impl Cp {
 
     pub fn set_next_welcome(&self, next: NextWelcome) {
         lock(&self.inner).next_welcome = next;
+    }
+
+    /// `welcome.config.limits` from the next connection on.
+    pub fn set_limits(&self, limits: serde_json::Map<String, Value>) {
+        lock(&self.inner).limits = limits;
+    }
+
+    /// While on, every blob upload fails with 500.
+    pub fn set_fail_puts(&self, on: bool) {
+        lock(&self.inner).store.fail_puts = on;
+    }
+
+    /// Each blob upload is answered this late.
+    pub fn set_put_delay(&self, delay: Duration) {
+        lock(&self.inner).store.put_delay = delay;
+    }
+
+    /// Each blob download is answered this late.
+    pub fn set_get_delay(&self, delay: Duration) {
+        lock(&self.inner).store.get_delay = delay;
+    }
+
+    /// Blob downloads served.
+    pub fn gets(&self) -> usize {
+        lock(&self.inner).store.gets
+    }
+
+    /// The committed manifests, each with its `n`.
+    pub fn manifests(&self) -> Vec<Manifest> {
+        lock(&self.inner).store.manifests.clone()
+    }
+
+    /// Uploads that stored a blob.
+    pub fn puts(&self) -> usize {
+        lock(&self.inner).store.puts
+    }
+
+    /// A stored blob.
+    pub fn blob(&self, digest: &str) -> Option<Vec<u8>> {
+        lock(&self.inner).store.blobs.get(digest).cloned()
+    }
+
+    /// Replaces a stored blob's bytes (to corrupt it).
+    pub fn set_blob(&self, digest: &str, bytes: Vec<u8>) {
+        lock(&self.inner).store.blobs.insert(digest.to_owned(), bytes);
+    }
+
+    /// `welcome.restore` for committed capsule `n`, with a GET URL per blob.
+    pub fn restore_of(&self, n: i64) -> Restore {
+        let inner = lock(&self.inner);
+        let manifest = inner
+            .store
+            .manifests
+            .iter()
+            .find(|m| m.n == Some(n))
+            .cloned()
+            .expect("a committed capsule");
+        let blobs = manifest
+            .blob_refs()
+            .into_iter()
+            .map(|r| {
+                (
+                    r.clone(),
+                    Secret::new(format!("http://{}/store/{}", self.addr, r.digest().as_str())),
+                )
+            })
+            .collect();
+        Restore { manifest, blobs }
+    }
+
+    /// The `restore.done` messages received.
+    pub fn restore_dones(&self) -> Vec<RestoreDone> {
+        lock(&self.inner).restore_dones.clone()
+    }
+
+    /// The `capsule.write` answers, by request id.
+    pub fn response_to(&self, id: u64) -> Option<Res> {
+        lock(&self.inner).responses.iter().find(|r| r.id == id).cloned()
+    }
+
+    /// Forgets a stored blob (as verification does with a bad one).
+    pub fn remove_blob(&self, digest: &str) {
+        lock(&self.inner).store.blobs.remove(digest);
+    }
+
+    /// Sends `capsule.write` and returns its request id.
+    pub fn capsule_write(&self) -> u64 {
+        self.capsule_write_for(nanode_proto::daemon::CapsuleWriteReason::Manual)
+    }
+
+    /// Sends `capsule.write` with `reason` and returns its request id.
+    pub fn capsule_write_for(&self, reason: nanode_proto::daemon::CapsuleWriteReason) -> u64 {
+        self.request(nanode_proto::daemon::ControlCall::CapsuleWrite(
+            nanode_proto::daemon::CapsuleWrite { reason },
+        ))
+    }
+
+    /// Waits for the answer to request `id`.
+    pub async fn wait_response(&self, id: u64) -> Res {
+        self.wait(&format!("the answer to request {id}"), |cp| cp.response_to(id))
+            .await
     }
 
     /// Answers the next model calls with these replies, before the script.
@@ -709,14 +839,14 @@ async fn serve(cp: Cp, socket: WebSocket, bearer: String) {
             config: DaemonConfig {
                 model: MODEL.into(),
                 repo: inner.repo.clone(),
-                limits: serde_json::Map::new(),
+                limits: inner.limits.clone(),
                 git_user: GitUser {
                     name: "Nanode Test".into(),
                     email: "agent@nanode.test".into(),
                 },
                 git_proxy_url: format!("http://{}/v1/git/github/", cp.addr),
             },
-            restore: None,
+            restore: next.restore,
         };
         inner.hellos.push(hello);
         inner.link = Some(tx.clone());
@@ -796,12 +926,52 @@ async fn serve(cp: Cp, socket: WebSocket, bearer: String) {
                             .or_insert_with(Uuid::new_v4);
                         Res::success(req.id, &ApprovalRequestResult { approval_id: id }).expect("json")
                     }
+                    DaemonCall::CapsuleBegin(begin) => {
+                        let missing = begin
+                            .blobs
+                            .iter()
+                            .filter(|b| !inner.store.blobs.contains_key(b.sha256.as_str()))
+                            .map(|b| MissingBlob {
+                                sha256: b.sha256.clone(),
+                                put_url: Secret::new(format!(
+                                    "http://{}/store/{}",
+                                    cp.addr,
+                                    b.sha256.as_str()
+                                )),
+                            })
+                            .collect();
+                        Res::success(req.id, &CapsuleBeginResult { missing }).expect("json")
+                    }
+                    DaemonCall::CapsuleCommit(commit) => {
+                        let absent = commit
+                            .manifest
+                            .blob_refs()
+                            .into_iter()
+                            .find(|r| !inner.store.blobs.contains_key(r.digest().as_str()));
+                        match absent {
+                            Some(r) => Res::failure(
+                                req.id,
+                                ErrorInfo::new(
+                                    "blob_missing",
+                                    format!("{} was not uploaded", r.digest().as_str()),
+                                ),
+                            ),
+                            None => {
+                                let n = i64::try_from(inner.store.manifests.len()).expect("fits") + 1;
+                                let mut manifest = commit.manifest.clone();
+                                manifest.n = Some(n);
+                                inner.store.manifests.push(manifest);
+                                Res::success(req.id, &CapsuleCommitResult { capsule_n: n }).expect("json")
+                            }
+                        }
+                    }
                     _ => Res::done(req.id),
                 };
                 inner.requests.push(req);
                 let _ = tx.send(Out::Msg(Box::new(ControlToDaemon::Res(answer))));
             }
-            DaemonToControl::Hello(_) | DaemonToControl::RestoreDone(_) | DaemonToControl::Unknown { .. } => {
+            DaemonToControl::RestoreDone(done) => inner.restore_dones.push(done),
+            DaemonToControl::Hello(_) | DaemonToControl::Unknown { .. } => {
                 inner.unparsed.push(text.to_string());
             }
         }
@@ -854,6 +1024,39 @@ async fn model(State(cp): State<Cp>, headers: HeaderMap, body: Bytes) -> Respons
         .header("cache-control", "no-cache")
         .body(Body::from_stream(stream))
         .expect("response")
+}
+
+/// A signed PUT URL: stores the body under its digest when the body hashes
+/// to it.
+async fn blob_put(State(cp): State<Cp>, UrlPath(key): UrlPath<String>, body: Bytes) -> Response {
+    let (fail, delay) = {
+        let inner = lock(&cp.inner);
+        (inner.store.fail_puts, inner.store.put_delay)
+    };
+    tokio::time::sleep(delay).await;
+    if fail {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "the store is failing").into_response();
+    }
+    let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&body));
+    if digest != key {
+        return (StatusCode::BAD_REQUEST, "the body does not hash to the key").into_response();
+    }
+    let mut inner = lock(&cp.inner);
+    inner.store.blobs.insert(key, body.to_vec());
+    inner.store.puts += 1;
+    StatusCode::OK.into_response()
+}
+
+/// A signed GET URL.
+async fn blob_get(State(cp): State<Cp>, UrlPath(key): UrlPath<String>) -> Response {
+    let delay = lock(&cp.inner).store.get_delay;
+    tokio::time::sleep(delay).await;
+    let mut inner = lock(&cp.inner);
+    inner.store.gets += 1;
+    match inner.store.blobs.get(&key) {
+        Some(bytes) => (StatusCode::OK, bytes.clone()).into_response(),
+        None => (StatusCode::NOT_FOUND, "no such blob").into_response(),
+    }
 }
 
 /// The git proxy route: HTTP Basic `x-nanode` and the current git token,
@@ -1220,6 +1423,23 @@ impl Setup {
     pub fn data(e: &DaemonEvent) -> &Value {
         &e.data
     }
+}
+
+/// One request on the daemon's local socket, as the extension sends it.
+pub async fn local_call(socket: &Path, method: &str, params: Value) -> Value {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::UnixStream::connect(socket).await.expect("connect");
+    let request = json!({"method": method, "params": params});
+    stream
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .expect("write");
+    let mut line = String::new();
+    tokio::io::BufReader::new(stream)
+        .read_line(&mut line)
+        .await
+        .expect("read");
+    serde_json::from_str(line.trim()).expect("a JSON answer")
 }
 
 /// The text items' streamed text, rebuilt from deltas by offset.

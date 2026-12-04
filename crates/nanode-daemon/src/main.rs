@@ -4,6 +4,7 @@
 //! control plane and stays connected, and drives Pi for the agent.
 
 mod agentfs;
+mod capsule;
 mod conn;
 mod core;
 mod files;
@@ -91,6 +92,10 @@ enum Command {
     /// daemon runs it so that root never writes there itself.
     #[command(hide = true)]
     WriteFiles,
+    /// Reads, packs, unpacks or writes the agent's files for a capsule, as
+    /// the agent user: the daemon runs it so that root never touches them.
+    #[command(hide = true)]
+    AgentOp,
 }
 
 fn main() -> ExitCode {
@@ -98,6 +103,7 @@ fn main() -> ExitCode {
     match &args.command {
         Some(Command::GitCredential { socket, action }) => return git_credential(socket, action),
         Some(Command::WriteFiles) => return agentfs::write_files_command(),
+        Some(Command::AgentOp) => return capsule::agentop::agent_op_command(),
         None => {}
     }
     let Some(boot_file) = args.boot_file.clone() else {

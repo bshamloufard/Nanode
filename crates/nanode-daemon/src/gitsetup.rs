@@ -84,6 +84,11 @@ pub fn repo_dir(workspace: &Path, repo: &RepoRef) -> PathBuf {
     workspace.join(&repo.name)
 }
 
+/// The repository's canonical remote, which the git proxy serves.
+pub fn remote_url(repo: &RepoRef) -> String {
+    format!("https://github.com/{}/{}.git", repo.owner, repo.name)
+}
+
 /// The environment of a git command run for the agent.
 pub struct GitContext {
     pub runner: Runner,
@@ -120,7 +125,7 @@ impl GitContext {
         if dir.join(".git").exists() {
             return Ok(dir);
         }
-        let url = format!("https://github.com/{}/{}.git", repo.owner, repo.name);
+        let url = remote_url(repo);
         let mut args = vec!["clone", "--quiet"];
         if let Some(branch) = &repo.base_branch {
             args.extend(["--branch", branch.as_str()]);

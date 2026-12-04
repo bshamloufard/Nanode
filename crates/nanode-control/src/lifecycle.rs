@@ -1,34 +1,67 @@
-//! The thread lifecycle of phase 1 (data-model.md, Thread lifecycle):
-//! `cold → waking → active`, `failed` after repeated failure, and the
-//! in-process reaper tick.
+//! The thread lifecycle (data-model.md, Thread lifecycle): waking (fresh,
+//! restoring a capsule, or resuming a paused machine), pausing to `warm`,
+//! archiving to `cold`, re-driving a thread whose daemon is lost, deleting,
+//! and the reaper's tick and sweep.
 //!
-//! Seats for later phases, marked `Seat (phase N)` where they go: pausing to
-//! `warm` and archiving to `cold` with capsules, resume and restore on wake,
-//! deletion, the sweep, and the cron endpoints that run [`Core::tick`] from
-//! outside (`api.rs`).
+//! Every move is a compare-and-swap in the store; what a driver read before
+//! an `await` is read again before it acts. A driver that dies between two
+//! steps leaves the thread past its deadline, and the tick drives it again
+//! from the step the database says it is at.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use chrono::Utc;
 use nanode_proto::ErrorCode;
 use nanode_proto::common::{AbortReason, ErrorInfo, ThreadState, ThreadStateReason};
-use nanode_sandbox::{BootFile, ProviderError, SandboxRef, SandboxSpec, standard_labels};
+use nanode_proto::daemon::{
+    CapsuleWrite, CapsuleWriteReason, CapsuleWriteResult, ControlCall, Response, Shutdown, close,
+};
+use nanode_sandbox::{
+    BootFile, LABEL_ENV, LABEL_KEY, LABEL_NANODE, ProviderError, SandboxRef, SandboxSpec, standard_labels,
+};
+use serde::Serialize;
 use uuid::Uuid;
 
+use crate::capsule::{CapsuleThread, VerifyOutcome};
 use crate::core::Core;
-use crate::store::{Committed, StoreResult, ThreadRow, WakeBegin, WakeStep};
+use crate::hub::DaemonCmd;
+use crate::store::{
+    Committed, DueThreads, Move, RestoreFailed, ResumeRetry, StoreResult, ThreadRow, WakeBegin, WakeStep,
+    WakeWay,
+};
 use crate::tokens::TokenKind;
+
+/// The close code that tells a daemon its machine is being paused.
+const GOING_AWAY: u16 = 1001;
 
 /// How one wake attempt ended.
 enum Attempt {
-    /// The daemon was started; it connects on its own.
+    /// The daemon was started (or the machine resumed); it connects on its
+    /// own.
     Started,
     /// The provider has no capacity: the thread waits in `cold`.
     NoCapacity,
     /// The attempt failed; another may follow.
     Failed(String),
+    /// Resuming a paused machine that holds work no capsule has failed:
+    /// the machine is kept and the resume tried again later.
+    ResumeFailed(String),
     /// The thread moved on meanwhile; nothing more to do.
     Superseded,
+}
+
+/// What one sweep did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct SweepReport {
+    /// Machines destroyed.
+    pub machines_destroyed: u64,
+    /// `sandboxes` rows whose create never reached the provider, cleared.
+    pub rows_cleared: u64,
+    /// Capsule blobs deleted.
+    pub blobs_deleted: u64,
+    /// Expired `daemon_requests` and artifact rows deleted.
+    pub rows_expired: u64,
 }
 
 impl Core {
@@ -42,9 +75,10 @@ impl Core {
         });
     }
 
-    /// Wake a `cold` or `failed` thread: into `waking` under the user's lock
-    /// (or waiting for a slot), then create the sandbox and start the daemon.
-    /// Returns when the daemon has been started, or the attempt has ended.
+    /// Wake a `cold`, `warm` or `failed` thread: into `waking` under the
+    /// user's lock (or waiting for a slot), then create or resume its
+    /// machine. Returns when the daemon has been started, or the attempt has
+    /// ended.
     pub async fn wake(&self, thread_id: Uuid, reason: ThreadStateReason) -> StoreResult<()> {
         let deadline = self.tunables.waking_deadline;
         let provider = self.provider.name.clone();
@@ -72,11 +106,23 @@ impl Core {
         }
     }
 
+    fn drive_soon(&self, thread_id: Uuid, step: WakeStep) {
+        let core = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = core.drive(thread_id, step).await {
+                tracing::warn!(%thread_id, error = %e, "re-drive failed");
+            }
+        });
+    }
+
     /// Run wake attempts until one starts a daemon, the provider has no
     /// capacity, or the attempts are used up and the thread is `failed`.
     async fn drive(&self, thread_id: Uuid, mut step: WakeStep) -> StoreResult<()> {
         loop {
-            let outcome = self.attempt(thread_id, &step).await?;
+            let outcome = match step.way {
+                WakeWay::Fresh => self.attempt(thread_id, &step).await?,
+                WakeWay::Resume => self.resume_attempt(thread_id, &step).await?,
+            };
             match outcome {
                 Attempt::Started | Attempt::Superseded => return Ok(()),
                 Attempt::NoCapacity => {
@@ -92,6 +138,10 @@ impl Core {
                     .await?;
                     return Ok(());
                 }
+                Attempt::ResumeFailed(detail) => {
+                    tracing::warn!(%thread_id, generation = step.generation, %detail, "resume failed; the machine is kept");
+                    return self.resume_failed(thread_id, &step, detail).await;
+                }
                 Attempt::Failed(detail) => {
                     tracing::warn!(%thread_id, generation = step.generation, %detail, "wake attempt failed");
                     match self.next_attempt(thread_id, &step, detail).await? {
@@ -103,8 +153,9 @@ impl Core {
         }
     }
 
-    /// After a failed attempt at `step`: a new generation, or `failed` when
-    /// the attempts are used up. `None` when there is nothing more to do.
+    /// After a failed attempt at `step`: a new generation (restoring the
+    /// latest capsule), or `failed` when the attempts are used up. `None`
+    /// when there is nothing more to do.
     async fn next_attempt(
         &self,
         thread_id: Uuid,
@@ -126,16 +177,80 @@ impl Core {
             .await
     }
 
-    /// One attempt: destroy earlier generations, create, record, start the
-    /// daemon.
+    /// A resume failed on a machine that holds work no capsule has: back to
+    /// `warm` to try again later, or, once the attempts are used up,
+    /// `failed` with the machine kept (data-model.md, Rules).
+    async fn resume_failed(&self, thread_id: Uuid, step: &WakeStep, detail: String) -> StoreResult<()> {
+        let (generation, max, backoff) = (
+            step.generation,
+            self.tunables.max_wake_attempts,
+            self.tunables.resume_retry_backoff,
+        );
+        let why = detail.clone();
+        let retry = self
+            .commit(thread_id, move |store| async move {
+                let retry = store
+                    .resume_failed(thread_id, generation, max, backoff, why)
+                    .await?;
+                let c = match &retry {
+                    Some(ResumeRetry::Later(c)) => (**c).clone(),
+                    _ => Committed::none(),
+                };
+                Ok((retry, c))
+            })
+            .await?;
+        if !matches!(retry, Some(ResumeRetry::Exhausted)) {
+            return Ok(());
+        }
+        let failed = self
+            .commit(thread_id, move |store| async move {
+                let c = store.fail_keeping_machine(thread_id, generation, detail).await?;
+                Ok((c.is_some(), c.unwrap_or_default()))
+            })
+            .await?;
+        if failed {
+            tracing::warn!(%thread_id, "thread failed; its paused machine is kept");
+            self.destroy_sandboxes(thread_id, Some(generation)).await;
+        }
+        Ok(())
+    }
+
+    /// A boot file with a fresh boot token for `step`'s machine; the token is
+    /// recorded first, so the previous one is refused from now on.
+    async fn boot_file(&self, thread: &ThreadRow, step: &WakeStep) -> StoreResult<BootFile> {
+        let (boot_token, claims) = self.signer.mint(
+            TokenKind::Boot,
+            thread.id,
+            thread.user_id,
+            step.generation,
+            Utc::now(),
+        );
+        self.store.sandbox_boot_token(step.sandbox_id, claims.jti).await?;
+        Ok(BootFile {
+            control_url: self.config.public_base_url.clone(),
+            boot_token,
+            thread_id: thread.id,
+        })
+    }
+
+    /// The thread as it is now, if it is still `waking` at `step`'s
+    /// generation.
+    async fn still_waking(&self, thread_id: Uuid, step: &WakeStep) -> StoreResult<Option<ThreadRow>> {
+        Ok(self
+            .store
+            .thread(thread_id)
+            .await?
+            .filter(|t| t.state() == ThreadState::Waking && t.generation == step.generation))
+    }
+
+    /// One fresh attempt: destroy earlier generations, create, record,
+    /// start the daemon. The daemon restores `threads.restore_n` when the
+    /// `welcome` carries it.
     async fn attempt(&self, thread_id: Uuid, step: &WakeStep) -> StoreResult<Attempt> {
         self.destroy_sandboxes(thread_id, Some(step.generation)).await;
-        let Some(thread) = self.store.thread(thread_id).await? else {
+        let Some(thread) = self.still_waking(thread_id, step).await? else {
             return Ok(Attempt::Superseded);
         };
-        if thread.state() != ThreadState::Waking || thread.generation != step.generation {
-            return Ok(Attempt::Superseded);
-        }
         let spec = SandboxSpec {
             key: step.key.clone(),
             image: self.config.sandbox_image.clone(),
@@ -180,19 +295,7 @@ impl Core {
             }
             return Ok(Attempt::Superseded);
         }
-        let (boot_token, claims) = self.signer.mint(
-            TokenKind::Boot,
-            thread_id,
-            thread.user_id,
-            step.generation,
-            Utc::now(),
-        );
-        self.store.sandbox_boot_token(step.sandbox_id, claims.jti).await?;
-        let boot = BootFile {
-            control_url: self.config.public_base_url.clone(),
-            boot_token,
-            thread_id,
-        };
+        let boot = self.boot_file(&thread, step).await?;
         let started = self
             .with_retries(|| {
                 let (provider, sandbox, boot) = (provider.clone(), sandbox.clone(), boot.clone());
@@ -206,6 +309,58 @@ impl Core {
             }
             Err(ProviderError::Capacity) => Ok(Attempt::NoCapacity),
             Err(e) => Ok(Attempt::Failed(format!("start_daemon: {e}"))),
+        }
+    }
+
+    /// Resume the paused machine of `step`'s generation with a fresh boot
+    /// file. The daemon reconnects by itself (data-model.md, Rules: waking
+    /// prefers the cheapest path). A machine that is gone, or any failure
+    /// when the thread's capsule is fresh, leads to a new generation that
+    /// restores the capsule. Any other failure with `capsule_stale` set
+    /// keeps the machine, which holds the only copy of the latest work.
+    async fn resume_attempt(&self, thread_id: Uuid, step: &WakeStep) -> StoreResult<Attempt> {
+        let Some(thread) = self.still_waking(thread_id, step).await? else {
+            return Ok(Attempt::Superseded);
+        };
+        let row = self
+            .store
+            .sandbox_by_id(step.sandbox_id)
+            .await?
+            .filter(|r| r.destroyed_at.is_none() && !r.provider_ref.is_empty());
+        let Some(row) = row else {
+            return Ok(Attempt::Failed("resume: the paused machine is gone".to_owned()));
+        };
+        if row.paused_at.is_none() {
+            // Never paused (the provider cannot pause): the machine runs,
+            // and its daemon reconnects by itself now that the thread is
+            // `waking` again.
+            tracing::info!(%thread_id, generation = step.generation, "machine still running; waiting for its daemon");
+            return Ok(Attempt::Started);
+        }
+        let sandbox = SandboxRef {
+            provider: row.provider.clone(),
+            id: row.provider_ref.clone(),
+        };
+        let boot = self.boot_file(&thread, step).await?;
+        let provider = self.provider.provider.clone();
+        let resumed = self
+            .with_retries(|| {
+                let (provider, sandbox, boot) = (provider.clone(), sandbox.clone(), boot.clone());
+                async move { provider.resume(&sandbox, &boot).await }
+            })
+            .await;
+        match resumed {
+            Ok(how) => {
+                self.store.sandbox_resumed(row.id).await?;
+                tracing::info!(%thread_id, generation = step.generation, ?how, "machine resumed");
+                Ok(Attempt::Started)
+            }
+            Err(ProviderError::NotFound) => {
+                self.store.sandbox_destroyed(row.id).await?;
+                Ok(Attempt::Failed("resume: the paused machine is gone".to_owned()))
+            }
+            Err(e) if thread.capsule_stale => Ok(Attempt::ResumeFailed(format!("resume: {e}"))),
+            Err(e) => Ok(Attempt::Failed(format!("resume: {e}"))),
         }
     }
 
@@ -234,9 +389,43 @@ impl Core {
         }
     }
 
+    /// Destroy one machine; `true` when it is gone.
+    async fn destroy_machine(&self, sandbox: &SandboxRef) -> bool {
+        let provider = self.provider.provider.clone();
+        match self
+            .with_retries(|| {
+                let (provider, sandbox) = (provider.clone(), sandbox.clone());
+                async move { provider.destroy(&sandbox).await }
+            })
+            .await
+        {
+            Ok(()) | Err(ProviderError::NotFound) => true,
+            Err(e) => {
+                tracing::warn!(machine = %sandbox.id, error = %e, "destroy failed");
+                false
+            }
+        }
+    }
+
+    /// The machines carrying a sandbox key, for a row whose `create` never
+    /// returned.
+    async fn machines_by_key(&self, key: &str) -> Option<Vec<SandboxRef>> {
+        let labels = BTreeMap::from([(LABEL_KEY.to_owned(), key.to_owned())]);
+        match self.provider.provider.list(&labels).await {
+            Ok(found) => Some(found.into_iter().map(|i| i.sandbox).collect()),
+            Err(e) => {
+                tracing::warn!(%key, error = %e, "listing machines failed");
+                None
+            }
+        }
+    }
+
     /// Destroy the thread's live sandboxes: all of them, or those of
-    /// generations older than `below`. Failures are logged and left for the
-    /// sweep (a later phase).
+    /// generations older than `below`. A row whose `create` never returned
+    /// is looked up by its key; when nothing carries it yet the row stays
+    /// live (the create may still be in flight, and a superseded attempt
+    /// destroys its own machine); the sweep clears it once it is older than
+    /// the waking deadline. Failures are logged and left for the next pass.
     pub async fn destroy_sandboxes(&self, thread_id: Uuid, below: Option<i64>) {
         let rows = match self.store.live_sandboxes(thread_id).await {
             Ok(rows) => rows,
@@ -249,22 +438,11 @@ impl Core {
             if below.is_some_and(|b| row.generation >= b) {
                 continue;
             }
-            let provider = self.provider.provider.clone();
             let refs = if row.provider_ref.is_empty() {
-                // The create may have succeeded without us learning the id.
-                let labels = std::collections::BTreeMap::from([(
-                    nanode_sandbox::LABEL_KEY.to_owned(),
-                    row.key.clone(),
-                )]);
-                match provider.list(&labels).await {
-                    // Nothing yet, but a create may still be in flight: the
-                    // row stays live, and the next pass looks again.
-                    Ok(found) if found.is_empty() => continue,
-                    Ok(found) => found.into_iter().map(|i| i.sandbox).collect(),
-                    Err(e) => {
-                        tracing::warn!(%thread_id, error = %e, "listing machines failed");
-                        continue;
-                    }
+                match self.machines_by_key(&row.key).await {
+                    Some(found) if found.is_empty() => continue,
+                    Some(found) => found,
+                    None => continue,
                 }
             } else {
                 vec![SandboxRef {
@@ -274,24 +452,24 @@ impl Core {
             };
             let mut ok = true;
             for sandbox in refs {
-                match self
-                    .with_retries(|| {
-                        let (provider, sandbox) = (provider.clone(), sandbox.clone());
-                        async move { provider.destroy(&sandbox).await }
-                    })
-                    .await
-                {
-                    Ok(()) | Err(ProviderError::NotFound) => {}
-                    Err(e) => {
-                        ok = false;
-                        tracing::warn!(%thread_id, generation = row.generation, error = %e, "destroy failed");
-                    }
-                }
+                ok &= self.destroy_machine(&sandbox).await;
             }
             if ok && let Err(e) = self.store.sandbox_destroyed(row.id).await {
                 tracing::warn!(%thread_id, error = %e, "recording a destroyed sandbox failed");
             }
         }
+    }
+
+    /// Whether a machine the provider confirmed is still recorded live. A
+    /// row whose create never returned does not count: the sweep clears it,
+    /// and destroys any machine that carries its key.
+    async fn machines_left(&self, thread_id: Uuid) -> StoreResult<bool> {
+        Ok(self
+            .store
+            .live_sandboxes(thread_id)
+            .await?
+            .iter()
+            .any(|r| !r.provider_ref.is_empty()))
     }
 
     /// Close the open turn `turn_id` with `code` on the daemon's behalf.
@@ -309,6 +487,21 @@ impl Core {
                 .await?
                 .unwrap_or_default();
             Ok(((), c))
+        })
+        .await
+    }
+
+    /// Make `m` for the thread (at `generation`, when given) and publish
+    /// it. `true` when the thread moved.
+    async fn move_thread(
+        &self,
+        thread_id: Uuid,
+        generation: Option<i64>,
+        m: Move<'static>,
+    ) -> StoreResult<bool> {
+        self.commit(thread_id, move |store| async move {
+            let c = store.transition(thread_id, generation, &m).await?;
+            Ok((c.is_some(), c.unwrap_or_default()))
         })
         .await
     }
@@ -345,35 +538,584 @@ impl Core {
             .await?;
         if moved {
             tracing::warn!(%thread_id, "thread failed");
-            self.hub
-                .close_daemon(thread_id, nanode_proto::daemon::close::STALE_GENERATION);
+            self.hub.close_daemon(thread_id, close::STALE_GENERATION);
             self.destroy_sandboxes(thread_id, None).await;
         }
         Ok(moved)
     }
 
-    /// The daemon of an `active` thread is lost: close its turn and, in
-    /// phase 1 (no capsules to restore from), fail the thread. Seat
-    /// (phase 3): re-drive through `waking` and restore instead.
-    pub async fn daemon_lost(&self, thread_id: Uuid) -> StoreResult<()> {
-        self.fail(thread_id, &["active", "waking"], "daemon lost".to_owned())
-            .await
-            .map(|_| ())
+    /// The daemon of a `waking`, `active` or `pausing` thread is lost (gone
+    /// too long, a revoked token presented again, or a turn still open
+    /// after the abort grace): close its turn (`daemon_lost`), bump the
+    /// generation, and restore the latest capsule into a new machine (a
+    /// fresh one when there is none). The old machine is destroyed before
+    /// the new one is made. `failed` only after the allowed attempts.
+    /// `generation` is the one the caller saw lost: nothing happens once
+    /// the thread has moved past it (another caller re-drove it already).
+    pub async fn daemon_lost(&self, thread_id: Uuid, generation: i64) -> StoreResult<()> {
+        let Some(thread) = self.store.thread(thread_id).await? else {
+            return Ok(());
+        };
+        if thread.generation != generation {
+            return Ok(());
+        }
+        let state = thread.state();
+        if !matches!(
+            state,
+            ThreadState::Waking | ThreadState::Active | ThreadState::Pausing
+        ) {
+            return Ok(());
+        }
+        if let Some(turn) = thread.open_turn_id {
+            self.close_turn(
+                thread_id,
+                turn,
+                ErrorCode::DaemonLost,
+                "The sandbox stopped answering.",
+            )
+            .await?;
+        }
+        let detail = "daemon lost".to_owned();
+        let step = if state == ThreadState::Waking {
+            let current = WakeStep {
+                committed: Committed::none(),
+                generation: thread.generation,
+                sandbox_id: Uuid::nil(),
+                key: String::new(),
+                attempts: thread.wake_attempts,
+                way: WakeWay::Fresh,
+            };
+            self.next_attempt(thread_id, &current, detail).await?
+        } else {
+            let deadline = self.tunables.waking_deadline;
+            let (provider, size) = (self.provider.name.clone(), self.config.sandbox_size.clone());
+            self.commit(thread_id, move |store| async move {
+                let step = store
+                    .redrive_lost(
+                        thread_id,
+                        generation,
+                        &["active", "pausing"],
+                        detail,
+                        deadline,
+                        (&provider, &size),
+                    )
+                    .await?;
+                let c = step.as_ref().map(|s| s.committed.clone()).unwrap_or_default();
+                Ok((step, c))
+            })
+            .await?
+        };
+        if let Some(step) = step {
+            tracing::warn!(%thread_id, generation = step.generation, "daemon lost; restoring into a new machine");
+            self.hub.close_daemon(thread_id, close::STALE_GENERATION);
+            self.drive_soon(thread_id, step);
+        }
+        Ok(())
     }
 
-    /// One reaper pass (data-model.md, The reaper), phase 1 steps. Safe to
-    /// run concurrently with itself and with everything else.
-    pub async fn tick(&self) -> StoreResult<()> {
-        // 1. Cold threads with inputs waiting (and threads waiting for a
-        //    slot, step 8, which are cold too): wake, longest waiting first.
+    /// The daemon of `generation` reported `restore.done` with `ok: false`:
+    /// destroy that machine and restore the older capsule into a new one,
+    /// or fail the thread when there is none or that was the older one.
+    pub async fn restore_failed(&self, thread_id: Uuid, generation: i64) -> StoreResult<()> {
+        let outcome = self
+            .store
+            .restore_failed(
+                thread_id,
+                generation,
+                self.tunables.waking_deadline,
+                &self.provider.name,
+                &self.config.sandbox_size,
+            )
+            .await?;
+        match outcome {
+            RestoreFailed::Retry(step) => {
+                tracing::warn!(%thread_id, generation, "restore failed; trying the older capsule");
+                self.hub.close_daemon(thread_id, close::STALE_GENERATION);
+                self.drive_soon(thread_id, *step);
+            }
+            RestoreFailed::Fail => {
+                self.fail(
+                    thread_id,
+                    &["waking"],
+                    "the capsule could not be restored".to_owned(),
+                )
+                .await?;
+            }
+            RestoreFailed::Stale => {}
+        }
+        Ok(())
+    }
+
+    /// After a move into `warm` or `cold`: wake the thread if inputs came
+    /// meanwhile (data-model.md, Rules: no stranded messages).
+    async fn no_stranded(&self, thread_id: Uuid) -> StoreResult<()> {
+        if let Some(t) = self.store.thread(thread_id).await?
+            && t.has_pending_inputs()
+            && matches!(t.state(), ThreadState::Warm | ThreadState::Cold)
+        {
+            self.wake_soon(thread_id, ThreadStateReason::PendingInput);
+        }
+        Ok(())
+    }
+
+    /// Close the thread's daemon connection if it holds `generation`.
+    fn close_daemon_of(&self, thread_id: Uuid, generation: i64, code: u16) {
+        if self
+            .hub
+            .daemon(thread_id)
+            .is_some_and(|l| l.generation == generation)
+        {
+            self.hub.close_daemon(thread_id, code);
+        }
+    }
+
+    /// Send a control-plane request to the thread's daemon and wait up to
+    /// `timeout` for the answer. `None` when no daemon of `generation` is
+    /// connected, it went away, or it did not answer in time.
+    async fn ask_daemon(
+        &self,
+        thread_id: Uuid,
+        generation: i64,
+        call: ControlCall,
+        timeout: Duration,
+    ) -> Option<Response> {
+        if self
+            .hub
+            .daemon(thread_id)
+            .is_none_or(|l| l.generation != generation)
+        {
+            return None;
+        }
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        if !self.hub.to_daemon(thread_id, DaemonCmd::Request { call, reply }) {
+            return None;
+        }
+        tokio::select! {
+            r = tokio::time::timeout(timeout, answer) => r.ok().and_then(Result::ok),
+            () = self.shutdown.cancelled() => None,
+        }
+    }
+
+    /// Pause a thread in the background if it is due.
+    pub fn pause_soon(&self, thread_id: Uuid) {
+        let core = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = core.pause(thread_id).await {
+                tracing::warn!(%thread_id, error = %e, "pause failed");
+            }
+        });
+    }
+
+    /// `active → pausing` if the thread is due (idle with no turn, or woken
+    /// for `capsule_stale`), then drive the pause. Inputs that arrive from
+    /// now on are held back from the daemon.
+    pub async fn pause(&self, thread_id: Uuid) -> StoreResult<()> {
+        let deadline = self.tunables.pausing_deadline;
+        let hub = self.hub.clone();
+        let begun = self
+            .commit(thread_id, move |store| async move {
+                match store.begin_pause(thread_id, deadline).await? {
+                    Some((reason, c)) => {
+                        // Under the thread's lock: every input published
+                        // after this is held.
+                        hub.to_daemon(thread_id, DaemonCmd::HoldInputs);
+                        Ok((Some(reason), c))
+                    }
+                    None => Ok((None, Committed::none())),
+                }
+            })
+            .await?;
+        match begun {
+            Some(reason) => self.drive_pause(thread_id, reason).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Drive a `pausing` thread from the step the database says it is at:
+    /// `capsule.write` (unless the machine is already paused), then
+    /// `provider.pause`, close the daemon (1001), and `warm`. A failed or
+    /// timed-out capsule sets `capsule_stale` and the pause goes on. A
+    /// provider that cannot pause goes on to archiving. An input that came
+    /// meanwhile, or a failed `provider.pause`, sends the thread back to
+    /// `waking` on the running machine.
+    async fn drive_pause(&self, thread_id: Uuid, reason: ThreadStateReason) -> StoreResult<()> {
+        let Some(thread) = self.store.thread(thread_id).await? else {
+            return Ok(());
+        };
+        if thread.state() != ThreadState::Pausing {
+            return Ok(());
+        }
+        let generation = thread.generation;
+        let row = self
+            .store
+            .sandbox(thread_id, generation)
+            .await?
+            .filter(|r| r.destroyed_at.is_none() && !r.provider_ref.is_empty());
+        let paused = row.as_ref().is_some_and(|r| r.paused_at.is_some());
+        if !paused {
+            if !self.write_capsule(&thread).await? {
+                tracing::warn!(%thread_id, "no fresh capsule; pausing with capsule_stale");
+                self.capsule_failed(thread_id).await?;
+            }
+            if self
+                .store
+                .thread(thread_id)
+                .await?
+                .is_some_and(|t| t.has_pending_inputs())
+            {
+                return self
+                    .back_from_pausing(thread_id, generation, ThreadStateReason::PendingInput, None)
+                    .await;
+            }
+            if let Some(row) = &row {
+                let sandbox = SandboxRef {
+                    provider: row.provider.clone(),
+                    id: row.provider_ref.clone(),
+                };
+                let provider = self.provider.provider.clone();
+                let outcome = if provider.capabilities().pause.is_none() {
+                    Err(ProviderError::Unsupported)
+                } else {
+                    self.with_retries(|| {
+                        let (provider, sandbox) = (provider.clone(), sandbox.clone());
+                        async move { provider.pause(&sandbox).await }
+                    })
+                    .await
+                };
+                match outcome {
+                    Ok(_) => self.store.sandbox_paused(row.id).await?,
+                    Err(ProviderError::Unsupported) => {
+                        // Nothing to keep warm: on to archiving. The daemon
+                        // is closed first, as for a pause: if the capsule
+                        // does not verify, the thread is `warm` on this
+                        // running machine, and its daemon reconnects when
+                        // the thread wakes.
+                        self.close_daemon_of(thread_id, generation, GOING_AWAY);
+                        let m = Move::new(&["pausing"], ThreadState::Archiving, reason.clone())
+                            .deadline(self.tunables.archiving_deadline);
+                        if self.move_thread(thread_id, Some(generation), m).await? {
+                            return self.drive_archive(thread_id).await;
+                        }
+                        return Ok(());
+                    }
+                    Err(ProviderError::NotFound) => {
+                        // Gone already: a wake restores the capsule.
+                        self.store.sandbox_destroyed(row.id).await?;
+                    }
+                    Err(e) => {
+                        // Not parked in `pausing`: the machine still runs,
+                        // so the thread runs again and pauses once idle.
+                        tracing::warn!(%thread_id, error = %e, "provider pause failed; running again");
+                        return self
+                            .back_from_pausing(
+                                thread_id,
+                                generation,
+                                ThreadStateReason::Error,
+                                Some("The machine could not be paused.".to_owned()),
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+        self.close_daemon_of(thread_id, generation, GOING_AWAY);
+        let m = Move::new(&["pausing"], ThreadState::Warm, reason);
+        if self.move_thread(thread_id, Some(generation), m).await? {
+            tracing::info!(%thread_id, "thread warm");
+            self.no_stranded(thread_id).await?;
+        }
+        Ok(())
+    }
+
+    /// The pause stops before the machine was paused (an input arrived, or
+    /// the provider could not pause it): back to `waking`, and the daemon
+    /// (still running) gets its inputs and makes the thread `active` again.
+    async fn back_from_pausing(
+        &self,
+        thread_id: Uuid,
+        generation: i64,
+        reason: ThreadStateReason,
+        detail: Option<String>,
+    ) -> StoreResult<()> {
+        let mut m =
+            Move::new(&["pausing"], ThreadState::Waking, reason).deadline(self.tunables.waking_deadline);
+        m.detail = detail;
+        if self.move_thread(thread_id, Some(generation), m).await? {
+            tracing::info!(%thread_id, "the pause gave way; running again");
+            // A daemon that is away gets its inputs when it reconnects; one
+            // that never does is re-driven past the waking deadline.
+            self.hub.to_daemon(thread_id, DaemonCmd::ReleaseInputs);
+        }
+        Ok(())
+    }
+
+    /// Ask the daemon for a capsule: reason `repair` when the latest one is
+    /// stale (the daemon never skips it), `pause` otherwise. `true` when the
+    /// thread's latest capsule is now fresh.
+    async fn write_capsule(&self, thread: &ThreadRow) -> StoreResult<bool> {
+        let reason = if thread.capsule_stale {
+            CapsuleWriteReason::Repair
+        } else {
+            CapsuleWriteReason::Pause
+        };
+        let call = ControlCall::CapsuleWrite(CapsuleWrite { reason });
+        let Some(res) = self
+            .ask_daemon(
+                thread.id,
+                thread.generation,
+                call,
+                self.tunables.capsule_write_timeout,
+            )
+            .await
+        else {
+            return Ok(false);
+        };
+        if !res.ok {
+            tracing::warn!(thread_id = %thread.id, code = ?res.error.as_ref().map(|e| e.code.as_str()), "capsule.write failed");
+            return Ok(false);
+        }
+        let Ok(written) = res.result_as::<CapsuleWriteResult>() else {
+            return Ok(false);
+        };
+        // A capsule the daemon wrote cleared `capsule_stale` when it was
+        // committed. A skip clears nothing: a stale capsule may be one that
+        // did not verify, whatever the daemon's workspace says.
+        Ok(self
+            .store
+            .thread(thread.id)
+            .await?
+            .is_some_and(|t| t.capsule_n == Some(written.capsule_n) && !t.capsule_stale))
+    }
+
+    /// A capsule attempt failed: `capsule_stale`, the next attempt put
+    /// off, and a `notice` the first time (data-model.md, Archiving
+    /// destroys nothing unverified).
+    pub async fn capsule_failed(&self, thread_id: Uuid) -> StoreResult<()> {
+        self.commit_events(thread_id, move |store| async move {
+            store.capsule_failed(thread_id).await
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Archive a thread in the background if it is due.
+    pub fn archive_soon(&self, thread_id: Uuid) {
+        let core = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = core.archive(thread_id).await {
+                tracing::warn!(%thread_id, error = %e, "archive failed");
+            }
+        });
+    }
+
+    /// `warm → archiving` if the thread is due, then drive the archive.
+    pub async fn archive(&self, thread_id: Uuid) -> StoreResult<()> {
+        let deadline = self.tunables.archiving_deadline;
+        let begun = self
+            .commit(thread_id, move |store| async move {
+                let c = store.begin_archive(thread_id, deadline).await?;
+                Ok((c.is_some(), c.unwrap_or_default()))
+            })
+            .await?;
+        if begun {
+            self.drive_archive(thread_id).await?;
+        }
+        Ok(())
+    }
+
+    /// Drive an `archiving` thread: verify the latest capsule; only when
+    /// every blob of the thread's current capsule was read back and matched
+    /// is the machine destroyed and the thread `cold`. Otherwise (no
+    /// capsule, a bad blob) `capsule_stale` is set, nothing is destroyed,
+    /// and the thread goes back to `warm`. So does a storage failure,
+    /// without `capsule_stale`; a later aging tries again. An incomplete
+    /// capsule goes back to `warm` and waits for a later one.
+    async fn drive_archive(&self, thread_id: Uuid) -> StoreResult<()> {
+        for _ in 0..3 {
+            let Some(thread) = self.store.thread(thread_id).await? else {
+                return Ok(());
+            };
+            if thread.state() != ThreadState::Archiving {
+                return Ok(());
+            }
+            let ct = CapsuleThread {
+                thread_id,
+                user_id: thread.user_id,
+                generation: thread.generation,
+            };
+            let verified = match self.capsules.verify_latest(ct).await {
+                Ok(v) => v,
+                Err(e) => {
+                    // Not parked in `archiving`, where a message would wait
+                    // for the deadline: back to `warm`, nothing destroyed,
+                    // archived on a later try. An input waiting wakes it.
+                    tracing::warn!(%thread_id, error = %e, "verifying the capsule failed; trying later");
+                    let m = Move::new(&["archiving"], ThreadState::Warm, ThreadStateReason::Error)
+                        .detail("Storage could not be read; archiving later.");
+                    if self.move_thread(thread_id, Some(thread.generation), m).await? {
+                        self.no_stranded(thread_id).await?;
+                    }
+                    return Ok(());
+                }
+            };
+            // Read again: what was true before the await is not trusted.
+            let Some(now) = self
+                .store
+                .thread(thread_id)
+                .await?
+                .filter(|t| t.state() == ThreadState::Archiving)
+            else {
+                return Ok(());
+            };
+            match verified {
+                VerifyOutcome::Verified { capsule_n } if now.capsule_n != Some(capsule_n) => {
+                    // A newer capsule came meanwhile: verify that one.
+                    continue;
+                }
+                VerifyOutcome::Verified { .. } if !now.capsule_stale => {
+                    return self.finish_archive(thread_id, now.generation).await;
+                }
+                VerifyOutcome::Incomplete { capsule_n, .. } if now.capsule_n != Some(capsule_n) => {
+                    continue;
+                }
+                VerifyOutcome::Incomplete { capsule_n, paths } if !now.capsule_stale => {
+                    // Not stale and no timer: the machine waits for a later
+                    // capsule, which use of the thread writes.
+                    tracing::warn!(%thread_id, capsule_n, ?paths, "latest capsule incomplete; nothing destroyed");
+                    self.commit_events(thread_id, move |store| async move {
+                        store.capsule_incomplete(thread_id, capsule_n, &paths).await
+                    })
+                    .await?;
+                    let m = Move::new(
+                        &["archiving"],
+                        ThreadState::Warm,
+                        ThreadStateReason::from("capsule_incomplete"),
+                    )
+                    .detail("The latest capsule is incomplete; the machine is kept.");
+                    if self.move_thread(thread_id, Some(now.generation), m).await? {
+                        self.no_stranded(thread_id).await?;
+                    }
+                    return Ok(());
+                }
+                other => {
+                    tracing::warn!(%thread_id, outcome = ?other, "latest capsule not verified; nothing destroyed");
+                    self.capsule_failed(thread_id).await?;
+                    let m = Move::new(&["archiving"], ThreadState::Warm, ThreadStateReason::CapsuleStale)
+                        .detail("The latest capsule could not be verified.");
+                    if self.move_thread(thread_id, Some(now.generation), m).await? {
+                        self.no_stranded(thread_id).await?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The capsule is verified: destroy every machine, then `cold`.
+    async fn finish_archive(&self, thread_id: Uuid, generation: i64) -> StoreResult<()> {
+        self.close_daemon_of(thread_id, generation, GOING_AWAY);
+        self.destroy_sandboxes(thread_id, None).await;
+        if self.machines_left(thread_id).await? {
+            tracing::warn!(%thread_id, "a machine is still there; archiving again later");
+            return Ok(());
+        }
+        let m = Move::new(&["archiving"], ThreadState::Cold, ThreadStateReason::Aged).bump();
+        if self.move_thread(thread_id, Some(generation), m).await? {
+            tracing::info!(%thread_id, "thread cold");
+            self.no_stranded(thread_id).await?;
+        }
+        Ok(())
+    }
+
+    /// `DELETE /v1/threads/{id}`: move the thread to `deleting` and carry
+    /// the deletion on in the background. `false` when it was already
+    /// `deleting` or gone.
+    pub async fn delete_thread(&self, thread_id: Uuid) -> StoreResult<bool> {
+        let deadline = self.tunables.archiving_deadline;
+        let moved = self
+            .commit(thread_id, move |store| async move {
+                let c = store.begin_delete(thread_id, deadline).await?;
+                Ok((c.is_some(), c.unwrap_or_default()))
+            })
+            .await?;
+        if moved {
+            self.delete_soon(thread_id);
+        }
+        Ok(moved)
+    }
+
+    fn delete_soon(&self, thread_id: Uuid) {
+        let core = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = core.carry_delete(thread_id).await {
+                tracing::warn!(%thread_id, error = %e, "deletion failed; the reaper carries it on");
+            }
+        });
+    }
+
+    /// The steps of "Deleting", each safe to repeat: destroy every machine,
+    /// delete the thread's objects, delete its rows (usage kept with a null
+    /// thread), and tell its owner's sockets.
+    pub async fn carry_delete(&self, thread_id: Uuid) -> StoreResult<()> {
+        let Some(thread) = self.store.thread(thread_id).await? else {
+            return Ok(());
+        };
+        if thread.state() != ThreadState::Deleting {
+            return Ok(());
+        }
+        if let Some(link) = self.hub.daemon(thread_id) {
+            let call = ControlCall::Shutdown(Shutdown {
+                reason: "deleted".to_owned(),
+            });
+            let _ = self
+                .ask_daemon(thread_id, link.generation, call, self.tunables.shutdown_wait)
+                .await;
+            self.hub.close_daemon(thread_id, close::STALE_GENERATION);
+        }
+        // 1. Machines.
+        self.destroy_sandboxes(thread_id, None).await;
+        if self.machines_left(thread_id).await? {
+            tracing::warn!(%thread_id, "a machine is still there; deleting again later");
+            return Ok(());
+        }
+        // 2. Objects in storage. Seat (phase 5): artifacts with bytes.
+        let ct = CapsuleThread {
+            thread_id,
+            user_id: thread.user_id,
+            generation: thread.generation,
+        };
+        if let Err(e) = self.capsules.delete_all(ct).await {
+            tracing::warn!(%thread_id, error = %e, "deleting the thread's objects failed; trying later");
+            return Ok(());
+        }
+        // 3, 4. Rows, then the patch.
+        if let Some((rev, user_id)) = self.store.delete_thread_row(thread_id).await? {
+            tracing::info!(%thread_id, "thread deleted");
+            self.hub.thread_deleted(thread_id, user_id, rev);
+        }
+        Ok(())
+    }
+
+    /// One reaper pass (data-model.md, The reaper). Safe to run
+    /// concurrently with itself and with everything else: each step starts
+    /// with a compare-and-swap or a claim in the database. When nothing is
+    /// due it is one query.
+    pub async fn tick(&self) -> StoreResult<DueThreads> {
+        let due = self.store.due_threads().await?;
+        if due.due == 0 {
+            self.prune_locks();
+            return Ok(due);
+        }
+        // 1, 8. Sleeping threads with inputs waiting (and threads waiting
+        //    for a slot): wake, longest waiting first, in the background so
+        //    a slow provider does not hold up the later steps.
         for thread in self.store.threads_to_wake().await? {
             let reason = if thread.waiting_for_slot_at.is_some() {
                 ThreadStateReason::Capacity
             } else {
                 ThreadStateReason::PendingInput
             };
-            // In the background: a slow provider must not hold up the
-            // later steps for every other thread.
             self.wake_soon(thread.id, reason);
         }
         // 2. Turn limits.
@@ -394,16 +1136,26 @@ impl Core {
                 continue;
             }
             tracing::warn!(thread_id = %thread.id, "daemon lost");
-            self.daemon_lost(thread.id).await?;
+            self.daemon_lost(thread.id, thread.generation).await?;
         }
-        // 4, 5. Seat (phase 3): pause idle `active` threads, archive `warm`.
-        // 6. `waking` past its deadline: another attempt, or `failed`.
-        for thread in self.store.overdue_waking().await? {
+        // 4. Idle `active` threads, and those woken for `capsule_stale`.
+        for thread in self.store.threads_to_pause().await? {
+            self.pause_soon(thread.id);
+        }
+        // 5. Aged `warm` threads: archive, or wake to write a capsule.
+        for thread in self.store.aged_warm().await? {
+            if thread.capsule_stale {
+                self.wake_soon(thread.id, ThreadStateReason::CapsuleStale);
+            } else {
+                self.archive_soon(thread.id);
+            }
+        }
+        // 6, 7. Transitional and `deleting` threads past their deadline.
+        for thread in self.store.overdue().await? {
             self.redrive(&thread).await?;
         }
-        // 7. Seat (phase 3): carry deletions on.
         self.prune_locks();
-        Ok(())
+        Ok(due)
     }
 
     async fn check_turn_limits(&self, thread: &ThreadRow, max_turn_secs: i32) -> StoreResult<()> {
@@ -416,7 +1168,7 @@ impl Core {
             let grace = chrono::Duration::from_std(self.tunables.abort_grace).unwrap_or_default();
             if now - asked > grace {
                 tracing::warn!(thread_id = %thread.id, %turn_id, "turn still open after abort; daemon lost");
-                self.daemon_lost(thread.id).await?;
+                self.daemon_lost(thread.id, thread.generation).await?;
             }
             return Ok(());
         }
@@ -446,35 +1198,171 @@ impl Core {
             .map_err(|e| crate::store::StoreError::Corrupt(e.message))
     }
 
-    /// A `waking` thread past its deadline: another generation, or `failed`
-    /// when the attempts are used up.
+    /// A thread past its deadline. `waking`: another generation, or
+    /// `failed` when the attempts are used up. `pausing`, `archiving`,
+    /// `deleting`: claim it (so a concurrent tick does not), then drive it
+    /// again from where the database says it is.
     async fn redrive(&self, thread: &ThreadRow) -> StoreResult<()> {
-        let step = WakeStep {
-            committed: Committed::none(),
-            generation: thread.generation,
-            sandbox_id: Uuid::nil(),
-            key: String::new(),
-            attempts: thread.wake_attempts,
-        };
-        let detail = "the daemon did not connect in time".to_owned();
-        if let Some(next) = self.next_attempt(thread.id, &step, detail).await? {
-            // A daemon of the old generation that connected but never got
-            // its harness running holds a stale token now.
-            self.hub
-                .close_daemon(thread.id, nanode_proto::daemon::close::STALE_GENERATION);
-            let core = self.clone();
-            let thread_id = thread.id;
-            tokio::spawn(async move {
-                if let Err(e) = core.drive(thread_id, next).await {
-                    tracing::warn!(%thread_id, error = %e, "re-drive failed");
+        let thread_id = thread.id;
+        match thread.state() {
+            ThreadState::Waking => {
+                let step = WakeStep {
+                    committed: Committed::none(),
+                    generation: thread.generation,
+                    sandbox_id: Uuid::nil(),
+                    key: String::new(),
+                    attempts: thread.wake_attempts,
+                    way: WakeWay::Fresh,
+                };
+                let detail = "the daemon did not connect in time".to_owned();
+                if let Some(next) = self.next_attempt(thread_id, &step, detail).await? {
+                    // A daemon of the old generation that connected but never
+                    // got its harness running holds a stale token now.
+                    self.hub.close_daemon(thread_id, close::STALE_GENERATION);
+                    self.drive_soon(thread_id, next);
                 }
-            });
+            }
+            ThreadState::Pausing => {
+                let deadline = self.tunables.pausing_deadline;
+                let Some(attempts) = self.store.claim_redrive(thread_id, "pausing", deadline).await? else {
+                    return Ok(());
+                };
+                if attempts > self.tunables.max_wake_attempts {
+                    self.fail(thread_id, &["pausing"], "pausing did not finish".to_owned())
+                        .await?;
+                    return Ok(());
+                }
+                let core = self.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = core.drive_pause(thread_id, ThreadStateReason::Idle).await {
+                        tracing::warn!(%thread_id, error = %e, "pause re-drive failed");
+                    }
+                });
+            }
+            ThreadState::Archiving => {
+                let deadline = self.tunables.archiving_deadline;
+                if self
+                    .store
+                    .claim_redrive(thread_id, "archiving", deadline)
+                    .await?
+                    .is_some()
+                {
+                    let core = self.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = core.drive_archive(thread_id).await {
+                            tracing::warn!(%thread_id, error = %e, "archive re-drive failed");
+                        }
+                    });
+                }
+            }
+            ThreadState::Deleting => {
+                let deadline = self.tunables.archiving_deadline;
+                if self
+                    .store
+                    .claim_redrive(thread_id, "deleting", deadline)
+                    .await?
+                    .is_some()
+                {
+                    self.delete_soon(thread_id);
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
 
+    /// `POST /internal/cron/sweep` (data-model.md, The reaper): destroy
+    /// machines carrying Nanode's label (for this environment) that the
+    /// database does not know, believes destroyed, holds for an older
+    /// generation, or whose thread should have none; skip any younger than
+    /// the waking deadline. Then clear rows whose create never reached the
+    /// provider, unreferenced capsule blobs, and expired rows.
+    pub async fn sweep(&self) -> StoreResult<SweepReport> {
+        let mut report = SweepReport::default();
+        let young =
+            Utc::now() - chrono::Duration::from_std(self.tunables.waking_deadline).unwrap_or_default();
+        let labels = BTreeMap::from([
+            (LABEL_NANODE.to_owned(), "1".to_owned()),
+            (LABEL_ENV.to_owned(), self.config.env.clone()),
+        ]);
+        let machines = match self.provider.provider.list(&labels).await {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(error = %e, "sweep: listing machines failed");
+                Vec::new()
+            }
+        };
+        for info in machines {
+            let key = info.labels.get(LABEL_KEY).cloned().unwrap_or_default();
+            let known = if key.is_empty() {
+                None
+            } else {
+                self.store.sandbox_by_key(&key).await?
+            };
+            let created = info.created_at.or(known.as_ref().map(|(r, _, _)| r.created_at));
+            if created.is_some_and(|c| c > young) {
+                continue;
+            }
+            // A row is written before every create, so a machine with no
+            // row (or whose thread is gone) was never one this database
+            // waits for.
+            let unwanted = match &known {
+                None => true,
+                Some((row, state, generation)) => {
+                    // A `failed` thread's paused machine at its generation
+                    // was kept on purpose: it holds unsaved work.
+                    let kept = state == "failed" && row.generation == *generation && row.paused_at.is_some();
+                    row.destroyed_at.is_some()
+                        || row.generation < *generation
+                        || matches!(state.as_str(), "cold" | "deleting")
+                        || (state == "failed" && !kept)
+                }
+            };
+            if !unwanted {
+                continue;
+            }
+            tracing::info!(machine = %info.sandbox.id, %key, "sweep: destroying a machine");
+            if self.destroy_machine(&info.sandbox).await {
+                report.machines_destroyed += 1;
+                if let Some((row, _, _)) = known {
+                    self.store.sandbox_destroyed(row.id).await?;
+                }
+            }
+        }
+        // Rows whose create never returned (phase 1, Known gaps 7).
+        for row in self
+            .store
+            .unconfirmed_sandboxes(self.tunables.waking_deadline)
+            .await?
+        {
+            let Some(found) = self.machines_by_key(&row.key).await else {
+                continue;
+            };
+            let mut ok = true;
+            for sandbox in found {
+                ok &= self.destroy_machine(&sandbox).await;
+            }
+            if ok {
+                self.store.sandbox_destroyed(row.id).await?;
+                report.rows_cleared += 1;
+            }
+        }
+        match self.capsules.sweep_blobs().await {
+            Ok(n) => report.blobs_deleted = n,
+            Err(e) => tracing::warn!(error = %e, "sweep: deleting unreferenced blobs failed"),
+        }
+        report.rows_expired = self
+            .store
+            .delete_expired(self.tunables.daemon_request_ttl)
+            .await?;
+        Ok(report)
+    }
+
     /// Run [`Core::tick`] every `tick_interval`, and forward coalesced
-    /// deltas every `delta_flush_interval`, until shutdown.
+    /// deltas every `delta_flush_interval`, until shutdown. When a tick
+    /// finds nothing due and no socket is open, both stop until
+    /// [`Core::poke`] (any request) or until the next `warm` thread ages,
+    /// so an idle service makes no query and can be put to sleep.
     pub fn spawn_background(&self) -> tokio::task::JoinHandle<()> {
         let core = self.clone();
         tokio::spawn(async move {
@@ -482,24 +1370,53 @@ impl Core {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut flush = tokio::time::interval(core.tunables.delta_flush_interval);
             flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut running: Option<tokio::task::JoinHandle<()>> = None;
+            let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<Option<DueThreads>>();
+            let mut ticking = false;
             loop {
                 tokio::select! {
                     () = core.shutdown.cancelled() => break,
                     _ = flush.tick() => core.hub.flush_deltas(),
-                    _ = tick.tick() => {
-                        if running.as_ref().is_some_and(|h| !h.is_finished()) {
+                    _ = tick.tick(), if !ticking => {
+                        ticking = true;
+                        let (c, tx) = (core.clone(), done_tx.clone());
+                        tokio::spawn(async move {
+                            let due = match c.tick().await {
+                                Ok(due) => Some(due),
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "tick failed");
+                                    None
+                                }
+                            };
+                            let _ = tx.send(due);
+                        });
+                    }
+                    Some(done) = done_rx.recv() => {
+                        ticking = false;
+                        let Some(due) = done else { continue };
+                        if due.due > 0 || !core.hub.is_idle() {
                             continue;
                         }
-                        let c = core.clone();
-                        running = Some(tokio::spawn(async move {
-                            if let Err(e) = c.tick().await {
-                                tracing::warn!(error = %e, "tick failed");
-                            }
-                        }));
+                        let until = due
+                            .next_at
+                            .map(|at| (at - Utc::now()).to_std().unwrap_or_default());
+                        tracing::debug!(?until, "nothing to do; the reaper timer stops");
+                        tokio::select! {
+                            () = core.shutdown.cancelled() => break,
+                            () = core.poked() => {}
+                            () = sleep_for(until) => {}
+                        }
+                        tick.reset_immediately();
                     }
                 }
             }
         })
+    }
+}
+
+/// Sleep for `d`, or forever when `None`.
+async fn sleep_for(d: Option<Duration>) {
+    match d {
+        Some(d) => tokio::time::sleep(d).await,
+        None => std::future::pending().await,
     }
 }

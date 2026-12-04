@@ -242,6 +242,8 @@ pub fn describe(event: &Event, parsed: Option<&EventData>) -> String {
             a.url.as_deref().map(|u| format!(" {u}")).unwrap_or_default()
         ),
         Some(EventData::Notice(n)) => format!("{} {}: {}", n.level.as_str(), n.code.as_str(), n.message),
+        Some(EventData::ThreadRestored(r)) => format!("thread restored from capsule {}", r.capsule_n),
+        Some(EventData::CapsuleWritten(c)) => format!("capsule {} written ({} bytes)", c.capsule_n, c.bytes),
         Some(EventData::ContextCompacted(c)) => {
             format!(
                 "context compacted: {} to {} tokens",
@@ -267,6 +269,7 @@ impl Handler for Printer {
                 ),
                 "resubscribed" => format!("resubscribed after {}", raw["after_seq"]),
                 "reconnected" => "reconnected".to_owned(),
+                "deleted" => "the thread was deleted".to_owned(),
                 other => other.to_owned(),
             };
             line(&format!("-- {detail}"));

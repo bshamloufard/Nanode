@@ -57,6 +57,17 @@ async fn request_timeout(
     }
 }
 
+/// Start the reaper timer again on any request (it stops when the service
+/// is idle).
+async fn poke_timer(
+    State(core): State<Core>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    core.poke();
+    next.run(req).await
+}
+
 /// What [`build`] takes besides the configuration. Every field has a
 /// default that builds the production service from `Config`.
 #[derive(Default)]
@@ -76,6 +87,10 @@ pub struct Deps {
     pub http: Option<reqwest::Client>,
     /// Timings and limits; `None` is [`Tunables::default`].
     pub tunables: Option<Tunables>,
+    /// A bucket to use instead of the configured one.
+    pub objects: Option<Arc<dyn crate::objects::ObjectStore>>,
+    /// A capsule service to use instead of the real one over `objects`.
+    pub capsules: Option<Arc<dyn crate::capsule::Capsules>>,
 }
 
 /// The built service.
@@ -100,9 +115,11 @@ pub fn http_client() -> anyhow::Result<reqwest::Client> {
 }
 
 /// The local provider's settings. The local provider runs daemons as the
-/// developer's own user, with no agent user to drop to, so it sets the
-/// daemon's explicit development switch for running the agent as the
-/// daemon's user (`NANODE_ALLOW_ROOT_AGENT=1`). No other provider sets it.
+/// developer's own user. With an agent user configured (the control plane
+/// runs as root) the daemon drops to it; without one there is no user to
+/// drop to, so it sets the daemon's explicit development switch for running
+/// the agent as the daemon's user (`NANODE_ALLOW_ROOT_AGENT=1`). No other
+/// provider sets it.
 fn local_config(local: &crate::config::LocalSandboxConfig) -> nanode_sandbox::local::LocalConfig {
     let mut cfg = nanode_sandbox::local::LocalConfig::new(&local.root, &local.daemon_bin);
     cfg.pass_env = vec!["RUST_LOG".to_owned()];
@@ -114,8 +131,11 @@ fn local_config(local: &crate::config::LocalSandboxConfig) -> nanode_sandbox::lo
         cfg.daemon_env
             .push(("NANODE_EXTENSION_DIR".to_owned(), dir.display().to_string()));
     }
-    cfg.daemon_env
-        .push(("NANODE_ALLOW_ROOT_AGENT".to_owned(), "1".to_owned()));
+    cfg.agent_user.clone_from(&local.agent_user);
+    if local.agent_user.is_none() {
+        cfg.daemon_env
+            .push(("NANODE_ALLOW_ROOT_AGENT".to_owned(), "1".to_owned()));
+    }
     cfg
 }
 
@@ -169,6 +189,16 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         Some(p) => p,
         None => configured_provider(&config)?,
     };
+    let sizes = &provider.provider.capabilities().sizes;
+    if !sizes.iter().any(|s| s.name == config.sandbox_size) {
+        let known: Vec<&str> = sizes.iter().map(|s| s.name.as_str()).collect();
+        anyhow::bail!(
+            "NANODE_SANDBOX_SIZE is {:?}, which the {} provider does not have; it has: {}",
+            config.sandbox_size,
+            provider.name,
+            known.join(", ")
+        );
+    }
     let github: Arc<dyn GitHubApi> = match deps.github {
         Some(g) => g,
         None => Arc::new(
@@ -179,14 +209,27 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         .token_signer()
         .map_err(|e| anyhow::anyhow!("token signing keys: {e}"))?;
     let in_flight = InFlight::new();
+    let tunables = deps.tunables.unwrap_or_default();
+    let capsules = match deps.capsules {
+        Some(c) => c,
+        None => {
+            let objects = match deps.objects {
+                Some(o) => o,
+                None => crate::objects::from_config(&config, &http)
+                    .map_err(|e| anyhow::anyhow!("object storage: {e}"))?,
+            };
+            crate::capsule::service(store.clone(), objects, tunables.capsule.clone())
+        }
+    };
     let core = Core::new(CoreParts {
         config: config.clone(),
-        tunables: deps.tunables.unwrap_or_default(),
+        tunables,
         store,
         signer: signer.clone(),
         verifier: Verifier::new(config.auth.clone(), http.clone()),
         provider,
         github: github.clone(),
+        capsules,
         in_flight: in_flight.clone(),
     });
     let backend: Arc<dyn ProxyBackend> = Arc::new(StoreBackend::new(core.clone()));
@@ -219,7 +262,8 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
             http,
         }))
         .fallback(crate::api::not_found)
-        .method_not_allowed_fallback(crate::api::not_found);
+        .method_not_allowed_fallback(crate::api::not_found)
+        .layer(axum::middleware::from_fn_with_state(core.clone(), poke_timer));
     let background = core.spawn_background();
     Ok(Service {
         router,
@@ -273,11 +317,31 @@ mod tests {
             daemon_bin: "/usr/local/bin/nanoded".into(),
             pi_bin: None,
             extension_dir: None,
+            agent_user: None,
         };
         let cfg = local_config(&local);
         assert!(
             cfg.daemon_env
                 .contains(&("NANODE_ALLOW_ROOT_AGENT".to_owned(), "1".to_owned()))
+        );
+        assert_eq!(cfg.agent_user, None);
+    }
+
+    #[test]
+    fn with_an_agent_user_the_local_provider_does_not_let_the_agent_run_as_root() {
+        let local = crate::config::LocalSandboxConfig {
+            root: "/tmp/sandboxes".into(),
+            daemon_bin: "/usr/local/bin/nanoded".into(),
+            pi_bin: None,
+            extension_dir: None,
+            agent_user: Some("agent".to_owned()),
+        };
+        let cfg = local_config(&local);
+        assert_eq!(cfg.agent_user.as_deref(), Some("agent"));
+        assert!(
+            !cfg.daemon_env
+                .iter()
+                .any(|(name, _)| name == "NANODE_ALLOW_ROOT_AGENT")
         );
     }
 

@@ -334,7 +334,8 @@ async fn the_write_allowlist_closes_with_4400() {
         let (mut d, _) = app.running_daemon(&token, thread).await;
         d.send(&ev(1, event_type, None, data)).await;
         assert_eq!(d.closed().await, close::PROTOCOL_VIOLATION, "{event_type}");
-        app.core.daemon_lost(thread).await.unwrap();
+        let generation = app.core.store.thread(thread).await.unwrap().unwrap().generation;
+        app.core.daemon_lost(thread, generation).await.unwrap();
     }
     // A wrong turn_id breaks the protocol too.
     let (mut d, _) = app.running_daemon(&token, thread).await;
@@ -618,10 +619,15 @@ async fn the_abort_clock_starts_when_the_abort_reaches_the_daemon() {
     assert!(w2.abort.is_some());
     let t = app.core.store.thread(thread).await.unwrap().unwrap();
     assert!(t.abort_requested_at.is_some());
-    // A turn still open a grace after delivery means the daemon is lost.
+    // A turn still open a grace after delivery means the daemon is lost:
+    // the turn is closed and the thread re-driven into a new generation
+    // (phase 3; phase 1 failed it).
     tokio::time::sleep(grace * 2).await;
     app.core.tick().await.unwrap();
-    assert_eq!(app.state(thread).await, "failed");
+    let after = app.core.store.thread(thread).await.unwrap().unwrap();
+    assert_eq!(after.state, "waking");
+    assert!(after.open_turn_id.is_none());
+    assert!(after.generation > t.generation);
 }
 
 #[tokio::test]

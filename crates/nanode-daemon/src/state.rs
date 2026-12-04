@@ -20,6 +20,10 @@ use std::path::{Path, PathBuf};
 use nanode_proto::CancelReason;
 use serde::{Deserialize, Serialize};
 
+/// The most set-up steps kept, and their most bytes in all.
+pub const MAX_STEPS: usize = 256;
+pub const MAX_STEP_BYTES: usize = 256 * 1024;
+
 /// What `state.json` holds.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Persisted {
@@ -31,6 +35,19 @@ pub struct Persisted {
     /// Fates whose events are not acknowledged yet.
     #[serde(default)]
     pub outcomes: Vec<Outcome>,
+    /// Commands the agent recorded with `record_setup_step`, for the
+    /// capsule's environment recipe.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup_steps: Vec<String>,
+    /// The capsule this home was restored from, so that a daemon that
+    /// starts again does not restore it twice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_n: Option<i64>,
+    /// A restore started and not finished: set before the restore writes
+    /// anything, cleared when it succeeds. A daemon that finds it set
+    /// clears what that restore left before restoring again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restoring_n: Option<i64>,
 }
 
 /// An input's fate, as the event that carries it says.
@@ -64,6 +81,9 @@ pub struct InputMark {
     /// plane sends them again after a restart.
     open: BTreeSet<i64>,
     outcomes: Vec<Kept>,
+    setup_steps: Vec<String>,
+    restored_n: Option<i64>,
+    restoring_n: Option<i64>,
 }
 
 impl InputMark {
@@ -92,7 +112,67 @@ impl InputMark {
                 .into_iter()
                 .map(|outcome| Kept { tag: None, outcome })
                 .collect(),
+            setup_steps: persisted.setup_steps,
+            restored_n: persisted.restored_n,
+            restoring_n: persisted.restoring_n,
         }
+    }
+
+    /// Settled inputs above the mark.
+    pub fn consumed_above(&self) -> Vec<i64> {
+        self.settled_above.iter().copied().collect()
+    }
+
+    /// The recorded setup steps, in order.
+    pub fn setup_steps(&self) -> &[String] {
+        &self.setup_steps
+    }
+
+    /// Appends a setup step (once: a command already recorded is not
+    /// added again). Returns whether it was added.
+    /// `None` when [`MAX_STEPS`] or [`MAX_STEP_BYTES`] would be passed:
+    /// every manifest carries the steps, so they stay small.
+    pub fn record_step(&mut self, command: &str) -> std::io::Result<Option<bool>> {
+        if self.setup_steps.iter().any(|s| s == command) {
+            return Ok(Some(false));
+        }
+        let bytes: usize = self.setup_steps.iter().map(String::len).sum();
+        if self.setup_steps.len() >= MAX_STEPS || bytes + command.len() > MAX_STEP_BYTES {
+            return Ok(None);
+        }
+        self.setup_steps.push(command.to_owned());
+        self.save().map(|()| Some(true))
+    }
+
+    /// The capsule this home was restored from.
+    pub fn restored_n(&self) -> Option<i64> {
+        self.restored_n
+    }
+
+    /// A restore started and not finished, by this daemon or an earlier one.
+    pub fn restoring_n(&self) -> Option<i64> {
+        self.restoring_n
+    }
+
+    /// Records that the restore of capsule `n` starts, before it writes
+    /// anything.
+    pub fn begin_restore(&mut self, n: i64) -> std::io::Result<()> {
+        self.restoring_n = Some(n);
+        self.save()
+    }
+
+    /// Takes the marks and steps of a restored capsule (capsule.md,
+    /// Restoring step 4): inputs at or below `mark` and those in
+    /// `consumed` are settled. The restore is over.
+    pub fn restore(&mut self, n: i64, mark: i64, consumed: &[i64], steps: &[String]) -> std::io::Result<()> {
+        self.mark = mark;
+        self.settled_above = consumed.iter().copied().filter(|s| *s > mark).collect();
+        self.open.clear();
+        self.outcomes.clear();
+        self.setup_steps = steps.to_vec();
+        self.restored_n = Some(n);
+        self.restoring_n = None;
+        self.save()
     }
 
     /// The mark.
@@ -178,6 +258,9 @@ impl InputMark {
             last_input_seq: self.mark,
             consumed_input_seqs: self.settled_above.iter().copied().collect(),
             outcomes: self.outcomes.iter().map(|k| k.outcome.clone()).collect(),
+            setup_steps: self.setup_steps.clone(),
+            restored_n: self.restored_n,
+            restoring_n: self.restoring_n,
         };
         let bytes = serde_json::to_vec(&persisted).map_err(std::io::Error::other)?;
         crate::files::write_atomic(&self.path, &bytes, 0o600)
@@ -245,6 +328,44 @@ mod tests {
         m.acknowledge(&[11, 12]).expect("save");
         assert!(m.outcomes().is_empty());
         assert!(InputMark::load(home.path()).outcomes().is_empty());
+    }
+
+    #[test]
+    fn steps_and_a_restore_are_saved() {
+        let home = tempfile::tempdir().expect("tmp");
+        let mut m = InputMark::load(home.path());
+        assert_eq!(m.record_step("npm i -g pnpm").expect("save"), Some(true));
+        assert_eq!(m.record_step("npm i -g pnpm").expect("save"), Some(false));
+        m.begin_restore(7).expect("save");
+        assert_eq!(InputMark::load(home.path()).restoring_n(), Some(7));
+        m.restore(7, 20, &[22, 3], &["make".to_owned()]).expect("save");
+        let again = InputMark::load(home.path());
+        assert_eq!(again.mark(), 20);
+        assert_eq!(again.consumed_above(), [22]);
+        assert!(again.knows(22) && !again.knows(21));
+        assert_eq!(again.setup_steps(), ["make"]);
+        assert_eq!(again.restored_n(), Some(7));
+        assert_eq!(again.restoring_n(), None, "the restore is over");
+    }
+
+    #[test]
+    fn steps_stop_at_their_count_and_their_bytes() {
+        let home = tempfile::tempdir().expect("tmp");
+        let mut m = InputMark::load(home.path());
+        for i in 0..MAX_STEPS {
+            assert_eq!(m.record_step(&format!("step {i}")).expect("save"), Some(true));
+        }
+        assert_eq!(m.record_step("one more").expect("save"), None);
+        assert_eq!(m.record_step("step 3").expect("save"), Some(false), "a known one");
+        assert_eq!(m.setup_steps().len(), MAX_STEPS);
+
+        let home = tempfile::tempdir().expect("tmp");
+        let mut m = InputMark::load(home.path());
+        let long = "x".repeat(4096);
+        for i in 0..MAX_STEP_BYTES / 4100 {
+            assert_eq!(m.record_step(&format!("{i:03}{long}")).expect("save"), Some(true));
+        }
+        assert_eq!(m.record_step(&format!("new{long}")).expect("save"), None);
     }
 
     #[test]

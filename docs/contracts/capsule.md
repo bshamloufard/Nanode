@@ -27,6 +27,14 @@ say what is missing:
 | Local branches other than the current one | `branch` |
 | Submodule contents (the submodule commit recorded in the parent is kept) | `submodule` |
 | Git LFS objects (the pointer files are kept) | `lfs` |
+| A repository inside another that its parent tracks files in, or that lies in a skipped directory such as `node_modules` | `nested_repo` |
+| What could not be carried: a repository that failed to capture or would pass a size cap, the end of a session log past the blob cap, notes that cannot be read, a file whose name is not UTF-8. `detail` says why. | `not_captured` |
+| Entries past 1,000, or past 1 MiB of entries: one entry at path `.` whose `detail` counts them | `not_listed` |
+
+A capsule with a `not_captured` entry is **incomplete**: it restores, but
+not everything the machine holds. A thread whose latest capsule is
+incomplete is never archived (data-model.md), so its machine, which holds
+the only full copy, is kept.
 
 The capsule writer never reads environment variables into the capsule. The
 deny list applies to untracked and loose files; a file the repository tracks
@@ -49,8 +57,13 @@ data-model.md): which exist, their size as storage reports it, whether their
 checksum has been verified, and since when no retained manifest refers to
 them. It keeps the two newest manifests per thread. A blob that no retained
 manifest refers to is deleted by the sweep once it has been unreferenced for
-24 hours, which leaves any capsule write in progress time to finish. Commit
-and sweep each take the thread's advisory lock, so they never interleave.
+24 hours, which leaves any capsule write in progress time to finish. Begin,
+commit and sweep each record what they do under the thread's advisory lock,
+so their records never interleave, and none holds a database transaction
+across a storage call. The sweep marks the blobs it will delete under the
+lock, deletes them outside it, then removes their rows; a commit reads
+storage first and refuses (`blob_missing`) a blob marked for deletion, or
+reads again if a sweep step ran in the meantime.
 
 ## Manifest
 
@@ -136,6 +149,9 @@ Field notes:
   tracked file as it is on disk and whose parent is `wip_index_commit`.
   Together they keep binary files, file modes, deletions and the split
   between staged and unstaged changes.
+- At most 256 repositories are captured. A repository inside another one
+  that is not a submodule is captured as an entry of its own and restored
+  after its parent; entries are in path order.
 - `untracked` holds files `git ls-files --others --exclude-standard` lists,
   within the caps. `loose_files` holds files in the workspace outside any
   repository, within the same caps; both are omitted when empty.
@@ -177,7 +193,10 @@ Steps:
 1. Build each part into a temporary file and hash it. For each repository:
    1. Record `head_commit` and `branch`; fetch `base_branch` from the remote
       and compute `base_commit` (if the fetch fails, use the remote-tracking
-      ref already there; if there is none, omit `base_commit`).
+      ref already there; if there is none, omit `base_commit`). Only the
+      thread's own repository (`welcome.config.repo`) is a remote a restore
+      can count on: for any other `origin`, `base_commit` is omitted, so
+      the bundle is complete.
    2. `wip_index_commit`: `git write-tree`, then `git commit-tree` with
       parent `head_commit`. An index with unmerged entries (a merge, rebase
       or cherry-pick stopped on conflicts) has no tree: the daemon then uses
@@ -209,48 +228,73 @@ Steps:
 
 A capsule exists only once step 5 succeeds. A failure at any step leaves the
 previous capsule in force. The daemon skips the write when nothing changed
-since the last capsule (same commits, same part hashes, same input mark).
+since the last capsule (same commits, same part hashes, same input mark),
+except a write asked for with reason `repair`, which is never skipped.
 
-**Validation on commit.** Under the thread's advisory lock the control
-plane checks that `thread_id` is the thread of the daemon's token; that
+A write degrades before it fails. What would pass the per-blob or
+per-capsule cap is left out whole and listed as `not_captured` (the
+largest repositories first; a session log keeps its beginning, cut at a
+line), so that one oversized file cannot stop every later capsule.
+
+**Validation on commit.** The control plane checks that the daemon's
+generation is still the thread's and that the thread is `active`,
+`pausing`, or `waking` with its restore done (else `thread_not_running`,
+which `capsule.begin` checks too); that `thread_id` is the thread of the daemon's token; that
 `schema` is known; that every blob reference has the form above; and that
 every referenced blob exists in storage under this thread's prefix, taking
-its size from storage, not from the manifest, which must agree. It enforces
-the per-blob and per-capsule caps on those sizes. It never fetches a URL
-found in a manifest. A failed check is `manifest_invalid`, `blob_missing`,
-`blob_too_large` or `quota_exceeded`.
+its size from storage, not from the manifest, which must agree (read before
+it takes the thread's advisory lock, and checked against the sweep under
+it). It enforces the per-blob and per-capsule caps on those sizes. It never fetches a URL
+found in a manifest. A failed check is `thread_not_running`,
+`manifest_invalid`, `blob_missing`, `blob_too_large` or `quota_exceeded`.
+A commit recorded just as the thread starts deleting takes back the
+manifest copy it stored, so no object outlives the thread.
 
 ## Restoring
 
 Given a manifest and a fresh VM built from `env.base_image`, with a daemon
 that has just connected (`welcome.restore`):
 
+0. Record "restore of n in progress" before writing anything. A daemon
+   that finds an unfinished restore from an earlier run clears the
+   workspace and the session directory and starts over.
 1. Download every blob and verify its checksum and size, retrying a failed
    download up to three times.
 2. For each repository, with the agent's git configuration already in place
    (daemon-protocol.md, Git):
-   1. With a `remote`: `git clone --no-checkout <remote> <path>`, and if
-      `base_commit` is set but absent, `git fetch origin <base_commit>`.
-      Without one: `git init <path>`.
+   1. With a `remote` and a `base_commit`:
+      `git clone --no-checkout <remote> <path>`, and if `base_commit` is
+      absent from the clone, `git fetch origin <base_commit>`. Without a
+      `base_commit` (the bundle is complete): `git init <path>`, and set
+      `origin` to `remote` when there is one; there are then no
+      `origin/*` refs until the next fetch. A clone that fails falls back
+      to the same path when the bundle is complete.
    2. `git bundle verify`, then
       `git fetch <bundle> 'refs/nanode/*:refs/nanode/*'`.
    3. With a `branch`: `git checkout -B <branch> <head_commit>`. Without:
       `git checkout --detach <head_commit>`. Without a `head_commit`:
       `git symbolic-ref HEAD refs/heads/<branch>`, leaving the branch
       unborn.
-   4. `git read-tree <wip_index_commit>`: the index is as it was.
-   5. `git restore --source=<wip_worktree_commit> --worktree -- .`: tracked
-      files on disk are as they were, including deletions, and the index is
-      untouched.
+   4. `git read-tree --reset -u <wip_worktree_commit>`: tracked files on
+      disk are as they were, including deletions. (Restoring the files with
+      `git restore --worktree` after setting the index would leave a file
+      whose deletion was staged, and the old name of a staged rename, on
+      disk as untracked files.)
+   5. `git read-tree <wip_index_commit>`: the index is as it was, and the
+      files on disk are untouched.
    6. Delete the three `refs/nanode/*` refs.
    7. Unpack `untracked` into the repository.
 3. Unpack `loose_files` into the workspace.
 4. Put back `notes.md` (when the manifest has `notes`) and the harness
    session, set the input mark from `last_input_seq` and
    `consumed_input_seqs`, and start the harness resuming that session.
-5. Send `restore.done` with the manifest's `n` and the input mark. If
+5. Send `restore.done` with the manifest's `n` and the input mark; its
+   `warnings` name every `not_captured` and `nested_repo` entry. If
    `omitted` has `secret_file` entries, post a `notice`
-   (`files_not_restored`) naming them.
+   (`files_not_restored`) naming them. The control plane offers the
+   restore in every `welcome` until it has recorded `restore.done`; a
+   daemon offered a restore it is running ignores the repeat, and one
+   offered a restore it has finished sends its `restore.done` again.
 6. In the background, as the agent's user, run the environment recipe: the
    setup script (when there is one), then the recorded installs in the
    order `apt`, `npm_global`, `pip`, `steps`, each under a 10-minute
@@ -268,14 +312,43 @@ control plane destroys that VM and restores manifest `n − 1` into a new one,
 posting a `notice` (`restored_older_capsule`). If there is no `n − 1`, or it
 fails too, the thread is marked `failed`.
 
+## Known limits
+
+What a restore does not reproduce exactly:
+
+- A file added with intent to add (`git add -N`) comes back untracked,
+  with its content.
+- A file stored with CRLF under `text` or `eol` attributes comes back with
+  LF line endings in the working tree.
+- A sparse checkout comes back fully checked out, and edits to
+  skip-worktree files are lost. The assume-unchanged and skip-worktree
+  flags are not kept.
+- A nested repository that is a linked worktree of another comes back as
+  an independent repository.
+- A complete bundle (another remote, or a base that could not be fetched)
+  can be large, and is then left out as `not_captured`.
+- A session log cut at the blob cap resumes the harness from an earlier
+  point.
+
 ## Verify before destroy
 
 Archiving (data-model.md) destroys a sandbox only after the latest capsule
 is proven readable: the control plane streams every blob of that manifest
 whose checksum it has not yet verified, computes its SHA-256 and compares it
 with the name. Each match is recorded, so a blob is verified once. A
-mismatch means the capsule cannot be trusted; the thread is handled as
-`capsule_stale` and nothing is destroyed.
+missing blob or a mismatch means the capsule cannot be trusted; the thread
+is handled as `capsule_stale` and nothing is destroyed. The control plane
+deletes a mismatching object and forgets the blob's recorded size, so the
+next `capsule.begin` asks for it again, and asks the daemon for a
+`capsule.write` with reason `repair` (daemon-protocol.md). When every blob
+matches but the manifest lists a `not_captured` entry, the capsule is
+incomplete: nothing is destroyed either, and the thread waits for a later
+capsule (data-model.md, Archiving destroys nothing unverified).
+
+A commit that finds an object of the wrong size deletes it, so the next
+`capsule.begin` asks for it again, when no commit has recorded that blob
+and its size is not the one `capsule.begin` was told; otherwise the
+manifest is what is wrong and the object stays.
 
 ## The restore test
 
