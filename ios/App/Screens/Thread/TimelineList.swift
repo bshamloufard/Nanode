@@ -10,6 +10,8 @@ struct TimelineHandlers {
     var loadChanges: (_ turnEndID: String) -> Void
     /// A tap on the "Changes" card: the whole diff.
     var openChanges: () -> Void
+    /// A step's "Open in terminal".
+    var openTerminal: (String) -> Void = { _ in }
 }
 
 /// The timeline. Built for streaming: a lazy stack, stable ids and
@@ -129,7 +131,7 @@ struct TimelineRow: View, Equatable {
         case .trigger(let s): TriggerRow(state: s)
         case .reasoning(let s): ReasoningRow(state: s)
         case .agentText(let s): AgentTextRow(state: s)
-        case .steps(let s): StepsCard(state: s)
+        case .steps(let s): StepsCard(state: s, openTerminal: handlers.openTerminal)
         case .approval(let s):
             ApprovalCard(
                 state: s,

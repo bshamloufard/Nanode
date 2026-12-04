@@ -53,9 +53,13 @@ final class ArtifactOpener {
         do {
             // Fetched each time it is opened, used for this one download.
             let signed = try await api.artifactURL(threadID, artifactID: artifact.artifactID)
-            let (data, served) = try await api.download(signed.url)
+            // Streamed to the cache file (never whole in memory), at most
+            // 256 MiB; it replaces the destination only once whole.
+            let destination = try cacheFile(id: id, thread: threadID, expires: artifact.expiresAt?.date,
+                                            mime: artifact.mime)
+            let (_, served) = try await api.download(signed.url, to: destination, maxBytes: maxBytes)
             let mime = artifact.mime ?? served.map { $0.split(separator: ";")[0].trimmingCharacters(in: .whitespaces) }
-            let file = try store(data, id: id, thread: threadID, expires: artifact.expiresAt?.date, mime: mime)
+            let file = try named(destination, id: id, thread: threadID, expires: artifact.expiresAt?.date, mime: mime)
             guard let content = content(of: artifact, file: file, mime: mime) else {
                 return .failed("This file can't be shown.")
             }
@@ -63,6 +67,7 @@ final class ArtifactOpener {
         } catch let error as APIError {
             if error.code.rawValue == "artifact_not_found" || error.status == 404 { return .expired }
             if error.isNetwork { return .failed("Can't reach the server.") }
+            if error.code == .payloadTooLarge { return .failed("This file is too large to open on the phone.") }
             return .failed(error.message.isEmpty ? error.code.rawValue : error.message)
         } catch {
             return .failed("The file could not be saved on this phone.")
@@ -147,14 +152,26 @@ final class ArtifactOpener {
         return dir.appendingPathComponent(name)
     }
 
-    private static func store(_ data: Data, id: String, thread: UUIDString, expires: Date?, mime: String?) throws -> URL {
+    /// The most an artifact may be to open on the phone.
+    static let maxBytes: Int64 = 256 << 20
+
+    /// Where an artifact's bytes go (the directory is made).
+    private static func cacheFile(id: String, thread: UUIDString, expires: Date?, mime: String?) throws -> URL {
         guard isSafeID(id), isSafeID(thread.rawValue) else { throw CocoaError(.fileWriteInvalidFileName) }
         let dir = cacheDirectory.appendingPathComponent(thread.rawValue, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let expiry = Int64(expires?.timeIntervalSince1970 ?? 0)
-        let file = dir.appendingPathComponent("\(id).\(expiry).\(fileExtension(mime))")
-        try data.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        return file
+        return dir.appendingPathComponent("\(id).\(expiry).\(fileExtension(mime))")
+    }
+
+    /// The downloaded file under the name its served type gives it (when
+    /// the artifact named no type, the extension comes from the answer).
+    private static func named(_ file: URL, id: String, thread: UUIDString, expires: Date?, mime: String?) throws -> URL {
+        let target = try cacheFile(id: id, thread: thread, expires: expires, mime: mime)
+        guard target != file else { return file }
+        try? FileManager.default.removeItem(at: target)
+        try FileManager.default.moveItem(at: file, to: target)
+        return target
     }
 
     /// Artifact and thread ids are UUIDs; anything else never names a file.

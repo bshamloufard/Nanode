@@ -147,7 +147,7 @@ final class AccountController {
     func change(_ change: SettingChange) {
         guard let api, let confirmed else { return }
         let field = change.field
-        if let problem = Self.rangeProblem(change, limits: confirmed.limits) {
+        if Self.checksRanges, let problem = Self.rangeProblem(change, limits: confirmed.limits) {
             state.errors[field] = problem
             return
         }
@@ -184,6 +184,16 @@ final class AccountController {
         default:
             return api.message.isEmpty ? "Not saved (\(api.code.rawValue))." : api.message
         }
+    }
+
+    /// The app checks ranges before sending. `-devSkipRangeCheck` (debug
+    /// builds) sends anyway, to see the server's `setting_out_of_range`.
+    private static var checksRanges: Bool {
+        #if DEBUG
+        !ProcessInfo.processInfo.arguments.contains("-devSkipRangeCheck")
+        #else
+        true
+        #endif
     }
 
     /// The range, when the value is outside it (the server has the last word).

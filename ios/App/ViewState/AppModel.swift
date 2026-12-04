@@ -26,4 +26,9 @@ protocol AppModel: AnyObject, Observable {
     var artifactActions: ArtifactViewerActions { get }
     var settingsActions: SettingsActions { get }
     var workspaceActions: WorkspaceActions { get }
+    /// The machine panel's terminal.
+    var terminal: TerminalPanelState { get }
+    var terminalActions: TerminalActions { get }
+    /// Carries the terminal's output to the emulator on screen.
+    var terminalPipe: TerminalPipe { get }
 }

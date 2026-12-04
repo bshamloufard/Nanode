@@ -323,6 +323,7 @@ private struct MachineHost: View {
     let close: () -> Void
     @State private var remote = LiveViewRemote()
     @State private var pageState: LiveViewRemote.PageState = .loading
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         if let thread = model.thread {
@@ -332,6 +333,10 @@ private struct MachineHost: View {
                 visible: visible, remote: remote, screenConnected: screenConnected(view)
             ) {
                 MachineScreen(view: view, remote: remote, pageState: $pageState, retry: model.machineActions.retry)
+            } terminal: { full in
+                TerminalPane(
+                    state: model.terminal, actions: model.terminalActions, pipe: model.terminalPipe,
+                    onScreen: visible && scenePhase == .active, fullHeight: full)
             }
         }
     }

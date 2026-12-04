@@ -18,6 +18,13 @@ settings:
 packages:
   NanodeKit:
     path: NanodeKit
+  # The terminal emulator (decision 0022). Pinned exactly; a release is
+  # taken only once it is at least two weeks old. Its build-tool plugin
+  # (SwiftTermBuildInfoPlugin) must be trusted: Xcode asks once, and
+  # xcodebuild needs -skipPackagePluginValidation.
+  SwiftTerm:
+    url: https://github.com/migueldeicaza/SwiftTerm
+    exactVersion: 1.99.3
 targets:
   Nanode:
     type: application
@@ -32,6 +39,8 @@ targets:
         product: NanodeSync
       - package: NanodeKit
         product: NanodeClient
+      - package: SwiftTerm
+        product: SwiftTerm
     sources:
       - path: App
         excludes:

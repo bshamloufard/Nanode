@@ -8,7 +8,7 @@ import Observation
 /// `-demoScene signin | notallowed | new | run | decision | done | machine |
 /// machine-control | artifact-video | artifact-image | artifact-text |
 /// artifact-diff | artifact-pdf | artifact-file | settings | github | secrets |
-/// delete-account | files | diff | <thread id>`.
+/// delete-account | files | diff | terminal | <thread id>`.
 @Observable
 final class DemoAppModel: AppModel {
     var session: SessionState
@@ -18,6 +18,9 @@ final class DemoAppModel: AppModel {
     var settings: SettingsState
     var toast: ToastState?
     var machineView: MachineViewState = .idle
+    var terminal: TerminalPanelState = SampleTerminal.state
+    @ObservationIgnored let terminalPipe = TerminalPipe()
+    @ObservationIgnored var terminalShown = false
     var artifactViewer: ArtifactViewerState?
 
     @ObservationIgnored private var store: [String: ThreadScreenState] = [:]
@@ -59,6 +62,9 @@ final class DemoAppModel: AppModel {
             startDemo(text: "Retry the Safari checkout flake", repo: SampleData.repos[0], jumpTo: .sent)
             if let id = sidebar.selectedID { scripts[id]?.finishInstantly() }
         case "machine", "files", "diff": select("node22")
+        case "terminal":
+            select("node22")
+            terminal.expandRequest = 1
         case "machine-control":
             select("node22")
             demoStartsInControl = true
@@ -174,6 +180,10 @@ final class DemoAppModel: AppModel {
                         }
                     }
                 }
+            },
+            openTerminal: { [weak self] id in
+                self?.terminal.selectedID = id
+                self?.terminal.expandRequest += 1
             }
         )
     }

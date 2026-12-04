@@ -42,7 +42,11 @@ struct ThreadView: View {
                     },
                     loadOlder: actions.loadOlder,
                     loadChanges: actions.loadChanges,
-                    openChanges: { workspaceMode = .changes }
+                    openChanges: { workspaceMode = .changes },
+                    openTerminal: { id in
+                        actions.openTerminal(id)
+                        openMachine()
+                    }
                 )
             )
             .environment(\.openURL, OpenURLAction { url in

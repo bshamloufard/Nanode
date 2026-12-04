@@ -213,7 +213,9 @@ private struct WorkspacePage: View {
     @ViewBuilder
     private func file(size: String, text: String?, truncated: Bool) -> some View {
         if let text {
-            let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+            // A final newline ends the last line; it does not start another.
+            let body = text.hasSuffix("\n") ? String(text.dropLast()) : text
+            let lines = body.split(separator: "\n", omittingEmptySubsequences: false)
             ScrollView([.vertical, .horizontal]) {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 6) {

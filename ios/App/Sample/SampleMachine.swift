@@ -12,25 +12,28 @@ enum DemoLaunch {
     /// machine panel at launch.
     static var opensMachine: Bool {
         #if DEBUG
-        scene?.hasPrefix("machine") ?? false
+        scene?.hasPrefix("machine") == true || scene == "terminal"
         #else
         false
         #endif
     }
 
-    /// `-demoScene settings | github | secrets | delete-account` open
-    /// Settings at launch (on that page).
+    /// `-demoScene settings | github | secrets | delete-account` (or, live,
+    /// `-devSettings` with the same names) open Settings at launch.
     static var settings: (open: Bool, page: SettingsPage?) {
         #if DEBUG
-        switch scene {
-        case "settings": (true, nil)
-        case "github": (true, .github)
-        case "secrets": (true, .secrets)
-        case "delete-account": (true, .deleteAccount)
-        default: (false, nil)
+        // The live app too, for checks on the stack: `-devSettings <page>`.
+        let arguments = ProcessInfo.processInfo.arguments
+        let dev = arguments.firstIndex(of: "-devSettings").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
+        switch dev ?? scene {
+        case "settings": return (true, nil)
+        case "github": return (true, .github)
+        case "secrets": return (true, .secrets)
+        case "delete-account": return (true, .deleteAccount)
+        default: return (false, nil)
         }
         #else
-        (false, nil)
+        return (false, nil)
         #endif
     }
 

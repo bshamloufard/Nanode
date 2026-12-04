@@ -159,7 +159,11 @@ private struct AddSecretSheet: View {
     @State private var field = SecretFieldHandle()
     @Environment(\.dismiss) private var dismiss
 
-    private var trimmed: String { name.trimmingCharacters(in: .whitespaces) }
+    /// The name as it will be saved: capitals, spaces as underscores.
+    /// (Not rewritten in the field while typing, which drops keystrokes.)
+    private var trimmed: String {
+        name.trimmingCharacters(in: .whitespaces).uppercased().replacingOccurrences(of: " ", with: "_")
+    }
     private var nameProblem: String? {
         trimmed.isEmpty ? nil : AccountController.nameProblem(trimmed)
     }
@@ -182,12 +186,10 @@ private struct AddSecretSheet: View {
                             .padding(.horizontal, 16)
                             .frame(height: 48)
                             .background(Palette.field, in: .capsule)
-                            .onChange(of: name) { _, new in
-                                let upper = new.uppercased().replacingOccurrences(of: " ", with: "_")
-                                if upper != new { name = upper }
-                            }
                         if let nameProblem {
                             SettingsMessage(text: nameProblem)
+                        } else if !trimmed.isEmpty && trimmed != name {
+                            SettingsMessage(text: "Saved as \(trimmed)", isError: false)
                         } else if existing.contains(trimmed) && fixedName == nil {
                             SettingsMessage(text: "Saving replaces the value of \(trimmed).", isError: false)
                         }

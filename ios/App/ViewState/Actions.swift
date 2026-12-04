@@ -21,10 +21,12 @@ struct ThreadActions {
     /// The "Changes" card after `turnEndID` came on screen: read the diff
     /// (at most once per turn end, never for a sleeping thread).
     var loadChanges: @MainActor (_ turnEndID: String) -> Void
+    /// A step's "Open in terminal": that terminal, at full height.
+    var openTerminal: @MainActor (_ terminalID: String) -> Void
 
     static let none = ThreadActions(
         send: { _, _ in }, abort: {}, decide: { _, _ in }, openArtifact: { _ in },
-        loadOlder: {}, openMachine: {}, markRead: {}, loadChanges: { _ in }
+        loadOlder: {}, openMachine: {}, markRead: {}, loadChanges: { _ in }, openTerminal: { _ in }
     )
 }
 

@@ -264,8 +264,13 @@ It needs a Mac with Xcode 27 and [XcodeGen](https://github.com/yonaskolb/XcodeGe
 (cd ios && xcodegen generate)             # writes ios/Nanode.xcodeproj
 xcodebuild -project ios/Nanode.xcodeproj -scheme Nanode \
   -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
-  -derivedDataPath ios/.build-xcode build
+  -derivedDataPath ios/.build-xcode -skipPackagePluginValidation build
 ```
+
+The one package from outside is the terminal emulator, SwiftTerm, pinned
+to an exact version in `ios/project.yml`. It generates a source file with
+a build plugin, which is what `-skipPackagePluginValidation` allows on
+the command line (Xcode asks once instead).
 
 Against the local stack (`scripts/mac-dev-up.sh` in another terminal), in
 a booted simulator:

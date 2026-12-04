@@ -1,15 +1,15 @@
 import SwiftUI
 
 /// The thread's machine, the third place: the header, a 16:10 screen area
-/// (the live view), the status line, the terminal area (a placeholder until
-/// phase D, showing the newest tool line) and the bottom bar.
+/// (the live view), the status line, the terminal area (compact, or at full
+/// height in place of the screen) and the bottom bar.
 ///
 /// Watching: "Take control" (amber ring) and "Back to thread". The first
 /// "Take control" of a visit shows the warning handoff 8.1 requires; only
 /// its own "Take control" asks the backend. In control (as the backend says,
 /// not as asked): the amber ring, "You're in control", and the control bar
 /// arriving with an overshoot, with "Hand back" as the one primary button.
-struct MachinePanel<Screen: View>: View {
+struct MachinePanel<Screen: View, Terminal: View>: View {
     let state: MachineState
     let view: MachineViewState
     let actions: MachineActions
@@ -22,6 +22,8 @@ struct MachinePanel<Screen: View>: View {
     /// The screen is connected and can be driven.
     var screenConnected = true
     @ViewBuilder var screen: () -> Screen
+    /// The terminal area; its binding says whether it is at full height.
+    @ViewBuilder var terminal: (Binding<Bool>) -> Terminal
 
     @State private var warned = false
     @State private var warningUp = false
@@ -30,6 +32,8 @@ struct MachinePanel<Screen: View>: View {
     /// What the page has been sent of `typed` (onChange may skip states).
     @State private var sent = ""
     @State private var latched: Set<LiveViewRemote.Key> = []
+    /// The terminal at full height, in place of the screen and the status.
+    @State private var terminalFull = false
     @FocusState private var fieldFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
@@ -72,22 +76,31 @@ struct MachinePanel<Screen: View>: View {
                     .animation(.easeInOut(duration: 0.6), value: inControl)
                     // Full width first; only the keyboard may squeeze it.
                     .layoutPriority(keyboardUp && fieldFocused ? 0 : 2)
+                    // At full height the terminal takes the room; the
+                    // screen stays (hidden) so the live view is not torn down.
+                    .frame(maxHeight: terminalFull ? 0 : nil)
+                    .opacity(terminalFull ? 0 : 1)
+                    .clipped()
+                    .accessibilityHidden(terminalFull)
 
-                statusLine
-                    .padding(.horizontal, 20)
-                    .padding(.top, 16)
-                    .layoutPriority(1)
+                if !terminalFull {
+                    statusLine
+                        .padding(.horizontal, 20)
+                        .padding(.top, 16)
+                        .layoutPriority(1)
+                        .transition(.opacity)
+                }
 
                 if keyboardUp && fieldFocused {
                     // The keyboard needs the room; the screen stays.
                     Spacer(minLength: 8)
                 } else {
-                    MachineTerminalPlaceholder(lastLine: view.lastToolLine)
+                    terminal($terminalFull)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .clipShape(.rect(cornerRadius: 20, style: .continuous))
                         .padding(.horizontal, 8)
-                        .padding(.top, 16)
-                        .padding(.bottom, 12)
+                        .padding(.top, terminalFull ? 10 : 16)
+                        .padding(.bottom, terminalFull ? 4 : 12)
                 }
             }
         }
@@ -101,7 +114,8 @@ struct MachinePanel<Screen: View>: View {
                 } else if userHolds {
                     heldBar
                         .transition(.opacity.combined(with: .offset(y: 12)))
-                } else {
+                } else if !terminalFull {
+                    // At full height the terminal's key row is the bar.
                     watchBar
                         .transition(.opacity.combined(with: .offset(y: 12)))
                 }
@@ -126,6 +140,7 @@ struct MachinePanel<Screen: View>: View {
         }
         .onChange(of: visible) { _, now in
             if !now {
+                terminalFull = false
                 warned = false
                 warningUp = false
                 keyboardUp = false
@@ -625,30 +640,5 @@ struct MachineScreenMessage: View {
         case .unavailable, .error: return true
         default: return false
         }
-    }
-}
-
-/// The terminal area until the real terminal arrives (phase D): the newest
-/// tool line.
-struct MachineTerminalPlaceholder: View {
-    var lastLine: String?
-
-    var body: some View {
-        ZStack(alignment: .bottomLeading) {
-            Palette.well
-            VStack(alignment: .leading, spacing: 4) {
-                Text("$ " + (lastLine ?? "nanode terminal"))
-                    .foregroundStyle(Palette.text(0.75))
-                    .lineLimit(3)
-                Text("The terminal arrives in the next phase.")
-                    .foregroundStyle(Palette.text(0.4))
-                BlinkingCaret()
-                    .padding(.top, 2)
-            }
-            .type(.monoTiny)
-            .padding(14)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(lastLine.map { "Newest step: \($0)" } ?? "The terminal arrives in the next phase")
     }
 }

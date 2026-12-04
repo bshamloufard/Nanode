@@ -18,6 +18,7 @@ final class LiveAppModel: AppModel {
     var settings: SettingsState
     var toast: ToastState?
     var machineView: MachineViewState = .idle
+    var terminal: TerminalPanelState = .idle
     var artifactViewer: ArtifactViewerState?
 
     // MARK: What the engine gave us
@@ -46,6 +47,8 @@ final class LiveAppModel: AppModel {
     /// Stored artifacts opened from their cards.
     @ObservationIgnored private let artifacts = ArtifactOpener()
     @ObservationIgnored private let push = PushCoordinator.shared
+    /// The machine panel's terminal (phase D).
+    @ObservationIgnored private let terminals = TerminalController()
     /// A thread a push's tap asked for before the session was running.
     @ObservationIgnored private var pushThread: String?
     /// A thread a push's tap asked for that the list did not hold yet.
@@ -88,6 +91,7 @@ final class LiveAppModel: AppModel {
         account.onMessage = { [weak self] text in self?.show(text) }
         account.onAccountGone = { [weak self] in self?.sessionEnded(.accountDeleting) }
         machine.onChange = { [weak self] state in self?.machineView = state }
+        terminals.onChange = { [weak self] state in self?.terminal = state }
         machine.onMessage = { [weak self] text in self?.show(text) }
         artifacts.onChange = { [weak self] state in self?.artifactViewer = state }
         artifacts.onExpired = { [weak self] id in
@@ -131,9 +135,13 @@ final class LiveAppModel: AppModel {
             loadOlder: { [weak self] in self?.loadOlder() },
             openMachine: {},
             markRead: { [weak self] in self?.markRead() },
-            loadChanges: { [weak self] id in self?.loadChanges(after: id) }
+            loadChanges: { [weak self] id in self?.loadChanges(after: id) },
+            openTerminal: { [weak self] id in self?.terminals.show(id) }
         )
     }
+
+    var terminalActions: TerminalActions { terminals.actions }
+    var terminalPipe: TerminalPipe { terminals.pipe }
 
     var settingsActions: SettingsActions {
         let account = account
@@ -197,6 +205,7 @@ final class LiveAppModel: AppModel {
         foreground = value
         // Going to the background hands control back and drops the page.
         machine.setForeground(value)
+        terminals.setForeground(value)
         guard let engine = signedIn?.engine else { return }
         Task { await engine.setForeground(value) }
         if value { markRead() }
@@ -255,6 +264,7 @@ final class LiveAppModel: AppModel {
         machine.attach(api: nano?.api)
         ArtifactOpener.sweepExpired()
         let engine = signedIn.engine
+        terminals.attach(engine: engine)
         let updates = engine.updates
         updatesTask?.cancel()
         updatesTask = Task { [weak self] in
@@ -341,6 +351,8 @@ final class LiveAppModel: AppModel {
 
     private func tearDown() {
         machine.attach(api: nil)
+        terminals.attach(engine: nil)
+        terminals.update(threadID: nil, terminals: nil, active: false)
         waitingPush = nil
         artifacts.close()
         ArtifactOpener.wipeCache()
@@ -378,6 +390,7 @@ final class LiveAppModel: AppModel {
             }
             sidebar.connection = connection
             newThread.connection = connection
+            terminals.setConnected(connection == .live)
             if thread != nil { redrawThread() }
 
         case .threads(let list):
@@ -394,6 +407,8 @@ final class LiveAppModel: AppModel {
             for text in snapshot.streaming { current.streaming[text.itemID, default: [:]][text.kind] = text.text }
             current.outbox = snapshot.outbox
             current.desktop = snapshot.desktop.map(Self.desktop)
+            terminals.update(threadID: snapshot.threadID, terminals: snapshot.terminals,
+                             active: threads.first { $0.id == snapshot.threadID }?.state == .active)
             current.hasOlder = snapshot.hasOlder
             current.isLoadingOlder = false
             current.loaded = true
@@ -432,8 +447,10 @@ final class LiveAppModel: AppModel {
             open?.outbox = rows
             redrawThread()
 
-        case .live(let threadID, _, let desktop):
+        case .live(let threadID, let list, let desktop):
             guard open?.id == threadID else { return }
+            terminals.update(threadID: threadID, terminals: list,
+                             active: threads.first { $0.id == threadID }?.state == .active)
             open?.desktop = desktop.map(Self.desktop)
             redrawThread()
 
@@ -598,8 +615,11 @@ final class LiveAppModel: AppModel {
         guard let current = open else {
             thread = nil
             machine.update(threadID: nil, thread: nil, desktop: nil, connection: connection, lastToolLine: nil)
+            terminals.update(threadID: nil, terminals: nil, active: false)
             return
         }
+        terminals.update(threadID: current.id, terminals: nil,
+                         active: threads.first { $0.id == current.id }?.state == .active)
         let pending = current.outbox.compactMap { row -> PendingSend? in
             guard let text = row.text else { return nil }
             var steer = false

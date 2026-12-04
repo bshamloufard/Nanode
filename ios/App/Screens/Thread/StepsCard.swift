@@ -5,6 +5,8 @@ import SwiftUI
 /// command and the tail of its output.
 struct StepsCard: View {
     let state: StepsState
+    /// A step that ran in a terminal offers it ("Open in terminal").
+    var openTerminal: (String) -> Void = { _ in }
     @State private var expanded: Set<String> = []
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -30,9 +32,28 @@ struct StepsCard: View {
             .accessibilityElement(children: .combine)
 
             ForEach(state.steps) { step in
-                StepRow(step: step, expanded: expanded.contains(step.id)) {
-                    withAnimation(Motion.rise(reduced: reduceMotion)) {
-                        if expanded.contains(step.id) { expanded.remove(step.id) } else { expanded.insert(step.id) }
+                VStack(alignment: .leading, spacing: 0) {
+                    StepRow(step: step, expanded: expanded.contains(step.id)) {
+                        withAnimation(Motion.rise(reduced: reduceMotion)) {
+                            if expanded.contains(step.id) { expanded.remove(step.id) } else { expanded.insert(step.id) }
+                        }
+                    }
+                    if expanded.contains(step.id), let terminalID = step.terminalID {
+                        Button {
+                            openTerminal(terminalID)
+                        } label: {
+                            Label("Open in terminal", systemImage: "terminal")
+                                .type(.label)
+                                .foregroundStyle(Palette.text(0.85))
+                                .padding(.horizontal, 12)
+                                .frame(height: 32)
+                                .background(Palette.quietFill, in: .capsule)
+                                .frame(minHeight: 44)
+                        }
+                        .buttonStyle(.press(0.94))
+                        .padding(.leading, 40)
+                        .padding(.bottom, 4)
+                        .transition(.rise)
                     }
                 }
                 .transition(.rise)
