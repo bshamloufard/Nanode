@@ -250,6 +250,17 @@ impl Browser {
             .count()
     }
 
+    /// How many notes wait for the next answer (kept and counted), without
+    /// taking them.
+    #[cfg(test)]
+    pub async fn notes_waiting(&self) -> u64 {
+        let mut state = self.state.lock().await;
+        state.live().map_or(0, |r| {
+            let notes = r.notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            notes.kept.len() as u64 + notes.dropped
+        })
+    }
+
     /// Refuses `browser_open` before the desktop is started for it when no
     /// browser is running and none is installed.
     pub async fn check_installed(&self) -> Result<(), ErrorInfo> {

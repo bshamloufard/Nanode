@@ -742,7 +742,16 @@ async fn the_browser_acts_by_reference_and_refuses_what_it_should() {
         json!({ "expression": "setTimeout(() => { for (let i = 0; i < 30; i++) alert('loop ' + i); }, 500); 1" }),
     )
     .await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Each dialog is closed in a round trip to the browser: on a busy
+    // computer the thirty take longer than any fixed wait.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while rig.tools.inner.browser.notes_waiting().await < 30 {
+        assert!(
+            Instant::now() < deadline,
+            "the page's thirty dialogs were not all closed"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let looped = rig.text("browser.snapshot", json!({})).await;
     assert_eq!(looped.matches("dialog saying").count(), 10, "{looped}");
     assert!(looped.contains("20 more dialogs"), "{looped}");
