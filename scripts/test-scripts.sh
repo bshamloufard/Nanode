@@ -379,7 +379,10 @@ printf 'DATABASE_URL=postgres://nanode-dummy@127.0.0.1:1/postgres\n' >"$d/.env"
 install_cron
 check "a psql that cannot run stops it" failed_quickly
 check "  saying why" has "$d/out" "psql 16 or newer is needed"
-check "  in the shell's words" has "$d/out" "$d/stubs/psql: cannot execute"
+# The words are the shell's and differ between builds ("cannot execute:
+# required file not found", "bad interpreter: No such file or directory");
+# each names the program.
+check "  in the shell's words" has "$d/out" "$d/stubs/psql: "
 mv "$d/psql.good" "$d/stubs/psql"
 # One reader: the copy in install-cron.sh is setup.sh's, word for word.
 reader() { awk '/^dotenv_read\(\) \{/,/^\}/' "$1"; }
