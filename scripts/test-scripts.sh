@@ -3,11 +3,12 @@
 # processes around them: scripts/dev-up.sh (its run directory, the wait for
 # the fakes, what it stops and when), scripts/setup.sh (`env`, and how it
 # reads .env), scripts/install-cron.sh (--env-file), scripts/demo.sh (its
-# arguments, and what a signal stops) and scripts/check-readme.sh (what it
-# removes). Each runs in a copy of the repository under a temporary
+# arguments, and what a signal stops), scripts/check-readme.sh (what it
+# removes) and scripts/daytona-snapshot.sh (what it refuses, sends and
+# prints). Each runs in a copy of the repository under a temporary
 # directory, with stand-ins for cargo, psql, curl, the dev database, the
-# fakes and the stack, so nothing here builds, starts a database or
-# touches this checkout. Takes a few seconds.
+# fakes, the stack and Daytona's API, so nothing here builds, starts a
+# database, reaches a vendor or touches this checkout. Takes a few seconds.
 #
 # Usage: scripts/test-scripts.sh   exits non-zero when a check fails
 # The checks that need a directory owned by another user run only as root
@@ -479,6 +480,145 @@ check "it removes the file its block named" test ! -e "$d/made.out"
 for f in "notes.txt" "a b" "*" "a" "b" "README.md" "untracked-before" "developer.sh"; do
   check "it keeps $f" test -e "$d/$f"
 done
+
+# ---- daytona-snapshot.sh ----------------------------------------------
+
+echo "== daytona-snapshot.sh"
+
+# A stand-in for Daytona's snapshot routes on loopback. It logs each
+# request (method, path, whether the Authorization header carried the key,
+# the body) to $d/requests. A created snapshot goes pending, building, then
+# active, or build_failed when its image's tag is "broken"; a POST for an
+# image tagged "refused" is answered 400. The curl stand-in logs its
+# arguments, then runs the real curl.
+d="$TMP/s1"
+mkdir -p "$d/scripts" "$d/stubs"
+cp "$REPO/scripts/daytona-snapshot.sh" "$d/scripts/daytona-snapshot.sh"
+printf '#!/bin/sh\necho "$*" >>"%s/curl-args"\nexec %s "$@"\n' "$d" "$(command -v curl)" >"$d/stubs/curl"
+chmod 755 "$d/stubs/curl"
+cat >"$d/daytona.py" <<'EOF'
+import http.server, json, sys
+log, port = sys.argv[1], int(sys.argv[2])
+snaps = {}
+STEPS = ["pending", "building", "active"]
+class H(http.server.BaseHTTPRequestHandler):
+    def reply(self, code, body, ctype="application/json"):
+        data = (json.dumps(body) if ctype == "application/json" else body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def note(self, body=""):
+        auth = "auth-ok" if self.headers.get("Authorization") == "Bearer nanode-dummy-daytona-key" else "auth-bad"
+        with open(log, "a") as f:
+            f.write(f"{self.command} {self.path} {auth} {body}\n")
+    def do_GET(self):
+        self.note()
+        parts = self.path.split("/")
+        if len(parts) == 5 and parts[4] == "build-logs":
+            return self.reply(200, "stub log: pulling image\nstub log: manifest unknown\n", "text/plain")
+        s = snaps.get(parts[-1])
+        if s is None:
+            return self.reply(404, {"message": "not found"})
+        s["polls"] += 1
+        if s["polls"] < len(STEPS):
+            s["state"] = STEPS[s["polls"] - 1]
+        elif s["imageName"].endswith(":broken"):
+            s["state"], s["errorReason"] = "build_failed", "stub: the image could not be pulled"
+        else:
+            s["state"] = "active"
+        self.reply(200, {k: v for k, v in s.items() if k != "polls"})
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+        self.note(body)
+        req = json.loads(body)
+        if req["imageName"].endswith(":refused"):
+            return self.reply(400, {"message": "stub: imageName refused"})
+        s = dict(req, id="snap-" + req["name"], state="pending", polls=0, mem=req["memory"], size=1.5, regionIds=[req.get("regionId", "us")])
+        snaps[req["name"]] = s
+        self.reply(201, {k: v for k, v in s.items() if k != "polls"})
+    def log_message(self, *a):
+        pass
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+EOF
+dport="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+python3 "$d/daytona.py" "$d/requests" "$dport" &
+leftover+=("$!")
+for _ in $(seq 50); do curl -s --noproxy "*" -o /dev/null "http://127.0.0.1:$dport/api/snapshots/x" && break; sleep 0.1; done
+# snap [VAR=value...] -- <arguments>: runs the copy with only the variables
+# given (no proxy), the key set unless DAYTONA_API_KEY= is given.
+snap() {
+  local vars=()
+  while [ "$1" != -- ]; do vars+=("$1"); shift; done
+  shift
+  status=0
+  : >"$d/requests"
+  : >"$d/curl-args"
+  (cd "$d" && env -i PATH="$d/stubs:$PATH" DAYTONA_API_KEY=nanode-dummy-daytona-key \
+    DAYTONA_API_URL="http://127.0.0.1:$dport/api" DAYTONA_SNAPSHOT_POLL_SECS=0.1 "${vars[@]}" \
+    timeout 30 bash scripts/daytona-snapshot.sh "$@") >"$d/out" 2>&1 </dev/null || status=$?
+}
+no_request() { [ ! -s "$d/requests" ]; }
+
+for t in latest lts stable; do
+  snap -- "ghcr.io/o/nanode-sandbox:$t"
+  check "the tag $t is refused" failed_quickly
+  check "  saying Daytona does not accept it" has "$d/out" "Daytona does not accept the tag \"$t\""
+  check "  before any request" no_request
+done
+snap -- ghcr.io/o/nanode-sandbox
+check "an image with no tag or digest is refused" failed_quickly
+check "  saying so" has "$d/out" "has no tag and no digest"
+check "  before any request" no_request
+snap -- localhost:5000/nanode-sandbox
+check "a registry's port is not taken for a tag" has "$d/out" "has no tag and no digest"
+snap DAYTONA_API_KEY= -- ghcr.io/o/nanode-sandbox:abc
+check "no key: refused" failed_quickly
+check "  saying which variable" has "$d/out" "DAYTONA_API_KEY is not set"
+check "  before any request" no_request
+snap --
+check "no image: the usage, exit 2" test "$status" = 2
+check "  naming the arguments" has "$d/out" "<image-ref> [name]"
+
+sha=0123456789abcdef0123456789abcdef01234567
+snap DAYTONA_TARGET=eu -- "ghcr.io/o/nanode-sandbox:$sha"
+check "a good image: the snapshot is made and waited for" test "$status" = 0
+check "  named after the sha's first 12" has "$d/requests" "GET /api/snapshots/nanode-vm-0123456789ab "
+check "  of class linux-vm, Nanode's medium size, in the target region" has "$d/requests" \
+  "POST /api/snapshots auth-ok {\"name\":\"nanode-vm-0123456789ab\",\"imageName\":\"ghcr.io/o/nanode-sandbox:$sha\",\"sandboxClass\":\"linux-vm\",\"cpu\":2,\"memory\":4,\"disk\":8,\"regionId\":\"eu\"}"
+check "  every request carries the key" lacks "$d/requests" "auth-bad"
+check "  it prints the DAYTONA_SNAPSHOTS value" has "$d/out" 'DAYTONA_SNAPSHOTS={"default":{"medium":"nanode-vm-0123456789ab"}}'
+check "  and the region" has "$d/out" "DAYTONA_TARGET=eu"
+check "  the key is not printed" lacks "$d/out" "nanode-dummy-daytona-key"
+check "  nor on curl's command line" lacks "$d/curl-args" "nanode-dummy-daytona-key"
+snap -- "ghcr.io/o/nanode-sandbox:$sha"
+check "run again: the existing snapshot is used" test "$status" = 0
+check "  without a second create" lacks "$d/requests" "POST"
+snap -- "ghcr.io/o/other:$sha"
+check "the name taken by another image: refused" failed_quickly
+check "  saying so" has "$d/out" "already exists, made from ghcr.io/o/nanode-sandbox:$sha"
+
+snap -- "ghcr.io/o/nanode-sandbox@sha256:$sha$sha"x nanode-vm-digest
+check "a malformed digest is refused" has "$d/out" "is not sha256:<64 hex digits>"
+digest="sha256:$(printf '%064d' 7)"
+snap -- "ghcr.io/o/nanode-sandbox@$digest" nanode-vm-digest
+check "an image by digest, with a name given, is made" test "$status" = 0
+check "  under that name, with no region when none is set" has "$d/requests" \
+  "\"name\":\"nanode-vm-digest\",\"imageName\":\"ghcr.io/o/nanode-sandbox@$digest\",\"sandboxClass\":\"linux-vm\",\"cpu\":2,\"memory\":4,\"disk\":8}"
+
+snap -- ghcr.io/o/nanode-sandbox:broken
+check "a failed build: it stops non-zero" failed_quickly
+check "  printing the state" has "$d/out" "ended in state build_failed"
+check "  the reason" has "$d/out" "reason: stub: the image could not be pulled"
+check "  and the build logs" has "$d/out" "stub log: manifest unknown"
+check "  read by the snapshot's id" has "$d/requests" "GET /api/snapshots/snap-nanode-vm-broken/build-logs"
+check "  without the DAYTONA_SNAPSHOTS line" lacks "$d/out" "DAYTONA_SNAPSHOTS="
+check "  or the key" lacks "$d/out" "nanode-dummy-daytona-key"
+snap -- ghcr.io/o/nanode-sandbox:refused
+check "a refused create: it stops non-zero" failed_quickly
+check "  with Daytona's answer" has "$d/out" "HTTP 400"
+check "  and its message" has "$d/out" "stub: imageName refused"
 
 echo
 echo "$passes passed, $fails failed"
