@@ -1,0 +1,100 @@
+import SwiftUI
+
+/// The prototype's type ramp, in points at the default Dynamic Type size.
+/// Each size scales with Dynamic Type relative to a text style, so the
+/// layout keeps its proportions at the default sizes and grows sensibly.
+enum TypeStyle {
+    case display        // 30 bold, the new-thread headline
+    case sheetTitle     // 22 bold
+    case headline       // 17 regular, composer input
+    case body           // 16 regular, timeline text
+    case rowTitle       // 15 medium
+    case button         // 15 semibold
+    case callout        // 14 medium
+    case subtitle       // 13 regular
+    case label          // 13 medium, section labels
+    case caption        // 12 regular
+    case mono           // 13 monospaced
+    case monoSmall      // 11.5 monospaced
+    case monoTiny       // 11 monospaced
+
+    var size: CGFloat {
+        switch self {
+        case .display: 30
+        case .sheetTitle: 22
+        case .headline: 17
+        case .body: 16
+        case .rowTitle, .button: 15
+        case .callout: 14
+        case .subtitle, .label, .mono: 13
+        case .caption: 12
+        case .monoSmall: 11.5
+        case .monoTiny: 11
+        }
+    }
+
+    var weight: Font.Weight {
+        switch self {
+        case .display, .sheetTitle: .bold
+        case .button: .semibold
+        case .rowTitle, .callout, .label: .medium
+        default: .regular
+        }
+    }
+
+    var design: Font.Design {
+        switch self {
+        case .mono, .monoSmall, .monoTiny: .monospaced
+        default: .default
+        }
+    }
+
+    var relativeTo: Font.TextStyle {
+        switch self {
+        case .display: .largeTitle
+        case .sheetTitle: .title2
+        case .headline: .body
+        case .body: .body
+        case .rowTitle, .button: .subheadline
+        case .callout: .callout
+        case .subtitle, .label, .mono: .footnote
+        case .caption, .monoSmall, .monoTiny: .caption
+        }
+    }
+
+    /// Tracking the prototype applies to large titles (-0.02em).
+    var tracking: CGFloat {
+        switch self {
+        case .display: -0.6
+        case .sheetTitle: -0.33
+        default: 0
+        }
+    }
+}
+
+private struct ScaledFont: ViewModifier {
+    @ScaledMetric private var size: CGFloat
+    private let weight: Font.Weight
+    private let design: Font.Design
+    private let tracking: CGFloat
+
+    init(style: TypeStyle, weight: Font.Weight?, size: CGFloat?) {
+        _size = ScaledMetric(wrappedValue: size ?? style.size, relativeTo: style.relativeTo)
+        self.weight = weight ?? style.weight
+        self.design = style.design
+        self.tracking = style.tracking
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .font(.system(size: size, weight: weight, design: design))
+            .tracking(tracking)
+    }
+}
+
+extension View {
+    /// Applies one of the app's type styles, optionally overriding weight or size.
+    func type(_ style: TypeStyle, weight: Font.Weight? = nil, size: CGFloat? = nil) -> some View {
+        modifier(ScaledFont(style: style, weight: weight, size: size))
+    }
+}

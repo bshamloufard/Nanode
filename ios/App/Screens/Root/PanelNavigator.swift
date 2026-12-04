@@ -1,0 +1,288 @@
+import SwiftUI
+import UIKit
+
+/// The three places, joined by drags:
+///
+/// - the thread list, a sidebar the main panel slides and scales away from
+///   (drag right anywhere);
+/// - the main panel: a thread, or the new-thread screen;
+/// - the thread's machine (drag left in a thread; drag right in the machine
+///   to come back).
+///
+/// Panels track the finger 1:1 and settle with velocity, on the navigation
+/// curve, so a flick works as well as a full drag.
+struct PanelNavigator: View {
+    let model: any AppModel
+
+    /// 0 closed … 1 open.
+    @State private var sidebar: CGFloat = 0
+    /// 0 closed … 1 open.
+    @State private var machine: CGFloat = 0
+    @State private var drag: DragSession?
+    @State private var decisionSheetUp = false
+    @State private var showSettings = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private struct DragSession {
+        enum Mode { case sidebar, machine }
+        var mode: Mode
+        var start: CGFloat
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = geo.size.width
+            let sidebarWidth = (width * 0.815).rounded()
+            // Not `model.thread`: reading it here would re-render the
+            // navigator (and the sidebar) on every streamed character.
+            let hasThread = model.sidebar.selectedID != nil
+
+            ZStack(alignment: .topLeading) {
+                mainPanel(width: width, sidebarWidth: sidebarWidth)
+
+                SidebarView(
+                    state: model.sidebar,
+                    progress: sidebar,
+                    isDragging: drag != nil,
+                    select: { id in
+                        model.appActions.selectThread(id)
+                        settle(sidebar: 0)
+                    },
+                    newThread: {
+                        model.appActions.newThread()
+                        settle(sidebar: 0)
+                    },
+                    archive: model.appActions.archive,
+                    delete: model.appActions.delete,
+                    openSettings: {
+                        model.appActions.openSettings()
+                        showSettings = true
+                    }
+                )
+                .frame(width: sidebarWidth)
+                .offset(x: (sidebar - 1) * sidebarWidth)
+                .accessibilityHidden(sidebar < 0.5)
+
+                if hasThread {
+                    MachineHost(model: model, close: { settle(machine: 0) })
+                        .frame(width: width)
+                        .offset(x: (1 - machine) * (width + 40))
+                        .shadow(color: .black.opacity(machine > 0 ? 0.6 : 0), radius: 30, x: -20)
+                        .accessibilityHidden(machine < 0.5)
+                }
+            }
+            .gesture(
+                HorizontalPan(
+                    isEnabled: !decisionSheetUp || machine > 0,
+                    shouldBegin: { direction in begin(direction: direction, hasThread: hasThread) },
+                    onChanged: { t in track(t, width: width, sidebarWidth: sidebarWidth) },
+                    onEnded: { t, v in end(velocity: v, width: width, sidebarWidth: sidebarWidth) }
+                )
+            )
+            .onChange(of: hasThread) { _, has in
+                if !has { machine = 0 }
+            }
+        }
+        .background(Color.black.ignoresSafeArea())
+        .sheet(isPresented: $showSettings) {
+            SettingsSheet(state: model.settings, signOut: {
+                showSettings = false
+                model.appActions.signOut()
+            })
+        }
+    }
+
+    // MARK: The main panel
+
+    private func mainPanel(width: CGFloat, sidebarWidth: CGFloat) -> some View {
+        let away = min(1, (sidebar + machine) * 4)
+        let shape = RoundedRectangle(cornerRadius: 60 - 20 * away, style: .continuous)
+        // The surface (colour and glow) fills the screen and carries the
+        // rounded corners; the content keeps the safe areas (and the
+        // keyboard's), and both move together.
+        return ZStack {
+            MainBackground(model: model)
+                .clipShape(shape)
+                .ignoresSafeArea()
+            MainPanel(
+                model: model,
+                openSidebar: { settle(sidebar: 1) },
+                openMachine: {
+                    model.threadActions.openMachine()
+                    settle(machine: 1)
+                },
+                decisionSheetUp: $decisionSheetUp
+            )
+            // The scrim: tap to close the sidebar.
+            Color.black
+                .opacity(sidebar * 0.5)
+                .clipShape(shape)
+                .ignoresSafeArea()
+                .allowsHitTesting(sidebar > 0.01)
+                .onTapGesture { settle(sidebar: 0) }
+                .accessibilityAddTraits(.isButton)
+                .accessibilityLabel("Close threads")
+                .accessibilityHidden(sidebar < 0.5)
+        }
+        .scaleEffect(1 - sidebar * 0.04 - machine * 0.03)
+        .offset(x: sidebar * sidebarWidth - machine * 110)
+        .accessibilityHidden(sidebar > 0.5 || machine > 0.5)
+    }
+
+    // MARK: Dragging
+
+    private func begin(direction: CGFloat, hasThread: Bool) -> Bool {
+        dismissKeyboard()
+        if machine > 0 {
+            drag = DragSession(mode: .machine, start: machine)
+        } else if sidebar > 0 {
+            drag = DragSession(mode: .sidebar, start: sidebar)
+        } else if direction > 0 {
+            drag = DragSession(mode: .sidebar, start: 0)
+        } else if hasThread {
+            drag = DragSession(mode: .machine, start: 0)
+        } else {
+            return false
+        }
+        return true
+    }
+
+    private func track(_ translation: CGFloat, width: CGFloat, sidebarWidth: CGFloat) {
+        guard let drag else { return }
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t) {
+            switch drag.mode {
+            case .sidebar: sidebar = clamp(drag.start + translation / sidebarWidth)
+            case .machine: machine = clamp(drag.start - translation / width)
+            }
+        }
+    }
+
+    private func end(velocity: CGFloat, width: CGFloat, sidebarWidth: CGFloat) {
+        guard let session = drag else { return }
+        drag = nil
+        // The prototype's threshold: 0.35 px/ms.
+        let flick: CGFloat = 350
+        switch session.mode {
+        case .sidebar:
+            let open = velocity > flick ? true : velocity < -flick ? false : sidebar > 0.5
+            settle(sidebar: open ? 1 : 0, velocity: velocity, span: sidebarWidth)
+        case .machine:
+            let open = velocity < -flick ? true : velocity > flick ? false : machine > 0.5
+            settle(machine: open ? 1 : 0, velocity: -velocity, span: width)
+        }
+    }
+
+    /// Settles on the navigation curve. A flick shortens the curve so it
+    /// starts at the finger's speed (never longer than 500 ms).
+    private func settle(sidebar target: CGFloat, velocity: CGFloat = 0, span: CGFloat = 320) {
+        if target > 0 { dismissKeyboard() }
+        let animation = settleAnimation(from: sidebar, to: target, velocity: velocity, span: span)
+        withAnimation(animation) { sidebar = target }
+    }
+
+    private func settle(machine target: CGFloat, velocity: CGFloat = 0, span: CGFloat = 400) {
+        if target > 0 { dismissKeyboard() }
+        let animation = settleAnimation(from: machine, to: target, velocity: velocity, span: span)
+        withAnimation(animation) { machine = target }
+    }
+
+    private func settleAnimation(from: CGFloat, to: CGFloat, velocity: CGFloat, span: CGFloat) -> Animation {
+        guard !reduceMotion else { return Motion.navigation(reduced: true) }
+        let distance = abs(to - from) * span
+        let towardTarget = (to - from) * velocity > 0
+        guard towardTarget, abs(velocity) > 1, distance > 1 else { return Motion.navigation() }
+        let duration = Motion.navInitialSlope * distance / abs(velocity)
+        return Motion.navigation(duration: min(Motion.navDuration, max(0.22, duration)))
+    }
+
+    private func clamp(_ v: CGFloat) -> CGFloat { min(1, max(0, v)) }
+
+    private func dismissKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+}
+
+/// The main panel's content: the glow, then a thread or the new-thread screen.
+/// Reads `model.thread` itself so streaming does not re-render the navigator.
+private struct MainPanel: View {
+    let model: any AppModel
+    let openSidebar: () -> Void
+    let openMachine: () -> Void
+    @Binding var decisionSheetUp: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let thread = model.thread
+        ZStack {
+            if let thread {
+                ThreadView(
+                    state: thread,
+                    actions: model.threadActions,
+                    openSidebar: openSidebar,
+                    openMachine: openMachine,
+                    sheetUp: $decisionSheetUp
+                )
+                .id(thread.id)
+                .transition(
+                    .asymmetric(
+                        insertion: .opacity.combined(with: .offset(y: 30))
+                            .animation(Motion.navigation(reduced: reduceMotion, duration: 0.6).delay(0.1)),
+                        removal: .opacity.animation(.easeOut(duration: 0.3))
+                    )
+                )
+            } else {
+                NewThreadView(
+                    state: model.newThread,
+                    openSidebar: openSidebar,
+                    selectThread: model.appActions.selectThread,
+                    create: model.appActions.createThread
+                )
+                .transition(
+                    .asymmetric(
+                        insertion: .opacity.combined(with: .scale(scale: 0.97)).combined(with: .offset(y: -20))
+                            .animation(Motion.navigation(reduced: reduceMotion, duration: 0.6)),
+                        removal: .opacity.combined(with: .scale(scale: 0.97)).combined(with: .offset(y: -20))
+                            .animation(.easeOut(duration: 0.35))
+                    )
+                )
+            }
+        }
+        .animation(Motion.navigation(reduced: reduceMotion, duration: 0.6), value: thread?.id)
+    }
+}
+
+/// The main panel's surface: the background and the ambient glow in the
+/// open thread's hue.
+private struct MainBackground: View {
+    let model: any AppModel
+
+    var body: some View {
+        let tone = model.thread?.tone
+        ZStack {
+            Palette.background
+            AmbientGlow(tone: tone ?? .idle, intensity: tone == nil ? 1 : 0.75)
+        }
+    }
+}
+
+/// The machine panel for the open thread.
+private struct MachineHost: View {
+    let model: any AppModel
+    let close: () -> Void
+
+    var body: some View {
+        if let thread = model.thread {
+            MachinePanel(
+                state: thread.machine,
+                tone: thread.machine.tone,
+                close: close
+            ) {
+                MachineScreenPlaceholder()
+            } terminal: {
+                MachineTerminalPlaceholder()
+            }
+        }
+    }
+}

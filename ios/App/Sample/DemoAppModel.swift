@@ -1,0 +1,357 @@
+import Foundation
+import Observation
+
+/// The demo: sample threads plus a scripted agent, no network. Selected by
+/// `AppEnvironment.demo`.
+///
+/// Launch arguments pick a starting scene (for screenshots and reviews):
+/// `-demoScene signin | notallowed | new | run | decision | done | <thread id>`.
+@Observable
+final class DemoAppModel: AppModel {
+    var session: SessionState
+    var sidebar: SidebarState
+    var newThread: NewThreadState
+    var thread: ThreadScreenState?
+    var settings: SettingsState
+    var toast: ToastState?
+
+    @ObservationIgnored private var store: [String: ThreadScreenState] = [:]
+    @ObservationIgnored private var rows: [String: ThreadRowState] = [:]
+    @ObservationIgnored private var order: [String] = []
+    @ObservationIgnored private var scripts: [String: DemoScript] = [:]
+    @ObservationIgnored private var counter = 0
+
+    init(launchArguments: [String] = []) {
+        let demoServer = ServerConfig(
+            controlPlaneURL: SampleData.server,
+            supabaseURL: "https://northwind.supabase.co",
+            publishableKey: "sb_publishable_demo"
+        )
+        session = .signedIn
+        sidebar = SidebarState(rows: [], selectedID: nil, accountName: SampleData.account,
+                               spendText: "$18.40 this month", budgetFraction: 0.46, connection: .live)
+        newThread = NewThreadState(repos: SampleData.repos, models: SampleData.models, defaultModelID: "opus",
+                                   recent: [], connection: .live, githubLinked: true, isLoadingRepos: false)
+        settings = SettingsState(email: SampleData.account, server: SampleData.server, version: Self.version)
+
+        for t in SampleData.threads() {
+            store[t.id] = t
+            rows[t.id] = SampleData.row(for: t, unread: SampleData.unreadIDs.contains(t.id))
+            order.append(t.id)
+        }
+        rebuildLists()
+
+        let scene = launchArguments.firstIndex(of: "-demoScene").flatMap { i in
+            launchArguments.indices.contains(i + 1) ? launchArguments[i + 1] : nil
+        } ?? "new"
+        switch scene {
+        case "signin": session = .signedOut(SignInState(server: demoServer, lastEmail: nil))
+        case "notallowed": session = .notAllowed(email: SampleData.account, server: SampleData.server)
+        case "new": break
+        case "run": startDemo(text: "Retry the Safari checkout flake", repo: SampleData.repos[0], jumpTo: .sent)
+        case "decision": startDemo(text: "Retry the Safari checkout flake", repo: SampleData.repos[0], jumpTo: .decision)
+        case "done":
+            startDemo(text: "Retry the Safari checkout flake", repo: SampleData.repos[0], jumpTo: .sent)
+            if let id = sidebar.selectedID { scripts[id]?.finishInstantly() }
+        default: if store[scene] != nil { select(scene) }
+        }
+        self.demoServer = demoServer
+    }
+
+    @ObservationIgnored private var demoServer: ServerConfig = .empty
+
+    private static var version: String {
+        let info = Bundle.main.infoDictionary
+        let v = info?["CFBundleShortVersionString"] as? String ?? "0.1.0"
+        let b = info?["CFBundleVersion"] as? String ?? "1"
+        return "\(v) (\(b)) · demo"
+    }
+
+    // MARK: Actions
+
+    var appActions: AppActions {
+        AppActions(
+            selectThread: { [weak self] id in self?.select(id) },
+            newThread: { [weak self] in self?.showNewThread() },
+            createThread: { [weak self] repo, branch, modelID, text in
+                self?.startDemo(text: text, repo: repo, branch: branch, jumpTo: .sent)
+            },
+            archive: { [weak self] id in self?.remove(id, toast: "Archived") },
+            delete: { [weak self] id in self?.remove(id, toast: "Deleted") },
+            signIn: { [weak self] email, password, _ in
+                try await Task.sleep(for: .milliseconds(700))
+                if password == "wrong" { throw DemoError.badCredentials }
+                self?.session = .signedIn
+                self?.settings.email = email
+            },
+            signOut: { [weak self] in
+                guard let self else { return }
+                self.session = .signedOut(SignInState(server: self.demoServer, lastEmail: self.settings.email))
+            },
+            openSettings: {}
+        )
+    }
+
+    var threadActions: ThreadActions {
+        ThreadActions(
+            send: { [weak self] text, mode in self?.send(text, mode: mode) },
+            abort: { [weak self] in self?.abort() },
+            decide: { [weak self] id, approve in self?.decide(id, approve: approve) },
+            openArtifact: { [weak self] id in self?.openArtifact(id) },
+            loadOlder: { [weak self] in self?.loadOlder() },
+            openMachine: {},
+            markRead: { [weak self] in
+                guard let self, let id = self.thread?.id, self.rows[id]?.unread == true else { return }
+                self.updateRow(id) { $0.unread = false }
+            }
+        )
+    }
+
+    enum DemoError: LocalizedError {
+        case badCredentials
+        var errorDescription: String? { "That email and password don't match. (In the demo, any password but “wrong” works.)" }
+    }
+
+    // MARK: Store plumbing (used by DemoScript)
+
+    /// Changes a thread wherever it lives: on screen or in the store.
+    func mutate(_ id: String, _ body: (inout ThreadScreenState) -> Void) {
+        if var t = thread, t.id == id {
+            body(&t)
+            thread = t
+        } else if var t = store[id] {
+            body(&t)
+            store[id] = t
+        }
+    }
+
+    func updateRow(_ id: String, _ body: (inout ThreadRowState) -> Void) {
+        guard var r = rows[id] else { return }
+        body(&r)
+        rows[id] = r
+        rebuildLists()
+    }
+
+    private func rebuildLists() {
+        let list = order.compactMap { rows[$0] }
+        sidebar.rows = list
+        newThread.recent = Array(list.filter { $0.id != sidebar.selectedID }.prefix(3))
+    }
+
+    private func commitOpenThread() {
+        if let t = thread { store[t.id] = t }
+    }
+
+    private func select(_ id: String) {
+        guard store[id] != nil || thread?.id == id else { return }
+        commitOpenThread()
+        thread = store[id]
+        sidebar.selectedID = id
+        if rows[id]?.unread == true { rows[id]?.unread = false }
+        rebuildLists()
+    }
+
+    private func showNewThread() {
+        commitOpenThread()
+        thread = nil
+        sidebar.selectedID = nil
+        rebuildLists()
+    }
+
+    private func remove(_ id: String, toast text: String) {
+        scripts[id]?.stop()
+        scripts[id] = nil
+        if thread?.id == id { thread = nil; sidebar.selectedID = nil }
+        store[id] = nil
+        rows[id] = nil
+        order.removeAll { $0 == id }
+        rebuildLists()
+        toast = ToastState(text: text)
+    }
+
+    // MARK: The scripted demo
+
+    private func startDemo(text: String, repo: RepoChoice?, branch: String? = nil, jumpTo phase: DemoScript.Phase) {
+        counter += 1
+        let id = "demo-\(counter)"
+        let repoName = repo?.fullName ?? "northwind/checkout-web"
+        let title = text.count > 48 ? String(text.prefix(46)) + "…" : text
+        let t = ThreadScreenState(
+            id: id, title: title,
+            subtitle: "\(repoName) · fix/safari-flake",
+            tone: .agent,
+            machine: MachineState(title: "webkit-runner", subtitle: "Ubuntu 24.04 · 4 vCPU · 1280×800", status: .waking, detail: nil),
+            entries: [], status: nil, pendingApproval: nil, turnOpen: true,
+            connection: .live, isLoadingOlder: false, hasOlder: false
+        )
+        commitOpenThread()
+        store[id] = t
+        rows[id] = ThreadRowState(id: id, title: title, subtitle: "Starting · now", tone: .agent, pulsing: true, unread: false, group: .running)
+        order.insert(id, at: 0)
+        thread = t
+        sidebar.selectedID = id
+        rebuildLists()
+
+        let script = DemoScript(model: self, threadID: id, userText: text, repo: repoName)
+        scripts[id] = script
+        script.start(jumpTo: phase)
+    }
+
+    // MARK: Thread actions
+
+    private func send(_ text: String, mode: SendMode) {
+        guard let t = thread else { return }
+        if let script = scripts[t.id], !script.finished {
+            script.received(text: text, mode: mode)
+            return
+        }
+        // Any other thread: a short turn that answers.
+        let id = t.id
+        let msgID = "m-\(UUID().uuidString.prefix(6))"
+        let replyID = "a-\(UUID().uuidString.prefix(6))"
+        let start = Date.now
+        let asleep = t.machine.status == .asleep || t.machine.status == .failed
+        mutate(id) { t in
+            t.entries.append(.userMessage(UserMessageState(id: msgID, text: text, isSteer: t.turnOpen && mode == .steer,
+                                                           fate: asleep ? .waitingForWake : .waiting)))
+            t.status = asleep
+                ? StatusPillState(tone: .agent, pulsing: true, text: "Waking…", since: nil, action: nil)
+                : StatusPillState(tone: .agent, pulsing: true, text: "Working", since: start, action: .stop)
+            t.tone = .agent
+            t.machine.status = asleep ? .waking : .agentDriving
+            t.turnOpen = true
+        }
+        updateRow(id) { $0.group = .running; $0.tone = .agent; $0.pulsing = true; $0.subtitle = asleep ? "Waking · now" : "Working · now" }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(asleep ? 2.2 : 0.8))
+            guard let self else { return }
+            self.mutate(id) { t in
+                t.entries = t.entries.map { e in
+                    if case .userMessage(var m) = e, m.id == msgID { m.fate = .taken; return .userMessage(m) }
+                    return e
+                }
+                t.status = StatusPillState(tone: .agent, pulsing: true, text: "Working", since: start, action: .stop)
+                t.machine.status = .agentDriving
+                t.entries.append(.reasoning(ReasoningState(id: "r-\(msgID)", text: "", streaming: true)))
+            }
+            try? await Task.sleep(for: .seconds(1.2))
+            let reply = "Got it. I'll fold that into the next step."
+            self.mutate(id) { t in
+                t.entries = t.entries.map { e in
+                    if case .reasoning(var r) = e, r.id == "r-\(msgID)" {
+                        r.streaming = false; r.text = "The user wants a follow-up; keep the current branch."; r.durationText = "1s"
+                        return .reasoning(r)
+                    }
+                    return e
+                }
+                t.entries.append(.agentText(AgentTextState(id: replyID, text: "", streaming: true)))
+            }
+            var n = 0
+            while n < reply.count {
+                n = min(reply.count, n + 3)
+                let partial = String(reply.prefix(n))
+                self.mutate(id) { t in
+                    if let i = t.entries.firstIndex(where: { $0.id == "text:\(replyID)" }) {
+                        t.entries[i] = .agentText(AgentTextState(id: replyID, text: partial, streaming: n < reply.count))
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+            self.mutate(id) { t in
+                t.entries.append(.turnEnd(TurnEndState(id: "end-\(msgID)", outcome: .completed, detail: "\(Int(Date.now.timeIntervalSince(start)))s · $0.02")))
+                t.status = StatusPillState(tone: .done, pulsing: false, text: "Done", since: nil, action: nil)
+                t.tone = .done
+                t.turnOpen = false
+            }
+            self.updateRow(id) { $0.group = .earlier; $0.tone = .done; $0.pulsing = false; $0.subtitle = "Answered · now" }
+        }
+    }
+
+    private func abort() {
+        guard let t = thread else { return }
+        if let script = scripts[t.id], !script.finished {
+            script.stop()
+        } else {
+            mutate(t.id) { t in
+                t.entries = t.entries.map { e in
+                    switch e {
+                    case .steps(var s):
+                        s.steps = s.steps.map { var st = $0; if st.status == .running { st.status = .interrupted }; return st }
+                        return .steps(s)
+                    case .userMessage(var m) where m.fate == .waiting:
+                        m.fate = .cancelled(reason: "you stopped the turn")
+                        return .userMessage(m)
+                    default:
+                        return e
+                    }
+                }
+                t.machine.status = .asleep
+                t.machine.detail = nil
+                t.entries.append(.turnEnd(TurnEndState(id: "end-stop-\(UUID().uuidString.prefix(4))", outcome: .stopped(reason: "Stopped by you"), detail: nil)))
+                t.status = StatusPillState(tone: .idle, pulsing: false, text: "Stopped", since: nil, action: nil)
+                t.turnOpen = false
+                t.tone = .idle
+            }
+            updateRow(t.id) { $0.group = .earlier; $0.tone = .idle; $0.pulsing = false; $0.subtitle = "Stopped by you · now" }
+        }
+        toast = ToastState(text: "Stopped the agent")
+    }
+
+    private func decide(_ approvalID: String, approve: Bool) {
+        guard let t = thread else { return }
+        if let script = scripts[t.id], approvalID == DemoScript.approvalID {
+            script.decide(approve: approve)
+            toast = ToastState(text: approve ? "Approved" : "Denied")
+            return
+        }
+        let id = t.id
+        mutate(id) { t in
+            t.entries = t.entries.map { e in
+                if case .approval(var a) = e, a.id == approvalID {
+                    a.resolution = approve ? .approved : .denied
+                    return .approval(a)
+                }
+                return e
+            }
+            t.pendingApproval = nil
+            t.status = StatusPillState(tone: .agent, pulsing: true, text: "Working", since: .now, action: .stop)
+            t.tone = .agent
+        }
+        updateRow(id) { $0.group = .running; $0.tone = .agent; $0.pulsing = true; $0.subtitle = "Working · now" }
+        toast = ToastState(text: approve ? "Approved" : "Denied")
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            self?.mutate(id) { t in
+                t.entries.append(.agentText(AgentTextState(
+                    id: "after-\(approvalID)",
+                    text: approve ? "Ran it: **18,112** events requeued; the worker is draining them now." : "Okay, I won't run it. The retry change is ready without the backfill.",
+                    streaming: false
+                )))
+                t.entries.append(.turnEnd(TurnEndState(id: "end-\(approvalID)", outcome: .completed, detail: "2m 10s · $0.19")))
+                t.status = StatusPillState(tone: .done, pulsing: false, text: "Done", since: nil, action: nil)
+                t.tone = .done
+                t.turnOpen = false
+            }
+            self?.updateRow(id) { $0.group = .earlier; $0.tone = .done; $0.pulsing = false; $0.subtitle = "Done · now" }
+        }
+    }
+
+    private func openArtifact(_ id: String) {
+        // The real model fetches a fresh URL and shows the bytes natively.
+        toast = ToastState(text: "Artifacts open in the next phase")
+    }
+
+    private func loadOlder() {
+        guard let t = thread, t.hasOlder, !t.isLoadingOlder else { return }
+        let id = t.id
+        mutate(id) { $0.isLoadingOlder = true }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            self?.mutate(id) { t in
+                t.entries.insert(contentsOf: SampleData.olderNode22(), at: 0)
+                t.isLoadingOlder = false
+                t.hasOlder = false
+            }
+        }
+    }
+}

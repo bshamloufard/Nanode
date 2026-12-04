@@ -1,0 +1,46 @@
+import Foundation
+
+/// What the user can do inside a thread. The UI calls these; the model does
+/// the work and updates the state it publishes.
+struct ThreadActions {
+    /// Send a message. `mode` matters only while a turn is open.
+    var send: @MainActor (_ text: String, _ mode: SendMode) -> Void
+    /// Abort the open turn (safe to repeat).
+    var abort: @MainActor () -> Void
+    /// Approve or deny one approval. Only ever called from an explicit tap
+    /// on that approval's card or sheet.
+    var decide: @MainActor (_ approvalID: String, _ approve: Bool) -> Void
+    /// Open a stored artifact (the model fetches a fresh URL and shows it natively).
+    var openArtifact: @MainActor (_ artifactID: String) -> Void
+    /// Load events before the first entry.
+    var loadOlder: @MainActor () -> Void
+    /// The machine panel opened.
+    var openMachine: @MainActor () -> Void
+    /// The thread is on screen: mark everything shown as read.
+    var markRead: @MainActor () -> Void
+
+    static let none = ThreadActions(
+        send: { _, _ in }, abort: {}, decide: { _, _ in }, openArtifact: { _ in },
+        loadOlder: {}, openMachine: {}, markRead: {}
+    )
+}
+
+/// App-wide actions.
+struct AppActions {
+    var selectThread: @MainActor (_ id: String) -> Void
+    /// Show the new-thread screen.
+    var newThread: @MainActor () -> Void
+    var createThread: @MainActor (_ repo: RepoChoice?, _ branch: String?, _ modelID: String?, _ text: String) -> Void
+    var archive: @MainActor (_ id: String) -> Void
+    var delete: @MainActor (_ id: String) -> Void
+    /// Throws an error whose `localizedDescription` is shown inline.
+    var signIn: @MainActor (_ email: String, _ password: String, _ server: ServerConfig) async throws -> Void
+    var signOut: @MainActor () -> Void
+    /// The settings sheet opened (refresh what it shows).
+    var openSettings: @MainActor () -> Void
+
+    static let none = AppActions(
+        selectThread: { _ in }, newThread: {}, createThread: { _, _, _, _ in },
+        archive: { _ in }, delete: { _ in }, signIn: { _, _, _ in }, signOut: {}, openSettings: {}
+    )
+}
