@@ -195,9 +195,15 @@ daemon, the file and every program belong to the user running the provider.
 - **Nanode owns the clocks.** The adapter turns off the vendor's own
   auto-stop, auto-pause and auto-delete timers at create. Idle and age are
   decided by the control plane alone. A vendor that caps run time regardless
-  reports it in `max_run`. No provider here reports a cap; until one does
+  reports it in `max_run`. No adapter here reports a cap; until one does
   the control plane only logs the value at startup, and a machine its
-  vendor stops is handled like any lost daemon.
+  vendor stops is handled like any lost daemon. Daytona may have one: its
+  v0 API (the generated client `@daytonaio/api-client` 0.234.3) describes
+  `ttlMinutes` as "Subject to the maximum sandbox lifespan configured for
+  the organization region and sandbox class, in which case it also
+  defaults to that maximum and cannot be disabled". The Daytona adapter reports `max_run: None` and does not read
+  the sandbox's `autoDestroyAt`, so such a maximum would go unnoticed until
+  a real sandbox is checked for it.
 - **Warm can be lost.** A vendor may drop a paused machine. `resume` on a
   machine that is gone returns `NotFound`, and the control plane falls back
   to a cold restore. A thread is never warm without a committed capsule.
@@ -297,7 +303,7 @@ and checks at startup that each is `linux-vm`.
 | Operation | Daytona v0 |
 |---|---|
 | `create` | `POST /api/sandbox` with `name` = `spec.key`, the snapshot, `labels`, `autoStopInterval: 0`, `autoPauseInterval: 0`, `autoDeleteInterval: -1`, `target` = region; then poll `GET /api/sandbox/{name}` until `started`. A name already taken is answered by fetching that sandbox. |
-| `start_daemon` | Toolbox: make `/run/nanode` (0700, root); upload the boot file under a temporary name there, set it to 0600 and root, then move it onto `boot.json`, so the daemon never reads half a file. Then `POST /process/session` (`nanode`) and `POST /process/session/nanode/exec` with `runAsync: true` running `/usr/bin/env NANODE_FIREWALL=metadata NANODE_FIREWALL_CLOSED_PORTS=2280,22220,22222,33333 /opt/nanode/bin/nanoded --boot-file /run/nanode/boot.json` as root (through `sudo -n` when the toolbox's user is not root). The ports are Daytona's own daemon in the machine (toolbox 2280, SSH 22220, web terminal 22222, recording dashboard 33333), which by its published source listens on every address and does not authenticate callers inside the machine; whether the hosted service uses the same ports is to be confirmed on a real sandbox. A session that already runs the daemon is left alone. A 404 from a toolbox file call is `NotFound` only when the sandbox itself is gone; otherwise `Fatal`. |
+| `start_daemon` | Toolbox: make `/run/nanode` (0700, root); upload the boot file under a temporary name there, set it to 0600 and root, then move it onto `boot.json`, so the daemon never reads half a file. Then `POST /process/session` (`nanode`) and `POST /process/session/nanode/exec` with `runAsync: true` running `/usr/bin/env NANODE_FIREWALL=metadata NANODE_FIREWALL_CLOSED_PORTS=2280,22220,22222,33333 /opt/nanode/bin/nanoded --boot-file /run/nanode/boot.json` as root (through `sudo -n` when the toolbox's user is not root). The ports are Daytona's own daemon in the machine (toolbox 2280, SSH 22220, web terminal 22222, recording dashboard 33333), which by its published source (v0.190) listens on every address and does not authenticate callers inside the machine. Daytona's documentation (its preview and custom preview proxy pages) lists only 2280, 22222 and 33333; 22220 comes from the source alone, and closing it to the agent user costs nothing. Whether the hosted service uses these ports, and whether they answer unauthenticated callers inside the machine, is to be confirmed on a real sandbox. A session that already runs the daemon is left alone. A 404 from a toolbox file call is `NotFound` only when the sandbox itself is gone; otherwise `Fatal`. |
 | `pause` | `POST /api/sandbox/{id}/pause`, poll until `paused`. `Memory`. A rollback to `started` is `Transient`. |
 | `resume` | `POST /api/sandbox/{id}/start` (the toolbox does not answer while the sandbox is paused), poll until `started`, then upload a fresh boot file. From `paused`: `Memory`. From `stopped`: `start_daemon`, `Restarted`. |
 | `destroy` | `DELETE /api/sandbox/{id}`, poll until `destroyed` or 404. |

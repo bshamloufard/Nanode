@@ -250,33 +250,58 @@ each item blocks; [.env.example](.env.example) lists every setting.
 >   a read-only `GITHUB_TOKEN` by default, and do not store production
 >   credentials as Nanode secrets.
 
-| Account | Why | Cost (from `docs/research/` and the build plan, read 2026-12-03) | Variables |
+| Account | Why | Cost (from the vendors' documentation, read 2026-12-04; the page is named where it matters) | Variables |
 |---|---|---|---|
-| Supabase project | Sign-in, Postgres, Storage for capsules and videos | The Free plan should be enough to try it (check its current Storage limit, and that an unused project is not paused). Pro: 100 GB of Storage included, then $0.0213 per GB-month | `SUPABASE_URL`, `DATABASE_URL` (the session pooler, port 5432); for Storage `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` (the service starts without these five, but then nothing is saved: a thread's work lives only as long as its machine, and there are no videos); `SUPABASE_SECRET_KEY` (optional: lets account deletion remove the sign-in too) |
-| Daytona | One VM per thread | $200 of free compute; 2 vCPU and 4 GiB is about $0.17 an hour running, paused costs disk only. Tier 1 caps the account at 10 vCPU; a custom domain for the control plane needs Tier 3 ($500 top-up) | `DAYTONA_API_KEY`, `DAYTONA_ORGANIZATION_ID` (only if the key spans several organisations), `DAYTONA_SNAPSHOTS` (required: the snapshot you make from Nanode's sandbox image, see "The sandbox image" below; Daytona's stock snapshots do not contain Nanode's daemon) |
+| Supabase project | Sign-in, Postgres, Storage for capsules and videos | Free: 1 GB of Storage and **at most 50 MB per file** (Supabase's "File limits" page), while Nanode stores a capsule or a video of up to 512 MiB, so on Free any larger than 50 MB fails to save; a Free project is paused after 7 days of low activity. Pro: $25 a month per organisation, with $10 of compute credits (one Micro instance); 100 GB of Storage included, then $0.021 per GB-month; files up to 500 GB, once the project's file-size limit is raised above 512 MiB (Supabase's "Billing on Supabase" and "File limits" pages) | `SUPABASE_URL`, `DATABASE_URL` (the session pooler, port 5432); for Storage `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` (the service starts without these five, but then nothing is saved: a thread's work lives only as long as its machine, and there are no videos); `SUPABASE_SECRET_KEY` (optional: lets account deletion remove the sign-in too) |
+| Daytona | One VM per thread | $200 of free compute; 2 vCPU and 4 GiB is about $0.17 an hour running ($0.0504 per vCPU-hour, $0.0162 per GiB-hour, Daytona's pricing page; a separate VM price is not published), paused costs disk only. **No spend cap**: Daytona's billing page documents a prepaid wallet with optional automatic top-up, and no cap or budget alert; with automatic top-up off, the balance is the limit (inferred, not stated). Tier 1 (a verified email): 10 vCPU and 10 GiB of memory in the tier table of Daytona's limits page, 20 GiB in the same page's second table; at 4 GiB per machine, 10 GiB runs **two** machines at once. Quotas are counted per sandbox class and per region, and Daytona's troubleshooting page speaks of "a tier upgrade for VM access", so which tier gives VM quota is not stated: the dashboard's Limits page shows it. A custom domain for the control plane needs Tier 3 ($500 top-up) | `DAYTONA_API_KEY`; `DAYTONA_SNAPSHOTS` (required: the snapshot you make from Nanode's sandbox image, see "The sandbox image" below; Daytona's stock snapshots do not contain Nanode's daemon); `DAYTONA_TARGET` (the snapshot's region, `us` or `eu`); `NANODE_MAX_SANDBOXES` and `DAYTONA_POOL` set to what the account holds (the default of 20 machines is far above Tier 1). `DAYTONA_ORGANIZATION_ID` is not needed: "An API key belongs to one organization" (Daytona's API keys page); the organisation id is for signing in with a JWT token (Daytona's configuration page) |
 | Anthropic | The model; the key stays in the control plane | Opus 5.5: $4 per million input tokens, $20 per million output | `ANTHROPIC_API_KEY` |
 | GitHub App (yours) | Clone, push, pull requests, CI webhooks | Free | `GITHUB_APP_ID`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET` |
-| Railway | Hosts the control plane | Hobby plan $5 a month | `PUBLIC_BASE_URL` (the service's address), `PORT` |
+| Railway | Hosts the control plane | Hobby plan $5 a month, including $5 of usage. The Free plan's services always sleep when idle (Railway's plans page), which stops the control plane's own timers, so it does not suit | `PUBLIC_BASE_URL` (the service's `https://<name>.up.railway.app` address), `PORT` |
 | Apple Developer (optional) | Push notifications | A paid membership | `APNS_TEAM_ID`, `APNS_KEY_ID`, `APNS_PRIVATE_KEY`, `APNS_TOPICS` |
 | None | Who may use the service | Free | `NANODE_ALLOWED_USERS` (see above), `NANODE_MAX_SANDBOXES` |
 | None | Nanode's own keys | Free | `DAEMON_TOKEN_SIGNING_KEY`, `PROXY_TOKEN_SIGNING_KEY`, `CRON_SHARED_SECRET` (each `openssl rand -base64 48`), `SECRETS_ENCRYPTION_KEY` (`openssl rand -base64 32`; keep a copy) |
 
-Where each value is found (written from knowledge of the vendors'
-dashboards, not checked against them for this build and not tried with
-a real account; these pages move):
+Where each value is found (checked against the vendors' documentation
+on 2026-12-04 where a page is named; the dashboard's labels are written
+from knowledge and not tried with a real account; these pages move):
 
 - **Anthropic**: the Console, API keys.
 - **Supabase**: the project's "Connect" button lists the connection
-  strings (take the session pooler's). Project Settings, API Keys has the
-  publishable and the secret key. Storage's settings have the S3
-  endpoint, the region and "New access key"; create one **private**
-  bucket in Storage and name it in `S3_BUCKET`. Authentication, Sign In /
-  Providers has "Allow new users to sign up", "Allow anonymous sign-ins"
-  and, under Email, "Confirm email".
-- **Daytona**: the dashboard's API Keys page; the organisation id is in
-  the organisation's settings. A snapshot is made from an image in a
-  registry Daytona can pull from: a public image needs no credentials, a
-  private registry is added under Registries.
+  strings (take the session pooler's, port 5432). The pooler's host can
+  also be read from the Management API, `GET
+  /v1/projects/{ref}/config/database/pooler` (the entry whose `pool_mode`
+  is `session`); read it from there or the dashboard rather than writing
+  it from the region, because the host's prefix (`aws-0-`, `aws-1-`, ...)
+  differs between projects (inferred from the examples in Supabase's
+  documentation). The database password is the one you chose when you
+  made the project; it can be set again in the dashboard or by API (`PATCH
+  /v1/projects/{ref}/database/password`, Supabase's Management API
+  reference), with no downtime. Project Settings, API Keys has the
+  publishable and the secret key (the Management API lists them too).
+  The S3 access keys are made **only in the dashboard**: Storage,
+  Configuration, S3, "New access key" (Supabase's S3 authentication page;
+  no Management API call for them was found). The same page shows the S3
+  endpoint and the region. Create one **private** bucket in Storage and name it in
+  `S3_BUCKET`; on Pro, raise the project's file-size limit above 512 MiB
+  (Storage settings, or `PATCH /v1/projects/{ref}/config/storage` with
+  `fileSizeLimit`). Authentication, Sign In / Providers has "Allow new
+  users to sign up", "Allow anonymous sign-ins" and, under Email,
+  "Confirm email"; keep email sign-in on, because `nanode login` signs in
+  with an email and a password. Sign-in tokens: a new project signs them
+  with an asymmetric key (Supabase's "JWT signing keys" page), and Nanode
+  checks them against the project's key set, accepting **ES256 or RS256
+  only**. Check that the signing key is one of those (the `alg` of the
+  keys at `https://<ref>.supabase.co/auth/v1/.well-known/jwks.json`); a
+  token signed with an EdDSA key, which Supabase also offers, is refused. Leave
+  `SUPABASE_JWT_SECRET` unset: it is only for a project that still signs
+  with the legacy shared secret.
+- **Daytona**: the dashboard's API Keys page. The key needs
+  `write:sandboxes`, `delete:sandboxes` and `write:snapshots` (inferred
+  from the calls Nanode makes; reads are always allowed). A snapshot
+  is made from an image in a registry Daytona can pull from: a public
+  image needs no credentials, a private registry is added under
+  Registries (for ghcr.io, a GitHub user name and a token with
+  `read:packages`).
 - **GitHub App**: after you create it, its settings page shows the App
   ID and the Client ID and has "Generate a new client secret" and
   "Generate a private key" (a `.pem` file). The slug is the last part of
@@ -352,26 +377,61 @@ scripts/install-cron.sh --env-file .env    # reads .env as setup.sh does and tak
 **The control plane's image.** `scripts/build-control-image.sh` builds
 `images/control/Dockerfile` (the release binary on a small base with no
 shell, as a non-root user; about 65 MB) and checks it. Railway builds from
-that Dockerfile: point a Railway service at this repository, set
-`RAILWAY_DOCKERFILE_PATH=images/control/Dockerfile` and the variables of
-your `.env` on the service, set its health check path to `/healthz`, and
-set `PUBLIC_BASE_URL` to the address Railway gives it. The service listens
-on `0.0.0.0` and the `PORT` Railway passes (`NANODE_BIND_ADDR` changes the
-address). On Daytona's Tier 1 or 2 keep that `*.railway.app` address:
-sandboxes there may only reach listed hosts.
+that Dockerfile, from the repository root: point a Railway service at this
+repository, set `RAILWAY_DOCKERFILE_PATH=images/control/Dockerfile` (or
+`dockerfilePath` through Railway's API, `serviceInstanceUpdate`) and the
+variables of your `.env` on the service, set its health check path to
+`/healthz`, and set `PUBLIC_BASE_URL` to the address Railway gives it
+(`https://<name>.up.railway.app`, made in the service's networking
+settings or by the API's `serviceDomainCreate`). The Dockerfile has no cache mount, because Railway
+accepts one only with the service's id written into it (Railway's
+"Dockerfiles" page), so each Railway build compiles from nothing. The
+service listens on `0.0.0.0` and the `PORT` Railway passes
+(`NANODE_BIND_ADDR` changes the address). On Daytona's Tier 1 or 2 keep
+that `*.up.railway.app` address: sandboxes there may only reach listed
+hosts. Daytona's list (the `sandbox-network-whitelist` repository,
+2026-12-01) has `railway.app` and `*.railway.app`; the file's header says
+a wildcard matches subdomains at any depth, but one of its own entries
+says the opposite, so the first sandbox that reaches the control plane is
+what confirms `<name>.up.railway.app` is allowed. Railway cuts an HTTP
+request after 15 minutes, or after 5 minutes with no data, and a request
+body must finish uploading within 5 minutes; WebSockets are exempt
+(Railway's "Specs and limits" page).
 
 **The sandbox image.** `scripts/build-sandbox-image.sh` builds
 `images/sandbox/Dockerfile` (Ubuntu 24.04, the toolchains, the pinned
 harness, `nanoded`, the desktop programs, Chromium, ffmpeg; the users
-`daytona` and `agent`) with Docker and checks its layout. Daytona makes a
-VM only from a registry image or a snapshot of a sandbox, not from a
-Dockerfile: push the image to a registry, create a snapshot of class
-`linux-vm` from it (`POST /api/snapshots`, see
-[docs/research/daytona.md](docs/research/daytona.md) section 4), and name
-it in `DAYTONA_SNAPSHOTS`, for example `{"default": {"medium": "nanode-vm-1"}}`.
-The setting is required with the Daytona provider: Daytona's own
+`daytona` and `agent`) for `linux/amd64`, the architecture Daytona runs,
+and checks its layout. Daytona makes a VM only from an image in a
+registry or a snapshot of a sandbox, not from a Dockerfile, and the
+image's reference needs a tag or a digest other than `latest`, `lts` or
+`stable` (Daytona's snapshots page). Two steps:
+
+1. The workflow [.github/workflows/sandbox-image.yml](.github/workflows/sandbox-image.yml)
+   runs that script on each push to `main` that changes what the image is
+   built from (or by hand, "Run workflow"), and pushes the image to
+   `ghcr.io/<owner, lower case>/nanode-sandbox:<full git sha>`. Its run's
+   summary shows the reference and its digest. A new package on ghcr.io
+   is private: make it public in the package's settings, or add ghcr.io
+   under Daytona's Registries with a token that has `read:packages`.
+2. `scripts/daytona-snapshot.sh <image reference> [name]` makes the
+   snapshot from it: class `linux-vm`, 2 vCPU, 4 GB memory and 8 GB disk
+   (Nanode's `medium` size; Daytona sizes a machine from its snapshot,
+   and the CLI's defaults are 1/1/3), in the region `DAYTONA_TARGET`
+   names (`us` or `eu`; unset, the organisation's default). It reads
+   `DAYTONA_API_KEY` from the environment and never prints it, waits
+   until the snapshot is active, and prints the line to set, for example
+   `DAYTONA_SNAPSHOTS={"default":{"medium":"nanode-vm-0123456789ab"}}`.
+   If the build fails it prints Daytona's reason and the build logs.
+   Sandboxes must be made in the snapshot's region, so give the control
+   plane the same `DAYTONA_TARGET`.
+
+`DAYTONA_SNAPSHOTS` is required with the Daytona provider: Daytona's own
 snapshots have no `nanoded`, so the control plane does not start without
-it, and `--check-config` names it missing on its sandbox line.
+it, and `--check-config` names it missing on its sandbox line. (Daytona's
+v0 command line, now named `daytona-v0`, has `snapshot push`, but it has
+no sandbox class option and so makes a container snapshot, which Nanode
+refuses.)
 
 ## The repository
 
