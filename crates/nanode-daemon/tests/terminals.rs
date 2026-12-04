@@ -427,20 +427,35 @@ async fn only_output_to_an_attach_and_input_move_the_last_activity() {
     let moved = cp.wait_status(|s| s.last_activity_at > quiet).await;
     assert!(cp.output(again.number).contains("tick"));
 
-    // Attached and silent, it does not; input does.
+    // Attached and silent, it does not; input does. The loop's end and
+    // the new shell's first prompt are output to an attach: both are
+    // waited for, however long a busy machine takes to print them.
     cp.send_input(again.number, b"\x03");
-    settle().await;
+    cp.wait("the loop to stop at a prompt", |cp| {
+        let out = cp.output(again.number);
+        (out.contains("^C") && at_prompt(&out)).then_some(())
+    })
+    .await;
     let res = cp
         .term_request(ControlCall::TermDetach(TermDetach { number: again.number }))
         .await;
     assert!(res.ok);
     let silent = cp.term_open(None, 80, 24).await.expect("a second terminal");
+    cp.wait("the second terminal's prompt", |cp| {
+        at_prompt(&cp.output(silent.number)).then_some(())
+    })
+    .await;
     let before = settled_activity(cp).await;
     assert!(before >= moved.last_activity_at);
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(cp.statuses().last().expect("a status").last_activity_at, before);
     cp.send_input(silent.number, b" ");
     cp.wait_status(|s| s.last_activity_at > before).await;
+}
+
+/// Whether a terminal's output ends at a shell's prompt.
+fn at_prompt(out: &str) -> bool {
+    out.ends_with("$ ") || out.ends_with("# ")
 }
 
 /// The last activity once what came before has reached a status: the
