@@ -821,7 +821,7 @@ async fn a_busy_terminal_fails_the_command_and_a_dead_shell_is_replaced() {
             .await;
     assert_eq!(closed.data["exit_code"], 0);
     let item = agent_runs(&s.cp, 2, "BASH:echo alive-$((2+3))").await;
-    assert_eq!(item["exit_code"], 0);
+    assert_eq!(item["exit_code"], 0, "{item}");
     let text = item["output"]["text"].as_str().expect("text");
     assert!(text.starts_with("alive-5\n"), "{text}");
     assert!(text.contains("shell was started again"), "{text}");
