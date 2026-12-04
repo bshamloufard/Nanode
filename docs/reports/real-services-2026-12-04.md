@@ -17,6 +17,7 @@ repeats.
 | A thread with a plain answer | Yes, after one fix (below). 14 s from the message to a running machine and the daemon's hello; the model's answer came back through the model proxy |
 | A turn that uses tools | Yes. The agent wrote a file and ran commands; `id` shows it runs as `agent` (uid 1001), not root. `nanode files` read the workspace back |
 | A turn that uses the browser | Yes. The desktop started, the browser opened a GitHub page in 6 s and a screenshot was taken. The page came up unstyled: this Daytona tier lets a sandbox reach github.com but not the host GitHub serves its styles from |
+| A screen recording | Yes, later the same day on the snapshot made from `main` after the reliability fixes (`nanode-ctr-39f12dc384c6`): one turn ran a shell command, recorded the screen while the browser opened a page, and published a 14 s video as a stored artifact, which `nanode artifacts` lists. The whole turn took 38 s from a new thread. **Downloading the video was not checked**: the signed address is on Supabase's storage host, which the machine this was run from may not reach |
 | Capsules | Written to Supabase Storage after each turn (6 KB to 38 KB) |
 | An idle thread | After ten minutes its container was stopped and the thread became `warm` |
 | Waking a stopped thread | Yes. A new message started the container and the daemon again; the file written earlier was there and the turn completed |
@@ -69,8 +70,8 @@ container sandboxes. A Nanode machine is 2 vCPU, 4 GiB and 8 GiB of disk.
 
 - The GitHub App: cloning and pushing through the git proxy, pull
   requests, CI webhooks (no App is registered yet).
-- Screen recording to a stored video, the live view of the desktop, and
-  the user taking control of it.
+- Downloading a stored artifact by its signed address; the live view of
+  the desktop, and the user taking control of it.
 - A terminal from the client (`nanode term`), approvals, secrets given to
   the agent, connectors.
 - A thread going cold and being restored from its capsule on a new
