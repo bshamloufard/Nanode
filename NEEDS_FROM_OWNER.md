@@ -25,8 +25,8 @@ browser, an idle thread stopped and woken again. The record, with what it
 found and what has still never run for real, is
 [docs/reports/real-services-2026-12-04.md](docs/reports/real-services-2026-12-04.md).
 Each of those was done once, by hand. Everything not named there (the
-GitHub App's features, recordings, the live view, terminals, restoring a
-cold thread, push notifications) has still passed against fakes only.
+GitHub App's features, the live view, terminals, restoring a cold
+thread, push notifications) has still passed against fakes only.
 
 Things to know:
 
