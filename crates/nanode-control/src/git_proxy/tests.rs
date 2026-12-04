@@ -79,6 +79,39 @@ impl GitHubApi for FakeGitHub {
     ) -> Result<PullRequest, GitHubError> {
         Err(GitHubError::NotConfigured)
     }
+
+    async fn collaborator_permission(
+        &self,
+        _repo: &RepoName,
+        _login: &str,
+    ) -> Result<Option<crate::seams::Collaborator>, GitHubError> {
+        Err(GitHubError::NotConfigured)
+    }
+
+    async fn installation_repositories(
+        &self,
+        _installation_id: u64,
+    ) -> Result<Option<Vec<crate::seams::RepoMeta>>, GitHubError> {
+        Err(GitHubError::NotConfigured)
+    }
+
+    async fn failed_jobs(
+        &self,
+        _repo: &RepoName,
+        _run_id: u64,
+        _attempt: u64,
+    ) -> Result<Vec<crate::seams::Job>, GitHubError> {
+        Err(GitHubError::NotConfigured)
+    }
+
+    async fn job_log(
+        &self,
+        _repo: &RepoName,
+        _job_id: u64,
+        _max_bytes: usize,
+    ) -> Result<Vec<u8>, GitHubError> {
+        Err(GitHubError::NotConfigured)
+    }
 }
 
 /// Run `git http-backend` for one request, as a web server would.
@@ -528,6 +561,96 @@ async fn clone_fetch_and_push_a_feature_branch() {
                 .get("git-protocol")
                 .is_some_and(|v| v.to_str().unwrap().contains("version=2"))
     }));
+}
+
+/// Wait for the pushes the proxy recorded to reach `n`.
+async fn pushed(h: &Harness, n: usize) -> Vec<(uuid::Uuid, String, Vec<crate::seams::PushedBranch>)> {
+    for _ in 0..200 {
+        let got = h.backend.pushed.lock().unwrap().clone();
+        if got.len() >= n {
+            return got;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    h.backend.pushed.lock().unwrap().clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branches_github_accepts_are_recorded_for_the_thread() {
+    let h = Harness::new().await;
+    let work = h.clone_work("work").await;
+    let thread = h.backend.grant.thread_id;
+    let first = h.commit(&work, "a.txt", "a\n").await;
+    h.git_ok(&work, &["push", "origin", "HEAD:refs/heads/feature"])
+        .await;
+    let got = pushed(&h, 1).await;
+    assert_eq!(
+        got,
+        vec![(
+            thread,
+            "acme/web".to_owned(),
+            vec![crate::seams::PushedBranch {
+                branch: "feature".to_owned(),
+                head_sha: Some(first)
+            }]
+        )]
+    );
+    let second = h.commit(&work, "b.txt", "b\n").await;
+    h.git_ok(
+        &work,
+        &[
+            "push",
+            "origin",
+            "HEAD:refs/heads/feature",
+            "HEAD:refs/heads/other",
+        ],
+    )
+    .await;
+    let got = pushed(&h, 2).await;
+    let mut branches = got[1].2.clone();
+    branches.sort_by(|a, b| a.branch.cmp(&b.branch));
+    assert_eq!(
+        branches,
+        vec![
+            crate::seams::PushedBranch {
+                branch: "feature".to_owned(),
+                head_sha: Some(second.clone())
+            },
+            crate::seams::PushedBranch {
+                branch: "other".to_owned(),
+                head_sha: Some(second)
+            },
+        ]
+    );
+    h.git_ok(&work, &["push", "origin", "--delete", "other"]).await;
+    let got = pushed(&h, 3).await;
+    assert_eq!(
+        got[2].2,
+        vec![crate::seams::PushedBranch {
+            branch: "other".to_owned(),
+            head_sha: None
+        }]
+    );
+    // A fetch records nothing.
+    h.git_ok(&work, &["fetch", "origin"]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(h.backend.pushed.lock().unwrap().len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn github_failing_the_access_check_is_a_github_error() {
+    let h = Harness::new().await;
+    let before = h.seen().len();
+    h.backend.access_fails.store(true, Ordering::SeqCst);
+    let r = client()
+        .get(h.url("acme/web.git/info/refs?service=git-upload-pack"))
+        .header("authorization", h.basic())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(error_code(r).await, "github_error");
+    assert_eq!(h.seen().len(), before);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1050,7 +1050,8 @@ async fn approvals_go_from_daemon_to_user_and_back() {
         (code, body["error"]["code"].as_str()),
         (409, Some("approval_already_resolved"))
     );
-    // Cancelling an unknown approval, and methods of later phases.
+    // Cancelling an unknown approval, the secrets (an empty list: the test
+    // app has no key), and a method of a later phase.
     d.send_raw(
         &json!({ "t": "req", "id": 2, "key": "c-1", "method": "approval.cancel",
             "params": { "approval_id": Uuid::new_v4() } })
@@ -1073,7 +1074,7 @@ async fn approvals_go_from_daemon_to_user_and_back() {
         }
     }
     assert_eq!(codes[&2].as_deref(), Some("approval_not_found"));
-    assert_eq!(codes[&3].as_deref(), Some("unknown_method"));
+    assert_eq!(codes[&3], None);
     assert_eq!(codes[&4].as_deref(), Some("invalid_request"));
     // The socket survived all of it.
     d.send(&DaemonToControl::Status(status(None, 0))).await;

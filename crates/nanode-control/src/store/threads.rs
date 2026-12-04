@@ -223,6 +223,8 @@ impl Store {
         .await?
         {
             Some(seq) => {
+                // A message from the user lets CI wake the thread again.
+                super::watches::reset_ci_failures(&mut tx, thread_id).await?;
                 tx.commit().await?;
                 Ok(MessageOutcome::Appended { seq, committed })
             }

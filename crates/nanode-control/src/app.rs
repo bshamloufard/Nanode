@@ -46,6 +46,10 @@ pub const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// `desktop.start`, then the provider's `expose_port`.
 pub const DESKTOP_REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// How long `GET /v1/threads/{id}/diff` may take: the daemon's 60 seconds
+/// for `git.diff` and the route's margin (`Tunables::diff_timeout`).
+pub const DIFF_REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// Answer 503 `unavailable`, in the error shape, when a request takes
 /// longer than `limit`.
 async fn request_timeout(
@@ -187,6 +191,7 @@ pub fn configured_provider(config: &Config) -> anyhow::Result<ProviderHandle> {
 /// background tick. Nothing listens until [`Service::serve`].
 pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
     let config = Arc::new(config);
+    crate::secrets::warn_if_unconfigured(&config);
     let http = match deps.http {
         Some(http) => http,
         None => http_client()?,
@@ -268,6 +273,7 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         objects,
         push,
         in_flight: in_flight.clone(),
+        github_state: crate::github::access::GitHubState::new(http.clone()),
     });
     let backend: Arc<dyn ProxyBackend> = Arc::new(StoreBackend::new(core.clone()));
     let prices = PriceTable::load(config.anthropic.pricing_table_path.as_deref())
@@ -283,11 +289,23 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         DESKTOP_REQUEST_TIMEOUT,
         request_timeout,
     ));
+    // `git.diff` may take the daemon 60 seconds.
+    let diff = crate::files::diff_routes().layer(axum::middleware::from_fn_with_state(
+        DIFF_REQUEST_TIMEOUT,
+        request_timeout,
+    ));
+    // GitHub linking's browser pages read from GitHub for up to 30 seconds.
+    let github_pages = crate::github::link::pages().layer(axum::middleware::from_fn_with_state(
+        crate::github::link::CALLBACK_TIMEOUT,
+        request_timeout,
+    ));
     let sockets = Router::new()
         .route("/v1/ws", get(crate::client_ws::upgrade))
         .route("/v1/daemon/ws", get(crate::daemon_ws::upgrade));
     let router = api
         .merge(desktop)
+        .merge(diff)
+        .merge(github_pages)
         .merge(sockets)
         .with_state(core.clone())
         .merge(crate::model_proxy::router(ModelProxyState {
@@ -310,6 +328,16 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         .method_not_allowed_fallback(crate::api::not_found)
         .layer(axum::middleware::from_fn_with_state(core.clone(), poke_timer));
     let background = core.spawn_background();
+    // A one-off count, logged; the service does not wait for it.
+    tokio::spawn({
+        let core = core.clone();
+        async move {
+            tokio::select! {
+                () = crate::secrets::count_unopenable(core.clone()) => {}
+                () = core.shutdown.cancelled() => {}
+            }
+        }
+    });
     Ok(Service {
         router,
         core,

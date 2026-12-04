@@ -71,6 +71,9 @@ struct OpenText {
     started: bool,
     /// What was streamed, redacted.
     text: String,
+    /// The end of what Pi streamed, unredacted, held back: it could be the
+    /// start of a secret's value.
+    held: String,
 }
 
 /// A tool call being executed.
@@ -85,6 +88,9 @@ struct OpenTool {
     raw: String,
     /// No more deltas for this item (a cumulative result that did not extend).
     stopped: bool,
+    /// The end of `raw` not yet streamed: it could be the start of a
+    /// secret's value.
+    held: String,
     /// Characters streamed so far (redacted).
     sent_chars: u64,
     /// Bytes streamed so far (redacted).
@@ -154,6 +160,7 @@ impl Items {
                         kind,
                         started: false,
                         text: String::new(),
+                        held: String::new(),
                     },
                 );
             }
@@ -168,18 +175,14 @@ impl Items {
                             item: open.kind.item(&open.id, String::new()),
                         })));
                     }
-                    let text = redactor.text(delta);
-                    out.push(Out::Delta(DaemonDelta {
-                        item_id: open.id.clone(),
-                        kind: open.kind.delta(),
-                        offset: char_len(&open.text) as u64,
-                        text: text.clone(),
-                    }));
-                    open.text.push_str(&text);
+                    let text = release(redactor, &mut open.held, delta);
+                    open.send(text, &mut out);
                 }
             }
             "text_end" | "thinking_end" => {
-                if let Some(open) = self.texts.remove(&index) {
+                if let Some(mut open) = self.texts.remove(&index) {
+                    let rest = redactor.text(&std::mem::take(&mut open.held));
+                    open.send(rest, &mut out);
                     let full = event
                         .get("content")
                         .and_then(Value::as_str)
@@ -196,9 +199,11 @@ impl Items {
 
     /// `message_end` of an assistant message: closes the blocks still open
     /// (an aborted stream sends no `*_end`).
-    pub fn message_end(&mut self) -> Vec<Out> {
+    pub fn message_end(&mut self, redactor: &Redactor) -> Vec<Out> {
         let mut out = Vec::new();
-        for (_, open) in std::mem::take(&mut self.texts) {
+        for (_, mut open) in std::mem::take(&mut self.texts) {
+            let rest = redactor.text(&std::mem::take(&mut open.held));
+            open.send(rest, &mut out);
             let text = open.text.clone();
             close_text(open, text, &mut out);
         }
@@ -229,7 +234,8 @@ impl Items {
             status: ToolStatus::Running,
             output: None,
             exit_code: None,
-            terminal_id: None,
+            // Phase 6: Nanode's `bash` runs in the `agent` terminal.
+            terminal_id: (tool == "bash").then(|| nanode_proto::AGENT_TERMINAL_ID.to_owned()),
             duration_ms: None,
         };
         let title = one_line(&redactor.text(&title));
@@ -240,6 +246,7 @@ impl Items {
             cumulative: tool == "bash",
             raw: String::new(),
             stopped: false,
+            held: String::new(),
             sent_chars: 0,
             sent_bytes: 0,
             head: String::new(),
@@ -273,27 +280,9 @@ impl Items {
         if suffix.is_empty() {
             return Vec::new();
         }
-        let text = redactor.text(suffix);
-        let delta = DaemonDelta {
-            item_id: id,
-            kind: DeltaKind::ToolOutput,
-            offset: open.sent_chars,
-            text: text.clone(),
-        };
+        let text = release(redactor, &mut open.held, suffix);
         open.raw = partial;
-        open.sent_chars += char_len(&text) as u64;
-        // The head grows only while it is all that was streamed, so that it
-        // stays one piece when a cut falls inside a character.
-        if open.head.len() as u64 == open.sent_bytes {
-            let room = TOOL_OUTPUT_HEAD_BYTES - open.head.len();
-            open.head.push_str(cut_to_bytes(&text, room));
-        }
-        open.sent_bytes += text.len() as u64;
-        open.window.push_str(&text);
-        if open.window.len() > 2 * STREAM_WINDOW_BYTES {
-            open.window = tail_bytes(&open.window, STREAM_WINDOW_BYTES).to_owned();
-        }
-        vec![Out::Delta(delta)]
+        open.send(&id, text)
     }
 
     /// `tool_execution_end`.
@@ -305,6 +294,7 @@ impl Items {
         let Some(mut open) = self.tools.remove(&id) else {
             return Vec::new();
         };
+        let mut out = open.release(&id, redactor);
         let result = event.get("result").cloned().unwrap_or(Value::Null);
         let is_error = event.get("isError").and_then(Value::as_bool).unwrap_or(false);
         open.call.status = if is_error {
@@ -323,17 +313,19 @@ impl Items {
                 .and_then(Value::as_u64)
                 .unwrap_or_else(|| open.started_at.elapsed().as_millis() as u64),
         );
-        vec![Out::Event(EventData::ItemCompleted(ItemEvent {
+        out.push(Out::Event(EventData::ItemCompleted(ItemEvent {
             item: open.item(&id),
-        }))]
+        })));
+        out
     }
 
     /// Completes every open item: tool calls with `status: error`, text as
     /// it stands. For a harness that died and a run that ended without
     /// closing them.
-    pub fn close_all(&mut self) -> Vec<Out> {
-        let mut out = self.message_end();
+    pub fn close_all(&mut self, redactor: &Redactor) -> Vec<Out> {
+        let mut out = self.message_end(redactor);
         for (id, mut open) in std::mem::take(&mut self.tools) {
+            out.extend(open.release(&id, redactor));
             open.call.status = ToolStatus::Error;
             open.call.output = Some(open.streamed_output());
             open.call.duration_ms = Some(open.started_at.elapsed().as_millis() as u64);
@@ -400,7 +392,59 @@ impl Items {
     }
 }
 
+impl OpenText {
+    /// Streams `text`, redacted.
+    fn send(&mut self, text: String, out: &mut Vec<Out>) {
+        if text.is_empty() {
+            return;
+        }
+        out.push(Out::Delta(DaemonDelta {
+            item_id: self.id.clone(),
+            kind: self.kind.delta(),
+            offset: char_len(&self.text) as u64,
+            text: text.clone(),
+        }));
+        self.text.push_str(&text);
+    }
+}
+
 impl OpenTool {
+    /// Streams `text`, redacted.
+    fn send(&mut self, id: &str, text: String) -> Vec<Out> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let delta = DaemonDelta {
+            item_id: id.to_owned(),
+            kind: DeltaKind::ToolOutput,
+            offset: self.sent_chars,
+            text: text.clone(),
+        };
+        self.sent_chars += char_len(&text) as u64;
+        // The head grows only while it is all that was streamed, so that it
+        // stays one piece when a cut falls inside a character.
+        if self.head.len() as u64 == self.sent_bytes {
+            let room = TOOL_OUTPUT_HEAD_BYTES - self.head.len();
+            self.head.push_str(cut_to_bytes(&text, room));
+        }
+        self.sent_bytes += text.len() as u64;
+        self.window.push_str(&text);
+        if self.window.len() > 2 * STREAM_WINDOW_BYTES {
+            self.window = tail_bytes(&self.window, STREAM_WINDOW_BYTES).to_owned();
+        }
+        vec![Out::Delta(delta)]
+    }
+
+    /// The item ends: what was held back is streamed, unless the stream
+    /// stopped.
+    fn release(&mut self, id: &str, redactor: &Redactor) -> Vec<Out> {
+        let held = std::mem::take(&mut self.held);
+        if self.stopped {
+            return Vec::new();
+        }
+        self.send(id, redactor.text(&held))
+    }
+
     fn item(&self, id: &str) -> Item {
         Item {
             id: id.to_owned(),
@@ -408,6 +452,19 @@ impl OpenTool {
             detail: ItemDetail::ToolCall(self.call.clone()),
         }
     }
+}
+
+/// `new` after what was `held` back, redacted, up to an end that could be
+/// the start of a secret's value, which is held back in turn: a value
+/// split across deltas is never sent in part (only the end of an open
+/// stream waits, and only while it could be such a start).
+fn release(redactor: &Redactor, held: &mut String, new: &str) -> String {
+    held.push_str(new);
+    let cut = redactor.hold_from(held);
+    let rest = held.split_off(cut);
+    let text = redactor.text(held);
+    *held = rest;
+    text
 }
 
 fn close_text(open: OpenText, full: String, out: &mut Vec<Out>) {
@@ -608,7 +665,7 @@ mod tests {
         let repair = items.repair();
         assert_eq!(repair.len(), 1);
         assert_eq!((repair[0].offset, repair[0].text.as_str()), (0, "hmm"));
-        let out = items.message_end();
+        let out = items.message_end(&r);
         assert_eq!(types(&out), vec!["item.completed"]);
         assert!(items.repair().is_empty());
     }
@@ -657,7 +714,7 @@ mod tests {
 
     #[test]
     fn other_tools_send_an_update_only_when_it_extends_and_tokens_are_redacted() {
-        let mut r = Redactor::default();
+        let r = Redactor::default();
         r.add("git_token", "nanode-dummy-git-7");
         let mut items = Items::default();
         items.tool_start(
@@ -674,7 +731,7 @@ mod tests {
             deltas(&items.tool_update(&up("step 1 nanode-dummy-git-7"), &r)),
             vec![(6, " [redacted:git_token]".into())]
         );
-        let out = items.close_all();
+        let out = items.close_all(&r);
         let Out::Event(EventData::ItemCompleted(done)) = &out[0] else {
             panic!()
         };
@@ -682,6 +739,103 @@ mod tests {
         assert_eq!(v["status"], "error");
         assert_eq!(v["input"], json!({"x": "[redacted:git_token]"}));
         assert_eq!(v["channel"], "other");
+    }
+
+    /// Everything `out` sends, deltas and events, as one text; and the
+    /// deltas joined.
+    fn sent(out: &[Out]) -> (String, String) {
+        let mut all = String::new();
+        let mut joined = String::new();
+        for o in out {
+            match o {
+                Out::Delta(d) => {
+                    all.push_str(&d.text);
+                    joined.push_str(&d.text);
+                }
+                Out::Event(e) => all.push_str(&format!("{e:?}")),
+            }
+        }
+        (all, joined)
+    }
+
+    #[test]
+    fn a_value_split_across_deltas_is_never_sent_and_other_text_is_not_held() {
+        let r = Redactor::default();
+        let value = "tok-1-nanode-dummy";
+        r.add_secrets([("APP_TOKEN", value)]);
+        let text = format!("before {value} after");
+        let want = "before [redacted:APP_TOKEN] after";
+        for cut in 1..text.len() {
+            let (a, b) = text.split_at(cut);
+            // Message text.
+            let mut items = Items::default();
+            items.message_start(&json!({"responseId": "m"}));
+            let mut out = items.message_update(&json!({"type": "text_start", "contentIndex": 0}), &r);
+            for d in [a, b] {
+                out.extend(
+                    items.message_update(&json!({"type": "text_delta", "contentIndex": 0, "delta": d}), &r),
+                );
+            }
+            out.extend(items.message_update(
+                &json!({"type": "text_end", "contentIndex": 0, "content": text}),
+                &r,
+            ));
+            let (all, joined) = sent(&out);
+            assert!(!all.contains(value), "message, cut at {cut}: {all}");
+            assert_eq!(joined, want, "message, cut at {cut}");
+            // An aborted message, closed by its end.
+            let mut items = Items::default();
+            items.message_start(&json!({"responseId": "m"}));
+            let mut out = items.message_update(&json!({"type": "text_start", "contentIndex": 0}), &r);
+            for d in [a, b] {
+                out.extend(
+                    items.message_update(&json!({"type": "text_delta", "contentIndex": 0, "delta": d}), &r),
+                );
+            }
+            out.extend(items.message_end(&r));
+            let (all, joined) = sent(&out);
+            assert!(!all.contains(value), "aborted message, cut at {cut}: {all}");
+            assert_eq!(joined, want, "aborted message, cut at {cut}");
+            // A command's output.
+            let mut items = Items::default();
+            let mut out = items.tool_start(
+                &json!({"toolCallId": "t", "toolName": "bash", "args": {"command": "env"}}),
+                &r,
+            );
+            for partial in [a, &text] {
+                out.extend(items.tool_update(
+                    &json!({"toolCallId": "t", "partialResult": {"content": [{"type": "text", "text": partial}]}}),
+                    &r,
+                ));
+            }
+            out.extend(items.tool_end(
+                &json!({"toolCallId": "t", "toolName": "bash", "result": {"content": [{"type": "text", "text": text}]}}),
+                &r,
+            ));
+            let (all, joined) = sent(&out);
+            assert!(!all.contains(value), "tool output, cut at {cut}: {all}");
+            assert_eq!(joined, want, "tool output, cut at {cut}");
+        }
+        // Text whose end could not start a value is sent at once.
+        let mut items = Items::default();
+        items.message_start(&json!({"responseId": "m"}));
+        items.message_update(&json!({"type": "text_start", "contentIndex": 0}), &r);
+        let out = items.message_update(
+            &json!({"type": "text_delta", "contentIndex": 0, "delta": "all good"}),
+            &r,
+        );
+        assert_eq!(deltas(&out), vec![(0, "all good".into())]);
+        // Its end held only while it could, and released with what follows.
+        let out = items.message_update(
+            &json!({"type": "text_delta", "contentIndex": 0, "delta": " tok-1"}),
+            &r,
+        );
+        assert_eq!(deltas(&out), vec![(8, " ".into())]);
+        let out = items.message_update(
+            &json!({"type": "text_delta", "contentIndex": 0, "delta": " ok"}),
+            &r,
+        );
+        assert_eq!(deltas(&out), vec![(9, "tok-1 ok".into())]);
     }
 
     #[test]
@@ -721,7 +875,7 @@ mod tests {
                 &r,
             );
         }
-        let out = items.close_all();
+        let out = items.close_all(&r);
         let Out::Event(EventData::ItemCompleted(done)) = &out[0] else {
             panic!()
         };

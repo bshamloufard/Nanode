@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::{Mutex, Once};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -14,7 +14,7 @@ use nanode_control::config::{
 use nanode_control::{Core, Deps, Tunables};
 use nanode_fakes::anthropic::{FakeAnthropic, FakeAnthropicConfig};
 use nanode_fakes::apns::{FakeApns, FakeApnsConfig};
-use nanode_fakes::github::{AppInfo, FakeGitHub, FakeGitHubConfig};
+use nanode_fakes::github::{AppInfo, FakeGitHub, FakeGitHubConfig, UserInfo};
 use nanode_fakes::s3::{FakeS3, FakeS3Config};
 use nanode_fakes::supabase_auth::{FakeSupabaseAuth, FakeSupabaseAuthConfig, TokenSpec};
 use nanode_proto::Secret;
@@ -175,8 +175,12 @@ pub struct System {
     pub device: Device,
     /// The binaries in use.
     pub bins: &'static Bins,
-    /// The App's installation on `acme`, linked to [`System::user`].
+    /// The App's installation on `acme`, linked to [`System::user`]
+    /// through the linking flow.
     pub installation_id: u64,
+    /// The GitHub user [`System::user`] linked: `acme` itself, so admin of
+    /// `acme/web`.
+    pub github_user: UserInfo,
     control_addr: SocketAddr,
     relay: Relay,
     sandbox_root: PathBuf,
@@ -196,14 +200,59 @@ impl std::fmt::Debug for System {
     }
 }
 
+/// Every log record of this test process (the control plane's, the
+/// harness's) at `info` and above, and `debug` for Nanode's own crates,
+/// whatever `RUST_LOG` prints: a test reads it with [`captured_log`].
+static CAPTURED_LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+/// What the log capture keeps.
+const CAPTURE_FILTER: &str = "info,nanode_control=debug,nanode_sandbox=debug,nanode_e2e=debug";
+
+/// The log this test process wrote so far, of every system it started
+/// (see [`CAPTURED_LOG`]).
+pub fn captured_log() -> Vec<u8> {
+    CAPTURED_LOG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Appends what it is given to [`CAPTURED_LOG`].
+struct CaptureWriter;
+
+impl std::io::Write for CaptureWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        CAPTURED_LOG
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn init_tracing() {
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let filter = tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
+        let printed = tracing_subscriber::fmt::layer()
             .with_test_writer()
+            .with_filter(filter);
+        let captured = tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(|| CaptureWriter)
+            .with_filter(tracing_subscriber::EnvFilter::new(CAPTURE_FILTER));
+        let _ = tracing_subscriber::registry()
+            .with(printed)
+            .with(captured)
             .try_init();
     });
 }
@@ -336,9 +385,10 @@ impl System {
         Self::start_with(Options::default()).await
     }
 
-    /// Starts the three fakes, a fresh database, the control plane on port 0
-    /// with the local provider, seeds `acme/web`, creates a user and signs
-    /// them in on one device.
+    /// Starts the fakes, a fresh database, the control plane on port 0 with
+    /// the local provider, seeds `acme/web`, creates a user, links their
+    /// GitHub account through the whole linking flow and signs them in on
+    /// one device.
     pub async fn start_with(options: Options) -> Result<Self, StartError> {
         init_tracing();
         if !crate::bins::pi_installed() {
@@ -418,10 +468,14 @@ impl System {
                 &[
                     ("contents", "write"),
                     ("pull_requests", "write"),
+                    // CI triggers read a failed run's jobs and logs.
+                    ("actions", "read"),
                     ("metadata", "read"),
                 ],
             )
             .context("installing the App")?;
+        // Made at run time, as every key here is.
+        let webhook_secret = format!("nanode-dummy-webhook-{}", Uuid::new_v4().simple());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -441,8 +495,10 @@ impl System {
             client_id: Some(app.client_id.clone()),
             slug: Some(app.slug.clone()),
             private_key: Secret::new(app.private_key_pem.clone()),
-            webhook_secret: None,
+            webhook_secret: Some(Secret::new(webhook_secret.clone())),
         });
+        config.github_client_secret = Some(Secret::new(app.client_secret.clone()));
+        config.secrets_keys = Some(secrets_key_ring()?);
         config.sandbox = SandboxProviderConfig::Local(LocalSandboxConfig {
             root: sandbox_root.clone(),
             daemon_bin: bins.nanoded.clone(),
@@ -499,6 +555,17 @@ impl System {
             }
         });
         let relay = Relay::start(control_addr).await.context("starting the relay")?;
+        // The App sends browsers back to the control plane and posts its
+        // webhooks there.
+        github.set_callback_url(app.id, &format!("http://{control_addr}/v1/github/callback"));
+        github.set_webhook(
+            app.id,
+            &format!("http://{control_addr}/v1/webhooks/github"),
+            &webhook_secret,
+        );
+        // A GitHub user named like the account is admin of its
+        // repositories.
+        let github_user = github.create_user(REPO_OWNER);
 
         let password = format!("pw-{}", Uuid::new_v4().simple());
         let email = format!("user-{}@example.test", &Uuid::new_v4().simple().to_string()[..8]);
@@ -522,6 +589,7 @@ impl System {
             device: Device::new(devices.join("phone")),
             bins,
             installation_id,
+            github_user: github_user.clone(),
             control_addr,
             relay,
             sandbox_root,
@@ -532,9 +600,9 @@ impl System {
             torn_down: false,
         };
         system
-            .link_installation(&user)
+            .link_github(&user, &github_user)
             .await
-            .context("linking the installation to the user")?;
+            .context("linking the user's GitHub account")?;
         if !options.sign_in {
             return Ok(system);
         }
@@ -646,29 +714,84 @@ impl System {
         }
     }
 
-    /// Links the App's installation on `acme` to `user`, as the linking
-    /// flow (phase 6) will: without the link the user may not use
-    /// `acme/web`. Written straight into the database.
-    pub async fn link_installation(&self, user: &TestUser) -> anyhow::Result<()> {
-        // The link refers to the user's row, which on plain Postgres exists
-        // only once the control plane has seen the user.
-        sqlx::query("INSERT INTO auth.users (id, email) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-            .bind(user.id)
-            .bind(&user.email)
-            .execute(&self.db.pool)
+    /// Links `user`'s GitHub account, `github_user`, the way a person does
+    /// in a browser (client-protocol.md, "Linking GitHub"): `install-url`,
+    /// the fake GitHub's install page signed in as `github_user`, the
+    /// callback page, and its confirm button. Without the link the user may
+    /// not use `acme/web`.
+    pub async fn link_github(&self, user: &TestUser, github_user: &UserInfo) -> anyhow::Result<()> {
+        let browser = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("building the browser's HTTP client")?;
+        let answer = browser
+            .get(format!("{}/v1/github/install-url", self.url()))
+            .bearer_auth(self.access_token(user))
+            .send()
             .await
-            .context("inserting the auth.users row")?;
-        sqlx::query(
-            "INSERT INTO public.github_installations (installation_id, user_id, account_login) \
-             VALUES ($1, $2, $3)",
-        )
-        .bind(i64::try_from(self.installation_id).context("installation id")?)
-        .bind(user.id)
-        .bind(REPO_OWNER)
-        .execute(&self.db.pool)
-        .await
-        .context("inserting the github_installations row")?;
+            .context("asking for the install URL")?;
+        anyhow::ensure!(answer.status() == 200, "install-url answered {}", answer.status());
+        let urls: serde_json::Value = answer.json().await.context("reading install-url")?;
+        let install = urls["url"].as_str().context("install-url has a url")?;
+        let code = self.link_code_from(install, github_user).await?;
+
+        let done = browser
+            .post(format!("{}/v1/github/link", self.url()))
+            .bearer_auth(self.access_token(user))
+            .json(&serde_json::json!({ "code": code }))
+            .send()
+            .await
+            .context("sending the link code")?;
+        let status = done.status();
+        let body = done.text().await.unwrap_or_default();
+        anyhow::ensure!(status == 204, "POST /v1/github/link answered {status}: {body}");
         Ok(())
+    }
+
+    /// The browser's part of linking, as `github_user` signed in to the
+    /// fake GitHub: opens `install_url` (from `install-url`), follows GitHub
+    /// back to the callback and returns the link code its page shows.
+    pub async fn link_code_from(&self, install_url: &str, github_user: &UserInfo) -> anyhow::Result<String> {
+        let browser = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("building the browser's HTTP client")?;
+        let page = browser
+            .get(install_url)
+            .header("cookie", github_user.cookie())
+            .send()
+            .await
+            .context("opening the install page")?;
+        anyhow::ensure!(
+            page.status() == 302,
+            "the install page answered {}",
+            page.status()
+        );
+        let callback = page
+            .headers()
+            .get("location")
+            .and_then(|l| l.to_str().ok())
+            .context("the install page sends the browser on")?
+            .to_owned();
+
+        let page = browser
+            .get(&callback)
+            .send()
+            .await
+            .context("opening the callback page")?;
+        let status = page.status();
+        let body = page.text().await.context("reading the callback page")?;
+        anyhow::ensure!(status == 200, "the callback page answered {status}: {body}");
+        let lower = body.to_ascii_lowercase();
+        anyhow::ensure!(
+            !lower.contains("<form") && !lower.contains("<button"),
+            "nothing on the linking page can finish the link: {body}"
+        );
+        link_code(&body)
+            .map(str::to_owned)
+            .context("the linking page shows a link code")
     }
 
     /// The machine directories under the local provider's root.
@@ -1030,6 +1153,31 @@ impl Drop for System {
         self.db.drop_now();
         drop(self.dir.take());
     }
+}
+
+/// A key ring of one key made now, which the user's secrets are sealed
+/// with.
+fn secrets_key_ring() -> anyhow::Result<nanode_control::secrets::KeyRing> {
+    let mut key = [0u8; nanode_control::secrets::KEY_BYTES];
+    for (part, random) in key.chunks_mut(16).zip([Uuid::new_v4(), Uuid::new_v4()]) {
+        part.copy_from_slice(random.as_bytes());
+    }
+    nanode_control::secrets::KeyRing::new([(1, key)]).map_err(|e| anyhow::anyhow!("the secrets key: {e}"))
+}
+
+/// The value of the linking page's confirm button
+/// (`name="confirm" value="…"`).
+/// The text of `<code id="link-code">…</code>` on the linking page: 43
+/// base64url characters, which HTML escaping leaves alone.
+fn link_code(page: &str) -> Option<&str> {
+    const MARK: &str = "<code id=\"link-code\">";
+    let rest = &page[page.find(MARK)? + MARK.len()..];
+    let code = rest.get(..rest.find("</code>")?)?;
+    (code.len() == 43
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+    .then_some(code)
 }
 
 /// The digests of every `"blob": "sha256:…"` reference in a manifest.

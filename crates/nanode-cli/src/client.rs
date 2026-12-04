@@ -29,7 +29,8 @@ use crate::api::Api;
 use crate::log::{DeltaOutcome, EventOutcome, ThreadLog};
 use crate::session::REFRESH_MARGIN;
 
-type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+/// A client socket.
+pub type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// The first reconnect delay; it doubles up to [`BACKOFF_MAX`].
 pub const BACKOFF_START: Duration = Duration::from_millis(500);
@@ -115,40 +116,15 @@ impl Connection {
         self.logs.get(&thread)
     }
 
-    fn ws_url(&self) -> anyhow::Result<String> {
-        let mut url = self.api.base().clone();
-        let scheme = match url.scheme() {
-            "https" => "wss",
-            "http" => "ws",
-            other => bail!("NANODE_URL has an unknown scheme {other:?}"),
-        };
-        url.set_scheme(scheme)
-            .map_err(|()| anyhow::anyhow!("cannot make a WebSocket URL from NANODE_URL"))?;
-        url.set_path("/v1/ws");
-        url.set_query(Some(&format!("device_id={}", self.device_id)));
-        Ok(url.to_string())
-    }
-
     /// Runs until the handler breaks, or a close code says not to come
     /// back.
     pub async fn run(&mut self, handler: &mut dyn Handler) -> anyhow::Result<()> {
         let mut failures: u32 = 0;
         let mut unauthorized_in_a_row = 0;
         loop {
-            let token = self.api.sessions().lock().await.access_token().await?;
-            let mut request = self.ws_url()?.into_client_request()?;
-            request.headers_mut().insert(
-                "authorization",
-                format!("Bearer {}", token.expose())
-                    .parse()
-                    .context("the access token is not a valid header")?,
-            );
-            let end = match tokio_tungstenite::connect_async(request).await {
-                Ok((ws, _)) => self.session(ws, handler, &mut failures).await?,
-                Err(e) => {
-                    tracing::debug!(error = %e, "could not connect");
-                    End::Closed(1006)
-                }
+            let end = match connect(&self.api, self.device_id).await? {
+                Some(ws) => self.session(ws, handler, &mut failures).await?,
+                None => End::Closed(1006),
             };
             for log in self.logs.values_mut() {
                 log.disconnected();
@@ -222,23 +198,11 @@ impl Connection {
         }
 
         loop {
-            let refresh_in = {
-                let sessions = self.api.sessions().lock().await;
-                let left = Duration::from_secs(
-                    u64::try_from(sessions.current().map_or(0, |s| s.expires_in())).unwrap_or(0),
-                );
-                // A minute before expiry, or halfway for a short-lived token.
-                left.saturating_sub(REFRESH_MARGIN).max(left / 2)
-            };
+            let refresh_in = refresh_delay(&self.api).await;
             let frame = tokio::select! {
                 frame = self.next_frame(&mut ws) => frame,
                 () = tokio::time::sleep(refresh_in) => {
-                    let token = {
-                        let mut sessions = self.api.sessions().lock().await;
-                        sessions.refresh().await?;
-                        sessions.access_token().await?
-                    };
-                    send(&mut ws, &ClientOp::Auth(Auth { token })).await;
+                    send_fresh_token(&self.api, &mut ws).await?;
                     continue;
                 }
             };
@@ -439,7 +403,65 @@ enum Frame {
     Closed(u16),
 }
 
-async fn send(ws: &mut Ws, op: &ClientOp) {
+/// The socket's URL for `device_id`, from `NANODE_URL`.
+fn ws_url(base: &url::Url, device_id: Uuid) -> anyhow::Result<String> {
+    let mut url = base.clone();
+    let scheme = match url.scheme() {
+        "https" => "wss",
+        "http" => "ws",
+        other => bail!("NANODE_URL has an unknown scheme {other:?}"),
+    };
+    url.set_scheme(scheme)
+        .map_err(|()| anyhow::anyhow!("cannot make a WebSocket URL from NANODE_URL"))?;
+    url.set_path("/v1/ws");
+    url.set_query(Some(&format!("device_id={device_id}")));
+    Ok(url.to_string())
+}
+
+/// Opens the client socket as `device_id` with the current access token.
+/// `None` when the connection could not be made (the caller backs off and
+/// tries again); an error only when there is no session.
+pub async fn connect(api: &Api, device_id: Uuid) -> anyhow::Result<Option<Ws>> {
+    let token = api.sessions().lock().await.access_token().await?;
+    let mut request = ws_url(api.base(), device_id)?.into_client_request()?;
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", token.expose())
+            .parse()
+            .context("the access token is not a valid header")?,
+    );
+    match tokio_tungstenite::connect_async(request).await {
+        Ok((ws, _)) => Ok(Some(ws)),
+        Err(e) => {
+            tracing::debug!(error = %e, "could not connect");
+            Ok(None)
+        }
+    }
+}
+
+/// How long until the socket's token should be replaced: a minute before
+/// it expires, or halfway for a short-lived one.
+pub async fn refresh_delay(api: &Api) -> Duration {
+    let sessions = api.sessions().lock().await;
+    let left =
+        Duration::from_secs(u64::try_from(sessions.current().map_or(0, |s| s.expires_in())).unwrap_or(0));
+    left.saturating_sub(REFRESH_MARGIN).max(left / 2)
+}
+
+/// Refreshes the session and gives the socket the new token (`auth`).
+pub async fn send_fresh_token(api: &Api, ws: &mut Ws) -> anyhow::Result<()> {
+    let token = {
+        let mut sessions = api.sessions().lock().await;
+        sessions.refresh().await?;
+        sessions.access_token().await?
+    };
+    send(ws, &ClientOp::Auth(Auth { token })).await;
+    Ok(())
+}
+
+/// Sends one op; a failed send shows up as the socket closing on the next
+/// read.
+pub async fn send(ws: &mut Ws, op: &ClientOp) {
     match serde_json::to_string(op) {
         Ok(text) => {
             // A failed send shows up as the socket closing on the next read.

@@ -61,8 +61,8 @@ happens when the same call is made again, for example after a lost response.
 | `POST /v1/threads/{id}/approvals/{approval_id}` | `decision` (`approved`, `denied`) | 204 | The same decision again: 204. A different decision, or any decision on an approval resolved otherwise: 409 `approval_already_resolved`. |
 | `GET /v1/threads/{id}/artifacts/{artifact_id}/url` | | `{url, expires_at}`; the URL is signed and good for five minutes. It answers with the artifact's media type and as an attachment (see Artifacts below) | Each call signs a new URL |
 | `GET /v1/threads/{id}/usage` | | `Usage` | Safe |
-| `GET /v1/threads/{id}/files` | query `path` | `{entries: [{name, kind, bytes?}]}` or `{path, bytes, text?, truncated}` (see Files below); needs an `active` thread | Safe |
-| `GET /v1/threads/{id}/diff` | | `{repos: [{path, base, diff, truncated}]}`, `base` being the base commit id; needs an `active` thread | Safe |
+| `GET /v1/threads/{id}/files` | query `path` (missing: the workspace itself) | `{entries: [{name, kind, bytes?}], truncated?}` or `{path, bytes, text?, truncated}` (see Files below); needs an `active` thread | Safe |
+| `GET /v1/threads/{id}/diff` | | `{repos: [{path, base, diff, truncated}]}`, `base` being the base commit id (git's empty-tree id for a repository with no commit); needs an `active` thread; may take up to 65 seconds | Safe |
 | `POST /v1/threads/{id}/desktop/live-view` | | `{url, kind, expires_at}`; needs an `active` thread | Each call signs a new URL, and counts against the limits below |
 | `POST /v1/threads/{id}/desktop/control` | `holder` (`user`, `agent`) | 204. `user` needs an open live view of this thread (409 `desktop_unavailable` otherwise) | Sets the holder; repeating has no further effect |
 
@@ -75,7 +75,10 @@ time of the call. Because `seq` has no gaps, a page that starts at `seq` 1 is
 the start of the history.
 
 **Files.** An entry's `kind` is `file`, `directory`, `symlink` or `other`;
-`bytes` is omitted for a directory. A directory listing is told from a file
+`bytes` is omitted for a directory. A listing holds at most 2,000 entries,
+sorted by name, and says `truncated: true` when the directory has more.
+What the agent's secrets would show in a file or a diff is replaced as in
+events (`[redacted:<NAME>]`). A directory listing is told from a file
 by having `entries`. `text` is absent for a file that is not text.
 
 **Live view.** `POST …/desktop/live-view` starts the desktop if it is not
@@ -197,13 +200,15 @@ monthly budget only.
 | `PATCH /v1/me/settings` | any of the settings below; `notify` may hold only some of its flags | `settings` | Sets values; repeating has no further effect |
 | `GET /v1/usage` | query `from?`, `to?` (RFC 3339 timestamps) | `{total: Usage, threads: [{thread_id, title, usage}]}` | Safe |
 | `GET /v1/models` | | `{models: [{id, name}]}`: the models a thread may use | Safe |
-| `PUT /v1/devices/{device_id}` | `apns_token` (hex), `environment` (`sandbox`, `production`; anything else is 400 `invalid_request`), `bundle_id` (one of the apps the service is configured to push to; any other is 400 `invalid_request`. When the service sends no pushes, any bundle id is stored) | 204. A `device_id` that is not a UUID is 400 `invalid_request`. Registers the device for push. An APNs token belongs to one device of one user at a time: registering it removes it from any other device row, of any user. A user has at most 10 devices with a token: registering an eleventh is 400 `invalid_request`, while registering a `device_id` the user already has is always allowed. | Upsert; repeating has no further effect |
+| `PUT /v1/devices/{device_id}` | `apns_token` (hex), `environment` (`sandbox`, `production`; anything else is 400 `invalid_request`), `bundle_id` (one of the apps the service is configured to push to; any other is 400 `invalid_request`. When the service sends no pushes, any bundle id of the right shape is stored: letters, digits, dots and dashes, at most 155 characters) | 204. A `device_id` that is not a UUID is 400 `invalid_request`. Registers the device for push. An APNs token belongs to one device of one user at a time: registering it removes it from any other device row, of any user. A user has at most 10 devices with a token: registering an eleventh is 400 `invalid_request`, while registering a `device_id` the user already has is always allowed. | Upsert; repeating has no further effect |
 | `DELETE /v1/devices/{device_id}` | | 204 | 204 whether or not the device exists |
 | `GET /v1/secrets` | | `{secrets: [{name, updated_at}]}`; values are never returned | Safe |
-| `PUT /v1/secrets/{name}` | `value` (at most 64 KiB) | 204. `name` matches `[A-Z_][A-Z0-9_]{0,63}`. | Upsert |
+| `PUT /v1/secrets/{name}` | `value` (1 byte to 64 KiB, no NUL byte) | 204. `name` matches `[A-Z_][A-Z0-9_]{0,63}` and is not reserved; else 400 `invalid_request`. Reserved are names the machine sets itself and names that would change how the agent's own programs run or where their traffic goes: `PATH`, `HOME`, `USER`, `SHELL`, `TERM`, `ENV`, `BASH_ENV`, `PROMPT_COMMAND`, `PS0`, `PS1`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `NODE_OPTIONS`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `GIT_SSH_COMMAND`, `GIT_PROXY_COMMAND`, `GIT_ASKPASS`, `GIT_TERMINAL_PROMPT`, and any name starting `NANODE_`, `PI_`, `LD_` or `GIT_CONFIG_`. A user has at most 100 secrets, and their values together hold at most 256 KiB (400 `invalid_request` past either): the values travel in a process's environment, which the machine bounds. | Upsert |
 | `DELETE /v1/secrets/{name}` | | 204 | 204 whether or not it exists |
-| `GET /v1/github/repos` | | `{installations: [{installation_id, account, repos: [{owner, name, default_branch}]}]}` | Safe |
-| `GET /v1/github/install-url` | | `{url}`: where the user installs Nanode's GitHub App or adds repositories to it | Safe |
+| `GET /v1/github/repos` | | `{github_login?, installations: [{installation_id, account, repos: [{owner, name, default_branch}]}]}`: the repositories the user has linked (see Linking GitHub below). `github_login` is absent when nothing is linked. | Safe |
+| `GET /v1/github/install-url` | | `{url, authorize_url, expires_at}`. `url` is where the user installs Nanode's GitHub App or adds repositories to it; `authorize_url` is where a user whose repositories already have the App lets Nanode read again which of them they can reach. Both are opened in a browser and both end at the linking page below. They are good for ten minutes. A user may ask 6 times a minute (429 `rate_limited`). 503 `unavailable` when the service has no GitHub App configured. | Each call makes new URLs |
+| `POST /v1/github/link` | `code`: the link code the linking page showed | 204: the user's GitHub account and repositories are now what the page listed. 400 `invalid_request` when the code is unknown, used, older than ten minutes, or was made for another user's `install-url` (nothing says which, and such a try does not use the code up). | A code works once |
+| `DELETE /v1/github/link` | | 204. Forgets the user's GitHub account and repositories. Threads keep their history; their next git or GitHub call is refused. | 204 whether or not anything was linked |
 
 Settings, with their defaults and the ranges `PATCH /v1/me/settings` accepts
 (anything else is 400 `setting_out_of_range`):
@@ -218,6 +223,69 @@ Settings, with their defaults and the ranges `PATCH /v1/me/settings` accepts
 | `monthly_budget_usd_micros` | 0 | 0 or more; 0 means no budget |
 | `default_model` | the server's default | an `id` from `GET /v1/models` (else 400 `unknown_model`) |
 | `notify` | all true | `{turn_done, needs_input, artifact}`, booleans |
+
+**Secrets.** A secret is a named value the user gives their agents, such
+as an API key. It is stored encrypted, is never returned by any route, and
+is put in the environment of the agent and of the thread's terminals, under
+its name, in every thread of the user. A thread that is running when a
+secret changes gets the new value in terminals opened from then on and in
+the agent when its machine next starts; what the agent prints is scrubbed
+of the new value at once. In events and in streamed text a secret's value
+of 8 characters or more is replaced by `[redacted:<NAME>]`; in a terminal
+it is not (the user is looking at their own shell). When the service has no
+encryption key configured the three routes answer 503 `unavailable`.
+
+**Linking GitHub.** Nanode works on a repository with the rights of its
+GitHub App's installation, which may cover more than the person may touch.
+So a user may use a repository only when all of these hold: the App is
+installed on it; the user has proved, by signing in to GitHub, which GitHub
+account is theirs; and that account can push to the repository. Linking
+establishes the first two and a first answer to the third:
+
+1. The client opens `url` or `authorize_url` from
+   `GET /v1/github/install-url` in a browser. Each carries a `state`: a
+   random value the control plane made for this user and remembers for
+   ten minutes. Both are pages on GitHub's own site (the control plane
+   builds them, and the address it exchanges `code` at, on the GitHub
+   web address it is configured with, `GITHUB_GIT_URL`).
+2. GitHub sends the browser to `GET /v1/github/callback` with `code` and
+   `state` (and `installation_id`, which is ignored: anyone can type one).
+   The control plane checks `state`, which works once; exchanges `code`
+   for a token of the GitHub user; reads who they are and, as them, every
+   installation of the App they can reach and the repositories in each
+   that they can push to; and drops the token. Nothing is linked yet.
+3. The callback answers a page that names the GitHub account and the
+   repositories and shows a **link code**, good for ten minutes. Nothing
+   in a browser can finish the link. When the service is configured with
+   the app's address (`NANODE_APP_LINK_URL`), the page has a link that
+   opens `<that address>?code=<link code>`; it always shows the code to
+   copy, for a client that cannot be opened that way.
+4. The client, signed in, sends the code to `POST /v1/github/link`. Only
+   then is the link written, and only when the caller is the user the
+   `state` of step 1 was made for: the user's GitHub account and
+   repositories are **replaced** by what was read in step 2.
+
+Step 4 exists because the link of step 1 can be sent to someone else, and
+GitHub does not ask again for an App a person has already authorised. A
+person tricked into opening another user's link reaches a page with a
+code that only that other user's client could use, and the other user
+never sees it; the person's own client, given the code, is refused. The
+page says not to give the code to anyone. A client shows the code's entry
+only as part of a linking it started itself.
+
+A user has one GitHub account linked at a time. The callback is for
+browsers: it takes no `Authorization` header, answers small HTML pages
+with no script, cannot be framed, and says nothing more than "not linked,
+start again from the app" when something is wrong.
+
+When a thread is created on a repository, and whenever its machine uses
+git or opens a pull request, the control plane also asks GitHub, with the
+installation's own token, whether the linked GitHub account can still push
+to that repository (the answer is kept for five minutes). Someone removed
+from an organization therefore loses its repositories in Nanode within
+five minutes, without linking again; someone given a new repository links
+again to see it. A repository that fails any of the checks is answered
+`repo_not_accessible`.
 
 `limits` holds the server's caps. For now it has one,
 `max_active_threads`: the largest a user may set. A reader ignores caps it
@@ -267,7 +335,9 @@ HTTP upgrade.
 
 `caught_up` is the snapshot taken at `seq`: the thread's state as of the
 last event sent. `open_items` has one entry per item that had started and
-not completed by then, per delta kind, with the text the control plane held
+not completed by then (an item streams one kind of text: `text` for an
+agent message, `reasoning`, or `tool_output` for a tool call; one that has
+streamed nothing yet has empty text at offset 0), with the text the control plane held
 for it (the last 256 KiB, for `tool_output` only the last 32 KiB, with
 `text_offset` counting what was cut). The client sets its held text for each to the snapshot and
 applies deltas from there ([events.md](events.md), guarantee 10).
@@ -322,9 +392,31 @@ run in. Opening a terminal wakes the thread like a message does. Each attach
 gets a new channel number; channel numbers start at 1 and are never reused on
 a socket. `term.attached` is sent before any output frame for its channel.
 
+A socket holds at most 8 attached channels and a thread at most 16 across
+all sockets; a thread has at most 8 user terminals. One more is refused
+with `terminal_limit`. `cols` is 2 to 500 and `rows` 1 to 200 (else
+`invalid_request`). `term.open` on a thread that is asleep is answered when
+the thread is active, or with `unavailable` after 90 seconds; on a thread
+that cannot run (`failed`, `deleting`, archived) it is refused at once
+with `thread_not_active`.
+
+`term.closed` ends a channel. With `exit_code` the terminal's shell has
+ended and the terminal is gone. Without it the attach ended and the
+terminal may still be there: the thread went to sleep, the connection to
+its machine was lost, or the client detached. The client attaches again
+with `term.open` and the `terminal_id`; scrollback is sent again from the
+start, so the client clears what it showed.
+
+A terminal lives in the thread's machine. It survives the thread going to
+sleep for a while (`warm`: its programs are frozen and carry on), and is
+gone, with its scrollback, once the thread is restored on a new machine.
+An attached terminal that is producing output, or being typed into, keeps
+the thread awake; an open terminal nobody is attached to does not.
+
 `auth` replaces the token the socket was opened with. The new token must be
 valid and for the same user; otherwise the server closes the socket with
-4401. A socket whose token expires without a fresh `auth` is closed with
+4401. A token is accepted up to 30 seconds past its expiry when a request
+arrives or a socket opens. A socket whose token expires without a fresh `auth` is closed, at the expiry itself, with
 4401.
 
 ### Server to client
@@ -360,15 +452,43 @@ bytes 1-2   channel, unsigned 16-bit big-endian, from term.attached
 bytes 3-    raw terminal bytes, possibly none
 ```
 
-Terminal bytes are forwarded as they arrive and are never batched with
-events. On attach the server first sends the terminal's recent scrollback
-(at most 256 KiB) as ordinary output frames.
+Terminal bytes are forwarded as they arrive, unchanged, and are never
+batched with events. They are written by whatever runs in the machine, so
+a client's terminal emulator must not let them act on the device: it
+answers no query whose answer says something about the device or the
+user (clipboard read by OSC 52, title and icon reports, colour reports:
+every answer would be typed into the agent's shell), does not write the
+clipboard without the user agreeing, and shows a hyperlink's target
+before opening it. Answers that only describe the terminal's own state
+(the cursor's position, the terminal's type and size) are fine, and
+full-screen programs wait for them.
+
+**Whose terminal it is.** Every terminal's shell runs as the agent's user
+in the agent's home, a user terminal like the agent's own. The agent can
+therefore see what is typed into any terminal and change how its shell
+behaves (it owns the shell's start-up files and history). A client says
+so where a terminal is opened, as it does for the desktop: nothing typed
+there is hidden from the agent. On attach the server first sends the terminal's recent scrollback
+(at most 256 KiB) as ordinary output frames. Terminal bytes are never
+stored outside the thread's machine.
+
+An input frame carries at most 64 KiB; a longer one closes the socket with
+1009, as does any frame over the socket's 1 MiB limit. A frame for a
+channel the socket does not hold is dropped. A client that sends input
+faster than the machine takes it is slowed down (the server stops reading
+the socket for a moment), not buffered without end.
+
+An output frame carries at most 64 KiB; a longer read arrives as several
+frames. The server holds at most 4 MiB of unsent terminal output for a
+socket; a client that falls further behind is closed with 4408.
 
 ### Closing
 
 | Code | Meaning | What the client does |
 |---|---|---|
 | 1000, 1001 | Normal | Reconnect when it next needs the socket |
+| 1009 | A frame too large (a terminal input frame over 64 KiB, or any frame over 1 MiB) | Fix the client; reconnect |
+| 1011 | The server could not set the connection up | Reconnect with backoff |
 | 1012 | Server restarting | Reconnect with backoff |
 | 4400 | Bad upgrade request (missing or malformed `device_id`) | Fix the request; do not retry unchanged |
 | 4401 | Token missing, invalid or expired | Refresh the session, then reconnect |
@@ -419,7 +539,7 @@ the op failed for that reason), `turn` for `turn.completed.error.code`, and
 | `invalid_request` | 400 | Malformed JSON, a missing or wrongly typed field, or `after_seq` with `before_seq` |
 | `setting_out_of_range` | 400 | A setting outside its range |
 | `unknown_model` | 400 | A model that `GET /v1/models` does not list |
-| `repo_not_accessible` | 400 | The repository is not in any of the user's GitHub App installations |
+| `repo_not_accessible` | 400 | The repository is not one the user has linked, or their GitHub account can no longer push to it (Linking GitHub) |
 | `unauthorized` | 401 | Token missing, invalid or expired |
 | `thread_not_found` | 404 | No such thread, or another user's |
 | `approval_not_found` | 404 | No such approval in this thread |
@@ -429,14 +549,15 @@ the op failed for that reason), `turn` for `turn.completed.error.code`, and
 | `not_found` | 404 | No such route |
 | `thread_id_taken` | 409 | `POST /v1/threads` with an `id` another user holds |
 | `approval_already_resolved` | 409 | A decision on an approval that already has a different one |
-| `thread_not_active` | 409 | Files, diff or live view asked of a thread that is not `active` |
+| `thread_not_active` | 409 | Files, diff, live view or desktop control asked of a thread that is not `active`; a terminal asked of a thread that cannot run |
 | `thread_deleting` | 409 | Any change to a thread that is `deleting` |
+| `terminal_limit` | 409 | One more terminal or attach than a socket, a thread or a machine may have |
 | `desktop_unavailable` | 409 | The thread's sandbox cannot show a desktop, the desktop stopped while its live view was being made, or control was asked for the user while the thread has no open live view |
 | `payload_too_large` | 413 | A message `text` over 128 KiB, or a secret value over 64 KiB |
 | `rate_limited` | 429; turn | Too many requests from this user; as a turn error, the model provider's rate limit after retries |
 | `internal` | 500 | A fault in the control plane |
 | `github_error` | 502 | GitHub did not answer as expected |
-| `unavailable` | 503 | The control plane cannot serve this now; retry with backoff |
+| `unavailable` | 503; notice | The control plane cannot serve this now; retry with backoff. As a notice: the thread could not be started or resumed now and will be tried again (`message` says what failed) |
 | `daemon_lost` | turn | The sandbox's daemon was gone for 120 seconds, or did not close a turn after an abort |
 | `daemon_restarted` | turn | The daemon restarted with the turn open |
 | `harness_crashed` | turn | The harness process died during the turn |
@@ -457,6 +578,7 @@ the op failed for that reason), `turn` for `turn.completed.error.code`, and
 | `restored_older_capsule` | notice | The thread was restored from a capsule older than its latest work |
 | `capsule_incomplete` | notice | The thread's latest capsule could not carry everything (the paths are named in `message`); its machine is kept until a complete capsule is saved |
 | `capsule_failing` | notice | The thread's work could not be saved; its machine is kept and saving is tried again, less and less often |
+| `ci_trigger_limit` | notice | CI failed a fourth time on a branch the thread pushed, after three failures the agent was woken for with no message from the user between them. The agent is not woken again for that branch until the user sends a message (a passing run does not start the count again). The notice comes once |
 | `provider_busy` | notice | No machine is free for the thread now: the sandbox provider has none, or the service runs as many as it allows (`message` says which). The thread waits (`waiting_for_slot`) and is started as soon as one is |
 | `agent_runs_as_root` | notice | The agent's processes run as root; only the local development provider allows this |
 

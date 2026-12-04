@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use clap::{Parser, Subcommand};
-use nanode_proto::client::{CreateThread, EventsQuery, NewMessage};
+use nanode_proto::client::{CreateThread, EventsQuery, FileKind, FilesResult, NewMessage};
 use nanode_proto::common::{ApprovalDecision, ControlHolder, MessageMode, RepoProvider, RepoRef, TurnStatus};
 use nanode_proto::events::{Delta, Event, EventData};
 use serde_json::{Value, json};
@@ -22,6 +22,7 @@ use crate::config::Settings;
 use crate::log::{DeltaOutcome, ThreadLog};
 use crate::output::{self, Printer, json_line, line};
 use crate::session::Sessions;
+use crate::term::TermOptions;
 
 /// Exit status of `run` when the turn failed.
 pub const EXIT_FAILED: u8 = 2;
@@ -182,6 +183,91 @@ pub enum Command {
         /// Its new value.
         value: Option<String>,
     },
+    /// A terminal in the thread's machine, shared with the agent's
+    /// (`--terminal agent`). Interactive when standard input is a
+    /// terminal: Ctrl-] leaves it running. Opening one wakes the thread.
+    Term {
+        /// The thread.
+        thread: Uuid,
+        /// Attach to this terminal (`agent`, `u1`, …) instead of opening a
+        /// new one.
+        #[arg(long)]
+        terminal: Option<String>,
+        /// Type this line and Enter, print the output until none has come
+        /// for `--quiet-ms`, then detach and exit.
+        #[arg(long)]
+        exec: Option<String>,
+        /// How long without output ends `--exec`, in milliseconds.
+        #[arg(long, default_value_t = 1000, requires = "exec")]
+        quiet_ms: u64,
+    },
+    /// The secrets given to the agents of every thread: `secrets` lists
+    /// their names, `secrets set NAME` reads the value from standard input
+    /// (one final newline is dropped), `secrets delete NAME`.
+    Secrets {
+        /// `list`, `set` or `delete`.
+        #[command(subcommand)]
+        action: Option<SecretsAction>,
+    },
+    /// The linked GitHub account: `github link` prints the two linking
+    /// URLs, `github repos` lists what is linked, `github unlink` forgets
+    /// it.
+    Github {
+        /// `link`, `repos` or `unlink`.
+        #[command(subcommand)]
+        action: GithubAction,
+    },
+    /// List a directory of the thread's workspace, or print a file. The
+    /// thread must be active.
+    Files {
+        /// The thread.
+        thread: Uuid,
+        /// The path in the workspace (default: the workspace itself).
+        path: Option<String>,
+    },
+    /// The thread's changes against each repository's base. The thread
+    /// must be active.
+    Diff {
+        /// The thread.
+        thread: Uuid,
+    },
+}
+
+/// What `nanode secrets` does.
+#[derive(Debug, Subcommand)]
+pub enum SecretsAction {
+    /// The secrets' names and when each was set.
+    List,
+    /// Set a secret; its value is read from standard input.
+    Set {
+        /// The name: capital letters, digits and `_`, not starting with a
+        /// digit.
+        name: String,
+    },
+    /// Delete a secret.
+    Delete {
+        /// The name.
+        name: String,
+    },
+}
+
+/// What `nanode github` does.
+#[derive(Debug, Subcommand)]
+pub enum GithubAction {
+    /// Link a GitHub account: prints two URLs to open in a browser, then
+    /// reads the link code the page shows at the end (a prompt on a
+    /// terminal, else a line of standard input) and finishes the link. The
+    /// code must come from a linking this same account started.
+    Link {
+        /// Finish a linking already started with the code its page showed,
+        /// without asking for new URLs. (A code may start with `-`.)
+        #[arg(long, allow_hyphen_values = true)]
+        code: Option<String>,
+    },
+    /// The linked GitHub account and repositories.
+    Repos,
+    /// Forget the linked GitHub account and repositories.
+    Unlink,
 }
 
 /// What `new` and `run` take.
@@ -423,7 +509,265 @@ async fn dispatch(args: Args) -> anyhow::Result<ExitCode> {
             });
             Ok(ExitCode::SUCCESS)
         }
+        Command::Term {
+            thread,
+            terminal,
+            exec,
+            quiet_ms,
+        } => {
+            let options = TermOptions {
+                thread,
+                terminal,
+                exec,
+                quiet: Duration::from_millis(quiet_ms),
+                json: ctx.json,
+            };
+            crate::term::run(ctx.api.clone(), options).await
+        }
+        Command::Secrets { action } => secrets_command(&ctx, action.unwrap_or(SecretsAction::List)).await,
+        Command::Github { action } => github_command(&ctx, action).await,
+        Command::Files { thread, path } => files(&ctx, thread, path.as_deref()).await,
+        Command::Diff { thread } => diff(&ctx, thread).await,
     }
+}
+
+async fn secrets_command(ctx: &Ctx, action: SecretsAction) -> anyhow::Result<ExitCode> {
+    match action {
+        SecretsAction::List => {
+            let list = ctx.api.secrets().await?;
+            if ctx.json {
+                json_line(&serde_json::to_value(&list)?);
+            } else if list.secrets.is_empty() {
+                line("No secrets.");
+            } else {
+                for s in &list.secrets {
+                    line(&format!("{:<24} set {}", s.name, s.updated_at.to_rfc3339()));
+                }
+            }
+        }
+        SecretsAction::Set { name } => {
+            check_secret_name(&name)?;
+            let value = read_secret_value(&name)?;
+            ctx.api.put_secret(&name, value).await?;
+            ctx.print(&json!({ "name": name, "saved": true }), |v| {
+                format!("Saved {}.", v["name"].as_str().unwrap_or(""))
+            });
+        }
+        SecretsAction::Delete { name } => {
+            check_secret_name(&name)?;
+            ctx.api.delete_secret(&name).await?;
+            ctx.print(&json!({ "name": name, "deleted": true }), |v| {
+                format!("Deleted {}.", v["name"].as_str().unwrap_or(""))
+            });
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The server checks names too; checking here keeps a name that is not one
+/// out of the request's path.
+fn check_secret_name(name: &str) -> anyhow::Result<()> {
+    if !nanode_proto::client::is_valid_secret_name(name) {
+        bail!("{name:?} is not a secret name: capital letters, digits and _, not starting with a digit");
+    }
+    Ok(())
+}
+
+/// A secret's value from standard input: typed without echo when it is a
+/// terminal, else read to its end. One final newline is dropped, so
+/// `echo value | nanode secrets set NAME` sets `value`.
+fn read_secret_value(name: &str) -> anyhow::Result<nanode_proto::Secret> {
+    let value = if std::io::stdin().is_terminal() {
+        prompt_hidden(&format!("Value of {name}: "))?
+    } else {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+            .context("reading the value from standard input (it must be UTF-8)")?;
+        let trimmed = text
+            .strip_suffix("\r\n")
+            .or_else(|| text.strip_suffix('\n'))
+            .unwrap_or(&text)
+            .len();
+        text.truncate(trimmed);
+        text
+    };
+    if value.is_empty() {
+        bail!("no value given");
+    }
+    Ok(nanode_proto::Secret::new(value))
+}
+
+/// Reads the link code: a prompt on a terminal, else the first line of
+/// standard input.
+fn read_link_code() -> anyhow::Result<nanode_proto::Secret> {
+    let mut text = String::new();
+    if std::io::stdin().is_terminal() {
+        eprint!("Paste the link code shown on the page: ");
+        let _ = std::io::stderr().flush();
+    }
+    std::io::stdin()
+        .lock()
+        .read_line(&mut text)
+        .context("reading the link code from standard input")?;
+    if text.trim().is_empty() {
+        bail!(
+            "no link code given, so nothing is linked. Open a URL above, then run \
+             `nanode github link --code <code>` with the code the last page shows (ten minutes)"
+        );
+    }
+    link_code(&text)
+}
+
+/// The link code in what the person gave: the code itself, or the page's
+/// "open the app" address that carries it as `code`. Surrounding blanks
+/// are dropped; anything that cannot be a code is refused here.
+fn link_code(given: &str) -> anyhow::Result<nanode_proto::Secret> {
+    let given = given.trim();
+    let code = match url::Url::parse(given) {
+        Ok(url) => url
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.into_owned())
+            .context("that address carries no link code")?,
+        Err(_) => given.to_owned(),
+    };
+    if code.is_empty()
+        || !code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        bail!("that is not a link code: it is letters, digits, - and _ only, as the page shows it");
+    }
+    Ok(nanode_proto::Secret::new(code))
+}
+
+async fn github_command(ctx: &Ctx, action: GithubAction) -> anyhow::Result<ExitCode> {
+    match action {
+        GithubAction::Link { code } => {
+            let code = match code {
+                Some(code) => link_code(&code)?,
+                None => {
+                    let urls = ctx.api.github_install_url().await?;
+                    if ctx.json {
+                        json_line(&serde_json::to_value(&urls)?);
+                    } else {
+                        line(&format!(
+                            "Open one of these in a browser before {} (each works once):\n\n\
+                             To install Nanode's GitHub App, or add repositories to it:\n  {}\n\n\
+                             If your repositories already have the App, to let Nanode see which you can reach:\n  {}\n\n\
+                             The last page shows a link code.",
+                            urls.expires_at.to_rfc3339(),
+                            urls.url.expose(),
+                            urls.authorize_url.expose()
+                        ));
+                    }
+                    read_link_code()?
+                }
+            };
+            match ctx.api.github_link(code).await {
+                Ok(()) => {}
+                Err(e) if e.code() == Some("invalid_request") => bail!(
+                    "the link code did not work: it is used, older than ten minutes, mistyped, or from a \
+                     linking another account started. Run `nanode github link` again"
+                ),
+                Err(e) => return Err(e.into()),
+            }
+            ctx.print(&json!({ "linked": true }), |_| {
+                "Linked. `nanode github repos` lists the repositories.".to_owned()
+            });
+        }
+        GithubAction::Repos => {
+            let repos = ctx.api.github_repos().await?;
+            if ctx.json {
+                json_line(&serde_json::to_value(&repos)?);
+            } else {
+                match &repos.github_login {
+                    None => line("No GitHub account is linked: run `nanode github link`."),
+                    Some(login) => {
+                        line(&format!("GitHub account: {login}"));
+                        let mut any = false;
+                        for installation in &repos.installations {
+                            for r in &installation.repos {
+                                any = true;
+                                line(&format!("  {}/{} ({})", r.owner, r.name, r.default_branch));
+                            }
+                        }
+                        if !any {
+                            line("  No repository is linked.");
+                        }
+                    }
+                }
+            }
+        }
+        GithubAction::Unlink => {
+            ctx.api.github_unlink().await?;
+            ctx.print(&json!({ "unlinked": true }), |_| {
+                "The GitHub account and its repositories are forgotten.".to_owned()
+            });
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn files(ctx: &Ctx, thread: Uuid, path: Option<&str>) -> anyhow::Result<ExitCode> {
+    let result = ctx.api.files(thread, path).await?;
+    if ctx.json {
+        json_line(&serde_json::to_value(&result)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    match result {
+        FilesResult::Directory(listing) => {
+            for entry in &listing.entries {
+                let size = entry.bytes.map(|b| b.to_string()).unwrap_or_default();
+                let slash = if entry.kind == FileKind::Directory {
+                    "/"
+                } else {
+                    ""
+                };
+                line(&format!(
+                    "{:<9} {size:>10}  {}{slash}",
+                    entry.kind.as_str(),
+                    entry.name
+                ));
+            }
+            if listing.truncated {
+                eprintln!("(more entries than were listed)");
+            }
+        }
+        FilesResult::File(file) => match &file.text {
+            Some(text) => {
+                let mut out = std::io::stdout().lock();
+                out.write_all(text.as_bytes())?;
+                out.flush()?;
+                if file.truncated {
+                    eprintln!("\n(cut: the file has {} bytes)", file.bytes);
+                }
+            }
+            None => line(&format!("{}: not text, {} bytes", file.path, file.bytes)),
+        },
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn diff(ctx: &Ctx, thread: Uuid) -> anyhow::Result<ExitCode> {
+    let result = ctx.api.diff(thread).await?;
+    if ctx.json {
+        json_line(&serde_json::to_value(&result)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if result.repos.is_empty() {
+        line("No repository in the workspace.");
+    }
+    for repo in &result.repos {
+        line(&format!("== {} (against {})", repo.path, repo.base));
+        let mut out = std::io::stdout().lock();
+        out.write_all(repo.diff.as_bytes())?;
+        out.flush()?;
+        if repo.truncated {
+            eprintln!("(the diff of {} was cut)", repo.path);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn parse_holder(raw: &str) -> Result<ControlHolder, String> {
@@ -526,9 +870,19 @@ fn extension_for(mime: &str) -> &'static str {
 }
 
 fn prompt_password() -> anyhow::Result<String> {
+    let password = prompt_hidden("Password: ")?;
+    if password.is_empty() {
+        bail!("no password given");
+    }
+    Ok(password)
+}
+
+/// Asks on standard error and reads one line, without echo when standard
+/// input is a terminal.
+fn prompt_hidden(prompt: &str) -> anyhow::Result<String> {
     let stdin = std::io::stdin();
     let tty = stdin.is_terminal();
-    eprint!("Password: ");
+    eprint!("{prompt}");
     let _ = std::io::stderr().flush();
     // Turn echo off while the password is typed.
     let stty = |arg: &str| {
@@ -540,18 +894,14 @@ fn prompt_password() -> anyhow::Result<String> {
     if tty {
         let _ = stty("-echo");
     }
-    let mut password = String::new();
-    let read = stdin.lock().read_line(&mut password);
+    let mut answer = String::new();
+    let read = stdin.lock().read_line(&mut answer);
     if tty {
         let _ = stty("echo");
         eprintln!();
     }
-    read.context("reading the password")?;
-    let password = password.trim_end_matches(['\r', '\n']).to_owned();
-    if password.is_empty() {
-        bail!("no password given");
-    }
-    Ok(password)
+    read.context("reading standard input")?;
+    Ok(answer.trim_end_matches(['\r', '\n']).to_owned())
 }
 
 async fn whoami(ctx: &Ctx) -> anyhow::Result<ExitCode> {
@@ -799,5 +1149,45 @@ mod tests {
         assert!(
             Args::try_parse_from(["nanode", "usage", "--thread", thread, "--from", "2026-12-01"]).is_err()
         );
+    }
+
+    #[test]
+    fn github_link_takes_a_code_or_asks_for_one() {
+        let args = Args::try_parse_from(["nanode", "github", "link", "--code", "abc"]).expect("parses");
+        assert!(matches!(
+            args.command,
+            Command::Github {
+                action: GithubAction::Link { code: Some(c) }
+            } if c == "abc"
+        ));
+        // Base64url: a code may start with `-`.
+        let args = Args::try_parse_from(["nanode", "github", "link", "--code", "-sAbc_d"]).expect("parses");
+        assert!(matches!(
+            args.command,
+            Command::Github {
+                action: GithubAction::Link { code: Some(c) }
+            } if c == "-sAbc_d"
+        ));
+        let args = Args::try_parse_from(["nanode", "github", "link"]).expect("parses");
+        assert!(matches!(
+            args.command,
+            Command::Github {
+                action: GithubAction::Link { code: None }
+            }
+        ));
+    }
+
+    #[test]
+    fn a_link_code_is_read_from_the_code_or_the_app_address() {
+        let code = "Zm9vYmFyLWJhel9xdXV4LTAxMjM0NTY3ODkwMTIzNDU";
+        assert_eq!(link_code(&format!("  {code}\n")).unwrap().expose(), code);
+        assert_eq!(
+            link_code(&format!("nanode://link?code={code}")).unwrap().expose(),
+            code
+        );
+        assert!(link_code("").is_err());
+        assert!(link_code("two words").is_err());
+        assert!(link_code("<code id=\"link-code\">").is_err());
+        assert!(link_code("https://example.test/no-code").is_err());
     }
 }

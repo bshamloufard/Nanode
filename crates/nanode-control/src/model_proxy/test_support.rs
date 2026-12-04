@@ -9,7 +9,9 @@ use async_trait::async_trait;
 use axum::Router;
 use uuid::Uuid;
 
-use crate::seams::{GateError, ModelCall, ProxyBackend, RefUpdate, RepoName, ThreadGrant};
+use crate::seams::{
+    GateError, ModelCall, ProxyBackend, PushedBranch, RefUpdate, RepoAccess, RepoName, ThreadGrant,
+};
 use crate::tokens::Claims;
 
 /// One thread, held in memory.
@@ -19,8 +21,13 @@ pub(crate) struct MemBackend {
     pub running: AtomicBool,
     pub over_budget: AtomicBool,
     pub calls: Mutex<Vec<ModelCall>>,
-    /// Installations linked to the thread's user.
+    /// The installation the thread's repository is linked through, first;
+    /// empty when the user may not use it.
     pub linked: Mutex<Vec<u64>>,
+    /// The access check answers that GitHub failed.
+    pub access_fails: AtomicBool,
+    /// Pushes GitHub accepted: thread, repository, branches.
+    pub pushed: Mutex<Vec<(Uuid, String, Vec<PushedBranch>)>>,
     /// Approved, unused `push_default_branch` approvals.
     pub approvals: Mutex<Vec<MemApproval>>,
 }
@@ -51,6 +58,8 @@ impl MemBackend {
             over_budget: AtomicBool::new(false),
             calls: Mutex::new(Vec::new()),
             linked: Mutex::new(vec![41]),
+            access_fails: AtomicBool::new(false),
+            pushed: Mutex::new(Vec::new()),
             approvals: Mutex::new(Vec::new()),
         }
     }
@@ -87,8 +96,36 @@ impl ProxyBackend for MemBackend {
         Ok(())
     }
 
-    async fn installation_linked(&self, user_id: Uuid, installation_id: u64) -> Result<bool, GateError> {
-        Ok(user_id == self.grant.user_id && self.linked.lock().unwrap().contains(&installation_id))
+    async fn repo_access(&self, user_id: Uuid, repo: &RepoName) -> Result<RepoAccess, GateError> {
+        if self.access_fails.load(Ordering::SeqCst) {
+            return Ok(RepoAccess::GitHubFailed);
+        }
+        let attached = self
+            .grant
+            .repo
+            .as_ref()
+            .is_some_and(|r| r.same_as(&repo.owner, &repo.name));
+        let first = self.linked.lock().unwrap().first().copied();
+        Ok(match first {
+            Some(installation_id) if user_id == self.grant.user_id && attached => {
+                RepoAccess::Allowed { installation_id }
+            }
+            _ => RepoAccess::Refused,
+        })
+    }
+
+    async fn pushed(
+        &self,
+        thread_id: Uuid,
+        repo: &RepoName,
+        branches: &[PushedBranch],
+        _answered_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), GateError> {
+        self.pushed
+            .lock()
+            .unwrap()
+            .push((thread_id, repo.full_name(), branches.to_vec()));
+        Ok(())
     }
 
     async fn push_approved(&self, thread_id: Uuid, update: &RefUpdate<'_>) -> Result<bool, GateError> {

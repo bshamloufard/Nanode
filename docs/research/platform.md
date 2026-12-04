@@ -691,6 +691,7 @@ Phase 1 built the Anthropic, Supabase Auth and GitHub fakes in `crates/nanode-fa
 | `GITHUB_APP_SLUG` | | for the install URL `https://github.com/apps/<slug>/installations/new` |
 | `GITHUB_APP_PRIVATE_KEY` | S | RS256 PEM |
 | `GITHUB_WEBHOOK_SECRET` | S | HMAC key for `X-Hub-Signature-256` |
+| `GITHUB_APP_CLIENT_SECRET` | S | exchanges the linking page's `code` for a user token (decision 0019); the App's callback URL is `<PUBLIC_BASE_URL>/v1/github/callback` |
 | `ANTHROPIC_BASE_URL` | | `https://api.anthropic.com` |
 | `ANTHROPIC_API_KEY` | S | real key; held only by the control plane |
 | `ANTHROPIC_VERSION_DEFAULT` | | `2023-06-01`; used when the VM sends none |

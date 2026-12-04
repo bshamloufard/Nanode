@@ -73,6 +73,9 @@ pub enum Op {
     /// Answers `{"name": ...}`: the session file in `dir` whose header
     /// names `id`, or `null`.
     FindSession { dir: PathBuf, id: String },
+    /// `fs.read` (`workspace.rs`): answers a listing or a file's contents,
+    /// or `{"not_found": true}`.
+    ReadWorkspace(crate::workspace::ReadRequest),
 }
 
 /// What a child gets on its standard input after the op.
@@ -394,6 +397,7 @@ pub fn perform(op: &Op, input: &mut impl Read, out: &mut impl Write) -> io::Resu
             answer(out, &json!({ "repos": repos }))
         }
         Op::FindSession { dir, id } => answer(out, &json!({ "name": find_session(dir, id) })),
+        Op::ReadWorkspace(request) => answer(out, &crate::workspace::read(request)),
     }
 }
 

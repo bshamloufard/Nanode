@@ -1,7 +1,7 @@
 //! The client socket, `GET /v1/ws?device_id=` (client-protocol.md,
 //! WebSocket): the thread list, subscriptions with the gap-free opening
-//! sequence, and the ops a client sends. Terminals are a later phase; their
-//! ops answer `error`.
+//! sequence, the ops a client sends, and terminal input frames (relayed by
+//! [`crate::terminals`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -15,18 +15,22 @@ use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use nanode_proto::client::{
     Ack, AuthOk, ClientOp, ErrorMsg, EventMsg, MAX_REPLAY_EVENTS, PresenceState, Ready, Resync, ServerMsg,
-    Subscribe, close,
+    Subscribe, TermFrame, close,
 };
 use nanode_proto::common::{MessageMode, ThreadState};
+use nanode_proto::frame::FrameKind;
 use nanode_proto::{ErrorCode, PROTOCOL_VERSION, Secret};
 use uuid::Uuid;
 
 use crate::core::Core;
 use crate::error::ApiError;
-use crate::hub::ClientSink;
+use crate::hub::{ClientQueue, ClientSink, Outbound};
 
 /// Sockets one user may hold open at once.
 pub const MAX_SOCKETS_PER_USER: usize = 20;
+
+/// The close code for a terminal input frame over 64 KiB.
+pub const MESSAGE_TOO_BIG: u16 = 1009;
 
 /// `GET /v1/ws`. The upgrade always completes; refusals are close codes.
 pub async fn upgrade(
@@ -87,6 +91,7 @@ async fn run(core: Core, socket: WebSocket, token: Option<Secret>, device: Optio
     if let Some(old) = core.hub.register_socket(device_id, &sink) {
         old.close(close::REPLACED);
     }
+    core.terminals.socket_opened(&sink);
     let (ws_tx, ws_rx) = socket.split();
     let last_pong = Arc::new(Mutex::new(Instant::now()));
     let writer = tokio::spawn(write_loop(
@@ -106,6 +111,7 @@ async fn run(core: Core, socket: WebSocket, token: Option<Secret>, device: Optio
     if closer.code().is_none() {
         closer.close(close::NORMAL);
     }
+    core.terminals.socket_closed(sink.id);
     core.hub.unregister_socket(device_id, &sink);
     let _ = writer.await;
 }
@@ -113,7 +119,7 @@ async fn run(core: Core, socket: WebSocket, token: Option<Secret>, device: Optio
 /// Sends queued frames and pings; on close, sends the close frame.
 async fn write_loop(
     mut ws: futures_util::stream::SplitSink<WebSocket, Message>,
-    mut rx: tokio::sync::mpsc::Receiver<Arc<str>>,
+    mut rx: ClientQueue,
     closer: Arc<crate::hub::Closer>,
     last_pong: Arc<Mutex<Instant>>,
     ping_every: Duration,
@@ -123,9 +129,13 @@ async fn write_loop(
         tokio::select! {
             biased;
             () = closer.closed() => break,
-            text = rx.recv() => {
-                let Some(text) = text else { break };
-                if ws.send(Message::Text(Utf8Bytes::from(&*text))).await.is_err() {
+            frame = rx.recv() => {
+                let message = match frame {
+                    Some(Outbound::Text(text)) => Message::Text(Utf8Bytes::from(&*text)),
+                    Some(Outbound::Binary(bytes)) => Message::Binary(bytes),
+                    None => break,
+                };
+                if ws.send(message).await.is_err() {
                     closer.close(close::GOING_AWAY);
                     return;
                 }
@@ -148,6 +158,7 @@ async fn write_loop(
         close::UNAUTHORIZED => "unauthorized",
         close::TOO_SLOW => "too slow",
         close::REPLACED => "replaced",
+        MESSAGE_TOO_BIG => "frame too large",
         close::SERVER_RESTART => "server restarting",
         _ => "",
     };
@@ -194,7 +205,16 @@ impl Conn {
                     return;
                 }
                 frame = ws.next() => {
-                    let Some(Ok(frame)) = frame else { return };
+                    let frame = match frame {
+                        Some(Ok(frame)) => frame,
+                        // Over the socket's 1 MiB cap, so over 64 KiB too.
+                        // The library says so only in its error's text.
+                        Some(Err(e)) if e.to_string().contains("Message too long") => {
+                            closer.close(MESSAGE_TOO_BIG);
+                            return;
+                        }
+                        _ => return,
+                    };
                     match frame {
                         Message::Text(text) => {
                             if let Err(code) = self.on_text(text.as_str()).await {
@@ -205,9 +225,13 @@ impl Conn {
                         Message::Pong(_) => {
                             *last_pong.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
                         }
-                        Message::Binary(_) | Message::Ping(_) => {
-                            // Seat (phase 2): terminal input frames.
+                        Message::Binary(frame) => {
+                            if let Err(code) = self.on_binary(frame, closer).await {
+                                closer.close(code);
+                                return;
+                            }
                         }
+                        Message::Ping(_) => {}
                         Message::Close(_) => return,
                     }
                 }
@@ -271,14 +295,16 @@ impl Conn {
                 }
             }
             ClientOp::TermOpen(t) => {
-                // Seat (phase 2): terminals.
-                let e = ApiError::invalid("Terminals are not available yet.");
-                self.sink.send(&error_msg(&e, Some(t.req_id)));
+                // Beside the read loop: it may wait for the thread to wake.
+                tokio::spawn(crate::terminals::open(core, self.sink.clone(), self.user_id, t));
             }
-            ClientOp::TermResize(_) | ClientOp::TermDetach(_) => {
-                let e = ApiError::invalid("Terminals are not available yet.");
-                self.sink.send(&error_msg(&e, None));
-            }
+            ClientOp::TermResize(r) => match crate::terminals::check_size(r.cols, r.rows) {
+                Ok(()) => {
+                    core.terminals.resize(self.sink.id, r.channel, r.cols, r.rows);
+                }
+                Err(e) => self.sink.send(&error_msg(&e, None)),
+            },
+            ClientOp::TermDetach(d) => core.terminals.detach(self.sink.id, d.channel),
             ClientOp::Auth(a) => match core.verifier.verify(a.token.expose()).await {
                 Ok(user) if user.user_id == self.user_id => {
                     self.expires_at = user.expires_at;
@@ -293,6 +319,47 @@ impl Conn {
             ClientOp::Unknown { tag, .. } => {
                 tracing::debug!(%tag, "unknown client op ignored");
             }
+        }
+        Ok(())
+    }
+
+    /// A terminal input frame: relayed to the daemon with the header
+    /// rewritten, its bytes unread. Waiting for room in the connection's
+    /// queue stops this socket being read. `Err` closes the socket with
+    /// that code (1009 for a frame over 64 KiB).
+    async fn on_binary(&mut self, frame: bytes::Bytes, closer: &crate::hub::Closer) -> Result<(), u16> {
+        let relay = &self.core.terminals;
+        let Some((kind, channel)) = crate::terminals::client_header(&frame) else {
+            relay.count_dropped();
+            return Ok(());
+        };
+        let data = &frame[TermFrame::HEADER_LEN..];
+        if data.len() > crate::terminals::MAX_INPUT_BYTES {
+            return Err(MESSAGE_TOO_BIG);
+        }
+        if kind != FrameKind::Input as u8 {
+            relay.count_dropped();
+            return Ok(());
+        }
+        let Some(target) = relay.input_target(self.sink.id, channel) else {
+            relay.count_dropped();
+            return Ok(());
+        };
+        if let Some(user_id) = target.touch {
+            let (core, thread_id) = (self.core.clone(), target.thread_id);
+            tokio::spawn(async move {
+                if let Err(e) = core.store.touch_used(user_id, thread_id).await {
+                    tracing::debug!(%thread_id, error = %e, "recording terminal use failed");
+                }
+            });
+        }
+        let out = crate::terminals::daemon_input_frame(target.number, data);
+        tokio::select! {
+            // A connection that ended has ended the attach: the frame goes
+            // nowhere, as the contract allows.
+            _ = target.queue.send(out) => {}
+            () = closer.closed() => {}
+            () = self.core.shutdown.cancelled() => {}
         }
         Ok(())
     }

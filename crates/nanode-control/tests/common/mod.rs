@@ -26,10 +26,11 @@ use nanode_control::capsule::{
 use nanode_control::config::Config;
 use nanode_control::objects::memory::MemoryStore;
 use nanode_control::seams::{
-    GitHubApi, GitHubError, InstallationToken, NewPullRequest, PullRequest, RepoName,
+    Collaborator, GitHubApi, GitHubError, InstallationToken, Job, NewPullRequest, PullRequest, RepoMeta,
+    RepoName,
 };
 use nanode_control::store::Store;
-use nanode_control::store::{Committed, StoreError};
+use nanode_control::store::{Committed, FoundInstallation, FoundLink, FoundRepo, StoreError};
 use nanode_control::{Core, Deps, ProviderHandle, Tunables};
 use nanode_proto::Secret;
 use nanode_proto::capsule::Manifest;
@@ -809,16 +810,44 @@ impl Capsules for ScriptedCapsules {
 /// about.
 pub const DEFAULT_INSTALLATION: u64 = 1;
 
+/// The repository every test thread uses by default, on
+/// [`DEFAULT_INSTALLATION`].
+pub const DEFAULT_REPO: &str = "acme/web";
+
+/// A stable GitHub id for a name (a login or `owner/name`).
+pub fn github_id(name: &str) -> i64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.to_ascii_lowercase().bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    i64::try_from(h >> 12).unwrap_or(1).max(1)
+}
+
+/// The GitHub login [`TestApp::link`] gives a user.
+pub fn login_of(user: Uuid) -> String {
+    format!("gh-{}", &user.simple().to_string()[..12])
+}
+
 /// GitHub in memory: the App is installed on every repository (under
 /// [`DEFAULT_INSTALLATION`] unless [`MemGitHub::install`] says otherwise),
 /// `main` is the default branch, and every `open_pull_request` opens one.
-/// Whether an installation is linked to a user is the database's business:
-/// a repository here is "installed but not linked" until a test links it.
+/// Every login may push to every repository and is the GitHub user
+/// [`github_id`] names, unless a test says otherwise. Whether a repository
+/// is linked to a user is the database's business: a repository here is
+/// "installed but not linked" until a test links it.
 #[derive(Default)]
 pub struct MemGitHub {
     pub opened: Mutex<Vec<(RepoName, NewPullRequest)>>,
     /// Installation per lower-case `owner/name`; `None` for "not installed".
     pub installs: Mutex<HashMap<String, Option<u64>>>,
+    /// `(lower-case owner/name, login)` whose permission is only `read`.
+    pub read_only: Mutex<Vec<(String, String)>>,
+    /// Logins now held by another GitHub user.
+    pub taken_over: Mutex<Vec<String>>,
+    /// Permission checks fail as GitHub being down.
+    pub permission_fails: std::sync::atomic::AtomicBool,
+    /// Permission checks asked.
+    pub permission_calls: AtomicU64,
     calls: AtomicU64,
 }
 
@@ -834,6 +863,23 @@ impl MemGitHub {
             .unwrap()
             .insert(full_name.to_ascii_lowercase(), installation);
     }
+
+    /// The repositories GitHub lists for `installation`: those
+    /// [`MemGitHub::install`] put there, and [`DEFAULT_REPO`] on the default
+    /// installation unless it was moved.
+    pub fn repos_of(&self, installation: u64) -> Vec<String> {
+        let installs = self.installs.lock().unwrap();
+        let mut repos: Vec<String> = installs
+            .iter()
+            .filter(|(_, i)| **i == Some(installation))
+            .map(|(r, _)| r.clone())
+            .collect();
+        if installation == DEFAULT_INSTALLATION && !installs.contains_key(DEFAULT_REPO) {
+            repos.push(DEFAULT_REPO.to_owned());
+        }
+        repos.sort();
+        repos
+    }
 }
 
 #[async_trait]
@@ -846,6 +892,58 @@ impl GitHubApi for MemGitHub {
             .get(&repo.full_name().to_ascii_lowercase())
             .copied()
             .unwrap_or(Some(DEFAULT_INSTALLATION)))
+    }
+
+    async fn collaborator_permission(
+        &self,
+        repo: &RepoName,
+        login: &str,
+    ) -> Result<Option<Collaborator>, GitHubError> {
+        self.permission_calls.fetch_add(1, Ordering::SeqCst);
+        if self.permission_fails.load(Ordering::SeqCst) {
+            return Err(GitHubError::Upstream { status: Some(502) });
+        }
+        let key = (repo.full_name().to_ascii_lowercase(), login.to_owned());
+        let read_only = self.read_only.lock().unwrap().contains(&key);
+        let taken = self.taken_over.lock().unwrap().iter().any(|l| l == login);
+        Ok(Some(Collaborator {
+            user_id: github_id(login) + i64::from(taken),
+            permission: if read_only { "read" } else { "write" }.to_owned(),
+        }))
+    }
+
+    async fn installation_repositories(
+        &self,
+        installation_id: u64,
+    ) -> Result<Option<Vec<RepoMeta>>, GitHubError> {
+        Ok(Some(
+            self.repos_of(installation_id)
+                .into_iter()
+                .map(|full_name| RepoMeta {
+                    id: github_id(&full_name),
+                    full_name,
+                    default_branch: "main".to_owned(),
+                })
+                .collect(),
+        ))
+    }
+
+    async fn failed_jobs(
+        &self,
+        _repo: &RepoName,
+        _run_id: u64,
+        _attempt: u64,
+    ) -> Result<Vec<Job>, GitHubError> {
+        Err(GitHubError::NotConfigured)
+    }
+
+    async fn job_log(
+        &self,
+        _repo: &RepoName,
+        _job_id: u64,
+        _max_bytes: usize,
+    ) -> Result<Vec<u8>, GitHubError> {
+        Err(GitHubError::NotConfigured)
     }
 
     async fn default_branch(&self, _repo: &RepoName) -> Result<String, GitHubError> {
@@ -922,6 +1020,27 @@ impl TestApp {
         configure: impl FnOnce(&mut Config),
         pool: Option<PgPool>,
     ) -> Self {
+        Self::start_inner(db, tune, configure, pool, true).await
+    }
+
+    /// With the real GitHub client, which `configure` points at a fake
+    /// GitHub (`github_api_url`, `github_git_url`, `github_app`).
+    /// [`TestApp::github`] is then not used by the control plane.
+    pub async fn start_real_github(
+        db: TestDb,
+        tune: impl FnOnce(&mut Tunables),
+        configure: impl FnOnce(&mut Config),
+    ) -> Self {
+        Self::start_inner(db, tune, configure, None, false).await
+    }
+
+    async fn start_inner(
+        db: TestDb,
+        tune: impl FnOnce(&mut Tunables),
+        configure: impl FnOnce(&mut Config),
+        pool: Option<PgPool>,
+        mem_github: bool,
+    ) -> Self {
         let jwks = Jwks::start().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -938,9 +1057,12 @@ impl TestApp {
         let objects = Arc::new(MemoryStore::new());
         let mut tunables = fast_tunables();
         tune(&mut tunables);
+        // Like the service's own client: no redirects, and a User-Agent
+        // (GitHub, and the fake, refuse REST calls without one).
         let http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            .user_agent("nanode-control-tests")
             .build()
             .expect("client");
         let service = nanode_control::build(
@@ -951,7 +1073,7 @@ impl TestApp {
                     name: "stub".to_owned(),
                     provider: provider.clone(),
                 }),
-                github: Some(github.clone()),
+                github: mem_github.then(|| github.clone() as Arc<dyn GitHubApi>),
                 http: Some(http.clone()),
                 tunables: Some(tunables),
                 capsules: Some(capsules.clone()),
@@ -1103,19 +1225,49 @@ impl TestApp {
             .user_id
     }
 
-    /// Link `installation` to the token's user, as the linking flow will.
+    /// Link the token's user to the GitHub account [`login_of`] names, with
+    /// every repository [`MemGitHub`] lists for `installation`, as a
+    /// confirmed linking does. Replaces the user's link.
     pub async fn link(&self, token: &str, installation: u64) {
-        let user = self.user_of(token).await;
-        self.core.ensure_user(user).await.unwrap();
-        self.core
-            .store
-            .link_github_installation(installation, user, "acme")
-            .await
-            .unwrap();
+        let repos = self.github.repos_of(installation);
+        let repos: Vec<&str> = repos.iter().map(String::as_str).collect();
+        self.link_repos(token, &[(installation, &repos)]).await;
     }
 
-    /// Create a thread with the repository `acme/web`, whose installation
-    /// is linked to the token's user, returning its id.
+    /// Link the token's user with exactly these repositories, by
+    /// installation. Replaces the user's link.
+    pub async fn link_repos(&self, token: &str, installations: &[(u64, &[&str])]) {
+        let user = self.user_of(token).await;
+        self.core.ensure_user(user).await.unwrap();
+        let login = login_of(user);
+        let found = FoundLink {
+            github_user_id: github_id(&login),
+            github_login: login,
+            installations: installations
+                .iter()
+                .map(|(id, repos)| FoundInstallation {
+                    installation_id: i64::try_from(*id).unwrap(),
+                    account: repos
+                        .first()
+                        .and_then(|r| r.split_once('/'))
+                        .map_or("acme", |(o, _)| o)
+                        .to_owned(),
+                    repos: repos
+                        .iter()
+                        .map(|r| FoundRepo {
+                            id: github_id(r),
+                            full_name: (*r).to_owned(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        };
+        self.core.store.replace_github_link(user, &found).await.unwrap();
+        self.core.github_state.forget_user(user);
+    }
+
+    /// Create a thread with the repository `acme/web`, linked to the
+    /// token's user, returning its id.
     pub async fn thread_with_repo(&self, token: &str) -> Uuid {
         self.link(token, DEFAULT_INSTALLATION).await;
         let id = Uuid::new_v4();
@@ -1532,4 +1684,164 @@ impl ClientConn {
             }
         }
     }
+}
+
+// ---- Binary frames and the captured log (phase 6) ---------------------------
+
+/// Any frame a socket gave, pings and pongs left out.
+#[derive(Debug)]
+pub enum Frame {
+    Text(String),
+    Binary(Vec<u8>),
+    Closed(u16),
+}
+
+async fn read_frame(ws: &mut Ws) -> Frame {
+    loop {
+        let frame = tokio::time::timeout(WAIT, ws.next())
+            .await
+            .expect("frame in time");
+        match frame {
+            Some(Ok(Message::Text(t))) => return Frame::Text(t.to_string()),
+            Some(Ok(Message::Binary(b))) => return Frame::Binary(b.to_vec()),
+            Some(Ok(Message::Close(frame))) => {
+                return Frame::Closed(frame.map_or(1005, |f| u16::from(f.code)));
+            }
+            Some(Ok(_)) => {}
+            Some(Err(_)) | None => return Frame::Closed(1006),
+        }
+    }
+}
+
+/// The next frame within `dur`, or `None`.
+async fn frame_within(ws: &mut Ws, dur: Duration) -> Option<Frame> {
+    tokio::time::timeout(dur, read_frame(ws)).await.ok()
+}
+
+impl DaemonConn {
+    pub async fn send_binary(&mut self, bytes: Vec<u8>) {
+        self.ws.send(Message::binary(bytes)).await.expect("send");
+    }
+
+    /// The next frame, text or binary.
+    pub async fn frame(&mut self) -> Frame {
+        read_frame(&mut self.ws).await
+    }
+
+    /// The next frame within `dur`, or `None`.
+    pub async fn frame_within(&mut self, dur: Duration) -> Option<Frame> {
+        frame_within(&mut self.ws, dur).await
+    }
+
+    /// Close the connection from the daemon's side.
+    pub async fn close(mut self) {
+        let _ = self.ws.close(None).await;
+    }
+}
+
+impl ClientConn {
+    pub async fn send_binary(&mut self, bytes: Vec<u8>) {
+        self.ws.send(Message::binary(bytes)).await.expect("send");
+    }
+
+    /// Send without failing the test when the server has closed.
+    pub async fn try_send_binary(&mut self, bytes: Vec<u8>) -> bool {
+        self.ws.send(Message::binary(bytes)).await.is_ok()
+    }
+
+    /// The next frame, text or binary.
+    pub async fn frame(&mut self) -> Frame {
+        read_frame(&mut self.ws).await
+    }
+
+    /// The next frame within `dur`, or `None`.
+    pub async fn frame_within(&mut self, dur: Duration) -> Option<Frame> {
+        frame_within(&mut self.ws, dur).await
+    }
+
+    /// Close the socket from the client's side.
+    pub async fn close(mut self) {
+        let _ = self.ws.close(None).await;
+    }
+}
+
+/// Everything the service logged, at every level, in this test binary.
+#[derive(Clone)]
+pub struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+impl CapturedLog {
+    /// Whether `needle` appears anywhere in what was logged.
+    pub fn contains(&self, needle: &str) -> bool {
+        let bytes = self.0.lock().unwrap();
+        String::from_utf8_lossy(&bytes).contains(needle)
+    }
+
+    /// How many logged lines hold every one of `needles`.
+    pub fn lines_with(&self, needles: &[&str]) -> usize {
+        let bytes = self.0.lock().unwrap();
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter(|l| needles.iter().all(|n| l.contains(n)))
+            .count()
+    }
+}
+
+struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Capture the log of this test binary from now on (installed once).
+pub fn capture_log() -> CapturedLog {
+    static LOG: std::sync::OnceLock<CapturedLog> = std::sync::OnceLock::new();
+    LOG.get_or_init(|| {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let writer = buf.clone();
+        // Everything this crate logs; the WebSocket library's own frame
+        // tracing is left out (it is off in any deployment).
+        let filter = tracing_subscriber::EnvFilter::new(
+            "debug,tungstenite=info,tokio_tungstenite=info,nanode_control=trace",
+        );
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(move || LogWriter(writer.clone()))
+            .try_init();
+        CapturedLog(buf)
+    })
+    .clone()
+}
+
+/// Tables in `public` with a row whose text holds `needle`, with how many.
+pub async fn rows_holding(pool: &PgPool, needle: &str) -> Vec<(String, i64)> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables
+         WHERE table_schema = 'public' AND table_type = 'BASE TABLE'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let mut out = Vec::new();
+    for table in tables {
+        // The table names come from the catalogue, not from input.
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM public.\"{table}\" t WHERE t::text LIKE '%' || $1 || '%'"
+        )))
+        .bind(needle)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if count > 0 {
+            out.push((table, count));
+        }
+    }
+    out
 }

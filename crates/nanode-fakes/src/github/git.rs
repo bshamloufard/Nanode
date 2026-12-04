@@ -11,7 +11,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use chrono::Utc;
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio_util::io::{ReaderStream, StreamReader};
@@ -76,6 +76,34 @@ async fn handle(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    if is_web(&method, uri.path()) {
+        // The OAuth forms are small; GitHub's own limit is not documented.
+        let bytes = axum::body::to_bytes(body, 64 * 1024).await.unwrap_or_default();
+        let (credential, resp) = super::users::web(&s, &method, &uri, &headers, &bytes)
+            .unwrap_or_else(|| (Credential::None, text(404, "Not Found\n")));
+        s.world().record(RecordedRequest {
+            seq: 0,
+            surface: Surface::Web,
+            method: method.to_string(),
+            path: uri
+                .path_and_query()
+                .map_or_else(|| uri.path().to_owned(), |p| p.to_string()),
+            headers: headers
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.as_str().to_owned(),
+                        String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                    )
+                })
+                .collect(),
+            credential,
+            basic_user: None,
+            status: resp.status().as_u16(),
+            body: Value::Null,
+        });
+        return resp;
+    }
     let mut record = RecordedRequest {
         seq: 0,
         surface: Surface::Git,
@@ -101,6 +129,45 @@ async fn handle(
     record.status = resp.status().as_u16();
     s.world().record(record);
     resp
+}
+
+/// Whether the request is for one of the web pages (`users`) rather than
+/// git.
+fn is_web(method: &Method, path: &str) -> bool {
+    let seg: Vec<&str> = path
+        .trim_start_matches('/')
+        .trim_end_matches('/')
+        .split('/')
+        .collect();
+    matches!(
+        (method.as_str(), seg.as_slice()),
+        ("GET", ["apps", _, "installations", "new"])
+            | ("GET", ["login", "oauth", "authorize"])
+            | ("POST", ["login", "oauth", "access_token"])
+            | ("GET", ["login"])
+    )
+}
+
+/// Held by a push's answer; when the answer is done, the push's scripted
+/// CI runs (`ci::after_push`).
+struct PushDone {
+    s: Arc<Shared>,
+    repo_id: u64,
+    before: Option<std::collections::BTreeMap<String, String>>,
+}
+
+impl Drop for PushDone {
+    fn drop(&mut self) {
+        let Some(before) = self.before.take() else { return };
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn(super::ci::after_push(self.s.clone(), self.repo_id, before));
+            }
+            Err(_) => {
+                self.s.pending.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
 }
 
 async fn serve(
@@ -145,7 +212,7 @@ async fn serve(
     let (user, token) = creds;
     record.basic_user = Some(user.clone());
     let bad = "Invalid username or token. Password authentication is not supported for Git operations.\n";
-    let (canonical, contents_ok) = {
+    let (canonical, contents_ok, repo_id, path, scripted) = {
         let w = s.world();
         let Some(t) = w.tokens.get(&token) else {
             record.credential = Credential::Invalid("unknown token".to_owned());
@@ -174,6 +241,9 @@ async fn serve(
         (
             (repo.owner.clone(), repo.name.clone()),
             grants(&t.permissions, "contents", need),
+            repo.id,
+            repo.path.clone(),
+            super::ci::has_scripts(&w, repo.id),
         )
     };
     if !contents_ok {
@@ -186,8 +256,34 @@ async fn serve(
             },
         );
     }
+    // A push to a repository with a scripted CI run: note the heads now, so
+    // the branches it moves can be told once it is done.
+    let push = if service == Service::ReceivePack && method == Method::POST && scripted {
+        let (s2, p) = (s.clone(), path.clone());
+        let before = tokio::task::spawn_blocking(move || super::ci::heads(&s2, &p))
+            .await
+            .unwrap_or_default();
+        super::ci::push_started(s);
+        Some(PushDone {
+            s: s.clone(),
+            repo_id,
+            before: Some(before),
+        })
+    } else {
+        None
+    };
     match cgi(s, method, uri, headers, body, &canonical.0, &canonical.1, rest).await {
-        Ok(r) => r,
+        Ok(r) => match push {
+            Some(done) => {
+                let (parts, body) = r.into_parts();
+                let stream = body.into_data_stream().map(move |chunk| {
+                    let _held = &done;
+                    chunk
+                });
+                Response::from_parts(parts, Body::from_stream(stream))
+            }
+            None => r,
+        },
         Err(e) => {
             tracing::warn!(error = %e, "git http-backend failed");
             text(500, "Internal Server Error\n")

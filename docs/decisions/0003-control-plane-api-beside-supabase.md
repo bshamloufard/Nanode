@@ -16,5 +16,7 @@ This also keeps the system testable without Supabase and keeps the client
 contract independent of it: the control plane verifies a JWT and talks to
 Postgres and an S3-compatible store, nothing more specific.
 
-The control plane is the only writer. Clients never write tables directly,
-except their own settings row.
+The control plane is the only writer. Clients never write tables directly.
+(This first said "except their own settings row". The data model settled
+it the other way: settings change through `PATCH /v1/me/settings`, which
+checks their ranges, and clients are granted reads only.)

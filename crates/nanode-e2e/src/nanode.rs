@@ -5,8 +5,8 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt as _, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::mpsc;
 
 use crate::system::{System, TestUser};
@@ -126,6 +126,32 @@ pub struct Running {
 }
 
 impl Running {
+    /// Reads a started child's stdout line by line and its stderr whole.
+    fn follow(mut child: Child) -> Self {
+        let stdout = child.stdout.take().expect("stdout");
+        let mut stderr = child.stderr.take().expect("stderr");
+        let (tx, lines_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let stderr = tokio::spawn(async move {
+            let mut s = String::new();
+            let _ = stderr.read_to_string(&mut s).await;
+            s
+        });
+        Self {
+            child,
+            lines_rx,
+            lines: Vec::new(),
+            stderr,
+        }
+    }
+
     /// Lines read so far.
     pub fn lines(&self) -> &[String] {
         &self.lines
@@ -157,6 +183,33 @@ impl Running {
         match found {
             Ok(Some(v)) => v,
             Ok(None) => panic!("nanode exited before {what}; output:\n{}", self.lines.join("\n")),
+            Err(_) => panic!(
+                "no {what} within {limit:?}; output so far:\n{}",
+                self.lines.join("\n")
+            ),
+        }
+    }
+
+    /// Waits until `pick` accepts every line read so far (a check over
+    /// output that arrives in pieces). Panics after `limit`, showing what
+    /// arrived.
+    pub async fn wait_lines(&mut self, limit: Duration, what: &str, pick: impl Fn(&[String]) -> bool) {
+        if pick(&self.lines) {
+            return;
+        }
+        let found = tokio::time::timeout(limit, async {
+            while let Some(line) = self.lines_rx.recv().await {
+                self.lines.push(line);
+                if pick(&self.lines) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        match found {
+            Ok(true) => {}
+            Ok(false) => panic!("nanode exited before {what}; output:\n{}", self.lines.join("\n")),
             Err(_) => panic!(
                 "no {what} within {limit:?}; output so far:\n{}",
                 self.lines.join("\n")
@@ -230,29 +283,37 @@ impl System {
 
     /// Starts `nanode <args>` on `device`.
     pub fn spawn_nanode(&self, device: &Device, args: &[&str]) -> Running {
-        let mut child = self.nanode(device).args(args).spawn().expect("starting nanode");
-        let stdout = child.stdout.take().expect("stdout");
-        let mut stderr = child.stderr.take().expect("stderr");
-        let (tx, lines_rx) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        let stderr = tokio::spawn(async move {
-            let mut s = String::new();
-            let _ = stderr.read_to_string(&mut s).await;
-            s
-        });
-        Running {
-            child,
-            lines_rx,
-            lines: Vec::new(),
-            stderr,
-        }
+        let child = self.nanode(device).args(args).spawn().expect("starting nanode");
+        Running::follow(child)
+    }
+
+    /// Starts `nanode <args>` on `device` with a pipe for its standard
+    /// input, which is returned: what the test writes, the command reads
+    /// (for `nanode term`, as typed).
+    pub fn spawn_nanode_piped(&self, device: &Device, args: &[&str]) -> (Running, ChildStdin) {
+        let mut child = self
+            .nanode(device)
+            .args(args)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("starting nanode");
+        let stdin = child.stdin.take().expect("stdin");
+        (Running::follow(child), stdin)
+    }
+
+    /// Runs `nanode <args>` on `device` with `input` as its whole standard
+    /// input, to the end (at most `limit`).
+    pub async fn run_nanode_with_input(
+        &self,
+        device: &Device,
+        args: &[&str],
+        input: &[u8],
+        limit: Duration,
+    ) -> Output {
+        let (running, mut stdin) = self.spawn_nanode_piped(device, args);
+        stdin.write_all(input).await.expect("writing nanode's input");
+        drop(stdin);
+        running.finish(limit).await
     }
 
     /// Runs `nanode <args>` on `device` to the end (at most `limit`).

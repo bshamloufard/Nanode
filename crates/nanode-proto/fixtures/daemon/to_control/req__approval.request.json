@@ -6,7 +6,7 @@
   "params": {
     "kind": "push_default_branch",
     "summary": "Push 2 commits to main in acme/web",
-    "details": { "repo": "acme/web", "ref": "refs/heads/main", "old_sha": "1a2b3c4", "new_sha": "9c1e2d3f4a5b6c7d8e9f00112233445566778899" },
+    "details": { "repo": "acme/web", "ref": "refs/heads/main", "old_sha": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d", "new_sha": "9c1e2d3f4a5b6c7d8e9f00112233445566778899" },
     "item_id": "toolu_01Rw9g2"
   }
 }

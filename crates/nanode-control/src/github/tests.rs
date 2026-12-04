@@ -495,3 +495,84 @@ fn debug_shows_no_key() {
     let shown = format!("{:?}", GitHubClient { inner: None });
     assert_eq!(shown, "GitHubClient { configured: false, .. }");
 }
+
+/// Review finding S11: the log's address is followed over `https` only,
+/// or over `http` when the API itself is configured so (the fake).
+#[test]
+fn a_log_is_fetched_over_https_unless_the_api_is_plain_http() {
+    let real = url::Url::parse("https://api.github.com").unwrap();
+    let fake = url::Url::parse("http://127.0.0.1:4000").unwrap();
+    let at = |s: &str| url::Url::parse(s).unwrap();
+    assert!(log_location_allowed(&at("https://logs.example/x?sig=1"), &real));
+    assert!(!log_location_allowed(&at("http://logs.example/x"), &real));
+    assert!(!log_location_allowed(&at("ftp://logs.example/x"), &real));
+    assert!(!log_location_allowed(&at("file:///etc/passwd"), &real));
+    assert!(log_location_allowed(
+        &at("http://127.0.0.1:4000/_fake/job-logs/k"),
+        &fake
+    ));
+    assert!(log_location_allowed(&at("https://logs.example/x"), &fake));
+    assert!(!log_location_allowed(&at("data:text/plain,x"), &fake));
+}
+
+fn response(chunks: Vec<&'static [u8]>) -> reqwest::Response {
+    let stream = futures_util::stream::iter(chunks.into_iter().map(|c| Ok::<_, std::io::Error>(c.to_vec())));
+    reqwest::Response::from(
+        axum::http::Response::builder()
+            .body(reqwest::Body::wrap_stream(stream))
+            .unwrap(),
+    )
+}
+
+/// Review finding C16: the log is read to its end (up to the cap) and only
+/// its tail is kept.
+#[tokio::test]
+async fn the_tail_of_a_log_is_kept() {
+    let log = response(vec![b"aaaa", b"bbbb", b"cc", b"dddddd"]);
+    assert_eq!(read_tail(log, 100, 5).await.unwrap(), b"ddddd");
+    let log = response(vec![b"aaaa", b"bbbb", b"cc", b"dddddd"]);
+    assert_eq!(read_tail(log, 100, 7).await.unwrap(), b"cdddddd");
+    // Past the cap, the end of what was read.
+    let log = response(vec![b"aaaa", b"bbbb", b"cc", b"dddddd"]);
+    assert_eq!(read_tail(log, 9, 5).await.unwrap(), b"bbbbc");
+    let log = response(vec![b"ab"]);
+    assert_eq!(read_tail(log, 100, 5).await.unwrap(), b"ab");
+}
+
+/// Review finding S11: GitHub's answers while linking are read up to
+/// 1 MiB each; a longer one fails the linking.
+#[tokio::test]
+async fn linking_reads_githubs_answers_with_a_size_cap() {
+    async fn run(pad: usize) -> Result<crate::store::FoundLink, oauth::ReadError> {
+        let user = json!({ "login": "octo", "id": 7, "pad": "a".repeat(pad) }).to_string();
+        let router = Router::new()
+            .route(
+                "/login/oauth/access_token",
+                post(|| async { axum::Json(json!({ "access_token": "tok-1" })) }),
+            )
+            .route("/user", get(move || async move { user }))
+            .route(
+                "/user/installations",
+                get(|| async { axum::Json(json!({ "installations": [] })) }),
+            );
+        let addr = serve(router).await;
+        let base = url::Url::parse(&format!("http://{addr}")).unwrap();
+        let http = client();
+        let app = oauth::OAuthApp {
+            http: &http,
+            web: &base,
+            api: &base,
+            api_version: API_VERSION,
+            client_id: "client-1",
+            client_secret: "client-secret-1",
+            redirect_uri: "http://127.0.0.1:1/v1/github/callback",
+        };
+        oauth::read_link(&app, "code-1").await
+    }
+    let found = run(1000).await.unwrap();
+    assert_eq!((found.github_login.as_str(), found.github_user_id), ("octo", 7));
+    assert_eq!(
+        run(oauth::MAX_ANSWER).await.unwrap_err(),
+        oauth::ReadError::Failed
+    );
+}

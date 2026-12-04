@@ -14,13 +14,17 @@ mod artifacts;
 mod capsules;
 mod devices;
 mod events;
-mod installations;
+pub(crate) mod installations;
 mod lifecycle;
 mod requests;
 mod sandboxes;
+mod secrets;
 mod settings;
 mod threads;
 mod usage;
+// Phase 6, GitHub: links, watches, webhook deliveries.
+pub(crate) mod watches;
+pub(crate) mod webhooks;
 
 use std::time::Duration;
 
@@ -38,15 +42,21 @@ pub use artifacts::{ArtifactRow, NewStoredArtifact};
 pub use capsules::{CapsuleRecord, CapsuleRecorded, CapsuleThreadRow, CapsuleTx};
 pub use devices::PushDevice;
 pub use events::{DaemonAppend, NewEvent, Origin};
+pub use installations::{
+    FoundInstallation, FoundLink, FoundRepo, GitHubLink, LinkedInstallation, LinkedRepo,
+};
 pub use lifecycle::{
     ANY_STATE, CapacityTimes, CapacityWait, DueThreads, Move, PauseRule, RestoreFailed, ResumeRetry, WaitWhy,
     Waiter, WakeBegin, WakeStep, WakeWay,
 };
 pub use requests::{LinkedArtifact, StoredResponse};
 pub use sandboxes::{SandboxRow, SessionCheck};
+pub use secrets::{PutSecretOutcome, SealedSecret, SecretRow};
 pub use settings::SettingsRow;
 pub use threads::{CreateOutcome, MessageOutcome, NewThread};
 pub use usage::{BudgetState, LedgerTotals};
+pub use watches::{CiStep, MAX_WATCHES, WatchKey};
+pub use webhooks::{CiRun, CiWork, DeliveryAction, Recorded};
 
 use crate::config::Config;
 

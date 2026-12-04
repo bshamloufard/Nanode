@@ -182,6 +182,17 @@ pub struct Config {
     pub github_api_version: String,
     /// The GitHub App, when configured.
     pub github_app: Option<GitHubAppConfig>,
+    /// The GitHub App's client secret, for linking a user's account
+    /// (`GITHUB_APP_CLIENT_SECRET`). Linking also needs the App's client id
+    /// and slug; without all three `GET /v1/github/install-url` answers
+    /// 503.
+    pub github_client_secret: Option<Secret>,
+    /// The address that opens the Nanode app (`NANODE_APP_LINK_URL`), such
+    /// as an iOS universal link or the app's own scheme. When set, the
+    /// linking page links to it with `code=<link code>` added to its query;
+    /// the page shows the code either way. A `javascript`, `data`,
+    /// `vbscript`, `file` or `blob` address is refused at start.
+    pub app_link_url: Option<Url>,
     /// Object storage for capsules. `None` when `S3_ENDPOINT` is unset:
     /// the service runs, but no capsule can be written.
     pub s3: Option<S3Config>,
@@ -207,6 +218,10 @@ pub struct Config {
     /// Apple's push service. `None` when `APNS_TEAM_ID` is unset: no push
     /// is sent.
     pub apns: Option<ApnsConfig>,
+    /// The keys users' secrets are sealed with (`SECRETS_ENCRYPTION_KEY`,
+    /// or `SECRETS_ENCRYPTION_KEYS` = `version:key,…`). `None` when neither
+    /// is set: the secrets routes answer `unavailable`.
+    pub secrets_keys: Option<crate::secrets::KeyRing>,
 }
 
 const DEFAULT_MODEL: &str = "claude-opus-5-5";
@@ -388,6 +403,8 @@ impl Config {
             )?,
             github_api_version: opt("GITHUB_API_VERSION").unwrap_or_else(|| "2026-03-10".to_owned()),
             github_app,
+            github_client_secret: opt("GITHUB_APP_CLIENT_SECRET").map(Secret::new),
+            app_link_url: opt("NANODE_APP_LINK_URL").map(|v| app_link_url(&v)).transpose()?,
             s3,
             sandbox,
             sandbox_image: opt("NANODE_SANDBOX_IMAGE").unwrap_or_else(|| "default".to_owned()),
@@ -398,6 +415,10 @@ impl Config {
             max_sandboxes: u32::try_from(number("NANODE_MAX_SANDBOXES", 0)?).unwrap_or(u32::MAX),
             rates_path: opt("NANODE_RATES_FILE").map(Into::into),
             apns,
+            secrets_keys: crate::secrets::KeyRing::from_settings(
+                opt("SECRETS_ENCRYPTION_KEY"),
+                opt("SECRETS_ENCRYPTION_KEYS"),
+            )?,
         })
     }
 
@@ -468,9 +489,63 @@ fn apns_topics(value: &str) -> Result<Vec<String>, ConfigError> {
     Ok(topics)
 }
 
+/// `NANODE_APP_LINK_URL`: an absolute URL whose scheme a page may link to.
+fn app_link_url(value: &str) -> Result<Url, ConfigError> {
+    let invalid = |why: &str| ConfigError::Invalid {
+        name: "NANODE_APP_LINK_URL",
+        why: why.to_owned(),
+    };
+    let url = Url::parse(value.trim()).map_err(|e| invalid(&e.to_string()))?;
+    // The scheme is lower-cased by the parser.
+    if matches!(url.scheme(), "javascript" | "data" | "vbscript" | "file" | "blob") {
+        return Err(invalid(
+            "not an address that opens the app (javascript, data, vbscript, file and blob are refused)",
+        ));
+    }
+    Ok(url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_app_link_url_is_checked() {
+        let with = |value: &'static str| {
+            move |name: &str| match name {
+                "NANODE_APP_LINK_URL" => Some(value.to_owned()),
+                "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                _ => None,
+            }
+        };
+        for good in ["https://app.example.test/link", "nanode://link?from=web"] {
+            let c = Config::from_lookup(with(good)).unwrap();
+            assert_eq!(c.app_link_url.unwrap().as_str(), good);
+        }
+        for bad in [
+            "javascript:alert(1)",
+            "JavaScript:alert(1)",
+            "data:text/html,x",
+            "vbscript:x",
+            "file:///etc/passwd",
+            "blob:https://example.test/x",
+            "not a url",
+        ] {
+            assert!(
+                matches!(
+                    Config::from_lookup(with(bad)),
+                    Err(ConfigError::Invalid {
+                        name: "NANODE_APP_LINK_URL",
+                        ..
+                    })
+                ),
+                "{bad}"
+            );
+        }
+        assert!(Config::for_tests().app_link_url.is_none());
+    }
 
     #[test]
     fn test_configuration_is_complete_and_names_no_real_host() {

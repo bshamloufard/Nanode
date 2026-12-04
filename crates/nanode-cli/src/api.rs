@@ -4,9 +4,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use nanode_proto::Secret;
 use nanode_proto::client::{
-    CreateThread, DecideApproval, DesktopControl, EventsPage, EventsQuery, LiveView, MessageAccepted,
-    NewMessage, SignedUrl, Thread, ThreadList,
+    CreateThread, DecideApproval, DesktopControl, DiffResult, EventsPage, EventsQuery, FilesResult,
+    GithubLink, GithubRepos, InstallUrl, LiveView, MessageAccepted, NewMessage, PutSecret, SecretList,
+    SignedUrl, Thread, ThreadList,
 };
 use nanode_proto::common::{ApprovalDecision, ControlHolder, MessageMode};
 use reqwest::{Method, StatusCode};
@@ -295,6 +297,72 @@ impl Api {
         )
         .await
         .map(|_| ())
+    }
+
+    /// `GET /v1/threads/{id}/files`: the workspace itself without `path`.
+    pub async fn files(&self, thread: Uuid, path: Option<&str>) -> Result<FilesResult, ApiError> {
+        let query: Vec<(&str, String)> = path.map(|p| ("path", p.to_owned())).into_iter().collect();
+        self.typed::<_, Value>(Method::GET, &format!("/v1/threads/{thread}/files"), &query, None)
+            .await
+    }
+
+    /// `GET /v1/threads/{id}/diff`.
+    pub async fn diff(&self, thread: Uuid) -> Result<DiffResult, ApiError> {
+        self.typed::<_, Value>(Method::GET, &format!("/v1/threads/{thread}/diff"), &[], None)
+            .await
+    }
+
+    /// `GET /v1/secrets`: names and times; values are never returned.
+    pub async fn secrets(&self) -> Result<SecretList, ApiError> {
+        self.typed::<_, Value>(Method::GET, "/v1/secrets", &[], None)
+            .await
+    }
+
+    /// `PUT /v1/secrets/{name}`. An upsert, so repeating it is safe.
+    pub async fn put_secret(&self, name: &str, value: Secret) -> Result<(), ApiError> {
+        self.call(
+            Method::PUT,
+            &format!("/v1/secrets/{name}"),
+            &[],
+            Some(&PutSecret { value }),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// `DELETE /v1/secrets/{name}`: 204 whether or not it existed.
+    pub async fn delete_secret(&self, name: &str) -> Result<(), ApiError> {
+        self.call::<Value>(Method::DELETE, &format!("/v1/secrets/{name}"), &[], None)
+            .await
+            .map(|_| ())
+    }
+
+    /// `GET /v1/github/install-url`: two new linking URLs, each a
+    /// credential for ten minutes.
+    pub async fn github_install_url(&self) -> Result<InstallUrl, ApiError> {
+        self.typed::<_, Value>(Method::GET, "/v1/github/install-url", &[], None)
+            .await
+    }
+
+    /// `GET /v1/github/repos`: the linked GitHub account and repositories.
+    pub async fn github_repos(&self) -> Result<GithubRepos, ApiError> {
+        self.typed::<_, Value>(Method::GET, "/v1/github/repos", &[], None)
+            .await
+    }
+
+    /// `POST /v1/github/link`: finishes a linking with the code its page
+    /// showed. 400 `invalid_request` for any code that does not work.
+    pub async fn github_link(&self, code: Secret) -> Result<(), ApiError> {
+        self.call(Method::POST, "/v1/github/link", &[], Some(&GithubLink { code }))
+            .await
+            .map(|_| ())
+    }
+
+    /// `DELETE /v1/github/link`: 204 whether or not anything was linked.
+    pub async fn github_unlink(&self) -> Result<(), ApiError> {
+        self.call::<Value>(Method::DELETE, "/v1/github/link", &[], None)
+            .await
+            .map(|_| ())
     }
 
     /// The bytes behind a signed URL, and their `Content-Type`. The URL is

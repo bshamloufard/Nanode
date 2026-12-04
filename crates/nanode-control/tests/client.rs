@@ -407,7 +407,7 @@ async fn deleting_a_user_removes_their_rows_and_keeps_their_spend() {
     for sql in [
         "INSERT INTO devices (user_id, device_id) VALUES ($1, gen_random_uuid())",
         "INSERT INTO user_secrets (user_id, name, ciphertext, nonce, key_version)
-         VALUES ($1, 'gh', '\\x00', '\\x00', 1)",
+         VALUES ($1, 'GH', decode(repeat('00', 17), 'hex'), decode(repeat('00', 12), 'hex'), 1)",
         "INSERT INTO usage_ledger (user_id, kind, cost_usd_micros) VALUES ($1, 'model', 5)",
     ] {
         sqlx::query(sql).bind(user).execute(pool).await.unwrap();
@@ -430,6 +430,9 @@ async fn deleting_a_user_removes_their_rows_and_keeps_their_spend() {
         "devices",
         "user_secrets",
         "github_installations",
+        "github_links",
+        "github_installation_repos",
+        "github_link_attempts",
         "usage_ledger",
     ] {
         let left: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(

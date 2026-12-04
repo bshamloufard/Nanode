@@ -56,7 +56,8 @@ impl Ran {
 }
 
 impl Git {
-    fn command(&self, cwd: &Path, env: &[(&str, &str)]) -> tokio::process::Command {
+    /// Git with the options above; also `git.diff`'s (`workspace.rs`).
+    pub(crate) fn command(&self, cwd: &Path, env: &[(&str, &str)]) -> tokio::process::Command {
         let mut cmd = self.runner.command("git", cwd);
         cmd.envs(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .envs(env.iter().copied())

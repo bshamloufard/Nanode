@@ -256,8 +256,11 @@ pub enum FilesResult {
 /// A directory listing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectoryListing {
-    /// The entries.
+    /// The entries, sorted by name; at most 2,000.
     pub entries: Vec<DirEntry>,
+    /// Whether the directory holds more entries than were listed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 string_enum! {
@@ -625,10 +628,49 @@ pub fn is_valid_secret_name(name: &str) -> bool {
             .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
+/// Whether `name` is one a secret may not have, because the machine sets
+/// it itself or because it would change how the agent's own programs run
+/// or where their traffic goes (client-protocol.md, Secrets). The control
+/// plane refuses to store one and the daemon leaves one out.
+pub fn is_reserved_secret_name(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "PATH",
+        "HOME",
+        "USER",
+        "SHELL",
+        "TERM",
+        "ENV",
+        "BASH_ENV",
+        "PROMPT_COMMAND",
+        "PS0",
+        "PS1",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "NODE_OPTIONS",
+        "NODE_EXTRA_CA_CERTS",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "CURL_CA_BUNDLE",
+        "REQUESTS_CA_BUNDLE",
+        "GIT_SSH_COMMAND",
+        "GIT_PROXY_COMMAND",
+        "GIT_ASKPASS",
+        "GIT_TERMINAL_PROMPT",
+    ];
+    const PREFIXES: &[&str] = &["NANODE_", "PI_", "LD_", "GIT_CONFIG_"];
+    NAMES.contains(&name) || PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
 /// `GET /v1/github/repos`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GithubRepos {
-    /// The user's installations of Nanode's GitHub App.
+    /// The GitHub account the user linked; absent when nothing is linked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_login: Option<String>,
+    /// The installations of Nanode's GitHub App the user reaches, with the
+    /// repositories the user has linked in each.
     pub installations: Vec<GithubInstallation>,
 }
 
@@ -658,7 +700,22 @@ pub struct GithubRepo {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallUrl {
     /// Where the user installs the GitHub App or adds repositories to it.
-    pub url: String,
+    /// Carries the linking `state`; a credential for ten minutes.
+    pub url: Secret,
+    /// Where a user whose repositories already have the App lets Nanode
+    /// read again which of them they can reach. Carries the same `state`.
+    pub authorize_url: Secret,
+    /// When both stop working.
+    #[serde(with = "crate::time::ts")]
+    pub expires_at: DateTime<Utc>,
+}
+
+/// `POST /v1/github/link`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubLink {
+    /// The link code the linking page showed. Works once, for the user who
+    /// asked for the install URL, for ten minutes.
+    pub code: Secret,
 }
 
 /// `GET /healthz`.
@@ -684,6 +741,31 @@ mod tests {
         assert!(!is_valid_secret_name("1ABC"));
         assert!(!is_valid_secret_name("npm_token"));
         assert!(!is_valid_secret_name("A-B"));
+        for name in [
+            "PATH",
+            "HTTPS_PROXY",
+            "NODE_OPTIONS",
+            "NANODE_HOME",
+            "PI_X",
+            "LD_PRELOAD",
+            "BASH_ENV",
+            "PROMPT_COMMAND",
+            "SSL_CERT_FILE",
+            "GIT_SSH_COMMAND",
+            "GIT_CONFIG_COUNT",
+        ] {
+            assert!(is_reserved_secret_name(name), "{name}");
+        }
+        for name in [
+            "NPM_TOKEN",
+            "PATHS",
+            "MY_HTTPS_PROXY",
+            "API_KEY",
+            "GIT_TOKEN",
+            "ENVIRONMENT",
+        ] {
+            assert!(!is_reserved_secret_name(name), "{name}");
+        }
     }
 
     #[test]

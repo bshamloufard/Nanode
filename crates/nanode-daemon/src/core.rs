@@ -43,6 +43,7 @@ use crate::messages::{self, HelloState};
 use crate::outbox::Outbox;
 use crate::piconfig::PiFiles;
 use crate::redact::Redactor;
+use crate::secrets::{self, Asking, Secrets};
 use crate::settings::Settings;
 use crate::socket::{self, LocalReply};
 use crate::state::{InputMark, Outcome};
@@ -105,7 +106,19 @@ enum Internal {
         request: (u64, u64),
         repair: bool,
     },
+    /// Phase 6 (terminals): a terminal opened or closed.
+    Terminal(crate::term::Report),
 }
+
+/// What the last `status` said, to send one on every change.
+type StatusState = (
+    Option<Uuid>,
+    i64,
+    HarnessStatus,
+    bool,
+    nanode_proto::DesktopInfo,
+    Vec<nanode_proto::TerminalInfo>,
+);
 
 /// A restore's result, with what of its manifest the core takes over.
 struct RestoreOutcome {
@@ -162,7 +175,9 @@ const GIT_USERNAME: &str = "x-nanode";
 /// The title Nanode's extension gives its approval dialogs.
 const APPROVAL_TITLE: &str = "nanode-approval";
 
-/// Starts the core. Returns where the connection sends its messages.
+/// Starts the core. Returns where the connection sends its messages, and
+/// the terminals, whose requests and frames the connection hands them
+/// directly.
 pub fn start(
     settings: Settings,
     users: Resolution,
@@ -171,7 +186,11 @@ pub fn start(
     stop: watch::Sender<bool>,
     target: watch::Sender<Target>,
     forwarder: std::net::SocketAddr,
-) -> (mpsc::UnboundedSender<Msg>, tokio::task::JoinHandle<()>) {
+) -> (
+    mpsc::UnboundedSender<Msg>,
+    tokio::task::JoinHandle<()>,
+    crate::term::Terminals,
+) {
     let (tx, rx) = mpsc::unbounded_channel();
     let (pi_tx, pi_rx) = mpsc::channel(PI_OUTPUT_QUEUE);
     let (local_tx, local_rx) = mpsc::unbounded_channel();
@@ -206,6 +225,33 @@ pub fn start(
     if let Some(ms) = settings.test.offline_abort_ms {
         timing.offline_abort = Duration::from_millis(ms);
     }
+    // ---- Phase 6: terminals -------------------------------------------
+    // The user's secrets, read afresh each time a terminal is made, so a
+    // deleted secret is in no shell opened afterwards.
+    let secrets = Secrets::default();
+    crate::term::procs::harden_ptrace();
+    let terms = crate::term::Terminals::new(
+        runner.clone(),
+        &settings.home,
+        settings.workspace.clone(),
+        secrets.environment(),
+        settings
+            .test
+            .term_busy_ms
+            .map_or(crate::term::BUSY_WAIT, Duration::from_millis),
+    );
+    let reports = internal_tx.clone();
+    terms.report_to(move |report| {
+        let _ = reports.send(Internal::Terminal(report));
+    });
+    if fatal {
+        // A shell would run as root, or past a firewall that is missing.
+        terms.refuse("the agent's processes cannot run safely on this machine; see the notice".to_owned());
+    }
+    if let Some(ms) = settings.test.status_ms {
+        timing.status = Duration::from_millis(ms);
+    }
+    // ---- end of phase 6 ------------------------------------------------
     let outbox = Outbox::with_limits(
         settings
             .test
@@ -240,6 +286,7 @@ pub fn start(
             open_run(target.subscribe()),
         ),
         desktop,
+        terms: terms.clone(),
         settings,
         runner,
         boot_id,
@@ -259,7 +306,11 @@ pub fn start(
         config: None,
         git_token: None,
         git_token_until: None,
-        redactor: Redactor::default(),
+        // The log is scrubbed with the same list.
+        redactor: Redactor::process(),
+        secrets,
+        secrets_asking: Asking::default(),
+        pi_waits_for_secrets: false,
         outbox,
         last_activity: Utc::now(),
         last_status: None,
@@ -315,11 +366,30 @@ pub fn start(
         let message = format!("{message}; the harness is not started");
         core.notice(NoticeLevel::Error, codes::HARNESS_UNAVAILABLE, &message);
     }
-    if let Err(e) = socket::serve(&core.settings.home, &core.runner, core.local_tx.clone()) {
+    // Terminals start with the harness's directory and environment.
+    core.terms.set_base(core.launch().cwd, core.terminal_env());
+    if let Err(e) = socket::serve(
+        &core.settings.home,
+        &core.runner,
+        core.local_tx.clone(),
+        core.terms.clone(),
+    ) {
         tracing::error!(error = format!("{e:#}"), "cannot serve the local socket");
     }
+    // What a diff that timed out under an earlier daemon left in `.git`.
+    let mut git_env = core.base_env();
+    git_env.extend(gitsetup::git_env(&core.settings.git_config()));
+    tokio::spawn(crate::workspace::remove_index_copies(
+        capsule::git::Git {
+            runner: core.runner.clone(),
+            env: git_env,
+            exe: core.settings.exe.clone(),
+        },
+        core.settings.workspace.clone(),
+        core.settings.home.clone(),
+    ));
     let handle = tokio::spawn(core.run(rx, pi_rx, local_rx, internal_rx, capsule_rx));
-    (tx, handle)
+    (tx, handle, terms)
 }
 
 /// An input the daemon holds and has not handed to Pi.
@@ -435,6 +505,8 @@ enum Purpose {
     /// `artifact.*` for a screen tool. Dropped unanswered at its deadline,
     /// which the tool set: the tool then knows only that no answer came.
     Tool(oneshot::Sender<Result<Value, ErrorInfo>>),
+    /// `secrets.list`.
+    Secrets,
 }
 
 /// A request the capsule writer makes of the control plane.
@@ -457,6 +529,8 @@ struct Core {
     desktop: crate::desktop::Desktop,
     /// The browser, pixel and recording tools (`tools.rs`).
     tools: crate::tools::Tools,
+    /// The terminals (phase 6; `term.rs`).
+    terms: crate::term::Terminals,
     boot_id: Uuid,
     timing: Timing,
     harness_version: String,
@@ -479,10 +553,15 @@ struct Core {
     git_token: Option<Secret>,
     git_token_until: Option<chrono::DateTime<Utc>>,
     redactor: Redactor,
+    /// The user's secrets (phase 6, `secrets.rs`).
+    secrets: Secrets,
+    secrets_asking: Asking,
+    /// The harness was to start before the first `secrets.list` answer.
+    pi_waits_for_secrets: bool,
     outbox: Outbox,
     mark: InputMark,
     last_activity: chrono::DateTime<Utc>,
-    last_status: Option<(Option<Uuid>, i64, HarnessStatus, bool, nanode_proto::DesktopInfo)>,
+    last_status: Option<StatusState>,
     last_status_at: Instant,
 
     harness: HarnessStatus,
@@ -668,6 +747,8 @@ impl Core {
         self.redactor.add("session_token", welcome.session_token.expose());
         self.set_tokens(&welcome.proxy_token, &welcome.git_token);
         self.target.send_modify(|t| t.control_url = Some(control_url));
+        // Sent with the requests below, before the harness can start.
+        self.ask_secrets(false);
 
         // The first message after `welcome` confirms the session token's save.
         self.maybe_status(true);
@@ -768,6 +849,7 @@ impl Core {
             ControlToDaemon::Abort(abort) => self.on_abort(&abort),
             ControlToDaemon::ApprovalResolved(resolution) => self.on_resolved(&resolution),
             ControlToDaemon::Token(tokens) => self.set_tokens(&tokens.proxy_token, &tokens.git_token),
+            ControlToDaemon::SecretsChanged(_) => self.ask_secrets(true),
             ControlToDaemon::Req(req) => self.on_control_request(req),
             ControlToDaemon::Res(res) => self.on_response(res),
             ControlToDaemon::Welcome(_) => tracing::warn!("a second welcome on one connection ignored"),
@@ -833,6 +915,11 @@ impl Core {
             }
             ControlCall::DesktopStart(_) | ControlCall::DesktopStop(_) | ControlCall::DesktopControl(_) => {
                 self.on_desktop_request(req);
+                return;
+            }
+            // Phase 6: files and diffs, as the agent user, off the loop.
+            ControlCall::FsRead(_) | ControlCall::GitDiff(_) => {
+                crate::workspace::serve(self.capsule_ctx(), req, self.link.clone());
                 return;
             }
             other => Response::failure(
@@ -911,8 +998,11 @@ impl Core {
         });
     }
 
-    /// Sends on the connection, when there is one.
+    /// Sends on the connection, when there is one. What the agent wrote
+    /// into a request, an answer or a restore's result is scrubbed here;
+    /// events are scrubbed before they are kept, deltas as they are made.
     fn send(&mut self, msg: DaemonToControl) {
+        let msg = secrets::scrub_message(&self.redactor, msg);
         if let Some(link) = &self.link
             && link.send(msg).is_err()
         {
@@ -931,6 +1021,7 @@ impl Core {
             self.harness.clone(),
             self.dirty(),
             self.desktop.info(),
+            self.terms.list(),
         );
         let due = self.last_status_at.elapsed() >= self.timing.status;
         if !force && !due && self.last_status.as_ref() == Some(&now_state) {
@@ -940,9 +1031,15 @@ impl Core {
             // A tool call is executing: its silence is not inactivity.
             self.last_activity = Utc::now();
         }
+        // Output sent to a terminal's attach, and input from one, count.
+        if let Some(at) = self.terms.last_activity()
+            && at > self.last_activity
+        {
+            self.last_activity = at;
+        }
         self.last_status = Some(now_state.clone());
         self.last_status_at = Instant::now();
-        let (turn, mark, harness, dirty, desktop) = now_state;
+        let (turn, mark, harness, dirty, desktop, terminals) = now_state;
         self.send(messages::status(
             turn,
             mark,
@@ -950,6 +1047,7 @@ impl Core {
             harness,
             dirty,
             desktop,
+            terminals,
         ));
     }
 
@@ -1254,7 +1352,19 @@ impl Core {
         env
     }
 
-    fn launch(&self) -> Launch {
+    /// Phase 6: a terminal's environment, the harness's without Pi's own
+    /// variables and without the user's secrets. The terminals add the
+    /// secrets themselves, afresh for each new shell, so one that was
+    /// deleted does not linger here.
+    fn terminal_env(&self) -> Vec<(String, String)> {
+        let mut env = self.machine_env();
+        env.retain(|(name, _)| !name.starts_with("PI_"));
+        env
+    }
+
+    /// What the daemon itself sets for the harness: everything in its
+    /// environment but the user's secrets.
+    fn machine_env(&self) -> Vec<(String, String)> {
         let mut env = self.base_env();
         env.push((
             "PI_CODING_AGENT_DIR".to_owned(),
@@ -1266,6 +1376,18 @@ impl Core {
             // Pi runs commands with `bash -c`, which reads this first: once
             // the desktop is up it exports `DISPLAY`, before that nothing.
             env.push(("BASH_ENV".to_owned(), file.to_string_lossy().into_owned()));
+        }
+        env
+    }
+
+    fn launch(&self) -> Launch {
+        let mut env = self.machine_env();
+        // The user's secrets, under every name the daemon does not set
+        // itself: a secret never replaces the machine's own settings.
+        for (name, value) in self.secrets.pairs() {
+            if !env.iter().any(|(n, _)| *n == name) {
+                env.push((name, value));
+            }
         }
         let thread = self.thread_id.map(|t| t.to_string()).unwrap_or_default();
         Launch {
@@ -1296,6 +1418,11 @@ impl Core {
             return;
         }
         if !self.harness_installed() {
+            return;
+        }
+        if !self.secrets_asking.settled {
+            // Started when the first `secrets.list` is answered or fails.
+            self.pi_waits_for_secrets = true;
             return;
         }
         if !self.settings.extension_entry().exists() {
@@ -1669,7 +1796,7 @@ impl Core {
     }
 
     fn on_assistant_end(&mut self, message: &Value) {
-        let outs = self.items.message_end();
+        let outs = self.items.message_end(&self.redactor);
         self.emit_outs(outs);
         let Some(turn) = self.turn.as_mut() else {
             return;
@@ -1722,7 +1849,7 @@ impl Core {
 
     fn on_settled(&mut self, aborted: bool) {
         self.cancel_approvals();
-        let outs = self.items.close_all();
+        let outs = self.items.close_all(&self.redactor);
         self.emit_outs(outs);
         let by = self.run_abort.take();
         let fate = self.started_fate();
@@ -1785,7 +1912,7 @@ impl Core {
         if self.stopping {
             return;
         }
-        let outs = self.items.close_all();
+        let outs = self.items.close_all(&self.redactor);
         self.emit_outs(outs);
         let fate = self.started_fate();
         if let Some(turn) = self.turn.take() {
@@ -2094,6 +2221,62 @@ impl Core {
             Purpose::Capsule(reply) | Purpose::Tool(reply) => {
                 let _ = reply.send(outcome);
             }
+            Purpose::Secrets => self.on_secrets(outcome),
+        }
+    }
+
+    // ---- Secrets (phase 6) ---------------------------------------------
+
+    /// Asks `secrets.list` (after a `welcome`, or on `secrets.changed`
+    /// when `changed`) unless the answer to one already out will do.
+    fn ask_secrets(&mut self, changed: bool) {
+        let send = if changed {
+            self.secrets_asking.on_change()
+        } else {
+            self.secrets_asking.on_connect()
+        };
+        if send {
+            let key = self.new_key("secrets");
+            self.add_request(
+                key,
+                DaemonCall::SecretsList(nanode_proto::Empty {}),
+                Purpose::Secrets,
+            );
+        }
+    }
+
+    /// The answer to `secrets.list`: the scrub list grows at once, the
+    /// environment function answers the new values, and the harness gets
+    /// them at its next start. On a failure the secrets held are kept.
+    fn on_secrets(&mut self, outcome: Result<Value, ErrorInfo>) {
+        match secrets::read_answer(outcome) {
+            secrets::Answer::List(list) => {
+                self.redactor
+                    .add_secrets(list.secrets.iter().map(|s| (s.name.as_str(), s.value.expose())));
+                let count = list.secrets.len();
+                let left_out = self.secrets.set(list);
+                if !left_out.is_empty() {
+                    tracing::warn!(names = ?left_out, "secrets left out of the environment");
+                }
+                tracing::info!(count, "secrets received");
+                self.secrets_asking.failure_said = false;
+            }
+            secrets::Answer::Failed(why) => {
+                tracing::warn!(%why, "secrets.list failed");
+                if !std::mem::replace(&mut self.secrets_asking.failure_said, true) {
+                    let message = format!(
+                        "The user's secrets could not be fetched ({why}). The agent runs without the ones it \
+                         does not have yet; they are asked for again at the next reconnect or change."
+                    );
+                    self.notice(NoticeLevel::Warning, codes::UNAVAILABLE, &message);
+                }
+            }
+        }
+        if self.secrets_asking.on_answer() {
+            self.ask_secrets(true);
+        }
+        if std::mem::take(&mut self.pi_waits_for_secrets) {
+            self.start_pi();
         }
     }
 
@@ -2268,6 +2451,7 @@ impl Core {
         match internal {
             Internal::SetupDone { cwd, restored } => {
                 tracing::info!(cwd = %cwd.display(), "set-up done");
+                self.terms.set_base(cwd.clone(), self.terminal_env());
                 self.cwd = Some(cwd);
                 self.setup_done = true;
                 match restored {
@@ -2301,6 +2485,14 @@ impl Core {
             } => {
                 let key = self.new_key("tool");
                 self.add_request_until(key, *call, Purpose::Tool(reply), deadline);
+            }
+            Internal::Terminal(report) => {
+                // `status` follows from the run loop, which sees the change.
+                let data = match report {
+                    crate::term::Report::Opened(info) => EventData::TerminalOpened(info),
+                    crate::term::Report::Closed(closed) => EventData::TerminalClosed(closed),
+                };
+                self.emit(None, data);
             }
             Internal::Desktop(state) => {
                 tracing::info!(running = state.running, control = %state.control, reason = %state.reason, "desktop");
@@ -2578,6 +2770,13 @@ impl Core {
                 "command must be a non-empty string of at most 4096 bytes",
             ));
         }
+        // Steps are kept in `state.json` and the capsule: no secret's value.
+        if let Some(name) = self.redactor.find(command) {
+            return Err(ErrorInfo::new(
+                codes::INVALID_REQUEST,
+                format!("the command holds the value of {name}; write ${name} instead"),
+            ));
+        }
         match self.mark.record_step(command) {
             Ok(Some(added)) => {
                 self.changes += 1;
@@ -2686,16 +2885,18 @@ impl Core {
         // Nothing starts it again on the way out.
         self.desktop.hold();
         self.desktop.stop("shutdown").await;
+        // After the harness, so no command starts one again.
+        self.terms.shutdown().await;
     }
 }
 
-/// `hello.capabilities`: `desktop` when the desktop can run, and `record`
-/// when a recording can be made of it.
+/// `hello.capabilities`: `terminals` always, `desktop` when the desktop
+/// can run, and `record` when a recording can be made of it.
 fn capabilities(desktop: bool, record: bool) -> Vec<Capability> {
     match (desktop, record) {
-        (true, true) => vec![Capability::Desktop, Capability::Record],
-        (true, false) => vec![Capability::Desktop],
-        (false, _) => Vec::new(),
+        (true, true) => vec![Capability::Terminals, Capability::Desktop, Capability::Record],
+        (true, false) => vec![Capability::Terminals, Capability::Desktop],
+        (false, _) => vec![Capability::Terminals],
     }
 }
 
@@ -3115,10 +3316,13 @@ mod tests {
     fn hello_says_record_when_the_recorder_can_run() {
         assert_eq!(
             capabilities(true, true),
-            [Capability::Desktop, Capability::Record]
+            [Capability::Terminals, Capability::Desktop, Capability::Record]
         );
-        assert_eq!(capabilities(true, false), [Capability::Desktop]);
-        assert_eq!(capabilities(false, true), []);
+        assert_eq!(
+            capabilities(true, false),
+            [Capability::Terminals, Capability::Desktop]
+        );
+        assert_eq!(capabilities(false, true), [Capability::Terminals]);
     }
 
     /// The connection sends what is queued once it sees the stop, and then
@@ -3147,7 +3351,7 @@ mod tests {
         let (stop, mut stopped) = watch::channel(false);
         let (target, _target) = watch::channel(Target::default());
         let forwarder = "127.0.0.1:9".parse().expect("address");
-        let (core, _task) = {
+        let (core, _task, _terms) = {
             let _rt = rt.enter();
             start(
                 settings,

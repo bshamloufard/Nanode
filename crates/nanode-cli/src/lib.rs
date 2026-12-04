@@ -10,6 +10,7 @@
 //!   token refresh and close codes, reporting to a [`client::Handler`].
 //! - [`api::Api`]: the HTTP API; [`session::Sessions`]: Supabase sign-in.
 //! - [`output::Printer`]: output for people or `--json`.
+//! - [`term`]: a terminal in a thread's machine.
 //! - [`cli`]: the commands.
 
 pub mod api;
@@ -19,3 +20,4 @@ pub mod config;
 pub mod log;
 pub mod output;
 pub mod session;
+pub mod term;

@@ -12,6 +12,7 @@ rust-version = "1.97"
 # Versions are pinned here once so every crate agrees. Add a dependency here
 # first, then refer to it with `workspace = true`.
 [workspace.dependencies]
+aho-corasick = "1"
 anyhow = "1"
 async-trait = "0.1"
 aws-lc-rs = "1"
@@ -20,6 +21,7 @@ base64 = "0.23"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4", features = ["derive", "env"] }
+command-fds = { version = "0.3.3", features = ["tokio"] }
 des = "0.9"
 flate2 = "1.1"
 futures-util = "0.3"
@@ -31,6 +33,7 @@ hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 nix = { version = "0.32", features = ["fs", "process", "signal"] }
+pty-process = { version = "0.5.4", features = ["async"] }
 rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "query", "multipart", "stream", "system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }

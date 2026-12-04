@@ -612,7 +612,7 @@ async fn empty_repositories_conflicts_and_submodules_round_trip() {
 #[tokio::test]
 async fn the_session_is_cut_to_its_last_line_and_redacted() {
     let cloud = Cloud::start().await;
-    let mut world = World::new();
+    let world = World::new();
     let secret = "nanode-dummy-proxy-77";
     world.ctx.redactor.add("proxy_token", secret);
     let log = format!(

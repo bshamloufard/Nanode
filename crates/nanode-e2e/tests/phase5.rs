@@ -311,6 +311,10 @@ async fn the_agent_sends_a_video() {
     sys.github
         .create_repo(REPO_OWNER, SITE, DEFAULT_BRANCH, &[("index.html", PAGE)])
         .expect("creating acme/site");
+    // A repository made after linking is seen once the user links again.
+    sys.link_github(&sys.user, &sys.github_user)
+        .await
+        .expect("linking again for acme/site");
 
     let thread = run_new(&sys, SITE, &video_prompt(free_port())).await;
     let turn_ms = sys

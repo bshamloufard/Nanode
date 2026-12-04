@@ -35,12 +35,34 @@
 //! push).
 //!
 //! Every request on both listeners is recorded with the credential it
-//! used ([`Credential`]). Webhook delivery is phase 6.
+//! used ([`Credential`]).
+//!
+//! **Users and linking** (`users`): GitHub users ([`FakeGitHub::create_user`])
+//! with a browser session a test sends as a cookie; the App's install page
+//! and authorise page on the git listener (it stands for
+//! `https://github.com`), which redirect at once to the App's callback URL
+//! with a `code`; the code exchange `POST /login/oauth/access_token`;
+//! `GET /user`, `GET /user/installations`,
+//! `GET /user/installations/{id}/repositories` with the user's token; and
+//! `GET /repos/{owner}/{repo}/collaborators/{username}/permission` with an
+//! installation token. A user's role on a repository is what a test sets
+//! ([`FakeGitHub::set_role`]); the owner account's user is admin.
+//!
+//! **CI and webhooks** (`ci`): a CI a test scripts per branch
+//! ([`FakeGitHub::script_ci`]) that runs when a push moves the branch (or
+//! on [`FakeGitHub::run_ci`]); the run's jobs and logs routes; and webhook
+//! deliveries signed with the App's webhook secret, including the same
+//! delivery again and one with a bad signature.
 //!
 //! Where the fake guessed, the code says "Guess:".
 
+mod ci;
 mod git;
 mod rest;
+mod users;
+
+pub use ci::{CiJob, CiScript, DeliveryInfo, RunInfo, RunOrigin, signature_256};
+pub use users::{SESSION_COOKIE, UserInfo};
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -123,6 +145,9 @@ pub struct AppInfo {
     /// The private key, PKCS#1 PEM as GitHub hands it out
     /// (`GITHUB_APP_PRIVATE_KEY`).
     pub private_key_pem: String,
+    /// The OAuth client secret (`GITHUB_APP_CLIENT_SECRET`), made at run
+    /// time.
+    pub client_secret: String,
 }
 
 impl std::fmt::Debug for AppInfo {
@@ -212,6 +237,18 @@ pub enum Credential {
         /// Whether it had expired.
         expired: bool,
     },
+    /// A known user access token of a GitHub App (`ghu_`).
+    UserToken {
+        /// The user it acts for.
+        user_id: u64,
+        /// Whether it had expired.
+        expired: bool,
+    },
+    /// A browser session cookie of a user.
+    Session {
+        /// The user.
+        user_id: u64,
+    },
     /// Something that is neither: a bad JWT, an unknown token, a malformed
     /// header. The reason is the fake's own words.
     Invalid(String),
@@ -224,6 +261,10 @@ pub enum Surface {
     Api,
     /// Git smart HTTP.
     Git,
+    /// The web pages and the OAuth routes on the git listener.
+    Web,
+    /// The short-lived log download URLs on the REST listener.
+    Logs,
 }
 
 /// One request as the fake received it.
@@ -297,8 +338,13 @@ pub(crate) const KNOWN_PERMISSIONS: &[&str] = &[
 pub(crate) struct App {
     pub id: u64,
     pub client_id: String,
+    pub client_secret: String,
     pub slug: String,
     pub key: RsaKey,
+    /// The first callback URL.
+    pub callback_url: Option<String>,
+    /// Webhook URL and secret.
+    pub webhook: Option<(String, String)>,
 }
 
 pub(crate) struct Installation {
@@ -350,6 +396,16 @@ pub(crate) struct World {
     pub pulls: Vec<Pull>,
     pub requests: Vec<RecordedRequest>,
     pub next_id: u64,
+    pub users: Vec<users::User>,
+    /// `(repo id, user id)` to role (`admin`, `maintain`, `write`,
+    /// `triage`, `read`).
+    pub roles: BTreeMap<(u64, u64), String>,
+    pub codes: BTreeMap<String, users::OAuthCode>,
+    pub user_tokens: BTreeMap<String, users::UserToken>,
+    pub ci_scripts: Vec<ci::Script>,
+    pub runs: Vec<ci::Run>,
+    pub log_urls: BTreeMap<String, (u64, DateTime<Utc>)>,
+    pub deliveries: Vec<ci::Delivery>,
 }
 
 impl World {
@@ -413,6 +469,10 @@ pub(crate) struct Shared {
     pub api_url: Url,
     pub git_url: Url,
     pub world: Mutex<World>,
+    /// Sends webhook deliveries.
+    pub hooks: reqwest::Client,
+    /// Pushes and deliveries still being handled in the background.
+    pub pending: std::sync::atomic::AtomicUsize,
 }
 
 impl Shared {
@@ -526,7 +586,22 @@ impl FakeGitHub {
                 pulls: Vec::new(),
                 requests: Vec::new(),
                 next_id: 1000,
+                users: Vec::new(),
+                roles: BTreeMap::new(),
+                codes: BTreeMap::new(),
+                user_tokens: BTreeMap::new(),
+                ci_scripts: Vec::new(),
+                runs: Vec::new(),
+                log_urls: BTreeMap::new(),
+                deliveries: Vec::new(),
             }),
+            hooks: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(ci::DELIVERY_TIMEOUT)
+                .build()
+                .map_err(std::io::Error::other)?,
+            pending: std::sync::atomic::AtomicUsize::new(0),
         });
         let api = serve_listener(rest::router(shared.clone()), api_listener)?;
         let git = serve_listener(git::router(shared.clone()), git_listener)?;
@@ -572,14 +647,34 @@ impl FakeGitHub {
             client_id: format!("Iv23fake{}", random_hex(12)),
             slug: slug.to_owned(),
             private_key_pem: key.private_pem(),
+            client_secret: random_hex(20),
         };
         w.apps.push(App {
             id,
             client_id: info.client_id.clone(),
+            client_secret: info.client_secret.clone(),
             slug: slug.to_owned(),
             key,
+            callback_url: None,
+            webhook: None,
         });
         info
+    }
+
+    /// Sets the App's (first) callback URL, where the install and
+    /// authorise pages send the browser.
+    pub fn set_callback_url(&self, app_id: u64, url: &str) {
+        if let Some(app) = self.shared.world().apps.iter_mut().find(|a| a.id == app_id) {
+            app.callback_url = Some(url.to_owned());
+        }
+    }
+
+    /// Sets the App's webhook URL and secret; deliveries go there from now
+    /// on.
+    pub fn set_webhook(&self, app_id: u64, url: &str, secret: &str) {
+        if let Some(app) = self.shared.world().apps.iter_mut().find(|a| a.id == app_id) {
+            app.webhook = Some((url.to_owned(), secret.to_owned()));
+        }
     }
 
     /// A valid App JWT for `app_id` (`iat` 60 s ago, `exp` in 9 minutes).
@@ -945,23 +1040,32 @@ impl FakeGitHub {
             .collect()
     }
 
-    /// Closes a pull request. False when unknown.
+    /// Closes a pull request. False when unknown. When it was open,
+    /// `pull_request` `closed` is sent in the background (see
+    /// [`Self::settle`]).
     pub fn close_pull_request(&self, owner: &str, name: &str, number: u64) -> bool {
-        let mut w = self.shared.world();
-        let Some(repo_id) = w.repo(owner, name).map(|r| r.id) else {
-            return false;
-        };
-        match w
-            .pulls
-            .iter_mut()
-            .find(|p| p.repo_id == repo_id && p.number == number)
-        {
-            Some(p) => {
-                p.state = "closed".to_owned();
-                true
+        let (repo_id, was_open) = {
+            let mut w = self.shared.world();
+            let Some(repo_id) = w.repo(owner, name).map(|r| r.id) else {
+                return false;
+            };
+            match w
+                .pulls
+                .iter_mut()
+                .find(|p| p.repo_id == repo_id && p.number == number)
+            {
+                Some(p) => {
+                    let was_open = p.state == "open";
+                    p.state = "closed".to_owned();
+                    (repo_id, was_open)
+                }
+                None => return false,
             }
-            None => false,
+        };
+        if was_open {
+            ci::pull_closed(&self.shared, repo_id, number);
         }
+        true
     }
 
     /// Every request so far on both listeners, in order.

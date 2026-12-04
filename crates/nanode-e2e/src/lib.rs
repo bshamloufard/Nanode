@@ -28,5 +28,5 @@ pub use nanode::{Device, Output, Records, Running, files_containing};
 pub use socket::Socket;
 pub use system::{
     AgentUser, BUNDLE_ID, DEFAULT_BRANCH, LOCAL_MACHINE_MICROS_PER_SEC, Options, REPO_NAME, REPO_OWNER,
-    SEED_FILE, SEED_TEXT, StartError, StoredEvent, System, TestUser, ThreadRow,
+    SEED_FILE, SEED_TEXT, StartError, StoredEvent, System, TestUser, ThreadRow, captured_log,
 };

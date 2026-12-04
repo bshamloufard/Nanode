@@ -292,7 +292,7 @@ fn single_file_archive(name: &str, data: &[u8]) -> std::io::Result<Vec<u8>> {
 }
 
 /// Whether the relative path `path` lies inside the directory `dir`.
-fn is_under(path: &str, dir: &str) -> bool {
+pub(crate) fn is_under(path: &str, dir: &str) -> bool {
     path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
 }
 
@@ -706,8 +706,10 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
         total_bytes,
     };
     // What is compared to skip a write: everything but the time and the
-    // event mark.
-    let fingerprint = serde_json::to_string(&manifest).map_err(|e| e.to_string())?;
+    // event mark. Kept in `last.json` as a hash: the manifest may hold what
+    // the agent wrote (a remote's URL).
+    let fingerprint = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
+    let fingerprint = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&fingerprint));
     manifest.created_at = Utc::now();
     manifest.at_seq = marks.at_seq;
     Ok(Built {

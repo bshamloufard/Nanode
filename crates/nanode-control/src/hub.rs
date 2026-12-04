@@ -12,7 +12,7 @@
 //! holds a per-thread lock from the append to the publish).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use nanode_proto::Event;
@@ -63,31 +63,67 @@ impl Closer {
     }
 }
 
-/// The sending half of a client socket: a bounded queue of text frames.
-/// A socket whose queue is full is closed with 4408 (client too slow).
+/// The most terminal output bytes queued for one client socket. Past it
+/// the socket is closed with 4408, as for a full queue.
+pub const MAX_QUEUED_BINARY_BYTES: usize = 4 * 1024 * 1024;
+
+/// A frame queued for a client socket.
+#[derive(Debug)]
+pub enum Outbound {
+    /// A JSON message.
+    Text(Arc<str>),
+    /// A terminal output frame, header included.
+    Binary(bytes::Bytes),
+}
+
+/// The receiving end of a client socket's queue.
+#[derive(Debug)]
+pub struct ClientQueue {
+    rx: mpsc::Receiver<Outbound>,
+    binary_bytes: Arc<AtomicUsize>,
+}
+
+impl ClientQueue {
+    /// The next frame to write; `None` once every sender is gone.
+    pub async fn recv(&mut self) -> Option<Outbound> {
+        let frame = self.rx.recv().await?;
+        if let Outbound::Binary(bytes) = &frame {
+            self.binary_bytes.fetch_sub(bytes.len(), Ordering::Relaxed);
+        }
+        Some(frame)
+    }
+}
+
+/// The sending half of a client socket: a bounded queue of frames. A
+/// socket whose queue is full, or holds more than
+/// [`MAX_QUEUED_BINARY_BYTES`] of terminal output, is closed with 4408
+/// (client too slow).
 #[derive(Debug, Clone)]
 pub struct ClientSink {
     /// The socket.
     pub id: SocketId,
     /// Its user.
     pub user_id: Uuid,
-    tx: mpsc::Sender<Arc<str>>,
+    tx: mpsc::Sender<Outbound>,
+    binary_bytes: Arc<AtomicUsize>,
     closer: Arc<Closer>,
 }
 
 impl ClientSink {
     /// A sink and the queue's receiving end.
-    pub fn new(user_id: Uuid, capacity: usize) -> (Self, mpsc::Receiver<Arc<str>>, Arc<Closer>) {
+    pub fn new(user_id: Uuid, capacity: usize) -> (Self, ClientQueue, Arc<Closer>) {
         let (tx, rx) = mpsc::channel(capacity.max(1));
         let closer = Arc::new(Closer::default());
+        let binary_bytes = Arc::new(AtomicUsize::new(0));
         (
             Self {
                 id: next_id(),
                 user_id,
                 tx,
+                binary_bytes: binary_bytes.clone(),
                 closer: closer.clone(),
             },
-            rx,
+            ClientQueue { rx, binary_bytes },
             closer,
         )
     }
@@ -97,10 +133,35 @@ impl ClientSink {
         if self.closer.code().is_some() {
             return;
         }
-        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(text) {
-            tracing::info!(socket = self.id, "client too slow, closing");
-            self.closer.close(nanode_proto::client::close::TOO_SLOW);
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(Outbound::Text(text)) {
+            self.too_slow();
         }
+    }
+
+    /// Queue a terminal output frame; a full queue, or one past
+    /// [`MAX_QUEUED_BINARY_BYTES`], closes the socket with 4408.
+    pub fn send_binary(&self, frame: bytes::Bytes) {
+        if self.closer.code().is_some() {
+            return;
+        }
+        let len = frame.len();
+        let queued = self.binary_bytes.fetch_add(len, Ordering::Relaxed) + len;
+        if queued > MAX_QUEUED_BINARY_BYTES {
+            self.binary_bytes.fetch_sub(len, Ordering::Relaxed);
+            self.too_slow();
+            return;
+        }
+        if let Err(e) = self.tx.try_send(Outbound::Binary(frame)) {
+            self.binary_bytes.fetch_sub(len, Ordering::Relaxed);
+            if matches!(e, mpsc::error::TrySendError::Full(_)) {
+                self.too_slow();
+            }
+        }
+    }
+
+    fn too_slow(&self) {
+        tracing::info!(socket = self.id, "client too slow, closing");
+        self.closer.close(nanode_proto::client::close::TOO_SLOW);
     }
 
     /// Queue a message.
@@ -113,6 +174,16 @@ impl ClientSink {
     /// Ask the socket to close.
     pub fn close(&self, code: u16) {
         self.closer.close(code);
+    }
+
+    /// Resolves when the socket is asked to close.
+    pub async fn closed(&self) {
+        self.closer.closed().await;
+    }
+
+    /// Whether the socket has been asked to close.
+    pub fn is_closed(&self) -> bool {
+        self.closer.code().is_some()
     }
 }
 
@@ -154,6 +225,23 @@ pub enum DaemonCmd {
         /// Where the answer goes.
         reply: tokio::sync::oneshot::Sender<Response>,
     },
+    /// `term.open` for a client's attach. The connection hands the answer
+    /// to the terminal relay under `ticket` before it reads another frame,
+    /// then tells `reply` whether the attach was made.
+    TermOpen {
+        /// The params.
+        open: nanode_proto::daemon::TermOpen,
+        /// The relay's opening.
+        ticket: u64,
+        /// `Ok` once `term.attached` is queued to the client; the daemon's
+        /// error otherwise. Dropped unanswered when the connection ends.
+        reply: tokio::sync::oneshot::Sender<Result<(), nanode_proto::common::ErrorInfo>>,
+    },
+    /// A control-plane request whose answer nobody waits for
+    /// (`term.resize`, `term.detach`).
+    Notify(ControlCall),
+    /// The user's secrets changed: send `secrets.changed`.
+    SecretsChanged,
 }
 
 /// The registered daemon connection of a thread.

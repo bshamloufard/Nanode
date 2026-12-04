@@ -386,6 +386,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "command-fds"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b60b5124979fccd9addd89d8b97a1d6eebb4950694520c75ddd722535ea443f"
+dependencies = [
+ "nix 0.31.4",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1501,12 +1512,14 @@ dependencies = [
 name = "nanode-daemon"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "async-trait",
  "axum",
  "base64 0.23.1",
  "chrono",
  "clap",
+ "command-fds",
  "des",
  "futures-util",
  "hex",
@@ -1515,7 +1528,8 @@ dependencies = [
  "nanode-proto",
  "nanode-provider-check",
  "nanode-sandbox",
- "nix",
+ "nix 0.32.0",
+ "pty-process",
  "rand 0.10.4",
  "reqwest",
  "rustls",
@@ -1574,7 +1588,7 @@ dependencies = [
  "hex",
  "hmac",
  "jsonwebtoken",
- "nix",
+ "nix 0.32.0",
  "reqwest",
  "serde",
  "serde_json",
@@ -1634,7 +1648,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "nanode-fakes",
- "nix",
+ "nix 0.32.0",
  "reqwest",
  "serde",
  "serde_json",
@@ -1645,6 +1659,18 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "nix"
+version = "0.31.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
 ]
 
 [[package]]
@@ -1826,6 +1852,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "pty-process"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f0cff49b5194f464ce14bfaef7d6dba180889934e9bfa37ca5f2528ea515c0b"
+dependencies = [
+ "rustix",
+ "tokio",
 ]
 
 [[package]]
