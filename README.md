@@ -251,6 +251,41 @@ as comments. The fakes and sandboxes use ports 42000 to 42499
 `NANODE_APP_LINK_URL` are passed into the stack when set. Stopping takes
 about a minute, most of it Docker Desktop releasing the published ports.
 
+## The iOS app
+
+The app is in `ios/`: a Swift package with no interface (`ios/NanodeKit`:
+the wire types, the event log, sign-in, the API, the socket and the
+on-device store) under SwiftUI screens (`ios/App`). Decision 0022 says how
+it is put together; `docs/reports/ios-phase-a-b.md` says where it stands.
+It needs a Mac with Xcode 27 and [XcodeGen](https://github.com/yonaskolb/XcodeGen).
+
+```text
+(cd ios/NanodeKit && swift test)          # the package's tests, no simulator
+(cd ios && xcodegen generate)             # writes ios/Nanode.xcodeproj
+xcodebuild -project ios/Nanode.xcodeproj -scheme Nanode \
+  -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
+  -derivedDataPath ios/.build-xcode build
+```
+
+Against the local stack (`scripts/mac-dev-up.sh` in another terminal), in
+a booted simulator:
+
+```text
+set -a; . .nanode-dev/app.env; set +a
+xcrun simctl install booted ios/.build-xcode/Build/Products/Debug-iphonesimulator/Nanode.app
+xcrun simctl launch booted dev.nanode.app -nanodeURL "$NANODE_URL" \
+  -supabaseURL "$SUPABASE_URL" -publishableKey "$SUPABASE_PUBLISHABLE_KEY" \
+  -devEmail "$DEV_EMAIL" -devPassword "$DEV_PASSWORD"
+```
+
+The three addresses can also be typed on the sign-in screen (under
+Server), or set as the build's defaults in `ios/Config/Local.xcconfig`
+(copy `Local.xcconfig.example`; the file is not committed). `-devEmail`
+and `-devPassword` exist in debug builds only. `-demoScene new` runs the
+screens on sample data with no backend. `ios/Tests/exit-test-b.sh` is the
+test that cuts the network mid-stream and compares what the app stored
+with the server's log.
+
 ## Run it with your own keys
 
 None of this has been run against the real services yet; the first run

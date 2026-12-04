@@ -1,0 +1,10 @@
+// Copy to Local.xcconfig (ignored by git) and fill in.
+//
+// An xcconfig file reads // as the start of a comment, so an address is
+// written with $() between its two slashes.
+NANODE_URL = https:/$()/your-control-plane.example.com
+NANODE_SUPABASE_URL = https:/$()/your-project.supabase.co
+NANODE_SUPABASE_PUBLISHABLE_KEY = sb_publishable_your_key
+
+// Your Apple developer team, to run on a phone.
+DEVELOPMENT_TEAM = ABCDE12345

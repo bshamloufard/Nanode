@@ -29,6 +29,12 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NanodeDefaultPublishableKey</key>
+	<string>$(NANODE_SUPABASE_PUBLISHABLE_KEY)</string>
+	<key>NanodeDefaultSupabaseURL</key>
+	<string>$(NANODE_SUPABASE_URL)</string>
+	<key>NanodeDefaultURL</key>
+	<string>$(NANODE_URL)</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

@@ -1,0 +1,15 @@
+// Build settings both configurations share.
+//
+// The three NANODE_ values prefill the sign-in screen's Server fields. They
+// are not secrets (two addresses and Supabase's publishable key), but they
+// are the owner's, so they live in Local.xcconfig, which is not committed.
+// Without them the fields start empty and are typed in once on the phone.
+NANODE_URL =
+NANODE_SUPABASE_URL =
+NANODE_SUPABASE_PUBLISHABLE_KEY =
+
+// A real device needs the owner's Apple developer team; the simulator
+// needs none.
+DEVELOPMENT_TEAM =
+
+#include? "Local.xcconfig"

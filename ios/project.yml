@@ -22,6 +22,9 @@ targets:
   Nanode:
     type: application
     platform: iOS
+    configFiles:
+      Debug: Config/Base.xcconfig
+      Release: Config/Base.xcconfig
     dependencies:
       - package: NanodeKit
         product: NanodeProto
@@ -52,6 +55,10 @@ targets:
         # The local stack (scripts/dev-up.sh) serves plain HTTP on 127.0.0.1.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        # The sign-in screen's defaults, from Config/Local.xcconfig.
+        NanodeDefaultURL: "$(NANODE_URL)"
+        NanodeDefaultSupabaseURL: "$(NANODE_SUPABASE_URL)"
+        NanodeDefaultPublishableKey: "$(NANODE_SUPABASE_PUBLISHABLE_KEY)"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.nanode.app
@@ -67,7 +74,6 @@ targets:
         ENABLE_PREVIEWS: YES
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: "-"
-        DEVELOPMENT_TEAM: ""
         SUPPORTS_MACCATALYST: NO
         SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
 schemes:
