@@ -1,0 +1,70 @@
+# 0021 Daytona container sandboxes are allowed, by a setting
+
+Date: 2026-12-04. Status: decided by the owner ("use containers"), for
+the reason below. The details under "Rules" are provisional.
+
+## Why
+
+Nanode asked Daytona for `linux-vm` sandboxes only and refused to start
+on anything else (decision 0012, `docs/contracts/sandbox-provider.md`).
+The owner's Daytona account has no Linux VM sandboxes: its quota is for
+the `container` class alone, and Daytona's VM snapshots are offered to it
+in no region. Asked whether to wait for VM access or to accept
+containers, the owner chose containers.
+
+## What is given up
+
+A `linux-vm` sandbox "runs as a virtual machine with its own Linux
+kernel"; a `container` sandbox "shares the kernel of the host" (Daytona's
+isolation page). With a container, a fault in the kernel, or in Daytona's
+container runtime, is a way out of the sandbox that a VM does not offer.
+Everything Nanode itself enforces stays as it was: the agent runs as an
+unprivileged user that cannot gain capabilities, the daemon's firewall
+rules, and the rule that model keys never enter a sandbox.
+
+The service says which it has: the adapter reports `Isolation::Container`
+and the start-up log names the class.
+
+## What was seen on a real container sandbox (2026-12-04)
+
+One sandbox from Daytona's own `daytona-small` snapshot (Debian 13, kernel
+6.8, user `daytona` with passwordless `sudo`), not Nanode's image:
+
+- root inside it has every capability (`CapEff: 000001ffffffffff`);
+- an `inet` table with an output chain at the `raw` priority, a
+  `meta skuid` match and `reject with tcp reset` (the shape of the
+  daemon's rules) loads and reads back;
+- the rules bite: the `daytona` user is refused on `127.0.0.1:2280` (the
+  toolbox) while root is answered, and `169.254.169.254` is refused;
+- from inside, the service's Railway address, github.com, the npm
+  registry and PyPI answer; example.com and wikipedia.org are reset
+  (the account's tier restricts where a sandbox may connect).
+
+Not yet seen, because Daytona cannot yet pull Nanode's image: the daemon
+itself in a container, Chrome and the screen in a container, a stop and
+start with the real image.
+
+## Rules
+
+1. **`DAYTONA_SANDBOX_CLASS`** is `linux-vm` (the default) or `container`.
+   Any other value stops the service at start.
+2. **Every configured snapshot must be of that class**; the start-up check
+   refuses a snapshot of any other class and says which class was asked
+   for. Classes are not mixed.
+3. **The adapter reports what it has**: `Isolation::Vm` with a memory
+   pause for `linux-vm`, `Isolation::Container` with a disk pause for
+   `container`.
+4. **A container is stopped, not paused.** Daytona's `pause` is for VMs
+   only. For a container the adapter's `pause` stops the sandbox
+   (`PauseKind::Disk`: the filesystem is kept, the processes are lost) and
+   `resume` starts it and starts the daemon again. This is the path the
+   control plane already takes for a provider without a memory pause.
+5. **Create and lifecycle calls send only what the class accepts.** Fields
+   and actions Daytona documents as VM-only (`autoPauseInterval`, the
+   `pause` action) are not sent for a container; what replaces them
+   (for example `autoArchiveInterval`) is set so that Daytona never
+   stops, archives or deletes a sandbox by itself, as now.
+6. **`scripts/daytona-snapshot.sh`** makes a snapshot of either class
+   from the image in the registry.
+7. **The default stays `linux-vm`.** An operator who has VM sandboxes
+   changes nothing.
