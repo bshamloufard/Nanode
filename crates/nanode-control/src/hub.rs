@@ -777,11 +777,25 @@ impl Hub {
     }
 
     /// The terminals and desktop the daemon reported, for `caught_up`.
-    pub fn set_machine(&self, thread_id: Uuid, terminals: Vec<TerminalInfo>, desktop: DesktopInfo) {
+    /// Returns the desktop as it was before.
+    pub fn set_machine(
+        &self,
+        thread_id: Uuid,
+        terminals: Vec<TerminalInfo>,
+        desktop: DesktopInfo,
+    ) -> DesktopInfo {
         let mut inner = self.lock();
         let thread = inner.threads.entry(thread_id).or_default();
         thread.terminals = terminals;
-        thread.desktop = desktop;
+        std::mem::replace(&mut thread.desktop, desktop)
+    }
+
+    /// The desktop as a `desktop.state` event reported it, for `caught_up`.
+    /// Returns the desktop as it was before.
+    pub fn set_desktop(&self, thread_id: Uuid, desktop: DesktopInfo) -> DesktopInfo {
+        let mut inner = self.lock();
+        let thread = inner.threads.entry(thread_id).or_default();
+        std::mem::replace(&mut thread.desktop, desktop)
     }
 
     // ---- Daemon connections ----------------------------------------------
@@ -792,12 +806,29 @@ impl Hub {
         self.lock().daemons.insert(thread_id, link)
     }
 
-    /// Forget the thread's daemon connection if it is still `conn`.
+    /// Forget the thread's daemon connection if it is still `conn`. With no
+    /// daemon to report it, the desktop is not known to run: `caught_up`
+    /// says it is not, with the agent holding it, until a daemon reports
+    /// again.
     pub fn unregister_daemon(&self, thread_id: Uuid, conn: ConnId) {
         let mut inner = self.lock();
         if inner.daemons.get(&thread_id).is_some_and(|l| l.conn == conn) {
             inner.daemons.remove(&thread_id);
+            if let Some(thread) = inner.threads.get_mut(&thread_id) {
+                thread.desktop = DesktopInfo {
+                    running: false,
+                    control: ControlHolder::Agent,
+                };
+            }
         }
+    }
+
+    /// The desktop as the thread's daemon last reported it.
+    pub fn desktop(&self, thread_id: Uuid) -> DesktopInfo {
+        self.lock()
+            .threads
+            .get(&thread_id)
+            .map_or_else(|| ThreadHub::default().desktop, |t| t.desktop.clone())
     }
 
     /// The thread's daemon connection.

@@ -906,13 +906,31 @@ pub struct DesktopStart {
     pub height: Option<u32>,
 }
 
-/// `desktop.start` result.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// `desktop.start` result. Its `Debug` output leaves the path out.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopStartResult {
     /// The X display, such as `:1`.
     pub display: String,
-    /// Serves noVNC at `/vnc.html` and RFB over WebSocket at `/websockify`.
+    /// The bridge's port on the machine's loopback.
     pub web_port: u16,
+    /// The path the bridge serves under: `/`, a random segment made for
+    /// this start, `/`. noVNC is at `{web_path}vnc.html` and RFB over
+    /// WebSocket at `{web_path}websockify`; every other path is refused.
+    /// It is a credential (a page that can reach the port cannot guess
+    /// it) and is never logged. Empty from a daemon that has none, which
+    /// the control plane reads as `/`.
+    #[serde(default)]
+    pub web_path: String,
+}
+
+impl std::fmt::Debug for DesktopStartResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopStartResult")
+            .field("display", &self.display)
+            .field("web_port", &self.web_port)
+            .field("web_path", &"[redacted]")
+            .finish()
+    }
 }
 
 /// `desktop.control` params.
@@ -1083,6 +1101,18 @@ impl DaemonFrame {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_desktops_path_is_not_in_debug_output() {
+        let result = DesktopStartResult {
+            display: ":1".to_owned(),
+            web_port: 6080,
+            web_path: "/0123456789abcdef/".to_owned(),
+        };
+        let shown = format!("{result:?}");
+        assert!(shown.contains("6080"), "{shown}");
+        assert!(!shown.contains("0123456789abcdef"), "{shown}");
+    }
 
     #[test]
     fn daemon_frame_round_trip_and_rejections() {

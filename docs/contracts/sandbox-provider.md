@@ -22,7 +22,7 @@ the machine goes through the daemon, which is the same on every provider.
 | `destroy(ref)` | Delete the machine and its disk. Idempotent: destroying something already gone succeeds. |
 | `list(labels)` | Every machine the provider holds that carries all the given labels, in any state. The adapter pages through the vendor's list itself. Used by the sweep and by `create`'s idempotency where names are not unique. |
 | `exec(ref, spec)` | Run one program (`argv`, no shell) as `spec.user` with a timeout, and return its exit code and output. A program that runs past its timeout is killed and reported with exit code 124; one that cannot be started is reported with 127 (not found) or 126 (not executable). **Never resumes a machine**: on a machine that is not `Running` it fails with `Fatal` and changes nothing. Used to bootstrap, to diagnose and by the provider check, never for agent work. |
-| `expose_port(ref, port, ttl)` | A URL at which that one port inside the machine can be reached from the internet, expiring no later than `ttl` from now. The URL must be scoped to that port; an adapter never hands out a credential that reaches anything else in the machine. |
+| `expose_port(ref, port, ttl)` | A URL at which that one port inside the machine can be reached from the internet, expiring no later than `ttl` from now. The URL must be scoped to that port; an adapter never hands out a credential that reaches anything else in the machine. A port below 1024, or one in `capabilities().reserved_ports` (where the vendor's own agents listen), is refused with `Fatal`; a caller told which port to expose by what runs in the machine checks `may_expose` before asking. |
 | `revoke_port(ref, exposed)` | Make an exposed URL stop working before it expires. Idempotent. |
 
 ## Types
@@ -115,6 +115,7 @@ pub struct Capabilities {
     pub pool: Option<ResourcePool>,  // the account's total resources, where the vendor bounds concurrency that way
     pub rates: Rates,
     pub max_run: Option<Duration>,   // the longest a machine may run before the vendor stops it; None: no cap
+    pub reserved_ports: Vec<u16>,    // ports expose_port refuses besides those below 1024
 }
 
 pub enum LiveViewKind { NoVncPage, VncWebSocket }
@@ -207,10 +208,32 @@ daemon, the file and every program belong to the user running the provider.
   isolation class creates the strongest one and reports it in
   `capabilities()`. The control plane refuses to start with a provider whose
   isolation is `Process` unless `NANODE_ALLOW_INSECURE_LOCAL_PROVIDER=1`.
-- **Network policy.** Where the provider allows it, the adapter blocks cloud
-  metadata addresses (`169.254.0.0/16`, `fd00:ec2::/32`) at create. Where it
-  does not, `capabilities().blocks_metadata` is false and the daemon applies
-  a firewall rule at boot as a second-best measure.
+- **Network policy.** Nothing in a machine may reach a cloud metadata
+  service, which hands out the host account's credentials. Where the
+  provider allows it, the adapter blocks those addresses at create. Where
+  it does not, `capabilities().blocks_metadata` is false and the adapter
+  starts the daemon with `NANODE_FIREWALL=metadata`: the daemon then adds
+  rules, before anything of the agent runs, that refuse every outgoing
+  packet to these addresses for every user, root included, and reads them
+  back. If it cannot (no tool, no permission, a setting it does not
+  know), it does not start the agent, and the thread gets a
+  `harness_unavailable` notice that says why. A second-best measure: an
+  agent the owner has given root can remove the rules. The addresses, not
+  whole ranges, so link-local services a machine needs keep working:
+
+  | Address | Whose |
+  |---|---|
+  | `169.254.169.254` | AWS, Google Cloud, Azure, DigitalOcean, Oracle, OpenStack |
+  | `169.254.170.2`, `169.254.170.23` | AWS container and pod credentials |
+  | `100.100.100.200` | Alibaba Cloud |
+  | `fd00:ec2::254`, `fd00:ec2::23` | AWS over IPv6 |
+  | `fd20:ce::254` | Google Cloud over IPv6 |
+  | `fd00:c1::a9fe:a9fe` | Oracle over IPv6 |
+
+  Azure's `168.63.129.16` is left open: it is that platform's resolver
+  and DHCP server, and its credentials are served at `169.254.169.254`.
+  The local provider never asks for the rules: its machines are processes
+  on the operator's own computer.
 - **The image decides the isolation class** on vendors where that is how it
   works. The adapter checks at startup that the configured template yields
   the isolation it reports, and refuses to start otherwise.
@@ -222,14 +245,25 @@ daemon, the file and every program belong to the user running the provider.
 | Name | Isolation | Pause | Used for |
 |---|---|---|---|
 | `daytona` | VM | Memory | Production default. Daytona v0, below. |
-| `local` | Process | Memory | Development and tests. Runs the daemon as a child process, in its own process group, in a temporary directory. No isolation whatsoever. |
+| `local` | Process | Memory | Development and tests. Runs the daemon as a child process, in a session of its own, in a temporary directory. No isolation whatsoever. |
 
-**Local.** `pause` sends `SIGSTOP` to the machine's whole process group and
-`resume` sends `SIGCONT`, so the daemon, the harness and everything they
-started stop and continue together. `exec` runs the program in the
+**Local.** A machine is a process group led by a placeholder, which every
+`exec` joins, and one session per daemon started in it (with util-linux
+`setsid`; without it the daemon joins the machine's group as before). The
+daemon puts the agent, the desktop, the browser and the recorder in
+process groups of their own, and all of them stay in its session. `pause`
+sends `SIGSTOP` to every process of the group and of those sessions,
+`resume` sends `SIGCONT`, and `destroy` and a forced stop send `SIGKILL`,
+so the daemon, the harness and everything they started stop, continue and
+end together. A program that makes a session of its own leaves the
+machine: nothing Nanode starts does. `exec` runs the program in the
 machine's directory, as the user running the provider whatever `spec.user`
-says. `expose_port` returns a `http://127.0.0.1` URL and
-`revoke_port` does nothing. A fault mode, set in the provider's
+says. `expose_port` starts a small proxy on a loopback port of its own
+and returns `http://127.0.0.1:<proxy port>/<token>/`: only requests whose
+path starts with the random token are passed on, to that one port of the
+machine and nowhere else, without cookies or credentials. `revoke_port`
+and the expiry close the proxy and cut its open connections. Each
+exposure has its own port, so two are two browser origins. A fault mode, set in the provider's
 configuration (`lose_paused`), kills and removes a machine when it is
 paused, so `get` and `resume` report `NotFound`: the warm-is-lost path can
 be tested without a vendor.

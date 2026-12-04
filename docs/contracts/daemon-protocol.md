@@ -239,6 +239,10 @@ seconds to 10 seconds, with jitter, forever.
 - `next_event_n` is the `n` of the next durable event the daemon will send.
 - `turn_id` is the daemon's open turn, omitted when none is open.
 - `open_approvals` lists the approvals the daemon is still waiting on.
+- `capabilities` says what this machine can do: `desktop` when every
+  program the desktop needs was found, and `record` when the recorder can
+  run too. Without `desktop`, every `desktop.*` request answers
+  `desktop_unavailable`.
 
 `welcome`:
 
@@ -331,8 +335,8 @@ connection at a time; a second waits for the first to be answered.
 |---|---|---|
 | `capsule.begin` | `blobs: [{sha256, bytes}]`, `sha256` being the bare digest (64 lower-case hex, no `sha256:` prefix, unlike the manifest's blob references) | `missing: [{sha256, put_url}]`. Answered from the control plane's blob records. Each `put_url` accepts one object at that blob's key, of exactly the size the daemon named: `Content-Length` is signed into it, so the upload must send that header and a body of that length. |
 | `capsule.commit` | `manifest` (without `n`) | `capsule_n`. See capsule.md for the checks. |
-| `artifact.begin` | `kind`, `title`, `mime`, `bytes`, `duration_ms?` | `artifact_id`, `put_url` |
-| `artifact.commit` | `artifact_id` | none. The control plane appends `artifact.created`. |
+| `artifact.begin` | `kind` (`video`, `screenshot`, `file`, `diff`), `title` (1 to 500 characters), `mime`, `bytes`, `duration_ms?` (video) | `artifact_id`, `put_url`. See [Stored artifacts](#stored-artifacts). |
+| `artifact.commit` | `artifact_id` | none. The control plane checks the object is in storage at the size begun, appends `artifact.created`, and from then on counts the bytes as the thread's. |
 | `artifact.link` | `kind`, `title`, `url` | `artifact_id`. For things stored elsewhere. `url` must be `https`; `kind` may not be `pull_request`, which only `pr.open` makes (else `invalid_request`). |
 | `pr.open` | `repo` (`owner/name`), `head`, `base`, `title`, `body`, `draft?` | `url`, `number` |
 | `approval.request` | `kind`, `summary`, `details`, `item_id?` | `approval_id`. The decision arrives later as `approval.resolved`. No `expires_at`: the control plane sets that on `approval.requested` (never, in phase 1). |
@@ -362,9 +366,9 @@ connection at a time; a second waits for the first to be answered.
 | `term.detach` | `number` | none |
 | `fs.read` | `path`, `max_bytes?` | a directory listing or file contents, as in the client protocol |
 | `git.diff` | none | per-repository diffs against base, as in the client protocol |
-| `desktop.start` | `width?`, `height?` | `display` (the X display as a string, such as `:1`), `web_port` (serves a noVNC page at `/vnc.html` and RFB over WebSocket at `/websockify`) |
-| `desktop.stop` | none | none |
-| `desktop.control` | `holder` | none |
+| `desktop.start` | `width?`, `height?` | `display` (the X display as a string, such as `:1`), `web_port` (the bridge's port on the machine's loopback), `web_path` (`/`, a random segment made for this start, `/`: the bridge serves a noVNC page at `{web_path}vnc.html` and RFB over WebSocket at `{web_path}websockify` and refuses every other path. It is a credential and is never logged) |
+| `desktop.stop` | none | none. Ends every process of the desktop and of the agent's screen tools (browser, recorder), and waits until they are gone. Control goes back to the agent. |
+| `desktop.control` | `holder` (`agent`, `user`) | none. `user` is refused with `desktop_unavailable` while no desktop runs; `agent` always succeeds. |
 | `shutdown` | `reason` (a free string) | none. Stop the harness cleanly and exit. |
 
 Every control-plane request is safe to repeat except `term.open` without
@@ -374,6 +378,61 @@ anything changed.
 
 An error is `{ "code": "…", "message": "…" }`. A request that gets no answer
 in 60 seconds (300 for `capsule.write`) has failed.
+
+### Stored artifacts
+
+`artifact.begin` makes a pending artifact and answers a signed upload URL;
+the daemon uploads the bytes and calls `artifact.commit`.
+
+- **Media types.** `mime` must be one this kind may have: `video/mp4` for
+  a video; `image/png` or `image/jpeg` for a screenshot; for a file or a
+  diff those three, `text/plain`, `application/octet-stream`,
+  `application/zip` or `application/pdf`. None is a type a browser would
+  run. Anything else is `invalid_request`.
+- **The upload** must send `Content-Length` equal to `bytes` and
+  `Content-Type` equal to `mime`: both are signed into `put_url`.
+- **The window.** A pending artifact waits one hour for its commit, then
+  the sweep drops it and its object. `put_url` is good for 15 minutes and
+  never past two minutes before the end of that hour. Repeating
+  `artifact.begin` with the same `key` answers the same `artifact_id` and
+  a fresh URL; with less than a minute of the window left it is refused
+  (`invalid_request`: begin again under a new key).
+- **Refusals.** `quota_exceeded` over a cap in [Quotas](#quotas);
+  `thread_not_running` when the thread is not running at this
+  connection's generation; `artifact_not_found` from `artifact.commit`
+  for an id that is not this thread's or whose bytes are not in storage;
+  `invalid_request` for a second commit; `internal` when storage could
+  not be reached (the request may be repeated with the same key).
+- The daemon never names a storage path: the object's place follows from
+  the thread and the artifact's id.
+
+### The desktop
+
+Nothing of the desktop runs until `desktop.start` or one of the agent's
+screen tools asks for it. What the control plane can rely on:
+
+- **Start.** `desktop.start` on a running desktop answers the running one
+  and starts nothing. A start that fails answers `internal` (it may be
+  tried again); `desktop_unavailable` means this machine has no desktop at
+  all. `web_port` and `web_path` stay the same for as long as the desktop
+  runs, across restarts of its parts; a new start makes a new `web_path`.
+  The `display` can change when the display server had to be started
+  again and its number was taken.
+- **Who holds control.** Control goes back to the agent whenever the
+  desktop stops, for any reason. The daemon never gives control to the
+  user by itself.
+- **State.** Every start, stop and change of holder appends
+  `desktop.state` and shows in `status.desktop`. A restart of a part is
+  not a change of state. The last `desktop.state` sent is always true.
+- **Pause.** `capsule.write` with reason `pause` first ends the screen
+  tools and the desktop, appends `desktop.state` (`running: false`,
+  reason `pause`), and only then writes the capsule: when it answers,
+  no process of the desktop is left. From then on nothing starts a
+  desktop (`desktop.start` answers `internal`, a tool is refused) until
+  the daemon says `hello` again, an `input` arrives, the capsule write
+  fails or is refused, or 10 minutes have passed.
+- **Exit.** The desktop and the screen tools never outlive the daemon: a
+  daemon that starts ends whatever an earlier one left.
 
 ## Inputs and turns
 
@@ -499,17 +558,17 @@ Per-thread limits. Defaults are configuration of the control plane.
 | `manifest_invalid` | `res` to `capsule.begin`, `capsule.commit` | Wrong `thread_id`, a malformed blob reference, an unknown `schema`, a blob named with two sizes, or a blob other than the empty one named with 0 bytes |
 | `blob_missing` | `res` to `capsule.commit` | A referenced blob is not in storage |
 | `blob_too_large` | `res` to `capsule.begin`, `capsule.commit` | A blob over the per-blob cap |
-| `artifact_not_found` | `res` to `artifact.commit` | No such artifact, or its bytes were not uploaded |
+| `artifact_not_found` | `res` to `artifact.commit` | No such artifact in this thread, or its bytes were not uploaded |
 | `approval_not_found` | `res` to `approval.cancel` | No such approval in this thread |
 | `repo_not_attached` | `res` to `pr.open`; git proxy 404 | The repository is not the thread's |
 | `repo_not_accessible` | `res` to `pr.open`; git proxy 403 | The repository's GitHub App installation is not linked to the thread's user |
 | `github_error` | `res` to `pr.open`; git proxy 502 | GitHub did not answer as expected |
 | `terminal_not_found` | `res` from the daemon | No terminal with that number or id |
 | `path_not_found` | `res` to `fs.read` | No such path |
-| `desktop_unavailable` | `res` to `desktop.*` | The image has no desktop |
-| `harness_unavailable` | `res` from the daemon | The harness is not running (three crashes in five minutes) |
+| `desktop_unavailable` | `res` to `desktop.*` | The machine has no desktop (a program it needs is missing); or `desktop.control` asked to give the user control while no desktop runs |
+| `harness_unavailable` | `res` from the daemon | The harness is not running: three crashes in five minutes, no harness or no usable agent user in the machine, or the metadata firewall the daemon was asked for (`NANODE_FIREWALL`, sandbox-provider.md) is not in place |
 | `unauthorized` | git proxy 401 | Missing or invalid git token |
-| `thread_not_running` | model and git proxy 403; `res` to `capsule.begin`, `capsule.commit` | The thread is not `waking`, `active` or `pausing`. For a capsule request also: the daemon's generation is no longer the thread's, or the thread is `waking` with its restore not yet done |
+| `thread_not_running` | model and git proxy 403; `res` to `capsule.begin`, `capsule.commit`, `artifact.begin`, `artifact.commit` | The thread is not `waking`, `active` or `pausing`. For a capsule or artifact request also: the daemon's generation is no longer the thread's. For a capsule request also: the thread is `waking` with its restore not yet done |
 | `proxy_unauthorized` | model proxy 401 | Missing, invalid or expired proxy token |
 | `budget_exceeded` | model proxy 402 | The thread or monthly budget is spent |
 | `approval_required` | git proxy `report-status` | A push to the default branch without a matching approval |

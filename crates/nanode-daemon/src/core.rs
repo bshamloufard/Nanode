@@ -15,13 +15,13 @@ use chrono::Utc;
 use nanode_proto::capsule::EnvPart;
 use nanode_proto::codes;
 use nanode_proto::daemon::{
-    Abort, ApprovalCancel, ApprovalRequest, ApprovalRequestResult, ApprovalResolution, CapsuleWriteReason,
-    CapsuleWriteResult, ControlCall, ControlRequest, ControlToDaemon, DaemonCall, DaemonConfig, DaemonEvent,
-    DaemonRequest, DaemonToControl, HarnessStatus, InputKind, PrOpen, PrOpenResult, Response, Restore,
-    RestoreDone, Welcome,
+    Abort, ApprovalCancel, ApprovalRequest, ApprovalRequestResult, ApprovalResolution, Capability,
+    CapsuleWriteReason, CapsuleWriteResult, ControlCall, ControlRequest, ControlToDaemon, DaemonCall,
+    DaemonConfig, DaemonEvent, DaemonRequest, DaemonToControl, DesktopStartResult, HarnessStatus, InputKind,
+    PrOpen, PrOpenResult, Response, Restore, RestoreDone, Welcome,
 };
 use nanode_proto::events::{
-    ContextCompacted, EventData, InputCancelled, InputConsumed, Notice, NoticeLevel,
+    ContextCompacted, DesktopState, EventData, InputCancelled, InputConsumed, Notice, NoticeLevel,
     PushDefaultBranchDetails, TurnCompleted, TurnStarted, TurnTrigger,
 };
 use nanode_proto::{
@@ -90,6 +90,21 @@ enum Internal {
     },
     /// `bash.check` let pushes through on these approvals.
     PushApprovalsUsed(Vec<PushApproval>),
+    /// A screen tool's request to the control plane (`artifact.*`), kept
+    /// until its deadline.
+    ToolRequest {
+        call: Box<DaemonCall>,
+        deadline: Instant,
+        reply: oneshot::Sender<Result<Value, ErrorInfo>>,
+    },
+    /// The desktop started, stopped or changed hands.
+    Desktop(DesktopState),
+    /// The desktop and the screen tools of a pause or a repair have
+    /// stopped: its `capsule.write` (connection, request id) may be asked.
+    ScreenStopped {
+        request: (u64, u64),
+        repair: bool,
+    },
 }
 
 /// A restore's result, with what of its manifest the core takes over.
@@ -151,6 +166,7 @@ const APPROVAL_TITLE: &str = "nanode-approval";
 pub fn start(
     settings: Settings,
     users: Resolution,
+    firewall_problem: Option<String>,
     boot_id: Uuid,
     stop: watch::Sender<bool>,
     target: watch::Sender<Target>,
@@ -167,7 +183,25 @@ pub fn start(
         Resolution::Switch(user) => (Runner::new(Some(user)), None),
         Resolution::Fatal(e) => (Runner::new(None), Some((NoticeLevel::Error, e))),
     };
-    let fatal = matches!(user_problem, Some((NoticeLevel::Error, _)));
+    let user_fatal = matches!(user_problem, Some((NoticeLevel::Error, _)));
+    // The metadata firewall was asked for and is not in place (S10).
+    let fatal = user_fatal || firewall_problem.is_some();
+    let desktop = crate::desktop::Desktop::with_setup(
+        runner.clone(),
+        &settings.workspace,
+        crate::desktop::Setup::find(
+            &settings.exe,
+            agent_home(&runner, &settings),
+            crate::files::run_dir(&settings.home),
+        ),
+    );
+    if let Some(why) = desktop.unavailable() {
+        tracing::info!(%why, "this machine has no desktop");
+    }
+    let reports = internal_tx.clone();
+    desktop.report_to(move |state| {
+        let _ = reports.send(Internal::Desktop(state));
+    });
     let mut timing = Timing::default();
     if let Some(ms) = settings.test.offline_abort_ms {
         timing.offline_abort = Duration::from_millis(ms);
@@ -198,6 +232,14 @@ pub fn start(
         setup_done: false,
         shutdown_requested: false,
         http: capsule::transfer::client(),
+        tools: crate::tools::Tools::new(
+            desktop.clone(),
+            runner.clone(),
+            &settings,
+            tool_requests(internal_tx.clone()),
+            open_run(target.subscribe()),
+        ),
+        desktop,
         settings,
         runner,
         boot_id,
@@ -262,12 +304,16 @@ pub fn start(
     harness::end_leftover(&core.settings.home);
     if let Some((level, message)) = user_problem {
         tracing::warn!(%message, "agent user");
-        if fatal {
+        if user_fatal {
             let message = format!("{message}; the harness is not started");
             core.notice(level, codes::HARNESS_UNAVAILABLE, &message);
         } else {
             core.notice(level, codes::AGENT_RUNS_AS_ROOT, &message);
         }
+    }
+    if let Some(message) = firewall_problem {
+        let message = format!("{message}; the harness is not started");
+        core.notice(NoticeLevel::Error, codes::HARNESS_UNAVAILABLE, &message);
     }
     if let Err(e) = socket::serve(&core.settings.home, &core.runner, core.local_tx.clone()) {
         tracing::error!(error = format!("{e:#}"), "cannot serve the local socket");
@@ -386,6 +432,9 @@ enum Purpose {
     Cancel,
     /// `capsule.begin` or `capsule.commit` for the capsule writer.
     Capsule(oneshot::Sender<Result<Value, ErrorInfo>>),
+    /// `artifact.*` for a screen tool. Dropped unanswered at its deadline,
+    /// which the tool set: the tool then knows only that no answer came.
+    Tool(oneshot::Sender<Result<Value, ErrorInfo>>),
 }
 
 /// A request the capsule writer makes of the control plane.
@@ -403,6 +452,11 @@ struct PendingRequest {
 struct Core {
     settings: Settings,
     runner: Runner,
+    /// The machine's one desktop (phase 5 seam; `desktop.rs`). The
+    /// `desktop.*` requests and the screen tools share it.
+    desktop: crate::desktop::Desktop,
+    /// The browser, pixel and recording tools (`tools.rs`).
+    tools: crate::tools::Tools,
     boot_id: Uuid,
     timing: Timing,
     harness_version: String,
@@ -428,7 +482,7 @@ struct Core {
     outbox: Outbox,
     mark: InputMark,
     last_activity: chrono::DateTime<Utc>,
-    last_status: Option<(Option<Uuid>, i64, HarnessStatus, bool)>,
+    last_status: Option<(Option<Uuid>, i64, HarnessStatus, bool, nanode_proto::DesktopInfo)>,
     last_status_at: Instant,
 
     harness: HarnessStatus,
@@ -555,6 +609,9 @@ impl Core {
     fn on_msg(&mut self, msg: Msg) {
         match msg {
             Msg::Hello(reply) => {
+                // Saying hello again, the machine runs: after a pause it
+                // was resumed, so the desktop may start again.
+                self.desktop.release();
                 let _ = reply.send(HelloState {
                     harness_version: self.harness_version.clone(),
                     last_input_seq: self.mark.mark(),
@@ -566,6 +623,10 @@ impl Core {
                         .filter(|a| !matches!(a.waiter, Waiter::Gone))
                         .filter_map(|a| a.approval_id)
                         .collect(),
+                    capabilities: capabilities(
+                        self.desktop.unavailable().is_none(),
+                        crate::record::can_record(),
+                    ),
                 });
             }
             Msg::Connected {
@@ -693,12 +754,17 @@ impl Core {
                 let tags = self.outbox.ack(ack.n);
                 self.acknowledge(&tags);
             }
-            ControlToDaemon::Input(input) => self.on_input(Waiting {
-                seq: input.seq,
-                kind: input.kind,
-                mode: input.mode,
-                text: input.text,
-            }),
+            ControlToDaemon::Input(input) => {
+                // An input means the thread runs: a pause, if one was on
+                // its way, gave way, and the desktop may start again.
+                self.desktop.release();
+                self.on_input(Waiting {
+                    seq: input.seq,
+                    kind: input.kind,
+                    mode: input.mode,
+                    text: input.text,
+                });
+            }
             ControlToDaemon::Abort(abort) => self.on_abort(&abort),
             ControlToDaemon::ApprovalResolved(resolution) => self.on_resolved(&resolution),
             ControlToDaemon::Token(tokens) => self.set_tokens(&tokens.proxy_token, &tokens.git_token),
@@ -724,22 +790,50 @@ impl Core {
                 // A write in progress is finished first; the harness is
                 // stopped on the way out, and starts no new work meanwhile.
                 self.shutdown_requested = true;
+                // The answer is queued before the stop: the connection
+                // sends what is queued once it sees the stop, then closes.
+                self.send(DaemonToControl::Res(Response::done(req.id)));
                 if !self.capsules.is_running() {
                     let _ = self.stop.send(true);
                 }
-                Response::done(req.id)
+                return;
             }
             ControlCall::CapsuleWrite(w) => {
                 tracing::info!(reason = ?w.reason, "capsule.write");
-                if self.restore_failed || self.shutdown_requested {
-                    Response::failure(
-                        req.id,
-                        ErrorInfo::new(codes::INTERNAL, "no capsule can be written now"),
-                    )
-                } else {
-                    self.ask_write(Some(req.id), w.reason == CapsuleWriteReason::Repair);
+                let repair = w.reason == CapsuleWriteReason::Repair;
+                if matches!(w.reason, CapsuleWriteReason::Pause | CapsuleWriteReason::Repair) {
+                    // The machine may be frozen the moment this is answered,
+                    // and the desktop runs outside its process group: the
+                    // write is asked only once nothing of the desktop runs
+                    // and its stop is reported.
+                    // The browser and a recording end first, briefly, so
+                    // that neither is left half-stopped by the kill. From
+                    // here no desktop starts until the machine runs again
+                    // (a hello, an input, or a write that fails).
+                    self.desktop.hold();
+                    let tools = self.tools.clone();
+                    let desktop = self.desktop.clone();
+                    let internal = self.internal_tx.clone();
+                    let request = (self.conn_gen, req.id);
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), tools.stop()).await;
+                        desktop.kill_now();
+                        desktop.stop("pause").await;
+                        let _ = internal.send(Internal::ScreenStopped { request, repair });
+                    });
                     return;
                 }
+                match self.refuse_write(req.id) {
+                    Some(res) => res,
+                    None => {
+                        self.ask_write(Some(req.id), repair);
+                        return;
+                    }
+                }
+            }
+            ControlCall::DesktopStart(_) | ControlCall::DesktopStop(_) | ControlCall::DesktopControl(_) => {
+                self.on_desktop_request(req);
+                return;
             }
             other => Response::failure(
                 req.id,
@@ -750,6 +844,71 @@ impl Core {
             ),
         };
         self.send(DaemonToControl::Res(res));
+    }
+
+    /// `desktop.start`, `desktop.stop` and `desktop.control`. Starting takes
+    /// seconds, so each runs in a task of its own and answers on the
+    /// connection it came on (none, if that one is gone by then).
+    fn on_desktop_request(&mut self, req: ControlRequest) {
+        let desktop = self.desktop.clone();
+        let tools = self.tools.clone();
+        let link = self.link.clone();
+        let id = req.id;
+        let unavailable = |why: String| ErrorInfo::new(codes::DESKTOP_UNAVAILABLE, why);
+        // `desktop_unavailable` only for what has no desktop to offer; a
+        // desktop that failed (to start, or held for a pause) is `internal`.
+        let failure = move |e: crate::desktop::DesktopError| match e {
+            crate::desktop::DesktopError::Unavailable(_) => unavailable(e.to_string()),
+            _ => ErrorInfo::new(codes::INTERNAL, e.to_string()),
+        };
+        tokio::spawn(async move {
+            let res = match req.call {
+                ControlCall::DesktopStart(params) => {
+                    match crate::desktop::check_size(params.width, params.height) {
+                        Err(why) => Response::failure(id, ErrorInfo::new(codes::INVALID_REQUEST, why)),
+                        Ok(size) => match desktop.start(size).await {
+                            Ok(started) => {
+                                let result = DesktopStartResult {
+                                    display: started.screen.display,
+                                    web_port: started.web_port,
+                                    web_path: started.web_path.expose().to_owned(),
+                                };
+                                Response::success(id, &result).unwrap_or_else(|e| {
+                                    Response::failure(id, ErrorInfo::new(codes::INTERNAL, e.to_string()))
+                                })
+                            }
+                            Err(e) => Response::failure(id, failure(e)),
+                        },
+                    }
+                }
+                ControlCall::DesktopStop(_) => match desktop.unavailable() {
+                    Some(why) => Response::failure(id, unavailable(why.to_owned())),
+                    None => {
+                        // What draws on the desktop ends before it does.
+                        let _ = tokio::time::timeout(Duration::from_secs(5), tools.stop()).await;
+                        desktop.stop("stopped").await;
+                        Response::done(id)
+                    }
+                },
+                ControlCall::DesktopControl(params) => match desktop.unavailable() {
+                    Some(why) => Response::failure(id, unavailable(why.to_owned())),
+                    None => match desktop.control(params.holder).await {
+                        Ok(()) => Response::done(id),
+                        Err(e) => Response::failure(id, failure(e)),
+                    },
+                },
+                other => Response::failure(
+                    id,
+                    ErrorInfo::new(
+                        codes::UNKNOWN_METHOD,
+                        format!("{} is not a desktop request", other.tag()),
+                    ),
+                ),
+            };
+            if let Some(link) = link {
+                let _ = link.send(DaemonToControl::Res(res));
+            }
+        });
     }
 
     /// Sends on the connection, when there is one.
@@ -771,6 +930,7 @@ impl Core {
             self.mark.mark(),
             self.harness.clone(),
             self.dirty(),
+            self.desktop.info(),
         );
         let due = self.last_status_at.elapsed() >= self.timing.status;
         if !force && !due && self.last_status.as_ref() == Some(&now_state) {
@@ -782,8 +942,15 @@ impl Core {
         }
         self.last_status = Some(now_state.clone());
         self.last_status_at = Instant::now();
-        let (turn, mark, harness, dirty) = now_state;
-        self.send(messages::status(turn, mark, self.last_activity, harness, dirty));
+        let (turn, mark, harness, dirty, desktop) = now_state;
+        self.send(messages::status(
+            turn,
+            mark,
+            self.last_activity,
+            harness,
+            dirty,
+            desktop,
+        ));
     }
 
     /// The open turn as the control plane knows it.
@@ -1075,13 +1242,7 @@ impl Core {
             "PATH".to_owned(),
             var("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".to_owned()),
         ));
-        let home = match self.runner.user() {
-            Some(user) => user
-                .home
-                .clone()
-                .unwrap_or_else(|| self.settings.fallback_agent_home()),
-            None => var("HOME").map_or_else(|| self.settings.fallback_agent_home(), PathBuf::from),
-        };
+        let home = agent_home(&self.runner, &self.settings);
         env.push(("HOME".to_owned(), home.to_string_lossy().into_owned()));
         env.push((
             "LANG".to_owned(),
@@ -1101,6 +1262,11 @@ impl Core {
         ));
         env.push(("PI_OFFLINE".to_owned(), "1".to_owned()));
         env.extend(gitsetup::git_env(&self.settings.git_config()));
+        if let Some(file) = self.desktop.env_file() {
+            // Pi runs commands with `bash -c`, which reads this first: once
+            // the desktop is up it exports `DISPLAY`, before that nothing.
+            env.push(("BASH_ENV".to_owned(), file.to_string_lossy().into_owned()));
+        }
         let thread = self.thread_id.map(|t| t.to_string()).unwrap_or_default();
         Launch {
             program: self.settings.pi_bin.clone(),
@@ -1472,7 +1638,9 @@ impl Core {
         });
         self.items = Items::default();
         self.publish_turn();
-        let tag = self.emit(
+        // Staged, then the mark saved, then sent: a daemon killed right
+        // after the control plane has the event has the mark on disk too.
+        let staged = self.stage(
             Some(id),
             EventData::TurnStarted(TurnStarted {
                 trigger,
@@ -1480,7 +1648,7 @@ impl Core {
             }),
         );
         if let Some(turn) = self.turn.as_mut() {
-            turn.started_tag = tag;
+            turn.started_tag = staged.as_ref().map(|(_, tag)| *tag);
         }
         // Inputs Pi wrote to the session before this point are settled now
         // that the event recording their fate exists.
@@ -1494,6 +1662,9 @@ impl Core {
             self.handed.retain(|h| !(h.seen && h.in_turn_started));
             let fate = self.started_fate();
             self.settle_started(fate, seen);
+        }
+        if let Some((event, _)) = staged {
+            self.transmit(event);
         }
     }
 
@@ -1555,10 +1726,16 @@ impl Core {
         self.emit_outs(outs);
         let by = self.run_abort.take();
         let fate = self.started_fate();
-        let Some(turn) = self.turn.take() else {
+        let turn = self.turn.take();
+        self.publish_turn();
+        // A recording the run did not stop is discarded with it, however the
+        // run ended. After the turn is published as closed, so that no
+        // recording starts in it once this discard has looked.
+        let tools = self.tools.clone();
+        tokio::spawn(async move { tools.run_ended().await });
+        let Some(turn) = turn else {
             return;
         };
-        self.publish_turn();
         let (status, error, aborted_by) = if aborted {
             (TurnStatus::Aborted, None, by)
         } else if let Some(message) = &turn.last_error {
@@ -1595,6 +1772,9 @@ impl Core {
     fn on_pi_exit(&mut self, how: &str) {
         tracing::warn!(%how, "the harness exited");
         self.pi = None;
+        // The browser and a recording do not outlive the harness.
+        let tools = self.tools.clone();
+        tokio::spawn(async move { tools.stop().await });
         self.pi_ready = false;
         if let Some((_, Cmd::Prompt(input))) = self.in_flight.take() {
             self.waiting.insert(input.seq, input);
@@ -1820,11 +2000,18 @@ impl Core {
     }
 
     fn add_request(&mut self, key: String, call: DaemonCall, purpose: Purpose) {
+        let deadline = Instant::now() + self.timing.request_timeout;
+        self.add_request_until(key, call, purpose, deadline);
+    }
+
+    /// Sends a request now if the link is up, and again after every
+    /// reconnect with the same key, until it is answered or `deadline`.
+    fn add_request_until(&mut self, key: String, call: DaemonCall, purpose: Purpose, deadline: Instant) {
         self.requests.push(PendingRequest {
             key,
             call,
             id: None,
-            deadline: Instant::now() + self.timing.request_timeout,
+            deadline,
             purpose,
         });
         let i = self.requests.len() - 1;
@@ -1904,7 +2091,7 @@ impl Core {
                 }
             }
             Purpose::Cancel => {}
-            Purpose::Capsule(reply) => {
+            Purpose::Capsule(reply) | Purpose::Tool(reply) => {
                 let _ = reply.send(outcome);
             }
         }
@@ -1931,6 +2118,14 @@ impl Core {
             "bash.check" => self.check_bash(request.params, reply),
             "record_setup_step" => {
                 let _ = reply.send(self.record_setup_step(&request.params));
+            }
+            method if crate::tools::serves(method) => {
+                // A browser step or a recording takes seconds: off the loop.
+                let tools = self.tools.clone();
+                tokio::spawn(async move {
+                    let answer = tools.call(&request.method, &request.params).await;
+                    let _ = reply.send(answer);
+                });
             }
             other => {
                 let _ = reply.send(Err(ErrorInfo::new(
@@ -2099,6 +2294,38 @@ impl Core {
                     }
                 }
             }
+            Internal::ToolRequest {
+                call,
+                deadline,
+                reply,
+            } => {
+                let key = self.new_key("tool");
+                self.add_request_until(key, *call, Purpose::Tool(reply), deadline);
+            }
+            Internal::Desktop(state) => {
+                tracing::info!(running = state.running, control = %state.control, reason = %state.reason, "desktop");
+                // `status` follows from the run loop, which sees the change.
+                self.emit(None, EventData::DesktopState(state));
+            }
+            Internal::ScreenStopped {
+                request: (conn, id),
+                repair,
+            } => {
+                // The desktop's stop came through this same channel first,
+                // so its event is already out.
+                if conn != self.conn_gen {
+                    return;
+                }
+                match self.refuse_write(id) {
+                    Some(res) => {
+                        // No capsule, so the control plane will not pause
+                        // on this answer.
+                        self.desktop.release();
+                        self.send(DaemonToControl::Res(res));
+                    }
+                    None => self.ask_write(Some(id), repair),
+                }
+            }
         }
     }
 
@@ -2143,6 +2370,17 @@ impl Core {
                 remote: gitsetup::remote_url(r),
             }),
             base_dir: PathBuf::from(capsule::recipe::BASE_DIR),
+        })
+    }
+
+    /// The answer to `capsule.write` request `id` when no capsule can be
+    /// written now.
+    fn refuse_write(&self, id: u64) -> Option<Response> {
+        (self.restore_failed || self.shutdown_requested).then(|| {
+            Response::failure(
+                id,
+                ErrorInfo::new(codes::INTERNAL, "no capsule can be written now"),
+            )
         })
     }
 
@@ -2208,6 +2446,9 @@ impl Core {
             }
             Err(e) => {
                 tracing::warn!(error = %e, "the capsule write failed; the previous capsule stays in force");
+                // A pause waiting on it is not answered with a capsule:
+                // the desktop is no longer held for it.
+                self.desktop.release();
                 Err(ErrorInfo::new(
                     codes::INTERNAL,
                     format!(
@@ -2412,17 +2653,13 @@ impl Core {
             self.offline_aborted = true;
             self.abort_run(Some(AbortReason::Offline), CancelReason::Offline);
         }
-        let expired: Vec<usize> = self
-            .requests
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| now >= r.deadline)
-            .map(|(i, _)| i)
-            .rev()
-            .collect();
-        for i in expired {
-            let request = self.requests.remove(i);
+        for request in take_expired(&mut self.requests, now) {
             tracing::warn!(key = %request.key, method = request.call.tag(), "a request got no answer in time");
+            if matches!(request.purpose, Purpose::Tool(_)) {
+                // The tool stopped waiting at this deadline; whether the
+                // control plane carried it out is not known.
+                continue;
+            }
             self.finish_request(
                 request,
                 Err(ErrorInfo::new(
@@ -2439,7 +2676,75 @@ impl Core {
         if let Some(pi) = self.pi.take() {
             pi.stop(Duration::from_secs(5)).await;
         }
+        // After the harness, so no tool call starts them again.
+        if tokio::time::timeout(Duration::from_secs(20), self.tools.stop())
+            .await
+            .is_err()
+        {
+            tracing::warn!("the screen tools did not stop in time");
+        }
+        // Nothing starts it again on the way out.
+        self.desktop.hold();
+        self.desktop.stop("shutdown").await;
     }
+}
+
+/// `hello.capabilities`: `desktop` when the desktop can run, and `record`
+/// when a recording can be made of it.
+fn capabilities(desktop: bool, record: bool) -> Vec<Capability> {
+    match (desktop, record) {
+        (true, true) => vec![Capability::Desktop, Capability::Record],
+        (true, false) => vec![Capability::Desktop],
+        (false, _) => Vec::new(),
+    }
+}
+
+/// `HOME` for the agent's processes: the agent user's home, else the
+/// daemon's own `HOME` when children do not switch users, else a directory
+/// in the daemon's home.
+fn agent_home(runner: &Runner, settings: &Settings) -> PathBuf {
+    match runner.user() {
+        Some(user) => user
+            .home
+            .clone()
+            .unwrap_or_else(|| settings.fallback_agent_home()),
+        None => std::env::var("HOME")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| settings.fallback_agent_home(), PathBuf::from),
+    }
+}
+
+/// Removes the requests whose deadline has passed, in the order they were
+/// made.
+fn take_expired(requests: &mut Vec<PendingRequest>, now: Instant) -> Vec<PendingRequest> {
+    let (expired, kept) = std::mem::take(requests)
+        .into_iter()
+        .partition(|r| now >= r.deadline);
+    *requests = kept;
+    expired
+}
+
+/// How the screen tools reach the control plane: through the core, which
+/// keys, sends and resends the request like its own until the tool's
+/// deadline.
+fn tool_requests(internal: mpsc::UnboundedSender<Internal>) -> crate::record::ControlFn {
+    std::sync::Arc::new(move |call, deadline| {
+        let (reply, answer) = oneshot::channel();
+        let _ = internal.send(Internal::ToolRequest {
+            call: Box::new(call),
+            deadline,
+            reply,
+        });
+        answer
+    })
+}
+
+/// The run the screen tools see as open: the turn the core last published
+/// ([`Core::publish_turn`]), which is current at the end of every message
+/// the core handles and at once when a run ends ([`Core::on_settled`]).
+fn open_run(target: watch::Receiver<Target>) -> crate::record::RunFn {
+    std::sync::Arc::new(move || target.borrow().turn_id)
 }
 
 /// The text Pi is given: a leading `/` gets a space before it, so Pi does
@@ -2743,9 +3048,158 @@ mod tests {
         assert_eq!(model_error("Connection error.").code, codes::MODEL_ERROR.into());
     }
 
+    fn pending(key: &str, purpose: Purpose, deadline: Instant) -> PendingRequest {
+        PendingRequest {
+            key: key.to_owned(),
+            call: DaemonCall::ArtifactCommit(nanode_proto::daemon::ArtifactCommit {
+                artifact_id: Uuid::nil(),
+            }),
+            id: Some(1),
+            deadline,
+            purpose,
+        }
+    }
+
+    #[test]
+    fn a_tool_request_is_kept_until_the_deadline_its_tool_gave() {
+        let now = Instant::now();
+        let (tool_tx, mut tool_rx) = oneshot::channel();
+        let (capsule_tx, _capsule_rx) = oneshot::channel();
+        let mut requests = vec![
+            pending("tool-1", Purpose::Tool(tool_tx), now + Duration::from_secs(600)),
+            pending(
+                "capsule-1",
+                Purpose::Capsule(capsule_tx),
+                now + Duration::from_secs(60),
+            ),
+        ];
+        let keys = |r: &[PendingRequest]| r.iter().map(|r| r.key.clone()).collect::<Vec<_>>();
+        let gone = take_expired(&mut requests, now + Duration::from_secs(61));
+        assert_eq!(keys(&gone), ["capsule-1"]);
+        assert_eq!(keys(&requests), ["tool-1"]);
+        assert!(take_expired(&mut requests, now + Duration::from_secs(599)).is_empty());
+        let gone = take_expired(&mut requests, now + Duration::from_secs(600));
+        assert_eq!(keys(&gone), ["tool-1"]);
+        assert!(requests.is_empty());
+        // Dropped, the tool hears there was no answer.
+        drop(gone);
+        assert!(matches!(
+            tool_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+    }
+
+    #[test]
+    fn a_tool_request_carries_the_deadline_its_tool_gave() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let deadline = Instant::now() + Duration::from_secs(600);
+        let _answer = tool_requests(tx)(
+            DaemonCall::ArtifactCommit(nanode_proto::daemon::ArtifactCommit {
+                artifact_id: Uuid::nil(),
+            }),
+            deadline,
+        );
+        match rx.try_recv() {
+            Ok(Internal::ToolRequest { deadline: got, .. }) => assert_eq!(got, deadline),
+            _ => panic!("no tool request"),
+        }
+    }
+
     #[test]
     fn a_leading_slash_gets_a_space() {
         assert_eq!(prompt_text("/hello"), " /hello");
         assert_eq!(prompt_text("hello /x"), "hello /x");
+    }
+
+    #[test]
+    fn hello_says_record_when_the_recorder_can_run() {
+        assert_eq!(
+            capabilities(true, true),
+            [Capability::Desktop, Capability::Record]
+        );
+        assert_eq!(capabilities(true, false), [Capability::Desktop]);
+        assert_eq!(capabilities(false, true), []);
+    }
+
+    /// The connection sends what is queued once it sees the stop, and then
+    /// closes: the answer to `shutdown` must be queued by then. Checked as
+    /// the connection does it, from another thread, many times over.
+    #[test]
+    fn the_answer_to_shutdown_is_queued_before_the_stop() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let dir = tempfile::tempdir().expect("tmp");
+        let settings = Settings {
+            home: dir.path().join("home"),
+            workspace: dir.path().join("workspace"),
+            pi_bin: dir.path().join("no-pi"),
+            extension_dir: dir.path().join("no-extension"),
+            agent_user: None,
+            allow_root_agent: true,
+            exe: dir.path().join("no-nanoded"),
+            chromium_bin: None,
+            firewall: None,
+            test: Default::default(),
+        };
+        let (stop, mut stopped) = watch::channel(false);
+        let (target, _target) = watch::channel(Target::default());
+        let forwarder = "127.0.0.1:9".parse().expect("address");
+        let (core, _task) = {
+            let _rt = rt.enter();
+            start(
+                settings,
+                Resolution::Same,
+                None,
+                Uuid::new_v4(),
+                stop,
+                target,
+                forwarder,
+            )
+        };
+        let welcome: Welcome = serde_json::from_value(json!({
+            "protocol": 1,
+            "thread_id": Uuid::new_v4(),
+            "session_token": "fake-session-token",
+            "proxy_token": "fake-proxy-token",
+            "git_token": "fake-git-token",
+            "acked_event_n": 0,
+            "resolved_approvals": [],
+            "config": {
+                "model": "fake-model",
+                "git_user": {"name": "Fake", "email": "fake@example.invalid"},
+                "git_proxy_url": "http://127.0.0.1:9/git"
+            }
+        }))
+        .expect("welcome");
+        let (link, mut out) = mpsc::unbounded_channel();
+        core.send(Msg::Connected {
+            welcome: Box::new(welcome),
+            link,
+            control_url: Url::parse("ws://127.0.0.1:9/").expect("url"),
+            opened_with: "fake-daemon-token".to_owned(),
+        })
+        .expect("core");
+        for id in 1..=300 {
+            stopped.borrow_and_update();
+            core.send(Msg::Control(Box::new(ControlToDaemon::Req(ControlRequest {
+                id,
+                call: ControlCall::Shutdown(nanode_proto::daemon::Shutdown {
+                    reason: "test".to_owned(),
+                }),
+            }))))
+            .expect("core");
+            while !stopped.has_changed().expect("stop") {
+                std::hint::spin_loop();
+            }
+            let mut answered = false;
+            while let Ok(msg) = out.try_recv() {
+                answered |= matches!(msg, DaemonToControl::Res(res) if res.id == id);
+            }
+            assert!(answered, "shutdown {id}: the stop came before its answer");
+        }
+        rt.shutdown_background();
     }
 }

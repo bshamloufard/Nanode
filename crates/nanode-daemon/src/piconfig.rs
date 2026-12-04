@@ -111,8 +111,26 @@ description: How to work inside a Nanode sandbox - which tools to prefer, where 
 
 # Working in Nanode
 
-- Use the lowest tool channel that works: files and shell first; a browser or
-  the screen only when nothing else can do the job.
+- Use the lowest tool channel that works, and go up only when it cannot do
+  the job:
+  1. Files and shell, for code, git, builds, tests, and anything a command
+     or an HTTP request (`curl`) can check.
+  2. The browser by element (`browser_open`, `browser_snapshot`, then
+     `browser_click` and `browser_type` with the snapshot's references), for
+     a web app that has to be used as a person would. Take a new snapshot
+     after the page changes; references from an older one are refused.
+  3. Pixels (`screen_screenshot`, then `screen_click`, `screen_type`,
+     `screen_key` in that screenshot's coordinates), only for what has no
+     element to act on: a canvas, a native window, unlabeled UI.
+  The screen starts when one of these tools first needs it.
+- To show the user that something works, record it: `record_screen` with
+  action `start`, do it, then action `stop` with a title. The video reaches
+  the user's phone. A recording is capped at 5 minutes (and in size): at
+  the cap it stops and is published by itself, and your next tool result
+  says so. Stop it before you finish: a recording still running when the
+  run ends is discarded, however the run ends.
+- While the user has control of the screen, the tools that click or type are
+  refused; screenshots still work. Wait for the user to hand it back.
 - Keep `notes.md` (named in your system prompt) current: what you are doing,
   what you found, what is left. It survives when the sandbox is paused and
   restored; your memory of this run may not.

@@ -1,1 +1,1 @@
-{ "t": "res", "id": 14, "ok": true, "result": { "display": ":1", "web_port": 6080 } }
+{ "t": "res", "id": 14, "ok": true, "result": { "display": ":1", "web_port": 6080, "web_path": "/0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c/" } }

@@ -37,8 +37,40 @@ impl Drop for KillGroups {
             if let Some(pgid) = meta["pgid"].as_i64().and_then(|p| i32::try_from(p).ok()) {
                 let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
             }
+            // Each daemon runs in a session of its own, outside that group.
+            let sids: Vec<i32> = meta["sessions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s["sid"].as_i64().and_then(|p| i32::try_from(p).ok()))
+                .collect();
+            for pid in in_sessions(&sids) {
+                let _ = nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGKILL);
+            }
         }
     }
+}
+
+/// The live processes whose session is one of `sids`.
+fn in_sessions(sids: &[i32]) -> Vec<i32> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        // After the name, which may hold spaces: state, parent, group, session.
+        let session = stat
+            .rsplit_once(") ")
+            .and_then(|(_, rest)| rest.split(' ').nth(3))
+            .and_then(|s| s.parse::<i32>().ok());
+        if session.is_some_and(|s| sids.contains(&s)) {
+            out.push(pid);
+        }
+    }
+    out
 }
 
 fn on_path(program: &str) -> bool {
@@ -84,7 +116,7 @@ async fn the_provider_check_passes_against_the_local_provider() {
     let target = CheckTarget {
         provider: provider.clone(),
         hooks: provider,
-        can_revoke_ports: false,
+        can_revoke_ports: true,
         verify_isolation: None,
     };
 
@@ -111,17 +143,16 @@ async fn the_provider_check_passes_against_the_local_provider() {
     for step in &report.steps {
         match &step.outcome {
             Outcome::Pass => assert!(
-                step.number != 4 && step.number != 10,
+                step.number != 4,
                 "step {} cannot pass in full on the local provider",
                 step.number
             ),
-            // Process isolation ignores the exec user (step 4), and a local
-            // port cannot be revoked (step 10).
-            Outcome::Partial(points) => assert!(
-                step.number == 4 || (step.number == 10 && has_python),
-                "step {} not checked: {points:?}",
-                step.number
-            ),
+            // Process isolation ignores the exec user (step 4). A local port
+            // is behind the provider's proxy, so its URL is revoked for real
+            // (step 10).
+            Outcome::Partial(points) => {
+                assert!(step.number == 4, "step {} not checked: {points:?}", step.number)
+            }
             Outcome::Skip(reason) => assert!(
                 step.number == 10 && !has_python,
                 "step {} skipped: {reason}",
@@ -134,7 +165,9 @@ async fn the_provider_check_passes_against_the_local_provider() {
     assert!(!report.fully_checked());
     let verdict = report.verdict();
     assert!(
-        verdict.starts_with("PASS with ") && verdict.contains("step 4: ") && verdict.contains("step 10"),
+        verdict.starts_with("PASS with ")
+            && verdict.contains("step 4: ")
+            && (has_python != verdict.contains("step 10")),
         "{verdict}"
     );
 
@@ -223,7 +256,7 @@ async fn step_5_fails_when_the_boot_file_carries_another_token() {
     let target = CheckTarget {
         provider: Arc::new(WrongBootToken(local.clone())),
         hooks: local,
-        can_revoke_ports: false,
+        can_revoke_ports: true,
         verify_isolation: None,
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");

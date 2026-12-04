@@ -180,13 +180,18 @@ pub fn pid_file(home: &Path) -> PathBuf {
 
 /// Records Pi's process group in [`pid_file`].
 pub fn record(home: &Path, pgid: i32) {
-    let Some(start) = start_time(pgid) else {
-        return;
-    };
-    if let Err(e) = crate::files::write_atomic(&pid_file(home), format!("{pgid} {start}\n").as_bytes(), 0o600)
-    {
+    if let Err(e) = record_group(&pid_file(home), pgid) {
         tracing::warn!(error = %e, "cannot record the harness's process group");
     }
+}
+
+/// Records a process group and its leader's start time in `path`, a file
+/// in root's `run/`, for [`end_recorded_group`].
+pub fn record_group(path: &Path, pgid: i32) -> std::io::Result<()> {
+    let Some(start) = start_time(pgid) else {
+        return Ok(());
+    };
+    crate::files::write_atomic(path, format!("{pgid} {start}\n").as_bytes(), 0o600)
 }
 
 /// Ends the process group a previous daemon recorded, if it is still that
@@ -196,23 +201,31 @@ pub fn record(home: &Path, pgid: i32) {
 /// The leader's descendants go too: Pi starts its tools in sessions of
 /// their own.
 pub fn end_leftover(home: &Path) {
-    let path = pid_file(home);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return;
+    if end_recorded_group(&pid_file(home)) {
+        tracing::warn!("ended the harness a previous daemon left running");
+    }
+}
+
+/// Ends the process group recorded in `path` by [`record_group`], by the
+/// rules of [`end_leftover`], and deletes the record. `true` when something
+/// was ended.
+pub fn end_recorded_group(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
     };
-    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path);
     let mut parts = text.split_whitespace().map(str::parse::<u64>);
     let (Some(Ok(pgid)), Some(Ok(start))) = (parts.next(), parts.next()) else {
-        return;
+        return false;
     };
     let Ok(pgid) = i32::try_from(pgid) else {
-        return;
+        return false;
     };
     if pgid <= 1 {
-        return;
+        return false;
     }
     let leader_runs = match start_time(pgid) {
-        Some(now) if now != start => return,
+        Some(now) if now != start => return false,
         Some(_) => true,
         None => false,
     };
@@ -227,9 +240,7 @@ pub fn end_leftover(home: &Path) {
         ended |= killpg(Pid::from_raw(pid), Signal::SIGKILL).is_ok();
         ended |= nix::sys::signal::kill(Pid::from_raw(pid), Signal::SIGKILL).is_ok();
     }
-    if ended {
-        tracing::warn!(pgid, "ended the harness a previous daemon left running");
-    }
+    ended
 }
 
 /// The fields of `/proc/<pid>/stat` from field 3 (the state) on, or `None`

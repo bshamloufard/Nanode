@@ -59,12 +59,12 @@ happens when the same call is made again, for example after a lost response.
 | `POST /v1/threads/{id}/messages` | `client_msg_id`, `text`, `mode?` (`queue` or `steer`, default `queue`) | `{seq}`, 202 | Same `client_msg_id` from the same user: 202 with the original `seq`; nothing is appended |
 | `POST /v1/threads/{id}/abort` | | 202. Aborts the open turn, if any; the turn ends with `status: aborted`, `aborted_by: user`. | Aborting with no open turn does nothing and still answers 202 |
 | `POST /v1/threads/{id}/approvals/{approval_id}` | `decision` (`approved`, `denied`) | 204 | The same decision again: 204. A different decision, or any decision on an approval resolved otherwise: 409 `approval_already_resolved`. |
-| `GET /v1/threads/{id}/artifacts/{artifact_id}/url` | | `{url, expires_at}`; the URL is signed and short-lived | Each call signs a new URL |
+| `GET /v1/threads/{id}/artifacts/{artifact_id}/url` | | `{url, expires_at}`; the URL is signed and good for five minutes. It answers with the artifact's media type and as an attachment (see Artifacts below) | Each call signs a new URL |
 | `GET /v1/threads/{id}/usage` | | `Usage` | Safe |
 | `GET /v1/threads/{id}/files` | query `path` | `{entries: [{name, kind, bytes?}]}` or `{path, bytes, text?, truncated}` (see Files below); needs an `active` thread | Safe |
 | `GET /v1/threads/{id}/diff` | | `{repos: [{path, base, diff, truncated}]}`, `base` being the base commit id; needs an `active` thread | Safe |
-| `POST /v1/threads/{id}/desktop/live-view` | | `{url, kind, expires_at}`; needs an `active` thread | Each call signs a new URL |
-| `POST /v1/threads/{id}/desktop/control` | `holder` (`user`, `agent`) | 204 | Sets the holder; repeating has no further effect |
+| `POST /v1/threads/{id}/desktop/live-view` | | `{url, kind, expires_at}`; needs an `active` thread | Each call signs a new URL, and counts against the limits below |
+| `POST /v1/threads/{id}/desktop/control` | `holder` (`user`, `agent`) | 204. `user` needs an open live view of this thread (409 `desktop_unavailable` otherwise) | Sets the holder; repeating has no further effect |
 
 `GET /v1/threads/{id}/events` returns events in ascending `seq` order in
 both directions. With `after_seq=s` it returns the first `limit` events with
@@ -85,6 +85,45 @@ desktop's port and expiring at `expires_at` (at most one hour ahead).
 `vnc_websocket` (a `wss` URL speaking RFB, for a native viewer). The client
 calls again for a new URL when the old one expires. URLs are revoked when the
 desktop stops or the thread leaves `active`.
+
+- **The URL is the credential.** Whoever has it sees the desktop, and can
+  type into it while the user holds control. A client opens it in a view
+  of its own, never hands it to another app or a log, and drops it when
+  the view closes. It lives 15 minutes by default.
+- **Limits.** A thread has at most two live views: a third revokes the
+  oldest. A user may ask for six a minute across their threads; more is
+  429 `rate_limited` with `Retry-After` in seconds.
+- **A live view does not keep the machine awake.** The request counts as
+  use once, like a message; watching does not. A thread watched and left
+  alone goes idle and pauses like any other, the desktop stops, and the
+  URL is revoked. The desktop does not start again by itself after a
+  pause: the client asks for a live view again.
+
+**Control.** `POST …/desktop/control` with `user` lets the viewer's mouse
+and keyboard reach the desktop and stops the agent's input tools (they
+answer that the user has control); `agent` gives it back. Control returns
+to the agent by itself when the thread's last live view expires or is
+revoked and whenever the desktop stops; the client learns either from
+`desktop.state` and from `caught_up.desktop`, and should show who holds
+control from those, not from what it last asked for.
+
+Taking control is a way to steer the agent's desktop, not a private
+session. **It hides nothing from the agent and does not stop it**: the
+desktop, its browser profile and everything typed there belong to the
+agent's machine, and the agent's shell can still read the screen and act
+on it. A client must say so before the user types a password or signs in
+anywhere through the live view. To stop the agent, abort the turn.
+
+**Artifacts.** An `artifact.created` event with `stored: true` names bytes
+in Nanode's storage, fetched through the URL route above; one with a `url`
+names something that lives elsewhere (a pull request). A stored artifact's
+`mime` is one of `video/mp4`, `image/png`, `image/jpeg`, `text/plain`,
+`application/octet-stream`, `application/zip` and `application/pdf`, and
+its download is always served as an attachment with that type: a client
+renders it by `kind` in a viewer of its own (a video player, an image
+view) and never opens the URL as a page. A video's bytes are kept 30 days
+(`expires_at`); after that the event and its title remain and the URL
+route answers `artifact_not_found`.
 
 `Thread`:
 
@@ -392,7 +431,7 @@ the op failed for that reason), `turn` for `turn.completed.error.code`, and
 | `approval_already_resolved` | 409 | A decision on an approval that already has a different one |
 | `thread_not_active` | 409 | Files, diff or live view asked of a thread that is not `active` |
 | `thread_deleting` | 409 | Any change to a thread that is `deleting` |
-| `desktop_unavailable` | 409 | The thread's sandbox cannot show a desktop |
+| `desktop_unavailable` | 409 | The thread's sandbox cannot show a desktop, the desktop stopped while its live view was being made, or control was asked for the user while the thread has no open live view |
 | `payload_too_large` | 413 | A message `text` over 128 KiB, or a secret value over 64 KiB |
 | `rate_limited` | 429; turn | Too many requests from this user; as a turn error, the model provider's rate limit after retries |
 | `internal` | 500 | A fault in the control plane |
@@ -412,7 +451,7 @@ the op failed for that reason), `turn` for `turn.completed.error.code`, and
 | `input_handled` | notice | The harness handled an input without starting a turn |
 | `input_refused` | notice | The harness refused an input (`input.cancelled`, reason `refused`) |
 | `harness_restarted` | notice | The harness was restarted after it died |
-| `harness_unavailable` | notice | The harness died three times in five minutes and is not restarted |
+| `harness_unavailable` | notice | The agent is not running in this thread's machine: it died three times in five minutes and is not restarted, or the machine could not be made safe to run it in. The message says which |
 | `setup_step_failed` | notice | A step of the environment recipe failed after a restore |
 | `files_not_restored` | notice | Files a restore deliberately did not bring back (such as `.env` files), named in `message` |
 | `restored_older_capsule` | notice | The thread was restored from a capsule older than its latest work |

@@ -4,8 +4,9 @@
 //! it exists for development and tests.
 //!
 //! A machine is `<root>/<key>/`, holding `meta.json` (key, labels, state,
-//! created time, process group id). The provider keeps nothing in memory, so
-//! a second provider value over the same root sees the same machines. The
+//! created time, process group id). The provider keeps nothing in memory but
+//! its exposed ports (see [`proxy`]), so a second provider value over the
+//! same root sees the same machines. The
 //! contract's absolute paths are mapped under the machine directory:
 //!
 //! | Contract path | Here |
@@ -24,10 +25,21 @@
 //! machine directory is 0700.
 //!
 //! A running machine has a process group whose leader is a placeholder
-//! process (`sleep`), standing in for the machine's kernel: the daemon and
-//! every `exec` join that group, so `pause` (`SIGSTOP` to the group) freezes
-//! all of them together, and the machine stays up when its daemon exits.
-//! A machine whose group has no live process is reported `Stopped`.
+//! process (`sleep`), standing in for the machine's kernel: every `exec`
+//! joins that group, and the machine stays up when its daemon exits. A
+//! machine whose group has no live process is reported `Stopped`.
+//!
+//! The daemon puts some of its programs (the agent, the desktop, the
+//! browser, the recorder) in process groups of their own, so it does not
+//! run in the machine's group: on Linux each daemon is started in a session
+//! of its own (with util-linux `setsid`), led by another placeholder
+//! (`sh`, which starts the daemon and becomes `sleep`). Every process the
+//! daemon starts stays in that session, whatever its group. The machine's
+//! processes are the machine's group and the members of its daemons'
+//! sessions, and `pause` (`SIGSTOP`), `resume` (`SIGCONT`), `force_stop`
+//! and `destroy` (`SIGKILL`) reach all of them. A session whose daemon has
+//! gone, with nothing but its placeholder left, is ended when the next
+//! daemon starts.
 //!
 //! Every operation that changes a machine takes an exclusive `flock` on
 //! `<dir>/.lock` first, so concurrent calls from any number of provider
@@ -39,7 +51,11 @@
 //! `/proc/<pgid>/stat` names that group and carries the start time recorded
 //! in `meta.json` at create. A group that fails the check is treated as
 //! dead and is never signalled, so a reused id cannot make the provider
-//! signal someone else's processes.
+//! signal someone else's processes. A daemon's session is checked the same
+//! way (an id above 1, not the provider's own session, a leader that leads
+//! it and started when recorded); a process of a trusted session is
+//! signalled through its process group, which cannot belong to another
+//! session.
 //!
 //! **The run log.** `<root>/.running.log` records, one line per change, when
 //! a machine may start running (`up`: written by `create` and `resume`
@@ -52,11 +68,14 @@
 //! ([`read_run_log`]). A machine whose processes die by themselves stays
 //! `up` in the log until it is destroyed or force-stopped.
 //!
-//! Known limits: a process that leaves the machine's process group (for
-//! example with `setsid`) escapes `pause` and `destroy`; and if something
-//! outside the provider kills the placeholder leader, the rest of the group
-//! can no longer be told from a stranger, so it is treated as dead and left
-//! running. Both are acceptable for a development provider only.
+//! Known limits: a process that leaves its session (with `setsid`), or an
+//! `exec` program that leaves the machine's group, escapes `pause` and
+//! `destroy`; if something outside the provider kills a placeholder
+//! leader, the rest of its group or session can no longer be told from a
+//! stranger, so it is treated as dead and left running; and without
+//! `setsid` (or `/proc`) the daemon joins the machine's group as before,
+//! and its programs in groups of their own escape. All are acceptable for a
+//! development provider only.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -98,6 +117,9 @@ pub const DAEMON_LOCK_FILE: &str = "run/nanoded.lock";
 
 /// How long an operation waits for processes to stop, die or appear.
 const SETTLE_DEADLINE: Duration = Duration::from_secs(20);
+/// How long one stop signal is given before the group is let run and
+/// stopped again.
+const STOP_ATTEMPT: Duration = Duration::from_millis(500);
 
 /// How long `create` waits for a concurrent `create` of the same key.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -214,6 +236,7 @@ impl LocalConfig {
 pub struct LocalProvider {
     config: LocalConfig,
     capabilities: Capabilities,
+    proxies: proxy::Proxies,
 }
 
 impl LocalProvider {
@@ -222,7 +245,8 @@ impl LocalProvider {
         let capabilities = Capabilities {
             pause: Some(PauseKind::Memory),
             isolation: Isolation::Process,
-            // The desktop's web port, exposed as is, serves the noVNC page.
+            // The desktop's web port, exposed through the proxy, serves the
+            // noVNC page.
             live_view_kind: Some(LiveViewKind::NoVncPage),
             blocks_metadata: false,
             sizes: vec![SizeClass {
@@ -235,8 +259,15 @@ impl LocalProvider {
             pool: None,
             rates: Rates::default(),
             max_run: None,
+            // Only the system's ports: a local machine is a process on
+            // this host, for development.
+            reserved_ports: Vec::new(),
         };
-        Self { config, capabilities }
+        Self {
+            config,
+            capabilities,
+            proxies: proxy::Proxies::default(),
+        }
     }
 
     /// The configuration this provider was made with.
@@ -329,7 +360,12 @@ impl LocalProvider {
         Ok((pgid, start))
     }
 
-    async fn spawn_daemon(&self, machine: &Machine, pgid: i32) -> Result<(), ProviderError> {
+    /// Starts the daemon, in a session of its own where `setsid` exists
+    /// (see the module doc), and records that session in `meta` (the caller
+    /// writes it). Sessions of earlier daemons with nothing but their
+    /// placeholder left are ended and forgotten first.
+    async fn spawn_daemon(&self, machine: &Machine, meta: &mut Meta, pgid: i32) -> Result<(), ProviderError> {
+        prune_sessions(meta).await;
         let log = tokio::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -340,10 +376,80 @@ impl LocalProvider {
             .into_std()
             .await;
         let log_err = log.try_clone().map_err(|e| io_fatal("opening daemon.log", e))?;
+        #[cfg(target_os = "linux")]
+        {
+            let log_out = log.try_clone().map_err(|e| io_fatal("opening daemon.log", e))?;
+            let log_err = log.try_clone().map_err(|e| io_fatal("opening daemon.log", e))?;
+            // The child is not a group leader, so `setsid` makes it a
+            // session's leader without forking: its id is the session's.
+            let mut cmd = Command::new("setsid");
+            cmd.arg("sh")
+                .arg("-c")
+                .arg(SESSION_LEADER)
+                .arg(&self.config.daemon_bin)
+                .arg("--boot-file")
+                .arg(machine.boot_file());
+            self.daemon_command(&mut cmd, machine, log_out, log_err);
+            match cmd.spawn() {
+                Ok(child) => {
+                    let sid = child
+                        .id()
+                        .and_then(|id| i32::try_from(id).ok())
+                        .ok_or_else(|| ProviderError::fatal("the daemon's session ended at once"))?;
+                    // Read while the handle is held, so the id is not reused.
+                    let start = leader_start_time(sid).await;
+                    // Until `setsid` has run, the child is in the provider's
+                    // own session, out of reach of `pause`.
+                    let led = wait_until(SETTLE_DEADLINE, || async move {
+                        tokio::fs::read_to_string(format!("/proc/{sid}/stat"))
+                            .await
+                            .ok()
+                            .and_then(|stat| parse_session(&stat))
+                            == Some(sid)
+                    })
+                    .await;
+                    drop(child);
+                    let Some(start) = start.filter(|_| led) else {
+                        return Err(ProviderError::fatal("the daemon's session did not start"));
+                    };
+                    meta.sessions.push(Session { sid, start });
+                    tracing::info!(machine = %machine.name(), pgid, sid, "daemon started in a session of its own");
+                    return Ok(());
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    tracing::warn!(machine = %machine.name(), "no setsid here: the daemon joins the machine's group");
+                }
+                Err(e) => {
+                    return Err(ProviderError::fatal(format!(
+                        "starting the daemon's session: {e}"
+                    )));
+                }
+            }
+        }
         let mut cmd = Command::new(&self.config.daemon_bin);
-        cmd.arg("--boot-file")
-            .arg(machine.boot_file())
-            .current_dir(machine.workspace())
+        cmd.arg("--boot-file").arg(machine.boot_file());
+        self.daemon_command(&mut cmd, machine, log, log_err);
+        cmd.process_group(pgid);
+        let child = cmd.spawn().map_err(|e| {
+            ProviderError::fatal(format!(
+                "starting the daemon {}: {e}",
+                self.config.daemon_bin.display()
+            ))
+        })?;
+        tracing::info!(machine = %machine.name(), pgid, pid = child.id(), "daemon started");
+        drop(child);
+        Ok(())
+    }
+
+    /// The daemon's working directory, environment and output.
+    fn daemon_command(
+        &self,
+        cmd: &mut Command,
+        machine: &Machine,
+        log: std::fs::File,
+        log_err: std::fs::File,
+    ) {
+        cmd.current_dir(machine.workspace())
             .env_clear()
             .envs(self.base_env(machine))
             .envs(
@@ -354,6 +460,9 @@ impl LocalProvider {
             )
             .env("NANODE_HOME", machine.nanode_home())
             .env("NANODE_WORKSPACE", machine.workspace())
+            // The daemon runs on this computer: it must never change its
+            // firewall, whatever `pass_env` or `daemon_env` say.
+            .env_remove("NANODE_FIREWALL")
             .envs(
                 self.config
                     .agent_user
@@ -362,17 +471,7 @@ impl LocalProvider {
             )
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
-            .stderr(Stdio::from(log_err))
-            .process_group(pgid);
-        let child = cmd.spawn().map_err(|e| {
-            ProviderError::fatal(format!(
-                "starting the daemon {}: {e}",
-                self.config.daemon_bin.display()
-            ))
-        })?;
-        tracing::info!(machine = %machine.name(), pgid, pid = child.id(), "daemon started");
-        drop(child);
-        Ok(())
+            .stderr(Stdio::from(log_err));
     }
 
     /// Runs `exec` on a machine that is known to be running in group `pgid`.
@@ -487,6 +586,7 @@ impl SandboxProvider for LocalProvider {
             created_at: Utc::now(),
             pgid: None,
             pgid_start: None,
+            sessions: Vec::new(),
         };
         staged.write_meta(&meta).await?;
 
@@ -550,7 +650,7 @@ impl SandboxProvider for LocalProvider {
     async fn start_daemon(&self, sandbox: &SandboxRef, boot: &BootFile) -> Result<(), ProviderError> {
         let machine = self.machine(sandbox)?;
         let _lock = machine.lock().await?;
-        let meta = machine.read_meta().await?;
+        let mut meta = machine.read_meta().await?;
         let pgid = match (meta.state, live_group(&meta).await) {
             (StoredState::Running, Some(pgid)) => pgid,
             _ => {
@@ -565,7 +665,9 @@ impl SandboxProvider for LocalProvider {
             tracing::info!(machine = %machine.name(), "daemon already running; boot file written");
             return Ok(());
         }
-        self.spawn_daemon(&machine, pgid).await
+        let spawned = self.spawn_daemon(&machine, &mut meta, pgid).await;
+        machine.write_meta(&meta).await?;
+        spawned
     }
 
     async fn get(&self, sandbox: &SandboxRef) -> Result<SandboxInfo, ProviderError> {
@@ -581,14 +683,14 @@ impl SandboxProvider for LocalProvider {
 
     async fn pause(&self, sandbox: &SandboxRef) -> Result<PauseKind, ProviderError> {
         let machine = self.machine(sandbox)?;
+        // Nothing of a paused machine answers, so neither do its URLs.
+        self.proxies.revoke_machine(&sandbox.id);
         let lock = machine.lock().await?;
         let mut meta = machine.read_meta().await?;
 
         if self.config.lose_paused {
             tracing::warn!(machine = %machine.name(), "fault mode lose_paused: losing the machine");
-            if let Some(pgid) = our_group(&meta).await {
-                kill_group(pgid).await?;
-            }
+            kill_procs(&machine_procs(&meta).await).await?;
             remove_machine_dir(&machine).await?;
             self.record_run(&sandbox.id, false).await?;
             drop(lock);
@@ -597,10 +699,14 @@ impl SandboxProvider for LocalProvider {
 
         if meta.state == StoredState::Stopped || meta.pgid.is_none() {
             // Already stopped: only the disk survives, and nothing runs.
+            end_sessions(&machine, &mut meta).await?;
             self.record_run(&sandbox.id, false).await?;
             return Ok(PauseKind::Disk);
         }
         let Some(pgid) = live_group(&meta).await else {
+            // The machine stopped by itself; what its daemons left running
+            // ends with it.
+            end_sessions(&machine, &mut meta).await?;
             meta.state = StoredState::Stopped;
             meta.pgid = None;
             meta.pgid_start = None;
@@ -613,9 +719,12 @@ impl SandboxProvider for LocalProvider {
             machine.write_meta(&meta).await?;
         }
         // Repeated on a paused machine too, to catch a process that joined
-        // the group after the first signal.
-        signal_group(pgid, Signal::SIGSTOP)?;
-        if !wait_until(SETTLE_DEADLINE, || group_stopped(pgid)).await {
+        // the machine after the first signal.
+        let procs = Procs {
+            group: Some(pgid),
+            sessions: our_sessions(&meta).await,
+        };
+        if !stop_procs(&procs).await? {
             tracing::warn!(machine = %machine.name(), pgid, "processes did not all stop in time");
             return Err(ProviderError::transient());
         }
@@ -640,24 +749,34 @@ impl SandboxProvider for LocalProvider {
         let outcome = match live {
             Some(pgid) => {
                 if meta.state == StoredState::Paused {
-                    signal_group(pgid, Signal::SIGCONT)?;
+                    let procs = Procs {
+                        group: Some(pgid),
+                        sessions: our_sessions(&meta).await,
+                    };
+                    cont_procs(&procs).await?;
                     meta.state = StoredState::Running;
                     machine.write_meta(&meta).await?;
                 }
                 if daemon_running(&machine).await {
                     ResumeOutcome::Memory
                 } else {
-                    self.spawn_daemon(&machine, pgid).await?;
+                    let spawned = self.spawn_daemon(&machine, &mut meta, pgid).await;
+                    machine.write_meta(&meta).await?;
+                    spawned?;
                     ResumeOutcome::Restarted
                 }
             }
             None => {
+                // Nothing of the machine that stopped runs on into the new one.
+                end_sessions(&machine, &mut meta).await?;
                 let (pgid, start) = self.start_group(&machine).await?;
                 meta.state = StoredState::Running;
                 meta.pgid = Some(pgid);
                 meta.pgid_start = start;
                 machine.write_meta(&meta).await?;
-                self.spawn_daemon(&machine, pgid).await?;
+                let spawned = self.spawn_daemon(&machine, &mut meta, pgid).await;
+                machine.write_meta(&meta).await?;
+                spawned?;
                 ResumeOutcome::Restarted
             }
         };
@@ -667,17 +786,14 @@ impl SandboxProvider for LocalProvider {
 
     async fn destroy(&self, sandbox: &SandboxRef) -> Result<(), ProviderError> {
         let machine = self.machine(sandbox)?;
+        self.proxies.revoke_machine(&sandbox.id);
         let _lock = match machine.lock().await {
             Ok(lock) => lock,
             Err(ProviderError::NotFound) => return Ok(()),
             Err(e) => return Err(e),
         };
         match machine.read_meta().await {
-            Ok(meta) => {
-                if let Some(pgid) = our_group(&meta).await {
-                    kill_group(pgid).await?;
-                }
-            }
+            Ok(meta) => kill_procs(&machine_procs(&meta).await).await?,
             Err(ProviderError::NotFound) => {}
             Err(e) => return Err(e),
         }
@@ -755,23 +871,28 @@ impl SandboxProvider for LocalProvider {
         port: u16,
         ttl: Duration,
     ) -> Result<ExposedPort, ProviderError> {
+        self.capabilities.check_exposable(port)?;
         let machine = self.machine(sandbox)?;
         machine.read_meta().await?;
-        let url = Url::parse(&format!("http://127.0.0.1:{port}/"))
+        let exposed = self
+            .proxies
+            .expose(&sandbox.id, port, ttl)
+            .await
+            .map_err(|e| io_fatal("starting the port proxy", e))?;
+        let url = Url::parse(&exposed.url)
             .map_err(|e| ProviderError::fatal(format!("building the port URL: {e}")))?;
-        let ttl = chrono::Duration::from_std(ttl).unwrap_or(chrono::Duration::MAX);
         Ok(ExposedPort {
             url,
-            expires_at: Utc::now()
-                .checked_add_signed(ttl)
-                .unwrap_or(DateTime::<Utc>::MAX_UTC),
-            handle: port.to_string(),
+            expires_at: exposed.expires_at,
+            handle: exposed.handle,
         })
     }
 
-    /// Does nothing: a local port cannot be closed from outside the program
-    /// that listens on it.
-    async fn revoke_port(&self, _sandbox: &SandboxRef, _exposed: &ExposedPort) -> Result<(), ProviderError> {
+    /// Stops the proxy behind `exposed`: its URL stops answering at once
+    /// and open connections are cut. Idempotent.
+    async fn revoke_port(&self, sandbox: &SandboxRef, exposed: &ExposedPort) -> Result<(), ProviderError> {
+        self.machine(sandbox)?;
+        self.proxies.revoke(&sandbox.id, &exposed.handle);
         Ok(())
     }
 }
@@ -787,14 +908,14 @@ impl ProviderCheckHooks for LocalProvider {
     /// Kills the machine's process group and keeps its directory.
     async fn force_stop(&self, sandbox: &SandboxRef) -> Result<(), ProviderError> {
         let machine = self.machine(sandbox)?;
+        self.proxies.revoke_machine(&sandbox.id);
         let _lock = machine.lock().await?;
         let mut meta = machine.read_meta().await?;
-        if let Some(pgid) = our_group(&meta).await {
-            kill_group(pgid).await?;
-        }
+        kill_procs(&machine_procs(&meta).await).await?;
         meta.state = StoredState::Stopped;
         meta.pgid = None;
         meta.pgid_start = None;
+        meta.sessions.clear();
         machine.write_meta(&meta).await?;
         self.record_run(&sandbox.id, false).await?;
         tracing::info!(machine = %machine.name(), "machine force-stopped");
@@ -817,6 +938,18 @@ struct Meta {
     /// their group is then not trusted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pgid_start: Option<u64>,
+    /// The sessions daemons were started in (see the module doc), until
+    /// nothing but their placeholder is left.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sessions: Vec<Session>,
+}
+
+/// A daemon's session: its id (its placeholder leader's process id) and
+/// the leader's start time, to tell it from a later session with that id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Session {
+    sid: i32,
+    start: u64,
 }
 
 /// The state the provider last put a machine in. What `get` reports also
@@ -897,6 +1030,103 @@ async fn leader_start_time(pid: i32) -> Option<u64> {
         let _ = pid;
         None
     }
+}
+
+/// What `sh` runs as a daemon's session leader: the daemon (its arguments)
+/// in the background, then `sleep` in the shell's place, to hold the
+/// session for as long as the daemon or anything it started runs.
+#[cfg(target_os = "linux")]
+const SESSION_LEADER: &str = r#""$0" "$@" & exec sleep 2147483647"#;
+
+/// The provider's own session, which is never signalled.
+#[cfg(target_os = "linux")]
+fn own_session() -> Option<i32> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    parse_session(&stat)
+}
+
+/// Whether `session` is still the one a daemon was started in: an id above
+/// 1, not the provider's own session, and a leader that leads it and
+/// started when recorded.
+#[cfg(target_os = "linux")]
+fn is_our_session(session: Session) -> bool {
+    let sid = session.sid;
+    if sid <= 1 || Some(sid) == own_session() {
+        return false;
+    }
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{sid}/stat")) else {
+        return false;
+    };
+    parse_session(&stat) == Some(sid) && parse_start_time(&stat) == Some(session.start)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_our_session(_session: Session) -> bool {
+    false
+}
+
+/// The ids of the machine's daemon sessions that may be signalled.
+async fn our_sessions(meta: &Meta) -> Vec<i32> {
+    let sessions = meta.sessions.clone();
+    tokio::task::spawn_blocking(move || {
+        sessions
+            .into_iter()
+            .filter(|s| is_our_session(*s))
+            .map(|s| s.sid)
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Every process of the machine that may be signalled: its group, if it
+/// is still the provider's, and its daemons' sessions.
+async fn machine_procs(meta: &Meta) -> Procs {
+    Procs {
+        group: our_group(meta).await,
+        sessions: our_sessions(meta).await,
+    }
+}
+
+/// Kill what is left in the machine's daemon sessions and forget them.
+async fn end_sessions(machine: &Machine, meta: &mut Meta) -> Result<(), ProviderError> {
+    if meta.sessions.is_empty() {
+        return Ok(());
+    }
+    let procs = Procs {
+        group: None,
+        sessions: our_sessions(meta).await,
+    };
+    kill_procs(&procs).await?;
+    meta.sessions.clear();
+    machine.write_meta(meta).await
+}
+
+/// Forget the sessions that can no longer be trusted, and end those with
+/// nothing but their placeholder left: their daemon and everything it
+/// started are gone.
+async fn prune_sessions(meta: &mut Meta) {
+    let trusted = our_sessions(meta).await;
+    let mut kept = Vec::new();
+    for session in std::mem::take(&mut meta.sessions) {
+        if !trusted.contains(&session.sid) {
+            continue;
+        }
+        let procs = Procs {
+            group: None,
+            sessions: vec![session.sid],
+        };
+        let members = procs.members().await;
+        if members.iter().all(|m| m.pid == session.sid) {
+            if let Err(e) = kill_procs(&procs).await {
+                tracing::warn!(sid = session.sid, error = %e, "ending an empty daemon session failed");
+                kept.push(session);
+            }
+        } else {
+            kept.push(session);
+        }
+    }
+    meta.sessions = kept;
 }
 
 /// One machine directory.
@@ -1096,13 +1326,116 @@ fn signal_group(pgid: i32, signal: Signal) -> Result<(), ProviderError> {
     }
 }
 
-/// Kills every process of the group and waits until none is left alive.
-async fn kill_group(pgid: i32) -> Result<(), ProviderError> {
-    signal_group(pgid, Signal::SIGKILL)?;
-    if wait_until(SETTLE_DEADLINE, || async move { !group_alive(pgid).await }).await {
+/// A live process of a machine: its id, state letter (from `/proc`) and
+/// process group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Member {
+    pid: i32,
+    state: char,
+    pgrp: i32,
+}
+
+/// The processes of a machine that may be signalled: those of its process
+/// group and of its daemons' sessions (each already checked to be the
+/// provider's own).
+#[derive(Debug, Clone, Default)]
+struct Procs {
+    group: Option<i32>,
+    sessions: Vec<i32>,
+}
+
+impl Procs {
+    /// Their live members.
+    async fn members(&self) -> Vec<Member> {
+        if self.group.is_none() && self.sessions.is_empty() {
+            return Vec::new();
+        }
+        let (group, sessions) = (self.group, self.sessions.clone());
+        tokio::task::spawn_blocking(move || machine_members(group, &sessions))
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Sends `signal` to the machine's group and to the groups of
+    /// `members`. A group lies within one session, so these hold nothing
+    /// but the machine's processes.
+    fn signal(&self, members: &[Member], signal: Signal) -> Result<(), ProviderError> {
+        let mut groups: Vec<i32> = self.group.into_iter().collect();
+        groups.extend(members.iter().map(|m| m.pgrp));
+        groups.sort_unstable();
+        groups.dedup();
+        for group in groups {
+            signal_group(group, signal)?;
+        }
+        Ok(())
+    }
+}
+
+fn is_stopped(state: char) -> bool {
+    matches!(state, 'T' | 't')
+}
+
+/// Stops every process of the machine and waits until all are stopped.
+///
+/// One signal is not always enough. A process that has just made a child
+/// with `vfork` waits for the child to start its program, and cannot be
+/// stopped while it waits; if the signal stops the child first, the parent
+/// waits for ever and never shows as stopped. So when the machine has not
+/// settled after a moment it is let run for an instant and stopped again.
+/// A process started in a new group while the signal went out is found
+/// and stopped on the next look.
+async fn stop_procs(procs: &Procs) -> Result<bool, ProviderError> {
+    let until = Instant::now() + SETTLE_DEADLINE;
+    loop {
+        procs.signal(&procs.members().await, Signal::SIGSTOP)?;
+        let settled = wait_until(STOP_ATTEMPT, || async {
+            let running: Vec<Member> = procs
+                .members()
+                .await
+                .into_iter()
+                .filter(|m| !is_stopped(m.state))
+                .collect();
+            if running.is_empty() {
+                return true;
+            }
+            let fresh = Procs::default();
+            let _ = fresh.signal(&running, Signal::SIGSTOP);
+            false
+        })
+        .await;
+        if settled {
+            return Ok(true);
+        }
+        if Instant::now() >= until {
+            return Ok(false);
+        }
+        procs.signal(&procs.members().await, Signal::SIGCONT)?;
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+/// Continues every process of the machine.
+async fn cont_procs(procs: &Procs) -> Result<(), ProviderError> {
+    procs.signal(&procs.members().await, Signal::SIGCONT)
+}
+
+/// Kills every process of the machine and waits until none is left alive,
+/// killing any that was started meanwhile.
+async fn kill_procs(procs: &Procs) -> Result<(), ProviderError> {
+    procs.signal(&procs.members().await, Signal::SIGKILL)?;
+    let gone = wait_until(SETTLE_DEADLINE, || async {
+        let members = procs.members().await;
+        if members.is_empty() {
+            return true;
+        }
+        let _ = procs.signal(&members, Signal::SIGKILL);
+        false
+    })
+    .await;
+    if gone {
         Ok(())
     } else {
-        tracing::warn!(pgid, "processes did not die in time");
+        tracing::warn!(?procs, "processes did not die in time");
         Err(ProviderError::transient())
     }
 }
@@ -1131,6 +1464,7 @@ async fn group_alive(pgid: i32) -> bool {
 }
 
 /// Whether every live process of the group is stopped.
+#[cfg(test)]
 async fn group_stopped(pgid: i32) -> bool {
     group_members(pgid)
         .await
@@ -1170,6 +1504,40 @@ fn proc_group_members(pgid: i32) -> Vec<(i32, char)> {
     members
 }
 
+/// The live processes in group `group` or in one of `sessions`.
+#[cfg(target_os = "linux")]
+fn machine_members(group: Option<i32>, sessions: &[i32]) -> Vec<Member> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut members = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
+            continue;
+        };
+        // Gone between listing and reading: skip.
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some((state, pgrp)) = parse_stat(&stat) else {
+            continue;
+        };
+        let in_session = parse_session(&stat).is_some_and(|sid| sessions.contains(&sid));
+        if (Some(pgrp) == group || in_session) && !matches!(state, 'Z' | 'X' | 'x') {
+            members.push(Member { pid, state, pgrp });
+        }
+    }
+    members
+}
+
+/// Field 6 (`session`) of a `/proc/<pid>/stat` line.
+#[cfg(target_os = "linux")]
+fn parse_session(stat: &str) -> Option<i32> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    // State, parent, group, session.
+    rest.split_whitespace().nth(3)?.parse().ok()
+}
+
 /// The state letter and process group from a `/proc/<pid>/stat` line. The
 /// command name is in parentheses and may contain anything, so fields are
 /// counted from the last `)`.
@@ -1199,6 +1567,21 @@ async fn group_members(pgid: i32) -> Vec<(i32, char)> {
         Ok(()) => vec![(pgid, 'T')],
         Err(_) => Vec::new(),
     }
+}
+
+/// Without `/proc`, sessions are not used (the daemon joins the machine's
+/// group); the group is seen as one stopped member while it exists.
+#[cfg(not(target_os = "linux"))]
+fn machine_members(group: Option<i32>, _sessions: &[i32]) -> Vec<Member> {
+    group
+        .filter(|g| killpg(Pid::from_raw(*g), None).is_ok())
+        .map(|g| Member {
+            pid: g,
+            state: 'T',
+            pgrp: g,
+        })
+        .into_iter()
+        .collect()
 }
 
 /// Machine names become directory names, so only a safe alphabet is
@@ -1259,6 +1642,8 @@ async fn collect(mut stream: impl AsyncRead + Unpin, collected: Arc<Mutex<Collec
         c.output.extend_from_slice(&buf[..take]);
     }
 }
+
+mod proxy;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;

@@ -20,11 +20,15 @@ base64 = "0.23"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4", features = ["derive", "env"] }
+des = "0.9"
 flate2 = "1.1"
 futures-util = "0.3"
 hex = "0.4"
 hmac = "0.13"
 http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 nix = { version = "0.32", features = ["fs", "process", "signal"] }
 rand = "0.10"

@@ -44,7 +44,8 @@ append) and so locked the user's row.
 | `capsules` | committed capsule | `(thread_id, n)` primary key, `manifest` (json), `at_seq`, `bytes`, `created_at` |
 | `capsule_orphans` | storage object to delete | `key` primary key, `since`; no foreign key (the thread may be gone) |
 | `capsule_blobs` | stored capsule blob | `(thread_id, sha256)` primary key, `bytes` (as storage reports it; empty until the first commit that uses it), `claimed_bytes` (the size `capsule.begin` was told, while `bytes` is empty), `created_at`, `verified_at`, `unreferenced_since` |
-| `artifacts` | artifact | `id`, `thread_id`, `user_id`, `kind`, `title`, `mime`, `bytes`, `storage_key`, `url`, `seq`, `expires_at` |
+| `artifacts` | artifact | `id`, `thread_id`, `user_id`, `kind`, `title`, `mime`, `bytes`, `duration_ms`, `url` (for things stored elsewhere), `stored` (the bytes are in Nanode's storage), `pending` (begun, not yet committed), `seq` (of its `artifact.created`; empty while pending), `expires_at`, `bytes_deleted_at`, `created_at`. The object's key is derived from the row (`artifacts/{user_id}/{thread_id}/{id}`) and never stored, since the owner can read these rows. |
+| `storage_recounts` | thread whose stored bytes must be counted again | `thread_id` primary key, `since`. Written by the sweep in the transaction that expires artifacts; removed in the transaction that writes the storage meter's row, so a recount that fails is done by a later sweep. |
 | `approvals` | approval request | `id`, `thread_id`, `user_id`, `turn_id`, `item_id`, `kind`, `summary`, `details`, `decision` (empty while pending), `resolved_by`, `requested_seq`, `expires_at`, `resolved_at`, `used_at` (when an approved `push_default_branch` authorised its one push) |
 | `usage_ledger` | metered amount | `id`, `user_id` (cleared when the user is deleted), `thread_id` (cleared when the thread is deleted), `turn_id`, `kind` (`model`, `sandbox`, `storage`), quantity fields, `cost_usd_micros`, `ts` (for a sandbox row, the start of its span), `sandbox_id`, `span_from`, `span_bytes`, `estimated` (a model call cut short, charged by estimate), `meta` |
 | `devices` | client device | `(user_id, device_id)` primary key, `apns_token` (unique across all rows, empty when none), `environment`, `bundle_id`, `updated_at`, `disabled_at` |
@@ -60,7 +61,9 @@ Notes on `threads`:
 - `last_activity_at` moves only when an input is appended or the daemon
   appends an event. `last_used_at` is the idle clock: it moves when an input
   is appended, when a turn that served an input ends (`turn.completed`), on
-  terminal traffic (at most once a minute) and on live-view requests. Other
+  terminal traffic (at most once a minute) and on live-view and
+  desktop-control requests (the request, not what passes through the
+  live view afterwards). Other
   daemon events and daemon reports (`status`, deltas) do not move it.
 - `open_turn_for_input` is set while the open turn serves an input: its
   `turn.started` named an input still owed a turn, or it took one in
@@ -393,8 +396,12 @@ interval to reconnect and no turn is aborted for the outage.
   retained, or stored for a thread being deleted, whose first delete
   failed. A commit notes each such key before it deletes the object, and
   forgets it once the delete succeeds.
-- Delete artifacts past `expires_at`, and `daemon_requests` rows older than
-  24 hours.
+- Delete the bytes of stored artifacts past `expires_at` and set
+  `bytes_deleted_at`; the row stays, so the event that names it still
+  names something. Delete pending artifacts begun more than an hour ago,
+  with their objects. Count again the stored bytes of each thread noted
+  in `storage_recounts`, except one being deleted. Delete
+  `daemon_requests` rows older than 24 hours.
 - When it destroyed a machine or cleared a row, start the queue: each may
   have held a slot.
 

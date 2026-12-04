@@ -49,6 +49,11 @@ pub const DAEMON_SESSION: &str = "nanode";
 /// Daytona's longest signed preview URL.
 const MAX_PREVIEW_SECS: u64 = 86_400;
 
+/// Ports in a Daytona machine that are never exposed: the vendor's toolbox
+/// agent (2280) and the services it runs beside it (22222, 33333). A
+/// signed preview of one would hand a client the vendor's own agent.
+pub const RESERVED_PORTS: [u16; 3] = [2280, 22222, 33333];
+
 /// Most pages `list` reads (200 sandboxes each).
 const MAX_LIST_PAGES: usize = 500;
 
@@ -110,13 +115,17 @@ impl DaytonaProvider {
             pause: Some(PauseKind::Memory),
             isolation: Isolation::Vm,
             live_view_kind: Some(LiveViewKind::NoVncPage),
-            // Daytona v0 has no denylist; the daemon adds a firewall rule.
+            // Daytona v0 has no denylist. The daemon is started with
+            // NANODE_FIREWALL=metadata (`daemon_command`): it refuses the
+            // metadata addresses with nftables before the agent runs, and
+            // does not run the agent when it cannot.
             blocks_metadata: false,
             sizes: config.sizes.clone(),
             regions: config.target.iter().cloned().collect(),
             pool: config.pool,
             rates: config.rates,
             max_run: None,
+            reserved_ports: RESERVED_PORTS.to_vec(),
         };
         Ok(Self {
             config: Arc::new(config),
@@ -373,13 +382,17 @@ impl DaytonaProvider {
 
     /// The command line that starts the daemon, as root: the session runs
     /// as the sandbox's user, so through `sudo -n` unless that is root.
-    /// The argv is fixed; nothing in it comes from a caller.
+    /// The argv is fixed; nothing in it comes from a caller. `env` sets
+    /// `NANODE_FIREWALL=metadata` after sudo has reset the environment:
+    /// Daytona does not block the cloud metadata addresses
+    /// (`blocks_metadata` is false), so the daemon does.
     fn daemon_command(&self, sb: &WireSandbox) -> Result<String, ProviderError> {
         let user = sb.user.as_deref().unwrap_or(&self.config.agent_user);
-        let mut argv = Vec::with_capacity(5);
+        let mut argv = Vec::with_capacity(7);
         if user != "root" {
             argv.extend(["sudo", "-n"]);
         }
+        argv.extend(["/usr/bin/env", "NANODE_FIREWALL=metadata"]);
         argv.extend([self.config.daemon_path.as_str(), "--boot-file", BOOT_FILE_PATH]);
         quote_argv(&argv)
     }
@@ -959,6 +972,7 @@ impl SandboxProvider for DaytonaProvider {
         port: u16,
         ttl: Duration,
     ) -> Result<ExposedPort, ProviderError> {
+        self.capabilities.check_exposable(port)?;
         let id = Self::check_ref(sandbox)?;
         // Rounded down so the URL never outlives the ttl.
         let secs = ttl.as_secs().min(MAX_PREVIEW_SECS);

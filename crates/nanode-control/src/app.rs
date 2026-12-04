@@ -42,6 +42,10 @@ use crate::store::Store;
 /// the model proxy, whose streams run for minutes.
 pub const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a desktop request may take: the daemon's 60 seconds for
+/// `desktop.start`, then the provider's `expose_port`.
+pub const DESKTOP_REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// Answer 503 `unavailable`, in the error shape, when a request takes
 /// longer than `limit`.
 async fn request_timeout(
@@ -135,6 +139,10 @@ fn local_config(local: &crate::config::LocalSandboxConfig) -> nanode_sandbox::lo
     if let Some(dir) = &local.extension_dir {
         cfg.daemon_env
             .push(("NANODE_EXTENSION_DIR".to_owned(), dir.display().to_string()));
+    }
+    if let Some(chromium) = &local.chromium_bin {
+        cfg.daemon_env
+            .push(("NANODE_CHROMIUM_BIN".to_owned(), chromium.display().to_string()));
     }
     cfg.agent_user.clone_from(&local.agent_user);
     if local.agent_user.is_none() {
@@ -234,16 +242,15 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
     let in_flight = InFlight::new();
     let tunables = deps.tunables.unwrap_or_default();
     let calls_per_thread = tunables.model_calls_per_thread;
+    let objects = match deps.objects {
+        Some(o) => o,
+        None => {
+            crate::objects::from_config(&config, &http).map_err(|e| anyhow::anyhow!("object storage: {e}"))?
+        }
+    };
     let capsules = match deps.capsules {
         Some(c) => c,
-        None => {
-            let objects = match deps.objects {
-                Some(o) => o,
-                None => crate::objects::from_config(&config, &http)
-                    .map_err(|e| anyhow::anyhow!("object storage: {e}"))?,
-            };
-            crate::capsule::service(store.clone(), objects, tunables.capsule.clone())
-        }
+        None => crate::capsule::service(store.clone(), objects.clone(), tunables.capsule.clone()),
     };
     let push = match deps.push {
         Some(p) => p,
@@ -258,6 +265,7 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         provider,
         github: github.clone(),
         capsules,
+        objects,
         push,
         in_flight: in_flight.clone(),
     });
@@ -269,10 +277,17 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         API_REQUEST_TIMEOUT,
         request_timeout,
     ));
+    // The desktop routes wait for the daemon's `desktop.start`, which may
+    // take the daemon protocol's 60 seconds.
+    let desktop = crate::desktop::routes().layer(axum::middleware::from_fn_with_state(
+        DESKTOP_REQUEST_TIMEOUT,
+        request_timeout,
+    ));
     let sockets = Router::new()
         .route("/v1/ws", get(crate::client_ws::upgrade))
         .route("/v1/daemon/ws", get(crate::daemon_ws::upgrade));
     let router = api
+        .merge(desktop)
         .merge(sockets)
         .with_state(core.clone())
         .merge(crate::model_proxy::router(ModelProxyState {
@@ -348,6 +363,7 @@ mod tests {
             pi_bin: None,
             extension_dir: None,
             agent_user: None,
+            chromium_bin: None,
         };
         let cfg = local_config(&local);
         assert!(
@@ -365,6 +381,7 @@ mod tests {
             pi_bin: None,
             extension_dir: None,
             agent_user: Some("agent".to_owned()),
+            chromium_bin: None,
         };
         let cfg = local_config(&local);
         assert_eq!(cfg.agent_user.as_deref(), Some("agent"));
@@ -373,6 +390,25 @@ mod tests {
                 .iter()
                 .any(|(name, _)| name == "NANODE_ALLOW_ROOT_AGENT")
         );
+    }
+
+    /// The daemon reads the browser's path only from its own settings, and
+    /// the provider passes it nothing else of this process's environment.
+    #[test]
+    fn the_local_provider_hands_the_daemon_the_browser() {
+        let local = crate::config::LocalSandboxConfig {
+            root: "/tmp/sandboxes".into(),
+            daemon_bin: "/usr/local/bin/nanoded".into(),
+            pi_bin: None,
+            extension_dir: None,
+            agent_user: None,
+            chromium_bin: Some("/opt/browsers/chrome".into()),
+        };
+        let cfg = local_config(&local);
+        assert!(cfg.daemon_env.contains(&(
+            "NANODE_CHROMIUM_BIN".to_owned(),
+            "/opt/browsers/chrome".to_owned()
+        )));
     }
 
     #[tokio::test]

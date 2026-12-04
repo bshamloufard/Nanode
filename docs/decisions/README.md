@@ -23,3 +23,4 @@ decision always overrides. Newest last.
 | [0015](0015-two-users-in-the-sandbox.md) | Two users in the sandbox: the adapter's (may sudo) and the agent's (may not) | Provisional; owner to choose whether the agent gets root |
 | [0016](0016-sleep-and-capsule-rules.md) | Sleep and capsule rules: a machine holding the only copy of work is never destroyed | Provisional |
 | [0017](0017-many-threads-rules.md) | Many threads: nothing a sandbox does can cost more than the limits say | Provisional |
+| [0018](0018-screen-rules.md) | The screen: the desktop is the agent's own; only a URL the owner asked for reaches it | Provisional; owner may choose a second user for the display |

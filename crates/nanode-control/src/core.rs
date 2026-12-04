@@ -105,6 +105,15 @@ pub struct Tunables {
     /// How long an input may be offered to a connected daemon, with no
     /// turn open, before the thread stops holding its machine (10 minutes).
     pub unanswered_input_limit: Duration,
+    /// Stored artifacts' sizes and lifetimes.
+    pub artifacts: crate::artifacts::ArtifactLimits,
+    /// How long a live-view URL is good for (15 minutes; at most one hour).
+    pub live_view_ttl: Duration,
+    /// How long `desktop.start` and `desktop.control` are waited for (the
+    /// daemon protocol's 60 seconds).
+    pub desktop_timeout: Duration,
+    /// Live-view requests one user may make a minute (6).
+    pub live_view_requests_per_minute: usize,
 }
 
 impl Default for Tunables {
@@ -148,6 +157,10 @@ impl Default for Tunables {
             fair_share_grace: Duration::from_secs(60),
             model_calls_per_thread: 4,
             unanswered_input_limit: Duration::from_secs(10 * 60),
+            artifacts: crate::artifacts::ArtifactLimits::default(),
+            live_view_ttl: Duration::from_secs(15 * 60),
+            desktop_timeout: Duration::from_secs(nanode_proto::daemon::REQUEST_TIMEOUT_SECS),
+            live_view_requests_per_minute: 6,
         }
     }
 }
@@ -193,6 +206,10 @@ pub struct CoreInner {
     pub github: Arc<dyn GitHubApi>,
     /// Capsules.
     pub capsules: Arc<dyn crate::capsule::Capsules>,
+    /// Object storage, for stored artifacts.
+    pub objects: Arc<dyn crate::objects::ObjectStore>,
+    /// Live views handed out and not yet revoked.
+    pub live_views: crate::desktop::LiveViews,
     /// Push notifications.
     pub push: Arc<dyn crate::push::Pusher>,
     /// Model calls in flight, shared with the model proxy.
@@ -244,6 +261,8 @@ pub struct CoreParts {
     pub github: Arc<dyn GitHubApi>,
     /// Capsules.
     pub capsules: Arc<dyn crate::capsule::Capsules>,
+    /// Object storage, for stored artifacts.
+    pub objects: Arc<dyn crate::objects::ObjectStore>,
     /// Push notifications.
     pub push: Arc<dyn crate::push::Pusher>,
     /// Model calls in flight.
@@ -263,6 +282,8 @@ impl Core {
             provider: parts.provider,
             github: parts.github,
             capsules: parts.capsules,
+            objects: parts.objects,
+            live_views: crate::desktop::LiveViews::default(),
             push: parts.push,
             in_flight: parts.in_flight,
             thread_locks: Mutex::new(HashMap::new()),
@@ -342,6 +363,10 @@ impl Core {
     pub fn publish(&self, thread_id: Uuid, committed: &Committed) {
         self.hub.publish(thread_id, &committed.events);
         if let Some(thread) = &committed.thread {
+            // A live view lives only while the thread is `active`.
+            if thread.state() != nanode_proto::common::ThreadState::Active {
+                self.revoke_live_views(thread_id, "thread not active");
+            }
             self.hub.thread_patch(&thread.to_api(), thread.user_id);
             if !committed.events.is_empty() {
                 self.push.committed(self, thread.user_id, &committed.events);

@@ -598,6 +598,61 @@ async fn open_pull_request_reaches_the_control_plane_and_returns_its_url() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_extension_declares_the_screen_tools_and_forwards_them() {
+    let pi = pi_or_skip!("the_extension_declares_the_screen_tools_and_forwards_them");
+    let s = Setup::start(pi, true, &[ROOT_AGENT]).await;
+    s.cp.push_replies([Reply::Tool {
+        name: "browser_snapshot".into(),
+        input: json!({}),
+    }]);
+    s.cp.input(1, MessageMode::Queue, "look at the page");
+    let turn =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    completed(&s.cp, turn).await;
+    let tool =
+        s.cp.wait_event("item.completed", |e| item(e)["tool"] == "browser_snapshot")
+            .await;
+    assert_eq!(item(&tool)["channel"], "browser");
+    // No browser is open: the daemon's refusal reaches the agent.
+    assert_eq!(item(&tool)["status"], "error");
+    let output = item(&tool)["output"]["text"].as_str().expect("output");
+    assert!(output.contains("browser_unavailable"), "{output}");
+    // Every screen tool is offered to the model.
+    let tools: Vec<String> = s.cp.model_requests()[0].body["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_owned))
+        .collect();
+    for name in [
+        "browser_open",
+        "browser_snapshot",
+        "browser_click",
+        "browser_type",
+        "browser_press",
+        "browser_eval",
+        "browser_screenshot",
+        "browser_close",
+        "screen_screenshot",
+        "screen_click",
+        "screen_move",
+        "screen_drag",
+        "screen_type",
+        "screen_key",
+        "screen_scroll",
+        "record_screen",
+    ] {
+        assert!(
+            tools.iter().any(|t| t == name),
+            "{name} is not offered: {tools:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_push_to_the_default_branch_is_blocked_until_approved() {
     let pi = pi_or_skip!("a_push_to_the_default_branch_is_blocked_until_approved");
     let s = Setup::start(pi, true, &[ROOT_AGENT]).await;
@@ -800,15 +855,23 @@ async fn the_input_mark_survives_sigkill_of_the_daemon() {
             .expect("turn");
     completed(&s.cp, turn).await;
     s.cp.input(2, MessageMode::Queue, "BASH:sleep 30");
-    // Killed right after the event that settles input 2.
     s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([2]))
         .await;
+    // Input 2 is settled once Pi has it in its session, which may be a
+    // moment after `turn.started`. Killed as soon as the mark is on disk.
+    let state_file = s.sb.home.join("state.json");
+    let mark = || {
+        let state: Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_file).expect("state.json")).expect("json");
+        state["last_input_seq"].as_i64()
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while mark() != Some(2) {
+        assert!(std::time::Instant::now() < until, "input 2 was never settled");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     s.daemon.kill().await;
-
-    let state: Value =
-        serde_json::from_str(&std::fs::read_to_string(s.sb.home.join("state.json")).expect("state.json"))
-            .expect("json");
-    assert_eq!(state["last_input_seq"], 2);
+    assert_eq!(mark(), Some(2));
     let _again = s.sb.spawn(&[ROOT_AGENT]);
     let hello =
         s.cp.wait("a hello from the new daemon", |cp| cp.hellos().get(1).cloned())
@@ -1300,6 +1363,36 @@ async fn a_root_daemon_with_no_agent_user_does_not_run_pi_as_root() {
     assert!(message.contains("NANODE_ALLOW_ROOT_AGENT"), "{message}");
     cp.wait_status(|st| st.harness == HarnessStatus::Unavailable)
         .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(common::pi_pids(daemon.pid).is_empty(), "Pi was started");
+    assert!(
+        !sb.home.join("pi-agent").exists(),
+        "nothing is set up for an agent that will not run"
+    );
+}
+
+/// A firewall setting the daemon does not know keeps the agent from
+/// running, and the owner is told why (S10). The rules themselves are not
+/// added here: that would change this computer's firewall. The image's
+/// checks add them in a container.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_firewall_setting_keeps_the_agent_from_running() {
+    let pi = pi_or_skip!("an_unknown_firewall_setting_keeps_the_agent_from_running");
+    let mut sb = common::Sandbox::new(pi);
+    let cp = Cp::start(&sb.git_root).await;
+    sb.write_boot(&cp, "tok-boot-1");
+    let daemon = sb.spawn(&[ROOT_AGENT, ("NANODE_FIREWALL", "metadta")]);
+    let notice = cp
+        .wait_event("notice", |e| e.data["code"] == "harness_unavailable")
+        .await;
+    let message = notice.data["message"].as_str().expect("message");
+    assert!(
+        message.contains("firewall") && message.contains("NANODE_FIREWALL"),
+        "{message}"
+    );
+    cp.wait_status(|st| st.harness == HarnessStatus::Unavailable)
+        .await;
+    cp.input(1, MessageMode::Queue, "say hello");
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(common::pi_pids(daemon.pid).is_empty(), "Pi was started");
     assert!(

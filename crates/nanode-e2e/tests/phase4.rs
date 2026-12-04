@@ -13,8 +13,9 @@ use nanode_control::pricing::{MeteredUsage, PriceTable};
 use nanode_e2e::{
     LOCAL_MACHINE_MICROS_PER_SEC, Options, REPO_NAME, REPO_OWNER, StoredEvent, System, system_or_skip,
 };
-use nanode_fakes::anthropic::{RecordedCall, script};
+use nanode_fakes::anthropic::{RecordedCall, Usage, script, usage_for};
 use nanode_fakes::apns::ApnsPush;
+use nanode_proto::client::MAX_MESSAGE_TEXT_BYTES;
 use nanode_sandbox::local::{RunChange, most_running};
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -661,8 +662,21 @@ async fn a_push_for_each_reason() {
 
 // ---- Usage ------------------------------------------------------------------
 
-/// The thread budget in the usage test: five cents.
-const THREAD_BUDGET_MICROS: i64 = 50_000;
+/// The usage test's thread budget is derived from what it observes, so it
+/// holds however large the agent's prompt grows: above what the small
+/// threads can spend by the test's end, below what the spender's first call
+/// costs. Their machines may run, and be charged, for at most this long:
+/// the test asserts it took no longer.
+const MACHINE_ALLOWANCE_SECS: i64 = 240;
+
+/// What one more short turn can add to a small thread's request beyond its
+/// own message (counted twice over, for JSON escaping): the last answer,
+/// the turn's framing and Pi's bookkeeping. Checked against the call made.
+const TURN_FRAMING_BYTES: usize = 4096;
+
+/// The most a short turn's one answer may generate, in bytes. Checked
+/// against the call made.
+const SHORT_ANSWER_BYTES: usize = 1024;
 
 /// The fields of `Usage` that are counted, not money or bytes.
 const MODEL_FIELDS: [&str; 5] = [
@@ -690,23 +704,11 @@ const USAGE_FIELDS: [&str; 9] = [
 /// should be for `calls`: the tokens it reported and the price table's
 /// cost of each call.
 fn usage_of_calls(calls: &[RecordedCall]) -> BTreeMap<&'static str, i64> {
-    let prices = PriceTable::builtin();
     let mut sums = BTreeMap::new();
     for call in calls {
         let u = call.usage.expect("an answered call reports its usage");
-        let model = call.body["model"].as_str().expect("a model");
         let n = |v: u64| i64::try_from(v).expect("tokens fit");
-        let cost = prices.cost_of(
-            model,
-            &MeteredUsage {
-                input_tokens: n(u.input_tokens),
-                output_tokens: n(u.output_tokens),
-                cache_read_tokens: n(u.cache_read_input_tokens),
-                cache_write_5m_tokens: n(u.cache_creation_5m),
-                cache_write_1h_tokens: n(u.cache_creation_1h),
-                ..MeteredUsage::default()
-            },
-        );
+        let cost = cost_of(call, &u);
         for (field, v) in [
             ("input_tokens", n(u.input_tokens)),
             ("output_tokens", n(u.output_tokens)),
@@ -719,6 +721,33 @@ fn usage_of_calls(calls: &[RecordedCall]) -> BTreeMap<&'static str, i64> {
         }
     }
     sums
+}
+
+/// The price table's cost of `usage` for the model `call` named.
+fn cost_of(call: &RecordedCall, u: &Usage) -> i64 {
+    let n = |v: u64| i64::try_from(v).expect("tokens fit");
+    PriceTable::builtin().cost_of(
+        call.body["model"].as_str().expect("a model"),
+        &MeteredUsage {
+            input_tokens: n(u.input_tokens),
+            output_tokens: n(u.output_tokens),
+            cache_read_tokens: n(u.cache_read_input_tokens),
+            cache_write_5m_tokens: n(u.cache_creation_5m),
+            cache_write_1h_tokens: n(u.cache_creation_1h),
+            ..MeteredUsage::default()
+        },
+    )
+}
+
+/// What a call like `like` (same model and caching) would cost with a body
+/// of `body_len` bytes generating `output_bytes`, by the fake's rule.
+fn cost_with(like: &RecordedCall, body_len: usize, output_bytes: usize) -> i64 {
+    cost_of(like, &usage_for(&vec![b' '; body_len], &like.body, output_bytes))
+}
+
+/// `text`'s length inside a JSON string.
+fn escaped_len(text: &str) -> usize {
+    serde_json::to_string(text).expect("a string").len() - 2
 }
 
 fn field(usage: &Value, name: &str) -> i64 {
@@ -794,11 +823,18 @@ async fn turn_usage_evidence(sys: &System, thread: Uuid, events: &[StoredEvent])
 }
 
 /// Text that makes a request large, so its first model call costs more than
-/// the thread budget. About 110 KB, under the 128 KiB a message may hold.
-fn padding() -> String {
-    (0..1500)
-        .map(|i| format!("Background note {i:04}: nothing here needs doing yet.\n"))
-        .collect()
+/// the thread budget: as much as a message may hold
+/// (`MAX_MESSAGE_TEXT_BYTES`) less `room` for the rest of the message.
+fn padding(room: usize) -> String {
+    let mut text = String::new();
+    for i in 0.. {
+        let line = format!("Background note {i:05}: nothing here needs doing yet.\n");
+        if text.len() + line.len() + room > MAX_MESSAGE_TEXT_BYTES {
+            break;
+        }
+        text.push_str(&line);
+    }
+    text
 }
 
 /// After turns in several threads, `GET /v1/usage` lists every thread with
@@ -827,46 +863,92 @@ async fn usage_shows_per_thread() {
         ],
     ];
     let mut threads = Vec::new();
+    let mut prompts = Vec::new();
     for (m, steps) in small.iter().zip(&work) {
         let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
-        threads.push(create_thread(&sys, &format!("Count for {m}.\n\n{}", script(&steps))).await);
+        let prompt = format!("Count for {m}.\n\n{}", script(&steps));
+        threads.push(create_thread(&sys, &prompt).await);
+        prompts.push(prompt);
     }
     for thread in &threads {
         let done = completed_after(&sys, *thread, 0, TURN_LIMIT).await;
         assert_eq!(done.data["status"], "completed", "{done:?}");
     }
 
-    // 2. A budget of five cents per thread, and a thread whose first call
-    //    costs more: its next call is refused, its turn fails with
-    //    `budget_exceeded`, and it says so once.
-    set(
-        &sys,
-        "thread_budget_usd_micros",
-        &THREAD_BUDGET_MICROS.to_string(),
-    )
-    .await;
+    // 2. A budget per thread, derived from the calls so far: above what
+    //    each small thread has spent, plus its next turn's one call (its
+    //    last request grown by the new message and the turn's framing),
+    //    plus its machine's time for as long as the test may run; and a
+    //    thread whose first call costs more: its next call is refused, its
+    //    turn fails with `budget_exceeded`, and it says so once.
+    let again: Vec<String> = small
+        .iter()
+        .map(|m| format!("Again for {m}.\n\n{}", script(&["say: Still here."])))
+        .collect();
+    let mut next_bodies = Vec::new();
+    let mut small_bound = 0;
+    for (m, message) in small.iter().zip(&again) {
+        let calls = calls_with(&sys, m);
+        let last = calls.last().expect("a small thread's call");
+        let next_body = last.body_len + 2 * escaped_len(message) + TURN_FRAMING_BYTES;
+        let next = cost_with(last, next_body, SHORT_ANSWER_BYTES);
+        small_bound = small_bound.max(usage_of_calls(&calls)["model_cost_usd_micros"] + next);
+        next_bodies.push((calls.len(), next_body));
+    }
+    let budget = small_bound + MACHINE_ALLOWANCE_SECS * LOCAL_MACHINE_MICROS_PER_SEC;
     let spender = marker(4);
-    let prompt = format!(
-        "Read all of this for {spender}.\n\n{}\n{}",
-        padding(),
+    let head = format!("Read all of this for {spender}.\n\n");
+    let tail = format!(
+        "\n{}",
         script(&["bash: echo spent", "say: This call is never made."])
     );
+    let prompt = format!("{head}{}{tail}", padding(head.len() + tail.len()));
+    // The spender's first request holds all that the first small request
+    // held besides its prompt, and this prompt.
+    let like = calls_with(&sys, &small[0])
+        .into_iter()
+        .next()
+        .expect("a first call");
+    let spender_floor = cost_with(
+        &like,
+        like.body_len - escaped_len(&prompts[0]) + escaped_len(&prompt),
+        0,
+    );
+    eprintln!(
+        "usage_shows_per_thread: budget {budget} µ$ (small threads at most {small_bound} µ$ of model, \
+         {MACHINE_ALLOWANCE_SECS} s of machine); the spender's first call costs at least {spender_floor} µ$"
+    );
+    assert!(
+        spender_floor > budget,
+        "the spender's first call ({spender_floor} µ$ at least) must cost more than the budget \
+         ({budget} µ$): the agent's requests have grown past what a message can pad"
+    );
+    set(&sys, "thread_budget_usd_micros", &budget.to_string()).await;
     let spending = create_thread(&sys, &prompt).await;
     let failed = completed_after(&sys, spending, 0, TURN_LIMIT).await;
     assert_eq!(failed.data["status"], "failed", "{failed:?}");
     assert_eq!(failed.data["error"]["code"], "budget_exceeded", "{failed:?}");
     assert_eq!(calls_with(&sys, &spender).len(), 1, "one call went through");
 
-    // 3. The others carry on under the same budget.
-    for (thread, m) in threads.iter().zip(&small) {
-        let seq = send(
-            &sys,
-            *thread,
-            &format!("Again for {m}.\n\n{}", script(&["say: Still here."])),
-        )
-        .await;
+    // 3. The others carry on under the same budget, each with the one call
+    //    the budget allowed for, no larger than allowed for.
+    for (((thread, m), message), (before, next_body)) in
+        threads.iter().zip(&small).zip(&again).zip(&next_bodies)
+    {
+        let seq = send(&sys, *thread, message).await;
         let done = completed_after(&sys, *thread, seq, TURN_LIMIT).await;
         assert_eq!(done.data["status"], "completed", "{m} carries on: {done:?}");
+        let calls = calls_with(&sys, m);
+        assert_eq!(calls.len(), before + 1, "{m}: one call for the short turn");
+        let call = calls.last().expect("the short turn's call");
+        let u = call.usage.expect("usage");
+        assert!(
+            call.body_len <= *next_body && u.output_tokens <= SHORT_ANSWER_BYTES.div_ceil(4) as u64,
+            "{m}: the short turn's call ({} bytes, {} output tokens) is within what the budget \
+             allowed for ({next_body} bytes, {SHORT_ANSWER_BYTES} bytes out)",
+            call.body_len,
+            u.output_tokens
+        );
     }
     // A new message to the spent thread still fails, with no second notice.
     let seq = send(
@@ -893,6 +975,10 @@ async fn usage_shows_per_thread() {
         sys.wait_state(*thread, "warm", STATE_LIMIT).await;
     }
     let elapsed_secs = began_at.elapsed().as_secs() + 1;
+    assert!(
+        i64::try_from(elapsed_secs).unwrap_or(i64::MAX) <= MACHINE_ALLOWANCE_SECS,
+        "the budget allowed for {MACHINE_ALLOWANCE_SECS} s of machine time; the test took {elapsed_secs} s"
+    );
 
     // 4. The account's usage, by thread.
     let report = usage_cli(&sys, &[]).await;
@@ -1025,15 +1111,9 @@ async fn usage_shows_per_thread() {
         let row = &rows[&thread.to_string()];
         let spent = field(row, "model_cost_usd_micros") + field(row, "sandbox_cost_usd_micros");
         if *m == spender {
-            assert!(
-                spent >= THREAD_BUDGET_MICROS,
-                "{m} spent {spent}, past the budget"
-            );
+            assert!(spent >= budget, "{m} spent {spent}, past the budget");
         } else {
-            assert!(
-                spent < THREAD_BUDGET_MICROS,
-                "{m} spent {spent}, under the budget"
-            );
+            assert!(spent < budget, "{m} spent {spent}, under the budget");
         }
     }
 

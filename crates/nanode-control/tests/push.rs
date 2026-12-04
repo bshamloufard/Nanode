@@ -62,6 +62,7 @@ async fn start_with_pusher(
     let provider = StubProvider::new();
     let github = Arc::new(MemGitHub::default());
     let capsules = ScriptedCapsules::new(db.pool.clone());
+    let objects = Arc::new(nanode_control::objects::memory::MemoryStore::new());
     let http = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -79,6 +80,7 @@ async fn start_with_pusher(
             http: Some(http.clone()),
             tunables: Some(fast_tunables()),
             capsules: Some(capsules.clone()),
+            objects: Some(objects.clone()),
             push,
             ..Deps::default()
         },
@@ -97,6 +99,7 @@ async fn start_with_pusher(
         provider,
         github,
         capsules,
+        objects,
         http,
     }
 }
@@ -978,4 +981,54 @@ async fn a_fake_that_never_answers_slows_no_commit_and_no_shutdown() {
         assert!(Instant::now() < deadline, "abandoned {}", w.apns.abandoned());
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// A video stored through `artifact.begin`, an upload and `artifact.commit`
+/// sends one `artifact` push; a screenshot stored the same way sends none.
+#[tokio::test]
+async fn a_committed_video_sends_a_push() {
+    let db = need_db!();
+    let w = World::start(db).await;
+    let (_, token) = w.app.user();
+    w.device(&token, &tok(1), "production").await;
+    let thread = w.app.thread(&token).await;
+    let (mut d, _) = w.app.running_daemon(&token, thread).await;
+
+    for (id, kind, mime) in [(1, "screenshot", "image/png"), (3, "video", "video/mp4")] {
+        let begun = request(
+            &mut d,
+            id,
+            "artifact.begin",
+            json!({ "kind": kind, "title": "Proof", "mime": mime, "bytes": 4, "duration_ms": 1200 }),
+        )
+        .await;
+        let put_url = begun["put_url"].as_str().expect("put_url");
+        let key = put_url
+            .strip_prefix("memory://PUT/")
+            .and_then(|k| k.split('?').next())
+            .expect("a memory upload URL");
+        w.app.objects.insert(key, vec![1u8; 4]);
+        request(
+            &mut d,
+            id + 1,
+            "artifact.commit",
+            json!({ "artifact_id": begun["artifact_id"] }),
+        )
+        .await;
+    }
+
+    let pushes = w.pushes(1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(w.apns.pushes().len(), 1, "one push, for the video: {pushes:#?}");
+    let video_seq: i64 = sqlx::query_scalar(
+        "SELECT seq FROM events WHERE thread_id = $1 AND type = 'artifact.created' AND data->>'kind' = 'video'",
+    )
+    .bind(thread)
+    .fetch_one(&w.app.db.pool)
+    .await
+    .unwrap();
+    let payload = pushes[0].payload.as_ref().expect("payload");
+    assert_eq!(payload["kind"], "artifact");
+    assert_eq!(payload["seq"], video_seq);
+    assert_eq!(payload["thread_id"], thread.to_string());
 }

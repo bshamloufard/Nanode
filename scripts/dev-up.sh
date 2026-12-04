@@ -27,11 +27,22 @@ export PGOPTIONS="-c client_min_messages=warning"
 psql -q "$ADMIN_URL" -c "drop database if exists $DB_NAME with (force)" -c "create database $DB_NAME"
 psql -q "$DATABASE_URL" -f supabase/local/auth.sql
 
-# On exit: the services, then the sandboxes (each its own process group).
+# On exit: the services, then the sandboxes: each is a process group, and
+# each of its daemons a session of its own that holds the agent, the
+# desktop and the browser (meta.json lists them).
 pids=()
 stop() {
   kill "${pids[@]}" 2>/dev/null; wait 2>/dev/null
+  for meta in "$RUN"/sb/*/meta.json; do
+    for sid in $(grep -oE '"sid": *[0-9]+' "$meta" 2>/dev/null | grep -oE '[0-9]+$'); do
+      pkill -KILL -s "$sid" 2>/dev/null
+    done
+    for pgid in $(grep -oE '"pgid": *[0-9]+' "$meta" 2>/dev/null | grep -oE '[0-9]+$'); do
+      kill -KILL -- "-$pgid" 2>/dev/null
+    done
+  done
   for p in $(pgrep -f "$RUN/sb/"); do kill -- "-$(ps -o pgid= "$p" | tr -d ' ')" 2>/dev/null; done
+  return 0
 }
 trap stop EXIT
 trap 'exit 130' INT TERM
@@ -106,6 +117,13 @@ $APNS_SANDBOX_BASE_URL). A device is pushed to once it is registered
 with PUT /v1/devices/<device id> and the body
 {"apns_token": "<hex>", "environment": "production" or "sandbox",
 "bundle_id": "$NANODE_FAKES_APNS_TOPIC"}.
+
+The screen needs Xvfb, openbox, x11vnc, noVNC, xdotool, xprop, ffmpeg and a
+Chromium on this computer (NANODE_LOCAL_CHROMIUM_BIN names one that is
+not on PATH). \`nanode live-view <thread>\` prints a URL that shows the
+thread's desktop in a browser, \`nanode control <thread> user\` lets
+you type into it, and \`nanode artifacts <thread>\` lists what the agent
+published; \`nanode artifact <thread> <id>\` downloads one.
 Ctrl-C stops everything.
 EOF
 wait

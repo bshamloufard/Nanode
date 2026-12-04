@@ -27,7 +27,7 @@ use sqlx::{Postgres, Row as _, Transaction};
 use uuid::Uuid;
 
 use super::events::{NewEvent, append_into};
-use super::usage::{capsule_bytes, lock_thread_owner, record_storage};
+use super::usage::{held_bytes, lock_thread_owner, record_storage};
 use super::{Committed, Store, StoreError, StoreResult};
 
 /// The two keys of a thread's capsule lock. The two-key form of
@@ -117,7 +117,7 @@ impl std::fmt::Debug for CapsuleTx {
     }
 }
 
-fn to_i64(n: u64) -> StoreResult<i64> {
+pub(super) fn to_i64(n: u64) -> StoreResult<i64> {
     i64::try_from(n).map_err(|_| StoreError::Corrupt(format!("size {n} does not fit a bigint")))
 }
 
@@ -427,7 +427,7 @@ impl CapsuleTx {
         let mut committed = Committed::none();
         append_into(&mut self.tx, thread_id, &event, &mut committed).await?;
         if metered {
-            let bytes = capsule_bytes(&mut self.tx, thread_id).await?;
+            let bytes = held_bytes(&mut self.tx, thread_id).await?;
             if let Some(thread) = record_storage(&mut self.tx, thread_id, bytes, None).await? {
                 committed.thread = Some(thread);
             }
@@ -520,7 +520,7 @@ impl CapsuleTx {
         if n > 0 {
             self.bump_sweeps().await?;
             if metered {
-                let bytes = capsule_bytes(&mut self.tx, self.thread_id).await?;
+                let bytes = held_bytes(&mut self.tx, self.thread_id).await?;
                 record_storage(&mut self.tx, self.thread_id, bytes, None).await?;
             }
         }
