@@ -371,6 +371,16 @@ check "a malformed --env-file stops it" failed_quickly
 check "  naming the line and what is wrong" has "$d/out" "line 2 of .env: space around the ="
 check "  before psql runs" test ! -e "$d/log"
 check "  and no value is printed" lacks "$d/out" "nanode-dummy"
+# A psql that cannot run (here its interpreter is missing; "Text file busy"
+# is another way) is named, not a silent exit.
+cp "$d/stubs/psql" "$d/psql.good"
+printf '#!/nonexistent/nanode-interpreter\n' >"$d/stubs/psql"
+printf 'DATABASE_URL=postgres://nanode-dummy@127.0.0.1:1/postgres\n' >"$d/.env"
+install_cron
+check "a psql that cannot run stops it" failed_quickly
+check "  saying why" has "$d/out" "psql 16 or newer is needed"
+check "  in the shell's words" has "$d/out" "$d/stubs/psql: cannot execute"
+mv "$d/psql.good" "$d/stubs/psql"
 # One reader: the copy in install-cron.sh is setup.sh's, word for word.
 reader() { awk '/^dotenv_read\(\) \{/,/^\}/' "$1"; }
 check "install-cron.sh reads a file as setup.sh does" \
