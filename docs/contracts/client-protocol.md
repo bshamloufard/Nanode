@@ -47,7 +47,7 @@ happens when the same call is made again, for example after a lost response.
 
 | Method and path | Body or query | Returns | Repeat |
 |---|---|---|---|
-| `POST /v1/threads` | `id` (a UUID the client chooses), `title?` (when absent the server takes the start of the first message, else `New thread`), `repo?` (`{provider: "github", owner, name, base_branch?}`; when `base_branch` is absent the control plane fills in the repository's default branch), `model?`, `message?` (`{client_msg_id, text, mode?}`) | `Thread`, 201 when created | Same `id` from the same user: 200 with the existing `Thread`; the body is ignored and the message is not sent again. An `id` another user holds: 409 `thread_id_taken`. |
+| `POST /v1/threads` | `id` (a UUID the client chooses), `title?` (when absent the server takes the start of the first message, else `New thread`), `repo?` (`{provider: "github", owner, name, base_branch?}`; when `base_branch` is absent the control plane fills in the repository's default branch), `model?`, `message?` (`{client_msg_id, text, mode?}`) | `Thread`, 201 when created | Same `id` from the same user: 200 with the existing `Thread`; the body is ignored and the message is not sent again. An `id` another user holds: 409 `thread_id_taken`. A `message.client_msg_id` the user already used in another thread: 400 `invalid_request`, and nothing is created. |
 | `GET /v1/threads` | query `include_archived?` (default false) | `{threads: [Thread]}`, by `last_activity_at`, newest first | Safe |
 | `GET /v1/threads/{id}` | | `Thread` | Safe |
 | `PATCH /v1/threads/{id}` | `title?`, `archived?` | `Thread` | Sets values; repeating has no further effect |
@@ -211,8 +211,8 @@ HTTP upgrade.
 `caught_up` is the snapshot taken at `seq`: the thread's state as of the
 last event sent. `open_items` has one entry per item that had started and
 not completed by then, per delta kind, with the text the control plane held
-for it (for `tool_output`, only the last 32 KiB, with `text_offset` counting
-what was cut). The client sets its held text for each to the snapshot and
+for it (the last 256 KiB, for `tool_output` only the last 32 KiB, with
+`text_offset` counting what was cut). The client sets its held text for each to the snapshot and
 applies deltas from there ([events.md](events.md), guarantee 10).
 `terminals` are the open terminals and `desktop` the desktop's state.
 

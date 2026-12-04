@@ -1,0 +1,254 @@
+//! The control plane's HTTP API (client-protocol.md, HTTP API), typed with
+//! `nanode-proto`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use nanode_proto::client::{
+    CreateThread, DecideApproval, EventsPage, EventsQuery, MessageAccepted, NewMessage, Thread, ThreadList,
+};
+use nanode_proto::common::{ApprovalDecision, MessageMode};
+use reqwest::{Method, StatusCode};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tokio::sync::Mutex;
+use url::Url;
+use uuid::Uuid;
+
+use crate::session::Sessions;
+
+/// An error answered by the control plane, or a failure to reach it.
+#[derive(Debug, thiserror::Error)]
+pub enum ApiError {
+    /// The server answered with an error body.
+    #[error("{message} ({code}, HTTP {status})")]
+    Server {
+        /// The HTTP status.
+        status: u16,
+        /// The stable code.
+        code: String,
+        /// For people.
+        message: String,
+    },
+    /// The request did not get an answer.
+    #[error("cannot reach the control plane: {0}")]
+    Transport(String),
+    /// Anything else (no session, a body that does not parse).
+    #[error("{0:#}")]
+    Other(#[from] anyhow::Error),
+}
+
+impl ApiError {
+    /// The stable code, for a server error.
+    pub fn code(&self) -> Option<&str> {
+        match self {
+            Self::Server { code, .. } => Some(code),
+            _ => None,
+        }
+    }
+}
+
+/// How many times a request that is safe to repeat is sent when it gets no
+/// answer at all.
+const ATTEMPTS: u32 = 3;
+
+/// A client of the HTTP API.
+#[derive(Clone, Debug)]
+pub struct Api {
+    http: reqwest::Client,
+    base: Url,
+    sessions: Arc<Mutex<Sessions>>,
+}
+
+impl Api {
+    /// A client of the control plane at `base`.
+    pub fn new(http: reqwest::Client, base: Url, sessions: Arc<Mutex<Sessions>>) -> Self {
+        Self { http, base, sessions }
+    }
+
+    /// The control plane's base URL.
+    pub fn base(&self) -> &Url {
+        &self.base
+    }
+
+    /// The shared session.
+    pub fn sessions(&self) -> &Arc<Mutex<Sessions>> {
+        &self.sessions
+    }
+
+    fn url(&self, path: &str) -> Url {
+        let mut url = self.base.clone();
+        url.set_path(path);
+        url
+    }
+
+    /// Sends a request with the access token; on 401 refreshes the session
+    /// once and sends it again. Requests the contract makes repeatable are
+    /// also sent again when no answer came.
+    async fn call<B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&B>,
+    ) -> Result<(StatusCode, Value), ApiError> {
+        let mut refreshed = false;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let token = self.sessions.lock().await.access_token().await?;
+            let mut req = self
+                .http
+                .request(method.clone(), self.url(path))
+                .bearer_auth(token.expose())
+                .query(query);
+            if let Some(body) = body {
+                req = req.json(body);
+            }
+            let response = match req.send().await {
+                Ok(r) => r,
+                Err(e) if attempt < ATTEMPTS => {
+                    tracing::debug!(error = %e, "no answer; sending again");
+                    tokio::time::sleep(Duration::from_millis(300 * u64::from(attempt))).await;
+                    continue;
+                }
+                Err(e) => return Err(ApiError::Transport(e.to_string())),
+            };
+            let status = response.status();
+            if status == StatusCode::UNAUTHORIZED && !refreshed {
+                refreshed = true;
+                self.sessions.lock().await.refresh().await?;
+                continue;
+            }
+            let value: Value = if status == StatusCode::NO_CONTENT {
+                Value::Null
+            } else {
+                response.json().await.unwrap_or(Value::Null)
+            };
+            if !status.is_success() {
+                let code = value["error"]["code"].as_str().unwrap_or("unknown").to_owned();
+                let message = value["error"]["message"]
+                    .as_str()
+                    .unwrap_or("The control plane refused the request.")
+                    .to_owned();
+                return Err(ApiError::Server {
+                    status: status.as_u16(),
+                    code,
+                    message,
+                });
+            }
+            return Ok((status, value));
+        }
+    }
+
+    async fn typed<T: DeserializeOwned, B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&B>,
+    ) -> Result<T, ApiError> {
+        let (_, value) = self.call(method, path, query, body).await?;
+        serde_json::from_value(value)
+            .map_err(|e| ApiError::Other(anyhow::anyhow!("the control plane's answer does not parse: {e}")))
+    }
+
+    /// Any `GET`, untyped (for commands that print what they get).
+    pub async fn get_value(&self, path: &str, query: &[(&str, String)]) -> Result<Value, ApiError> {
+        Ok(self.call::<Value>(Method::GET, path, query, None).await?.1)
+    }
+
+    /// `POST /v1/threads`. Repeating it with the same `id` is safe.
+    pub async fn create_thread(&self, body: &CreateThread) -> Result<Thread, ApiError> {
+        self.typed(Method::POST, "/v1/threads", &[], Some(body)).await
+    }
+
+    /// `GET /v1/threads`.
+    pub async fn threads(&self, include_archived: bool) -> Result<ThreadList, ApiError> {
+        let query = if include_archived {
+            vec![("include_archived", "true".to_owned())]
+        } else {
+            Vec::new()
+        };
+        self.typed::<_, Value>(Method::GET, "/v1/threads", &query, None)
+            .await
+    }
+
+    /// `GET /v1/threads/{id}`.
+    pub async fn thread(&self, id: Uuid) -> Result<Thread, ApiError> {
+        self.typed::<_, Value>(Method::GET, &format!("/v1/threads/{id}"), &[], None)
+            .await
+    }
+
+    /// `POST /v1/threads/{id}/messages`. Repeating it with the same
+    /// `client_msg_id` is safe.
+    pub async fn send(
+        &self,
+        thread: Uuid,
+        client_msg_id: &str,
+        text: &str,
+        mode: Option<MessageMode>,
+    ) -> Result<MessageAccepted, ApiError> {
+        let body = NewMessage {
+            client_msg_id: client_msg_id.to_owned(),
+            text: text.to_owned(),
+            mode,
+        };
+        self.typed(
+            Method::POST,
+            &format!("/v1/threads/{thread}/messages"),
+            &[],
+            Some(&body),
+        )
+        .await
+    }
+
+    /// `POST /v1/threads/{id}/abort`.
+    pub async fn abort(&self, thread: Uuid) -> Result<(), ApiError> {
+        self.call::<Value>(Method::POST, &format!("/v1/threads/{thread}/abort"), &[], None)
+            .await
+            .map(|_| ())
+    }
+
+    /// `POST /v1/threads/{id}/approvals/{approval_id}`.
+    pub async fn decide(
+        &self,
+        thread: Uuid,
+        approval: Uuid,
+        decision: ApprovalDecision,
+    ) -> Result<(), ApiError> {
+        self.call(
+            Method::POST,
+            &format!("/v1/threads/{thread}/approvals/{approval}"),
+            &[],
+            Some(&DecideApproval { decision }),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// `GET /v1/threads/{id}/events`.
+    pub async fn events(&self, thread: Uuid, query: &EventsQuery) -> Result<EventsPage, ApiError> {
+        let mut q = Vec::new();
+        if let Some(a) = query.after_seq {
+            q.push(("after_seq", a.to_string()));
+        }
+        if let Some(b) = query.before_seq {
+            q.push(("before_seq", b.to_string()));
+        }
+        if let Some(l) = query.limit {
+            q.push(("limit", l.to_string()));
+        }
+        self.typed::<_, Value>(Method::GET, &format!("/v1/threads/{thread}/events"), &q, None)
+            .await
+    }
+
+    /// `PATCH /v1/me/settings`.
+    pub async fn patch_settings(&self, patch: &Value) -> Result<Value, ApiError> {
+        Ok(self
+            .call(Method::PATCH, "/v1/me/settings", &[], Some(patch))
+            .await?
+            .1)
+    }
+}

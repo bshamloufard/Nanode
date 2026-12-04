@@ -1,0 +1,584 @@
+//! [`System`]: everything a phase's exit test runs against, started inside
+//! the test and torn down when the value goes, even when the test panics.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Once;
+use std::time::Duration;
+
+use anyhow::Context as _;
+use nanode_control::config::{Config, GitHubAppConfig, LocalSandboxConfig, SandboxProviderConfig};
+use nanode_control::{Core, Deps, Tunables};
+use nanode_fakes::anthropic::{FakeAnthropic, FakeAnthropicConfig};
+use nanode_fakes::github::{AppInfo, FakeGitHub, FakeGitHubConfig};
+use nanode_fakes::supabase_auth::{FakeSupabaseAuth, FakeSupabaseAuthConfig};
+use nanode_proto::Secret;
+use nanode_sandbox::SandboxProvider as _;
+use nanode_sandbox::local::{LocalConfig, LocalProvider};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use crate::bins::{Bins, bins};
+use crate::db::TestDb;
+use crate::nanode::Device;
+use crate::relay::Relay;
+
+/// The owner of the seeded repository.
+pub const REPO_OWNER: &str = "acme";
+/// The seeded repository.
+pub const REPO_NAME: &str = "web";
+/// Its default branch.
+pub const DEFAULT_BRANCH: &str = "main";
+/// The one file it holds.
+pub const SEED_FILE: &str = "README.md";
+/// That file's contents.
+pub const SEED_TEXT: &str = "Hello, world\n";
+
+/// The longest Unix socket path, in bytes, without its final NUL.
+const MAX_SOCKET_PATH: usize = 107;
+/// What a machine adds to the provider's root before the daemon's socket:
+/// `/nanode-<thread uuid>-<generation>/var/lib/nanode/run/daemon.sock`,
+/// with a two-digit generation.
+const MACHINE_SOCKET_SUFFIX_LEN: usize =
+    "/nanode-".len() + 36 + "-10".len() + "/var/lib/nanode/run/daemon.sock".len();
+
+/// What to change from the defaults when starting a system.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Timings and limits of the control plane.
+    pub tunables: Tunables,
+    /// Sign the user in on [`System::device`] with `nanode login`.
+    pub sign_in: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            tunables: Tunables {
+                create_auth_users: true,
+                ..Tunables::default()
+            },
+            sign_in: true,
+        }
+    }
+}
+
+/// An event as the database holds it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredEvent {
+    /// Its `seq`.
+    pub seq: i64,
+    /// Its type.
+    pub event_type: String,
+    /// Its turn.
+    pub turn_id: Option<Uuid>,
+    /// Its data.
+    pub data: serde_json::Value,
+}
+
+/// A user known to the fake Supabase Auth.
+#[derive(Debug, Clone)]
+pub struct TestUser {
+    /// Their id (`sub`).
+    pub id: Uuid,
+    /// Their email.
+    pub email: String,
+    /// Their password.
+    pub password: String,
+}
+
+/// A whole running system. Every vendor is a fake; Postgres, the control
+/// plane, `nanoded`, Pi and git are real.
+pub struct System {
+    /// The database (the harness may read it to assert; clients never do).
+    pub db: TestDb,
+    /// The fake model API.
+    pub anthropic: FakeAnthropic,
+    /// The fake Supabase Auth.
+    pub auth: FakeSupabaseAuth,
+    /// The fake GitHub.
+    pub github: FakeGitHub,
+    /// Nanode's App in the fake GitHub.
+    pub app: AppInfo,
+    /// The control plane's shared state.
+    pub core: Core,
+    /// The user signed in on [`System::device`].
+    pub user: TestUser,
+    /// A device of [`System::user`], already signed in.
+    pub device: Device,
+    /// The binaries in use.
+    pub bins: &'static Bins,
+    /// The App's installation on `acme`, linked to [`System::user`].
+    pub installation_id: u64,
+    control_addr: SocketAddr,
+    relay: Relay,
+    sandbox_root: PathBuf,
+    dir: Option<tempfile::TempDir>,
+    serve: Option<JoinHandle<()>>,
+    torn_down: bool,
+}
+
+impl std::fmt::Debug for System {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("System")
+            .field("control_addr", &self.control_addr)
+            .field("relay", &self.relay.addr())
+            .finish_non_exhaustive()
+    }
+}
+
+fn init_tracing() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_test_writer()
+            .try_init();
+    });
+}
+
+/// Why a system did not start: either nothing to run against (skip), or a
+/// real failure.
+#[derive(Debug)]
+pub enum StartError {
+    /// `NANODE_TEST_DATABASE_URL` is unset or Pi is not installed.
+    Skip(String),
+    /// Anything else.
+    Failed(anyhow::Error),
+}
+
+impl From<anyhow::Error> for StartError {
+    fn from(e: anyhow::Error) -> Self {
+        Self::Failed(e)
+    }
+}
+
+/// Starts a system or skips the test, printing why.
+#[macro_export]
+macro_rules! system_or_skip {
+    ($name:expr) => {
+        $crate::system_or_skip!($name, $crate::Options::default())
+    };
+    ($name:expr, $options:expr) => {
+        match $crate::System::start_with($options).await {
+            Ok(system) => {
+                eprintln!(
+                    "{}: fake-only (every vendor is a fake; Postgres, the control plane, nanoded, Pi and git are real){}",
+                    $name,
+                    $crate::system::root_note()
+                );
+                system
+            }
+            Err($crate::StartError::Skip(why)) => {
+                eprintln!("SKIPPED {}: {why}", $name);
+                return;
+            }
+            Err($crate::StartError::Failed(e)) => panic!("starting the system: {e:#}"),
+        }
+    };
+}
+
+/// A note for test output when the tests run as root: the daemon then finds
+/// no agent user and runs Pi as root, which the local provider allows.
+pub fn root_note() -> &'static str {
+    let root = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .map(|l| l.split_whitespace().nth(1) == Some("0"))
+        })
+        .unwrap_or(false);
+    if root {
+        "; running as root, so the daemon runs Pi as root (no agent user)"
+    } else {
+        ""
+    }
+}
+
+impl System {
+    /// Starts a system with the default options.
+    pub async fn start() -> Result<Self, StartError> {
+        Self::start_with(Options::default()).await
+    }
+
+    /// Starts the three fakes, a fresh database, the control plane on port 0
+    /// with the local provider, seeds `acme/web`, creates a user and signs
+    /// them in on one device.
+    pub async fn start_with(options: Options) -> Result<Self, StartError> {
+        init_tracing();
+        if !crate::bins::pi_installed() {
+            return Err(StartError::Skip(
+                "harness/node_modules is absent; run `npm ci --ignore-scripts` in harness/".to_owned(),
+            ));
+        }
+        let Some(db) = TestDb::create().await? else {
+            return Err(StartError::Skip(format!(
+                "{} is not set",
+                crate::db::DATABASE_URL_VAR
+            )));
+        };
+        let bins = bins()?;
+        // Short names: the daemon's socket lives deep inside a machine's
+        // directory, and a Unix socket path must fit in 107 bytes.
+        let dir = tempfile::Builder::new()
+            .prefix("ne-")
+            .tempdir()
+            .context("making the system's directory")?;
+        let sandbox_root = dir.path().join("sb");
+        let socket_len = sandbox_root.as_os_str().len() + MACHINE_SOCKET_SUFFIX_LEN;
+        if socket_len > MAX_SOCKET_PATH {
+            return Err(StartError::Failed(anyhow::anyhow!(
+                "the temporary directory {} is too deep: a daemon socket path would be {socket_len} bytes; \
+                 set TMPDIR to a shorter directory",
+                dir.path().display()
+            )));
+        }
+        std::fs::create_dir_all(&sandbox_root).context("making the sandbox root")?;
+
+        let anthropic = FakeAnthropic::start(FakeAnthropicConfig::default())
+            .await
+            .context("starting the fake Anthropic API")?;
+        let auth = FakeSupabaseAuth::start(FakeSupabaseAuthConfig::default())
+            .await
+            .context("starting the fake Supabase Auth")?;
+        let github = FakeGitHub::start(FakeGitHubConfig {
+            root: Some(dir.path().join("github")),
+            ..FakeGitHubConfig::default()
+        })
+        .await
+        .context("starting the fake GitHub")?;
+        github
+            .create_repo(REPO_OWNER, REPO_NAME, DEFAULT_BRANCH, &[(SEED_FILE, SEED_TEXT)])
+            .context("seeding the repository")?;
+        let app = github.create_app("nanode");
+        let installation_id = github
+            .create_installation(
+                app.id,
+                REPO_OWNER,
+                None,
+                &[
+                    ("contents", "write"),
+                    ("pull_requests", "write"),
+                    ("metadata", "read"),
+                ],
+            )
+            .context("installing the App")?;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("binding the control plane's port")?;
+        let control_addr = listener.local_addr().context("control plane address")?;
+        let mut config = Config::for_tests();
+        config.public_base_url = format!("http://{control_addr}").parse().context("public URL")?;
+        config.database_url = Secret::new(db.url.to_string());
+        config.auth.issuer = auth.issuer().to_owned();
+        config.auth.jwks_url = auth.jwks_url().parse().context("JWKS URL")?;
+        config.anthropic.base_url = anthropic.base_url().clone();
+        config.anthropic.api_key = Secret::new(anthropic.api_key());
+        config.github_api_url = github.api_url().clone();
+        config.github_git_url = github.git_url().clone();
+        config.github_app = Some(GitHubAppConfig {
+            app_id: app.id.to_string(),
+            client_id: Some(app.client_id.clone()),
+            slug: Some(app.slug.clone()),
+            private_key: Secret::new(app.private_key_pem.clone()),
+            webhook_secret: None,
+        });
+        config.sandbox = SandboxProviderConfig::Local(LocalSandboxConfig {
+            root: sandbox_root.clone(),
+            daemon_bin: bins.nanoded.clone(),
+            pi_bin: Some(bins.pi.clone()),
+            extension_dir: Some(bins.extension_dir.clone()),
+        });
+        // The local provider has one size class; the default names another.
+        config.sandbox_size = nanode_sandbox::local::SIZE.to_owned();
+        // Every vendor is on loopback: no proxy, whatever the environment says.
+        let http = nanode_control::model_proxy::upstream_http_client_builder()
+            .no_proxy()
+            .build()
+            .context("building the HTTP client")?;
+        let service = nanode_control::build(
+            config,
+            Deps {
+                pool: Some(db.pool.clone()),
+                migrate: true,
+                local_auth_schema: true,
+                http: Some(http),
+                tunables: Some(options.tunables),
+                ..Deps::default()
+            },
+        )
+        .await
+        .context("building the control plane")?;
+        let core = service.core.clone();
+        let serve = tokio::spawn(async move {
+            if let Err(e) = service.serve(listener).await {
+                tracing::error!(error = %e, "control plane stopped");
+            }
+        });
+        let relay = Relay::start(control_addr).await.context("starting the relay")?;
+
+        let password = format!("pw-{}", Uuid::new_v4().simple());
+        let email = format!("user-{}@example.test", &Uuid::new_v4().simple().to_string()[..8]);
+        let created = auth.create_user(&email, &password);
+        let user = TestUser {
+            id: created.id.parse().context("user id")?,
+            email,
+            password,
+        };
+        let devices = dir.path().join("devices");
+        let system = Self {
+            db,
+            anthropic,
+            auth,
+            github,
+            app,
+            core,
+            user: user.clone(),
+            device: Device::new(devices.join("phone")),
+            bins,
+            installation_id,
+            control_addr,
+            relay,
+            sandbox_root,
+            dir: Some(dir),
+            serve: Some(serve),
+            torn_down: false,
+        };
+        system
+            .link_installation(&user)
+            .await
+            .context("linking the installation to the user")?;
+        if !options.sign_in {
+            return Ok(system);
+        }
+        let device = system.device.clone();
+        let login = system.login(&device, &user).await;
+        if !login.status.success() {
+            return Err(StartError::Failed(anyhow::anyhow!(
+                "nanode login failed: {}",
+                login.stderr
+            )));
+        }
+        Ok(system)
+    }
+
+    /// The control plane's address, as clients reach it (through the relay).
+    pub fn url(&self) -> String {
+        format!("http://{}", self.relay.addr())
+    }
+
+    /// The control plane's own address, bypassing the relay.
+    pub fn direct_url(&self) -> String {
+        format!("http://{}", self.control_addr)
+    }
+
+    /// Cuts every client connection now (the relay drops them); clients
+    /// reconnect on their own.
+    pub fn cut_client_connections(&self) {
+        self.relay.cut_all();
+    }
+
+    /// Cuts every client connection and refuses new ones until
+    /// [`System::restore_client_network`]: the clients are offline.
+    pub fn take_clients_offline(&self) {
+        self.relay.hold();
+        self.relay.cut_all();
+    }
+
+    /// Lets clients connect again.
+    pub fn restore_client_network(&self) {
+        self.relay.release();
+    }
+
+    /// The thread's stored events, in `seq` order (read from the database).
+    pub async fn stored_events(&self, thread: Uuid) -> Vec<StoredEvent> {
+        sqlx::query_as::<_, (i64, String, Option<Uuid>, serde_json::Value)>(
+            "SELECT seq, type, turn_id, data FROM events WHERE thread_id = $1 ORDER BY seq",
+        )
+        .bind(thread)
+        .fetch_all(&self.db.pool)
+        .await
+        .expect("reading events")
+        .into_iter()
+        .map(|(seq, event_type, turn_id, data)| StoredEvent {
+            seq,
+            event_type,
+            turn_id,
+            data,
+        })
+        .collect()
+    }
+
+    /// Waits until the thread has a stored event `pick` accepts (checked
+    /// every 50 ms) and returns it; panics after `limit`.
+    pub async fn wait_stored_event(
+        &self,
+        thread: Uuid,
+        limit: Duration,
+        what: &str,
+        pick: impl Fn(&StoredEvent) -> bool,
+    ) -> StoredEvent {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let events = self.stored_events(thread).await;
+            if let Some(e) = events.iter().find(|e| pick(e)) {
+                return e.clone();
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let types: Vec<String> = events
+                    .iter()
+                    .map(|e| format!("{} {}", e.seq, e.event_type))
+                    .collect();
+                panic!("no stored {what} within {limit:?}; events: {types:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A new device directory for `name` (not signed in).
+    pub fn new_device(&self, name: &str) -> Device {
+        Device::new(self.devices_dir().join(name))
+    }
+
+    fn devices_dir(&self) -> PathBuf {
+        self.dir
+            .as_ref()
+            .map(|d| d.path().join("devices"))
+            .unwrap_or_default()
+    }
+
+    /// Creates another user in the fake Supabase Auth.
+    pub fn create_user(&self) -> TestUser {
+        let password = format!("pw-{}", Uuid::new_v4().simple());
+        let email = format!("user-{}@example.test", &Uuid::new_v4().simple().to_string()[..8]);
+        let created = self.auth.create_user(&email, &password);
+        TestUser {
+            id: created.id.parse().unwrap_or_default(),
+            email,
+            password,
+        }
+    }
+
+    /// Links the App's installation on `acme` to `user`, as the linking
+    /// flow (phase 6) will: without the link the user may not use
+    /// `acme/web`. Written straight into the database.
+    pub async fn link_installation(&self, user: &TestUser) -> anyhow::Result<()> {
+        // The link refers to the user's row, which on plain Postgres exists
+        // only once the control plane has seen the user.
+        sqlx::query("INSERT INTO auth.users (id, email) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+            .bind(user.id)
+            .bind(&user.email)
+            .execute(&self.db.pool)
+            .await
+            .context("inserting the auth.users row")?;
+        sqlx::query(
+            "INSERT INTO public.github_installations (installation_id, user_id, account_login) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(i64::try_from(self.installation_id).context("installation id")?)
+        .bind(user.id)
+        .bind(REPO_OWNER)
+        .execute(&self.db.pool)
+        .await
+        .context("inserting the github_installations row")?;
+        Ok(())
+    }
+
+    /// The machine directories under the local provider's root.
+    pub fn sandbox_dirs(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(&self.sandbox_root)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    // The provider keeps its own files under hidden names.
+                    .filter(|p| {
+                        p.is_dir()
+                            && !p
+                                .file_name()
+                                .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The local provider's root.
+    pub fn sandbox_root(&self) -> &Path {
+        &self.sandbox_root
+    }
+
+    /// Stops everything: the control plane, every sandbox process, the
+    /// fakes; drops the database and removes every directory.
+    pub async fn stop(mut self) {
+        self.teardown_async().await;
+    }
+
+    async fn teardown_async(&mut self) {
+        if self.torn_down {
+            return;
+        }
+        self.torn_down = true;
+        nanode_control::app::shutdown(&self.core).await;
+        if let Some(serve) = self.serve.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), serve).await;
+        }
+        destroy_machines(&self.sandbox_root, &self.bins.nanoded, std::thread::panicking()).await;
+        self.db.pool.close().await;
+        self.db.drop_now();
+        drop(self.dir.take());
+    }
+}
+
+impl Drop for System {
+    fn drop(&mut self) {
+        if self.torn_down {
+            return;
+        }
+        self.torn_down = true;
+        // Reached when a test panicked or forgot `stop`: no await here, so
+        // the async parts run on a runtime of their own.
+        self.core.shutdown.cancel();
+        if let Some(serve) = self.serve.take() {
+            serve.abort();
+        }
+        let root = self.sandbox_root.clone();
+        let daemon = self.bins.nanoded.clone();
+        let show_logs = std::thread::panicking();
+        let _ = std::thread::spawn(move || {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                rt.block_on(destroy_machines(&root, &daemon, show_logs));
+            }
+        })
+        .join();
+        self.db.drop_now();
+        drop(self.dir.take());
+    }
+}
+
+/// Kills every machine's processes and removes its directory, printing the
+/// daemon logs first when asked.
+async fn destroy_machines(root: &Path, daemon_bin: &Path, show_logs: bool) {
+    let provider = LocalProvider::new(LocalConfig::new(root, daemon_bin));
+    let Ok(machines) = provider.list(&BTreeMap::new()).await else {
+        return;
+    };
+    for machine in machines {
+        if show_logs || std::env::var_os("NANODE_E2E_LOGS").is_some() {
+            let log = root.join(&machine.sandbox.id).join("daemon.log");
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            eprintln!(
+                "---- daemon.log of {} ----\n{text}---- end ----",
+                machine.sandbox.id
+            );
+        }
+        if let Err(e) = provider.destroy(&machine.sandbox).await {
+            eprintln!("could not destroy sandbox {}: {e}", machine.sandbox.id);
+        }
+    }
+}

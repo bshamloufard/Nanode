@@ -1,0 +1,458 @@
+//! The model proxy: `POST /v1/proxy/anthropic/v1/messages`.
+//!
+//! The sandbox's forwarder calls this with a proxy token. The proxy checks
+//! the token, the thread and the budget, checks the body's model, swaps in
+//! the real model key, forwards to the provider, streams the answer back as
+//! it arrives and writes one usage-ledger row per call, however the call
+//! ends (`docs/specs/p1-proxies.md`, `docs/contracts/daemon-protocol.md`).
+//!
+//! What crosses the boundary, and nothing else:
+//!
+//! - upstream: the body (changed only by decision 0010's thinking step),
+//!   `anthropic-version`, the `anthropic-beta` values on
+//!   `ANTHROPIC_ALLOWED_BETAS`, the real key, `content-type`.
+//!   No other client header, and not the query string.
+//! - back: the provider's status, body and headers, less hop-by-hop headers,
+//!   cookies and the headers that name the account.
+//!
+//! The route has no total deadline (an answer may stream for a long time),
+//! only an idle-read deadline, so it must not sit under a request-timeout
+//! layer, nor under a body-size layer (it has its own 32 MiB limit).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use bytes::{Bytes, BytesMut};
+use chrono::Utc;
+use futures_util::StreamExt as _;
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use nanode_proto::codes;
+use nanode_proto::daemon::ModelProxyError;
+use uuid::Uuid;
+
+use crate::config::Config;
+use crate::pricing::PriceTable;
+use crate::seams::{GateError, InFlight, ProxyBackend};
+use crate::tokens::{TokenKind, TokenSigner};
+
+mod meter;
+mod request;
+pub(crate) mod stream;
+
+#[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
+mod tests;
+
+use meter::{BodyKind, CallInfo, Meter};
+use stream::{IdleTimeout, Metered};
+
+/// The route.
+pub const PATH: &str = "/v1/proxy/anthropic/v1/messages";
+
+/// Largest request body accepted.
+pub const MAX_BODY_BYTES: usize = 32 << 20;
+
+/// How long the provider may send nothing before the call is cut.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How long a connection to the provider may take.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Everything the model proxy needs.
+#[derive(Clone)]
+pub struct ModelProxyState {
+    /// Settings (the model key, the provider's URL, allowed models).
+    pub config: Arc<Config>,
+    /// Verifies proxy tokens.
+    pub signer: TokenSigner,
+    /// The database side: authorisation, budgets, the usage ledger.
+    pub backend: Arc<dyn ProxyBackend>,
+    /// Calls in flight per thread, shared with the daemon gateway.
+    pub in_flight: InFlight,
+    /// Prices and per-model flags.
+    pub prices: Arc<PriceTable>,
+    /// The client used for the provider. Must not follow redirects.
+    pub http: reqwest::Client,
+}
+
+/// The HTTP client the proxies and the GitHub client should be given: no
+/// redirects followed, a 10-second connect deadline, no total deadline.
+pub fn upstream_http_client() -> reqwest::Result<reqwest::Client> {
+    upstream_http_client_builder().build()
+}
+
+/// The builder behind [`upstream_http_client`], for callers that add to it
+/// (tests turn off the system proxy).
+pub fn upstream_http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .user_agent("nanode-control")
+}
+
+/// The proxy's routes, to be merged into the service's router. Paths are
+/// absolute (`/v1/proxy/anthropic/v1/messages`).
+pub fn router(state: ModelProxyState) -> Router {
+    router_with(state, Limits::default())
+}
+
+/// Limits that tests shrink.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    pub max_body: usize,
+    pub idle: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_body: MAX_BODY_BYTES,
+            idle: IDLE_TIMEOUT,
+        }
+    }
+}
+
+struct Shared {
+    state: ModelProxyState,
+    limits: Limits,
+}
+
+pub(crate) fn router_with(state: ModelProxyState, limits: Limits) -> Router {
+    Router::new()
+        .route(PATH, post(messages))
+        .with_state(Arc::new(Shared { state, limits }))
+}
+
+/// An error the proxy answers itself, in the provider's envelope.
+fn refuse(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    let body = ModelProxyError::new(status.as_u16(), code, message);
+    let json = serde_json::to_vec(&body).unwrap_or_default();
+    (status, [(header::CONTENT_TYPE, "application/json")], json).into_response()
+}
+
+fn gate_refusal(e: &GateError) -> Response {
+    match e {
+        GateError::Unauthorized => refuse(
+            StatusCode::UNAUTHORIZED,
+            codes::PROXY_UNAUTHORIZED,
+            "The proxy token is no longer valid for this thread.",
+        ),
+        GateError::ThreadNotRunning => refuse(
+            StatusCode::FORBIDDEN,
+            codes::THREAD_NOT_RUNNING,
+            "The thread is not waking, active or pausing.",
+        ),
+        GateError::BudgetExceeded => refuse(
+            StatusCode::PAYMENT_REQUIRED,
+            codes::BUDGET_EXCEEDED,
+            "The thread or monthly budget is spent.",
+        ),
+        GateError::Unavailable => refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            codes::UNAVAILABLE,
+            "The control plane cannot serve this now; retry with backoff.",
+        ),
+    }
+}
+
+/// The proxy token: `Authorization: Bearer` when present, else `x-api-key`.
+/// A present but unusable `Authorization` is not passed over for
+/// `x-api-key`.
+fn presented_token(headers: &HeaderMap) -> Option<&str> {
+    if let Some(auth) = headers.get(header::AUTHORIZATION) {
+        let auth = auth.to_str().ok()?;
+        let (scheme, token) = auth.split_once(' ')?;
+        return scheme.eq_ignore_ascii_case("bearer").then(|| token.trim());
+    }
+    headers.get("x-api-key")?.to_str().ok().map(str::trim)
+}
+
+async fn read_body(body: Body, limit: usize) -> Result<Bytes, Response> {
+    let too_large = || {
+        refuse(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            codes::PAYLOAD_TOO_LARGE,
+            format!("The request body is over {} MiB.", limit >> 20),
+        )
+    };
+    let mut stream = body.into_data_stream();
+    let mut buf = BytesMut::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| {
+            refuse(
+                StatusCode::BAD_REQUEST,
+                codes::INVALID_REQUEST,
+                "The request body could not be read.",
+            )
+        })?;
+        if buf.len() + chunk.len() > limit {
+            return Err(too_large());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf.freeze())
+}
+
+async fn messages(State(shared): State<Arc<Shared>>, req: Request) -> Response {
+    match handle(&shared, req).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+async fn handle(shared: &Shared, req: Request) -> Result<Response, Response> {
+    let s = &shared.state;
+    let started_at = Utc::now();
+    let (parts, body) = req.into_parts();
+
+    let unauthorized = || {
+        refuse(
+            StatusCode::UNAUTHORIZED,
+            codes::PROXY_UNAUTHORIZED,
+            "Missing, invalid or expired proxy token.",
+        )
+    };
+    let token = presented_token(&parts.headers).ok_or_else(unauthorized)?;
+    let claims = s
+        .signer
+        .verify(token, TokenKind::Proxy, Utc::now())
+        .map_err(|e| {
+            tracing::info!(reason = %e, "model proxy: token refused");
+            unauthorized()
+        })?;
+    let grant = s.backend.authorize(&claims).await.map_err(|e| gate_refusal(&e))?;
+    s.backend
+        .check_budget(&grant)
+        .await
+        .map_err(|e| gate_refusal(&e))?;
+
+    let declared = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > shared.limits.max_body as u64) {
+        return Err(refuse(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            codes::PAYLOAD_TOO_LARGE,
+            format!("The request body is over {} MiB.", shared.limits.max_body >> 20),
+        ));
+    }
+    let raw = read_body(body, shared.limits.max_body).await?;
+
+    let rewrite_thinking = s.prices.rejects_disabled_thinking(&grant.model);
+    let checked = request::check(
+        raw,
+        &request::Rules {
+            thread_model: &grant.model,
+            allowed_models: &s.config.anthropic.allowed_models,
+            rewrite_thinking,
+        },
+    )
+    .map_err(|r| refuse(StatusCode::BAD_REQUEST, r.code, r.message))?;
+    if !s.prices.knows(&grant.model) {
+        // Without a price the call could not be metered or held to a budget.
+        tracing::error!(model = %grant.model, "model proxy: model has no price; add it to PRICING_TABLE_PATH");
+        return Err(refuse(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            codes::INTERNAL,
+            "The thread's model has no price in the price table.",
+        ));
+    }
+
+    let turn_id = parts
+        .headers
+        .get("x-nanode-turn")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| Uuid::parse_str(v.trim()).ok());
+
+    let mut meter = Meter::new(CallInfo {
+        backend: Arc::clone(&s.backend),
+        prices: Arc::clone(&s.prices),
+        guard: s.in_flight.start(grant.thread_id),
+        thread_id: grant.thread_id,
+        user_id: grant.user_id,
+        turn_id,
+        model: grant.model.clone(),
+        started_at,
+    });
+
+    let upstream = upstream_request(s, &parts.headers, checked.body);
+    let sent = tokio::time::timeout(shared.limits.idle, upstream.send()).await;
+    let resp = match sent {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(e)) => {
+            // The error names the provider's URL, which holds no credential.
+            tracing::warn!(thread_id = %grant.thread_id, error = %e, "model proxy: provider unreachable");
+            drop(meter);
+            return Err(refuse(
+                StatusCode::BAD_GATEWAY,
+                codes::MODEL_ERROR,
+                "The model provider could not be reached.",
+            ));
+        }
+        Err(_) => {
+            tracing::warn!(thread_id = %grant.thread_id, "model proxy: provider sent no answer in time");
+            drop(meter);
+            return Err(refuse(
+                StatusCode::GATEWAY_TIMEOUT,
+                codes::MODEL_ERROR,
+                "The model provider did not answer in time.",
+            ));
+        }
+    };
+
+    let status = resp.status();
+    let request_id = resp
+        .headers()
+        .get("request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    tracing::info!(
+        thread_id = %grant.thread_id,
+        status = status.as_u16(),
+        request_id = request_id.as_deref().unwrap_or(""),
+        rewritten = checked.rewritten,
+        "model proxy: provider answered"
+    );
+    if status.is_redirection() {
+        // Redirects are never followed or handed to the sandbox.
+        meter.answered(status.as_u16(), request_id, BodyKind::None);
+        drop(meter);
+        return Err(refuse(
+            StatusCode::BAD_GATEWAY,
+            codes::MODEL_ERROR,
+            "The model provider answered with a redirect.",
+        ));
+    }
+
+    let kind = if !status.is_success() {
+        BodyKind::None
+    } else if resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("text/event-stream")
+        })
+    {
+        BodyKind::Sse
+    } else {
+        BodyKind::Json
+    };
+    meter.answered(status.as_u16(), request_id, kind);
+
+    let headers = response_headers(resp.headers());
+    let body = Metered::new(IdleTimeout::new(resp.bytes_stream(), shared.limits.idle), meter);
+    let mut out = Response::new(Body::from_stream(body));
+    *out.status_mut() = status;
+    *out.headers_mut() = headers;
+    Ok(out)
+}
+
+fn upstream_request(s: &ModelProxyState, client: &HeaderMap, body: Bytes) -> reqwest::RequestBuilder {
+    let url = format!(
+        "{}/v1/messages",
+        s.config.anthropic.base_url.as_str().trim_end_matches('/')
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let version = client
+        .get("anthropic-version")
+        .cloned()
+        .or_else(|| HeaderValue::from_str(&s.config.anthropic.version_default).ok());
+    if let Some(v) = version {
+        headers.insert(HeaderName::from_static("anthropic-version"), v);
+    }
+    if let Some(betas) = allowed_betas(client, &s.config.anthropic.allowed_betas) {
+        headers.insert(HeaderName::from_static("anthropic-beta"), betas);
+    }
+    if let Ok(mut key) = HeaderValue::from_str(s.config.anthropic.api_key.expose()) {
+        key.set_sensitive(true);
+        headers.insert(HeaderName::from_static("x-api-key"), key);
+    }
+    s.http.post(url).headers(headers).body(body)
+}
+
+/// The client's `anthropic-beta` values that are on the allowlist, in the
+/// order sent, as one comma-separated header. Others are dropped, not
+/// refused: a beta can turn on server-side features whose cost the meter
+/// does not see.
+fn allowed_betas(client: &HeaderMap, allowed: &[String]) -> Option<HeaderValue> {
+    let mut kept: Vec<&str> = Vec::new();
+    for value in client.get_all("anthropic-beta") {
+        let Ok(value) = value.to_str() else { continue };
+        for beta in value.split(',').map(str::trim) {
+            if allowed.iter().any(|a| a == beta) && !kept.contains(&beta) {
+                kept.push(beta);
+            }
+        }
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    HeaderValue::from_str(&kept.join(",")).ok()
+}
+
+/// The provider's headers, less what must not reach the sandbox or does not
+/// survive re-framing.
+fn response_headers(upstream: &HeaderMap) -> HeaderMap {
+    // Headers the `connection` header names are hop-by-hop too.
+    let named_by_connection: Vec<String> = upstream
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|v| v.trim().to_ascii_lowercase())
+        .collect();
+    let mut out = HeaderMap::new();
+    for (name, value) in upstream {
+        let n = name.as_str();
+        let dropped = matches!(
+            n,
+            "connection"
+                | "keep-alive"
+                | "proxy-connection"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+                | "content-length"
+                | "set-cookie"
+        ) || n.starts_with("anthropic-organization")
+            || n.starts_with("anthropic-workspace")
+            || n.starts_with("x-nanode-")
+            || named_by_connection.iter().any(|c| c == n);
+        if !dropped {
+            out.append(name.clone(), value.clone());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod beta_tests {
+    use super::*;
+
+    #[test]
+    fn only_allowed_betas_pass() {
+        let allowed = ["a-1".to_owned(), "b-2".to_owned()];
+        let mut h = HeaderMap::new();
+        assert_eq!(allowed_betas(&h, &allowed), None);
+        h.append("anthropic-beta", HeaderValue::from_static("x-9"));
+        assert_eq!(allowed_betas(&h, &allowed), None);
+        h.append("anthropic-beta", HeaderValue::from_static("b-2 , x-8,a-1"));
+        h.append("anthropic-beta", HeaderValue::from_static("a-1"));
+        assert_eq!(allowed_betas(&h, &allowed).unwrap(), "b-2,a-1");
+        assert_eq!(allowed_betas(&h, &[]), None);
+    }
+}

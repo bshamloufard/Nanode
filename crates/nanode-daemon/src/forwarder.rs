@@ -1,0 +1,350 @@
+//! The model forwarder on `127.0.0.1` (daemon-protocol.md, Forwarder). Pi
+//! calls it with the dummy key; it calls the control plane's model proxy
+//! with the proxy token, streaming the answer back unchanged.
+//!
+//! - only `POST /v1/messages`; every other path or method is 404;
+//! - a request with an `Origin` header is refused with 403;
+//! - the proxy token replaces whatever key the caller sent, and
+//!   `x-nanode-turn` names the open turn;
+//! - on a 401 it waits up to 60 seconds for a fresh proxy token and retries
+//!   once, passing the 401 on only if that fails too.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
+use nanode_proto::Secret;
+use tokio::sync::watch;
+use url::Url;
+use uuid::Uuid;
+
+/// What the forwarder needs to know, kept current by the daemon.
+#[derive(Clone, Debug, Default)]
+pub struct Target {
+    pub control_url: Option<Url>,
+    pub proxy_token: Option<Secret>,
+    pub turn_id: Option<Uuid>,
+}
+
+/// The header that names the open turn.
+pub const TURN_HEADER: &str = "x-nanode-turn";
+
+/// How long a 401 waits for a fresh proxy token.
+const TOKEN_WAIT: Duration = Duration::from_secs(60);
+
+/// The largest request body accepted (a long conversation is resent whole).
+const BODY_LIMIT: usize = 256 * 1024 * 1024;
+
+#[derive(Clone)]
+struct Shared {
+    target: watch::Receiver<Target>,
+    client: reqwest::Client,
+    token_wait: Duration,
+}
+
+/// Starts the forwarder on `127.0.0.1` at a port the OS picks.
+pub async fn start(target: watch::Receiver<Target>) -> std::io::Result<SocketAddr> {
+    start_with(target, TOKEN_WAIT).await
+}
+
+async fn start_with(target: watch::Receiver<Target>, token_wait: Duration) -> std::io::Result<SocketAddr> {
+    let client = reqwest::Client::builder()
+        // The control plane is dialled directly, like the WebSocket.
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(20))
+        .build()
+        .map_err(std::io::Error::other)?;
+    let shared = Shared {
+        target,
+        client,
+        token_wait,
+    };
+    let app = Router::new()
+        .route("/v1/messages", post(messages).fallback(not_found))
+        .fallback(not_found)
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .with_state(shared);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            tracing::error!(error = %e, "the forwarder stopped");
+        }
+    });
+    tracing::info!(%addr, "forwarder listening");
+    Ok(addr)
+}
+
+async fn not_found() -> Response {
+    (StatusCode::NOT_FOUND, "not found").into_response()
+}
+
+async fn messages(
+    State(s): State<Shared>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    debug_assert_eq!(method, Method::POST);
+    if headers.contains_key(header::ORIGIN) {
+        return (
+            StatusCode::FORBIDDEN,
+            "requests with an Origin header are refused",
+        )
+            .into_response();
+    }
+    let token = s.target.borrow().proxy_token.clone();
+    let first = match forward(&s, &uri, &headers, body.clone()).await {
+        Ok(response) => response,
+        Err(response) => return response,
+    };
+    if first.status() != reqwest::StatusCode::UNAUTHORIZED {
+        return pass_back(first);
+    }
+    tracing::info!("the model proxy answered 401; waiting for a fresh proxy token");
+    let mut target = s.target.clone();
+    let fresh = tokio::time::timeout(
+        s.token_wait,
+        target.wait_for(|t| t.proxy_token.is_some() && t.proxy_token != token),
+    )
+    .await
+    .is_ok_and(|r| r.is_ok());
+    if !fresh {
+        return pass_back(first);
+    }
+    match forward(&s, &uri, &headers, body).await {
+        Ok(response) => pass_back(response),
+        Err(response) => response,
+    }
+}
+
+/// Sends the request to the model proxy.
+async fn forward(
+    s: &Shared,
+    uri: &Uri,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Result<reqwest::Response, Response> {
+    let target = s.target.borrow().clone();
+    let (Some(base), Some(token)) = (target.control_url, target.proxy_token) else {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "the daemon is not connected yet").into_response());
+    };
+    let mut url = base;
+    let path = format!(
+        "{}/v1/proxy/anthropic/v1/messages",
+        url.path().trim_end_matches('/')
+    );
+    url.set_path(&path);
+    url.set_query(uri.query());
+
+    let mut out = reqwest::header::HeaderMap::new();
+    for (name, value) in headers {
+        if !drops_request_header(name) {
+            out.append(name.clone(), value.clone());
+        }
+    }
+    let mut auth = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "bad proxy token").into_response())?;
+    auth.set_sensitive(true);
+    out.insert(header::AUTHORIZATION, auth);
+    if let Some(turn) = target.turn_id
+        && let Ok(value) = HeaderValue::from_str(&turn.to_string())
+    {
+        out.insert(HeaderName::from_static(TURN_HEADER), value);
+    }
+    s.client
+        .post(url)
+        .headers(out)
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %e, "the model proxy could not be reached");
+            (StatusCode::BAD_GATEWAY, "the model proxy could not be reached").into_response()
+        })
+}
+
+/// Headers never sent on: the caller's key (the dummy), hop-by-hop headers
+/// and those the client sets itself.
+fn drops_request_header(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "x-api-key"
+            | "authorization"
+            | "host"
+            | "content-length"
+            | "connection"
+            | "keep-alive"
+            | "transfer-encoding"
+            | "te"
+            | "upgrade"
+            | "proxy-authorization"
+            | TURN_HEADER
+    )
+}
+
+/// The proxy's answer as the forwarder's, body streamed.
+fn pass_back(response: reqwest::Response) -> Response {
+    let mut builder = Response::builder().status(response.status().as_u16());
+    for (name, value) in response.headers() {
+        if !matches!(
+            name.as_str(),
+            "connection" | "keep-alive" | "transfer-encoding" | "content-length"
+        ) {
+            builder = builder.header(name, value);
+        }
+    }
+    builder
+        .body(Body::from_stream(response.bytes_stream()))
+        .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    use axum::routing::any;
+
+    #[derive(Default)]
+    struct Seen {
+        requests: Vec<(String, HeaderMap)>,
+    }
+
+    /// A model proxy that answers 401 to `bad` tokens and an SSE body
+    /// otherwise.
+    async fn proxy(seen: Arc<Mutex<Seen>>) -> Url {
+        let app = Router::new().route(
+            "/{*path}",
+            any(move |uri: Uri, headers: HeaderMap| {
+                let seen = seen.clone();
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    seen.lock().unwrap().requests.push((uri.to_string(), headers));
+                    if auth.ends_with("bad") {
+                        return (StatusCode::UNAUTHORIZED, "no").into_response();
+                    }
+                    (
+                        [("content-type", "text/event-stream")],
+                        "event: ping\ndata: {}\n\n",
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        Url::parse(&format!("http://{addr}/base")).unwrap()
+    }
+
+    fn client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn adds_the_proxy_token_and_turn_and_refuses_other_paths_and_origins() {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let base = proxy(seen.clone()).await;
+        let turn = Uuid::new_v4();
+        let (_tx, rx) = watch::channel(Target {
+            control_url: Some(base),
+            proxy_token: Some(Secret::new("nanode-dummy-proxy-good")),
+            turn_id: Some(turn),
+        });
+        let addr = start(rx).await.unwrap();
+        let c = client();
+        let res = c
+            .post(format!("http://{addr}/v1/messages?beta=true"))
+            .header("x-api-key", "nanode-dummy-key")
+            .header("authorization", "Bearer nanode-dummy-key")
+            .header("anthropic-version", "2023-06-01")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.text().await.unwrap(), "event: ping\ndata: {}\n\n");
+        {
+            let seen = seen.lock().unwrap();
+            let (uri, headers) = &seen.requests[0];
+            assert_eq!(uri, "/base/v1/proxy/anthropic/v1/messages?beta=true");
+            assert_eq!(headers["authorization"], "Bearer nanode-dummy-proxy-good");
+            assert!(
+                headers.get("x-api-key").is_none(),
+                "the dummy key is not forwarded"
+            );
+            assert_eq!(headers[TURN_HEADER], turn.to_string().as_str());
+            assert_eq!(headers["anthropic-version"], "2023-06-01");
+        }
+        for (method, path) in [("GET", "/v1/messages"), ("POST", "/v1/complete"), ("POST", "/")] {
+            let res = c
+                .request(method.parse().unwrap(), format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 404, "{method} {path}");
+        }
+        let res = c
+            .post(format!("http://{addr}/v1/messages"))
+            .header("origin", "http://evil.example")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 403);
+        assert_eq!(seen.lock().unwrap().requests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_401_waits_for_a_fresh_token_and_retries_once() {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let base = proxy(seen.clone()).await;
+        let (tx, rx) = watch::channel(Target {
+            control_url: Some(base),
+            proxy_token: Some(Secret::new("nanode-dummy-proxy-bad")),
+            turn_id: None,
+        });
+        let addr = start_with(rx, Duration::from_secs(5)).await.unwrap();
+        let c = client();
+        let call = tokio::spawn({
+            let c = c.clone();
+            async move {
+                c.post(format!("http://{addr}/v1/messages"))
+                    .body("{}")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tx.send_modify(|t| t.proxy_token = Some(Secret::new("nanode-dummy-proxy-good")));
+        assert_eq!(call.await.unwrap(), 200);
+        assert_eq!(seen.lock().unwrap().requests.len(), 2);
+        assert!(seen.lock().unwrap().requests[1].1.get(TURN_HEADER).is_none());
+
+        // No fresh token: the 401 is passed on after the wait.
+        tx.send_modify(|t| t.proxy_token = Some(Secret::new("nanode-dummy-proxy-bad")));
+        let addr = start_with(tx.subscribe(), Duration::from_millis(200))
+            .await
+            .unwrap();
+        let res = c
+            .post(format!("http://{addr}/v1/messages"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 401);
+    }
+}

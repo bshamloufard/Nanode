@@ -1,0 +1,288 @@
+//! The state every part of the service shares, and the one way events reach
+//! sockets: [`Core::commit`].
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use nanode_proto::daemon::GitUser;
+use nanode_sandbox::SandboxProvider;
+use uuid::Uuid;
+
+use crate::auth::Verifier;
+use crate::config::Config;
+use crate::hub::Hub;
+use crate::seams::{GitHubApi, InFlight};
+use crate::store::{Committed, Store, StoreError, StoreResult};
+use crate::tokens::TokenSigner;
+
+/// Timings and limits that the contracts fix but tests need to shorten.
+/// [`Tunables::default`] is what the contracts say.
+#[derive(Debug, Clone)]
+pub struct Tunables {
+    /// How long a thread may stay `waking` (data-model.md: 10 minutes).
+    pub waking_deadline: Duration,
+    /// Wake attempts (generations) before the thread is `failed`.
+    pub max_wake_attempts: i32,
+    /// Provider calls retried on `Transient`, per step.
+    pub provider_retries: u32,
+    /// First backoff between provider retries; doubles each time.
+    pub provider_backoff: Duration,
+    /// A daemon socket closed this long while `active` is lost (120 s).
+    pub daemon_lost_after: Duration,
+    /// How long a new daemon connection has to send `hello`.
+    pub hello_timeout: Duration,
+    /// Server pings on the client socket (20 s; two missed close it).
+    pub client_ping_interval: Duration,
+    /// Pings on the daemon socket (15 s; two missed close it).
+    pub daemon_ping_interval: Duration,
+    /// Frames a client socket may have queued before it is closed with 4408.
+    pub client_queue: usize,
+    /// How often coalesced deltas are forwarded (about 50 ms).
+    pub delta_flush_interval: Duration,
+    /// Fresh proxy and git tokens are sent this long after the last ones.
+    pub token_refresh_interval: Duration,
+    /// How long `turn.completed` waits for model calls in flight (5 s).
+    pub usage_wait: Duration,
+    /// A turn with nothing from the daemon for this long is aborted (15 min).
+    pub turn_idle_limit: Duration,
+    /// A turn still open this long after its abort was sent means the
+    /// daemon is lost (60 s).
+    pub abort_grace: Duration,
+    /// Daemon events per second, averaged over [`Tunables::rate_window`].
+    pub event_rate: u32,
+    /// Daemon requests per second, averaged over the same window.
+    pub request_rate: u32,
+    /// Delta bytes per second from one daemon connection, averaged over the
+    /// same window (1 MiB). Each delta counts its frame, at least
+    /// [`crate::daemon_ws::DELTA_MIN_BYTES`], and the held text the hub
+    /// walked for it.
+    pub delta_byte_rate: u32,
+    /// The averaging window of the rates (10 s).
+    pub rate_window: Duration,
+    /// Create the `auth.users` row on first sight of a user. Only for a
+    /// plain Postgres without Supabase Auth (tests, local runs); never on
+    /// Supabase.
+    pub create_auth_users: bool,
+    /// The identity the agent commits as (`welcome.config.git_user`).
+    pub git_user: GitUser,
+}
+
+impl Default for Tunables {
+    fn default() -> Self {
+        Self {
+            waking_deadline: Duration::from_secs(600),
+            max_wake_attempts: 3,
+            provider_retries: 5,
+            provider_backoff: Duration::from_secs(1),
+            daemon_lost_after: Duration::from_secs(120),
+            hello_timeout: Duration::from_secs(30),
+            client_ping_interval: Duration::from_secs(20),
+            daemon_ping_interval: Duration::from_secs(15),
+            client_queue: 4096,
+            delta_flush_interval: Duration::from_millis(50),
+            token_refresh_interval: Duration::from_secs(45 * 60),
+            usage_wait: Duration::from_secs(5),
+            turn_idle_limit: Duration::from_secs(15 * 60),
+            abort_grace: Duration::from_secs(60),
+            event_rate: 100,
+            request_rate: 20,
+            delta_byte_rate: 1024 * 1024,
+            rate_window: Duration::from_secs(10),
+            create_auth_users: false,
+            git_user: GitUser {
+                name: "Nanode agent".to_owned(),
+                email: "agent@nanode.invalid".to_owned(),
+            },
+        }
+    }
+}
+
+/// The sandbox provider and the name its `sandboxes` rows carry.
+#[derive(Clone)]
+pub struct ProviderHandle {
+    /// `local`, `daytona`, or a test's name.
+    pub name: String,
+    /// The provider.
+    pub provider: Arc<dyn SandboxProvider>,
+}
+
+impl std::fmt::Debug for ProviderHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderHandle")
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
+/// Everything shared. Cheap to clone.
+#[derive(Clone)]
+pub struct Core(Arc<CoreInner>);
+
+/// The fields of [`Core`].
+pub struct CoreInner {
+    /// Settings.
+    pub config: Arc<Config>,
+    /// Timings and limits.
+    pub tunables: Tunables,
+    /// The database.
+    pub store: Store,
+    /// Sockets and fan-out.
+    pub hub: Hub,
+    /// Nanode's own tokens.
+    pub signer: TokenSigner,
+    /// Client access tokens.
+    pub verifier: Verifier,
+    /// Sandboxes.
+    pub provider: ProviderHandle,
+    /// GitHub.
+    pub github: Arc<dyn GitHubApi>,
+    /// Model calls in flight, shared with the model proxy.
+    pub in_flight: InFlight,
+    /// Serialises append and fan-out per thread.
+    thread_locks: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+    /// Users whose settings row is known to exist.
+    seen_users: Mutex<std::collections::HashSet<Uuid>>,
+    /// Stops background work and sockets on shutdown.
+    pub shutdown: tokio_util::sync::CancellationToken,
+    /// When this process started. The reaper measures a daemon's absence and
+    /// a turn's silence from no earlier than this, so daemons get the full
+    /// interval to reconnect after a restart.
+    pub started_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl std::ops::Deref for Core {
+    type Target = CoreInner;
+    fn deref(&self) -> &CoreInner {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Core {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Core")
+    }
+}
+
+/// The parts [`Core::new`] takes.
+pub struct CoreParts {
+    /// Settings.
+    pub config: Arc<Config>,
+    /// Timings and limits.
+    pub tunables: Tunables,
+    /// The database.
+    pub store: Store,
+    /// Nanode's own tokens.
+    pub signer: TokenSigner,
+    /// Client access tokens.
+    pub verifier: Verifier,
+    /// Sandboxes.
+    pub provider: ProviderHandle,
+    /// GitHub.
+    pub github: Arc<dyn GitHubApi>,
+    /// Model calls in flight.
+    pub in_flight: InFlight,
+}
+
+impl Core {
+    /// Assemble the shared state.
+    pub fn new(parts: CoreParts) -> Self {
+        Self(Arc::new(CoreInner {
+            config: parts.config,
+            tunables: parts.tunables,
+            store: parts.store,
+            hub: Hub::new(),
+            signer: parts.signer,
+            verifier: parts.verifier,
+            provider: parts.provider,
+            github: parts.github,
+            in_flight: parts.in_flight,
+            thread_locks: Mutex::new(HashMap::new()),
+            seen_users: Mutex::new(std::collections::HashSet::new()),
+            shutdown: tokio_util::sync::CancellationToken::new(),
+            started_at: chrono::Utc::now(),
+        }))
+    }
+
+    fn thread_lock(&self, thread_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .thread_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks.entry(thread_id).or_default().clone()
+    }
+
+    /// Drop per-thread locks nobody holds.
+    pub fn prune_locks(&self) {
+        let mut locks = self
+            .thread_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks.retain(|_, l| Arc::strong_count(l) > 1);
+    }
+
+    /// Run a store transaction that changes `thread_id` and fan out what it
+    /// committed. One thread's transactions and their fan-out run one at a
+    /// time and in their own task, so events reach subscribers in `seq`
+    /// order and a caller that goes away cannot leave a commit unpublished.
+    pub async fn commit<T, F, Fut>(&self, thread_id: Uuid, work: F) -> StoreResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Store) -> Fut + Send + 'static,
+        Fut: Future<Output = StoreResult<(T, Committed)>> + Send + 'static,
+    {
+        let lock = self.thread_lock(thread_id);
+        let core = self.clone();
+        tokio::spawn(async move {
+            let _held = lock.lock_owned().await;
+            let (value, committed) = work(core.store.clone()).await?;
+            core.publish(thread_id, &committed);
+            Ok(value)
+        })
+        .await
+        .map_err(|e| StoreError::Corrupt(format!("commit task: {e}")))?
+    }
+
+    /// Like [`Core::commit`] for work that returns only what it committed.
+    pub async fn commit_events<F, Fut>(&self, thread_id: Uuid, work: F) -> StoreResult<Committed>
+    where
+        F: FnOnce(Store) -> Fut + Send + 'static,
+        Fut: Future<Output = StoreResult<Committed>> + Send + 'static,
+    {
+        self.commit(thread_id, move |store| async move {
+            let committed = work(store).await?;
+            Ok((committed.clone(), committed))
+        })
+        .await
+    }
+
+    /// Fan out committed events and the changed thread. Only for callers
+    /// that hold the thread's lock or whose commit appended no event.
+    pub fn publish(&self, thread_id: Uuid, committed: &Committed) {
+        self.hub.publish(thread_id, &committed.events);
+        if let Some(thread) = &committed.thread {
+            self.hub.thread_patch(&thread.to_api(), thread.user_id);
+        }
+    }
+
+    /// Make sure the user has a settings row (first sight of the user).
+    pub async fn ensure_user(&self, user_id: Uuid) -> StoreResult<()> {
+        let known = self
+            .seen_users
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&user_id);
+        if known {
+            return Ok(());
+        }
+        self.store
+            .ensure_user(user_id, self.tunables.create_auth_users)
+            .await?;
+        self.seen_users
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(user_id);
+        Ok(())
+    }
+}

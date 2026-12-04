@@ -1,0 +1,715 @@
+//! Pi's streamed content as Nanode items and deltas (harness-pi.md, Items;
+//! events.md, Items and Ephemeral deltas).
+//!
+//! Text and thinking blocks become `agent_message` and `reasoning` items;
+//! executed tools become `tool_call` items. Each open item keeps what it has
+//! streamed, so the daemon can send the repair deltas after every `welcome`.
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use nanode_proto::DeltaKind;
+use nanode_proto::daemon::DaemonDelta;
+use nanode_proto::events::{
+    EventData, Item, ItemDetail, ItemEvent, TextItem, ToolCall, ToolChannel, ToolOutput, ToolStatus,
+};
+use nanode_proto::text::{
+    STREAM_WINDOW_BYTES, TOOL_OUTPUT_HEAD_BYTES, TOOL_OUTPUT_TAIL_BYTES, char_len, cut_to_bytes, tail_bytes,
+};
+use serde_json::Value;
+
+use crate::redact::Redactor;
+
+/// Something the items produce for the control plane.
+#[derive(Debug)]
+pub enum Out {
+    Event(EventData),
+    Delta(DaemonDelta),
+}
+
+/// The longest string kept in a tool call's `input`; longer strings are cut
+/// so that the event stays well under the 256 KiB event limit (a `write`
+/// call carries a whole file).
+const INPUT_STRING_BYTES: usize = 8 * 1024;
+
+/// The most text an `agent_message` or `reasoning` item carries in an event.
+const TEXT_ITEM_BYTES: usize = 192 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextKind {
+    Message,
+    Reasoning,
+}
+
+impl TextKind {
+    fn delta(self) -> DeltaKind {
+        match self {
+            TextKind::Message => DeltaKind::Text,
+            TextKind::Reasoning => DeltaKind::Reasoning,
+        }
+    }
+
+    fn item(self, id: &str, text: String) -> Item {
+        let (title, detail) = match self {
+            TextKind::Message => ("Message", ItemDetail::AgentMessage(TextItem { text })),
+            TextKind::Reasoning => ("Thinking", ItemDetail::Reasoning(TextItem { text })),
+        };
+        Item {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            detail,
+        }
+    }
+}
+
+/// A text or thinking block of the assistant message being streamed.
+#[derive(Debug)]
+struct OpenText {
+    id: String,
+    kind: TextKind,
+    /// `item.started` was sent (an empty block never gets one).
+    started: bool,
+    /// What was streamed, redacted.
+    text: String,
+}
+
+/// A tool call being executed.
+#[derive(Debug)]
+struct OpenTool {
+    call: ToolCall,
+    title: String,
+    started_at: Instant,
+    /// `bash` sends cumulative partial results; other tools replace theirs.
+    cumulative: bool,
+    /// The partial result as Pi last sent it, unredacted, for the prefix check.
+    raw: String,
+    /// No more deltas for this item (a cumulative result that did not extend).
+    stopped: bool,
+    /// Characters streamed so far (redacted).
+    sent_chars: u64,
+    /// Bytes streamed so far (redacted).
+    sent_bytes: u64,
+    /// The first [`TOOL_OUTPUT_HEAD_BYTES`] of what was streamed.
+    head: String,
+    /// The last [`STREAM_WINDOW_BYTES`] of what was streamed.
+    window: String,
+}
+
+impl OpenTool {
+    /// What was streamed, as an event carries a tool's output: within the
+    /// cap, the head and tail of the whole when it was longer.
+    fn streamed_output(&self) -> ToolOutput {
+        if self.sent_bytes == self.window.len() as u64 {
+            // The window still holds all of it.
+            return ToolOutput::from_full(&self.window);
+        }
+        let tail = tail_bytes(&self.window, TOOL_OUTPUT_TAIL_BYTES);
+        ToolOutput {
+            text: format!("{}{tail}", self.head),
+            truncated: true,
+            total_bytes: self.sent_bytes,
+        }
+    }
+}
+
+/// The items of the open turn.
+#[derive(Debug, Default)]
+pub struct Items {
+    /// `responseId` of the assistant message being streamed.
+    response_id: Option<String>,
+    /// Its open blocks by `contentIndex`.
+    texts: BTreeMap<u64, OpenText>,
+    tools: BTreeMap<String, OpenTool>,
+    /// Counter for item ids when Pi gives no usable `responseId`.
+    fallback: u64,
+}
+
+impl Items {
+    /// `message_start` of an assistant message.
+    pub fn message_start(&mut self, message: &Value) {
+        self.response_id = message
+            .get("responseId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        self.texts.clear();
+    }
+
+    /// `message_update` of an assistant message.
+    pub fn message_update(&mut self, event: &Value, redactor: &Redactor) -> Vec<Out> {
+        let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+        let index = event.get("contentIndex").and_then(Value::as_u64).unwrap_or(0);
+        let mut out = Vec::new();
+        match kind {
+            "text_start" | "thinking_start" => {
+                let kind = if kind == "text_start" {
+                    TextKind::Message
+                } else {
+                    TextKind::Reasoning
+                };
+                let id = self.text_id(index);
+                self.texts.insert(
+                    index,
+                    OpenText {
+                        id,
+                        kind,
+                        started: false,
+                        text: String::new(),
+                    },
+                );
+            }
+            "text_delta" | "thinking_delta" => {
+                let delta = event.get("delta").and_then(Value::as_str).unwrap_or("");
+                if let Some(open) = self.texts.get_mut(&index)
+                    && !delta.is_empty()
+                {
+                    if !open.started {
+                        open.started = true;
+                        out.push(Out::Event(EventData::ItemStarted(ItemEvent {
+                            item: open.kind.item(&open.id, String::new()),
+                        })));
+                    }
+                    let text = redactor.text(delta);
+                    out.push(Out::Delta(DaemonDelta {
+                        item_id: open.id.clone(),
+                        kind: open.kind.delta(),
+                        offset: char_len(&open.text) as u64,
+                        text: text.clone(),
+                    }));
+                    open.text.push_str(&text);
+                }
+            }
+            "text_end" | "thinking_end" => {
+                if let Some(open) = self.texts.remove(&index) {
+                    let full = event
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(|c| redactor.text(c))
+                        .unwrap_or_else(|| open.text.clone());
+                    close_text(open, full, &mut out);
+                }
+            }
+            // Tool calls become items when they execute.
+            _ => {}
+        }
+        out
+    }
+
+    /// `message_end` of an assistant message: closes the blocks still open
+    /// (an aborted stream sends no `*_end`).
+    pub fn message_end(&mut self) -> Vec<Out> {
+        let mut out = Vec::new();
+        for (_, open) in std::mem::take(&mut self.texts) {
+            let text = open.text.clone();
+            close_text(open, text, &mut out);
+        }
+        self.response_id = None;
+        out
+    }
+
+    /// `tool_execution_start`.
+    pub fn tool_start(&mut self, event: &Value, redactor: &Redactor) -> Vec<Out> {
+        let Some(id) = event.get("toolCallId").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        let id = self.item_id(id);
+        let tool = event
+            .get("toolName")
+            .and_then(Value::as_str)
+            .unwrap_or("tool")
+            .to_owned();
+        let args = event
+            .get("args")
+            .cloned()
+            .unwrap_or(Value::Object(Default::default()));
+        let (channel, title) = channel_and_title(&tool, &args);
+        let call = ToolCall {
+            tool: tool.clone(),
+            channel,
+            input: cap_input(&redactor.json(&args)),
+            status: ToolStatus::Running,
+            output: None,
+            exit_code: None,
+            terminal_id: None,
+            duration_ms: None,
+        };
+        let title = one_line(&redactor.text(&title));
+        let open = OpenTool {
+            call,
+            title,
+            started_at: Instant::now(),
+            cumulative: tool == "bash",
+            raw: String::new(),
+            stopped: false,
+            sent_chars: 0,
+            sent_bytes: 0,
+            head: String::new(),
+            window: String::new(),
+        };
+        let item = open.item(&id);
+        self.tools.insert(id, open);
+        vec![Out::Event(EventData::ItemStarted(ItemEvent { item }))]
+    }
+
+    /// `tool_execution_update`: only the new suffix of a cumulative result.
+    pub fn tool_update(&mut self, event: &Value, redactor: &Redactor) -> Vec<Out> {
+        let Some(id) = event.get("toolCallId").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        let id = self.item_id(id);
+        let Some(open) = self.tools.get_mut(&id) else {
+            return Vec::new();
+        };
+        if open.stopped {
+            return Vec::new();
+        }
+        let partial = event.get("partialResult").map(result_text).unwrap_or_default();
+        let Some(suffix) = partial.strip_prefix(open.raw.as_str()) else {
+            if open.cumulative {
+                // The output no longer extends what was sent.
+                open.stopped = true;
+            }
+            return Vec::new();
+        };
+        if suffix.is_empty() {
+            return Vec::new();
+        }
+        let text = redactor.text(suffix);
+        let delta = DaemonDelta {
+            item_id: id,
+            kind: DeltaKind::ToolOutput,
+            offset: open.sent_chars,
+            text: text.clone(),
+        };
+        open.raw = partial;
+        open.sent_chars += char_len(&text) as u64;
+        // The head grows only while it is all that was streamed, so that it
+        // stays one piece when a cut falls inside a character.
+        if open.head.len() as u64 == open.sent_bytes {
+            let room = TOOL_OUTPUT_HEAD_BYTES - open.head.len();
+            open.head.push_str(cut_to_bytes(&text, room));
+        }
+        open.sent_bytes += text.len() as u64;
+        open.window.push_str(&text);
+        if open.window.len() > 2 * STREAM_WINDOW_BYTES {
+            open.window = tail_bytes(&open.window, STREAM_WINDOW_BYTES).to_owned();
+        }
+        vec![Out::Delta(delta)]
+    }
+
+    /// `tool_execution_end`.
+    pub fn tool_end(&mut self, event: &Value, redactor: &Redactor) -> Vec<Out> {
+        let Some(id) = event.get("toolCallId").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        let id = self.item_id(id);
+        let Some(mut open) = self.tools.remove(&id) else {
+            return Vec::new();
+        };
+        let result = event.get("result").cloned().unwrap_or(Value::Null);
+        let is_error = event.get("isError").and_then(Value::as_bool).unwrap_or(false);
+        open.call.status = if is_error {
+            ToolStatus::Error
+        } else {
+            ToolStatus::Ok
+        };
+        open.call.output = Some(ToolOutput::from_full(&redactor.text(&result_text(&result))));
+        open.call.exit_code = result
+            .pointer("/structuredContent/exit_code")
+            .and_then(Value::as_i64)
+            .and_then(|c| i32::try_from(c).ok());
+        open.call.duration_ms = Some(
+            event
+                .get("durationMs")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| open.started_at.elapsed().as_millis() as u64),
+        );
+        vec![Out::Event(EventData::ItemCompleted(ItemEvent {
+            item: open.item(&id),
+        }))]
+    }
+
+    /// Completes every open item: tool calls with `status: error`, text as
+    /// it stands. For a harness that died and a run that ended without
+    /// closing them.
+    pub fn close_all(&mut self) -> Vec<Out> {
+        let mut out = self.message_end();
+        for (id, mut open) in std::mem::take(&mut self.tools) {
+            open.call.status = ToolStatus::Error;
+            open.call.output = Some(open.streamed_output());
+            open.call.duration_ms = Some(open.started_at.elapsed().as_millis() as u64);
+            out.push(Out::Event(EventData::ItemCompleted(ItemEvent {
+                item: open.item(&id),
+            })));
+        }
+        out
+    }
+
+    /// Whether a tool call is executing.
+    pub fn tool_running(&self) -> bool {
+        !self.tools.is_empty()
+    }
+
+    /// One delta per open item with its whole text: at offset 0 for text,
+    /// and for tool output the last 32 KiB at its true offset.
+    pub fn repair(&self) -> Vec<DaemonDelta> {
+        let mut out = Vec::new();
+        for open in self.texts.values().filter(|t| t.started && !t.text.is_empty()) {
+            out.push(DaemonDelta {
+                item_id: open.id.clone(),
+                kind: open.kind.delta(),
+                offset: 0,
+                text: open.text.clone(),
+            });
+        }
+        for (id, open) in &self.tools {
+            if open.sent_chars == 0 {
+                continue;
+            }
+            let window = tail_bytes(&open.window, STREAM_WINDOW_BYTES);
+            out.push(DaemonDelta {
+                item_id: id.clone(),
+                kind: DeltaKind::ToolOutput,
+                offset: open.sent_chars - char_len(window) as u64,
+                text: window.to_owned(),
+            });
+        }
+        out
+    }
+
+    fn text_id(&mut self, index: u64) -> String {
+        match &self.response_id {
+            Some(rid) => self.item_id(&format!("{rid}:{index}")),
+            None => {
+                self.fallback += 1;
+                format!("it_{}_{index}", self.fallback)
+            }
+        }
+    }
+
+    /// `raw` when it is a valid item id (1 to 64 ASCII characters), else a
+    /// stable shortened form.
+    fn item_id(&self, raw: &str) -> String {
+        if nanode_proto::is_valid_opaque_id(raw) {
+            return raw.to_owned();
+        }
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        raw.hash(&mut h);
+        let ascii: String = raw.chars().filter(char::is_ascii_alphanumeric).take(40).collect();
+        format!("{ascii}-{:016x}", h.finish())
+    }
+}
+
+impl OpenTool {
+    fn item(&self, id: &str) -> Item {
+        Item {
+            id: id.to_owned(),
+            title: self.title.clone(),
+            detail: ItemDetail::ToolCall(self.call.clone()),
+        }
+    }
+}
+
+fn close_text(open: OpenText, full: String, out: &mut Vec<Out>) {
+    if full.is_empty() && !open.started {
+        return;
+    }
+    let full = nanode_proto::text::cut_to_bytes(&full, TEXT_ITEM_BYTES).to_owned();
+    if !open.started {
+        out.push(Out::Event(EventData::ItemStarted(ItemEvent {
+            item: open.kind.item(&open.id, String::new()),
+        })));
+    }
+    out.push(Out::Event(EventData::ItemCompleted(ItemEvent {
+        item: open.kind.item(&open.id, full),
+    })));
+}
+
+/// The text content of a tool result (`{content: [{type: "text", text}]}`).
+fn result_text(result: &Value) -> String {
+    let Some(content) = result.get("content").and_then(Value::as_array) else {
+        return String::new();
+    };
+    content
+        .iter()
+        .filter(|c| c.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|c| c.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The channel and title for a tool, from the table in harness-pi.md.
+fn channel_and_title(tool: &str, args: &Value) -> (ToolChannel, String) {
+    let arg = |name: &str| args.get(name).and_then(Value::as_str).map(str::to_owned);
+    match tool {
+        "bash" => (
+            ToolChannel::Shell,
+            arg("command").unwrap_or_else(|| tool.to_owned()),
+        ),
+        "read" | "edit" | "write" | "grep" | "find" | "ls" => (
+            ToolChannel::Files,
+            arg("path")
+                .or_else(|| arg("file_path"))
+                .unwrap_or_else(|| tool.to_owned()),
+        ),
+        "open_pull_request" => (
+            ToolChannel::Nanode,
+            arg("title").map_or_else(
+                || "Open a pull request".to_owned(),
+                |t| format!("Pull request: {t}"),
+            ),
+        ),
+        "request_approval" => (
+            ToolChannel::Nanode,
+            arg("summary").map_or_else(|| "Ask for approval".to_owned(), |s| format!("Approval: {s}")),
+        ),
+        _ => (ToolChannel::Other, tool.to_owned()),
+    }
+}
+
+/// The first line of `s`, at most 200 characters.
+fn one_line(s: &str) -> String {
+    let line = s.lines().next().unwrap_or("");
+    nanode_proto::text::cut_to_chars(line, 200).to_owned()
+}
+
+/// `input` with every long string cut (see [`INPUT_STRING_BYTES`]).
+fn cap_input(input: &Value) -> Value {
+    match input {
+        Value::String(s) if s.len() > INPUT_STRING_BYTES => Value::String(format!(
+            "{}…[{} bytes cut]",
+            nanode_proto::text::cut_to_bytes(s, INPUT_STRING_BYTES),
+            s.len() - nanode_proto::text::cut_to_bytes(s, INPUT_STRING_BYTES).len()
+        )),
+        Value::Array(items) => Value::Array(items.iter().map(cap_input).collect()),
+        Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), cap_input(v))).collect()),
+        other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn deltas(out: &[Out]) -> Vec<(u64, String)> {
+        out.iter()
+            .filter_map(|o| match o {
+                Out::Delta(d) => Some((d.offset, d.text.clone())),
+                Out::Event(_) => None,
+            })
+            .collect()
+    }
+
+    fn types(out: &[Out]) -> Vec<String> {
+        out.iter()
+            .filter_map(|o| match o {
+                Out::Event(e) => Some(e.tag().to_owned()),
+                Out::Delta(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn text_blocks_become_items_with_adding_offsets_and_empty_ones_none() {
+        let r = Redactor::default();
+        let mut items = Items::default();
+        items.message_start(&json!({"role": "assistant", "responseId": "msg_1"}));
+        let mut out = Vec::new();
+        out.extend(items.message_update(&json!({"type": "text_start", "contentIndex": 0}), &r));
+        out.extend(items.message_update(&json!({"type": "text_end", "contentIndex": 0, "content": ""}), &r));
+        assert!(out.is_empty(), "an empty block makes no item");
+        out.extend(items.message_update(&json!({"type": "text_start", "contentIndex": 1}), &r));
+        for d in ["Hé", "llo ", "日本"] {
+            out.extend(
+                items.message_update(&json!({"type": "text_delta", "contentIndex": 1, "delta": d}), &r),
+            );
+        }
+        out.extend(items.message_update(
+            &json!({"type": "text_end", "contentIndex": 1, "content": "Héllo 日本"}),
+            &r,
+        ));
+        assert_eq!(types(&out), vec!["item.started", "item.completed"]);
+        assert_eq!(
+            deltas(&out),
+            vec![(0, "Hé".into()), (2, "llo ".into()), (6, "日本".into())]
+        );
+        let Out::Event(EventData::ItemCompleted(done)) = &out[out.len() - 1] else {
+            panic!()
+        };
+        assert_eq!(done.item.id, "msg_1:1");
+        assert_eq!(
+            serde_json::to_value(&done.item).unwrap(),
+            json!({"id": "msg_1:1", "kind": "agent_message", "title": "Message", "text": "Héllo 日本"})
+        );
+    }
+
+    #[test]
+    fn an_aborted_stream_is_closed_by_message_end_and_repaired_until_then() {
+        let r = Redactor::default();
+        let mut items = Items::default();
+        items.message_start(&json!({"responseId": "msg_2"}));
+        items.message_update(&json!({"type": "thinking_start", "contentIndex": 0}), &r);
+        items.message_update(
+            &json!({"type": "thinking_delta", "contentIndex": 0, "delta": "hmm"}),
+            &r,
+        );
+        let repair = items.repair();
+        assert_eq!(repair.len(), 1);
+        assert_eq!((repair[0].offset, repair[0].text.as_str()), (0, "hmm"));
+        let out = items.message_end();
+        assert_eq!(types(&out), vec!["item.completed"]);
+        assert!(items.repair().is_empty());
+    }
+
+    #[test]
+    fn bash_output_is_sent_as_suffixes_and_stops_when_it_does_not_extend() {
+        let r = Redactor::default();
+        let mut items = Items::default();
+        let start = json!({"toolCallId": "toolu_1", "toolName": "bash", "args": {"command": "make\nall"}});
+        let out = items.tool_start(&start, &r);
+        let Out::Event(EventData::ItemStarted(started)) = &out[0] else {
+            panic!()
+        };
+        assert_eq!(started.item.title, "make");
+        let up = |text: &str| json!({"toolCallId": "toolu_1", "partialResult": {"content": [{"type": "text", "text": text}]}});
+        let mut out = Vec::new();
+        out.extend(items.tool_update(
+            &json!({"toolCallId": "toolu_1", "partialResult": {"content": []}}),
+            &r,
+        ));
+        out.extend(items.tool_update(&up("a\n"), &r));
+        out.extend(items.tool_update(&up("a\nb\n"), &r));
+        assert_eq!(deltas(&out), vec![(0, "a\n".into()), (2, "b\n".into())]);
+        assert_eq!(items.repair()[0].text, "a\nb\n");
+        assert!(items.tool_update(&up("x"), &r).is_empty());
+        assert!(
+            items.tool_update(&up("a\nb\nc\n"), &r).is_empty(),
+            "stopped for good"
+        );
+        let end = json!({"toolCallId": "toolu_1", "toolName": "bash", "isError": false, "durationMs": 7,
+            "result": {"content": [{"type": "text", "text": "a\nb\nc\n"}], "structuredContent": {"exit_code": 2}}});
+        let out = items.tool_end(&end, &r);
+        let Out::Event(EventData::ItemCompleted(done)) = &out[0] else {
+            panic!()
+        };
+        let v = serde_json::to_value(&done.item).unwrap();
+        assert_eq!(v["status"], "ok");
+        assert_eq!(v["exit_code"], 2);
+        assert_eq!(v["duration_ms"], 7);
+        assert_eq!(v["channel"], "shell");
+        assert_eq!(
+            v["output"],
+            json!({"text": "a\nb\nc\n", "truncated": false, "total_bytes": 6})
+        );
+    }
+
+    #[test]
+    fn other_tools_send_an_update_only_when_it_extends_and_tokens_are_redacted() {
+        let mut r = Redactor::default();
+        r.add("git_token", "nanode-dummy-git-7");
+        let mut items = Items::default();
+        items.tool_start(
+            &json!({"toolCallId": "t2", "toolName": "custom", "args": {"x": "nanode-dummy-git-7"}}),
+            &r,
+        );
+        let up = |text: &str| json!({"toolCallId": "t2", "partialResult": {"content": [{"type": "text", "text": text}]}});
+        assert_eq!(
+            deltas(&items.tool_update(&up("step 1"), &r)),
+            vec![(0, "step 1".into())]
+        );
+        assert!(items.tool_update(&up("other"), &r).is_empty());
+        assert_eq!(
+            deltas(&items.tool_update(&up("step 1 nanode-dummy-git-7"), &r)),
+            vec![(6, " [redacted:git_token]".into())]
+        );
+        let out = items.close_all();
+        let Out::Event(EventData::ItemCompleted(done)) = &out[0] else {
+            panic!()
+        };
+        let v = serde_json::to_value(&done.item).unwrap();
+        assert_eq!(v["status"], "error");
+        assert_eq!(v["input"], json!({"x": "[redacted:git_token]"}));
+        assert_eq!(v["channel"], "other");
+    }
+
+    #[test]
+    fn long_tool_output_is_repaired_from_its_last_32_kib() {
+        let r = Redactor::default();
+        let mut items = Items::default();
+        items.tool_start(
+            &json!({"toolCallId": "t3", "toolName": "bash", "args": {"command": "yes"}}),
+            &r,
+        );
+        let mut acc = String::new();
+        for _ in 0..50 {
+            acc.push_str(&"y\n".repeat(1000));
+            items.tool_update(
+                &json!({"toolCallId": "t3", "partialResult": {"content": [{"type": "text", "text": acc}]}}),
+                &r,
+            );
+        }
+        let repair = &items.repair()[0];
+        assert_eq!(repair.text.len(), STREAM_WINDOW_BYTES);
+        assert_eq!(repair.offset as usize + repair.text.len(), acc.len());
+    }
+
+    /// The output `close_all` gives a tool that streamed `chunks`.
+    fn closed_output(chunks: &[String]) -> Value {
+        let r = Redactor::default();
+        let mut items = Items::default();
+        items.tool_start(
+            &json!({"toolCallId": "t4", "toolName": "bash", "args": {"command": "x"}}),
+            &r,
+        );
+        let mut acc = String::new();
+        for chunk in chunks {
+            acc.push_str(chunk);
+            items.tool_update(
+                &json!({"toolCallId": "t4", "partialResult": {"content": [{"type": "text", "text": acc}]}}),
+                &r,
+            );
+        }
+        let out = items.close_all();
+        let Out::Event(EventData::ItemCompleted(done)) = &out[0] else {
+            panic!()
+        };
+        serde_json::to_value(&done.item).unwrap()["output"].clone()
+    }
+
+    #[test]
+    fn close_all_keeps_the_output_cap_and_the_real_total() {
+        // Short: all of it.
+        let v = closed_output(&["ab".into(), "cd".into()]);
+        assert_eq!(v, json!({"text": "abcd", "truncated": false, "total_bytes": 4}));
+
+        // Within the window but over the cap: head and tail, as tool_end
+        // would give them.
+        let whole: String = (0..40_000).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        let chunks: Vec<String> = whole
+            .as_bytes()
+            .chunks(1000)
+            .map(|c| String::from_utf8(c.to_vec()).unwrap())
+            .collect();
+        let v = closed_output(&chunks);
+        assert_eq!(v, serde_json::to_value(ToolOutput::from_full(&whole)).unwrap(),);
+
+        // Far past the window, with characters of several bytes cut at the
+        // head's end: the head is one piece and the total is real.
+        let mut chunks = vec!["h".repeat(TOOL_OUTPUT_HEAD_BYTES - 1), "日本".into(), "x".into()];
+        chunks.extend((0..100).map(|i| format!("{i:04}").repeat(500)));
+        let whole: String = chunks.concat();
+        let v = closed_output(&chunks);
+        let text = v["text"].as_str().unwrap();
+        assert_eq!(v["truncated"], true);
+        assert_eq!(v["total_bytes"], whole.len() as u64);
+        assert!(text.len() <= TOOL_OUTPUT_HEAD_BYTES + TOOL_OUTPUT_TAIL_BYTES);
+        let head = "h".repeat(TOOL_OUTPUT_HEAD_BYTES - 1);
+        assert!(text.starts_with(&head));
+        assert!(
+            !text[head.len()..].starts_with('x'),
+            "the head skipped a character"
+        );
+        assert!(text.ends_with(tail_bytes(&whole, TOOL_OUTPUT_TAIL_BYTES)));
+    }
+}

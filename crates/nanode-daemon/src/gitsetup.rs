@@ -1,0 +1,352 @@
+//! The agent's git: its private global configuration, the clone of the
+//! thread's repository, and the reading of `git push` commands for the
+//! extension's default-branch check (daemon-protocol.md, Git;
+//! harness-pi.md, Extension and skill).
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use nanode_proto::RepoRef;
+use nanode_proto::daemon::GitUser;
+
+use crate::users::Runner;
+
+/// The environment every git the daemon starts for the agent gets, beside
+/// `PATH`, `HOME` and `LANG`.
+pub fn git_env(config: &Path) -> Vec<(String, String)> {
+    vec![
+        (
+            "GIT_CONFIG_GLOBAL".to_owned(),
+            config.to_string_lossy().into_owned(),
+        ),
+        ("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()),
+    ]
+}
+
+/// The agent's global git configuration: identity, the `insteadOf` rules
+/// that send GitHub URLs through the git proxy, and the credential helper.
+pub fn config_text(user: &GitUser, proxy_url: &str, helper: &str) -> String {
+    let proxy = quote(proxy_url);
+    format!(
+        "[user]\n\tname = {}\n\temail = {}\n\
+         [url {proxy}]\n\tinsteadOf = https://github.com/\n\tinsteadOf = git@github.com:\n\tinsteadOf = ssh://git@github.com/\n\
+         [credential {proxy}]\n\thelper = {}\n",
+        quote(&user.name),
+        quote(&user.email),
+        quote(helper),
+    )
+}
+
+/// The credential helper as git runs it: the daemon's own binary with
+/// `git-credential` and the socket it asks. Git runs an absolute path as
+/// is; a path that needs quoting goes through the shell (`!`).
+pub fn helper_command(exe: &Path, socket: &Path) -> String {
+    let plain = |p: &Path| {
+        p.to_str()
+            .filter(|s| {
+                s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c))
+            })
+            .map(str::to_owned)
+    };
+    match (plain(exe), plain(socket)) {
+        (Some(exe), Some(socket)) => format!("{exe} git-credential --socket {socket}"),
+        _ => format!(
+            "!{} git-credential --socket {}",
+            shell_quote(&exe.to_string_lossy()),
+            shell_quote(&socket.to_string_lossy())
+        ),
+    }
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// A value in git's configuration syntax.
+fn quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Where the repository is checked out: one directory per repository.
+pub fn repo_dir(workspace: &Path, repo: &RepoRef) -> PathBuf {
+    workspace.join(&repo.name)
+}
+
+/// The environment of a git command run for the agent.
+pub struct GitContext {
+    pub runner: Runner,
+    pub env: Vec<(String, String)>,
+}
+
+impl GitContext {
+    fn command(&self, cwd: &Path) -> tokio::process::Command {
+        let mut cmd = self.runner.command("git", cwd);
+        cmd.envs(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    /// `git <args>` in `cwd`; its trimmed stdout on success.
+    pub async fn output(&self, cwd: &Path, args: &[&str]) -> Result<String, String> {
+        let out = self
+            .command(cwd)
+            .args(args)
+            .output()
+            .await
+            .map_err(|e| format!("running git: {e}"))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+        }
+    }
+
+    /// Clones `repo` into `dir` with its base branch checked out, unless a
+    /// repository is already there.
+    pub async fn clone_repo(&self, repo: &RepoRef, workspace: &Path) -> Result<PathBuf, String> {
+        let dir = repo_dir(workspace, repo);
+        if dir.join(".git").exists() {
+            return Ok(dir);
+        }
+        let url = format!("https://github.com/{}/{}.git", repo.owner, repo.name);
+        let mut args = vec!["clone", "--quiet"];
+        if let Some(branch) = &repo.base_branch {
+            args.extend(["--branch", branch.as_str()]);
+        }
+        let target = dir.to_string_lossy().into_owned();
+        args.extend(["--", url.as_str(), target.as_str()]);
+        self.output(workspace, &args).await.map(|_| dir)
+    }
+}
+
+/// One ref update a `git push` command asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushTarget {
+    /// The local side, when named (`None`: the current branch).
+    pub src: Option<String>,
+    /// The branch pushed to (`None`: the current branch's name).
+    pub dst: Option<String>,
+}
+
+/// The [`PushTarget`] of a push of tags (`--tags`, `--follow-tags`,
+/// `--mirror`).
+pub const TAGS: &str = "@tags";
+
+/// The ref updates of every `git push` in a shell command, read the simple
+/// way (the git proxy enforces the rule; this only gives the agent a clear
+/// message early).
+pub fn push_targets(command: &str) -> Vec<PushTarget> {
+    let mut targets = Vec::new();
+    for segment in command.split(['\n', ';', '&', '|']) {
+        let words = shell_words(segment);
+        let Some(git) = words.iter().position(|w| w == "git" || w.ends_with("/git")) else {
+            continue;
+        };
+        let mut rest = words[git + 1..].iter();
+        // Global options before the subcommand.
+        let mut sub = None;
+        while let Some(w) = rest.next() {
+            match w.as_str() {
+                "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => {
+                    rest.next();
+                }
+                w if w.starts_with('-') => {}
+                w => {
+                    sub = Some(w.to_owned());
+                    break;
+                }
+            }
+        }
+        if sub.as_deref() != Some("push") {
+            continue;
+        }
+        let mut positional = Vec::new();
+        let mut all = false;
+        let mut tags = false;
+        while let Some(w) = rest.next() {
+            match w.as_str() {
+                "--all" | "--branches" => all = true,
+                "--mirror" => {
+                    all = true;
+                    tags = true;
+                }
+                "--tags" | "--follow-tags" => tags = true,
+                "-o" | "--push-option" | "--repo" | "--receive-pack" | "--exec" => {
+                    rest.next();
+                }
+                w if w.starts_with('-') => {}
+                w => positional.push(w.to_owned()),
+            }
+        }
+        let refspecs = positional.get(1..).unwrap_or_default();
+        if tags {
+            targets.push(PushTarget {
+                src: Some(TAGS.to_owned()),
+                dst: Some(TAGS.to_owned()),
+            });
+        }
+        if all {
+            // Every branch, the default one included.
+            targets.push(PushTarget {
+                src: Some("@all".to_owned()),
+                dst: Some("@all".to_owned()),
+            });
+        }
+        if refspecs.is_empty() && !all && !tags {
+            targets.push(PushTarget { src: None, dst: None });
+        }
+        for spec in refspecs {
+            let spec = spec.trim_start_matches('+');
+            let (src, dst) = match spec.split_once(':') {
+                Some(("", _)) => continue, // a delete
+                Some((src, dst)) => (src.to_owned(), Some(dst.to_owned())),
+                None => (spec.to_owned(), None),
+            };
+            let src = Some(src).filter(|s| s != "HEAD" && s != "@");
+            let dst = dst
+                .or_else(|| src.clone())
+                .map(|d| d.strip_prefix("refs/heads/").map(str::to_owned).unwrap_or(d));
+            let dst = dst.filter(|d| d != "HEAD");
+            targets.push(PushTarget { src, dst });
+        }
+    }
+    targets
+}
+
+/// Words of a simple shell command: whitespace splits, quotes group.
+fn shell_words(s: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => cur.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                in_word = true;
+            }
+            (None, '\\') => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                    in_word = true;
+                }
+            }
+            (None, c) if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            (None, c) => {
+                cur.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        words.push(cur);
+    }
+    words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(src: Option<&str>, dst: Option<&str>) -> PushTarget {
+        PushTarget {
+            src: src.map(str::to_owned),
+            dst: dst.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn push_commands_are_read() {
+        assert_eq!(push_targets("git status && make"), vec![]);
+        assert_eq!(push_targets("git push"), vec![t(None, None)]);
+        assert_eq!(push_targets("git push -u origin HEAD"), vec![t(None, None)]);
+        assert_eq!(
+            push_targets("cd x && git push origin main"),
+            vec![t(Some("main"), Some("main"))]
+        );
+        assert_eq!(
+            push_targets("git -C repo push --force origin feature:refs/heads/main"),
+            vec![t(Some("feature"), Some("main"))]
+        );
+        assert_eq!(
+            push_targets("git push origin HEAD:main"),
+            vec![t(None, Some("main"))]
+        );
+        assert_eq!(push_targets("git push origin :old"), vec![]);
+        assert_eq!(
+            push_targets("git commit -m 'a; b' && git push origin +topic"),
+            vec![t(Some("topic"), Some("topic"))]
+        );
+        assert_eq!(
+            push_targets("git push --all origin"),
+            vec![t(Some("@all"), Some("@all"))]
+        );
+        assert_eq!(
+            push_targets("echo git push"),
+            vec![t(None, None)],
+            "read the simple way"
+        );
+        assert_eq!(
+            push_targets("git push --tags origin"),
+            vec![t(Some(TAGS), Some(TAGS))]
+        );
+        assert_eq!(
+            push_targets("git push --follow-tags origin main"),
+            vec![t(Some(TAGS), Some(TAGS)), t(Some("main"), Some("main"))]
+        );
+        assert_eq!(
+            push_targets("git push --mirror origin"),
+            vec![t(Some(TAGS), Some(TAGS)), t(Some("@all"), Some("@all"))]
+        );
+        assert_eq!(
+            push_targets("git push origin v1:refs/tags/v1"),
+            vec![t(Some("v1"), Some("refs/tags/v1"))]
+        );
+    }
+
+    #[test]
+    fn the_config_rewrites_github_and_names_the_helper() {
+        let text = config_text(
+            &GitUser {
+                name: "Nanode \"agent\"".into(),
+                email: "a@b.c".into(),
+            },
+            "http://127.0.0.1:9/v1/git/github/",
+            "/opt/nanode/bin/nanoded git-credential --socket /var/lib/nanode/run/daemon.sock",
+        );
+        assert!(
+            text.contains("[url \"http://127.0.0.1:9/v1/git/github/\"]"),
+            "{text}"
+        );
+        assert!(text.contains("\tinsteadOf = git@github.com:\n"), "{text}");
+        assert!(text.contains("name = \"Nanode \\\"agent\\\"\""), "{text}");
+        assert!(
+            text.contains("[credential \"http://127.0.0.1:9/v1/git/github/\"]\n\thelper = \"/opt"),
+            "{text}"
+        );
+        assert_eq!(
+            helper_command(Path::new("/a b/nanoded"), Path::new("/s")),
+            "!'/a b/nanoded' git-credential --socket '/s'"
+        );
+    }
+}

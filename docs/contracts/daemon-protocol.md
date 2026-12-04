@@ -50,7 +50,10 @@ Rules:
   confirmation arrives, not before, so a daemon that dies between `welcome`
   and the save can still reconnect with the old one; such a connection
   replaces the unconfirmed one (4409) and the token issued to it is
-  discarded. A connection that presents a revoked session token means two
+  discarded. Connecting with the unconfirmed token shows the daemon saved
+  it, so it becomes the current token then (the older one is revoked) and
+  stays valid until the next confirmation. A connection that presents a
+  revoked session token means two
   VMs hold the thread's credentials; the control plane bumps the generation,
   closes every connection for the thread with 4410, and re-drives the thread
   (data-model.md).
@@ -121,19 +124,33 @@ For every request the proxy:
    credential helper.
 2. Checks the thread is `waking`, `active` or `pausing` (else 403
    `thread_not_running`) and that `{owner}/{repo}` is the thread's
-   repository, compared case-insensitively (else 404 `repo_not_attached`).
+   repository, compared case-insensitively (else 404 `repo_not_attached`),
+   and that the GitHub App installation GitHub reports for it is linked to
+   the thread's user (data-model.md, `github_installations`; else 403
+   `repo_not_accessible`). `pr.open` checks the same link.
 3. For `git-receive-pack`, reads the ref-update commands at the head of the
    request body (`<old-sha> <new-sha> <ref>` pkt-lines up to the first flush).
+   Only branches can be pushed: an update of any ref outside `refs/heads/`
+   (a tag, a note, a pull-request ref) is refused as below with
+   `ng <ref> ref_not_allowed: only branches can be pushed`.
    For each update of `refs/heads/<default branch>` it needs an `approved`
    approval of this thread with `kind: push_default_branch` and `details`
-   equal to `{repo: "<owner>/<repo>", ref, new_sha}`. The default branch is
+   equal to `{repo: "<owner>/<repo>", ref, old_sha, new_sha}`, `old_sha`
+   being the commit the branch is at now, as the push states it (forty
+   zeros when the branch is being created). An approval is used once: the
+   proxy marks it used in the same statement that finds it, before anything
+   is sent to GitHub, so it cannot authorise a second push, and a push that
+   then fails at GitHub needs a new approval. The default branch is
    the one GitHub reports for the repository (`default_branch`), which the
    proxy may cache for five minutes. If any update lacks a matching approval
    the proxy sends nothing to GitHub, reads and discards the rest of the
    body, and answers with a `report-status` that rejects every update as
    `ng <ref> approval_required: pushing to <branch> needs approval
    (push_default_branch)`. Git prints this as a rejected push. A push
-   without the `report-status` capability is answered 403 instead.
+   without the `report-status` capability is answered 403 instead. These
+   checks (branches only, the old commit, single use) are enforced here; the
+   daemon's push hook only warns early, and cannot see a tag created and
+   pushed in one command.
 4. Adds a GitHub installation token scoped to that one repository and
    streams the request to `https://github.com/{owner}/{repo}.git/…` and the
    answer back, unchanged.
@@ -148,15 +165,17 @@ capsule records the canonical remote (`https://github.com/<owner>/<repo>.git`):
     insteadOf = git@github.com:
     insteadOf = ssh://git@github.com/
 [credential "https://cp.example/v1/git/github/"]
-    helper = "/opt/nanode/bin/nanoded git-credential"
+    helper = "/opt/nanode/bin/nanoded git-credential --socket /var/lib/nanode/run/daemon.sock"
 ```
 
 The URL is `config.git_proxy_url` from `welcome`. The credential helper asks
 the running daemon over its local socket (`$NANODE_HOME/run/daemon.sock`,
 method `git.credential`), which answers `username` `x-nanode`, `password`
 the current git token and `expires_at`, and answers nothing for any other
-host. The git token is therefore readable by processes in the sandbox; it
-reaches only the git proxy, which enforces the rules above.
+host. The helper is given the socket's path on its command line, because
+git runs it with none of the daemon's settings. The git token is therefore
+readable by processes in the sandbox; it reaches only the git proxy, which
+enforces the rules above.
 
 `pr.open` is carried out by the control plane with its own GitHub
 credentials. Opening a pull request against the default branch needs no
@@ -218,8 +237,11 @@ seconds to 10 seconds, with jitter, forever.
 - `closed_turn_id`, when present, is the daemon's open turn, which the
   control plane has already closed. The daemon aborts that run, cancels the
   inputs queued in it (`input.cancelled`, reason `turn_closed`), drops every
-  unacknowledged event that carries that `turn_id`, and numbers the events
-  it still holds from `acked_event_n + 1`.
+  unacknowledged event that carries that `turn_id` except `input.consumed`,
+  and numbers the events it still holds from `acked_event_n + 1`. An
+  unacknowledged `input.consumed` of that turn is kept and sent without a
+  `turn_id`: the harness did take the input, and every input must end with
+  an outcome (events.md, guarantee 12).
 - `resolved_approvals` gives the decision for each of `open_approvals` that
   was resolved while the daemon was away (including `cancelled`). It is
   always written, possibly empty.
@@ -249,7 +271,7 @@ The control plane closes the socket with these codes:
 |---|---|---|
 | 4400 | A message broke this protocol (for example an event type the daemon may not write, or a wrong `turn_id`) | Logs it, reconnects with backoff |
 | 4401 | Token missing, invalid or expired | Reads the boot file again (above), reconnects |
-| 4403 | The thread is not `waking`, `active` or `pausing` | Reconnects with backoff |
+| 4403 | The thread is not `waking`, `active` or `pausing`, and the token's generation is still current (an old generation gets 4410 whatever the state) | Reconnects with backoff |
 | 4409 | A newer connection for the same sandbox replaced this one | Drops this connection. If it was a connection the daemon had already given up on, nothing more; if it was the one in use, reconnects with backoff. |
 | 4410 | The sandbox's generation is no longer current | Stops the harness and exits |
 | 4429 | Over the event rate (see [Quotas](#quotas)) | Reconnects with backoff and resends |
@@ -286,7 +308,7 @@ without acting again.
 | `capsule.commit` | `manifest` (without `n`) | `capsule_n`. See capsule.md for the checks. |
 | `artifact.begin` | `kind`, `title`, `mime`, `bytes`, `duration_ms?` | `artifact_id`, `put_url` |
 | `artifact.commit` | `artifact_id` | none. The control plane appends `artifact.created`. |
-| `artifact.link` | `kind`, `title`, `url` | `artifact_id`. For things stored elsewhere. |
+| `artifact.link` | `kind`, `title`, `url` | `artifact_id`. For things stored elsewhere. `url` must be `https`; `kind` may not be `pull_request`, which only `pr.open` makes (else `invalid_request`). |
 | `pr.open` | `repo` (`owner/name`), `head`, `base`, `title`, `body`, `draft?` | `url`, `number` |
 | `approval.request` | `kind`, `summary`, `details`, `item_id?` | `approval_id`. The decision arrives later as `approval.resolved`. No `expires_at`: the control plane sets that on `approval.requested` (never, in phase 1). |
 | `approval.cancel` | `approval_id` | none. The control plane resolves the approval `cancelled`, by `daemon`. Cancelling an approval already resolved does nothing. |
@@ -366,7 +388,9 @@ minutes, the control plane sends `abort` with reason `max_turn` or
 `last_activity_at` has moved. The daemon moves `last_activity_at` on every
 harness event and, while a tool call is executing and its process is alive,
 at least once a minute, so a long silent build is not mistaken for a hung
-run; a tool that never returns is bounded by `max_turn_secs`. If no `turn.completed` arrives within 60 seconds it treats the
+run; a tool that never returns is bounded by `max_turn_secs`. If no `turn.completed` arrives within 60 seconds
+of the abort reaching the daemon (live, or in a `welcome` when it was away)
+it treats the
 daemon as lost at once: it bumps the generation (closing the socket with
 4410), closes the turn with code `daemon_lost`, and re-drives the thread.
 
@@ -414,6 +438,8 @@ Per-thread limits. Defaults are configuration of the control plane.
 | Capsule size | 512 MiB per blob, 2 GiB per capsule (`total_bytes`) | `capsule.begin` or `capsule.commit` fails with `quota_exceeded` |
 | Event rate | 100 events per second, averaged over 10 seconds | The socket is closed with 4429; the daemon backs off and resends |
 | Request rate | 20 daemon requests per second, averaged over 10 seconds | The request fails with `quota_exceeded` |
+| Delta bytes | 1 MiB per second per connection, averaged over 10 seconds. A delta counts its frame (at least 256 bytes) plus the held text the control plane walked to apply it (a rewind into held text, a trim) | The socket is closed with 4429 |
+| Held text | 256 KiB per open `text` or `reasoning` item, 32 KiB per `tool_output` item, the tail kept; 16 open items per thread | A snapshot carries the tail with its `text_offset`; deltas for a 17th item, or of a kind other than the item's, are dropped |
 
 ## Codes
 
@@ -429,6 +455,7 @@ Per-thread limits. Defaults are configuration of the control plane.
 | `artifact_not_found` | `res` to `artifact.commit` | No such artifact, or its bytes were not uploaded |
 | `approval_not_found` | `res` to `approval.cancel` | No such approval in this thread |
 | `repo_not_attached` | `res` to `pr.open`; git proxy 404 | The repository is not the thread's |
+| `repo_not_accessible` | `res` to `pr.open`; git proxy 403 | The repository's GitHub App installation is not linked to the thread's user |
 | `github_error` | `res` to `pr.open`; git proxy 502 | GitHub did not answer as expected |
 | `terminal_not_found` | `res` from the daemon | No terminal with that number or id |
 | `path_not_found` | `res` to `fs.read` | No such path |
@@ -439,6 +466,7 @@ Per-thread limits. Defaults are configuration of the control plane.
 | `proxy_unauthorized` | model proxy 401 | Missing, invalid or expired proxy token |
 | `budget_exceeded` | model proxy 402 | The thread or monthly budget is spent |
 | `approval_required` | git proxy `report-status` | A push to the default branch without a matching approval |
+| `ref_not_allowed` | git proxy `report-status`, or 403 | A push that updates a ref outside `refs/heads/` |
 
 The model proxy passes the provider's own errors (for example 429 and 529)
 through unchanged. Its own errors and the git proxy's have the client

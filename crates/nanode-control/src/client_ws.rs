@@ -1,0 +1,375 @@
+//! The client socket, `GET /v1/ws?device_id=` (client-protocol.md,
+//! WebSocket): the thread list, subscriptions with the gap-free opening
+//! sequence, and the ops a client sends. Terminals are a later phase; their
+//! ops answer `error`.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
+use axum::extract::{Query, State};
+use axum::http::HeaderMap;
+use axum::response::Response;
+use chrono::{DateTime, Utc};
+use futures_util::{SinkExt, StreamExt};
+use nanode_proto::client::{
+    Ack, AuthOk, ClientOp, ErrorMsg, EventMsg, MAX_REPLAY_EVENTS, Ready, Resync, ServerMsg, Subscribe, close,
+};
+use nanode_proto::common::{MessageMode, ThreadState};
+use nanode_proto::{ErrorCode, PROTOCOL_VERSION, Secret};
+use uuid::Uuid;
+
+use crate::core::Core;
+use crate::error::ApiError;
+use crate::hub::ClientSink;
+
+/// Sockets one user may hold open at once.
+pub const MAX_SOCKETS_PER_USER: usize = 20;
+
+/// `GET /v1/ws`. The upgrade always completes; refusals are close codes.
+pub async fn upgrade(
+    State(core): State<Core>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let token = crate::auth::bearer(&headers).map(Secret::new);
+    let device = query.get("device_id").and_then(|d| Uuid::parse_str(d).ok());
+    ws.max_message_size(1024 * 1024)
+        .on_upgrade(move |socket| run(core, socket, token, device))
+}
+
+async fn close_now(mut socket: WebSocket, code: u16, reason: &'static str) {
+    let _ = socket
+        .send(Message::Close(Some(CloseFrame {
+            code,
+            reason: Utf8Bytes::from_static(reason),
+        })))
+        .await;
+}
+
+async fn run(core: Core, socket: WebSocket, token: Option<Secret>, device: Option<Uuid>) {
+    let user = match token {
+        Some(token) => core.verifier.verify(token.expose()).await,
+        None => Err(crate::auth::AuthError::Missing),
+    };
+    let user = match user {
+        Ok(user) => user,
+        Err(e) => {
+            tracing::info!(error = %e, "client socket refused");
+            close_now(socket, close::UNAUTHORIZED, "unauthorized").await;
+            return;
+        }
+    };
+    let Some(device_id) = device else {
+        close_now(socket, close::BAD_REQUEST, "device_id missing or malformed").await;
+        return;
+    };
+    if core.ensure_user(user.user_id).await.is_err() {
+        close_now(socket, 1011, "unavailable").await;
+        return;
+    }
+    if core.hub.user_socket_count(user.user_id) >= MAX_SOCKETS_PER_USER {
+        close_now(socket, close::TOO_MANY_CONNECTIONS, "too many connections").await;
+        return;
+    }
+    let (sink, rx, closer) = ClientSink::new(user.user_id, core.tunables.client_queue);
+    if let Some(old) = core.hub.register_socket(device_id, &sink) {
+        old.close(close::REPLACED);
+    }
+    sink.send(&ServerMsg::Ready(Ready {
+        protocol: PROTOCOL_VERSION,
+        user_id: user.user_id,
+        device_id,
+        server_time: Utc::now(),
+    }));
+    let (ws_tx, ws_rx) = socket.split();
+    let last_pong = Arc::new(Mutex::new(Instant::now()));
+    let writer = tokio::spawn(write_loop(
+        ws_tx,
+        rx,
+        closer.clone(),
+        last_pong.clone(),
+        core.tunables.client_ping_interval,
+    ));
+    let mut conn = Conn {
+        core: core.clone(),
+        sink: sink.clone(),
+        user_id: user.user_id,
+        expires_at: user.expires_at,
+        presence_thread: None,
+    };
+    conn.read_loop(ws_rx, &closer, &last_pong).await;
+    if closer.code().is_none() {
+        closer.close(close::NORMAL);
+    }
+    core.hub.unregister_socket(device_id, &sink);
+    let _ = writer.await;
+}
+
+/// Sends queued frames and pings; on close, sends the close frame.
+async fn write_loop(
+    mut ws: futures_util::stream::SplitSink<WebSocket, Message>,
+    mut rx: tokio::sync::mpsc::Receiver<Arc<str>>,
+    closer: Arc<crate::hub::Closer>,
+    last_pong: Arc<Mutex<Instant>>,
+    ping_every: Duration,
+) {
+    let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
+    loop {
+        tokio::select! {
+            biased;
+            () = closer.closed() => break,
+            text = rx.recv() => {
+                let Some(text) = text else { break };
+                if ws.send(Message::Text(Utf8Bytes::from(&*text))).await.is_err() {
+                    closer.close(close::GOING_AWAY);
+                    return;
+                }
+            }
+            _ = ping.tick() => {
+                let since = last_pong.lock().unwrap_or_else(std::sync::PoisonError::into_inner).elapsed();
+                if since > ping_every * 2 + Duration::from_secs(1) {
+                    closer.close(close::GOING_AWAY);
+                    break;
+                }
+                if ws.send(Message::Ping(Default::default())).await.is_err() {
+                    closer.close(close::GOING_AWAY);
+                    return;
+                }
+            }
+        }
+    }
+    let code = closer.code().unwrap_or(close::NORMAL);
+    let reason = match code {
+        close::UNAUTHORIZED => "unauthorized",
+        close::TOO_SLOW => "too slow",
+        close::REPLACED => "replaced",
+        close::SERVER_RESTART => "server restarting",
+        _ => "",
+    };
+    let _ = ws
+        .send(Message::Close(Some(CloseFrame {
+            code,
+            reason: Utf8Bytes::from_static(reason),
+        })))
+        .await;
+}
+
+struct Conn {
+    core: Core,
+    sink: ClientSink,
+    user_id: Uuid,
+    expires_at: DateTime<Utc>,
+    /// The thread on screen. Seat (phase 4): push decisions read it.
+    presence_thread: Option<Uuid>,
+}
+
+fn error_msg(e: &ApiError, reference: Option<String>) -> ServerMsg {
+    ServerMsg::Error(ErrorMsg {
+        code: e.code.clone(),
+        message: e.message.clone(),
+        reference,
+    })
+}
+
+impl Conn {
+    async fn read_loop(
+        &mut self,
+        mut ws: futures_util::stream::SplitStream<WebSocket>,
+        closer: &crate::hub::Closer,
+        last_pong: &Mutex<Instant>,
+    ) {
+        loop {
+            let until_expiry = (self.expires_at - Utc::now()).to_std().unwrap_or(Duration::ZERO);
+            tokio::select! {
+                () = closer.closed() => return,
+                () = self.core.shutdown.cancelled() => {
+                    closer.close(close::SERVER_RESTART);
+                    return;
+                }
+                () = tokio::time::sleep(until_expiry) => {
+                    closer.close(close::UNAUTHORIZED);
+                    return;
+                }
+                frame = ws.next() => {
+                    let Some(Ok(frame)) = frame else { return };
+                    match frame {
+                        Message::Text(text) => {
+                            if let Err(code) = self.on_text(text.as_str()).await {
+                                closer.close(code);
+                                return;
+                            }
+                        }
+                        Message::Pong(_) => {
+                            *last_pong.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+                        }
+                        Message::Binary(_) | Message::Ping(_) => {
+                            // Seat (phase 2): terminal input frames.
+                        }
+                        Message::Close(_) => return,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Handle one op. `Err` closes the socket with that code.
+    async fn on_text(&mut self, text: &str) -> Result<(), u16> {
+        let op = match serde_json::from_str::<ClientOp>(text) {
+            Ok(op) => op,
+            Err(_) => {
+                self.sink
+                    .send(&error_msg(&ApiError::invalid("Malformed op."), None));
+                return Ok(());
+            }
+        };
+        let core = self.core.clone();
+        match op {
+            ClientOp::Presence(p) => {
+                self.presence_thread = p.thread_id;
+            }
+            ClientOp::Subscribe(s) => self.subscribe(s).await,
+            ClientOp::Unsubscribe(r) => core.hub.unsubscribe(r.thread_id, self.sink.id),
+            ClientOp::SendMessage(m) => {
+                let mode = m.mode.clone().unwrap_or(MessageMode::Queue);
+                match crate::ops::send_message(
+                    &core,
+                    self.user_id,
+                    m.thread_id,
+                    &m.client_msg_id,
+                    &m.text,
+                    mode,
+                )
+                .await
+                {
+                    Ok(seq) => self.sink.send(&ServerMsg::Ack(Ack {
+                        client_msg_id: m.client_msg_id,
+                        thread_id: m.thread_id,
+                        seq,
+                    })),
+                    Err(e) => self.sink.send(&error_msg(&e, Some(m.client_msg_id))),
+                }
+            }
+            ClientOp::Abort(r) => {
+                if let Err(e) = crate::ops::abort(&core, self.user_id, r.thread_id).await {
+                    self.sink.send(&error_msg(&e, Some(r.thread_id.to_string())));
+                }
+            }
+            ClientOp::Approve(a) => {
+                if let Err(e) =
+                    crate::ops::decide(&core, self.user_id, a.thread_id, a.approval_id, a.decision).await
+                {
+                    self.sink.send(&error_msg(&e, Some(a.approval_id.to_string())));
+                }
+            }
+            ClientOp::TermOpen(t) => {
+                // Seat (phase 2): terminals.
+                let e = ApiError::invalid("Terminals are not available yet.");
+                self.sink.send(&error_msg(&e, Some(t.req_id)));
+            }
+            ClientOp::TermResize(_) | ClientOp::TermDetach(_) => {
+                let e = ApiError::invalid("Terminals are not available yet.");
+                self.sink.send(&error_msg(&e, None));
+            }
+            ClientOp::Auth(a) => match core.verifier.verify(a.token.expose()).await {
+                Ok(user) if user.user_id == self.user_id => {
+                    self.expires_at = user.expires_at;
+                    self.sink.send(&ServerMsg::AuthOk(AuthOk {
+                        user_id: user.user_id,
+                        expires_at: user.expires_at,
+                    }));
+                }
+                _ => return Err(close::UNAUTHORIZED),
+            },
+            ClientOp::Ping(p) => self.sink.send(&ServerMsg::Pong(p)),
+            ClientOp::Unknown { tag, .. } => {
+                tracing::debug!(%tag, "unknown client op ignored");
+            }
+        }
+        Ok(())
+    }
+
+    /// The opening sequence (client-protocol.md, Opening; events.md,
+    /// guarantee 8): register the live listener, read the thread, send
+    /// `baseline`, replay from Postgres, then the buffered live events and
+    /// `caught_up`.
+    async fn subscribe(&mut self, s: Subscribe) {
+        let core = self.core.clone();
+        let thread_id = s.thread_id;
+        let not_found = || error_msg(&ApiError::thread_not_found(), Some(thread_id.to_string()));
+        match core.store.user_thread(self.user_id, thread_id).await {
+            Ok(Some(t)) if t.state() != ThreadState::Deleting => {}
+            Ok(_) => {
+                self.sink.send(&not_found());
+                return;
+            }
+            Err(e) => {
+                self.sink
+                    .send(&error_msg(&ApiError::from(e), Some(thread_id.to_string())));
+                return;
+            }
+        }
+        let ticket = core.hub.subscribe_begin(thread_id, &self.sink);
+        let result = async {
+            if !core.hub.knows_published(thread_id) {
+                // Read the last seq under the thread's commit lock, where
+                // every commit before it has been published.
+                let hub = core.hub.clone();
+                core.commit(thread_id, move |store| async move {
+                    if let Some(t) = store.thread(thread_id).await? {
+                        hub.seed_published(thread_id, t.last_seq);
+                    }
+                    Ok(((), crate::store::Committed::none()))
+                })
+                .await?;
+            }
+            let thread = core
+                .store
+                .user_thread(self.user_id, thread_id)
+                .await?
+                .ok_or_else(ApiError::thread_not_found)?;
+            let Some(after) = s.after_seq else {
+                core.hub.send_baseline(&self.sink, thread.to_api());
+                core.hub
+                    .subscribe_finish(thread_id, &self.sink, ticket, thread.last_seq);
+                return Ok(());
+            };
+            if thread.last_seq - after > MAX_REPLAY_EVENTS {
+                core.hub.unsubscribe(thread_id, self.sink.id);
+                self.sink.send(&ServerMsg::Resync(Resync {
+                    thread_id,
+                    last_seq: thread.last_seq,
+                }));
+                return Ok(());
+            }
+            core.hub.send_baseline(&self.sink, thread.to_api());
+            let mut last_sent = after.clamp(0, thread.last_seq);
+            if thread.last_seq > after {
+                for event in core
+                    .store
+                    .events_between(thread_id, after, thread.last_seq)
+                    .await?
+                {
+                    last_sent = event.seq;
+                    self.sink.send(&ServerMsg::Event(EventMsg { event }));
+                }
+            }
+            core.hub
+                .subscribe_finish(thread_id, &self.sink, ticket, last_sent);
+            Ok::<(), ApiError>(())
+        }
+        .await;
+        if let Err(e) = result {
+            core.hub.unsubscribe(thread_id, self.sink.id);
+            let code = e.code.clone();
+            let reference = Some(thread_id.to_string());
+            if code == ErrorCode::ThreadNotFound {
+                self.sink.send(&not_found());
+            } else {
+                self.sink.send(&error_msg(&e, reference));
+            }
+        }
+    }
+}

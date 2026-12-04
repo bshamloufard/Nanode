@@ -14,12 +14,19 @@ workspace = true
 name = "nanode-fake-daytona"
 path = "src/bin/nanode-fake-daytona.rs"
 
+[[bin]]
+name = "nanode-fakes"
+path = "src/bin/nanode-fakes.rs"
+
 [dependencies]
 anyhow.workspace = true
+aws-lc-rs.workspace = true
 axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
+futures-util.workspace = true
+jsonwebtoken.workspace = true
 nix.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -27,6 +34,7 @@ serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true

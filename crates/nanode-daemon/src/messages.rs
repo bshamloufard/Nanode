@@ -1,6 +1,6 @@
-//! The messages this cut of the daemon sends and reads, built from
-//! `nanode-proto`'s types so the control plane parses exactly what it gets
-//! (`docs/contracts/daemon-protocol.md`, Handshake and `status`).
+//! `hello` and `status`, built from `nanode-proto`'s types so the control
+//! plane parses exactly what it gets (daemon-protocol.md, Handshake and
+//! `status`), and the reading of incoming frames.
 
 use chrono::{DateTime, Utc};
 use nanode_proto::daemon::{
@@ -12,34 +12,48 @@ use uuid::Uuid;
 /// Protocol version spoken here.
 pub const PROTOCOL: u32 = 1;
 
-/// The harness this cut reports: none runs until phase 1 adds one.
-pub const NO_HARNESS: &str = "none";
+/// The harness this daemon drives.
+pub const HARNESS_NAME: &str = "pi";
+
+/// What `hello` reports of the daemon's state; the core fills it in.
+#[derive(Clone, Debug, Default)]
+pub struct HelloState {
+    pub harness_version: String,
+    pub last_input_seq: i64,
+    pub next_event_n: i64,
+    pub turn_id: Option<Uuid>,
+    pub open_approvals: Vec<Uuid>,
+}
 
 /// First message on every connection.
-pub fn hello(boot_id: Uuid, start: StartKind) -> DaemonToControl {
+pub fn hello(boot_id: Uuid, start: StartKind, state: HelloState) -> DaemonToControl {
     DaemonToControl::Hello(Hello {
         protocol: PROTOCOL,
         daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
         boot_id,
         harness: HarnessInfo {
-            name: NO_HARNESS.to_owned(),
-            version: String::new(),
+            name: HARNESS_NAME.to_owned(),
+            version: state.harness_version,
         },
         start,
-        last_input_seq: 0,
-        next_event_n: 1,
-        turn_id: None,
-        open_approvals: Vec::new(),
+        last_input_seq: state.last_input_seq,
+        next_event_n: state.next_event_n,
+        turn_id: state.turn_id,
+        open_approvals: state.open_approvals,
         capabilities: Vec::new(),
     })
 }
 
-/// The daemon's state report. Sent after every `welcome` (confirming the
-/// session token is saved) and at least every 30 seconds.
-pub fn status(last_activity_at: DateTime<Utc>) -> DaemonToControl {
+/// The daemon's state report.
+pub fn status(
+    turn_id: Option<Uuid>,
+    last_input_seq: i64,
+    last_activity_at: DateTime<Utc>,
+    harness: HarnessStatus,
+) -> DaemonToControl {
     DaemonToControl::Status(Status {
-        turn_id: None,
-        last_input_seq: 0,
+        turn_id,
+        last_input_seq,
         last_activity_at,
         terminals: Vec::new(),
         desktop: DesktopInfo {
@@ -47,25 +61,27 @@ pub fn status(last_activity_at: DateTime<Utc>) -> DaemonToControl {
             control: ControlHolder::Agent,
         },
         dirty: false,
-        harness: HarnessStatus::Unavailable,
+        harness,
     })
 }
 
-/// What an incoming text frame is, as far as the handshake cares.
+/// What an incoming text frame is.
 pub enum Incoming {
     /// A `welcome` that parsed.
     Welcome(Box<Welcome>),
     /// A `welcome` that did not parse; the reason (never its content).
     BadWelcome(String),
-    /// Anything else, by its tag when it has one.
-    Other(Option<String>),
+    /// Any other message that parsed.
+    Message(Box<ControlToDaemon>),
+    /// A frame that did not parse, by its tag when it has one.
+    Unreadable(Option<String>),
 }
 
 /// Reads one text frame from the control plane.
 pub fn read(text: &str) -> Incoming {
     match serde_json::from_str::<ControlToDaemon>(text) {
         Ok(ControlToDaemon::Welcome(w)) => Incoming::Welcome(Box::new(w)),
-        Ok(other) => Incoming::Other(Some(other.tag().to_owned())),
+        Ok(other) => Incoming::Message(Box::new(other)),
         Err(e) => {
             let tag = serde_json::from_str::<serde_json::Value>(text)
                 .ok()
@@ -73,7 +89,7 @@ pub fn read(text: &str) -> Incoming {
             match tag.as_deref() {
                 // serde_json's message names a position, never content.
                 Some("welcome") => Incoming::BadWelcome(e.to_string()),
-                _ => Incoming::Other(tag),
+                _ => Incoming::Unreadable(tag),
             }
         }
     }
@@ -87,17 +103,31 @@ mod tests {
     fn hello_and_status_read_back_as_nanode_proto_and_hold_no_null() {
         // Timestamps travel with millisecond precision.
         let at = DateTime::from_timestamp_millis(1_796_000_000_123).expect("time");
-        for msg in [hello(Uuid::new_v4(), StartKind::Restarted), status(at)] {
+        let state = HelloState {
+            harness_version: "1.7.0".into(),
+            last_input_seq: 7,
+            next_event_n: 3,
+            turn_id: None,
+            open_approvals: vec![],
+        };
+        for msg in [
+            hello(Uuid::new_v4(), StartKind::Restarted, state.clone()),
+            status(None, 7, at, HarnessStatus::Running),
+        ] {
             let text = serde_json::to_string(&msg).expect("json");
             assert!(!text.contains("null"), "{text}");
             let back: DaemonToControl = serde_json::from_str(&text).expect("parses");
             assert_eq!(back, msg);
         }
-        let v = serde_json::to_value(hello(Uuid::nil(), StartKind::Fresh)).expect("json");
+        let v = serde_json::to_value(hello(Uuid::nil(), StartKind::Fresh, state)).expect("json");
         assert_eq!(v["t"], "hello");
         assert_eq!(v["start"], "fresh");
-        assert_eq!(v["harness"], serde_json::json!({"name": "none", "version": ""}));
-        let v = serde_json::to_value(status(Utc::now())).expect("json");
+        assert_eq!(v["last_input_seq"], 7);
+        assert_eq!(
+            v["harness"],
+            serde_json::json!({"name": "pi", "version": "1.7.0"})
+        );
+        let v = serde_json::to_value(status(None, 0, Utc::now(), HarnessStatus::Unavailable)).expect("json");
         assert_eq!(v["harness"], "unavailable");
         assert_eq!(
             v["desktop"],
@@ -120,7 +150,7 @@ mod tests {
             read(r#"{"t":"welcome","protocol":1}"#),
             Incoming::BadWelcome(_)
         ));
-        assert!(matches!(read(r#"{"t":"event.ack","n":3}"#), Incoming::Other(Some(t)) if t == "event.ack"));
-        assert!(matches!(read("not json"), Incoming::Other(None)));
+        assert!(matches!(read(r#"{"t":"event.ack","n":3}"#), Incoming::Message(m) if m.tag() == "event.ack"));
+        assert!(matches!(read("not json"), Incoming::Unreadable(None)));
     }
 }

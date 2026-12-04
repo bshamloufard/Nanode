@@ -1,0 +1,283 @@
+//! Every SQL statement of the control plane, in one module tree.
+//!
+//! Queries are checked at run time (no `query!` macros), so a build never
+//! needs a database. The rules of `docs/contracts/data-model.md` live here:
+//! the append transaction, the idempotent message insert, compare-and-swap
+//! state moves and the per-user advisory lock.
+//!
+//! Functions that change a thread return the events they committed and the
+//! thread row as it is after the commit, in a [`Committed`], so the caller
+//! can fan them out ([`crate::core::Core::commit`]).
+
+mod approvals;
+mod events;
+mod installations;
+mod lifecycle;
+mod requests;
+mod sandboxes;
+mod settings;
+mod threads;
+mod usage;
+
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use nanode_proto::Event;
+use nanode_proto::client::Thread;
+use nanode_proto::common::{RepoRef, ThreadState, Usage};
+use serde_json::Value;
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use uuid::Uuid;
+
+pub use approvals::{ApprovalRow, DecideOutcome, NewApproval};
+pub use events::{DaemonAppend, NewEvent, Origin};
+pub use lifecycle::{WakeBegin, WakeStep};
+pub use requests::{LinkedArtifact, StoredResponse};
+pub use sandboxes::{SandboxRow, SessionCheck};
+pub use settings::SettingsRow;
+pub use threads::{CreateOutcome, MessageOutcome, NewThread};
+pub use usage::LedgerTotals;
+
+use crate::config::Config;
+
+/// A database failure. Callers answer `unavailable` or `internal`.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// The query failed.
+    #[error("database: {0}")]
+    Db(#[from] sqlx::Error),
+    /// A stored value could not be read back.
+    #[error("stored value: {0}")]
+    Corrupt(String),
+}
+
+/// Result of a store call.
+pub type StoreResult<T> = Result<T, StoreError>;
+
+/// What a transaction committed: events in `seq` order and the thread row
+/// after the commit, for fan-out and `thread.patch`.
+#[derive(Debug, Default, Clone)]
+pub struct Committed {
+    /// Events appended, in `seq` order.
+    pub events: Vec<Event>,
+    /// The thread after the commit, when a field of the client's `Thread`
+    /// may have changed.
+    pub thread: Option<ThreadRow>,
+}
+
+impl Committed {
+    /// Nothing committed.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    fn push(&mut self, event: Event, thread: ThreadRow) {
+        self.events.push(event);
+        self.thread = Some(thread);
+    }
+}
+
+/// The database. Cheap to clone.
+#[derive(Clone, Debug)]
+pub struct Store {
+    pool: PgPool,
+}
+
+/// The migrations in `supabase/migrations/`, embedded at build time.
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../supabase/migrations");
+
+/// `supabase/local/auth.sql`: Supabase's `auth` parts for a plain Postgres.
+pub const LOCAL_AUTH_SQL: &str = include_str!("../../../../supabase/local/auth.sql");
+
+/// A pool for the configured database: at most `DATABASE_MAX_CONNECTIONS`,
+/// idle connections closed after `DATABASE_IDLE_TIMEOUT_SECS`, none kept open
+/// when idle so the host can sleep.
+pub async fn connect(config: &Config) -> StoreResult<PgPool> {
+    Ok(pool_options(config).connect(config.database_url.expose()).await?)
+}
+
+/// The pool settings [`connect`] uses.
+pub fn pool_options(config: &Config) -> PgPoolOptions {
+    PgPoolOptions::new()
+        .max_connections(config.database_max_connections.max(1))
+        .min_connections(0)
+        .idle_timeout(config.database_idle_timeout)
+        .acquire_timeout(Duration::from_secs(10))
+}
+
+impl Store {
+    /// A store over an existing pool.
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    /// The pool.
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    /// Apply the embedded migrations.
+    pub async fn migrate(&self) -> Result<(), sqlx::migrate::MigrateError> {
+        MIGRATOR.run(&self.pool).await
+    }
+
+    /// Create the parts of Supabase that the migrations expect (the `auth`
+    /// schema, `auth.users`, `auth.uid()`, the API roles) in a plain
+    /// Postgres. Safe to run again. Never needed on Supabase.
+    pub async fn apply_local_auth(&self) -> StoreResult<()> {
+        sqlx::raw_sql(LOCAL_AUTH_SQL).execute(&self.pool).await?;
+        Ok(())
+    }
+}
+
+/// The columns of `threads` that [`ThreadRow`] reads.
+pub(crate) const THREAD_COLS: &str = "id, user_id, title, repo, model, state, state_since, state_deadline, rev, \
+     generation, waiting_for_slot_at, last_seq, last_read_seq, last_input_seq, delivered_input_seq, \
+     last_activity_at, last_used_at, open_turn_id, turn_started_at, last_daemon_output_at, pending_abort, \
+     abort_requested_at, recovery_turn_id, daemon_boot_id, acked_event_n, wake_attempts, archived_at, \
+     created_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, model_calls, \
+     model_cost_usd_micros, sandbox_secs, sandbox_cost_usd_micros, stored_bytes";
+
+/// A `threads` row.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct ThreadRow {
+    /// The thread.
+    pub id: Uuid,
+    /// Its owner.
+    pub user_id: Uuid,
+    /// Title.
+    pub title: String,
+    /// Repository, as the client protocol's `repo` object.
+    pub repo: Option<Value>,
+    /// Model.
+    pub model: String,
+    /// Lifecycle state.
+    pub state: String,
+    /// When it entered the state.
+    pub state_since: DateTime<Utc>,
+    /// When a transitional state is overdue.
+    pub state_deadline: Option<DateTime<Utc>>,
+    /// Client-visible revision.
+    pub rev: i64,
+    /// Current sandbox generation.
+    pub generation: i64,
+    /// Set while it waits for a slot.
+    pub waiting_for_slot_at: Option<DateTime<Utc>>,
+    /// Newest `seq`.
+    pub last_seq: i64,
+    /// What the user has seen.
+    pub last_read_seq: i64,
+    /// The newest input's `seq`.
+    pub last_input_seq: i64,
+    /// The daemon's input mark.
+    pub delivered_input_seq: i64,
+    /// Last input or daemon event.
+    pub last_activity_at: DateTime<Utc>,
+    /// The idle clock.
+    pub last_used_at: DateTime<Utc>,
+    /// The open turn.
+    pub open_turn_id: Option<Uuid>,
+    /// When it started.
+    pub turn_started_at: Option<DateTime<Utc>>,
+    /// Last event, delta or moving status from the daemon.
+    pub last_daemon_output_at: Option<DateTime<Utc>>,
+    /// An abort not yet confirmed by the daemon.
+    pub pending_abort: Option<Value>,
+    /// When the open turn was last asked to abort.
+    pub abort_requested_at: Option<DateTime<Utc>>,
+    /// A turn closed by the control plane, owed a recovery trigger.
+    pub recovery_turn_id: Option<Uuid>,
+    /// The last daemon boot seen.
+    pub daemon_boot_id: Option<Uuid>,
+    /// The highest `n` taken from it.
+    pub acked_event_n: i64,
+    /// Wake attempts since the thread was last active.
+    pub wake_attempts: i32,
+    /// When archived.
+    pub archived_at: Option<DateTime<Utc>>,
+    /// When created.
+    pub created_at: DateTime<Utc>,
+    /// Usage totals.
+    pub input_tokens: i64,
+    /// Usage totals.
+    pub output_tokens: i64,
+    /// Usage totals.
+    pub cache_read_tokens: i64,
+    /// Usage totals.
+    pub cache_write_tokens: i64,
+    /// Usage totals.
+    pub model_calls: i64,
+    /// Usage totals.
+    pub model_cost_usd_micros: i64,
+    /// Usage totals.
+    pub sandbox_secs: i64,
+    /// Usage totals.
+    pub sandbox_cost_usd_micros: i64,
+    /// Usage totals.
+    pub stored_bytes: i64,
+}
+
+fn unsigned(v: i64) -> u64 {
+    u64::try_from(v).unwrap_or(0)
+}
+
+impl ThreadRow {
+    /// The lifecycle state.
+    pub fn state(&self) -> ThreadState {
+        ThreadState::from(self.state.as_str())
+    }
+
+    /// The repository.
+    pub fn repo(&self) -> Option<RepoRef> {
+        self.repo.clone().and_then(|v| serde_json::from_value(v).ok())
+    }
+
+    /// Whether inputs wait above the daemon's mark.
+    pub fn has_pending_inputs(&self) -> bool {
+        self.last_input_seq > self.delivered_input_seq
+    }
+
+    /// The usage totals.
+    pub fn usage(&self) -> Usage {
+        Usage {
+            input_tokens: unsigned(self.input_tokens),
+            output_tokens: unsigned(self.output_tokens),
+            cache_read_tokens: unsigned(self.cache_read_tokens),
+            cache_write_tokens: unsigned(self.cache_write_tokens),
+            model_calls: unsigned(self.model_calls),
+            model_cost_usd_micros: self.model_cost_usd_micros,
+            sandbox_secs: unsigned(self.sandbox_secs),
+            sandbox_cost_usd_micros: self.sandbox_cost_usd_micros,
+            stored_bytes: unsigned(self.stored_bytes),
+        }
+    }
+
+    /// The client protocol's `Thread`.
+    pub fn to_api(&self) -> Thread {
+        Thread {
+            id: self.id,
+            title: self.title.clone(),
+            repo: self.repo(),
+            model: self.model.clone(),
+            state: self.state(),
+            rev: self.rev,
+            last_seq: self.last_seq,
+            last_read_seq: self.last_read_seq,
+            last_activity_at: self.last_activity_at,
+            created_at: self.created_at,
+            archived: self.archived_at.is_some(),
+            waiting_for_slot: self.waiting_for_slot_at.is_some(),
+            usage: self.usage(),
+        }
+    }
+}
+
+/// A transaction-scoped advisory lock key for a user: the first eight bytes
+/// of the id. Collisions only make two users share a lock.
+pub(crate) fn user_lock_key(user_id: Uuid) -> i64 {
+    let bytes = user_id.as_bytes();
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&bytes[..8]);
+    i64::from_be_bytes(first)
+}

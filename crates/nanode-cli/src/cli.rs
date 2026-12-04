@@ -1,0 +1,586 @@
+//! The commands of `nanode`.
+
+use std::io::{BufRead as _, IsTerminal as _, Write as _};
+use std::ops::ControlFlow;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context as _, bail};
+use clap::{Parser, Subcommand};
+use nanode_proto::client::{CreateThread, EventsQuery, NewMessage};
+use nanode_proto::common::{ApprovalDecision, MessageMode, RepoProvider, RepoRef, TurnStatus};
+use nanode_proto::events::{Delta, Event, EventData};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use crate::api::Api;
+use crate::client::{Connection, Handler};
+use crate::config::Settings;
+use crate::log::{DeltaOutcome, ThreadLog};
+use crate::output::{self, Printer, json_line, line};
+use crate::session::Sessions;
+
+/// Exit status of `run` when the turn failed.
+pub const EXIT_FAILED: u8 = 2;
+/// Exit status of `run` when the turn was aborted, or the message was
+/// cancelled before it reached the agent.
+pub const EXIT_ABORTED: u8 = 3;
+
+/// The Nanode command-line client.
+#[derive(Debug, Parser)]
+#[command(name = "nanode", version, about = "The Nanode command-line client")]
+pub struct Args {
+    /// One JSON object per line: every server message as received, plus the
+    /// client's own records.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// A command.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Sign in with an email and password.
+    Login {
+        /// The account's email.
+        #[arg(long)]
+        email: String,
+        /// The password; else `NANODE_PASSWORD`, else asked for.
+        #[arg(long)]
+        password: Option<String>,
+    },
+    /// Sign out on this device.
+    Logout,
+    /// Who is signed in.
+    Whoami,
+    /// List threads, newest activity first.
+    Threads {
+        /// Include archived threads.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Start a thread.
+    New(NewArgs),
+    /// Send a message to a thread.
+    Send {
+        /// The thread.
+        thread: Uuid,
+        /// The message.
+        text: String,
+        /// Take it in at the next point the agent can, instead of after.
+        #[arg(long)]
+        steer: bool,
+    },
+    /// Follow a thread live (until interrupted).
+    Watch {
+        /// The thread.
+        thread: Uuid,
+        /// Replay the whole history first.
+        #[arg(long, conflicts_with = "after")]
+        from_start: bool,
+        /// Replay the events after this `seq` first.
+        #[arg(long)]
+        after: Option<i64>,
+    },
+    /// Start a thread with a message and follow it until the turn that
+    /// message started ends. Exit status: 0 completed, 2 failed, 3 aborted.
+    Run(NewArgs),
+    /// Abort the thread's running turn.
+    Abort {
+        /// The thread.
+        thread: Uuid,
+    },
+    /// Approve (or deny) an approval.
+    Approve {
+        /// The thread.
+        thread: Uuid,
+        /// The approval.
+        approval: Uuid,
+        /// Deny instead.
+        #[arg(long)]
+        deny: bool,
+    },
+    /// Read a thread's stored events.
+    Events {
+        /// The thread.
+        thread: Uuid,
+        /// Events after this `seq`.
+        #[arg(long, conflicts_with = "before")]
+        after: Option<i64>,
+        /// The last events before this `seq`.
+        #[arg(long)]
+        before: Option<i64>,
+        /// At most this many (the server's default is 500).
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Usage of one thread, or of the account.
+    Usage {
+        /// The thread.
+        thread: Option<Uuid>,
+    },
+    /// Show or change settings: `settings`, `settings get`, `settings set
+    /// <key> <value>` (`notify.turn_done false` for a notify flag).
+    Settings {
+        /// `get` or `set`.
+        action: Option<String>,
+        /// The setting.
+        key: Option<String>,
+        /// Its new value.
+        value: Option<String>,
+    },
+}
+
+/// What `new` and `run` take.
+#[derive(Debug, clap::Args)]
+pub struct NewArgs {
+    /// The repository, `owner/name` on GitHub.
+    #[arg(long)]
+    repo: Option<String>,
+    /// The branch to start from (default: the repository's default branch).
+    #[arg(long, requires = "repo")]
+    base: Option<String>,
+    /// The model.
+    #[arg(long)]
+    model: Option<String>,
+    /// The title (default: the start of the message).
+    #[arg(long)]
+    title: Option<String>,
+    /// Send the message as `steer` (it starts the turn either way).
+    #[arg(long)]
+    steer: bool,
+    /// The first message.
+    message: Option<String>,
+}
+
+/// Runs the command line and returns the exit status.
+pub async fn main(args: Args) -> ExitCode {
+    match dispatch(args).await {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("nanode: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn http_client() -> anyhow::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(concat!("nanode-cli/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
+        .build()
+        .context("building the HTTP client")
+}
+
+struct Ctx {
+    settings: Settings,
+    api: Api,
+    json: bool,
+}
+
+impl Ctx {
+    fn print(&self, value: &Value, human: impl FnOnce(&Value) -> String) {
+        if self.json {
+            json_line(value);
+        } else {
+            line(&human(value));
+        }
+    }
+}
+
+async fn dispatch(args: Args) -> anyhow::Result<ExitCode> {
+    let settings = Settings::from_env()?;
+    let http = http_client()?;
+    let sessions = Arc::new(Mutex::new(Sessions::load(&settings, http.clone())?));
+    let json = args.json;
+
+    // Commands that need only Supabase.
+    match &args.command {
+        Command::Login { email, password } => {
+            let password = match password {
+                Some(p) => p.clone(),
+                None => match std::env::var("NANODE_PASSWORD") {
+                    Ok(p) if !p.is_empty() => p,
+                    _ => prompt_password()?,
+                },
+            };
+            let mut s = sessions.lock().await;
+            let session = s.login(email, &password).await?;
+            let device = settings.device_id()?;
+            if json {
+                json_line(
+                    &json!({ "user_id": session.user_id, "email": session.email, "device_id": device }),
+                );
+            } else {
+                line(&format!("Signed in as {} ({})", session.email, session.user_id));
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Logout => {
+            sessions.lock().await.logout().await?;
+            if !json {
+                line("Signed out.");
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        _ => {}
+    }
+
+    let api = Api::new(http, settings.nanode_url()?.clone(), sessions);
+    let ctx = Ctx { settings, api, json };
+    match args.command {
+        Command::Login { .. } | Command::Logout => unreachable!("handled above"),
+        Command::Whoami => whoami(&ctx).await,
+        Command::Threads { all } => threads(&ctx, all).await,
+        Command::New(a) => {
+            let thread = create(&ctx, &a).await?;
+            ctx.print(&serde_json::to_value(&thread.0)?, |t| {
+                format!(
+                    "{} {}",
+                    t["id"].as_str().unwrap_or(""),
+                    t["title"].as_str().unwrap_or("")
+                )
+            });
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Send { thread, text, steer } => {
+            let mode = steer.then_some(MessageMode::Steer);
+            let accepted = ctx
+                .api
+                .send(thread, &Uuid::new_v4().to_string(), &text, mode)
+                .await?;
+            ctx.print(&json!({ "seq": accepted.seq }), |v| {
+                format!("sent as seq {}", v["seq"])
+            });
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Watch {
+            thread,
+            from_start,
+            after,
+        } => {
+            let after = if from_start { Some(0) } else { after };
+            let mut printer = Printer::new(ctx.json);
+            let mut conn = Connection::new(ctx.api.clone(), ctx.settings.device_id()?);
+            conn.follow(thread, after);
+            conn.run(&mut printer).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Run(a) => run(&ctx, &a).await,
+        Command::Abort { thread } => {
+            ctx.api.abort(thread).await?;
+            if !ctx.json {
+                line("Abort sent.");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Approve {
+            thread,
+            approval,
+            deny,
+        } => {
+            let decision = if deny {
+                ApprovalDecision::Denied
+            } else {
+                ApprovalDecision::Approved
+            };
+            ctx.api.decide(thread, approval, decision.clone()).await?;
+            if !ctx.json {
+                line(&format!("Approval {approval}: {}.", decision.as_str()));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Events {
+            thread,
+            after,
+            before,
+            limit,
+        } => {
+            let page = ctx
+                .api
+                .events(
+                    thread,
+                    &EventsQuery {
+                        after_seq: after,
+                        before_seq: before,
+                        limit,
+                    },
+                )
+                .await?;
+            let mut printer = Printer::new(ctx.json);
+            for event in &page.events {
+                if ctx.json {
+                    json_line(&json!({ "op": "event", "event": event }));
+                } else {
+                    printer.event(event);
+                }
+            }
+            if !ctx.json {
+                line(&format!(
+                    "({} events; the thread is at seq {})",
+                    page.events.len(),
+                    page.last_seq
+                ));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Usage { thread } => {
+            let value = match thread {
+                Some(t) => ctx.api.get_value(&format!("/v1/threads/{t}/usage"), &[]).await?,
+                None => ctx.api.get_value("/v1/usage", &[]).await?,
+            };
+            ctx.print(&value, |v| {
+                let u = if v["total"].is_object() { &v["total"] } else { v };
+                format!(
+                    "{} in, {} out tokens, {} model calls, model {}, sandbox {} s",
+                    u["input_tokens"],
+                    u["output_tokens"],
+                    u["model_calls"],
+                    output::dollars(u["model_cost_usd_micros"].as_i64().unwrap_or(0)),
+                    u["sandbox_secs"]
+                )
+            });
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Settings { action, key, value } => settings_command(&ctx, action, key, value).await,
+    }
+}
+
+fn prompt_password() -> anyhow::Result<String> {
+    let stdin = std::io::stdin();
+    let tty = stdin.is_terminal();
+    eprint!("Password: ");
+    let _ = std::io::stderr().flush();
+    // Turn echo off while the password is typed.
+    let stty = |arg: &str| {
+        std::process::Command::new("stty")
+            .arg(arg)
+            .stdin(std::fs::File::open("/dev/tty").map_or_else(|_| std::process::Stdio::null(), Into::into))
+            .status()
+    };
+    if tty {
+        let _ = stty("-echo");
+    }
+    let mut password = String::new();
+    let read = stdin.lock().read_line(&mut password);
+    if tty {
+        let _ = stty("echo");
+        eprintln!();
+    }
+    read.context("reading the password")?;
+    let password = password.trim_end_matches(['\r', '\n']).to_owned();
+    if password.is_empty() {
+        bail!("no password given");
+    }
+    Ok(password)
+}
+
+async fn whoami(ctx: &Ctx) -> anyhow::Result<ExitCode> {
+    let me = ctx.api.get_value("/v1/me", &[]).await?;
+    let email = ctx
+        .api
+        .sessions()
+        .lock()
+        .await
+        .current()
+        .map(|s| s.email.clone())
+        .unwrap_or_default();
+    let device = ctx.settings.device_id()?;
+    let value = json!({ "user_id": me["user_id"], "email": email, "device_id": device });
+    ctx.print(&value, |v| {
+        format!(
+            "{} ({}) on device {}",
+            v["email"].as_str().unwrap_or(""),
+            v["user_id"].as_str().unwrap_or(""),
+            v["device_id"].as_str().unwrap_or("")
+        )
+    });
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn threads(ctx: &Ctx, all: bool) -> anyhow::Result<ExitCode> {
+    let list = ctx.api.threads(all).await?;
+    if ctx.json {
+        json_line(&serde_json::to_value(&list)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    for t in &list.threads {
+        let unread = if t.is_unread() { "*" } else { " " };
+        let repo = t
+            .repo
+            .as_ref()
+            .map(|r| format!(" {}/{}", r.owner, r.name))
+            .unwrap_or_default();
+        line(&format!(
+            "{unread} {} {:<8} {}{repo}",
+            t.id,
+            t.state.as_str(),
+            t.title
+        ));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// A created thread and the `client_msg_id` of its first message, if any.
+struct Created(nanode_proto::client::Thread, Option<String>);
+
+async fn create(ctx: &Ctx, a: &NewArgs) -> anyhow::Result<Created> {
+    let repo = match &a.repo {
+        None => None,
+        Some(full) => {
+            let (owner, name) = full
+                .split_once('/')
+                .filter(|(o, n)| !o.is_empty() && !n.is_empty() && !n.contains('/'))
+                .context("--repo takes owner/name")?;
+            Some(RepoRef {
+                provider: RepoProvider::Github,
+                owner: owner.to_owned(),
+                name: name.to_owned(),
+                base_branch: a.base.clone(),
+            })
+        }
+    };
+    let message = a.message.as_ref().map(|text| NewMessage {
+        client_msg_id: Uuid::new_v4().to_string(),
+        text: text.clone(),
+        mode: a.steer.then_some(MessageMode::Steer),
+    });
+    let client_msg_id = message.as_ref().map(|m| m.client_msg_id.clone());
+    let thread = ctx
+        .api
+        .create_thread(&CreateThread {
+            id: Uuid::new_v4(),
+            title: a.title.clone(),
+            repo,
+            model: a.model.clone(),
+            message,
+        })
+        .await?;
+    Ok(Created(thread, client_msg_id))
+}
+
+/// Follows a thread until the turn one message started ends.
+struct RunWatch {
+    printer: Printer,
+    client_msg_id: String,
+    input_seq: Option<i64>,
+    turn: Option<Uuid>,
+    outcome: Option<u8>,
+}
+
+impl Handler for RunWatch {
+    fn record(&mut self, raw: &Value) {
+        self.printer.record(raw);
+    }
+
+    fn delta(&mut self, log: &ThreadLog, delta: &Delta, outcome: &DeltaOutcome) {
+        self.printer.delta(log, delta, outcome);
+    }
+
+    fn applied(&mut self, log: &ThreadLog, event: &Event) -> ControlFlow<()> {
+        let _ = self.printer.applied(log, event);
+        match event.parse() {
+            Ok(EventData::MessageUser(m)) if m.client_msg_id == self.client_msg_id => {
+                self.input_seq = Some(event.seq);
+            }
+            Ok(EventData::TurnStarted(t)) if self.input_seq.is_some_and(|s| t.input_seqs.contains(&s)) => {
+                self.turn = event.turn_id;
+            }
+            Ok(EventData::InputConsumed(c)) if Some(c.input_seq) == self.input_seq => {
+                match event.turn_id {
+                    Some(turn) => self.turn = Some(turn),
+                    // Handled without a turn: nothing more to wait for.
+                    None => {
+                        self.outcome = Some(0);
+                        return ControlFlow::Break(());
+                    }
+                }
+            }
+            Ok(EventData::InputCancelled(c)) if self.input_seq.is_some_and(|s| c.input_seqs.contains(&s)) => {
+                self.outcome = Some(EXIT_ABORTED);
+                return ControlFlow::Break(());
+            }
+            Ok(EventData::TurnCompleted(t)) if event.turn_id.is_some() && event.turn_id == self.turn => {
+                self.outcome = Some(match t.status {
+                    TurnStatus::Completed => 0,
+                    TurnStatus::Aborted => EXIT_ABORTED,
+                    _ => EXIT_FAILED,
+                });
+                return ControlFlow::Break(());
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+async fn run(ctx: &Ctx, a: &NewArgs) -> anyhow::Result<ExitCode> {
+    if a.message.is_none() {
+        bail!("run needs a message");
+    }
+    let Created(thread, client_msg_id) = create(ctx, a).await?;
+    if !ctx.json {
+        line(&format!("thread {}", thread.id));
+    }
+    let mut watch = RunWatch {
+        printer: Printer::new(ctx.json),
+        client_msg_id: client_msg_id.unwrap_or_default(),
+        input_seq: None,
+        turn: None,
+        outcome: None,
+    };
+    let mut conn = Connection::new(ctx.api.clone(), ctx.settings.device_id()?);
+    conn.follow(thread.id, Some(0));
+    conn.run(&mut watch).await?;
+    Ok(ExitCode::from(watch.outcome.unwrap_or(1)))
+}
+
+async fn settings_command(
+    ctx: &Ctx,
+    action: Option<String>,
+    key: Option<String>,
+    value: Option<String>,
+) -> anyhow::Result<ExitCode> {
+    match action.as_deref() {
+        None | Some("get") => {
+            let me = ctx.api.get_value("/v1/me", &[]).await?;
+            let settings = &me["settings"];
+            let shown = match &key {
+                Some(k) => setting_at(settings, k).with_context(|| format!("no setting {k}"))?,
+                None => settings.clone(),
+            };
+            ctx.print(&shown, |v| match v {
+                Value::Object(map) => map
+                    .iter()
+                    .map(|(k, v)| format!("{k} = {v}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                other => other.to_string(),
+            });
+        }
+        Some("set") => {
+            let (Some(key), Some(value)) = (key, value) else {
+                bail!("usage: nanode settings set <key> <value>");
+            };
+            // Numbers and booleans as such; anything else as a string.
+            let parsed: Value = serde_json::from_str(&value).unwrap_or(Value::String(value));
+            let patch = match key.split_once('.') {
+                Some((outer, inner)) => json!({ outer: { inner: parsed } }),
+                None => json!({ key: parsed }),
+            };
+            let settings = ctx.api.patch_settings(&patch).await?;
+            ctx.print(&settings, |_| "Saved.".to_owned());
+        }
+        Some(other) => bail!("unknown settings action {other:?}: use get or set"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn setting_at(settings: &Value, key: &str) -> Option<Value> {
+    key.split('.').try_fold(settings, |v, part| v.get(part)).cloned()
+}

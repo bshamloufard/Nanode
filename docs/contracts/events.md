@@ -119,10 +119,12 @@ because the run that asked ended (decision `cancelled`), and `turn_closed`
 when the control plane closed the turn the approval belonged to (decision
 `cancelled`).
 
-For `kind: push_default_branch`, `details` is `{repo, ref, new_sha}`:
-`repo` as `owner/name`, `ref` as `refs/heads/<branch>`, and the commit the
-push will set the branch to. The git proxy lets a push through only against
-an approved approval with the same three values (daemon-protocol.md, Git).
+For `kind: push_default_branch`, `details` is `{repo, ref, old_sha, new_sha}`:
+`repo` as `owner/name`, `ref` as `refs/heads/<branch>`, the commit the
+branch is at now (forty zeros when it does not exist) and the commit the
+push will set it to. The git proxy lets a push through only against an
+approved approval with the same four values, and only once
+(daemon-protocol.md, Git).
 
 A stored artifact is fetched through the client protocol, which returns a
 short-lived signed URL. The storage path is never in an event.
@@ -173,8 +175,9 @@ form the control plane forwards to clients; the daemon's `delta` has no
 The control plane coalesces deltas for the same item and kind and forwards
 them about every 50 ms. For each open item it holds the text streamed so far,
 for the snapshot a subscriber receives in `caught_up` (client-protocol.md).
-For `text` and `reasoning` it holds all of it. For `tool_output` it holds
-only the last 32 KiB, cut on a character boundary. A snapshot of an open item
+For `text` and `reasoning` it holds the last 256 KiB; for `tool_output` only
+the last 32 KiB; each cut on a character boundary (daemon-protocol.md,
+Quotas). `item.completed` carries the whole text. A snapshot of an open item
 is `{item_id, kind, text, text_offset}`, where `kind` is the delta kind and
 `text_offset` is the number of characters that came before `text` (0 unless
 the window cut the start off).
@@ -257,7 +260,11 @@ fail loudly instead of weakening it.
     in `seq` order; the daemon drops any it already holds in the harness's
     queue or has already consumed. After a restore the mark is the
     manifest's. An input is never lost and never cancelled except as
-    `input.cancelled` records. It reaches the harness exactly once, with one
+    `input.cancelled` records. The daemon saves an input's outcome with
+    its mark, in one write, and keeps it until the control plane has
+    acknowledged the outcome's event; a daemon process that starts and
+    finds outcomes saved but not acknowledged sends them again. The control
+    plane takes the first outcome for an input and drops a repeat. It reaches the harness exactly once, with one
     exception: if the daemon process dies after the harness took an input
     and before the daemon recorded it, the input is delivered a second time.
 

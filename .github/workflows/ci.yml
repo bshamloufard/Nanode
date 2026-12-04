@@ -51,6 +51,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # The pinned harness: the tests that drive the real Pi skip without it.
+      - name: Install the pinned harness
+        run: cd harness && npm ci --ignore-scripts --no-audit --no-fund
+      - name: Type-check the extension
+        run: scripts/check-extension.sh
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy

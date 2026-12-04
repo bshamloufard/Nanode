@@ -1,0 +1,954 @@
+//! Test support: a database per test, a JWKS server with a key made at run
+//! time, a scripted sandbox provider, an in-memory GitHub, and socket
+//! clients that speak the wire types.
+//!
+//! Tests need Postgres at `NANODE_TEST_DATABASE_URL` and skip (with a
+//! message) when it is not set.
+
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::Utc;
+use futures_util::{SinkExt, StreamExt};
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use nanode_control::config::Config;
+use nanode_control::seams::{
+    GitHubApi, GitHubError, InstallationToken, NewPullRequest, PullRequest, RepoName,
+};
+use nanode_control::store::Store;
+use nanode_control::{Core, Deps, ProviderHandle, Tunables};
+use nanode_proto::client::{ClientOp, ServerMsg};
+use nanode_proto::common::{ControlHolder, DesktopInfo};
+use nanode_proto::daemon::{
+    ControlToDaemon, DaemonEvent, DaemonToControl, HarnessInfo, HarnessStatus, Hello, StartKind, Status,
+    Welcome,
+};
+use nanode_sandbox::{
+    BootFile, Capabilities, ExecOutput, ExecSpec, ExposedPort, Isolation, PauseKind, ProviderError, Rates,
+    ResumeOutcome, SandboxInfo, SandboxProvider, SandboxRef, SandboxSpec, SandboxState, SizeClass,
+};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use tokio::net::TcpStream;
+use tokio::sync::Notify;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use url::Url;
+use uuid::Uuid;
+
+/// How long a test waits for something that should happen at once.
+pub const WAIT: Duration = Duration::from_secs(10);
+
+/// Skip the test when no database is configured.
+#[macro_export]
+macro_rules! need_db {
+    () => {
+        match common::TestDb::new().await {
+            Some(db) => db,
+            None => {
+                eprintln!("skipped: NANODE_TEST_DATABASE_URL is not set");
+                return;
+            }
+        }
+    };
+}
+
+// ---- Database ---------------------------------------------------------------
+
+/// A fresh database with the local auth schema and the migrations,
+/// dropped when the value is dropped.
+pub struct TestDb {
+    pub pool: PgPool,
+    admin_url: String,
+    name: String,
+}
+
+impl TestDb {
+    pub async fn new() -> Option<Self> {
+        let admin_url = std::env::var("NANODE_TEST_DATABASE_URL").ok()?;
+        let name = format!("nanode_t_{}", Uuid::new_v4().simple());
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&admin_url)
+            .await
+            .expect("connect to NANODE_TEST_DATABASE_URL");
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+            .execute(&admin)
+            .await
+            .expect("create test database");
+        admin.close().await;
+        let mut url = Url::parse(&admin_url).expect("database URL");
+        url.set_path(&format!("/{name}"));
+        let pool = PgPoolOptions::new()
+            .max_connections(20)
+            .connect(url.as_str())
+            .await
+            .expect("connect to test database");
+        let store = Store::new(pool.clone());
+        store.apply_local_auth().await.expect("local auth schema");
+        store.migrate().await.expect("migrations");
+        Some(Self {
+            pool,
+            admin_url,
+            name,
+        })
+    }
+}
+
+impl Drop for TestDb {
+    fn drop(&mut self) {
+        let (url, name) = (self.admin_url.clone(), self.name.clone());
+        let _ = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?;
+            rt.block_on(async {
+                let admin = PgPoolOptions::new().max_connections(1).connect(&url).await.ok()?;
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+                )))
+                .execute(&admin)
+                .await
+                .ok()?;
+                admin.close().await;
+                Some(())
+            })
+        })
+        .join();
+    }
+}
+
+// ---- Access tokens ----------------------------------------------------------
+
+/// A JWKS endpoint serving one ES256 key generated at run time.
+pub struct Jwks {
+    pub url: Url,
+    pub issuer: String,
+    kid: String,
+    key: EncodingKey,
+}
+
+impl Jwks {
+    pub async fn start() -> Self {
+        let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).expect("generate key");
+        let pkcs8 = pair.to_pkcs8v1().expect("export key");
+        let key = EncodingKey::from_ec_der(pkcs8.as_ref());
+        let public = pair.public_key().as_ref().to_vec();
+        assert_eq!(public.len(), 65, "uncompressed P-256 point");
+        let kid = format!("kid-{}", Uuid::new_v4().simple());
+        let body = json!({ "keys": [{
+            "kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": kid,
+            "x": URL_SAFE_NO_PAD.encode(&public[1..33]),
+            "y": URL_SAFE_NO_PAD.encode(&public[33..65]),
+        }]});
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = axum::Router::new().route(
+            "/auth/v1/.well-known/jwks.json",
+            axum::routing::get(move || {
+                let body = body.clone();
+                async move { axum::Json(body) }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Self {
+            url: format!("http://{addr}/auth/v1/.well-known/jwks.json")
+                .parse()
+                .expect("url"),
+            issuer: format!("http://{addr}/auth/v1"),
+            kid,
+            key,
+        }
+    }
+
+    /// An access token for `user`, valid for `ttl_secs`.
+    pub fn token_for(&self, user: Uuid, ttl_secs: i64) -> String {
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = Some(self.kid.clone());
+        let now = Utc::now().timestamp();
+        let claims = json!({
+            "sub": user.to_string(), "exp": now + ttl_secs, "iat": now,
+            "iss": self.issuer, "aud": "authenticated", "role": "authenticated",
+        });
+        jsonwebtoken::encode(&header, &claims, &self.key).expect("sign")
+    }
+
+    pub fn token(&self, user: Uuid) -> String {
+        self.token_for(user, 3600)
+    }
+}
+
+// ---- Sandbox provider -------------------------------------------------------
+
+/// What the stub provider has done and will do.
+#[derive(Default)]
+pub struct StubState {
+    /// `create` calls per key.
+    pub create_calls: HashMap<String, u32>,
+    /// Machines alive: id to labels.
+    pub live: BTreeMap<String, BTreeMap<String, String>>,
+    /// Machines destroyed.
+    pub destroyed: Vec<String>,
+    /// Boot files written, in order.
+    pub boots: Vec<BootFile>,
+    /// The next this many `create` calls fail with `Transient`.
+    pub transient: u32,
+    /// `create` fails with `Capacity` while set.
+    pub capacity: bool,
+    /// `create` fails with `Fatal` while set.
+    pub fatal: bool,
+    next_id: u32,
+}
+
+/// A provider that only records what is asked of it.
+pub struct StubProvider {
+    caps: Capabilities,
+    pub state: Mutex<StubState>,
+    booted: Notify,
+    /// `create` waits for this after counting the call: a test holds it to
+    /// keep creates in flight.
+    pub create_gate: tokio::sync::Mutex<()>,
+}
+
+impl StubProvider {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            caps: Capabilities {
+                pause: Some(PauseKind::Memory),
+                isolation: Isolation::Process,
+                live_view_kind: None,
+                blocks_metadata: false,
+                sizes: vec![SizeClass {
+                    name: "medium".to_owned(),
+                    vcpus: 1,
+                    memory_mib: 1024,
+                    disk_gib: 1,
+                }],
+                regions: Vec::new(),
+                pool: None,
+                rates: Rates::default(),
+                max_run: None,
+            },
+            state: Mutex::new(StubState::default()),
+            booted: Notify::new(),
+            create_gate: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    pub fn with<T>(&self, f: impl FnOnce(&mut StubState) -> T) -> T {
+        f(&mut self.state.lock().unwrap())
+    }
+
+    /// Wait until at least `n` boot files were written; return the `n`th.
+    pub async fn boot(&self, n: usize) -> BootFile {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let notified = self.booted.notified();
+                if let Some(b) = self.with(|s| s.boots.get(n - 1).cloned()) {
+                    return b;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("boot file written in time")
+    }
+
+    pub fn total_creates(&self) -> u32 {
+        self.with(|s| s.create_calls.values().sum())
+    }
+}
+
+#[async_trait]
+impl SandboxProvider for StubProvider {
+    fn capabilities(&self) -> &Capabilities {
+        &self.caps
+    }
+
+    async fn create(&self, spec: &SandboxSpec) -> Result<SandboxRef, ProviderError> {
+        self.with(|s| *s.create_calls.entry(spec.key.clone()).or_default() += 1);
+        let _held = self.create_gate.lock().await;
+        let mut s = self.state.lock().unwrap();
+        if s.transient > 0 {
+            s.transient -= 1;
+            return Err(ProviderError::Transient { retry_after: None });
+        }
+        if s.capacity {
+            return Err(ProviderError::Capacity);
+        }
+        if s.fatal {
+            return Err(ProviderError::fatal("scripted failure"));
+        }
+        let existing = s
+            .live
+            .iter()
+            .find(|(_, labels)| labels.get(nanode_sandbox::LABEL_KEY) == Some(&spec.key))
+            .map(|(id, _)| id.clone());
+        let id = match existing {
+            Some(id) => id,
+            None => {
+                s.next_id += 1;
+                let id = format!("m-{}", s.next_id);
+                s.live.insert(id.clone(), spec.labels.clone());
+                id
+            }
+        };
+        Ok(SandboxRef {
+            provider: "stub".to_owned(),
+            id,
+        })
+    }
+
+    async fn start_daemon(&self, _sandbox: &SandboxRef, boot: &BootFile) -> Result<(), ProviderError> {
+        self.with(|s| s.boots.push(boot.clone()));
+        self.booted.notify_waiters();
+        Ok(())
+    }
+
+    async fn get(&self, sandbox: &SandboxRef) -> Result<SandboxInfo, ProviderError> {
+        let s = self.state.lock().unwrap();
+        let labels = s.live.get(&sandbox.id).cloned().ok_or(ProviderError::NotFound)?;
+        Ok(SandboxInfo {
+            sandbox: sandbox.clone(),
+            state: SandboxState::Running,
+            labels,
+            created_at: None,
+        })
+    }
+
+    async fn pause(&self, _sandbox: &SandboxRef) -> Result<PauseKind, ProviderError> {
+        Err(ProviderError::Unsupported)
+    }
+
+    async fn resume(&self, _sandbox: &SandboxRef, _boot: &BootFile) -> Result<ResumeOutcome, ProviderError> {
+        Err(ProviderError::Unsupported)
+    }
+
+    async fn destroy(&self, sandbox: &SandboxRef) -> Result<(), ProviderError> {
+        let mut s = self.state.lock().unwrap();
+        if s.live.remove(&sandbox.id).is_some() {
+            s.destroyed.push(sandbox.id.clone());
+        }
+        Ok(())
+    }
+
+    async fn list(&self, labels: &BTreeMap<String, String>) -> Result<Vec<SandboxInfo>, ProviderError> {
+        let s = self.state.lock().unwrap();
+        Ok(s.live
+            .iter()
+            .filter(|(_, l)| labels.iter().all(|(k, v)| l.get(k) == Some(v)))
+            .map(|(id, l)| SandboxInfo {
+                sandbox: SandboxRef {
+                    provider: "stub".to_owned(),
+                    id: id.clone(),
+                },
+                state: SandboxState::Running,
+                labels: l.clone(),
+                created_at: None,
+            })
+            .collect())
+    }
+
+    async fn exec(&self, _sandbox: &SandboxRef, _spec: &ExecSpec) -> Result<ExecOutput, ProviderError> {
+        Err(ProviderError::Unsupported)
+    }
+
+    async fn expose_port(
+        &self,
+        _sandbox: &SandboxRef,
+        _port: u16,
+        _ttl: Duration,
+    ) -> Result<ExposedPort, ProviderError> {
+        Err(ProviderError::Unsupported)
+    }
+
+    async fn revoke_port(&self, _sandbox: &SandboxRef, _exposed: &ExposedPort) -> Result<(), ProviderError> {
+        Ok(())
+    }
+}
+
+// ---- GitHub -----------------------------------------------------------------
+
+/// The installation [`MemGitHub`] reports for a repository it was not told
+/// about.
+pub const DEFAULT_INSTALLATION: u64 = 1;
+
+/// GitHub in memory: the App is installed on every repository (under
+/// [`DEFAULT_INSTALLATION`] unless [`MemGitHub::install`] says otherwise),
+/// `main` is the default branch, and every `open_pull_request` opens one.
+/// Whether an installation is linked to a user is the database's business:
+/// a repository here is "installed but not linked" until a test links it.
+#[derive(Default)]
+pub struct MemGitHub {
+    pub opened: Mutex<Vec<(RepoName, NewPullRequest)>>,
+    /// Installation per lower-case `owner/name`; `None` for "not installed".
+    pub installs: Mutex<HashMap<String, Option<u64>>>,
+    calls: AtomicU64,
+}
+
+impl MemGitHub {
+    pub fn open_calls(&self) -> u64 {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    /// Report `installation` (or none) for `owner/name`.
+    pub fn install(&self, full_name: &str, installation: Option<u64>) {
+        self.installs
+            .lock()
+            .unwrap()
+            .insert(full_name.to_ascii_lowercase(), installation);
+    }
+}
+
+#[async_trait]
+impl GitHubApi for MemGitHub {
+    async fn installation(&self, repo: &RepoName) -> Result<Option<u64>, GitHubError> {
+        Ok(self
+            .installs
+            .lock()
+            .unwrap()
+            .get(&repo.full_name().to_ascii_lowercase())
+            .copied()
+            .unwrap_or(Some(DEFAULT_INSTALLATION)))
+    }
+
+    async fn default_branch(&self, _repo: &RepoName) -> Result<String, GitHubError> {
+        Ok("main".to_owned())
+    }
+
+    async fn git_token(&self, _repo: &RepoName) -> Result<InstallationToken, GitHubError> {
+        Err(GitHubError::NotConfigured)
+    }
+
+    async fn open_pull_request(
+        &self,
+        repo: &RepoName,
+        pr: &NewPullRequest,
+    ) -> Result<PullRequest, GitHubError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut opened = self.opened.lock().unwrap();
+        opened.push((repo.clone(), pr.clone()));
+        let number = opened.len() as u64;
+        Ok(PullRequest {
+            number,
+            url: format!("https://github.example/{}/pull/{number}", repo.full_name()),
+        })
+    }
+}
+
+// ---- The service ------------------------------------------------------------
+
+/// The whole service on a loopback port, with the stand-ins above.
+pub struct TestApp {
+    pub db: TestDb,
+    pub jwks: Jwks,
+    pub addr: SocketAddr,
+    pub core: Core,
+    pub provider: Arc<StubProvider>,
+    pub github: Arc<MemGitHub>,
+    pub http: reqwest::Client,
+}
+
+/// Timings short enough for tests. The tick never runs on its own; tests
+/// call `core.tick()`.
+pub fn fast_tunables() -> Tunables {
+    Tunables {
+        provider_backoff: Duration::from_millis(10),
+        hello_timeout: Duration::from_secs(5),
+        usage_wait: Duration::from_millis(500),
+        create_auth_users: true,
+        ..Tunables::default()
+    }
+}
+
+impl TestApp {
+    pub async fn start(db: TestDb) -> Self {
+        Self::start_with(db, |_| {}).await
+    }
+
+    pub async fn start_with(db: TestDb, tune: impl FnOnce(&mut Tunables)) -> Self {
+        let jwks = Jwks::start().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut config = Config::for_tests();
+        config.public_base_url = format!("http://{addr}").parse().expect("url");
+        config.auth.issuer = jwks.issuer.clone();
+        config.auth.jwks_url = jwks.url.clone();
+        config.tick_interval = Duration::from_secs(3600);
+        let provider = StubProvider::new();
+        let github = Arc::new(MemGitHub::default());
+        let mut tunables = fast_tunables();
+        tune(&mut tunables);
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("client");
+        let service = nanode_control::build(
+            config,
+            Deps {
+                pool: Some(db.pool.clone()),
+                provider: Some(ProviderHandle {
+                    name: "stub".to_owned(),
+                    provider: provider.clone(),
+                }),
+                github: Some(github.clone()),
+                http: Some(http.clone()),
+                tunables: Some(tunables),
+                ..Deps::default()
+            },
+        )
+        .await
+        .expect("build");
+        let core = service.core.clone();
+        tokio::spawn(async move {
+            let _ = service.serve(listener).await;
+        });
+        Self {
+            db,
+            jwks,
+            addr,
+            core,
+            provider,
+            github,
+            http,
+        }
+    }
+
+    /// Stop this control plane and start another on the same database, as a
+    /// restart does. Session tokens stay valid (the signing keys are the
+    /// test configuration's); access tokens must be made again.
+    pub async fn restart(self) -> Self {
+        let TestApp { db, core, .. } = self;
+        core.shutdown.cancel();
+        Self::start(db).await
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+
+    pub fn ws_url(&self, path: &str) -> String {
+        format!("ws://{}{path}", self.addr)
+    }
+
+    /// A new user and an access token for them.
+    pub fn user(&self) -> (Uuid, String) {
+        let user = Uuid::new_v4();
+        (user, self.jwks.token(user))
+    }
+
+    pub async fn post(&self, token: &str, path: &str, body: Value) -> (u16, Value) {
+        let r = self
+            .http
+            .post(self.url(path))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .expect("request");
+        let status = r.status().as_u16();
+        (status, r.json().await.unwrap_or(Value::Null))
+    }
+
+    pub async fn get(&self, token: &str, path: &str) -> (u16, Value) {
+        let r = self
+            .http
+            .get(self.url(path))
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("request");
+        let status = r.status().as_u16();
+        (status, r.json().await.unwrap_or(Value::Null))
+    }
+
+    /// Create a thread (no message), returning its id.
+    pub async fn thread(&self, token: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        let (status, body) = self.post(token, "/v1/threads", json!({ "id": id })).await;
+        assert_eq!(status, 201, "{body}");
+        id
+    }
+
+    /// The user an access token names.
+    pub async fn user_of(&self, token: &str) -> Uuid {
+        self.core
+            .verifier
+            .verify(token)
+            .await
+            .expect("valid token")
+            .user_id
+    }
+
+    /// Link `installation` to the token's user, as the linking flow will.
+    pub async fn link(&self, token: &str, installation: u64) {
+        let user = self.user_of(token).await;
+        self.core.ensure_user(user).await.unwrap();
+        self.core
+            .store
+            .link_github_installation(installation, user, "acme")
+            .await
+            .unwrap();
+    }
+
+    /// Create a thread with the repository `acme/web`, whose installation
+    /// is linked to the token's user, returning its id.
+    pub async fn thread_with_repo(&self, token: &str) -> Uuid {
+        self.link(token, DEFAULT_INSTALLATION).await;
+        let id = Uuid::new_v4();
+        let (status, body) = self
+            .post(
+                token,
+                "/v1/threads",
+                json!({ "id": id, "repo": { "provider": "github", "owner": "acme", "name": "web" } }),
+            )
+            .await;
+        assert_eq!(status, 201, "{body}");
+        id
+    }
+
+    /// Send a message over HTTP, returning its seq.
+    pub async fn message(&self, token: &str, thread: Uuid, client_msg_id: &str, text: &str) -> i64 {
+        let (status, body) = self
+            .post(
+                token,
+                &format!("/v1/threads/{thread}/messages"),
+                json!({ "client_msg_id": client_msg_id, "text": text }),
+            )
+            .await;
+        assert_eq!(status, 202, "{body}");
+        body["seq"].as_i64().expect("seq")
+    }
+
+    /// The thread's state as stored.
+    pub async fn state(&self, thread: Uuid) -> String {
+        self.core.store.thread(thread).await.unwrap().unwrap().state
+    }
+
+    /// Wait until the thread is in `state`.
+    pub async fn wait_state(&self, thread: Uuid, state: &str) {
+        let ok = tokio::time::timeout(WAIT, async {
+            loop {
+                if self.state(thread).await == state {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            ok.is_ok(),
+            "thread never reached {state}; it is {}",
+            self.state(thread).await
+        );
+    }
+
+    /// Every event type of the thread, in seq order.
+    pub async fn event_types(&self, thread: Uuid) -> Vec<(i64, String)> {
+        sqlx::query_as("SELECT seq, type FROM events WHERE thread_id = $1 ORDER BY seq")
+            .bind(thread)
+            .fetch_all(&self.db.pool)
+            .await
+            .unwrap()
+    }
+
+    /// Wake the thread with a message and connect its daemon with the
+    /// boot token; the thread is then `active`.
+    pub async fn running_daemon(&self, token: &str, thread: Uuid) -> (DaemonConn, Welcome) {
+        let boots = self.provider.with(|s| s.boots.len());
+        self.message(token, thread, &format!("m-{}", Uuid::new_v4().simple()), "hello")
+            .await;
+        let boot = self.provider.boot(boots + 1).await;
+        let mut d = DaemonConn::connect(self, Some(&boot.boot_token))
+            .await
+            .expect("daemon accepted");
+        let welcome = d.hello(hello(Uuid::new_v4(), 0, 1, None)).await;
+        d.send(&DaemonToControl::Status(status(None, 0))).await;
+        self.wait_state(thread, "active").await;
+        (d, welcome)
+    }
+}
+
+// ---- Sockets ----------------------------------------------------------------
+
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+async fn ws_connect(url: &str, token: Option<&str>) -> Ws {
+    let mut req = url.into_client_request().expect("request");
+    if let Some(token) = token {
+        req.headers_mut().insert(
+            "authorization",
+            format!("Bearer {token}").parse().expect("header"),
+        );
+    }
+    let (ws, _) = tokio_tungstenite::connect_async(req).await.expect("upgrade");
+    ws
+}
+
+/// What a socket read gave.
+#[derive(Debug)]
+pub enum Read<T> {
+    Msg(T),
+    Closed(u16),
+}
+
+async fn read_text(ws: &mut Ws) -> Read<String> {
+    loop {
+        let frame = tokio::time::timeout(WAIT, ws.next())
+            .await
+            .expect("frame in time");
+        match frame {
+            Some(Ok(Message::Text(t))) => return Read::Msg(t.to_string()),
+            Some(Ok(Message::Close(frame))) => {
+                return Read::Closed(frame.map_or(1005, |f| u16::from(f.code)));
+            }
+            Some(Ok(_)) => {}
+            Some(Err(_)) | None => return Read::Closed(1006),
+        }
+    }
+}
+
+/// A daemon's connection.
+pub struct DaemonConn {
+    ws: Ws,
+}
+
+pub fn hello(boot_id: Uuid, last_input_seq: i64, next_event_n: i64, turn_id: Option<Uuid>) -> Hello {
+    Hello {
+        protocol: 1,
+        daemon_version: "0.1.0".to_owned(),
+        boot_id,
+        harness: HarnessInfo {
+            name: "pi".to_owned(),
+            version: "0".to_owned(),
+        },
+        start: StartKind::Fresh,
+        last_input_seq,
+        next_event_n,
+        turn_id,
+        open_approvals: Vec::new(),
+        capabilities: Vec::new(),
+    }
+}
+
+pub fn status(turn_id: Option<Uuid>, last_input_seq: i64) -> Status {
+    Status {
+        turn_id,
+        last_input_seq,
+        last_activity_at: Utc::now(),
+        terminals: Vec::new(),
+        desktop: DesktopInfo {
+            running: false,
+            control: ControlHolder::Agent,
+        },
+        dirty: false,
+        harness: HarnessStatus::Running,
+    }
+}
+
+/// A daemon event with raw data.
+pub fn ev(n: i64, event_type: &str, turn_id: Option<Uuid>, data: Value) -> DaemonToControl {
+    DaemonToControl::Event(DaemonEvent {
+        n,
+        ts: Utc::now(),
+        event_type: event_type.to_owned(),
+        turn_id,
+        data,
+    })
+}
+
+pub fn turn_started(n: i64, turn: Uuid, input_seqs: &[i64]) -> DaemonToControl {
+    ev(
+        n,
+        "turn.started",
+        Some(turn),
+        json!({ "trigger": "user", "input_seqs": input_seqs }),
+    )
+}
+
+pub fn turn_completed(n: i64, turn: Uuid) -> DaemonToControl {
+    ev(
+        n,
+        "turn.completed",
+        Some(turn),
+        json!({ "status": "completed", "duration_ms": 5 }),
+    )
+}
+
+pub fn item(n: i64, event_type: &str, turn: Uuid, id: &str, text: &str) -> DaemonToControl {
+    ev(
+        n,
+        event_type,
+        Some(turn),
+        json!({ "item": { "id": id, "title": "Message", "kind": "agent_message", "text": text } }),
+    )
+}
+
+impl DaemonConn {
+    /// Open `/v1/daemon/ws`. `Err` is the close code when the server
+    /// refuses before `hello`.
+    pub async fn connect(app: &TestApp, token: Option<&str>) -> Result<Self, u16> {
+        let mut ws = ws_connect(&app.ws_url("/v1/daemon/ws"), token).await;
+        // A refusal closes at once; an accepted connection waits for hello.
+        match tokio::time::timeout(Duration::from_millis(300), ws.next()).await {
+            Err(_) => Ok(Self { ws }),
+            Ok(Some(Ok(Message::Close(frame)))) => Err(frame.map_or(1005, |f| u16::from(f.code))),
+            Ok(other) => panic!("unexpected frame before hello: {other:?}"),
+        }
+    }
+
+    pub async fn send(&mut self, msg: &DaemonToControl) {
+        let text = serde_json::to_string(msg).expect("encode");
+        self.ws.send(Message::text(text)).await.expect("send");
+    }
+
+    pub async fn send_raw(&mut self, text: &str) {
+        self.ws.send(Message::text(text.to_owned())).await.expect("send");
+    }
+
+    pub async fn read(&mut self) -> Read<ControlToDaemon> {
+        match read_text(&mut self.ws).await {
+            Read::Msg(t) => Read::Msg(serde_json::from_str(&t).expect("control message")),
+            Read::Closed(c) => Read::Closed(c),
+        }
+    }
+
+    pub async fn recv(&mut self) -> ControlToDaemon {
+        match self.read().await {
+            Read::Msg(m) => m,
+            Read::Closed(c) => panic!("daemon socket closed with {c}"),
+        }
+    }
+
+    /// Wait for the close; messages before it are skipped.
+    pub async fn closed(&mut self) -> u16 {
+        loop {
+            if let Read::Closed(c) = self.read().await {
+                return c;
+            }
+        }
+    }
+
+    pub async fn hello(&mut self, h: Hello) -> Welcome {
+        self.send(&DaemonToControl::Hello(h)).await;
+        match self.recv().await {
+            ControlToDaemon::Welcome(w) => w,
+            other => panic!("expected welcome, got {other:?}"),
+        }
+    }
+
+    /// Read until a message `pick` accepts.
+    pub async fn until<T>(&mut self, mut pick: impl FnMut(&ControlToDaemon) -> Option<T>) -> T {
+        loop {
+            let msg = self.recv().await;
+            if let Some(t) = pick(&msg) {
+                return t;
+            }
+        }
+    }
+
+    /// Send an event and return its ack's seq.
+    pub async fn event(&mut self, msg: DaemonToControl) -> Option<i64> {
+        let n = match &msg {
+            DaemonToControl::Event(e) => e.n,
+            _ => panic!("not an event"),
+        };
+        self.send(&msg).await;
+        self.until(|m| match m {
+            ControlToDaemon::EventAck(a) if a.n == n => Some(a.seq),
+            _ => None,
+        })
+        .await
+    }
+}
+
+/// A client's socket.
+pub struct ClientConn {
+    ws: Ws,
+}
+
+impl ClientConn {
+    pub async fn connect(app: &TestApp, token: Option<&str>, device: Option<Uuid>) -> Self {
+        let path = match device {
+            Some(d) => format!("/v1/ws?device_id={d}"),
+            None => "/v1/ws".to_owned(),
+        };
+        Self {
+            ws: ws_connect(&app.ws_url(&path), token).await,
+        }
+    }
+
+    /// Connect and read `ready`.
+    pub async fn open(app: &TestApp, token: &str) -> Self {
+        let mut c = Self::connect(app, Some(token), Some(Uuid::new_v4())).await;
+        match c.recv().await {
+            ServerMsg::Ready(_) => c,
+            other => panic!("expected ready, got {other:?}"),
+        }
+    }
+
+    pub async fn send(&mut self, op: &ClientOp) {
+        let text = serde_json::to_string(op).expect("encode");
+        self.ws.send(Message::text(text)).await.expect("send");
+    }
+
+    pub async fn send_json(&mut self, v: Value) {
+        self.ws.send(Message::text(v.to_string())).await.expect("send");
+    }
+
+    pub async fn read(&mut self) -> Read<ServerMsg> {
+        match read_text(&mut self.ws).await {
+            Read::Msg(t) => Read::Msg(serde_json::from_str(&t).expect("server message")),
+            Read::Closed(c) => Read::Closed(c),
+        }
+    }
+
+    pub async fn recv(&mut self) -> ServerMsg {
+        match self.read().await {
+            Read::Msg(m) => m,
+            Read::Closed(c) => panic!("client socket closed with {c}"),
+        }
+    }
+
+    /// Next message other than `thread.patch`.
+    pub async fn recv_skip_patches(&mut self) -> ServerMsg {
+        loop {
+            match self.recv().await {
+                ServerMsg::ThreadPatch(_) => {}
+                m => return m,
+            }
+        }
+    }
+
+    pub async fn closed(&mut self) -> u16 {
+        loop {
+            if let Read::Closed(c) = self.read().await {
+                return c;
+            }
+        }
+    }
+
+    pub async fn until<T>(&mut self, mut pick: impl FnMut(&ServerMsg) -> Option<T>) -> T {
+        loop {
+            let msg = self.recv().await;
+            if let Some(t) = pick(&msg) {
+                return t;
+            }
+        }
+    }
+}

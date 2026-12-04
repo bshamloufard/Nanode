@@ -17,9 +17,9 @@ The daemon lays out its own directories and starts Pi as a child process:
 $NANODE_HOME/                      default /var/lib/nanode (local provider: a temp directory)
   pi-agent/                        PI_CODING_AGENT_DIR: models.json, settings.json, skills/, APPEND_SYSTEM.md
   pi-sessions/                     --session-dir: the session JSONL, part of the capsule
-  state.json                       daemon state: last_input_seq, consumed_input_seqs, session id, capsule bookkeeping
+  state.json                       daemon state: last_input_seq, consumed_input_seqs, the input outcomes not yet acknowledged, session id, capsule bookkeeping
   notes.md                         the agent's notes file, part of the capsule
-  run/                             sockets and token files, never in the capsule
+  run/                             sockets, token files and harness.pid (the harness's process group, so a new daemon can end one a killed daemon left), never in the capsule
 $NANODE_WORKSPACE/                 default /workspace; one directory per repository
 ```
 
@@ -50,7 +50,15 @@ PI_CODING_AGENT_DIR=$NANODE_HOME/pi-agent PI_OFFLINE=1 \
   of the daemon's is.
 - The daemon runs as root (daemon-protocol.md, Boot file). It starts Pi as
   the unprivileged agent user, so Pi and every tool the agent runs are that
-  user and cannot read the root-only boot file or session-token file.
+  user and cannot read the root-only boot file or session-token file. The
+  child keeps no privilege, no extra group and no inherited descriptor, and
+  cannot gain any (`setpriv` by its fixed path, with no-new-privileges).
+  Root never writes through a path the agent can change: files inside
+  agent-owned directories are written by a short-lived child running as
+  the agent user, and a directory is handed over once, empty. A root
+  daemon with no agent user named does not run the agent as root; it
+  reports `harness_unavailable`. `NANODE_ALLOW_ROOT_AGENT=1`, which only
+  the local development provider sets, allows it.
 
 When a session is restored into a directory that differs from the one in the
 session header, the daemon rewrites the header's `cwd` before starting Pi.
@@ -208,7 +216,12 @@ Three crashes inside five minutes stop the restarts. The daemon posts a
 
 Nanode's one extension (`extensions/`, TypeScript) is a thin layer over a
 Unix socket the daemon serves at `$NANODE_HOME/run/daemon.sock`. Logic lives
-in the daemon, in Rust; the extension declares tools and forwards.
+in the daemon, in Rust; the extension declares tools and forwards. The
+socket speaks JSON lines, one request and one answer per connection, with
+four methods in phase 1: `git.credential`, `pr.open`, `approval.request`
+and `bash.check` (the question the `tool_call` hook below asks: would this
+command push to the default branch without an approval). The daemon writes
+the socket's path to `pi-agent/nanode.json`, where the extension reads it.
 
 | Tool | Phase | Does |
 |---|---|---|
@@ -219,6 +232,11 @@ in the daemon, in Rust; the extension declares tools and forwards.
 | `browser_*` | 5 | Chrome DevTools Protocol against a visible Chromium, acting on elements by reference |
 | `screen_*` | 5 | Screenshot, mouse and keyboard: the pixel fallback |
 | `record_screen` | 5 | Records the display to H.264 MP4 and publishes it as a video artifact |
+
+If a run is aborted while a dialog of the extension is open (an approval
+being waited for), Pi does not cancel the dialog itself and the run stays
+blocked: the daemon answers every open dialog as cancelled and sends
+`approval.cancel` before it tells Pi to abort (seen on Pi 1.7.0).
 
 A `tool_call` hook in the extension recognises a `bash` command that pushes
 to the repository's default branch and, when the thread has no approved

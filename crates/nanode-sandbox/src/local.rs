@@ -97,6 +97,12 @@ pub struct LocalConfig {
     /// to the daemon and to `exec` (for example `RUST_LOG`). Everything else
     /// is scrubbed except `PATH`, `HOME` and, for the daemon, `NANODE_HOME`.
     pub pass_env: Vec<String>,
+    /// Variables given to the daemon and to nothing else, by value (for
+    /// example `NANODE_PI_BIN`). They are the daemon's settings, read
+    /// before it scrubs its own environment. `NANODE_HOME` and
+    /// `NANODE_WORKSPACE` are always set by the provider and cannot be
+    /// overridden here.
+    pub daemon_env: Vec<(String, String)>,
     /// Fault mode: `pause` kills and removes the machine, so `get` and
     /// `resume` report `NotFound` (the warm-is-lost path).
     pub lose_paused: bool,
@@ -109,6 +115,7 @@ impl LocalConfig {
             root: root.into(),
             daemon_bin: daemon_bin.into(),
             pass_env: Vec::new(),
+            daemon_env: Vec::new(),
             lose_paused: false,
         }
     }
@@ -228,7 +235,14 @@ impl LocalProvider {
             .current_dir(machine.workspace())
             .env_clear()
             .envs(self.base_env(machine))
+            .envs(
+                self.config
+                    .daemon_env
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str())),
+            )
             .env("NANODE_HOME", machine.nanode_home())
+            .env("NANODE_WORKSPACE", machine.workspace())
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(log_err))

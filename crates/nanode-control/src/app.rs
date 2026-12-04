@@ -1,0 +1,335 @@
+//! Assembling the service: [`build`] and [`Service`].
+//!
+//! A caller that needs the address before the service exists (the e2e
+//! harness, which hands it to sandboxes) binds first, puts the address in
+//! `Config::public_base_url`, then builds and serves on that listener:
+//!
+//! ```no_run
+//! # async fn f() -> anyhow::Result<()> {
+//! let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+//! let mut config = nanode_control::config::Config::for_tests();
+//! config.public_base_url = format!("http://{}", listener.local_addr()?).parse()?;
+//! let service = nanode_control::build(config, nanode_control::Deps::default()).await?;
+//! service.serve(listener).await?;
+//! # Ok(()) }
+//! ```
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context as _;
+use axum::Router;
+use axum::extract::State;
+use axum::response::{IntoResponse as _, Response};
+use axum::routing::get;
+use nanode_proto::ErrorCode;
+use nanode_sandbox::SandboxProvider;
+use sqlx::PgPool;
+
+use crate::auth::Verifier;
+use crate::backend::StoreBackend;
+use crate::config::{Config, SandboxProviderConfig};
+use crate::core::{Core, CoreParts, ProviderHandle, Tunables};
+use crate::error::ApiError;
+use crate::git_proxy::GitProxyState;
+use crate::github::GitHubClient;
+use crate::model_proxy::ModelProxyState;
+use crate::pricing::PriceTable;
+use crate::seams::{GitHubApi, InFlight, ProxyBackend};
+use crate::store::Store;
+
+/// How long an HTTP API request may take. Not applied to the sockets or to
+/// the model proxy, whose streams run for minutes.
+pub const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Answer 503 `unavailable`, in the error shape, when a request takes
+/// longer than `limit`.
+async fn request_timeout(
+    State(limit): State<Duration>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match tokio::time::timeout(limit, next.run(req)).await {
+        Ok(response) => response,
+        Err(_) => {
+            ApiError::new(ErrorCode::Unavailable, "The request took too long; retry later.").into_response()
+        }
+    }
+}
+
+/// What [`build`] takes besides the configuration. Every field has a
+/// default that builds the production service from `Config`.
+#[derive(Default)]
+pub struct Deps {
+    /// A pool to use instead of connecting to `Config::database_url`.
+    pub pool: Option<PgPool>,
+    /// Apply the migrations at start (the binary does).
+    pub migrate: bool,
+    /// Before migrating, create the parts of Supabase the migrations
+    /// expect (`supabase/local/auth.sql`). Only for a plain Postgres.
+    pub local_auth_schema: bool,
+    /// A sandbox provider to use instead of the configured one.
+    pub provider: Option<ProviderHandle>,
+    /// A GitHub client to use instead of [`GitHubClient`].
+    pub github: Option<Arc<dyn GitHubApi>>,
+    /// The HTTP client for outbound calls. Must not follow redirects.
+    pub http: Option<reqwest::Client>,
+    /// Timings and limits; `None` is [`Tunables::default`].
+    pub tunables: Option<Tunables>,
+}
+
+/// The built service.
+pub struct Service {
+    /// Every route, ready to serve.
+    pub router: Router,
+    /// The shared state, for tests and the harness.
+    pub core: Core,
+    background: tokio::task::JoinHandle<()>,
+}
+
+impl std::fmt::Debug for Service {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Service").finish_non_exhaustive()
+    }
+}
+
+/// An HTTP client that never follows redirects and names itself in
+/// `User-Agent` (GitHub refuses REST calls without one, with 403).
+pub fn http_client() -> anyhow::Result<reqwest::Client> {
+    crate::model_proxy::upstream_http_client().context("building the HTTP client")
+}
+
+/// The local provider's settings. The local provider runs daemons as the
+/// developer's own user, with no agent user to drop to, so it sets the
+/// daemon's explicit development switch for running the agent as the
+/// daemon's user (`NANODE_ALLOW_ROOT_AGENT=1`). No other provider sets it.
+fn local_config(local: &crate::config::LocalSandboxConfig) -> nanode_sandbox::local::LocalConfig {
+    let mut cfg = nanode_sandbox::local::LocalConfig::new(&local.root, &local.daemon_bin);
+    cfg.pass_env = vec!["RUST_LOG".to_owned()];
+    if let Some(pi) = &local.pi_bin {
+        cfg.daemon_env
+            .push(("NANODE_PI_BIN".to_owned(), pi.display().to_string()));
+    }
+    if let Some(dir) = &local.extension_dir {
+        cfg.daemon_env
+            .push(("NANODE_EXTENSION_DIR".to_owned(), dir.display().to_string()));
+    }
+    cfg.daemon_env
+        .push(("NANODE_ALLOW_ROOT_AGENT".to_owned(), "1".to_owned()));
+    cfg
+}
+
+/// The provider `Config::sandbox` names.
+pub fn configured_provider(config: &Config) -> anyhow::Result<ProviderHandle> {
+    match &config.sandbox {
+        SandboxProviderConfig::Local(local) => {
+            let cfg = local_config(local);
+            let provider: Arc<dyn SandboxProvider> = Arc::new(nanode_sandbox::local::LocalProvider::new(cfg));
+            Ok(ProviderHandle {
+                name: "local".to_owned(),
+                provider,
+            })
+        }
+        SandboxProviderConfig::Daytona => {
+            let provider =
+                nanode_sandbox::daytona::from_env().map_err(|e| anyhow::anyhow!("daytona provider: {e}"))?;
+            Ok(ProviderHandle {
+                name: "daytona".to_owned(),
+                provider: Arc::new(provider),
+            })
+        }
+    }
+}
+
+/// Build the service: database, providers, the core, every route, and the
+/// background tick. Nothing listens until [`Service::serve`].
+pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
+    let config = Arc::new(config);
+    let http = match deps.http {
+        Some(http) => http,
+        None => http_client()?,
+    };
+    let pool = match deps.pool {
+        Some(pool) => pool,
+        None => crate::store::connect(&config)
+            .await
+            .context("connecting to Postgres")?,
+    };
+    let store = Store::new(pool);
+    if deps.local_auth_schema {
+        store
+            .apply_local_auth()
+            .await
+            .context("creating the local auth schema")?;
+    }
+    if deps.migrate {
+        store.migrate().await.context("applying migrations")?;
+    }
+    let provider = match deps.provider {
+        Some(p) => p,
+        None => configured_provider(&config)?,
+    };
+    let github: Arc<dyn GitHubApi> = match deps.github {
+        Some(g) => g,
+        None => Arc::new(
+            GitHubClient::new(&config, http.clone()).map_err(|e| anyhow::anyhow!("GitHub client: {e}"))?,
+        ),
+    };
+    let signer = config
+        .token_signer()
+        .map_err(|e| anyhow::anyhow!("token signing keys: {e}"))?;
+    let in_flight = InFlight::new();
+    let core = Core::new(CoreParts {
+        config: config.clone(),
+        tunables: deps.tunables.unwrap_or_default(),
+        store,
+        signer: signer.clone(),
+        verifier: Verifier::new(config.auth.clone(), http.clone()),
+        provider,
+        github: github.clone(),
+        in_flight: in_flight.clone(),
+    });
+    let backend: Arc<dyn ProxyBackend> = Arc::new(StoreBackend::new(core.clone()));
+    let prices = PriceTable::load(config.anthropic.pricing_table_path.as_deref())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let api = crate::api::router().layer(axum::middleware::from_fn_with_state(
+        API_REQUEST_TIMEOUT,
+        request_timeout,
+    ));
+    let sockets = Router::new()
+        .route("/v1/ws", get(crate::client_ws::upgrade))
+        .route("/v1/daemon/ws", get(crate::daemon_ws::upgrade));
+    let router = api
+        .merge(sockets)
+        .with_state(core.clone())
+        .merge(crate::model_proxy::router(ModelProxyState {
+            config: config.clone(),
+            signer: signer.clone(),
+            backend: backend.clone(),
+            in_flight,
+            prices: Arc::new(prices),
+            http: http.clone(),
+        }))
+        .merge(crate::git_proxy::router(GitProxyState {
+            config: config.clone(),
+            signer,
+            backend,
+            github,
+            http,
+        }))
+        .fallback(crate::api::not_found)
+        .method_not_allowed_fallback(crate::api::not_found);
+    let background = core.spawn_background();
+    Ok(Service {
+        router,
+        core,
+        background,
+    })
+}
+
+impl Service {
+    /// Serve on `listener` until [`Service::shutdown`] (or the core's
+    /// shutdown token) is triggered.
+    pub async fn serve(self, listener: tokio::net::TcpListener) -> std::io::Result<()> {
+        let token = self.core.shutdown.clone();
+        axum::serve(listener, self.router)
+            .with_graceful_shutdown(async move { token.cancelled().await })
+            .await
+    }
+
+    /// Stop: background work ends, client sockets close with 1012, daemon
+    /// sockets close, and [`Service::serve`] returns once requests in
+    /// progress finish. Waits up to two seconds for the sockets to go.
+    pub async fn shutdown(&self) {
+        shutdown(&self.core).await;
+        self.background.abort();
+    }
+}
+
+/// See [`Service::shutdown`]; usable with only the [`Core`] at hand.
+pub async fn shutdown(core: &Core) {
+    core.shutdown.cancel();
+    for sink in core.hub.all_sockets() {
+        sink.close(nanode_proto::client::close::SERVER_RESTART);
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline
+        && (!core.hub.all_sockets().is_empty() || !core.hub.connected_threads().is_empty())
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderMap;
+
+    #[test]
+    fn only_the_local_provider_lets_the_agent_run_as_the_daemons_user() {
+        let local = crate::config::LocalSandboxConfig {
+            root: "/tmp/sandboxes".into(),
+            daemon_bin: "/usr/local/bin/nanoded".into(),
+            pi_bin: None,
+            extension_dir: None,
+        };
+        let cfg = local_config(&local);
+        assert!(
+            cfg.daemon_env
+                .contains(&("NANODE_ALLOW_ROOT_AGENT".to_owned(), "1".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_that_takes_too_long_gets_the_error_shape() {
+        let router = Router::new()
+            .route(
+                "/slow",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    "late"
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Duration::from_millis(50),
+                request_timeout,
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let r = reqwest::get(format!("http://{addr}/slow")).await.unwrap();
+        assert_eq!(r.status(), 503);
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "unavailable");
+    }
+
+    #[tokio::test]
+    async fn the_default_client_sends_a_user_agent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(|headers: HeaderMap| async move {
+                headers
+                    .get("user-agent")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned()
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = super::http_client().unwrap();
+        let ua = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!ua.is_empty(), "no User-Agent sent");
+    }
+}
