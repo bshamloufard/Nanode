@@ -17,6 +17,7 @@ use nanode_proto::text::{
     STREAM_WINDOW_BYTES, TOOL_OUTPUT_HEAD_BYTES, TOOL_OUTPUT_TAIL_BYTES, char_len, cut_to_bytes, tail_bytes,
 };
 use serde_json::Value;
+use uuid::Uuid;
 
 use crate::redact::Redactor;
 
@@ -128,9 +129,22 @@ pub struct Items {
     tools: BTreeMap<String, OpenTool>,
     /// Counter for item ids when Pi gives no usable `responseId`.
     fallback: u64,
+    /// What those ids carry of the turn, so that they do not repeat in a
+    /// later turn of the thread: a client keys an item by its id alone.
+    turn_tag: String,
 }
 
 impl Items {
+    /// The items of the turn `turn`.
+    pub fn for_turn(turn: Uuid) -> Self {
+        // The end of a version 7 id is its random part.
+        let hex = turn.simple().to_string();
+        Self {
+            turn_tag: hex[hex.len() - 12..].to_owned(),
+            ..Self::default()
+        }
+    }
+
     /// `message_start` of an assistant message.
     pub fn message_start(&mut self, message: &Value) {
         self.response_id = message
@@ -373,7 +387,11 @@ impl Items {
             Some(rid) => self.item_id(&format!("{rid}:{index}")),
             None => {
                 self.fallback += 1;
-                format!("it_{}_{index}", self.fallback)
+                if self.turn_tag.is_empty() {
+                    format!("it_{}_{index}", self.fallback)
+                } else {
+                    format!("it_{}_{}_{index}", self.turn_tag, self.fallback)
+                }
             }
         }
     }
@@ -616,6 +634,32 @@ mod tests {
                 Out::Delta(_) => None,
             })
             .collect()
+    }
+
+    /// The id of the item a message with no `responseId` starts.
+    fn first_fallback_id(items: &mut Items) -> String {
+        let r = Redactor::default();
+        items.message_start(&json!({"role": "assistant"}));
+        items.message_update(&json!({"type": "text_start", "contentIndex": 0}), &r);
+        let out = items.message_update(
+            &json!({"type": "text_delta", "contentIndex": 0, "delta": "hello"}),
+            &r,
+        );
+        out.iter()
+            .find_map(|o| match o {
+                Out::Event(EventData::ItemStarted(e)) => Some(e.item.id.clone()),
+                _ => None,
+            })
+            .expect("an item started")
+    }
+
+    #[test]
+    fn ids_made_without_a_response_id_do_not_repeat_in_the_next_turn() {
+        // A client keys an item by its id alone (events.md, Items).
+        let first = first_fallback_id(&mut Items::for_turn(Uuid::now_v7()));
+        let second = first_fallback_id(&mut Items::for_turn(Uuid::now_v7()));
+        assert_ne!(first, second);
+        assert!(nanode_proto::is_valid_opaque_id(&first), "{first}");
     }
 
     #[test]

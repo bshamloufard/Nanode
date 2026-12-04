@@ -87,7 +87,9 @@ sent it.
 
 An item is one visible step of a turn. Every item has `id`, `kind` and
 `title` (one line for the UI). A reader that does not know a `kind` renders
-the item as a generic step showing `title`.
+the item as a generic step showing `title`. An item's `id` is not used
+again in the thread, in the same turn or a later one: a reader keys an
+item, and the text streamed into it, by `id` alone.
 
 | `kind` | `title` | Extra fields |
 |---|---|---|

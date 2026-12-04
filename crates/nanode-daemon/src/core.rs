@@ -1780,7 +1780,7 @@ impl Core {
             started_tag: None,
             started_dropped: false,
         });
-        self.items = Items::default();
+        self.items = Items::for_turn(id);
         self.publish_turn();
         // Staged, then the inputs Pi already wrote to its session settled
         // (below), then sent. The usual input is not written yet (Pi emits
