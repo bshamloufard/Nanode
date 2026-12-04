@@ -34,15 +34,15 @@
 # migrations compiled into it (supabase/migrations; data-model.md), and
 # stops with the --check-config lines if the settings would not start it.
 # No setting or secret is in any layer: they come from the environment at
-# run time. Behind a proxy that re-signs TLS, pass its CA bundle as a build
-# secret (--secret id=extra_ca,src=/path/to/bundle.crt); it is used by the
-# build stage only. The secret mount is marked required=false, so BuildKit
-# skips it when no secret is given, as on Railway. Railway's documentation
-# says nothing about secret mounts (it documents cache mounts, and ARG for
-# build-time variables), so that Railway accepts this mount is inferred,
-# not stated. If a Railway build stops on it, removing the
-# --mount=type=secret line and the `if [ -s /run/secrets/extra_ca ]` line
-# leaves a build that works everywhere except behind such a proxy.
+# run time. Railway accepts no mount but a cache mount with its own id
+# (its builder stopped on a secret mount with "other mount types are not
+# supported", 2026-12-04), so this file uses no mounts. Behind a proxy that
+# re-signs TLS, the build stage needs that proxy's CA bundle:
+# scripts/build-control-image.sh puts it in the build context as
+# images/control/extra-ca.crt for the length of the build
+# (NANODE_BUILD_CA_BUNDLE). The COPY below takes it when it is there and
+# only this Dockerfile when it is not. It stays in the build stage; the
+# service's image is made from the binary alone.
 #
 # Both bases are pinned by tag and by the digest of the tag's multi-platform
 # index, read from the registry on 2026-12-03.
@@ -56,9 +56,10 @@ COPY crates ./crates
 COPY supabase ./supabase
 # Empty means cargo's default (one job per CPU).
 ARG CARGO_BUILD_JOBS=
-RUN --mount=type=secret,id=extra_ca,required=false \
-    if [ -z "$CARGO_BUILD_JOBS" ]; then unset CARGO_BUILD_JOBS; fi; \
-    if [ -s /run/secrets/extra_ca ]; then export SSL_CERT_FILE=/run/secrets/extra_ca CARGO_HTTP_CAINFO=/run/secrets/extra_ca; fi; \
+# The bracket makes the second name a pattern, which may match nothing.
+COPY images/control/Dockerfile images/control/extra-ca.cr[t] /build-extra/
+RUN if [ -z "$CARGO_BUILD_JOBS" ]; then unset CARGO_BUILD_JOBS; fi; \
+    if [ -s /build-extra/extra-ca.crt ]; then export SSL_CERT_FILE=/build-extra/extra-ca.crt CARGO_HTTP_CAINFO=/build-extra/extra-ca.crt; fi; \
     cargo build --release --locked -p nanode-control --bin nanode-control \
  && cp target/release/nanode-control /nanode-control
 
