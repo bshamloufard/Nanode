@@ -55,6 +55,39 @@ Things to know:
   limit and were not explained. GitHub's runner turned out to have four
   cores, not two.
 
+**The iOS app exists** (2026-12-04, `ios/`; not merged, on local
+branches `ios-phase-a-b`, `ios-phase-c` and `ios-phase-d`). It signs in,
+lists and starts threads, follows a thread through network cuts with no
+gaps, shows the machine's screen and lets you take control, opens
+videos, has a terminal, settings, GitHub linking and secrets, and
+handles push. **All of it has passed against the fakes on a Mac only**
+(`docs/reports/ios-phase-a-b.md`, `ios-phase-c.md`, `ios-phase-d.md`).
+What the app needs from you, none of which the build waited for:
+
+- **To try it on the real service:** copy
+  `ios/Config/Local.xcconfig.example` to `Local.xcconfig`, put in the
+  control plane's address above, the Supabase address and its
+  publishable key, build, and sign in with your own password (needed
+  item 1). An agent must not type your password, so this first real run
+  is yours.
+- **The name.** The design calls the app Tern; the app is built as
+  Nanode with the bundle id `dev.nanode.app`. Say which it is. The
+  bundle id has to be listed in `APNS_TOPICS` (item 9).
+- **Your Apple developer team** (`DEVELOPMENT_TEAM` in
+  `Local.xcconfig`), to run it on your phone, and the push key (item 9)
+  for real pushes.
+- **`NANODE_APP_LINK_URL=nanode://github-link`** on the service, with
+  the GitHub App (item 12): it is the address the linking page hands the
+  code back to. Without it the page only shows the code to paste.
+- **A new sandbox snapshot** when convenient: a daemon fix made on the
+  iOS branch (item ids repeating across turns when a model answer has no
+  id) reaches real sandboxes only with one.
+- **To decide, later:** taking control of the desktop stays with you for
+  up to an hour if the app is killed while you hold it (the server ends
+  a live view only at its expiry). The app hands back the next time it
+  runs; a server that ended a live view a minute after its last
+  connection closed would close the gap.
+
 What is needed from you now, in order:
 
 1. **Set your own password**, when you want to sign in yourself. In

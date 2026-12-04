@@ -96,3 +96,27 @@ all:
   machine.
 - **Phases A and B share one branch and pull request.** Phase A makes
   nothing shippable; its output is this decision.
+
+## What phases C and D added (2026-12-04)
+
+- **The live view is the vendor's noVNC page in a `WKWebView`,** with a
+  non-persistent store, held to the one page it was given. The app
+  drives it (keys, typed text, view-only) by importing the page's own
+  modules; the page has no way to call the app. The rule list that
+  blocks loads off the page's origin is compiled into a temporary store
+  and deleted, because the address's host may carry its token.
+- **Control is the backend's word, not the app's.** The panel is
+  interactive only when the backend says the user holds control *and*
+  this visit showed the warning. A hand-back is retried until the
+  backend confirms it and is remembered across a kill.
+- **The first code from outside is SwiftTerm** (pinned to an exact
+  version), for the terminal. It sits behind a view of the app's own
+  that passes back to the shell only answers about the terminal itself,
+  and a filter in front of it that drops inline images before they are
+  decoded. Its build plugin needs `-skipPackagePluginValidation` on the
+  command line.
+- **The app's one address is `nanode://github-link`.** It carries a link
+  code in, and does anything only while a linking this app started is in
+  progress.
+- **A terminal's channel is a token that is never reused,** so nothing
+  the interface holds can reach a different terminal after a reconnect.
