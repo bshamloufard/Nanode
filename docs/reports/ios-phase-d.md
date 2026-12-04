@@ -81,13 +81,42 @@ snapshot.**
   (which would delete the stack's only user), the default model reaching
   the new-thread screen (the stack offers one model).
 
+## The second-agent review, and where its fixes stand
+
+A second agent read the phase's app code at commit ab60be6 and
+SwiftTerm 1.99.3's own source. It found no blocker. It found sound: the
+linking (a code is taken only for a linking this app started, sent
+once, and nothing else an incoming `nanode://` address says does
+anything), the secrets (the value lives only in the secure field and
+the one request), the terminal's lifecycle and its use of the
+pasteboard, the money arithmetic apart from D2, and the fixes to its
+earlier terminal findings.
+
+**The work was paused while these were being fixed. As of this commit:**
+
+| # | Severity | What goes wrong | State |
+|---|---|---|---|
+| D1 | Should fix, proved | Paste in the terminal never reaches the shell: the emulator sends a paste through the same door as its answers, and the answer filter drops it | **Not fixed.** The way is known: a flag around the paste call lets it through; SwiftTerm's own cleaning already stops a pasted "end of paste" marker |
+| D2 | Should fix, proved | A budget typed with a decimal comma was saved 100 times too large (`12,50` as $1,250) | **Rewritten, in use, not tested**: the parser now follows the locale and refuses what is ambiguous. The preview of the parsed amount before Save is not built |
+| D3 | Should fix | The terminal decodes inline images (iTerm2's through ImageIO, sixel through SwiftTerm's decoder) from whatever the agent prints, with no tap | **Written, not wired in, not tested**: `ios/App/Model/TerminalOutputFilter.swift` drops those sequences before the emulator. Until it is wired in, the exposure stands. Checking an image artifact's real type before decoding: not started |
+| D4 | Should fix, low | Deleting an account that is already being deleted signs out without wiping the local store | Not fixed |
+| D5 | Note | The terminal's link confirmation shows the raw link, which bidirectional characters can make misleading | Not fixed |
+| D6 | Note | The terminal still answers a few queries that describe the user (light or dark, whether it is visible, pixel sizes) | Not fixed |
+| D7 | Note | One thread's terminal output can stay on screen under the next thread until a new attach; a huge single line can stall the file and diff views | Not fixed |
+| | Orchestrator's | A tap on the small terminal expands it and does not focus it, so typing goes nowhere until the keyboard button is used | Not fixed |
+
+**To resume:** test the dollar parser and the output filter with their
+tables; wire the filter into the terminal's output pipe (resetting it on
+every attach); then D1, D4 to D7 and the focus item; then run phase B's
+exit test and open a video and the live view once. The local stack was
+left as it was: `DEMO_TOKEN` set, GitHub linked to `acme/web`, settings
+at their defaults.
+
 ## Known and left
 
 - A tap on the small terminal makes it full height; the keyboard comes
   up from its own button. Typing before that goes nowhere, which is easy
   to miss.
-- SwiftTerm decodes inline images (sixel, iTerm2) whatever the app asks,
-  and its two newer releases harden those decoders. See the review
-  below for what was done about it.
-- The second-agent review of this phase's app code is recorded in this
-  file's next revision.
+- SwiftTerm's two newer releases harden its image decoders; moving the
+  pin is worth doing once they are two weeks old (D3 above is the
+  protection meanwhile, once wired in).

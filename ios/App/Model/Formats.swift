@@ -29,20 +29,44 @@ nonisolated enum Formats {
         return "\(sign ? "$" : "")\(whole).\(fraction)"
     }
 
-    /// "12", "12.5", "$1,200.50" → micro-dollars. Nil when it is not an
-    /// amount (at most six decimals; at most a billion dollars).
-    static func micros(fromDollars text: String) -> Int64? {
-        let cleaned = text.filter { !" $,\u{00A0}".contains($0) }
-        guard !cleaned.isEmpty, cleaned != "." else { return nil }
-        let parts = cleaned.split(separator: ".", maxSplits: 2, omittingEmptySubsequences: false)
+    /// Dollars as typed → micro-dollars, read with the user's locale: its
+    /// decimal separator, and its grouping separator only between groups
+    /// of three digits ("1,234.56"; "1.234,56" where the comma is the
+    /// decimal). Nil for anything else: empty, negative, not a number, more
+    /// than six decimals, more than a billion dollars, or ambiguous (a
+    /// grouping separator in the wrong place, as "12,50" where the decimal
+    /// is a point). Integers throughout.
+    static func micros(fromDollars text: String, locale: Locale = .current) -> Int64? {
+        let decimal = locale.decimalSeparator ?? "."
+        var grouping = locale.groupingSeparator ?? ","
+        // Space-like grouping (fr: U+202F, U+00A0) is typed as a space.
+        let spaces: Set<Character> = [" ", "\u{00A0}", "\u{202F}"]
+        if grouping.count == 1, let g = grouping.first, spaces.contains(g) { grouping = " " }
+        var cleaned = text.trimmingCharacters(in: .whitespaces)
+        if cleaned.hasPrefix("$") { cleaned.removeFirst() }
+        cleaned = cleaned.trimmingCharacters(in: .whitespaces)
+        cleaned = String(cleaned.map { spaces.contains($0) ? " " : $0 })
+        guard !cleaned.isEmpty, decimal.count == 1, grouping.count == 1, decimal != grouping else { return nil }
+        let d = decimal.first!, g = grouping.first!
+        // Only digits and the two separators.
+        guard cleaned.allSatisfy({ $0.isASCIIDigit || $0 == d || $0 == g }) else { return nil }
+        let parts = cleaned.split(separator: d, omittingEmptySubsequences: false)
         guard parts.count <= 2 else { return nil }
-        let wholeText = parts[0], fractionText = parts.count == 2 ? parts[1] : ""
-        guard wholeText.allSatisfy(\.isASCIIDigit), fractionText.allSatisfy(\.isASCIIDigit),
-              wholeText.count <= 9, fractionText.count <= 6 else { return nil }
-        let whole = Int64(wholeText.isEmpty ? "0" : String(wholeText)) ?? 0
+        let wholeText = parts[0]
+        let fractionText = parts.count == 2 ? parts[1] : ""
+        guard fractionText.allSatisfy(\.isASCIIDigit), fractionText.count <= 6 else { return nil }
+        guard !(wholeText.isEmpty && fractionText.isEmpty) else { return nil }
+        // Groups: the first of 1 to 3 digits, the others of exactly 3.
+        let groups = wholeText.split(separator: g, omittingEmptySubsequences: false)
+        if groups.count > 1 {
+            guard let first = groups.first, (1...3).contains(first.count),
+                  groups.dropFirst().allSatisfy({ $0.count == 3 }) else { return nil }
+        }
+        let digits = groups.joined()
+        guard digits.allSatisfy(\.isASCIIDigit), digits.count <= 9 else { return nil }
+        let whole = Int64(digits.isEmpty ? "0" : digits) ?? 0
         let padded = String(fractionText) + String(repeating: "0", count: 6 - fractionText.count)
-        let fraction = Int64(padded) ?? 0
-        return whole * 1_000_000 + fraction
+        return whole * 1_000_000 + (Int64(padded) ?? 0)
     }
 
     // MARK: Time
