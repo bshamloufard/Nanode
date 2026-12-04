@@ -1,0 +1,45 @@
+provider check: Daytona, control plane on 127.0.0.1:41939
+PASS  1 capabilities (0.00s)
+        isolation Vm, pause Some(Memory), live view Some(NoVncPage), blocks metadata false, sizes [small, medium, large], regions [], max run None
+        the configured image yields VM isolation (adapter's verify)
+PASS  2 two concurrent creates make one running machine (1.17s)
+        machine ed9098c7-09ee-4ace-9895-b8e2fb06d819
+PASS  3 vendor timers read back as off (0.00s)
+PART  4 exec as the default and the agent's user (0.02s): not checked: exec as agent runs as agent (a simulated vendor cannot switch users); the machine has its own kernel (a simulated vendor runs on this computer's)
+        default user: root
+        as agent: root
+PASS  5 the daemon dials out and says hello; one daemon only (3.28s)
+        hello: boot_id e0f445d1-0f0b-44bc-98bf-f66c22369d0f, start fresh
+        the first connection presented the boot token from the boot file
+        no second daemon said hello within 3.00s of the second start_daemon
+        the reconnect presented the session token from the last welcome
+PASS  6 write a file and start a background process (0.01s)
+        background process 12956 running
+PASS  7 pause; exec fails and the machine stays paused (1.02s)
+        pause took 1.02s, kind Memory
+        exec on the paused machine failed with Fatal
+        the check's control plane dropped the daemon's connection while paused
+PASS  8 resume keeps memory; the same daemon reconnects (1.02s)
+        resume took 1.01s, outcome Memory
+        background process 12956 still running
+        hello 0.20s after resume: boot_id e0f445d1-0f0b-44bc-98bf-f66c22369d0f, start resumed
+        the same daemon process reconnected (same boot_id)
+PASS  9 stop through the vendor, then resume restarts the daemon (2.19s)
+        resume took 1.08s, outcome Restarted
+        the disk survived the stop
+        hello 1.09s after resume: boot_id b2e7401d-5ec1-4121-8edb-615bd816c859, start restarted
+        a new daemon process (new boot_id)
+PASS 10 desktop port exposed and revoked (0.12s)
+        the exposed URL answers (200 OK)
+        after revoke_port the URL stopped answering
+PASS 11 list by label finds the machine (0.00s)
+        1 machine(s) carry all the standard labels
+PASS 12 destroy; the machine is gone everywhere (0.88s)
+        destroying it again succeeds
+PASS 13 times measured (0.00s)
+        create to hello 1.21s; pause 1.02s; resume to hello 0.20s; resume after stop to hello 1.09s
+timings: create to hello 1.21s; pause 1.02s; resume to hello 0.20s; resume after stop to hello 1.09s
+against a simulated vendor only
+result: PASS with 2 points not checked:
+  step 4: exec as agent runs as agent (a simulated vendor cannot switch users)
+  step 4: the machine has its own kernel (a simulated vendor runs on this computer's)

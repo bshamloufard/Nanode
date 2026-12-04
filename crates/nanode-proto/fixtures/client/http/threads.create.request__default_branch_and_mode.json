@@ -1,0 +1,5 @@
+{
+  "id": "0193a6f0-1111-7abc-8def-0123456789ab",
+  "repo": { "provider": "github", "owner": "acme", "name": "api" },
+  "message": { "client_msg_id": "cli-0001", "text": "Upgrade axum to 0.8 and make the tests pass." }
+}

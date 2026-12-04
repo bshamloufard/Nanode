@@ -1,0 +1,15 @@
+{
+  "t": "res",
+  "id": 13,
+  "ok": true,
+  "result": {
+    "repos": [
+      {
+        "path": "web",
+        "base": "4f2a9b7c1d3e5f60718293a4b5c6d7e8f9012345",
+        "diff": "diff --git a/src/auth/retry.ts b/src/auth/retry.ts\n--- a/src/auth/retry.ts\n+++ b/src/auth/retry.ts\n@@ -1,3 +1,3 @@\n-  let delay = 50;\n+  const delay = 50;\n",
+        "truncated": false
+      }
+    ]
+  }
+}

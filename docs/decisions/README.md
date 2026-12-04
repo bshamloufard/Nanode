@@ -1,0 +1,22 @@
+# Decisions
+
+One file per decision: what was decided, why, and when. Every decision made
+by the agents is **provisional** until the owner confirms it; an owner
+decision always overrides. Newest last.
+
+| # | Decision | Status |
+|---|---|---|
+| [0001](0001-backend-only-in-the-cloud.md) | Build the backend only, in a cloud container; the CLI stands in for the phone | Owner |
+| [0002](0002-durable-events-and-ephemeral-deltas.md) | Durable numbered events plus unstored text deltas with offsets | Provisional |
+| [0003](0003-control-plane-api-beside-supabase.md) | The control plane has a small API of its own; Supabase is auth, database and storage | Provisional |
+| [0004](0004-model-calls-through-a-local-forwarder.md) | The harness calls a forwarder in the daemon; three token kinds | Provisional |
+| [0005](0005-content-addressed-capsule.md) | Capsule parts are content-addressed blobs | Provisional |
+| [0006](0006-fakes-and-the-local-provider.md) | Tests run against fakes and a local process provider until keys arrive | Provisional |
+| [0007](0007-default-model.md) | The in-app agent defaults to `claude-opus-5-5`, configurable | Provisional |
+| [0008](0008-licence.md) | MIT licence | Provisional |
+| [0009](0009-lifecycle-engine.md) | Lifecycle is compare-and-swap rows in Postgres, driven by cron and an in-process tick | Provisional |
+| [0010](0010-pi-pin-and-model-compat.md) | Pi pinned at 1.7.0; one thinking-parameter compatibility step in the proxy | Provisional |
+| [0011](0011-daytona-v0-and-desktop.md) | Target Daytona v0; the daemon runs the desktop, the provider signs the URL | Provisional |
+| [0012](0012-hosting-notes.md) | Hosting facts that shape the control plane | Provisional |
+| [0013](0013-contract-review-outcomes.md) | Outcomes of the contract reviews | Provisional |
+| [0014](0014-contract-holes.md) | Eight holes found while revising the contracts | Provisional |

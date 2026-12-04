@@ -1,0 +1,14 @@
+{
+  "user_id": "7c0f5a9e-2d4b-4e8a-9c1f-6b3e2a1d0c55",
+  "settings": {
+    "idle_to_warm_secs": 600,
+    "warm_to_cold_secs": 259200,
+    "max_active_threads": 5,
+    "max_turn_secs": 7200,
+    "thread_budget_usd_micros": 0,
+    "monthly_budget_usd_micros": 0,
+    "default_model": "claude-opus-5-5",
+    "notify": { "turn_done": true, "needs_input": true, "artifact": true }
+  },
+  "limits": { "max_active_threads": 10 }
+}

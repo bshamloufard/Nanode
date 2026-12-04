@@ -1,0 +1,59 @@
+{
+  "t": "welcome",
+  "protocol": 1,
+  "thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01",
+  "session_token": "nanode-dummy-session-token",
+  "proxy_token": "nanode-dummy-proxy-token",
+  "git_token": "nanode-dummy-git-token",
+  "acked_event_n": 211,
+  "closed_turn_id": "0193a6c4-1a00-7d2e-8b11-3c4d5e6f7a01",
+  "resolved_approvals": [{ "approval_id": "0193a6c5-0f00-7a1b-9c2d-4e5f6a7b8c01", "decision": "cancelled" }],
+  "abort": { "reason": "user", "through_input_seq": 41 },
+  "config": {
+    "model": "claude-opus-5-5",
+    "repo": { "provider": "github", "owner": "acme", "name": "web", "base_branch": "main" },
+    "limits": {},
+    "git_user": { "name": "Nanode", "email": "nanode-bot@users.noreply.example" },
+    "git_proxy_url": "https://cp.example/v1/git/github/"
+  },
+  "restore": {
+    "manifest": {
+      "schema": 1,
+      "thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01",
+      "n": 7,
+      "created_at": "2026-12-03T01:02:03.123Z",
+      "at_seq": 118,
+      "last_input_seq": 97,
+      "daemon_version": "0.1.0",
+      "harness": {
+        "name": "pi",
+        "version": "1.7.0",
+        "session": { "blob": "sha256:66216110697ee175acfccdd84a624f7f8892fc8d284f355eaeb5ffd88ce9cc88", "bytes": 48211, "format": "tar+zstd" },
+        "session_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01"
+      },
+      "repos": [
+        {
+          "path": "web",
+          "remote": "https://github.com/acme/web.git",
+          "base_branch": "main",
+          "base_commit": "4f2a9b7c1d3e5f60718293a4b5c6d7e8f9012345",
+          "branch": "nanode/fix-flaky-login",
+          "head_commit": "9c1e2d3f4a5b6c7d8e9f00112233445566778899",
+          "pushed": false,
+          "bundle": { "blob": "sha256:3bacc16c57cb2bb70dcec6087cadc9291fe11a7ffc495884318316e59ebd0929", "bytes": 10422, "format": "git-bundle" },
+          "wip_index_commit": "a71b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b",
+          "wip_worktree_commit": "0d3c4b5a69788796a5b4c3d2e1f0a9b8c7d6e5f4"
+        }
+      ],
+      "env": { "base_image": "nanode-base:2026-12-01", "installed": { "apt": [], "npm_global": [], "pip": [], "steps": [] } },
+      "notes": { "blob": "sha256:81da68c8aec8a49fd53e468dad93cd911b9741f07b9d0aef3c5198266af4e0f1", "bytes": 640, "format": "text" },
+      "omitted": [],
+      "total_bytes": 59273
+    },
+    "blobs": {
+      "sha256:66216110697ee175acfccdd84a624f7f8892fc8d284f355eaeb5ffd88ce9cc88": "https://storage.example/object/sign/capsules/u/t/blobs/66216110?token=nanode-dummy-signed-get-1",
+      "sha256:3bacc16c57cb2bb70dcec6087cadc9291fe11a7ffc495884318316e59ebd0929": "https://storage.example/object/sign/capsules/u/t/blobs/3bacc16c?token=nanode-dummy-signed-get-2",
+      "sha256:81da68c8aec8a49fd53e468dad93cd911b9741f07b9d0aef3c5198266af4e0f1": "https://storage.example/object/sign/capsules/u/t/blobs/81da68c8?token=nanode-dummy-signed-get-3"
+    }
+  }
+}

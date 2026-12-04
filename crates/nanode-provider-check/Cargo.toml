@@ -1,0 +1,32 @@
+[package]
+name = "nanode-provider-check"
+description = "The provider check: the contract's thirteen steps against any sandbox provider."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "nanode-provider-check"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+futures-util = { workspace = true, features = ["sink"] }
+nanode-proto = { path = "../nanode-proto" }
+nanode-sandbox = { path = "../nanode-sandbox" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true

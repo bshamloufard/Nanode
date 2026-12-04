@@ -1,0 +1,9 @@
+{
+  "entries": [
+    { "name": "retry.ts", "kind": "file", "bytes": 1840 },
+    { "name": "session.ts", "kind": "file", "bytes": 4211 },
+    { "name": "__tests__", "kind": "directory" },
+    { "name": "legacy.ts", "kind": "symlink", "bytes": 13 },
+    { "name": "debug.sock", "kind": "other" }
+  ]
+}

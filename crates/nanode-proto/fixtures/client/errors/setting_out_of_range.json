@@ -1,0 +1,1 @@
+{ "error": { "code": "setting_out_of_range", "message": "idle_to_warm_secs must be between 60 and 86400." } }

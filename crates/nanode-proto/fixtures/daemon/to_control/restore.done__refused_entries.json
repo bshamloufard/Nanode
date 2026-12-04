@@ -1,0 +1,7 @@
+{
+  "t": "restore.done",
+  "ok": true,
+  "capsule_n": 8,
+  "last_input_seq": 101,
+  "warnings": ["refused archive entry web/../etc/passwd: path leaves the workspace", "refused archive entry web/link/x: written through a symlink"]
+}

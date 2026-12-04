@@ -1,0 +1,7 @@
+{
+  "t": "req",
+  "id": 20,
+  "key": "artifact-shot-1",
+  "method": "artifact.begin",
+  "params": { "kind": "screenshot", "title": "Dashboard after sign-in", "mime": "image/png", "bytes": 182311 }
+}

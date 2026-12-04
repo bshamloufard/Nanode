@@ -1,0 +1,388 @@
+# Client protocol
+
+How a client (the iOS app, or the `nanode` command-line client that stands in
+for it) talks to the control plane. The client talks to nothing else: never
+to a sandbox, never to a model provider. The one exception is the live view
+of the desktop, which the client opens at a URL the control plane hands out
+and the sandbox vendor serves.
+
+There are two surfaces: a small JSON API over HTTPS for things that are asked
+once, and one WebSocket for everything live.
+
+## Authentication
+
+The client signs in with Supabase Auth and holds a Supabase session (an access
+token that is a JWT, and a refresh token). Every HTTP request carries
+`Authorization: Bearer <access token>`.
+
+The control plane verifies the JWT signature against the project's JWKS (or
+the legacy shared secret when one is configured), checks `exp`, `iss` and
+`aud = authenticated`, and takes the user from `sub`. It never sees the
+refresh token.
+
+Errors use one shape everywhere:
+
+```json
+{ "error": { "code": "thread_not_found", "message": "No such thread." } }
+```
+
+`code` is stable and machine-readable; `message` is for people. Every code
+and its HTTP status is in [Codes](#codes). A thread, approval or artifact
+that belongs to another user is answered exactly as one that does not exist
+(404), so a client cannot learn that it exists.
+
+## Devices
+
+Each client install generates a `device_id` (a UUID) once and keeps it. The
+device names itself on the WebSocket and, if it can receive pushes,
+registers its APNs token under that id. The command-line client has a
+`device_id` too and never registers a token.
+
+## HTTP API
+
+All paths are under `/v1`. Bodies are JSON. The **Repeat** column says what
+happens when the same call is made again, for example after a lost response.
+
+### Threads
+
+| Method and path | Body or query | Returns | Repeat |
+|---|---|---|---|
+| `POST /v1/threads` | `id` (a UUID the client chooses), `title?` (when absent the server takes the start of the first message, else `New thread`), `repo?` (`{provider: "github", owner, name, base_branch?}`; when `base_branch` is absent the control plane fills in the repository's default branch), `model?`, `message?` (`{client_msg_id, text, mode?}`) | `Thread`, 201 when created | Same `id` from the same user: 200 with the existing `Thread`; the body is ignored and the message is not sent again. An `id` another user holds: 409 `thread_id_taken`. |
+| `GET /v1/threads` | query `include_archived?` (default false) | `{threads: [Thread]}`, by `last_activity_at`, newest first | Safe |
+| `GET /v1/threads/{id}` | | `Thread` | Safe |
+| `PATCH /v1/threads/{id}` | `title?`, `archived?` | `Thread` | Sets values; repeating has no further effect |
+| `DELETE /v1/threads/{id}` | | 202. The thread enters `deleting`; its sandboxes, capsules, artifacts and events are removed in the background, then the thread itself. | 202 while `deleting`; 404 once it is gone |
+| `PUT /v1/threads/{id}/read` | `seq` | 204. Sets `last_read_seq` to the larger of its current value and `seq`, capped at `last_seq`. | Never moves backwards, so repeats are harmless |
+| `GET /v1/threads/{id}/events` | query `after_seq` or `before_seq` (not both; default `after_seq=0`), `limit` (default 500; a value outside 1 to 2000 is clamped into that range, not refused) | `{events: [Event], last_seq}` | Safe |
+| `POST /v1/threads/{id}/messages` | `client_msg_id`, `text`, `mode?` (`queue` or `steer`, default `queue`) | `{seq}`, 202 | Same `client_msg_id` from the same user: 202 with the original `seq`; nothing is appended |
+| `POST /v1/threads/{id}/abort` | | 202. Aborts the open turn, if any; the turn ends with `status: aborted`, `aborted_by: user`. | Aborting with no open turn does nothing and still answers 202 |
+| `POST /v1/threads/{id}/approvals/{approval_id}` | `decision` (`approved`, `denied`) | 204 | The same decision again: 204. A different decision, or any decision on an approval resolved otherwise: 409 `approval_already_resolved`. |
+| `GET /v1/threads/{id}/artifacts/{artifact_id}/url` | | `{url, expires_at}`; the URL is signed and short-lived | Each call signs a new URL |
+| `GET /v1/threads/{id}/usage` | | `Usage` | Safe |
+| `GET /v1/threads/{id}/files` | query `path` | `{entries: [{name, kind, bytes?}]}` or `{path, bytes, text?, truncated}` (see Files below); needs an `active` thread | Safe |
+| `GET /v1/threads/{id}/diff` | | `{repos: [{path, base, diff, truncated}]}`, `base` being the base commit id; needs an `active` thread | Safe |
+| `POST /v1/threads/{id}/desktop/live-view` | | `{url, kind, expires_at}`; needs an `active` thread | Each call signs a new URL |
+| `POST /v1/threads/{id}/desktop/control` | `holder` (`user`, `agent`) | 204 | Sets the holder; repeating has no further effect |
+
+`GET /v1/threads/{id}/events` returns events in ascending `seq` order in
+both directions. With `after_seq=s` it returns the first `limit` events with
+`seq > s`. With `before_seq=s` it returns the last `limit` events with
+`seq < s`, still in ascending order, so a client pages backwards by passing
+the lowest `seq` it holds. `last_seq` is the thread's newest `seq` at the
+time of the call. Because `seq` has no gaps, a page that starts at `seq` 1 is
+the start of the history.
+
+**Files.** An entry's `kind` is `file`, `directory`, `symlink` or `other`;
+`bytes` is omitted for a directory. A directory listing is told from a file
+by having `entries`. `text` is absent for a file that is not text.
+
+**Live view.** `POST …/desktop/live-view` starts the desktop if it is not
+running, then returns a URL signed by the sandbox provider, scoped to the
+desktop's port and expiring at `expires_at` (at most one hour ahead).
+`kind` is `novnc_page` (an HTTPS page that runs a VNC viewer) or
+`vnc_websocket` (a `wss` URL speaking RFB, for a native viewer). The client
+calls again for a new URL when the old one expires. URLs are revoked when the
+desktop stops or the thread leaves `active`.
+
+`Thread`:
+
+```json
+{
+  "id": "…", "title": "Fix flaky login test",
+  "repo": { "provider": "github", "owner": "acme", "name": "web", "base_branch": "main" },
+  "model": "claude-opus-5-5",
+  "state": "active",
+  "rev": 311,
+  "last_seq": 118,
+  "last_read_seq": 112,
+  "last_activity_at": "2026-12-03T01:02:03.123Z",
+  "created_at": "2026-12-02T22:00:00.000Z",
+  "archived": false,
+  "waiting_for_slot": false,
+  "usage": { "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0,
+             "model_calls": 0, "model_cost_usd_micros": 0,
+             "sandbox_secs": 0, "sandbox_cost_usd_micros": 0, "stored_bytes": 0 }
+}
+```
+
+- `state` is one of the lifecycle states in [data-model.md](data-model.md).
+  A client that wants only the plan's three states maps `waking`, `active`
+  and `pausing` to active, `warm` and `archiving` to warm, and `cold` and
+  `failed` to cold. A `deleting` thread is hidden. An unknown state is shown
+  as the last one the client understood.
+- `rev` increases every time any field of the thread changes, including
+  `last_seq`. A client keeps the `Thread` with the highest `rev` it has seen
+  and ignores an older one, whether it came from the API or a
+  `thread.patch`.
+- `last_activity_at` moves only when an input is accepted or the daemon
+  appends an event, so housekeeping (state changes, capsules) does not
+  reorder the thread list.
+- `last_read_seq` is what the user has seen, set by `PUT …/read`. Unread
+  means `last_seq > last_read_seq`.
+- `waiting_for_slot` is true when the thread should be awake but the user
+  is at `max_active_threads`; it wakes when a slot frees.
+- `title` is always present (see `POST /v1/threads` for the server's choice
+  when the client gives none).
+- `repo` is omitted for a thread without a repository. Its `base_branch` is
+  optional wherever the shape appears, but a stored thread's `repo` always
+  has it: the control plane fills it in at creation.
+
+`Usage` is the object above. Its model fields mean the same as in a turn's
+`usage` ([events.md](events.md)); `sandbox_secs` and
+`sandbox_cost_usd_micros` meter compute; `stored_bytes` is what the thread
+holds in storage now.
+
+### Account
+
+| Method and path | Body or query | Returns | Repeat |
+|---|---|---|---|
+| `GET /v1/me` | | `{user_id, settings, limits}` | Safe |
+| `PATCH /v1/me/settings` | any of the settings below; `notify` may hold only some of its flags | `settings` | Sets values; repeating has no further effect |
+| `GET /v1/usage` | query `from?`, `to?` (RFC 3339 timestamps) | `{total: Usage, threads: [{thread_id, title, usage}]}` | Safe |
+| `GET /v1/models` | | `{models: [{id, name}]}`: the models a thread may use | Safe |
+| `PUT /v1/devices/{device_id}` | `apns_token`, `environment` (`sandbox`, `production`), `bundle_id` | 204. Registers the device for push. An APNs token belongs to one device of one user at a time: registering it removes it from any other device row, of any user. | Upsert; repeating has no further effect |
+| `DELETE /v1/devices/{device_id}` | | 204 | 204 whether or not the device exists |
+| `GET /v1/secrets` | | `{secrets: [{name, updated_at}]}`; values are never returned | Safe |
+| `PUT /v1/secrets/{name}` | `value` (at most 64 KiB) | 204. `name` matches `[A-Z_][A-Z0-9_]{0,63}`. | Upsert |
+| `DELETE /v1/secrets/{name}` | | 204 | 204 whether or not it exists |
+| `GET /v1/github/repos` | | `{installations: [{installation_id, account, repos: [{owner, name, default_branch}]}]}` | Safe |
+| `GET /v1/github/install-url` | | `{url}`: where the user installs Nanode's GitHub App or adds repositories to it | Safe |
+
+Settings, with their defaults and the ranges `PATCH /v1/me/settings` accepts
+(anything else is 400 `setting_out_of_range`):
+
+| Setting | Default | Range |
+|---|---|---|
+| `idle_to_warm_secs` | 600 | 60 to 86400 |
+| `warm_to_cold_secs` | 259200 | 3600 to 2592000 |
+| `max_active_threads` | 5 | 1 to `limits.max_active_threads` |
+| `max_turn_secs` | 7200 | 300 to 86400 |
+| `thread_budget_usd_micros` | 0 | 0 or more; 0 means no budget |
+| `monthly_budget_usd_micros` | 0 | 0 or more; 0 means no budget |
+| `default_model` | the server's default | an `id` from `GET /v1/models` (else 400 `unknown_model`) |
+| `notify` | all true | `{turn_done, needs_input, artifact}`, booleans |
+
+`limits` holds the server's caps. For now it has one,
+`max_active_threads`: the largest a user may set. A reader ignores caps it
+does not know.
+
+### Other
+
+`GET /healthz` returns 200 with `{ok: true, version}` and needs no token.
+
+## WebSocket
+
+`GET /v1/ws?device_id=<device_id>`, upgraded to a WebSocket, with the same
+`Authorization` header. Text frames are JSON objects with an `op` field.
+Binary frames carry terminal bytes.
+
+One socket carries every thread the client has open, the thread list, and any
+attached terminals. A device has at most one socket: a new socket with the
+same `device_id` replaces the old one, which the server closes with 4409.
+
+The upgrade always completes. A missing, invalid or expired token is then
+answered with close code 4401, and a missing or malformed `device_id` with
+4400, so a client sees the reason in the close code rather than as a failed
+HTTP upgrade.
+
+### Opening
+
+1. The server sends `ready`, which states the protocol version. The client
+   states none.
+2. The client sends `presence`, then one `subscribe` per open thread,
+   stating the last `seq` it applied, or no `seq` to start from the latest.
+3. For each `subscribe` the server registers the thread's live listener,
+   sends `baseline`, reads the missed events from Postgres and sends them,
+   sends the live events that arrived meanwhile minus any already sent, then
+   sends `caught_up` with the snapshot of open items. From then on events
+   and deltas arrive live.
+
+```json
+→ { "op": "subscribe", "thread_id": "…", "after_seq": 96 }
+← { "op": "baseline", "thread_id": "…", "thread": { } }
+← { "op": "event", "event": { "thread_id": "…", "seq": 97, "…": "…" } }
+← …
+← { "op": "caught_up", "thread_id": "…", "seq": 118,
+    "open_items": [ { "item_id": "it_17", "kind": "text", "text": "So far I have", "text_offset": 0 } ],
+    "terminals": [ { "terminal_id": "agent", "title": "agent", "owner": "agent", "cols": 120, "rows": 32 } ],
+    "desktop": { "running": false, "control": "agent" } }
+```
+
+`caught_up` is the snapshot taken at `seq`: the thread's state as of the
+last event sent. `open_items` has one entry per item that had started and
+not completed by then, per delta kind, with the text the control plane held
+for it (for `tool_output`, only the last 32 KiB, with `text_offset` counting
+what was cut). The client sets its held text for each to the snapshot and
+applies deltas from there ([events.md](events.md), guarantee 10).
+`terminals` are the open terminals and `desktop` the desktop's state.
+
+**From the latest event.** A `subscribe` without `after_seq` replays
+nothing: the server sends `baseline`, then `caught_up` at the thread's
+current `seq`. A client that opens a thread it has no history for does this
+and pages backwards with `GET …/events?before_seq=`.
+
+If more than 2000 events are missing the server does not replay them. It
+sends `{ "op": "resync", "thread_id": "…", "last_seq": 118 }` instead of
+`baseline`; the client pages through `GET /v1/threads/{id}/events` and
+subscribes again, or subscribes from the latest event.
+
+A second `subscribe` for a thread already subscribed restarts its opening
+sequence. Subscribing to a thread that does not exist or is another user's
+gets `error` with `thread_not_found`.
+
+### Client to server
+
+| `op` | Fields | Reply | Repeat |
+|---|---|---|---|
+| `presence` | `state` (`foreground`, `background`), `thread_id?` (the thread on screen, when `foreground`) | none | Replaces the previous presence |
+| `subscribe` | `thread_id`, `after_seq?` | `baseline`, events, `caught_up` (or `resync`) | Restarts the opening sequence |
+| `unsubscribe` | `thread_id` | none | No effect if not subscribed |
+| `send` | `thread_id`, `client_msg_id`, `text`, `mode?` (`queue`, `steer`; default `queue`) | `ack` with the message's `seq`, or `error` | Same as `POST …/messages`: the original `seq` |
+| `abort` | `thread_id` | none; the turn ends with `status: aborted` | Same as `POST …/abort` |
+| `approve` | `thread_id`, `approval_id`, `decision` | none; `approval.resolved` follows, or `error` | Same as `POST …/approvals/{approval_id}` |
+| `term.open` | `thread_id`, `terminal_id?`, `cols`, `rows`, `req_id` | `term.attached`, or `error` | With `terminal_id`: attaches again on a new channel. Without: creates another terminal each time. |
+| `term.resize` | `channel`, `cols`, `rows` | none | Sets the size |
+| `term.detach` | `channel` | none | No effect on a channel already detached |
+| `auth` | `token` | `auth.ok`, or close 4401 | Sent whenever the client refreshes its session |
+| `ping` | `t?` (any JSON value) | `pong` with the same `t`, echoed as sent | |
+
+A socket is `background` until its first `presence`. The client sends
+`presence` whenever the app moves between foreground and background or the
+thread on screen changes.
+
+`mode` on `send` is described with `message.user` in
+[events.md](events.md): `queue` waits for the agent to finish what it is
+doing and is taken into the same turn; `steer` is taken in at the next point
+the agent can accept it.
+
+Sending to a thread that is asleep wakes it. The message is stored and
+acknowledged at once; it is delivered when the thread is active. Messages
+sent while a thread wakes are delivered in the order they were accepted.
+
+`term.open` without `terminal_id` creates a new user terminal. With one, it
+attaches to that terminal; `agent` is the terminal the agent's shell commands
+run in. Opening a terminal wakes the thread like a message does. Each attach
+gets a new channel number; channel numbers start at 1 and are never reused on
+a socket. `term.attached` is sent before any output frame for its channel.
+
+`auth` replaces the token the socket was opened with. The new token must be
+valid and for the same user; otherwise the server closes the socket with
+4401. A socket whose token expires without a fresh `auth` is closed with
+4401.
+
+### Server to client
+
+| `op` | Fields |
+|---|---|
+| `ready` | `protocol` (1), `user_id`, `device_id`, `server_time` |
+| `baseline` | `thread_id`, `thread` (`Thread`) |
+| `event` | `event` (an envelope from [events.md](events.md)) |
+| `caught_up` | `thread_id`, `seq`, `open_items` (`[{item_id, kind, text, text_offset}]`), `terminals` (`[{terminal_id, title, owner, cols, rows}]`), `desktop` (`{running, control}`) |
+| `resync` | `thread_id`, `last_seq` |
+| `delta` | `thread_id`, `item_id`, `kind`, `offset`, `text` |
+| `thread.patch` | `thread` (the whole `Thread`), or `thread_id`, `rev` and `deleted: true` |
+| `ack` | `client_msg_id`, `thread_id`, `seq` |
+| `auth.ok` | `user_id`, `expires_at` (of the new token) |
+| `term.attached` | `req_id`, `thread_id`, `terminal_id`, `channel`, `cols`, `rows` |
+| `term.closed` | `channel`, `exit_code?` |
+| `error` | `code`, `message`, `ref?` (the `client_msg_id`, `req_id`, `approval_id` or `thread_id` of the op it answers) |
+| `pong` | `t?` |
+
+`thread.patch` is sent for every thread the user owns, subscribed or not, so
+the thread list stays current over the same socket. It carries the whole
+`Thread`; the client applies it only if its `rev` is higher than the one it
+holds. The server may coalesce patches for a thread. Patches are not
+numbered; a client that reconnects re-reads `GET /v1/threads`. When a
+deleted thread's rows are gone, the server sends `deleted: true` once.
+
+### Binary frames
+
+```
+byte 0      kind: 1 = terminal input (client to server), 2 = terminal output (server to client)
+bytes 1-2   channel, unsigned 16-bit big-endian, from term.attached
+bytes 3-    raw terminal bytes, possibly none
+```
+
+Terminal bytes are forwarded as they arrive and are never batched with
+events. On attach the server first sends the terminal's recent scrollback
+(at most 256 KiB) as ordinary output frames.
+
+### Closing
+
+| Code | Meaning | What the client does |
+|---|---|---|
+| 1000, 1001 | Normal | Reconnect when it next needs the socket |
+| 1012 | Server restarting | Reconnect with backoff |
+| 4400 | Bad upgrade request (missing or malformed `device_id`) | Fix the request; do not retry unchanged |
+| 4401 | Token missing, invalid or expired | Refresh the session, then reconnect |
+| 4408 | Client too slow to keep up | Reconnect and resubscribe |
+| 4409 | Replaced by a newer socket from the same device | Do not reconnect from this socket |
+| 4429 | Too many connections for this user | Back off |
+
+The server sends a WebSocket ping every 20 seconds and closes a connection
+that misses two. A client reconnects with exponential backoff starting at
+0.5 seconds, capped at 15 seconds, with jitter.
+
+## Push notifications
+
+The control plane sends an APNs push when a turn ends, when an approval is
+requested, and when a video or pull-request artifact is created, according to
+the user's `notify` settings. Pushes go to each of the user's devices that
+has a registered token, decided per device: a device is skipped only when
+its own socket is open, its last `presence` is `foreground`, and its
+`thread_id` is the thread the push is about. The payload carries
+`thread_id`, `seq` and a `kind` (`turn_done`, `needs_input`, `artifact`) as
+top-level keys beside `aps`, so the app can open the thread and resume from
+its own last `seq`. A token APNs
+reports as unregistered is removed from its device.
+
+## Codes
+
+Every `code` a client can meet, wherever it appears. **Where** is the HTTP
+status for API errors (the same code arrives in a WebSocket `error` op when
+the op failed for that reason), `turn` for `turn.completed.error.code`, and
+`notice` for `notice.code`.
+
+| Code | Where | Meaning |
+|---|---|---|
+| `invalid_request` | 400 | Malformed JSON, a missing or wrongly typed field, or `after_seq` with `before_seq` |
+| `setting_out_of_range` | 400 | A setting outside its range |
+| `unknown_model` | 400 | A model that `GET /v1/models` does not list |
+| `repo_not_accessible` | 400 | The repository is not in any of the user's GitHub App installations |
+| `unauthorized` | 401 | Token missing, invalid or expired |
+| `thread_not_found` | 404 | No such thread, or another user's |
+| `approval_not_found` | 404 | No such approval in this thread |
+| `artifact_not_found` | 404 | No such artifact in this thread, or its bytes have expired |
+| `terminal_not_found` | 404 | `term.open` named a terminal that does not exist |
+| `path_not_found` | 404 | `GET …/files` named a path that does not exist |
+| `not_found` | 404 | No such route |
+| `thread_id_taken` | 409 | `POST /v1/threads` with an `id` another user holds |
+| `approval_already_resolved` | 409 | A decision on an approval that already has a different one |
+| `thread_not_active` | 409 | Files, diff or live view asked of a thread that is not `active` |
+| `thread_deleting` | 409 | Any change to a thread that is `deleting` |
+| `desktop_unavailable` | 409 | The thread's sandbox cannot show a desktop |
+| `payload_too_large` | 413 | A message `text` over 128 KiB, or a secret value over 64 KiB |
+| `rate_limited` | 429; turn | Too many requests from this user; as a turn error, the model provider's rate limit after retries |
+| `internal` | 500 | A fault in the control plane |
+| `github_error` | 502 | GitHub did not answer as expected |
+| `unavailable` | 503 | The control plane cannot serve this now; retry with backoff |
+| `daemon_lost` | turn | The sandbox's daemon was gone for 120 seconds, or did not close a turn after an abort |
+| `daemon_restarted` | turn | The daemon restarted with the turn open |
+| `harness_crashed` | turn | The harness process died during the turn |
+| `proxy_unauthorized` | turn | The model proxy refused the sandbox's token |
+| `budget_exceeded` | turn; notice | The thread or monthly budget is spent |
+| `overloaded` | turn | The model provider was overloaded |
+| `model_error` | turn | Any other model failure |
+| `model_retry` | notice | A model call failed and is being retried |
+| `model_retry_exhausted` | notice | Retries of a model call ran out |
+| `extension_error` | notice | Nanode's harness extension reported an error |
+| `extension_notify` | notice | A message from Nanode's harness extension |
+| `input_handled` | notice | The harness handled an input without starting a turn |
+| `input_refused` | notice | The harness refused an input (`input.cancelled`, reason `refused`) |
+| `harness_restarted` | notice | The harness was restarted after it died |
+| `harness_unavailable` | notice | The harness died three times in five minutes and is not restarted |
+| `setup_step_failed` | notice | A step of the environment recipe failed after a restore |
+| `files_not_restored` | notice | Files a restore deliberately did not bring back (such as `.env` files), named in `message` |
+| `restored_older_capsule` | notice | The thread was restored from a capsule older than its latest work |
+
+Close codes are listed under [Closing](#closing).

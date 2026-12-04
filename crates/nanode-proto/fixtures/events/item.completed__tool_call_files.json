@@ -1,0 +1,20 @@
+{
+  "thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01",
+  "seq": 13,
+  "ts": "2026-12-02T22:03:14.006Z",
+  "type": "item.completed",
+  "turn_id": "0193a6c4-1a00-7d2e-8b11-3c4d5e6f7a01",
+  "data": {
+    "item": {
+      "id": "toolu_01Jp2z5",
+      "kind": "tool_call",
+      "title": "src/auth/retry.ts",
+      "tool": "read",
+      "channel": "files",
+      "input": { "path": "src/auth/retry.ts" },
+      "status": "ok",
+      "output": { "text": "export async function retry(fn, attempts = 3) {\n  let delay = 50;\n}\n", "truncated": false, "total_bytes": 68 },
+      "duration_ms": 3
+    }
+  }
+}

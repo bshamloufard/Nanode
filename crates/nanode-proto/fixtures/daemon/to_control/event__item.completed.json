@@ -1,0 +1,15 @@
+{
+  "t": "event",
+  "n": 213,
+  "ts": "2026-12-02T22:00:26.912Z",
+  "type": "item.completed",
+  "turn_id": "0193a6c4-1a00-7d2e-8b11-3c4d5e6f7a01",
+  "data": {
+    "item": {
+      "id": "msg_01J8ZQ3R:1",
+      "kind": "agent_message",
+      "title": "Message",
+      "text": "I'll run the login test 20 times to reproduce the failure — then look at the timing. 🔍"
+    }
+  }
+}

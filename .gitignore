@@ -10,3 +10,6 @@
 .DS_Store
 /.nanode-dev
 /tmp
+
+# Agent worktrees (local only)
+/.claude/worktrees/

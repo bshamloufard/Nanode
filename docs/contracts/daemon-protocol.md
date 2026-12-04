@@ -1,0 +1,458 @@
+# Daemon protocol
+
+How the in-VM daemon (`nanoded`) and the control plane talk. The daemon
+always dials out; the sandbox accepts no inbound connection from Nanode.
+
+The sandbox is treated as hostile. Nothing the daemon sends is trusted beyond
+"this is what the sandbox for thread T claims": the control plane fixes the
+thread from the connection's token, never from a message field.
+
+## Connections
+
+The daemon makes four kinds of outbound HTTPS connection, all to the control
+plane's public URL except the last:
+
+| Connection | Purpose | Credential |
+|---|---|---|
+| WebSocket `GET /v1/daemon/ws` | Control messages, events, terminal bytes | Boot token, then session token |
+| `POST /v1/proxy/anthropic/v1/messages` | Model calls from the harness, through the daemon's forwarder | Proxy token |
+| `/v1/git/github/{owner}/{repo}.git/…` | Git fetch and push (see [Git](#git)) | Git token |
+| Signed blob URLs | Capsule and artifact uploads and downloads | The signature in the URL |
+
+### Tokens
+
+All four are signed by the control plane, name one thread and one sandbox
+generation, and expire.
+
+| Token | Lifetime | Use |
+|---|---|---|
+| Boot token | 15 minutes, **single use** | Delivered in the boot file (below). Opens a WebSocket when the daemon has no valid session token. |
+| Session token | 24 hours | Returned in every `welcome`. Reopens the WebSocket after a drop. Kept in daemon memory and in a root-only file (`$NANODE_HOME/run/session_token`, mode 0600, owner root) so a restarted daemon can reconnect. |
+| Proxy token | 1 hour | Returned in `welcome`, refreshed by a `token` message before it expires. Authorises model calls for this thread only. |
+| Git token | 1 hour | Returned in `welcome`, refreshed together with the proxy token. Authorises the git proxy for this thread's repository only. |
+
+Rules:
+
+- The daemon presents the boot or session token on the WebSocket upgrade as
+  `Authorization: Bearer <token>`, and the proxy token the same way on model
+  calls. No token ever travels in a URL.
+- The control plane accepts a daemon connection, a model-proxy call or a
+  git-proxy call only while the thread is `waking`, `active` or `pausing`.
+  Otherwise the WebSocket is closed with 4403 and the proxies answer 403
+  `thread_not_running`.
+- A token for an older generation of the thread's sandbox is refused (close
+  4410), so a stale or cloned VM cannot speak for the thread. When the
+  control plane destroys or replaces a sandbox it bumps the generation.
+- The session token rotates on every connect: each `welcome` carries a new
+  one. The daemon writes the new token to its file before it acts on
+  anything else in `welcome`, and its first message after that (a `status`)
+  confirms the save. The token used to connect is revoked when that
+  confirmation arrives, not before, so a daemon that dies between `welcome`
+  and the save can still reconnect with the old one; such a connection
+  replaces the unconfirmed one (4409) and the token issued to it is
+  discarded. A connection that presents a revoked session token means two
+  VMs hold the thread's credentials; the control plane bumps the generation,
+  closes every connection for the thread with 4410, and re-drives the thread
+  (data-model.md).
+
+### Boot file
+
+The daemon runs as root inside the machine: it starts the desktop, manages
+terminals and writes the capsule. The harness and the agent's tools run as
+the unprivileged agent user, which can read neither the boot file nor the
+session-token file.
+
+The boot token never travels in the machine's create environment, its labels
+or a command line. The sandbox adapter writes a file on tmpfs,
+`/run/nanode/boot.json`, mode 0600, owned by root, which the daemon runs as:
+
+```json
+{ "control_url": "https://cp.example", "boot_token": "…", "thread_id": "…" }
+```
+
+and starts the daemon as `nanoded --boot-file /run/nanode/boot.json`. The
+daemon reads the file, deletes it, and removes every `NANODE_*` variable from
+its own environment before it starts anything. A resumed machine gets a
+fresh file at the same path (sandbox-provider.md). The daemon deletes any
+file at that path after every `welcome`, so a boot token never lies unread
+for its whole life. When the control plane
+closes the socket with 4401, the daemon reads that path again; if a file is
+there it connects with its boot token, which is how a VM paused for longer
+than its session token's life gets back in. If no file is there it retries
+with backoff. The daemon keeps the control URL beside its session token
+(`$NANODE_HOME/run/control_url`), so a restarted daemon that finds no boot
+file still knows where to dial.
+
+### Forwarder
+
+The harness never holds a token. It calls a forwarder the daemon serves on
+`127.0.0.1`. The forwarder:
+
+- serves only `POST /v1/messages`, which it sends to the control plane's
+  `POST /v1/proxy/anthropic/v1/messages`; every other path is 404;
+- refuses with 403 any request that carries an `Origin` header, so a web
+  page open in the sandbox's browser cannot use it;
+- adds the current proxy token, and `x-nanode-turn: <turn_id>` while a turn
+  is open, which the control plane's usage ledger records;
+- on a 401 from the proxy waits up to 60 seconds for a fresh proxy token and
+  retries once, and passes the 401 on only if that fails too.
+
+The control plane adds the real model key. The model key never enters the
+sandbox.
+
+## Git
+
+No GitHub token enters the sandbox. A repository-scoped GitHub token cannot
+be limited to some branches, so the rule that pushing to the default branch
+needs approval is enforced by a git smart-HTTP proxy in the control plane.
+
+| Route | Git operation |
+|---|---|
+| `GET /v1/git/github/{owner}/{repo}.git/info/refs?service=git-upload-pack` | Fetch: ref advertisement |
+| `POST /v1/git/github/{owner}/{repo}.git/git-upload-pack` | Fetch |
+| `GET /v1/git/github/{owner}/{repo}.git/info/refs?service=git-receive-pack` | Push: ref advertisement |
+| `POST /v1/git/github/{owner}/{repo}.git/git-receive-pack` | Push |
+
+For every request the proxy:
+
+1. Authenticates HTTP Basic with username `x-nanode` and the git token as
+   password. Without valid credentials it answers 401 with
+   `WWW-Authenticate: Basic realm="nanode"`, which makes git ask its
+   credential helper.
+2. Checks the thread is `waking`, `active` or `pausing` (else 403
+   `thread_not_running`) and that `{owner}/{repo}` is the thread's
+   repository, compared case-insensitively (else 404 `repo_not_attached`).
+3. For `git-receive-pack`, reads the ref-update commands at the head of the
+   request body (`<old-sha> <new-sha> <ref>` pkt-lines up to the first flush).
+   For each update of `refs/heads/<default branch>` it needs an `approved`
+   approval of this thread with `kind: push_default_branch` and `details`
+   equal to `{repo: "<owner>/<repo>", ref, new_sha}`. The default branch is
+   the one GitHub reports for the repository (`default_branch`), which the
+   proxy may cache for five minutes. If any update lacks a matching approval
+   the proxy sends nothing to GitHub, reads and discards the rest of the
+   body, and answers with a `report-status` that rejects every update as
+   `ng <ref> approval_required: pushing to <branch> needs approval
+   (push_default_branch)`. Git prints this as a rejected push. A push
+   without the `report-status` capability is answered 403 instead.
+4. Adds a GitHub installation token scoped to that one repository and
+   streams the request to `https://github.com/{owner}/{repo}.git/…` and the
+   answer back, unchanged.
+
+**Configuration in the sandbox.** At start the daemon writes the agent
+user's git configuration so that remotes keep their GitHub URLs and the
+capsule records the canonical remote (`https://github.com/<owner>/<repo>.git`):
+
+```ini
+[url "https://cp.example/v1/git/github/"]
+    insteadOf = https://github.com/
+    insteadOf = git@github.com:
+    insteadOf = ssh://git@github.com/
+[credential "https://cp.example/v1/git/github/"]
+    helper = "/opt/nanode/bin/nanoded git-credential"
+```
+
+The URL is `config.git_proxy_url` from `welcome`. The credential helper asks
+the running daemon over its local socket (`$NANODE_HOME/run/daemon.sock`,
+method `git.credential`), which answers `username` `x-nanode`, `password`
+the current git token and `expires_at`, and answers nothing for any other
+host. The git token is therefore readable by processes in the sandbox; it
+reaches only the git proxy, which enforces the rules above.
+
+`pr.open` is carried out by the control plane with its own GitHub
+credentials. Opening a pull request against the default branch needs no
+approval.
+
+## WebSocket framing
+
+Text frames are JSON objects with a `t` field. Binary frames carry terminal
+bytes:
+
+```
+byte 0      kind: 1 = terminal input (control plane to daemon), 2 = terminal output (daemon to control plane)
+bytes 1-4   terminal number, unsigned 32-bit big-endian, from term.open's result
+bytes 5-    raw bytes, possibly none
+```
+
+Either side sends a WebSocket ping every 15 seconds and treats two missed
+pongs as a dead connection. The daemon reconnects with backoff from 0.25
+seconds to 10 seconds, with jitter, forever.
+
+## Handshake
+
+```json
+→ { "t": "hello", "protocol": 1, "daemon_version": "0.1.0", "boot_id": "…",
+    "harness": { "name": "pi", "version": "…" },
+    "start": "fresh",
+    "last_input_seq": 0, "next_event_n": 1,
+    "turn_id": "…",
+    "open_approvals": ["…"],
+    "capabilities": ["terminals", "desktop", "record"] }
+← { "t": "welcome", "protocol": 1, "thread_id": "…",
+    "session_token": "…", "proxy_token": "…", "git_token": "…",
+    "acked_event_n": 0,
+    "closed_turn_id": "…",
+    "resolved_approvals": [ { "approval_id": "…", "decision": "approved" } ],
+    "abort": { "reason": "user", "through_input_seq": 41 },
+    "config": { "model": "claude-opus-5-5", "repo": { }, "limits": { },
+                "git_user": { "name": "…", "email": "…" },
+                "git_proxy_url": "https://cp.example/v1/git/github/" },
+    "restore": { "manifest": { }, "blobs": { "sha256:…": "<signed GET URL>" } } }
+```
+
+`hello`:
+
+- `boot_id` is new each time the daemon process starts. It stays the same
+  across reconnects and across a VM pause and resume.
+- `start` is `fresh` (new VM, nothing restored yet), `resumed` (the same
+  daemon process reconnecting, for example after a pause), or `restarted`
+  (a new daemon process in a VM that already holds the thread's workspace).
+- `last_input_seq` is the daemon's input mark (events.md, guarantee 12).
+- `next_event_n` is the `n` of the next durable event the daemon will send.
+- `turn_id` is the daemon's open turn, omitted when none is open.
+- `open_approvals` lists the approvals the daemon is still waiting on.
+
+`welcome`:
+
+- `acked_event_n` is the highest `n` the control plane has taken for this
+  `boot_id` (0 for a new one). The daemon resends everything above it.
+- `closed_turn_id`, when present, is the daemon's open turn, which the
+  control plane has already closed. The daemon aborts that run, cancels the
+  inputs queued in it (`input.cancelled`, reason `turn_closed`), drops every
+  unacknowledged event that carries that `turn_id`, and numbers the events
+  it still holds from `acked_event_n + 1`.
+- `resolved_approvals` gives the decision for each of `open_approvals` that
+  was resolved while the daemon was away (including `cancelled`). It is
+  always written, possibly empty.
+- `abort`, when present, is an abort of the daemon's open turn that the
+  control plane could not deliver while the daemon was away, with the
+  fields of the `abort` message.
+- `restore`, when present, is a capsule to restore: the daemon must restore
+  it before it accepts input, and report the result with `restore.done`.
+- `config.repo` has the shape of the client protocol's `repo` and is
+  omitted for a thread without one. `config.git_user` is required.
+  `config.limits` is an object; version 1 names no fields in it, so a
+  reader treats it as opaque.
+- Optional fields are omitted when they have no value.
+
+After acting on `welcome` the daemon resends its unacknowledged events, then
+sends the repair delta for each open item ([events.md](events.md),
+Ephemeral deltas).
+
+**A new `boot_id`.** When `hello` carries a `boot_id` different from the
+last one the control plane saw for the thread and a turn is open, the
+control plane first closes that turn (`turn.completed`, `status: failed`,
+code `daemon_restarted`) and then answers `welcome` with `acked_event_n: 0`.
+
+The control plane closes the socket with these codes:
+
+| Code | Meaning | What the daemon does |
+|---|---|---|
+| 4400 | A message broke this protocol (for example an event type the daemon may not write, or a wrong `turn_id`) | Logs it, reconnects with backoff |
+| 4401 | Token missing, invalid or expired | Reads the boot file again (above), reconnects |
+| 4403 | The thread is not `waking`, `active` or `pausing` | Reconnects with backoff |
+| 4409 | A newer connection for the same sandbox replaced this one | Drops this connection. If it was a connection the daemon had already given up on, nothing more; if it was the one in use, reconnects with backoff. |
+| 4410 | The sandbox's generation is no longer current | Stops the harness and exits |
+| 4429 | Over the event rate (see [Quotas](#quotas)) | Reconnects with backoff and resends |
+
+## Daemon to control plane
+
+| `t` | Fields | Meaning |
+|---|---|---|
+| `hello` | above | First message on every connection |
+| `event` | `n`, `ts`, `type`, `turn_id?`, `data` | A durable event. The control plane assigns `seq`. |
+| `delta` | `item_id`, `kind`, `offset`, `text` | Ephemeral streamed text. No `thread_id`: the thread is the connection's. |
+| `status` | `turn_id?`, `last_input_seq`, `last_activity_at`, `terminals`, `desktop`, `dirty`, `harness` (`running`, `restarting`, `unavailable`) | Sent on every change and at least every 30 seconds. `terminals` and `desktop` have the shapes of `caught_up`'s in the client protocol. `dirty` means the workspace changed since the last capsule. |
+| `restore.done` | `ok`, `capsule_n`, `last_input_seq`, `error?` (`{code, message}`), `warnings` (strings; always written, possibly empty) | Result of a requested restore |
+| `req` | `id`, `key`, `method`, `params` | A request to the control plane (table below) |
+| `res` | `id`, `ok`, `result?`, `error?` | The answer to a control-plane request |
+
+`id` on `req` and `res` is an unsigned integer, unique per connection among
+the requests one sender makes. A method with no params sends `params: {}`;
+an absent or `null` `params` reads the same. A method with no result
+answers `ok: true` and omits `result`.
+
+### Requests the daemon makes
+
+Every daemon request carries a `key`, chosen by the daemon for one logical
+request and reused on every resend of it, across reconnects. `id` only pairs
+a `res` with its `req` on one connection. The control plane stores the
+result of each request, or the error when it is not `internal`, per thread
+and `key` for 24 hours, and answers a repeated `key` with the stored result
+without acting again.
+
+| `method` | `params` | `result` |
+|---|---|---|
+| `capsule.begin` | `blobs: [{sha256, bytes}]`, `sha256` being the bare digest (64 lower-case hex, no `sha256:` prefix, unlike the manifest's blob references) | `missing: [{sha256, put_url}]`. Answered from the control plane's blob records. Each `put_url` accepts one object at that blob's key. |
+| `capsule.commit` | `manifest` (without `n`) | `capsule_n`. See capsule.md for the checks. |
+| `artifact.begin` | `kind`, `title`, `mime`, `bytes`, `duration_ms?` | `artifact_id`, `put_url` |
+| `artifact.commit` | `artifact_id` | none. The control plane appends `artifact.created`. |
+| `artifact.link` | `kind`, `title`, `url` | `artifact_id`. For things stored elsewhere. |
+| `pr.open` | `repo` (`owner/name`), `head`, `base`, `title`, `body`, `draft?` | `url`, `number` |
+| `approval.request` | `kind`, `summary`, `details`, `item_id?` | `approval_id`. The decision arrives later as `approval.resolved`. No `expires_at`: the control plane sets that on `approval.requested` (never, in phase 1). |
+| `approval.cancel` | `approval_id` | none. The control plane resolves the approval `cancelled`, by `daemon`. Cancelling an approval already resolved does nothing. |
+| `secrets.list` | none | `secrets: [{name, value}]`: the user's secrets, for injection into the harness environment. Never logged, never in a capsule. |
+
+## Control plane to daemon
+
+| `t` | Fields | Meaning |
+|---|---|---|
+| `welcome` | above | Reply to `hello` |
+| `event.ack` | `n`, `seq` | Everything up to `n` is taken; `seq` is what `n` became, omitted when the event was dropped |
+| `input` | `seq`, `kind` (`message`, `trigger`), `mode` (`queue`, `steer`; required, and always `queue` for a trigger), `text`, `source?` | Deliver to the harness |
+| `abort` | `reason` (`user`, `max_turn`, `no_events`), `through_input_seq` | Stop the open turn. `through_input_seq` is the thread's newest input when the abort was asked for. |
+| `approval.resolved` | `approval_id`, `decision` (`approved`, `denied`, `cancelled`) | Answer to an earlier `approval.request` |
+| `token` | `proxy_token`, `git_token` | Fresh tokens, sent before the old ones expire |
+| `req` | `id`, `method`, `params` | A request to the daemon (table below) |
+| `res` | `id`, `ok`, `result?`, `error?` | The answer to a daemon request |
+
+### Requests the control plane makes
+
+| `method` | `params` | `result` |
+|---|---|---|
+| `capsule.write` | `reason` (`pause`, `manual`) | `capsule_n`, `skipped` (true when nothing changed; `capsule_n` is then the current one) |
+| `term.open` | `terminal_id?`, `cols`, `rows` | `terminal_id`, `number`, `cols`, `rows`, `created` |
+| `term.resize` | `number`, `cols`, `rows` | none |
+| `term.detach` | `number` | none |
+| `fs.read` | `path`, `max_bytes?` | a directory listing or file contents, as in the client protocol |
+| `git.diff` | none | per-repository diffs against base, as in the client protocol |
+| `desktop.start` | `width?`, `height?` | `display` (the X display as a string, such as `:1`), `web_port` (serves a noVNC page at `/vnc.html` and RFB over WebSocket at `/websockify`) |
+| `desktop.stop` | none | none |
+| `desktop.control` | `holder` | none |
+| `shutdown` | `reason` (a free string) | none. Stop the harness cleanly and exit. |
+
+Every control-plane request is safe to repeat except `term.open` without
+`terminal_id`, which creates another terminal. `capsule.write` while a
+capsule is being written waits for that write and then writes again if
+anything changed.
+
+An error is `{ "code": "…", "message": "…" }`. A request that gets no answer
+in 60 seconds (300 for `capsule.write`) has failed.
+
+## Inputs and turns
+
+- On every connection the control plane sends every input above the
+  daemon's mark, in `seq` order, once per connection. The mark is
+  `hello.last_input_seq`; when `welcome` carries a restore, the control
+  plane waits for `restore.done` and uses its `last_input_seq`.
+- The daemon drops an input it already holds in the harness's queue or has
+  already consumed. Every other input it hands to the harness as
+  [harness-pi.md](harness-pi.md) says, and records the input's fate with
+  `turn.started`, `input.consumed` or `input.cancelled` (events.md).
+- The daemon reports its mark in `status` whenever it moves. The control
+  plane mirrors it into `threads.delivered_input_seq`, and uses that only to
+  decide whether a thread has inputs waiting.
+- The daemon emits `turn.started` when the harness begins a run and
+  `turn.completed` when the run has settled with nothing queued. Then it
+  writes a capsule.
+- On `abort` the daemon cancels the inputs queued in the harness
+  (`input.cancelled` with the abort's `reason`), stops the harness's current
+  work, and emits `turn.completed` with `status: aborted` and `aborted_by`
+  set to the reason. An input at or below `through_input_seq` that reaches
+  the daemon afterwards is cancelled the same way and never starts a turn;
+  an input above it is new work and does. With no turn open, `abort` only
+  cancels such late inputs.
+- If the harness process dies, the daemon emits `turn.completed` with
+  `status: failed` and code `harness_crashed` for any open turn, restarts
+  the harness resuming its session, posts a `notice` (`harness_restarted`),
+  and hands the restarted harness the inputs it was still holding, in `seq`
+  order.
+
+### Turn limits
+
+The control plane watches the open turn. When it has been open for the
+user's `max_turn_secs`, or the daemon has shown no activity for it for 15
+minutes, the control plane sends `abort` with reason `max_turn` or
+`no_events`. Activity is an event, a delta, or a `status` whose
+`last_activity_at` has moved. The daemon moves `last_activity_at` on every
+harness event and, while a tool call is executing and its process is alive,
+at least once a minute, so a long silent build is not mistaken for a hung
+run; a tool that never returns is bounded by `max_turn_secs`. If no `turn.completed` arrives within 60 seconds it treats the
+daemon as lost at once: it bumps the generation (closing the socket with
+4410), closes the turn with code `daemon_lost`, and re-drives the thread.
+
+## Liveness
+
+A paused machine keeps its TCP connection without knowing it is dead. When
+the control plane has paused a sandbox it closes the daemon's socket (1001);
+the daemon finds it closed when the machine resumes and reconnects at once.
+
+The control plane considers a sandbox's daemon lost when its socket has been
+closed for 120 seconds while the thread is `active`. It then closes any open
+turn (events.md, guarantee 5) and re-drives the thread through `waking`.
+
+When the control plane has closed a turn itself (`daemon_lost` or
+`daemon_restarted`), it appends one `trigger.received` with source
+`recovery` once a daemon is connected again, telling the agent its last run
+was interrupted and to check the workspace before continuing. It does so at
+most once per closed turn.
+
+A daemon that cannot reach the control plane keeps buffering durable events,
+up to 10,000 events or 64 MiB. It aborts its open turn (reason `offline`)
+after 90 seconds without the control plane, or at once when the buffer is
+full; an agent that cannot report is not allowed to keep working unobserved.
+Events from those 90 seconds reach the log when the daemon reconnects,
+unless the control plane has meanwhile closed the turn; then they are
+acknowledged and dropped. That gap in the record is bounded by the 90
+seconds.
+
+## Secrets
+
+The daemon asks for the user's secrets with `secrets.list` and puts them in
+the harness's environment. Before anything leaves the sandbox it replaces
+each exact secret value of at least 8 characters, and each of its own
+tokens, with `[redacted:<name>]` in events, in deltas, and in the capsule's
+copy of the harness session log. This is best effort: a value that was
+encoded, split across deltas or printed in part passes through.
+
+## Quotas
+
+Per-thread limits. Defaults are configuration of the control plane.
+
+| Limit | Default | Exceeded |
+|---|---|---|
+| Artifact size | 512 MiB per artifact, 5 GiB per thread | `artifact.begin` fails with `quota_exceeded` |
+| Capsule size | 512 MiB per blob, 2 GiB per capsule (`total_bytes`) | `capsule.begin` or `capsule.commit` fails with `quota_exceeded` |
+| Event rate | 100 events per second, averaged over 10 seconds | The socket is closed with 4429; the daemon backs off and resends |
+| Request rate | 20 daemon requests per second, averaged over 10 seconds | The request fails with `quota_exceeded` |
+
+## Codes
+
+| Code | Where | Meaning |
+|---|---|---|
+| `invalid_request` | `res` either way | Missing or malformed params |
+| `unknown_method` | `res` either way | A method this side does not serve |
+| `internal` | `res` either way | A fault on the answering side; the request may be retried with the same `key` |
+| `quota_exceeded` | `res` from the control plane | Over a limit in [Quotas](#quotas) |
+| `manifest_invalid` | `res` to `capsule.commit` | Wrong `thread_id`, a malformed blob reference, or an unknown `schema` |
+| `blob_missing` | `res` to `capsule.commit` | A referenced blob is not in storage |
+| `blob_too_large` | `res` to `capsule.begin`, `capsule.commit` | A blob over the per-blob cap |
+| `artifact_not_found` | `res` to `artifact.commit` | No such artifact, or its bytes were not uploaded |
+| `approval_not_found` | `res` to `approval.cancel` | No such approval in this thread |
+| `repo_not_attached` | `res` to `pr.open`; git proxy 404 | The repository is not the thread's |
+| `github_error` | `res` to `pr.open`; git proxy 502 | GitHub did not answer as expected |
+| `terminal_not_found` | `res` from the daemon | No terminal with that number or id |
+| `path_not_found` | `res` to `fs.read` | No such path |
+| `desktop_unavailable` | `res` to `desktop.*` | The image has no desktop |
+| `harness_unavailable` | `res` from the daemon | The harness is not running (three crashes in five minutes) |
+| `unauthorized` | git proxy 401 | Missing or invalid git token |
+| `thread_not_running` | model and git proxy 403 | The thread is not `waking`, `active` or `pausing` |
+| `proxy_unauthorized` | model proxy 401 | Missing, invalid or expired proxy token |
+| `budget_exceeded` | model proxy 402 | The thread or monthly budget is spent |
+| `approval_required` | git proxy `report-status` | A push to the default branch without a matching approval |
+
+The model proxy passes the provider's own errors (for example 429 and 529)
+through unchanged. Its own errors and the git proxy's have the client
+protocol's error body, `{"error": {"code", "message"}}`. The model proxy's
+body also carries Anthropic's error envelope so the harness can read it:
+
+```json
+{ "type": "error", "error": { "type": "<anthropic error type>", "message": "…", "code": "<nanode code>" } }
+```
+
+Close codes are listed under [Handshake](#handshake).
+
+## Harness mapping
+
+The daemon translates the harness's own events into Nanode's. The mapping
+for Pi is in [harness-pi.md](harness-pi.md). Nothing outside the daemon
+depends on it.

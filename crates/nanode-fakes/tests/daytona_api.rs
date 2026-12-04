@@ -1,0 +1,131 @@
+//! The fake Daytona's own HTTP surface, without the adapter. These pin the
+//! fake's behaviour (fake-only: what real Daytona does here is in part a
+//! guess, listed in the fake's module docs).
+
+use std::time::Duration;
+
+use nanode_fakes::daytona::{FakeDaytona, FakeDaytonaConfig};
+use serde_json::{Value, json};
+
+struct Api {
+    fake: FakeDaytona,
+    http: reqwest::Client,
+}
+
+impl Api {
+    async fn start() -> Self {
+        let cfg = FakeDaytonaConfig {
+            transition: Duration::from_millis(50),
+            destroyed_linger: Duration::from_millis(50),
+            ..FakeDaytonaConfig::default()
+        };
+        let fake = FakeDaytona::start(cfg).await.expect("fake starts");
+        let http = reqwest::Client::builder().no_proxy().build().expect("client");
+        Self { fake, http }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.fake.api_url())
+    }
+
+    async fn call(&self, method: reqwest::Method, url: &str, body: Option<Value>) -> (u16, Value) {
+        let mut rb = self.http.request(method, url).bearer_auth(self.fake.api_key());
+        if let Some(b) = body {
+            rb = rb.json(&b);
+        }
+        let r = rb.send().await.expect("request");
+        let status = r.status().as_u16();
+        let body = r.json().await.unwrap_or(Value::Null);
+        (status, body)
+    }
+
+    async fn sandbox(&self, id: &str) -> Value {
+        self.call(reqwest::Method::GET, &self.url(&format!("/sandbox/{id}")), None)
+            .await
+            .1
+    }
+
+    async fn started(&self, name: &str, snapshot: &str) -> Value {
+        let (status, body) = self
+            .call(
+                reqwest::Method::POST,
+                &self.url("/sandbox"),
+                Some(json!({"name": name, "snapshot": snapshot})),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let id = body["id"].as_str().expect("id").to_owned();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let sb = self.sandbox(&id).await;
+            if sb["state"] == "started" {
+                return sb;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "never started: {sb}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_key_is_401_on_both_apis_fake_only() {
+    let api = Api::start().await;
+    let sb = api.started("auth", "nanode-vm").await;
+    let toolbox = format!(
+        "{}/{}/process/execute",
+        sb["toolboxProxyUrl"].as_str().expect("toolbox"),
+        sb["id"].as_str().expect("id")
+    );
+    for url in [api.url("/sandbox"), toolbox] {
+        let r = api
+            .http
+            .get(&url)
+            .bearer_auth("nanode-dummy-wrong")
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(r.status(), 401, "{url}");
+        let r = api.http.get(&url).send().await.expect("request");
+        assert_eq!(r.status(), 401, "{url}");
+    }
+    api.fake.shutdown().await;
+}
+
+#[tokio::test]
+async fn names_are_unique_and_containers_cannot_pause_fake_only() {
+    let api = Api::start().await;
+    let vm = api.started("same-name", "nanode-vm").await;
+    let (status, _) = api
+        .call(
+            reqwest::Method::POST,
+            &api.url("/sandbox"),
+            Some(json!({"name": "same-name", "snapshot": "nanode-vm"})),
+        )
+        .await;
+    assert_eq!(status, 409);
+
+    let ctr = api.started("ctr", "nanode-ctr").await;
+    let pause = api.url(&format!("/sandbox/{}/pause", ctr["id"].as_str().expect("id")));
+    assert_eq!(api.call(reqwest::Method::POST, &pause, None).await.0, 422);
+
+    // While a VM is paused its toolbox does not answer, and a second
+    // lifecycle call during the transition is 409.
+    let id = vm["id"].as_str().expect("id");
+    let pause = api.url(&format!("/sandbox/{id}/pause"));
+    assert_eq!(api.call(reqwest::Method::POST, &pause, None).await.0, 200);
+    assert_eq!(api.call(reqwest::Method::POST, &pause, None).await.0, 409);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while api.sandbox(id).await["state"] != "paused" {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let execute = format!(
+        "{}/{id}/process/execute",
+        vm["toolboxProxyUrl"].as_str().expect("toolbox")
+    );
+    let (status, _) = api
+        .call(reqwest::Method::POST, &execute, Some(json!({"command": "true"})))
+        .await;
+    assert_eq!(status, 502);
+    api.fake.shutdown().await;
+}

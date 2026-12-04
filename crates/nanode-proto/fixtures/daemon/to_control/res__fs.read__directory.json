@@ -1,0 +1,11 @@
+{
+  "t": "res",
+  "id": 11,
+  "ok": true,
+  "result": {
+    "entries": [
+      { "name": "retry.ts", "kind": "file", "bytes": 1840 },
+      { "name": "__tests__", "kind": "directory" }
+    ]
+  }
+}

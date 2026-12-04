@@ -1,0 +1,13 @@
+{
+  "thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01",
+  "seq": 110,
+  "ts": "2026-12-03T01:01:40.012Z",
+  "type": "turn.completed",
+  "turn_id": "0193a6c4-9c00-7d2e-8b11-3c4d5e6f7a09",
+  "data": {
+    "status": "failed",
+    "error": { "code": "daemon_restarted", "message": "The daemon restarted with the turn open." },
+    "usage": { "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "model_calls": 0, "model_cost_usd_micros": 0 },
+    "duration_ms": 2210
+  }
+}

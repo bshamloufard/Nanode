@@ -1,0 +1,12 @@
+# Secret scanning for CI. Extends the default rules. Nothing is exempt by
+# path: fakes generate their keys at run time, and the only strings allowed
+# through are ones that say they are fake.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Strings that declare themselves fake"
+regexes = [
+  '''sk-ant-fake-[A-Za-z0-9-]+''',
+  '''nanode-dummy-[A-Za-z0-9-]+''',
+]

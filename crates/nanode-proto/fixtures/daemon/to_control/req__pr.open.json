@@ -1,0 +1,14 @@
+{
+  "t": "req",
+  "id": 23,
+  "key": "pr-toolu_01Pu7e0",
+  "method": "pr.open",
+  "params": {
+    "repo": "acme/web",
+    "head": "nanode/fix-flaky-login",
+    "base": "main",
+    "title": "Fix flaky login test",
+    "body": "The session cookie was written after the redirect. Await the write before redirecting.",
+    "draft": true
+  }
+}

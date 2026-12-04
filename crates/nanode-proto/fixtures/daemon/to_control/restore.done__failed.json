@@ -1,0 +1,8 @@
+{
+  "t": "restore.done",
+  "ok": false,
+  "capsule_n": 9,
+  "last_input_seq": 0,
+  "error": { "code": "internal", "message": "git bundle verify failed: the bundle requires 4f2a9b7c, which is not in the repository." },
+  "warnings": []
+}

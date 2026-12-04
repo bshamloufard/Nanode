@@ -1,0 +1,10 @@
+{
+  "idle_to_warm_secs": 900,
+  "warm_to_cold_secs": 604800,
+  "max_active_threads": 3,
+  "max_turn_secs": 3600,
+  "thread_budget_usd_micros": 20000000,
+  "monthly_budget_usd_micros": 200000000,
+  "default_model": "claude-opus-5-5",
+  "notify": { "turn_done": true, "needs_input": true, "artifact": false }
+}

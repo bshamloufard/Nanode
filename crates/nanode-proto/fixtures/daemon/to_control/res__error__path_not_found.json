@@ -1,0 +1,1 @@
+{ "t": "res", "id": 34, "ok": false, "error": { "code": "path_not_found", "message": "No such path: web/src/nope." } }

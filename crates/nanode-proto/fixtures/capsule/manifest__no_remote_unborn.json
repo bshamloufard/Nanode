@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "thread_id": "0193a1f0-55aa-7c3a-9f00-0000000000b2",
+  "n": 1,
+  "created_at": "2026-12-02T09:15:00.000Z",
+  "at_seq": 4,
+  "last_input_seq": 1,
+  "daemon_version": "0.1.0",
+  "harness": {
+    "name": "pi",
+    "version": "1.7.0",
+    "session": { "blob": "sha256:5bb9e8c94d370532a2d572be917d263f38c4839f56affd576bd2c8ec0a521f3d", "bytes": 1810, "format": "tar+zstd" },
+    "session_id": "0193a1f0-55aa-7c3a-9f00-0000000000b2"
+  },
+  "repos": [
+    {
+      "path": "scratch",
+      "branch": "main",
+      "pushed": false,
+      "bundle": { "blob": "sha256:d6b1a801ef2783f39846e4fc06754995158947890960ed710619cce0b7be6731", "bytes": 377, "format": "git-bundle" },
+      "wip_index_commit": "1f2e3d4c5b6a79887766554433221100ffeeddcc",
+      "wip_worktree_commit": "2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d"
+    }
+  ],
+  "env": {
+    "base_image": "nanode-base:2026-12-01",
+    "installed": { "apt": [], "npm_global": [], "pip": [], "steps": [] }
+  },
+  "omitted": [],
+  "total_bytes": 2187
+}

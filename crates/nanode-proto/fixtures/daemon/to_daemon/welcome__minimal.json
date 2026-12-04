@@ -1,0 +1,16 @@
+{
+  "t": "welcome",
+  "protocol": 1,
+  "thread_id": "0193a1f0-55aa-7c3a-9f00-0000000000b2",
+  "session_token": "nanode-dummy-session-token-2",
+  "proxy_token": "nanode-dummy-proxy-token-2",
+  "git_token": "nanode-dummy-git-token-2",
+  "acked_event_n": 0,
+  "resolved_approvals": [],
+  "config": {
+    "model": "claude-opus-5-5",
+    "limits": {},
+    "git_user": { "name": "Nanode", "email": "nanode-bot@users.noreply.example" },
+    "git_proxy_url": "https://cp.example/v1/git/github/"
+  }
+}
