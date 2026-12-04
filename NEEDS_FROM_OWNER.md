@@ -1,8 +1,10 @@
 # Needed from the owner
 
 Everything the build needs from you, why, and what it blocks, in one list.
-The backend is built and its tests pass, **against fakes only**: no real
-Daytona, Anthropic, Supabase, GitHub or Apple service has been called.
+The backend is built, and since 2026-12-04 it runs on real Supabase,
+Railway, Daytona and Anthropic accounts (see "Where things stand"). No
+GitHub App or Apple service has been called, and most of the tests still
+pass **against fakes only**.
 Give secrets as environment variables (Railway's variables, or a local
 `.env` that is never committed), never in the repository or in a chat.
 `nanode-control --check-config` tells you which are missing or malformed
@@ -13,75 +15,64 @@ deploying their own Nanode can read "you" as themselves; items 5 and 23
 (this repository's pull requests) and the offers to do things through
 the owner's connected accounts are not theirs.
 
-## Where things stand (2026-12-04)
+## Where things stand (2026-12-04, after the first real run)
 
-The code is on `main`. **Nothing has yet run end to end on real
-services.** What is real so far:
+**The backend runs on your real accounts.** The service is up on Railway
+(`https://nanode-control-production.up.railway.app`), and real threads
+have run end to end through it on Daytona container sandboxes with the
+command-line client: a plain answer, a turn using tools, a turn using the
+browser, an idle thread stopped and woken again. The record, with what it
+found and what has still never run for real, is
+[docs/reports/real-services-2026-12-04.md](docs/reports/real-services-2026-12-04.md).
+Each of those was done once, by hand. Everything not named there (the
+GitHub App's features, recordings, the live view, terminals, restoring a
+cold thread, push notifications) has still passed against fakes only.
 
-- **Supabase** (project `cdvgqkoxdboovkbrxixq`): new sign-ups and anonymous
-  sign-ins are off, the database password and the service's secret key are
-  set, the private bucket `nanode` exists, the site URL is the Railway
-  address.
-- **Railway** (project `nanode`, service `nanode-control`,
-  `https://nanode-control-production.up.railway.app`): its source is this
-  repository's `main`, but **a push does not deploy by itself yet**:
-  Railway says "no one in the project has access to" the repository, so
-  it reads it as any public repository and gets no notice of a push
-  (needed item 3 below). Until then a deploy is started by API. Railway
-  builds the image. The service then stops
-  at start and names what it lacks: who may sign in, the model key, the
-  Daytona key and snapshot, the two storage keys. It reports the database,
-  sign-in and secrets settings as ok. That is a refusal to start, not a
-  running service, and no request has been served.
-- **The sandbox image** is in the registry:
-  `ghcr.io/bshamloufard/nanode-sandbox:<git sha>`, pushed by the workflow
-  on `main`. The package is private.
-- **Daytona**: the key works. The account has no Linux VM sandboxes (no
-  quota for that class, and the VM snapshots are offered in no region),
-  and **you decided on 2026-12-04 to use container sandboxes instead**
-  (decision 0021). Nanode now takes either, by `DAYTONA_SANDBOX_CLASS`.
-  On a real container sandbox the daemon's kind of firewall rules load
-  and take effect and the Railway address answers. The image package is
-  public now and Daytona pulled it: the container snapshot
-  `nanode-ctr-ce322032d63c` exists, and in a sandbox made from it the
-  browser, a screenshot and a screen recording worked when started by
-  hand. The daemon itself has not run there yet; that needs the service
-  running on Railway. Four things a container changes: Chrome's own
-  sandbox does not start in it, so the browser runs without that layer
-  (the daemon does this by itself and says so in its log); it shares the host's kernel (weaker
-  isolation than a VM); it cannot be paused with its memory, so an idle
-  thread's processes and terminals end and the daemon starts again on
-  resume (files are kept); and on this account's tier a sandbox reaches
-  only a list of common hosts (GitHub, npm, PyPI and the like), not the
-  open web, so the agent's browser cannot open arbitrary sites.
-- **GitHub's CI is not reliably green on `main`.** Ten tests have failed
-  there at one time or another, a different one each run, because they
-  assume a faster machine than GitHub's two-core runner. Four are fixed;
-  the rest, and the pattern behind them, are being worked on (item 23).
-  The last two runs on `main` were red for this reason.
+Things to know:
+
+- **Your sign-in exists**, for the one address you allowed, with a random
+  password you do not have (needed item 1 below). New sign-ups are off.
+- **Containers, not VMs** (your decision of 2026-12-04, decision 0021):
+  weaker isolation than a VM, no pause with memory (an idle thread's
+  processes and terminals end; its files are kept), and Chrome runs
+  without its own sandbox.
+- **Your Daytona tier is small for this.** Two machines run at once and
+  three exist at once, running or stopped, because a stopped machine
+  keeps its disk. After three threads a fourth waits until you delete one
+  or one goes cold (three days by default; `nanode settings` can lower
+  that to an hour). And a sandbox reaches only some hosts (GitHub, npm,
+  PyPI and the like), so the agent's browser shows many pages unstyled or
+  not at all.
+- **A push to `main` deploys on Railway**, now that Railway has access to
+  the repository.
+- **GitHub's CI is not reliably green on `main`**: tests that assume a
+  faster machine than GitHub's two-core runner fail there, a different
+  one each run. Being worked on (item 23).
 
 What is needed from you now, in order:
 
-1. **Daytona** (item 1): a key with no expiry for the service; the
-   present one ends 2026-12-11. (Containers are decided; nothing else is
-   needed from Daytona. A higher tier would open the web to the agent's
-   browser and raise the limit of two machines at once; that is a paid
-   step and yours to choose later.)
-2. ~~Let Daytona pull the sandbox image~~ Done 2026-12-04: the package
-   is public and the snapshot is made.
-3. **Railway's access to the repository**, so that a push to `main`
-   deploys: in Railway, Account Settings, connect your GitHub account;
-   and at github.com/settings/installations give the Railway app access
-   to `bshamloufard/Nanode`. Then, in the service's Settings, Source,
-   disconnect and connect the repository again (or tell me and I will).
-4. **Who may sign in** (item 16): the email addresses.
-5. **Three values pasted into Railway's variables** (project `nanode`,
-   service `nanode-control`, Variables): `ANTHROPIC_API_KEY` (item 4),
-   `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` (item 7; Supabase,
-   Storage, S3 Configuration, New access key).
-6. **The GitHub App** (item 12), one click from the manifest
-   (`docs/github-app-manifest.json`; the README says how).
-7. Later: the Supabase plan (item 7), and the items of the iOS track.
+1. **Set your own password**, when you want to sign in yourself. In
+   Supabase, SQL Editor, run this with your address and a password of
+   your own in place of the words in capitals:
+   `update auth.users set encrypted_password =
+   extensions.crypt('YOUR PASSWORD', extensions.gen_salt('bf'))
+   where email = 'YOUR ADDRESS';`
+   Then `nanode login --email <your address>` asks for it.
+2. **A Daytona key with no expiry** (item 1), if the one you pasted into
+   Railway has an end date: the service stops making machines the day it
+   ends.
+3. **Decide about Daytona's limits**: stay on this tier and live with
+   three threads at a time; or raise the tier (a paid step, yours to
+   take), which would also open the web to the agent's browser; or tell
+   me to make the service free the longest-idle machine by itself when it
+   needs room (the thread stays, restored from its capsule when next
+   used).
+4. **The GitHub App** (item 12), one click from the manifest
+   (`docs/github-app-manifest.json`; the README says how). Without it the
+   agent cannot clone private repositories, push or open pull requests.
+5. Later: the Supabase plan (item 7; on the free plan a file over 50 MB
+   is refused), `CRON_SHARED_SECRET` (item 10), and the items of the iOS
+   track.
 
 ## In what order (as first written)
 
