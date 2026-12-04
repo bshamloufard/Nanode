@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
-# Make a Daytona snapshot of class linux-vm from Nanode's sandbox image, wait
-# until it is active, and print the DAYTONA_SNAPSHOTS value that names it.
+# Make a Daytona snapshot (class linux-vm, or container) from Nanode's sandbox
+# image, wait until it is active, and print the DAYTONA_SNAPSHOTS value.
 #
-# Usage: scripts/daytona-snapshot.sh <image-ref> [name]
+# Usage: [DAYTONA_SANDBOX_CLASS=container] scripts/daytona-snapshot.sh <image-ref> [name]
 #   image-ref  the pushed image, with a tag or a digest, for example
 #              ghcr.io/<owner>/nanode-sandbox:<git sha> (what
 #              .github/workflows/sandbox-image.yml pushes)
-#   name       the snapshot's name; default nanode-vm-<tag>, with a
-#              40-character git sha cut to its first 12
+#   name       the snapshot's name; default nanode-vm-<tag> (nanode-ctr-<tag>
+#              for a container), a 40-character git sha cut to its first 12
 # Environment:
+#   DAYTONA_SANDBOX_CLASS          linux-vm (the default) or container: the
+#                                  snapshot's class, which must be the one the
+#                                  control plane's setting of the same name
+#                                  asks for (decision 0021)
 #   DAYTONA_API_KEY                the key (required; never printed)
 #   DAYTONA_API_URL                default https://app.daytona.io/api
 #   DAYTONA_TARGET                 the region the snapshot is made in (us or
@@ -21,7 +25,8 @@
 # What it sends follows Daytona's documentation (snapshots page, "VM
 # snapshots"): a linux-vm snapshot is made only from an image reference in
 # a registry, with a tag or a digest; Daytona refuses the tags latest, lts
-# and stable, and so does this script, before any request. The size is
+# and stable, and so does this script, before any request, for either
+# class (a container snapshot is made from the same reference). The size is
 # Nanode's `medium` machine (crates/nanode-sandbox/src/daytona/config.rs,
 # default_sizes): 2 vCPU, 4 GB memory, 8 GB disk. Daytona sizes a sandbox
 # from its snapshot, and the CLI's defaults (1/1/3) are smaller, so the size
@@ -35,6 +40,12 @@ die() { echo "daytona-snapshot: $*" >&2; exit 1; }
 [ $# -ge 1 ] && [ $# -le 2 ] || usage
 case "$1" in -h|--help) usage ;; esac
 ref="$1"
+class="${DAYTONA_SANDBOX_CLASS:-linux-vm}"
+case "$class" in
+  linux-vm) prefix=nanode-vm ;;
+  container) prefix=nanode-ctr ;;
+  *) die "DAYTONA_SANDBOX_CLASS must be linux-vm or container" ;;
+esac
 command -v curl >/dev/null || die "curl is needed"
 command -v jq >/dev/null || die "jq is needed"
 [ -n "${DAYTONA_API_KEY:-}" ] || die "DAYTONA_API_KEY is not set"
@@ -64,7 +75,7 @@ if [ $# -ge 2 ]; then
 else
   short="${tag:-${digest#sha256:}}"
   if printf '%s' "$short" | grep -Eq '^[0-9a-f]{40,64}$'; then short="${short:0:12}"; fi
-  name="nanode-vm-$short"
+  name="$prefix-$short"
 fi
 printf '%s' "$name" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' \
   || die "the snapshot name \"$name\" may hold only letters, digits, '.', '_' and '-' (at most 63)"
@@ -116,10 +127,10 @@ case "$code" in
     echo "snapshot $name already exists for $ref; waiting for it"
     ;;
   404)
-    jq -cn --arg name "$name" --arg image "$ref" --arg region "$TARGET" \
-      '{name: $name, imageName: $image, sandboxClass: "linux-vm", cpu: 2, memory: 4, disk: 8}
+    jq -cn --arg name "$name" --arg image "$ref" --arg class "$class" --arg region "$TARGET" \
+      '{name: $name, imageName: $image, sandboxClass: $class, cpu: 2, memory: 4, disk: 8}
        + (if $region == "" then {} else {regionId: $region} end)' >"$scratch/create.json"
-    echo "creating snapshot $name from $ref (linux-vm, 2 vCPU, 4 GB, 8 GB disk${TARGET:+, region $TARGET})"
+    echo "creating snapshot $name from $ref ($class, 2 vCPU, 4 GB, 8 GB disk${TARGET:+, region $TARGET})"
     api POST /snapshots "$scratch/create.json"
     case "$code" in
       200|201) ;;
@@ -162,12 +173,15 @@ while :; do
   sleep "$POLL"
 done
 
-class="$(field sandboxClass)"
-[ "$class" = linux-vm ] || die "snapshot $name is active but of class ${class:-unknown}, not linux-vm; Nanode refuses it"
+have="$(field sandboxClass)"
+[ "$have" = "$class" ] || die "snapshot $name is active but of class ${have:-unknown}, not $class; Nanode refuses it with DAYTONA_SANDBOX_CLASS=$class"
 echo "snapshot $name is active: $(jq -c '{sandboxClass, cpu, mem, disk, size, regionIds}' "$scratch/body" 2>/dev/null)"
 echo
 echo "Set on the control plane:"
 echo "DAYTONA_SNAPSHOTS=$(jq -cn --arg n "$name" '{default: {medium: $n}}')"
+if [ "$class" != linux-vm ]; then
+  echo "DAYTONA_SANDBOX_CLASS=$class"
+fi
 if [ -n "$TARGET" ]; then
   echo "DAYTONA_TARGET=$TARGET"
 else

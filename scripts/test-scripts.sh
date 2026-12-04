@@ -607,6 +607,28 @@ check "an image by digest, with a name given, is made" test "$status" = 0
 check "  under that name, with no region when none is set" has "$d/requests" \
   "\"name\":\"nanode-vm-digest\",\"imageName\":\"ghcr.io/o/nanode-sandbox@$digest\",\"sandboxClass\":\"linux-vm\",\"cpu\":2,\"memory\":4,\"disk\":8}"
 
+check "  the default class is not printed as a setting" lacks "$d/out" "DAYTONA_SANDBOX_CLASS="
+
+# Decision 0021: a container snapshot, by the same setting the control
+# plane reads.
+snap DAYTONA_SANDBOX_CLASS=container -- "ghcr.io/o/nanode-sandbox:$sha"
+check "DAYTONA_SANDBOX_CLASS=container: the snapshot is made and waited for" test "$status" = 0
+check "  named nanode-ctr- after the sha's first 12" has "$d/requests" "GET /api/snapshots/nanode-ctr-0123456789ab "
+check "  of class container, Nanode's medium size" has "$d/requests" \
+  "POST /api/snapshots auth-ok {\"name\":\"nanode-ctr-0123456789ab\",\"imageName\":\"ghcr.io/o/nanode-sandbox:$sha\",\"sandboxClass\":\"container\",\"cpu\":2,\"memory\":4,\"disk\":8}"
+check "  it prints the DAYTONA_SNAPSHOTS value" has "$d/out" 'DAYTONA_SNAPSHOTS={"default":{"medium":"nanode-ctr-0123456789ab"}}'
+check "  and the class to set" has "$d/out" "DAYTONA_SANDBOX_CLASS=container"
+check "  the key is not printed" lacks "$d/out" "nanode-dummy-daytona-key"
+snap DAYTONA_SANDBOX_CLASS=container -- "ghcr.io/o/nanode-sandbox@$digest" nanode-vm-digest
+check "an existing snapshot of the other class: refused" failed_quickly
+check "  naming both classes" has "$d/out" "of class linux-vm, not container"
+check "  without a create" lacks "$d/requests" "POST"
+check "  without the DAYTONA_SNAPSHOTS line" lacks "$d/out" "DAYTONA_SNAPSHOTS="
+snap DAYTONA_SANDBOX_CLASS=vm -- "ghcr.io/o/nanode-sandbox:$sha"
+check "another class: refused" failed_quickly
+check "  naming the two it takes" has "$d/out" "DAYTONA_SANDBOX_CLASS must be linux-vm or container"
+check "  before any request" no_request
+
 snap -- ghcr.io/o/nanode-sandbox:broken
 check "a failed build: it stops non-zero" failed_quickly
 check "  printing the state" has "$d/out" "ended in state build_failed"
