@@ -445,8 +445,17 @@ async fn a_missed_start_is_picked_up_by_the_next_tick() {
     let b = app.thread(&token).await;
     app.message(&token, a, "m-a", "go").await;
     let _a = run(&app, &next_boot(&app, &mut seen).await).await;
+    let starts = app.core.queue_starts_finished();
     app.message(&token, b, "m-b", "go").await;
     eventually("b queued", || async { queued(&app, user).await == [b] }).await;
+    // Queuing B starts the queue once more in the background (a slot may
+    // have been given back meanwhile). Made after that has looked, the
+    // moves below are the only ones nobody was told of; a start still to
+    // come would find A's slot free and start B itself.
+    eventually("the queue started once more", || async {
+        app.core.queue_starts_finished() > starts
+    })
+    .await;
 
     // The process that paused A's machine and moved A out of its slot died
     // before it started the queue: the moves are made here, with nobody

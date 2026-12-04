@@ -69,6 +69,8 @@ enum Attempt {
 #[derive(Debug, Default)]
 pub struct Promotions {
     pending: Mutex<HashMap<Option<Uuid>, bool>>,
+    /// Starts that ran to the end with nothing more asked of them.
+    finished: std::sync::atomic::AtomicU64,
 }
 
 impl Promotions {
@@ -105,6 +107,7 @@ impl Promotions {
             }
             _ => {
                 pending.remove(&key);
+                self.finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 false
             }
         }
@@ -129,6 +132,12 @@ pub struct SweepReport {
 }
 
 impl Core {
+    /// How many background queue starts ([`Core::slot_freed`]) have run to
+    /// the end, for tests that must know a start asked for has finished.
+    pub fn queue_starts_finished(&self) -> u64 {
+        self.promotions.finished.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Wake a thread in the background.
     pub fn wake_soon(&self, thread_id: Uuid, reason: ThreadStateReason) {
         let core = self.clone();
