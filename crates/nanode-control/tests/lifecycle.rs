@@ -416,7 +416,10 @@ async fn a_daemon_gone_for_too_long_closes_the_turn_and_restores_the_thread() {
     assert_eq!(app.state(thread).await, "active");
     let before = app.core.store.thread(thread).await.unwrap().unwrap().generation;
     drop(d);
+    // Unseen for longer than `daemon_lost_after`, and no longer connected:
+    // the server sees the close a moment after the test makes it.
     tokio::time::sleep(Duration::from_millis(500)).await;
+    app.wait_daemon_gone(thread).await;
     app.core.tick().await.unwrap();
     // Re-driven, not failed (phase 3): a new generation, the old machine
     // destroyed before the new one is made.

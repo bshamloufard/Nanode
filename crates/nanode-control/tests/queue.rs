@@ -321,7 +321,10 @@ async fn every_way_into_a_machine_goes_through_the_gate() {
     set_cap(&app, &token, 2).await;
     app.provider.with(|s| s.reset_high_water());
     drop(r);
+    // Unseen for longer than `daemon_lost_after`, and no longer connected:
+    // the server sees the close a moment after the test makes it.
     tokio::time::sleep(Duration::from_millis(400)).await;
+    app.wait_daemon_gone(lost).await;
     let core = app.core.clone();
     let tick = tokio::spawn(async move { core.tick().await });
     let sends =

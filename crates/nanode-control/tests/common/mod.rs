@@ -1364,6 +1364,18 @@ impl TestApp {
     }
 
     /// Wait until the thread is in `state`.
+    /// Until the service has seen the thread's daemon connection end: a
+    /// test's side closing it is not enough for the service to know.
+    pub async fn wait_daemon_gone(&self, thread: Uuid) {
+        let gone = tokio::time::timeout(WAIT, async {
+            while self.core.hub.daemon(thread).is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(gone.is_ok(), "the service still has {thread}'s daemon");
+    }
+
     pub async fn wait_state(&self, thread: Uuid, state: &str) {
         let ok = tokio::time::timeout(WAIT, async {
             loop {

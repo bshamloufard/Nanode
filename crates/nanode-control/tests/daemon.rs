@@ -147,8 +147,26 @@ async fn session_token_rotates_and_a_revoked_one_bumps_the_generation() {
     let w3 = d.hello(hello(boot_id, 0, 1, None)).await;
     // This time the status confirms s3, which revokes s1.
     d.send(&DaemonToControl::Status(status(None, 0))).await;
-    // The socket stays up; give the confirmation a moment to commit.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // The socket stays up; the confirmation commits once the status is
+    // read, on a busy computer later than any fixed wait.
+    let confirmed = tokio::time::timeout(common::WAIT, async {
+        loop {
+            let pending: Option<Uuid> = sqlx::query_scalar(
+                "SELECT pending_session_jti FROM sandboxes WHERE thread_id = $1 AND generation = $2",
+            )
+            .bind(thread)
+            .bind(app.core.store.thread(thread).await.unwrap().unwrap().generation)
+            .fetch_one(&app.db.pool)
+            .await
+            .unwrap();
+            if pending.is_none() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(confirmed.is_ok(), "the status never confirmed s3");
     let generation = app.core.store.thread(thread).await.unwrap().unwrap().generation;
 
     // s1 again: two machines hold the thread's credentials.
