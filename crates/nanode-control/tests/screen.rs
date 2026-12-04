@@ -512,7 +512,7 @@ async fn the_sweep_deletes_expired_bytes_once_and_drops_abandoned_uploads() {
         .execute(&app.db.pool)
         .await
         .unwrap();
-    let report = app.core.sweep().await.unwrap();
+    let report = app.core.sweep().await.unwrap().expect("no other sweep runs");
     assert_eq!(report.artifacts_expired, 1);
     assert!(
         app.objects.object(&old_key).is_none(),
@@ -528,20 +528,36 @@ async fn the_sweep_deletes_expired_bytes_once_and_drops_abandoned_uploads() {
     assert!(deleted.is_some(), "the row says so");
     assert_eq!(stored_bytes(&app, thread).await, 100);
     let deletes = app.objects.deletes().len();
-    let report = app.core.sweep().await.unwrap();
+    let report = app.core.sweep().await.unwrap().expect("no other sweep runs");
     assert_eq!(report.artifacts_expired, 0);
     assert_eq!(app.objects.deletes().len(), deletes, "nothing deleted twice");
 
     // Begun and uploaded, never committed: dropped after `pending_ttl`.
     let (lost, lost_key) = begun(&req(&mut d, "a-1", video(10)).await);
     app.objects.insert(&lost_key, vec![3u8; 10]);
-    assert_eq!(app.core.sweep().await.unwrap().artifacts_abandoned, 0);
+    assert_eq!(
+        app.core
+            .sweep()
+            .await
+            .unwrap()
+            .expect("no other sweep runs")
+            .artifacts_abandoned,
+        0
+    );
     sqlx::query("UPDATE artifacts SET created_at = now() - interval '2 hours' WHERE id = $1")
         .bind(lost)
         .execute(&app.db.pool)
         .await
         .unwrap();
-    assert_eq!(app.core.sweep().await.unwrap().artifacts_abandoned, 1);
+    assert_eq!(
+        app.core
+            .sweep()
+            .await
+            .unwrap()
+            .expect("no other sweep runs")
+            .artifacts_abandoned,
+        1
+    );
     assert!(app.objects.object(&lost_key).is_none());
     assert_eq!(
         code(&req(&mut d, "a-2", commit(lost)).await),
@@ -634,7 +650,7 @@ async fn the_storage_meter_during_a_deletion() {
         .await
         .unwrap();
     let rows = storage_rows(&app, user).await;
-    app.core.sweep().await.unwrap();
+    app.core.sweep().await.unwrap().expect("no other sweep runs");
     assert_eq!(
         storage_rows(&app, user).await,
         rows,
@@ -679,7 +695,7 @@ async fn a_recount_owed_is_done_by_a_later_sweep() {
         .unwrap();
     assert_eq!(stored_bytes(&app, thread).await, 300);
 
-    app.core.sweep().await.unwrap();
+    app.core.sweep().await.unwrap().expect("no other sweep runs");
     assert_eq!(stored_bytes(&app, thread).await, 200);
     let owed: i64 = sqlx::query_scalar("SELECT count(*) FROM storage_recounts")
         .fetch_one(&app.db.pool)

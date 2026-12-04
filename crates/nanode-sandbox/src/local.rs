@@ -471,6 +471,7 @@ impl LocalProvider {
             // The daemon runs on this computer: it must never change its
             // firewall, whatever `pass_env` or `daemon_env` say.
             .env_remove("NANODE_FIREWALL")
+            .env_remove("NANODE_FIREWALL_CLOSED_PORTS")
             .envs(
                 self.config
                     .agent_user

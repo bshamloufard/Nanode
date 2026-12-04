@@ -1373,7 +1373,7 @@ impl Core {
         Ok(moved)
     }
 
-    fn delete_soon(&self, thread_id: Uuid) {
+    pub(crate) fn delete_soon(&self, thread_id: Uuid) {
         let core = self.clone();
         tokio::spawn(async move {
             if let Err(e) = core.carry_delete(thread_id).await {
@@ -1428,6 +1428,11 @@ impl Core {
         if let Some((rev, user_id)) = self.store.delete_thread_row(thread_id).await? {
             tracing::info!(%thread_id, "thread deleted");
             self.hub.thread_deleted(thread_id, user_id, rev);
+            // The account's deletion goes on once its last thread is gone,
+            // without waiting for the reaper.
+            if self.store.account_deleting(user_id).await? {
+                crate::account::carry_soon(self, user_id);
+            }
         }
         Ok(())
     }
@@ -1437,7 +1442,13 @@ impl Core {
     /// with a compare-and-swap or a claim in the database. When nothing is
     /// due it is one query.
     pub async fn tick(&self) -> StoreResult<DueThreads> {
-        let mut due = self.store.due_threads().await?;
+        // Accounts waiting to try their deletion again are not work now;
+        // the soonest try keeps an idle timer from sleeping past it.
+        let (waiting, retry_at) = crate::account::waiting(self);
+        let mut due = self.store.due_threads_besides(&waiting).await?;
+        if let Some(at) = retry_at {
+            due.next_at = Some(due.next_at.map_or(at, |n| n.min(at)));
+        }
         // GitHub webhooks' work left undone (webhooks.md); its next time
         // keeps an idle timer from sleeping past it.
         if let Some(at) = crate::webhooks::tick(self).await {
@@ -1517,6 +1528,8 @@ impl Core {
         // 8. The queue, for every user with a free slot: starts that a lost
         //    task missed, and threads whose provider backoff has passed.
         self.promote(None).await?;
+        // 9. Accounts being deleted: each in the background.
+        crate::account::tick(self).await?;
         self.prune_locks();
         Ok(due)
     }
@@ -1634,13 +1647,42 @@ impl Core {
         Ok(())
     }
 
-    /// `POST /internal/cron/sweep` (data-model.md, The reaper): destroy
-    /// machines carrying Nanode's label (for this environment) that the
-    /// database does not know, believes destroyed, holds for an older
-    /// generation, or whose thread should have none; skip any younger than
-    /// the waking deadline. Then clear rows whose create never reached the
-    /// provider, unreferenced capsule blobs, and expired rows.
-    pub async fn sweep(&self) -> StoreResult<SweepReport> {
+    /// Start a sweep in the background, unless one runs in this process
+    /// (data-model.md, The reaper: a second asked for meanwhile is not
+    /// started). `false` when one was running. The service's timer and
+    /// `POST /internal/cron/sweep` both start it this way, so neither a
+    /// request's time limit nor a caller that hangs up cuts it short.
+    pub fn sweep_soon(&self) -> bool {
+        let Ok(held) = self.sweeping.clone().try_lock_owned() else {
+            return false;
+        };
+        let core = self.clone();
+        tokio::spawn(async move {
+            match core.sweep_held().await {
+                Ok(report) => tracing::info!(?report, "sweep done"),
+                Err(e) => tracing::warn!(error = %e, "sweep failed"),
+            }
+            drop(held);
+        });
+        true
+    }
+
+    /// One sweep now, unless one runs in this process: `None` then.
+    pub async fn sweep(&self) -> StoreResult<Option<SweepReport>> {
+        let Ok(_held) = self.sweeping.try_lock() else {
+            return Ok(None);
+        };
+        self.sweep_held().await.map(Some)
+    }
+
+    /// The sweep (data-model.md, The reaper), with [`CoreInner::sweeping`]
+    /// held: destroy machines carrying Nanode's label (for this
+    /// environment) that the database does not know, believes destroyed,
+    /// holds for an older generation, or whose thread should have none;
+    /// skip any younger than the waking deadline. Then clear rows whose
+    /// create never reached the provider, unreferenced capsule blobs, and
+    /// expired rows.
+    async fn sweep_held(&self) -> StoreResult<SweepReport> {
         let mut report = SweepReport::default();
         let young =
             Utc::now() - chrono::Duration::from_std(self.tunables.waking_deadline).unwrap_or_default();
@@ -1723,6 +1765,7 @@ impl Core {
             .await?;
         // GitHub: old webhook deliveries and linking attempts.
         crate::webhooks::sweep(self).await;
+        crate::account::sweep(self).await;
         if report.machines_destroyed > 0 || report.rows_cleared > 0 {
             // Each may have held a slot.
             self.promote(None).await?;
@@ -1734,10 +1777,12 @@ impl Core {
     /// deltas every `delta_flush_interval`, until shutdown. When a tick
     /// finds nothing due and no socket is open, both stop until
     /// [`Core::poke`] (any request) or until the next `warm` thread ages,
-    /// so an idle service makes no query and can be put to sleep.
+    /// so an idle service makes no query and can be put to sleep. Beside
+    /// them, the sweep's own timer ([`Core::sweep_timer`]).
     pub fn spawn_background(&self) -> tokio::task::JoinHandle<()> {
         let core = self.clone();
-        tokio::spawn(async move {
+        let sweeps = self.clone().sweep_timer();
+        let reaper = async move {
             let mut tick = tokio::time::interval(core.config.tick_interval.max(Duration::from_millis(100)));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut flush = tokio::time::interval(core.tunables.delta_flush_interval);
@@ -1781,7 +1826,35 @@ impl Core {
                     }
                 }
             }
+        };
+        tokio::spawn(async move {
+            tokio::join!(reaper, sweeps);
         })
+    }
+
+    /// Start the sweep `sweep_first_after` the start and then every
+    /// `sweep_interval` (data-model.md, The reaper: shortly after start,
+    /// then hourly), until shutdown. It does not stop when the service is
+    /// idle; a host that puts the service to sleep stops it, and Supabase
+    /// Cron's call starts the sweep then. A sweep still running when the
+    /// next is due is not started again.
+    async fn sweep_timer(self) {
+        let first = tokio::time::Instant::now() + self.tunables.sweep_first_after;
+        let mut every = tokio::time::interval_at(
+            first,
+            self.tunables.sweep_interval.max(Duration::from_millis(100)),
+        );
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = self.shutdown.cancelled() => break,
+                _ = every.tick() => {
+                    if !self.sweep_soon() {
+                        tracing::debug!("the previous sweep still runs; this one is not started");
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -238,6 +238,11 @@ async fn one_thread(
     let Some(thread) = core.store.thread(thread_id).await? else {
         return core.store.finish_delivery_thread(delivery_id, thread_id).await;
     };
+    // A thread of an account being deleted is not woken, nor written to.
+    if core.store.account_deleting(thread.user_id).await? {
+        tracing::info!(%thread_id, "ci: the thread's account is being deleted; nothing is sent");
+        return core.store.finish_delivery_thread(delivery_id, thread_id).await;
+    }
     // The installation in the payload must be the one the repository is
     // linked through, and the user must still be able to push to it.
     match crate::github::access::repo_access(core, thread.user_id, repo).await? {

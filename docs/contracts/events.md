@@ -108,6 +108,7 @@ to the last 24 KiB, with no separator, `truncated: true` and the real size in
 | Type | `data` | Written by |
 |---|---|---|
 | `approval.requested` | `approval_id`, `kind` (`push_default_branch`, `deploy`, `spend`, `other`), `summary`, `details` (object), `item_id` (optional: the tool call that asked), `expires_at` (optional; set by the control plane, never in phase 1: the daemon's request has none) | Control plane, on a daemon request |
+| `git.pushed` | `repo` (`owner/name`), `ref`, `old_sha`, `new_sha` (all zeros when the ref was deleted), `approval_id` (optional: the approval that let a default-branch push through) | Control plane, when the git proxy has passed a push on and GitHub accepted it. Written from what the control plane itself saw, one event per ref updated; the agent's machine can neither write it nor stop it. The control plane learns what GitHub accepted from the status report in GitHub's answer, which git always asks for; a push made without one is refused by the proxy (daemon-protocol.md, Git) |
 | `approval.resolved` | `approval_id`, `decision` (`approved`, `denied`, `cancelled`), `by` (`user`, `timeout`, `policy`, `daemon`, `turn_closed`) | Control plane |
 | `artifact.created` | `artifact_id`, `kind` (`video`, `screenshot`, `file`, `diff`, `pull_request`, `preview`), `title`, `mime` (optional), `bytes` (optional), `duration_ms` (optional, video), `url` (optional, for things that live elsewhere such as a pull request), `stored` (true when the bytes are in Nanode's storage), `expires_at` (optional) | Control plane, on a daemon request |
 | `notice` | `level` (`info`, `warning`, `error`), `code` (stable string, listed in [client-protocol.md](client-protocol.md#codes)), `message` | Either |
@@ -125,6 +126,14 @@ branch is at now (forty zeros when it does not exist) and the commit the
 push will set it to. The git proxy lets a push through only against an
 approved approval with the same four values, and only once
 (daemon-protocol.md, Git).
+
+That is the one approval the control plane enforces and whose details it
+checks against what is then done. For every other `kind`, and for every
+`summary`, the text is the agent's own: the agent asks because its
+instructions tell it to, nothing stops an agent that does not ask, and
+nothing verifies what it wrote. A client shows such text as what the
+agent says, never as a fact Nanode has checked (decision 0020, rules 4
+and 6).
 
 A stored artifact is fetched through the client protocol, which returns a
 short-lived signed URL. The storage path is never in an event.

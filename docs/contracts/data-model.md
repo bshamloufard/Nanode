@@ -16,7 +16,11 @@ a `user_id` column. Every other table is closed to clients: no policy, no
 grant to `anon` or `authenticated`. Clients write nothing directly; settings,
 devices and everything else change through the control plane's API, which
 validates them. The control plane connects with a role that bypasses
-row-level security and is the only writer.
+row-level security and is the only writer. The table that records which
+migrations ran (`_sqlx_migrations`, which the control plane makes in
+`public` itself) is closed the same way; a Supabase project would
+otherwise grant it to both roles like any new table. A test takes each
+role as Supabase's Data API does and proves all of this for every table.
 
 Deleting a user deletes their rows in every table, except `usage_ledger`,
 which keeps the rows, so spend is kept, and sets their `user_id` to null.
@@ -24,7 +28,12 @@ The `user_id` of `user_settings`, `devices`, `user_secrets`,
 `github_links`, `github_installations`, `github_installation_repos`,
 `github_link_attempts` and `usage_ledger` is a foreign key to `auth.users`.
 `threads.user_id` is not: a trigger checks it names a user when a thread is
-made, and a trigger on `auth.users` deletes a user's threads. Tables whose
+made. When a user is deleted in `auth.users` by anything other than the
+last step of Deleting an account (an operator in the sign-in provider's
+dashboard, say), a trigger there records the account deletion (a row in
+`account_deletions`) and moves the user's threads to `deleting`; it does
+not delete them, so the control plane still destroys their machines and
+stored objects, in that order. Tables whose
 rows belong to a thread (`events`, `client_messages`, `artifacts`,
 `approvals` and the rest) are removed with the thread and carry no key to
 `auth.users` of their own. The rule behind both: a transaction that holds a
@@ -54,6 +63,7 @@ append) and so locked the user's row.
 | `github_links` | user who linked a GitHub account | `user_id` primary key, `github_user_id`, `github_login`, `linked_at`. One GitHub account per user. |
 | `github_installations` | GitHub App installation a user reaches | `(installation_id, user_id)` primary key, `account_login`. Several users may reach one installation. |
 | `github_installation_repos` | repository a user may use | `(user_id, installation_id, repo_id)` primary key, `full_name` (looked up without regard to case). A thread may use a repository only when it has a row here for the thread's user, the installation GitHub reports for the repository is that row's, and GitHub says the linked account can still push to it (client-protocol.md, Linking GitHub). That the App is installed on the repository is not enough. Rows are written only by the linking flow, all of a user's at once. |
+| `account_deletions` | account being deleted, or deleted lately | `user_id` primary key (no foreign key: the row must outlive the user's other rows and may outlive the sign-in user), `requested_at`, `completed_at` (null until the last step is done). The sweep deletes a row 7 days after `completed_at`: an access token issued before then must be dead by the time the row goes, and 7 days is the longest life Supabase lets a project give its access tokens. |
 | `github_link_attempts` | linking started | `state_hash` primary key (SHA-256 of the `state` in the URL), `user_id`, `expires_at`, `used_at`; and once GitHub has answered: `code_hash` (SHA-256 of the link code the page shows), `github_user_id`, `github_login`, `found` (json: the installations and repositories read). Neither `state` nor the link code is stored. Rows are deleted by the sweep an hour after `expires_at`. |
 | `thread_watches` | branch a thread cares about | `(thread_id, repo_full_name, branch)` primary key (`repo_full_name` spelled as the linked repository is in `github_installation_repos`), `pr_number`, `head_sha`, `head_at` (when GitHub answered the push that set `head_sha`: a watch only moves forward in that order), `ci_failures` (CI failures since the user's last message), `updated_at`. At most 20 per thread (webhooks.md, Watches). |
 | `webhook_deliveries` | webhook received | `(source, delivery_id)` primary key, `event`, `received_at`, `work` (json: what is left to do after the answer, empty when nothing), `processed_at`. Makes webhooks idempotent. The scheduler takes up rows with `work` and no `processed_at` that are over a minute old. Rows are deleted by the sweep after 7 days. The body of a delivery is not stored. |
@@ -338,11 +348,83 @@ order, each step idempotent:
    which are kept so that deleting a thread does not erase spend.
 4. Delete the `threads` row, and send `thread.patch` with `deleted: true`.
 
+### Deleting an account
+
+`DELETE /v1/me`, in one transaction: inserts the user's row in
+`account_deletions` (or, when a completed one is there, starts it again
+by clearing `completed_at` and setting `requested_at`; an unfinished one
+is left as it is); deletes their rows in `user_secrets`, `github_links`,
+`github_installations`, `github_installation_repos`,
+`github_link_attempts` and `devices`; and moves every thread of theirs
+that is not `deleting` to `deleting`. Then it answers.
+
+While a row without `completed_at` exists the control plane refuses the
+user's other requests, closes their sockets, creates no thread for them,
+starts no trigger for their threads, and gives their machines no secret
+and no git credential. A token whose `iat` is not later than the row's
+`completed_at` is refused in the same way for as long as the row exists.
+What the control plane remembers of the user in memory (that their
+settings row exists, their request limit, cached GitHub answers) is
+forgotten at the first step and again at the last.
+
+The tick drives the rest, each step idempotent and safe to run
+concurrently:
+
+1. Move every thread of the user that is not `deleting` to `deleting`
+   (none should be left; this covers a writer that raced the request).
+   Deleting, above, then does its work.
+2. When the user has no thread left: delete every stored object under
+   the user's prefixes (capsules and artifacts are stored under the
+   user's id), then in one transaction delete their `user_settings` row,
+   anything step 1 of the request would delete that has appeared since,
+   and set `user_id` to null on their `usage_ledger` rows.
+3. When the service holds the sign-in provider's admin key, delete the
+   sign-in user through its admin API; a user who is already gone counts
+   as done.
+4. In one transaction, under the user's lock: delete once more every row
+   the request's first step and step 2 delete (a write from another
+   device can have raced them), and set `completed_at`. What the user
+   wrote while the deletion ran does not outlive it, with one exception:
+   a single write of a secret, a device or a setting that is in flight
+   at that very instant is not ordered against this step and can
+   survive. With the admin key it goes with the sign-in user; without
+   it, it stays in the empty account.
+
+The order matters. Secrets and the GitHub link go first, so that a
+machine that will not be destroyed cannot keep them usable. The sign-in
+user goes last: its deletion fires the trigger on `auth.users`, which
+records an account deletion and moves the user's threads to `deleting`,
+and by then the row is there and no thread is left, so it changes
+nothing.
+
+The tick does not wait for this work. It starts a pass for each account
+in the background, one pass per user at a time in a process, so a slow
+store or sign-in provider holds up neither the rest of the tick nor
+another user's deletion. A pass that fails is tried again no sooner than
+a minute later, then at doubling intervals up to an hour; nothing is
+skipped, and a restart of the service starts from a minute again. A
+pass asked for while one runs for the same user runs once more after
+it, unless that one failed. An
+account that is waiting for its next try does not count as work the
+service must stay awake for. Deleting the objects ends a pass when a
+page of the listing deleted nothing new (the next pass lists again), so
+a store that keeps listing an object it will not delete cannot hold a
+pass for ever.
+
 ### The reaper
 
-`POST /internal/cron/tick`, called every minute by Supabase Cron with a
-shared secret, and by an in-process timer while the service is up. It is
-safe to run concurrently and does, in order:
+The tick. An in-process timer runs it every `NANODE_TICK_INTERVAL_SECS`
+(default 10) while the service is up. `POST /internal/cron/tick` runs it
+too: Supabase Cron calls that every minute with the bearer
+`CRON_SHARED_SECRET` (32 bytes or more) once the deployer has run
+`scripts/install-cron.sh`, so that threads still move when the host has
+put the service to sleep. No migration creates the jobs, because the
+address and the secret differ per deployment; they are kept in Supabase
+Vault. Without the secret the cron routes are refused. A cron route
+starts the work and answers 202 at once with `{"started": true}`
+(`false` when a sweep is already running in the process, which is not
+started twice), so the work is not cut short when the caller hangs up. The tick is safe to run concurrently and does,
+in order:
 
 1. `warm`, `cold` and `failed` threads with pending inputs that are not
    already waiting for a slot: wake.
@@ -381,12 +463,17 @@ safe to run concurrently and does, in order:
 8. Threads waiting for a slot: start those that may start now, in the
    order given under "Thread lifecycle". This catches any start that was
    missed when a slot freed.
+9. Accounts in `account_deletions`: carry the deletion on (Deleting an
+   account).
 
 Steps 2, 3 and 3b count silence and absence from no earlier than the start
 of the control-plane process, so that after a restart every daemon has the full
 interval to reconnect and no turn is aborted for the outage.
 
-`POST /internal/cron/sweep`, hourly, with the same secret:
+The sweep. The service's own timer runs it shortly after start and then
+hourly; `POST /internal/cron/sweep`, hourly from the same Cron and with
+the same secret, runs it too. One sweep runs at a time in a process; a
+second asked for meanwhile is not started. It does:
 
 - List the provider's machines carrying Nanode's label. Skip any younger
   than the `waking` deadline, which may be a create still in flight.

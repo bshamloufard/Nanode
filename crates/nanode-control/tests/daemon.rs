@@ -759,6 +759,48 @@ async fn an_old_daemon_of_a_failed_thread_is_told_its_generation_is_stale() {
     assert_eq!(refused, Some(close::STALE_GENERATION));
 }
 
+/// L2: a daemon that reconnects gets a fresh pair in `welcome`, each good
+/// for 15 minutes from then.
+#[tokio::test]
+async fn a_reconnecting_daemon_gets_fresh_tokens_of_fifteen_minutes() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let boot_id = Uuid::new_v4();
+    let boots = app.provider.with(|s| s.boots.len());
+    app.message(&token, thread, "m-1", "hi").await;
+    let boot = app.provider.boot(boots + 1).await;
+    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token)).await.unwrap();
+    let w1 = d.hello(hello(boot_id, 0, 1, None)).await;
+    d.send(&DaemonToControl::Status(status(None, 0))).await;
+    app.wait_state(thread, "active").await;
+    drop(d);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+    let mut d = DaemonConn::connect(&app, Some(w1.session_token.expose()))
+        .await
+        .expect("the session token opens the socket again");
+    let w2 = d.hello(hello(boot_id, 0, 1, None)).await;
+    for (old, new, kind) in [
+        (&w1.proxy_token, &w2.proxy_token, TokenKind::Proxy),
+        (&w1.git_token, &w2.git_token, TokenKind::Git),
+    ] {
+        assert_ne!(old.expose(), new.expose(), "{kind:?}: a fresh token");
+        let now = Utc::now();
+        let claims = app
+            .core
+            .signer
+            .verify(new.expose(), kind, now)
+            .expect("a valid token");
+        let left = claims.expires_at() - now;
+        assert!(
+            left <= chrono::Duration::minutes(15) && left > chrono::Duration::minutes(14),
+            "{kind:?} lives {left}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_daemon_gets_fresh_proxy_and_git_tokens_on_a_timer() {
     let db = need_db!();

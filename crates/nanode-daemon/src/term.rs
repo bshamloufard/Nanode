@@ -902,6 +902,15 @@ impl Terminals {
         }
     }
 
+    /// Ends every terminal and everything in them. With
+    /// [`Terminals::refuse`] first, no new one is made.
+    pub async fn end_all(&self) {
+        let terms: Vec<Arc<Term>> = lock(&self.inner.state).terms.values().cloned().collect();
+        for term in &terms {
+            self.end_terminal(term).await;
+        }
+    }
+
     /// `shutdown`: ends every terminal and everything in them, and makes
     /// no more.
     pub async fn shutdown(&self) {

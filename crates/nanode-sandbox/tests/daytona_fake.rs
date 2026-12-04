@@ -416,11 +416,13 @@ async fn start_daemon_is_idempotent_and_writes_a_private_boot_file_fake_only() {
 
     // The daemon was started as root, through sudo since the sandbox's
     // user is not root, with the boot-file path, and asked to refuse the
-    // cloud metadata addresses, which Daytona does not block.
+    // cloud metadata addresses, which Daytona does not block, and to close
+    // Daytona's own daemon's ports to the agent (H2).
     let session = env.fake.sandbox(&sb.id).expect("sandbox").sessions["nanode"].clone();
     assert_eq!(
         session[0].0,
-        "sudo -n /usr/bin/env NANODE_FIREWALL=metadata /opt/nanode/bin/nanoded --boot-file /run/nanode/boot.json"
+        "sudo -n /usr/bin/env NANODE_FIREWALL=metadata NANODE_FIREWALL_CLOSED_PORTS=2280,22220,22222,33333 \
+         /opt/nanode/bin/nanoded --boot-file /run/nanode/boot.json"
     );
 
     // Not on a machine that is not running.
@@ -644,7 +646,7 @@ async fn the_vendors_own_ports_and_system_ports_are_not_exposed_fake_only() {
     let env = Env::new().await;
     let sb = env.create().await;
     let caps = env.p.capabilities();
-    for port in [0, 80, 1023, 2280, 22222, 33333] {
+    for port in [0, 80, 1023, 2280, 22220, 22222, 33333] {
         assert!(!caps.may_expose(port), "port {port} may be exposed");
         let refused = env.p.expose_port(&sb, port, Duration::from_secs(60)).await;
         assert!(

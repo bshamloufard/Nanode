@@ -609,6 +609,15 @@ impl Hub {
             .collect()
     }
 
+    /// Every open socket of a user.
+    pub fn user_sockets(&self, user_id: Uuid) -> Vec<ClientSink> {
+        self.lock()
+            .users
+            .get(&user_id)
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// Number of open sockets of a user.
     pub fn user_socket_count(&self, user_id: Uuid) -> usize {
         self.lock().users.get(&user_id).map_or(0, HashMap::len)

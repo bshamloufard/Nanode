@@ -90,8 +90,12 @@ pub struct Deps {
     /// Before migrating, create the parts of Supabase the migrations
     /// expect (`supabase/local/auth.sql`). Only for a plain Postgres.
     pub local_auth_schema: bool,
-    /// A sandbox provider to use instead of the configured one.
+    /// A sandbox provider to use instead of the configured one. Not
+    /// checked at start.
     pub provider: Option<ProviderHandle>,
+    /// With the Daytona provider configured and no `provider` above: its
+    /// settings, in place of the `DAYTONA_*` variables of this process.
+    pub daytona: Option<nanode_sandbox::daytona::DaytonaConfig>,
     /// A GitHub client to use instead of [`GitHubClient`].
     pub github: Option<Arc<dyn GitHubApi>>,
     /// The HTTP client for outbound calls. Must not follow redirects.
@@ -165,7 +169,8 @@ pub fn configured_provider_name(config: &Config) -> &'static str {
     }
 }
 
-/// The provider `Config::sandbox` names.
+/// The provider `Config::sandbox` names, unchecked: [`build`] makes the
+/// Daytona one with [`verified_daytona`] instead.
 pub fn configured_provider(config: &Config) -> anyhow::Result<ProviderHandle> {
     match &config.sandbox {
         SandboxProviderConfig::Local(local) => {
@@ -187,6 +192,26 @@ pub fn configured_provider(config: &Config) -> anyhow::Result<ProviderHandle> {
     }
 }
 
+/// The Daytona adapter for `config`, once every snapshot it names has
+/// passed its start-up check: it exists, is of class `linux-vm` and is
+/// active (decision 0020, rule 3). A failure names the snapshot, and the
+/// service does not start, because the snapshot's class decides whether
+/// threads share a kernel.
+pub async fn verified_daytona(
+    config: nanode_sandbox::daytona::DaytonaConfig,
+) -> anyhow::Result<ProviderHandle> {
+    let provider = nanode_sandbox::daytona::DaytonaProvider::new(config)
+        .map_err(|e| anyhow::anyhow!("daytona provider: {e}"))?;
+    provider
+        .verify()
+        .await
+        .map_err(|e| anyhow::anyhow!("the Daytona snapshots failed the start-up check: {e}"))?;
+    Ok(ProviderHandle {
+        name: "daytona".to_owned(),
+        provider: Arc::new(provider),
+    })
+}
+
 /// Build the service: database, providers, the core, every route, and the
 /// background tick. Nothing listens until [`Service::serve`].
 pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
@@ -205,6 +230,22 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
             .check_priced(configured_provider_name(&config), &config.sandbox_size)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
+    // Before anything is stored: a Daytona snapshot that is not a VM stops
+    // the start here.
+    let provider = match deps.provider {
+        Some(p) => p,
+        None => match (&config.sandbox, deps.daytona) {
+            (SandboxProviderConfig::Daytona, Some(daytona)) => verified_daytona(daytona).await?,
+            (SandboxProviderConfig::Daytona, None) => {
+                verified_daytona(
+                    crate::config::daytona_config(|name| std::env::var(name).ok())
+                        .map_err(|e| anyhow::anyhow!("daytona provider: {e}"))?,
+                )
+                .await?
+            }
+            (SandboxProviderConfig::Local(_), _) => configured_provider(&config)?,
+        },
+    };
     let pool = match deps.pool {
         Some(pool) => pool,
         None => crate::store::connect(&config)
@@ -221,10 +262,6 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
     if deps.migrate {
         store.migrate().await.context("applying migrations")?;
     }
-    let provider = match deps.provider {
-        Some(p) => p,
-        None => configured_provider(&config)?,
-    };
     let sizes = &provider.provider.capabilities().sizes;
     if !sizes.iter().any(|s| s.name == config.sandbox_size) {
         let known: Vec<&str> = sizes.iter().map(|s| s.name.as_str()).collect();
@@ -299,14 +336,20 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         crate::github::link::CALLBACK_TIMEOUT,
         request_timeout,
     ));
-    let sockets = Router::new()
-        .route("/v1/ws", get(crate::client_ws::upgrade))
-        .route("/v1/daemon/ws", get(crate::daemon_ws::upgrade));
-    let router = api
+    // The request limit covers the routes clients call. The daemon's socket
+    // and the proxies, which sandboxes call (many from one address), are
+    // not limited by it.
+    let client = api
         .merge(desktop)
         .merge(diff)
         .merge(github_pages)
-        .merge(sockets)
+        .route("/v1/ws", get(crate::client_ws::upgrade))
+        .layer(axum::middleware::from_fn_with_state(
+            core.clone(),
+            crate::rate::limit_requests,
+        ));
+    let router = client
+        .route("/v1/daemon/ws", get(crate::daemon_ws::upgrade))
         .with_state(core.clone())
         .merge(crate::model_proxy::router(ModelProxyState {
             config: config.clone(),
@@ -350,7 +393,11 @@ impl Service {
     /// shutdown token) is triggered.
     pub async fn serve(self, listener: tokio::net::TcpListener) -> std::io::Result<()> {
         let token = self.core.shutdown.clone();
-        axum::serve(listener, self.router)
+        // The peer's address, for the request limit.
+        let app = self
+            .router
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        axum::serve(listener, app)
             .with_graceful_shutdown(async move { token.cancelled().await })
             .await
     }
@@ -437,6 +484,46 @@ mod tests {
             "NANODE_CHROMIUM_BIN".to_owned(),
             "/opt/browsers/chrome".to_owned()
         )));
+    }
+
+    /// M1: with the Daytona provider, a snapshot of class `container`
+    /// stops the start, and the error names it; a VM snapshot starts.
+    #[tokio::test]
+    async fn a_container_snapshot_stops_the_start() {
+        use std::collections::BTreeMap;
+
+        use nanode_fakes::daytona::{FakeDaytona, FakeDaytonaConfig};
+        let fake = FakeDaytona::start(FakeDaytonaConfig::default()).await.unwrap();
+        let daytona = |snapshot: &str| {
+            let mut c = nanode_sandbox::daytona::DaytonaConfig::new(fake.api_url(), fake.api_key());
+            c.snapshots = BTreeMap::from([(
+                "default".to_owned(),
+                BTreeMap::from([("medium".to_owned(), snapshot.to_owned())]),
+            )]);
+            c
+        };
+        // A pool that never connects: nothing here needs the database.
+        let deps = |snapshot: &str| Deps {
+            daytona: Some(daytona(snapshot)),
+            pool: Some(
+                sqlx::postgres::PgPoolOptions::new()
+                    .connect_lazy("postgres://postgres@127.0.0.1:1/nanode")
+                    .unwrap(),
+            ),
+            ..Deps::default()
+        };
+        let mut config = Config::for_tests();
+        config.sandbox = SandboxProviderConfig::Daytona;
+        let err = build(config.clone(), deps("nanode-ctr"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("nanode-ctr") && err.contains("linux-vm"), "{err}");
+        let service = build(config, deps("nanode-vm"))
+            .await
+            .expect("a VM snapshot starts");
+        service.shutdown().await;
+        fake.shutdown().await;
     }
 
     #[tokio::test]

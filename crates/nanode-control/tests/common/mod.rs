@@ -24,6 +24,7 @@ use nanode_control::capsule::{
     CapsuleError, CapsuleThread, Capsules, CommitOutcome, RestorePlan, VerifyOutcome,
 };
 use nanode_control::config::Config;
+use nanode_control::objects::ObjectStore;
 use nanode_control::objects::memory::MemoryStore;
 use nanode_control::seams::{
     Collaborator, GitHubApi, GitHubError, InstallationToken, Job, NewPullRequest, PullRequest, RepoMeta,
@@ -89,6 +90,12 @@ pub struct TestDb {
 
 impl TestDb {
     pub async fn new() -> Option<Self> {
+        Self::new_after("").await
+    }
+
+    /// [`TestDb::new`], running `prelude` in the fresh database after the
+    /// local auth schema (so its roles exist) and before the migrations.
+    pub async fn new_after(prelude: &str) -> Option<Self> {
         let admin_url = std::env::var("NANODE_TEST_DATABASE_URL").ok()?;
         let name = format!("nanode_t_{}", Uuid::new_v4().simple());
         let admin = PgPoolOptions::new()
@@ -110,6 +117,12 @@ impl TestDb {
             .expect("connect to test database");
         let store = Store::new(pool.clone());
         store.apply_local_auth().await.expect("local auth schema");
+        if !prelude.is_empty() {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(prelude.to_owned()))
+                .execute(&pool)
+                .await
+                .expect("prelude");
+        }
         store.migrate().await.expect("migrations");
         Some(Self {
             pool,
@@ -222,11 +235,17 @@ impl Jwks {
 
     /// An access token for `user`, valid for `ttl_secs`.
     pub fn token_for(&self, user: Uuid, ttl_secs: i64) -> String {
+        self.token_issued(user, Utc::now().timestamp(), ttl_secs)
+    }
+
+    /// An access token for `user` issued at `iat` (Unix seconds), valid
+    /// for `ttl_secs` from now.
+    pub fn token_issued(&self, user: Uuid, iat: i64, ttl_secs: i64) -> String {
         let mut header = Header::new(Algorithm::ES256);
         header.kid = Some(self.kid.clone());
         let now = Utc::now().timestamp();
         let claims = json!({
-            "sub": user.to_string(), "exp": now + ttl_secs, "iat": now,
+            "sub": user.to_string(), "exp": now + ttl_secs, "iat": iat,
             "iss": self.issuer, "aud": "authenticated", "role": "authenticated",
         });
         jsonwebtoken::encode(&header, &claims, &self.key).expect("sign")
@@ -234,6 +253,22 @@ impl Jwks {
 
     pub fn token(&self, user: Uuid) -> String {
         self.token_for(user, 3600)
+    }
+
+    /// An access token for `user`, valid for an hour, with `extra` claims
+    /// added (`email`, `is_anonymous`).
+    pub fn token_with(&self, user: Uuid, extra: Value) -> String {
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = Some(self.kid.clone());
+        let now = Utc::now().timestamp();
+        let mut claims = json!({
+            "sub": user.to_string(), "exp": now + 3600, "iat": now,
+            "iss": self.issuer, "aud": "authenticated", "role": "authenticated",
+        });
+        if let (Some(c), Some(extra)) = (claims.as_object_mut(), extra.as_object()) {
+            c.extend(extra.clone());
+        }
+        jsonwebtoken::encode(&header, &claims, &self.key).expect("sign")
     }
 }
 
@@ -986,6 +1021,9 @@ pub struct TestApp {
     pub http: reqwest::Client,
 }
 
+/// What [`TestApp::start_wrapping_objects`] puts around the bucket.
+type WrapObjects<'a> = Box<dyn FnOnce(Arc<MemoryStore>) -> Arc<dyn ObjectStore> + 'a>;
+
 /// The cron endpoints' bearer in tests.
 pub const CRON_SECRET: &str = "nanode-dummy-cron";
 
@@ -999,6 +1037,15 @@ pub fn fast_tunables() -> Tunables {
         create_auth_users: true,
         capacity_backoff: Duration::from_millis(50),
         capacity_backoff_max: Duration::from_millis(400),
+        // Tests make requests far faster than a person; the limit's own
+        // tests set it low.
+        user_requests_per_sec: 100_000,
+        user_request_burst: 100_000,
+        address_requests_per_sec: 100_000,
+        address_request_burst: 100_000,
+        // Like the reaper's timer (`tick_interval`), the sweep's runs only
+        // where a test sets it.
+        sweep_first_after: Duration::from_secs(3600),
         ..Tunables::default()
     }
 }
@@ -1020,7 +1067,19 @@ impl TestApp {
         configure: impl FnOnce(&mut Config),
         pool: Option<PgPool>,
     ) -> Self {
-        Self::start_inner(db, tune, configure, pool, true).await
+        Self::start_inner(db, tune, configure, pool, true, None).await
+    }
+
+    /// Like [`TestApp::start_full`], with the control plane's bucket the one
+    /// `wrap` makes around [`TestApp::objects`] (a store that hangs or
+    /// misbehaves for some keys).
+    pub async fn start_wrapping_objects(
+        db: TestDb,
+        tune: impl FnOnce(&mut Tunables),
+        configure: impl FnOnce(&mut Config),
+        wrap: impl FnOnce(Arc<MemoryStore>) -> Arc<dyn ObjectStore>,
+    ) -> Self {
+        Self::start_inner(db, tune, configure, None, true, Some(Box::new(wrap))).await
     }
 
     /// With the real GitHub client, which `configure` points at a fake
@@ -1031,7 +1090,7 @@ impl TestApp {
         tune: impl FnOnce(&mut Tunables),
         configure: impl FnOnce(&mut Config),
     ) -> Self {
-        Self::start_inner(db, tune, configure, None, false).await
+        Self::start_inner(db, tune, configure, None, false, None).await
     }
 
     async fn start_inner(
@@ -1040,6 +1099,7 @@ impl TestApp {
         configure: impl FnOnce(&mut Config),
         pool: Option<PgPool>,
         mem_github: bool,
+        wrap: Option<WrapObjects<'_>>,
     ) -> Self {
         let jwks = Jwks::start().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1077,7 +1137,10 @@ impl TestApp {
                 http: Some(http.clone()),
                 tunables: Some(tunables),
                 capsules: Some(capsules.clone()),
-                objects: Some(objects.clone()),
+                objects: Some(match wrap {
+                    Some(wrap) => wrap(objects.clone()),
+                    None => objects.clone(),
+                }),
                 ..Deps::default()
             },
         )

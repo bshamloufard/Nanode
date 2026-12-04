@@ -110,5 +110,40 @@ check_net "a public address is not affected"  '--cap-add NET_ADMIN' "$fw"' befor
 check_net "applying twice leaves one set of rules" '--cap-add NET_ADMIN' "$fw"' fw && fw && test "$(nft list tables | grep -c nanode)" = 1 && test "$(nft list table inet nanode | grep -c reject)" = 4'
 check_net "the agent user cannot remove them" '--cap-add NET_ADMIN' "$fw"' fw && ! sudo -n -u agent nft delete table inet nanode && nft list table inet nanode >/dev/null'
 check_net "without NET_ADMIN it fails and says why" '' "$fw"' out=$(fw 2>&1); test $? -ne 0 && echo "$out" | grep -q "rules could not be added" && echo "$out" | grep -q "Operation not permitted"'
+# The provider's own ports, closed to the agent user (H2): what the daemon
+# does at start with NANODE_FIREWALL_CLOSED_PORTS, as the Daytona adapter
+# sets it. fwp adds the rules; listen <port> serves a port on every address
+# (IPv6 too where the kernel has it); as <user> <host> <port> probes as that
+# user; hosts lists loopback, the container's own address, and ::1 and the
+# IPv4-mapped loopback where the kernel has IPv6.
+ports='fwp() { NANODE_FIREWALL_CLOSED_PORTS=2280,22220,22222,33333 /opt/nanode/bin/nanoded firewall; };
+cat > /tmp/probe.py <<"EOF"
+import socket, sys
+s = socket.socket(socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET)
+s.settimeout(2)
+try:
+    s.connect((sys.argv[1], int(sys.argv[2]))); print("connected")
+except Exception as e:
+    print(type(e).__name__)
+EOF
+v6=; python3 -c "import socket; socket.socket(socket.AF_INET6).bind((\"::1\", 0))" 2>/dev/null && v6=1;
+listen() { python3 -c "
+import socket, sys, time
+if sys.argv[2]:
+    s = socket.socket(socket.AF_INET6); s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0); s.bind((\"::\", int(sys.argv[1])))
+else:
+    s = socket.socket(); s.bind((\"0.0.0.0\", int(sys.argv[1])))
+s.listen(64); time.sleep(120)
+" "$1" "$v6" & for i in $(seq 50); do test "$(python3 /tmp/probe.py 127.0.0.1 $1)" = connected && return 0; sleep 0.1; done; return 1; };
+as() { timeout 5 sudo -n -u "$1" python3 /tmp/probe.py "$2" "$3"; };
+own=$(hostname -I | cut -d" " -f1); test -n "$own" || exit 1;
+hosts="127.0.0.1 $own"; test -n "$v6" && hosts="$hosts ::1 ::ffff:127.0.0.1";'
+check_net "the agent user reaches the provider's ports before" '--cap-add NET_ADMIN' "$ports"' listen 2280 && for h in $hosts; do test "$(as agent $h 2280)" = connected || exit 1; done'
+check_net "the provider's ports are closed to the agent user" '--cap-add NET_ADMIN' "$ports"' listen 2280 && listen 33333 && fwp && for p in 2280 33333; do for h in $hosts; do test "$(as agent $h $p)" = ConnectionRefusedError || exit 1; done; done'
+check_net "root and the sandbox's user still reach them" '--cap-add NET_ADMIN' "$ports"' listen 2280 && fwp && for h in $hosts; do test "$(python3 /tmp/probe.py $h 2280)" = connected && test "$(as daytona $h 2280)" = connected || exit 1; done'
+check_net "the agent user reaches its other ports" '--cap-add NET_ADMIN' "$ports"' listen 8080 && fwp && for h in $hosts; do test "$(as agent $h 8080)" = connected || exit 1; done'
+check_net "with the ports, applying twice leaves one set" '--cap-add NET_ADMIN' "$ports"' fwp && fwp && test "$(nft list tables | grep -c nanode)" = 1 && test "$(nft list table inet nanode | grep -c reject)" = 5 && nft list table inet nanode | grep -q "meta skuid $(id -u agent) tcp dport { 2280, 22220, 22222, 33333 } reject"'
+check_net "the agent user cannot remove the ports rule" '--cap-add NET_ADMIN' "$ports"' listen 2280 && fwp && ! sudo -n -u agent nft delete table inet nanode && ! sudo -n -u agent nft flush ruleset && test "$(as agent 127.0.0.1 2280)" = ConnectionRefusedError'
+check_net "ports with no agent user fail and say why" '--cap-add NET_ADMIN' "$ports"' mv /etc/nanode/agent-user /etc/nanode/agent-user.off && out=$(fwp 2>&1); test $? -ne 0 && echo "$out" | grep -q "no agent user"'
 check "no setuid file beyond the stock ones" 'test -z "$(find / -xdev -perm -4000 -type f 2>/dev/null | grep -Ev "^/usr/(bin/(su|sudo|mount|umount|passwd|chsh|chfn|gpasswd|newgrp)|lib/openssh/ssh-keysign|lib/dbus-1.0/dbus-daemon-launch-helper)$")"'
 [ "$fail" = 0 ] && echo "image $TAG is laid out as expected" || { echo "image $TAG failed its checks" >&2; exit 1; }

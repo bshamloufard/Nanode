@@ -501,3 +501,64 @@ async fn admin_create_user_needs_the_secret_key() {
         .await;
     assert_eq!(s, 200);
 }
+
+#[tokio::test]
+async fn admin_delete_user_needs_the_secret_key_and_ends_the_sessions() {
+    let a = Auth::start().await;
+    let session = a.sign_in().await;
+    let token = session["access_token"].as_str().unwrap().to_owned();
+    let refresh = session["refresh_token"].as_str().unwrap().to_owned();
+    let path = format!("auth/v1/admin/users/{}", a.user.id);
+
+    // The publishable key, or a user's own token, is not an admin.
+    let (s, _, e) = a
+        .send(
+            a.http
+                .delete(a.url(&path))
+                .header("apikey", a.fake.publishable_key()),
+        )
+        .await;
+    assert_eq!(s, 403);
+    assert_eq!(e["error_code"], "not_admin");
+    let (s, _, _) = a
+        .send(
+            a.http
+                .delete(a.url(&path))
+                .header("apikey", a.fake.secret_key())
+                .bearer_auth(&token),
+        )
+        .await;
+    assert_eq!(s, 403);
+    assert!(a.fake.user_by_id(&a.user.id).is_some());
+
+    // The secret key in `apikey` alone.
+    let (s, _, b) = a
+        .send(a.http.delete(a.url(&path)).header("apikey", a.fake.secret_key()))
+        .await;
+    assert_eq!(s, 200);
+    assert_eq!(b, json!({}));
+    assert!(a.fake.user_by_id(&a.user.id).is_none());
+    assert!(a.fake.user(&a.user.email).is_none());
+    // Its sessions ended: the token and the refresh token no longer work.
+    assert_eq!(a.get_user(&token).await.0, 403);
+    let (s, _) = a
+        .grant("refresh_token", json!({ "refresh_token": refresh }))
+        .await;
+    assert!((400..500).contains(&s), "{s}");
+
+    // Again: gone.
+    let (s, _, e) = a
+        .send(a.http.delete(a.url(&path)).header("apikey", a.fake.secret_key()))
+        .await;
+    assert_eq!(s, 404);
+    assert_eq!(e["error_code"], "user_not_found");
+    let (s, _, e) = a
+        .send(
+            a.http
+                .delete(a.url("auth/v1/admin/users/not-a-uuid"))
+                .header("apikey", a.fake.secret_key()),
+        )
+        .await;
+    assert_eq!(s, 404);
+    assert_eq!(e["error_code"], "validation_failed");
+}

@@ -1,0 +1,485 @@
+#!/usr/bin/env bash
+# Checks what the development scripts promise about the files and
+# processes around them: scripts/dev-up.sh (its run directory, the wait for
+# the fakes, what it stops and when), scripts/setup.sh (`env`, and how it
+# reads .env), scripts/install-cron.sh (--env-file), scripts/demo.sh (its
+# arguments, and what a signal stops) and scripts/check-readme.sh (what it
+# removes). Each runs in a copy of the repository under a temporary
+# directory, with stand-ins for cargo, psql, curl, the dev database, the
+# fakes and the stack, so nothing here builds, starts a database or
+# touches this checkout. Takes a few seconds.
+#
+# Usage: scripts/test-scripts.sh   exits non-zero when a check fails
+# The checks that need a directory owned by another user run only as root
+# and say "skipped" otherwise.
+set -uo pipefail
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# Short: dev-up.sh refuses a run directory longer than 25 characters.
+TMP="$(mktemp -d /tmp/nts.XXXXXX)"
+TMP="$(cd "$TMP" && pwd -P)"
+passes=0
+fails=0
+leftover=()
+# Directories made outside $TMP (demo.sh's run directory is under /tmp).
+leftover_dirs=()
+cleanup() {
+  local p
+  for p in "${leftover[@]}"; do kill "$p" 2>/dev/null; done
+  for p in "${leftover_dirs[@]}"; do rm -rf "$p"; done
+  # A directory the root-only checks gave to another user.
+  chmod -R u+rwX "$TMP" 2>/dev/null
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+ok() { echo "ok   $1"; passes=$((passes + 1)); }
+bad() { echo "FAIL $1"; fails=$((fails + 1)); }
+# check <what> <command...>: passes when the command succeeds.
+check() {
+  local what="$1"
+  shift
+  if "$@"; then ok "$what"; else bad "$what"; fi
+}
+has() { grep -qF -- "$2" "$1"; }
+lacks() { ! grep -qF -- "$2" "$1"; }
+is_root() { [ "$(id -u)" = 0 ]; }
+# Running: a process that has ended but that nothing has reaped yet (its
+# parent is gone and init is slow to) is not.
+alive() {
+  local state
+  state="$(ps -o stat= -p "$1" 2>/dev/null)" || return 1
+  [ -n "$state" ] && [ "${state#Z}" = "$state" ]
+}
+dead() { ! alive "$1"; }
+
+# ---- dev-up.sh -------------------------------------------------------
+
+# devtree <dir>: dev-up.sh with stand-ins. The fakes' stand-in records the
+# run directory's mode, then does what STUB_FAKES says and exits 1, as
+# fakes that fail at start do; with STUB_DB_FAIL the dev database fails to
+# start.
+devtree() {
+  local d="$1"
+  mkdir -p "$d/scripts" "$d/harness/node_modules/.bin" "$d/supabase/local" "$d/target/debug" "$d/stubs" "$d/log"
+  cp "$REPO/scripts/dev-up.sh" "$d/scripts/dev-up.sh"
+  : >"$d/supabase/local/auth.sql"
+  printf '#!/bin/sh\nexit 0\n' >"$d/harness/node_modules/.bin/pi"
+  printf '#!/bin/sh\nexit 0\n' >"$d/stubs/cargo"
+  printf '#!/bin/sh\nexit 7\n' >"$d/stubs/curl"
+  printf '#!/bin/sh\necho "$*" >>"$STUB_LOG/psql"\n' >"$d/stubs/psql"
+  cat >"$d/scripts/dev-db.sh" <<'EOF'
+#!/bin/sh
+[ -n "${STUB_DB_FAIL:-}" ] && { echo "stand-in: the database did not start" >&2; exit 1; }
+echo postgres://stub@127.0.0.1:1/postgres
+EOF
+  cat >"$d/target/debug/nanode-fakes" <<'EOF'
+#!/usr/bin/env bash
+stat -c %a "$NANODE_DEV_RUN" >"$STUB_LOG/mode"
+if [ "${STUB_FAKES:-}" = stray ]; then
+  # A sandbox's process (its HOME is the machine's), and the user's own
+  # tail on a sandbox file.
+  mkdir -p "$NANODE_DEV_RUN/sb/m/home"
+  : >"$NANODE_DEV_RUN/sb/m/file"
+  HOME="$NANODE_DEV_RUN/sb/m/home" setsid sleep 300 </dev/null >/dev/null 2>&1 &
+  echo $! >"$STUB_LOG/stray.pid"
+  setsid tail -f "$NANODE_DEV_RUN/sb/m/file" </dev/null >/dev/null 2>&1 &
+  echo $! >"$STUB_LOG/tail.pid"
+  sleep 0.3
+fi
+exit 1
+EOF
+  chmod 755 "$d/scripts/dev-up.sh" "$d/scripts/dev-db.sh" "$d/harness/node_modules/.bin/pi" \
+    "$d/stubs/"* "$d/target/debug/nanode-fakes"
+}
+
+# devup <dir> <run directory> [VAR=value...]: runs the copy; its output in
+# <dir>/out, its exit status in $status. 124 means it hung.
+devup() {
+  local d="$1" run="$2"
+  shift 2
+  status=0
+  (cd "$d" && env "$@" STUB_LOG="$d/log" NANODE_DEV_RUN="$run" NANODE_DEV_DB=nanode_stub \
+    PATH="$d/stubs:$PATH" timeout 30 bash scripts/dev-up.sh 18089) >"$d/out" 2>&1 </dev/null || status=$?
+}
+failed_quickly() { [ "$status" != 0 ] && [ "$status" != 124 ]; }
+
+echo "== dev-up.sh"
+
+# A run directory that belongs to someone else is refused before anything.
+if is_root; then
+  d="$TMP/d1"
+  devtree "$d"
+  mkdir "$TMP/r1"
+  : >"$TMP/r1/theirs"
+  chown -R 65534:65534 "$TMP/r1"
+  devup "$d" "$TMP/r1"
+  check "another user's run directory is refused" failed_quickly
+  check "  and said why" has "$d/out" "NANODE_DEV_RUN"
+  check "  and left as it was" test -e "$TMP/r1/theirs" -a "$(stat -c %u "$TMP/r1")" = 65534
+  check "  before the database" test ! -e "$d/log/psql"
+else
+  echo "skipped: another user's run directory (needs root)"
+fi
+
+# A run directory that is a symbolic link is refused, and what it points
+# to is left alone.
+d="$TMP/d2"
+devtree "$d"
+mkdir "$TMP/elsewhere"
+: >"$TMP/elsewhere/keep"
+ln -s "$TMP/elsewhere" "$TMP/r2"
+devup "$d" "$TMP/r2"
+check "a symbolic link as the run directory is refused" failed_quickly
+check "  and what it points to is kept" test -e "$TMP/elsewhere/keep" -a -L "$TMP/r2"
+check "  before the database" test ! -e "$d/log/psql"
+
+# An existing run directory of this user's (as check-readme.sh and demo.sh
+# make with mktemp) is made afresh, private; fakes that die stop the wait;
+# the stop removes the run directory and drops the database.
+d="$TMP/d3"
+devtree "$d"
+mkdir -m 755 "$TMP/r3"
+: >"$TMP/r3/old"
+devup "$d" "$TMP/r3"
+check "fakes that die at start end the wait (no hang)" failed_quickly
+check "  and it says so" has "$d/out" "the fakes"
+check "the run directory is made afresh with mode 700" test "$(cat "$d/log/mode" 2>/dev/null)" = 700
+check "the stop removes the run directory" test ! -e "$TMP/r3"
+check "the stop drops the database" has "$d/log/psql" "drop database if exists nanode_stub"
+
+# A dev database that fails to start: the run directory is still removed.
+d="$TMP/d4"
+devtree "$d"
+devup "$d" "$TMP/r4" STUB_DB_FAIL=1
+check "a database that fails to start stops it" failed_quickly
+check "  and the run directory is removed" test ! -e "$TMP/r4"
+
+# The stop ends the sandboxes' processes, not the user's tail on a sandbox
+# file.
+d="$TMP/d5"
+devtree "$d"
+devup "$d" "$TMP/r5" STUB_FAKES=stray
+stray="$(cat "$d/log/stray.pid" 2>/dev/null)"
+tailp="$(cat "$d/log/tail.pid" 2>/dev/null)"
+[ -n "$stray" ] && leftover+=("$stray")
+[ -n "$tailp" ] && leftover+=("$tailp")
+check "the stand-in started its processes" test -n "$stray" -a -n "$tailp"
+sleep 0.3
+check "the stop ends a sandbox's process" dead "$stray"
+check "the stop leaves the user's tail on a sandbox file" alive "$tailp"
+
+# ---- setup.sh env -----------------------------------------------------
+
+echo "== setup.sh env"
+
+# An imposter of the stack's process: its command line holds "dev-up".
+bash -c 'exec -a dev-up-imposter sleep 300' </dev/null >/dev/null 2>&1 &
+imposter=$!
+leftover+=("$imposter")
+
+# runtree <run directory>: a stack's files, as dev-up.sh leaves them.
+runtree() {
+  mkdir -p "$1"
+  echo "$imposter" >"$1/dev-up.pid"
+  echo "export NANODE_URL=http://127.0.0.1:18089 # from $2" >"$1/env"
+}
+d="$TMP/s1"
+mkdir -p "$d/scripts"
+cp "$REPO/scripts/setup.sh" "$d/scripts/setup.sh"
+setup_env() {
+  status=0
+  (cd "$d" && NANODE_DEV_RUN="$1" timeout 30 bash scripts/setup.sh env) >"$d/out" 2>&1 </dev/null || status=$?
+}
+
+runtree "$TMP/e1" "mine"
+chmod 700 "$TMP/e1"
+setup_env "$TMP/e1"
+check "env prints the settings of this user's stack" has "$d/out" "from mine"
+
+if is_root; then
+  runtree "$TMP/e2" "theirs"
+  chown -R 65534:65534 "$TMP/e2"
+  setup_env "$TMP/e2"
+  check "env refuses another user's run directory" failed_quickly
+  check "  and prints nothing from it" lacks "$d/out" "from theirs"
+else
+  echo "skipped: env with another user's run directory (needs root)"
+fi
+
+runtree "$TMP/e3" "linked"
+ln -s "$TMP/e3" "$TMP/e4"
+setup_env "$TMP/e4"
+check "env refuses a run directory that is a symbolic link" failed_quickly
+check "  and prints nothing from it" lacks "$d/out" "from linked"
+
+# ---- setup.sh and .env ------------------------------------------------
+
+echo "== setup.sh and .env"
+
+# A repository of its own, where git ignores .env, with stand-ins for the
+# toolchain and a control plane that prints what it was given.
+d="$TMP/s2"
+mkdir -p "$d/scripts" "$d/stubs"
+cp "$REPO/scripts/setup.sh" "$d/scripts/setup.sh"
+cp "$REPO/rust-toolchain.toml" "$d/"
+echo .env >"$d/.gitignore"
+git -C "$d" init -q
+channel="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$REPO/rust-toolchain.toml")"
+printf '#!/bin/sh\nexit 0\n' >"$d/stubs/cargo"
+printf '#!/bin/sh\necho "rustc %s (stand-in)"\n' "$channel" >"$d/stubs/rustc"
+printf '#!/bin/sh\nexit 0\n' >"$d/stubs/cc"
+printf '#!/bin/sh\nexit 0\n' >"$d/stubs/curl"
+cat >"$d/control" <<'EOF'
+#!/usr/bin/env bash
+# A stand-in for nanode-control --check-config: prints what it was given.
+for name in PLAIN EMPTY DOUBLE SINGLE DOLLAR PEM CMD SPACED; do
+  printf '%s=[%s]\n' "$name" "${!name-unset}"
+done
+echo "service (required): missing NANODE_ALLOWED_USERS."
+echo "account deletion (optional): missing SUPABASE_SECRET_KEY."
+echo "sign-in (required): missing SUPABASE_URL."
+echo "stand-in: checked"
+EOF
+chmod 755 "$d/stubs/"* "$d/control"
+setup_dotenv() {
+  status=0
+  (cd "$d" && NANODE_CONTROL_BIN="$d/control" PATH="$d/stubs:$PATH" timeout 30 bash scripts/setup.sh) \
+    >"$d/out" 2>&1 </dev/null || status=$?
+}
+
+cat >"$d/.env" <<EOF
+# A comment, and a blank line.
+
+PLAIN=nanode-dummy-plain
+EMPTY=
+DOUBLE="nanode-dummy with spaces"
+SINGLE='nanode-dummy \$HOME \`id\`'
+DOLLAR=nanode-dummy-\$HOME
+PEM=-----BEGIN-----\\nnanode-dummy\\n-----END-----
+CMD=\$(touch\${IFS}$d/ran)
+EOF
+chmod 600 "$d/.env"
+setup_dotenv
+check "a well-formed .env reaches the control plane" has "$d/out" "stand-in: checked"
+check "  a plain value as written" has "$d/out" "PLAIN=[nanode-dummy-plain]"
+check "  an empty value as empty" has "$d/out" "EMPTY=[]"
+check "  a double-quoted value without its quotes" has "$d/out" "DOUBLE=[nanode-dummy with spaces]"
+check "  a single-quoted value without its quotes" has "$d/out" "SINGLE=[nanode-dummy \$HOME \`id\`]"
+check "  \$ not expanded" has "$d/out" "DOLLAR=[nanode-dummy-\$HOME]"
+check "  \\n kept as written" has "$d/out" 'PEM=[-----BEGIN-----\nnanode-dummy\n-----END-----]'
+check "  \$(...) not run" test ! -e "$d/ran"
+check "  and kept as written" has "$d/out" "CMD=[\$(touch\${IFS}$d/ran)]"
+check "the allowed users are item 16" has "$d/out" "NANODE_ALLOWED_USERS: item 16 (who may use your Nanode)"
+check "Supabase's secret key is item 17" has "$d/out" "SUPABASE_SECRET_KEY: item 17 (Supabase's secret key, for deleting sign-ins)"
+check "  the other Supabase settings item 7" has "$d/out" "SUPABASE_URL: item 7 (a Supabase project)"
+
+cat >"$d/.env" <<EOF
+PLAIN=nanode-dummy-plain
+SPACED=nanode-dummy-shown nanode-dummy-hidden
+DOUBLE="nanode-dummy-open
+nanode-dummy-second-line"
+export SINGLE=nanode-dummy-exported
+lower-case=nanode-dummy-name
+PEM='nanode-dummy-mixed"
+CMD=\$(touch\${IFS}$d/ran)
+EOF
+setup_dotenv
+check "a malformed .env stops it" failed_quickly
+check "  before the control plane runs" lacks "$d/out" "stand-in: checked"
+for n in 2 3 4 5 6 7; do
+  check "  line $n is named" has "$d/out" "line $n "
+done
+check "  line 1 and 8 are not" bash -c "! grep -qE 'line (1|8) ' '$d/out'"
+check "  no value is printed" lacks "$d/out" "nanode-dummy"
+check "  nothing is run" test ! -e "$d/ran"
+# Each with what kind of thing is wrong, which shows nothing of the line.
+check "  line 2: a space in a value without quotes" has "$d/out" "line 2 of .env: a space, tab or # in a value without quotes"
+check "  line 3: a quote not closed" has "$d/out" "line 3 of .env: unbalanced quotes"
+check "  line 4: no =" has "$d/out" "line 4 of .env: no = in it"
+check "  line 5: export" has "$d/out" "line 5 of .env: export before the name"
+check "  line 6: the name" has "$d/out" "line 6 of .env: the name is not letters, digits and _"
+check "  line 7: quotes of two kinds" has "$d/out" "line 7 of .env: unbalanced quotes"
+check "  several lines are those lines" has "$d/out" "Fix those lines of .env"
+
+printf 'PLAIN = nanode-dummy-spaced\n' >"$d/.env"
+setup_dotenv
+check "a space around = is named as such" has "$d/out" "line 1 of .env: space around the ="
+check "  one line is that line" has "$d/out" "Fix that line of .env"
+check "  no value is printed" lacks "$d/out" "nanode-dummy"
+
+# The build: said to take minutes only when there is no control plane
+# binary yet. The cargo stand-in "builds" it by copying the stand-in.
+printf '#!/bin/sh\nmkdir -p target/debug && cp "%s/control" target/debug/nanode-control\n' "$d" >"$d/stubs/cargo"
+echo "# Answers --check-config." >>"$d/control"
+echo "PLAIN=nanode-dummy-plain" >"$d/.env"
+setup_build() {
+  status=0
+  (cd "$d" && PATH="$d/stubs:$PATH" timeout 30 bash scripts/setup.sh) >"$d/out" 2>&1 </dev/null || status=$?
+}
+setup_build
+check "the first build reaches the control plane" has "$d/out" "stand-in: checked"
+check "  and says it takes minutes" has "$d/out" "the first build takes several minutes"
+setup_build
+check "a later check reaches the control plane" has "$d/out" "stand-in: checked"
+check "  and does not say the build takes minutes" lacks "$d/out" "several minutes"
+
+# ---- install-cron.sh --env-file ---------------------------------------
+
+echo "== install-cron.sh --env-file"
+
+# A psql 16 stand-in: the extensions are there, and what each run of it
+# is given (arguments and standard input) goes to a log.
+d="$TMP/i1"
+mkdir -p "$d/scripts/cron" "$d/stubs"
+cp "$REPO/scripts/install-cron.sh" "$d/scripts/install-cron.sh"
+: >"$d/scripts/cron/install.sql"
+cat >"$d/stubs/psql" <<EOF
+#!/bin/sh
+case "\$*" in *--version*) echo "psql (PostgreSQL) 16.4"; exit 0 ;; esac
+echo "psql \$*" >>"$d/log"
+cat >>"$d/log"
+EOF
+chmod 755 "$d/stubs/psql"
+install_cron() {
+  status=0
+  rm -f "$d/log"
+  (cd "$d" && env -i PATH="$d/stubs:$PATH" "$@" timeout 30 bash scripts/install-cron.sh --env-file .env) \
+    >"$d/out" 2>&1 </dev/null || status=$?
+}
+cat >"$d/.env" <<EOF
+# As for the control plane.
+DATABASE_URL=postgres://nanode-dummy@127.0.0.1:1/postgres
+PUBLIC_BASE_URL=https://nanode.example.test/
+CRON_SHARED_SECRET='nanode-dummy-cron-secret-of-32-bytes-or-more'
+CMD=\$(touch\${IFS}$d/ran)
+EOF
+install_cron
+check "--env-file reads the three settings from it" test "$status" = 0
+check "  the database's" has "$d/log" "psql -X -q -v ON_ERROR_STOP=1 --no-align --tuples-only postgres://nanode-dummy@127.0.0.1:1/postgres"
+check "  the address's, without its trailing slash" has "$d/log" "\\set nanode_url 'https://nanode.example.test'"
+check "  the secret's, without its quotes" has "$d/log" "\\set nanode_secret 'nanode-dummy-cron-secret-of-32-bytes-or-more'"
+check "  nothing in it is run" test ! -e "$d/ran"
+check "  and the secret is not printed" lacks "$d/out" "nanode-dummy-cron"
+install_cron PUBLIC_BASE_URL=https://other.example.test
+check "  its values replace the environment's" has "$d/log" "\\set nanode_url 'https://nanode.example.test'"
+
+printf 'DATABASE_URL=postgres://nanode-dummy@127.0.0.1:1/postgres\nPUBLIC_BASE_URL = nanode-dummy-spaced\n' >"$d/.env"
+install_cron
+check "a malformed --env-file stops it" failed_quickly
+check "  naming the line and what is wrong" has "$d/out" "line 2 of .env: space around the ="
+check "  before psql runs" test ! -e "$d/log"
+check "  and no value is printed" lacks "$d/out" "nanode-dummy"
+# One reader: the copy in install-cron.sh is setup.sh's, word for word.
+reader() { awk '/^dotenv_read\(\) \{/,/^\}/' "$1"; }
+check "install-cron.sh reads a file as setup.sh does" \
+  test -n "$(reader "$REPO/scripts/setup.sh")" -a "$(reader "$REPO/scripts/setup.sh")" = "$(reader "$REPO/scripts/install-cron.sh")"
+
+# ---- demo.sh ------------------------------------------------------------
+
+echo "== demo.sh"
+
+# A stand-in for the stack demo.sh starts: it records its run directory
+# and its process, then runs until it is stopped; `env` never finds it up,
+# so demo.sh waits for it.
+d="$TMP/m1"
+mkdir -p "$d/scripts" "$d/tmp"
+cp "$REPO/scripts/demo.sh" "$d/scripts/demo.sh"
+cat >"$d/scripts/setup.sh" <<EOF
+#!/usr/bin/env bash
+[ "\${1:-}" = env ] && exit 1
+echo "\$NANODE_DEV_RUN" >"$d/run"
+echo \$\$ >"$d/stack.pid"
+exec env --default-signal=INT sleep 300
+EOF
+chmod 755 "$d/scripts/setup.sh"
+demo() {
+  status=0
+  (cd "$d" && TMPDIR="$d/tmp" NANODE_DEV_PORT=18291 timeout 10 bash scripts/demo.sh "$@") >"$d/out" 2>&1 </dev/null || status=$?
+}
+# Whatever a failing check below leaves running is stopped at the end.
+note_stack() {
+  local p r
+  p="$(cat "$d/stack.pid" 2>/dev/null)"
+  r="$(cat "$d/run" 2>/dev/null)"
+  [ -n "$p" ] && leftover+=("$p")
+  [ -n "$r" ] && leftover_dirs+=("$r")
+}
+
+demo --help
+note_stack
+check "demo.sh --help exits at once" test "$status" = 0
+check "  saying it starts and stops a stack of its own" has "$d/out" "starts its own stack"
+check "  without starting one" test ! -e "$d/stack.pid"
+demo --colour
+note_stack
+check "demo.sh with an unknown argument stops" failed_quickly
+check "  and says so" has "$d/out" "unknown argument: --colour"
+check "  without starting a stack" test ! -e "$d/stack.pid"
+
+for sig in TERM HUP; do
+  rm -f "$d/stack.pid" "$d/run"
+  (cd "$d" && TMPDIR="$d/tmp" NANODE_DEV_PORT=18291 exec bash scripts/demo.sh) >"$d/out" 2>&1 </dev/null &
+  demo_pid=$!
+  leftover+=("$demo_pid")
+  for _ in $(seq 1 50); do [ -s "$d/stack.pid" ] && [ -s "$d/run" ] && break; sleep 0.2; done
+  note_stack
+  stack="$(cat "$d/stack.pid" 2>/dev/null)"
+  run="$(cat "$d/run" 2>/dev/null)"
+  check "demo.sh started its stack (before SIG$sig)" test -n "$stack" -a -n "$run"
+  kill -"$sig" "$demo_pid"
+  for _ in $(seq 1 50); do alive "$demo_pid" || break; sleep 0.2; done
+  check "SIG$sig ends demo.sh" dead "$demo_pid"
+  check "  and its stack" dead "${stack:-0}"
+  check "  and removes its run directory" test -n "$run" -a ! -e "${run:-/nonexistent}"
+  check "  and its own directory" test -z "$(ls -A "$d/tmp")"
+done
+
+# ---- check-readme.sh --------------------------------------------------
+
+echo "== check-readme.sh"
+
+# A repository whose README has one checked block. The block writes a file
+# it names, and starts a stand-in for a developer who creates files of
+# their own in the repository meanwhile, with awkward names.
+d="$TMP/c1"
+mkdir -p "$d/scripts"
+cp "$REPO/scripts/check-readme.sh" "$d/scripts/check-readme.sh"
+cat >"$d/README.md" <<'EOF'
+# A repository
+
+## Try it
+
+<!-- check-readme
+expect: made
+-->
+```sh
+echo made > made.out && echo made
+bash "$DEVELOPER"
+```
+
+## After
+EOF
+: >"$d/a"
+: >"$d/b"
+git -C "$d" init -q
+git -C "$d" add README.md a b scripts/check-readme.sh
+git -C "$d" -c user.name=test -c user.email=test@example.invalid commit -q -m start
+: >"$d/untracked-before"
+cat >"$d/developer.sh" <<EOF
+: >"$d/notes.txt"
+: >"$d/a b"
+: >"$d/*"
+EOF
+status=0
+(cd "$d" && DEVELOPER="$d/developer.sh" NANODE_DEV_PORT=18090 timeout 60 bash scripts/check-readme.sh) \
+  >"$d/out" 2>&1 </dev/null || status=$?
+check "check-readme passes" test "$status" = 0
+check "it removes the file its block named" test ! -e "$d/made.out"
+for f in "notes.txt" "a b" "*" "a" "b" "README.md" "untracked-before" "developer.sh"; do
+  check "it keeps $f" test -e "$d/$f"
+done
+
+echo
+echo "$passes passed, $fails failed"
+[ "$fails" = 0 ]

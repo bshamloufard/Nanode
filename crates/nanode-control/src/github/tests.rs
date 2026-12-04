@@ -85,6 +85,8 @@ struct Fake {
     log: Vec<(String, String, bool)>,
     /// Answer the next repository read with 401, as for a revoked token.
     revoke_next: bool,
+    /// Where "Download job logs" redirects to; 404 without.
+    log_location: Option<String>,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -206,6 +208,13 @@ async fn repository(
     }
 }
 
+async fn job_logs(State(s): State<Shared>) -> Response {
+    match s.lock().unwrap().log_location.clone() {
+        Some(at) => (StatusCode::FOUND, [("location", at)]).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 async fn create_pull(
     State(s): State<Shared>,
     UrlPath((owner, repo)): UrlPath<(String, String)>,
@@ -284,6 +293,7 @@ async fn setup(pkcs1: bool, client_id: Option<&str>) -> Setup {
         .route("/app/installations/{id}/access_tokens", post(access_tokens))
         .route("/repos/{owner}/{repo}", get(repository))
         .route("/repos/{owner}/{repo}/pulls", post(create_pull).get(list_pulls))
+        .route("/repos/{owner}/{repo}/actions/jobs/{job}/logs", get(job_logs))
         .with_state(Arc::clone(&fake));
     // Under a path prefix, as GitHub Enterprise Server serves its API.
     let addr = serve(Router::new().nest("/api/v3", routes)).await;
@@ -513,6 +523,47 @@ fn a_log_is_fetched_over_https_unless_the_api_is_plain_http() {
     ));
     assert!(log_location_allowed(&at("https://logs.example/x"), &fake));
     assert!(!log_location_allowed(&at("data:text/plain,x"), &fake));
+}
+
+/// Lines logged, for a test that reads them.
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// N2: a job log whose download fails is logged, without the address
+/// GitHub redirected to (a signed URL that reads the log).
+#[tokio::test]
+async fn a_failed_log_download_is_logged_without_its_address() {
+    let s = setup(false, None).await;
+    let marker = "nanode-dummy-signature";
+    // Nothing listens there: the download fails to connect.
+    s.fake.lock().unwrap().log_location = Some(format!("http://127.0.0.1:1/signed-log?sig={marker}"));
+    let buf = LogBuf::default();
+    let writer = buf.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let r = s.client.job_log(&repo("acme", "web"), 7, 1024).await;
+    assert!(matches!(r, Err(GitHubError::Upstream { status: None })), "{r:?}");
+    let logged = String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned();
+    assert!(logged.contains("the job log's download failed"), "{logged}");
+    assert!(
+        !logged.contains(marker) && !logged.contains("signed-log"),
+        "{logged}"
+    );
 }
 
 fn response(chunks: Vec<&'static [u8]>) -> reqwest::Response {

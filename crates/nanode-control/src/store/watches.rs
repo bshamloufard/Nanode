@@ -132,19 +132,39 @@ pub(crate) async fn watches_for_run(
 }
 
 impl Store {
-    /// Record the branches a push through the git proxy updated: one watch
-    /// per branch, at the pushed commit; a deleted branch loses its watch.
-    /// `answered_at` is when GitHub answered the push: a watch already set
-    /// by a push answered later is left as it is, so records arriving out
-    /// of order cannot move it back.
+    /// Record the branches a push through the git proxy updated, in one
+    /// transaction: a `git.pushed` event per branch, as the proxy saw the
+    /// update (events.md), and one watch per branch, at the pushed commit;
+    /// a deleted branch loses its watch. `answered_at` is when GitHub
+    /// answered the push: a watch already set by a push answered later is
+    /// left as it is, so records arriving out of order cannot move it back.
+    /// Returns the events committed; none when the thread is gone.
     pub async fn record_pushed_branches(
         &self,
         thread_id: Uuid,
         repo_full_name: &str,
         pushed: &[PushedBranch],
         answered_at: DateTime<Utc>,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<Committed> {
         let mut tx = self.pool.begin().await?;
+        let mut committed = Committed::none();
+        for p in pushed {
+            let event = NewEvent::control(
+                None,
+                &EventData::GitPushed(nanode_proto::events::GitPushed {
+                    repo: repo_full_name.to_owned(),
+                    git_ref: format!("refs/heads/{}", p.branch),
+                    old_sha: p.old_sha.clone(),
+                    new_sha: p.new_sha.clone(),
+                    approval_id: p.approval_id,
+                }),
+            )?;
+            match super::events::append(&mut tx, thread_id, &event).await? {
+                Some((stored, thread)) => committed.push(stored, thread),
+                // The thread is gone: nothing to record.
+                None => return Ok(Committed::none()),
+            }
+        }
         for p in pushed {
             match &p.head_sha {
                 Some(sha) => {
@@ -182,7 +202,7 @@ impl Store {
         }
         trim(&mut tx, thread_id).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(committed)
     }
 
     /// Record the pull request `pr.open` opened for the thread's `branch`,

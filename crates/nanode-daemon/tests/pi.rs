@@ -1401,6 +1401,33 @@ async fn an_unknown_firewall_setting_keeps_the_agent_from_running() {
     );
 }
 
+/// A list of closed ports the daemon cannot read keeps the agent from
+/// running, as a firewall that cannot be added does (H2): the setting
+/// reaches the daemon past its re-exec and is not dropped. The rule itself
+/// is not added here: that would change this computer's firewall. The
+/// image's checks add it in a container.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_closed_ports_setting_keeps_the_agent_from_running() {
+    let pi = pi_or_skip!("an_unreadable_closed_ports_setting_keeps_the_agent_from_running");
+    let mut sb = common::Sandbox::new(pi);
+    let cp = Cp::start(&sb.git_root).await;
+    sb.write_boot(&cp, "tok-boot-1");
+    let daemon = sb.spawn(&[ROOT_AGENT, ("NANODE_FIREWALL_CLOSED_PORTS", "2280,22222,")]);
+    let notice = cp
+        .wait_event("notice", |e| e.data["code"] == "harness_unavailable")
+        .await;
+    let message = notice.data["message"].as_str().expect("message");
+    assert!(
+        message.contains("firewall") && message.contains("NANODE_FIREWALL_CLOSED_PORTS"),
+        "{message}"
+    );
+    cp.wait_status(|st| st.harness == HarnessStatus::Unavailable)
+        .await;
+    cp.input(1, MessageMode::Queue, "say hello");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(common::pi_pids(daemon.pid).is_empty(), "Pi was started");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn no_descriptor_the_daemon_inherited_reaches_pi() {
     let pi = pi_or_skip!("no_descriptor_the_daemon_inherited_reaches_pi");

@@ -506,13 +506,17 @@ impl SettingsPatch {
     }
 }
 
-/// The server's caps (`limits` in `GET /v1/me`). The contract names only
-/// `max_active_threads` ("such as"); other caps added later are ignored by
-/// this build.
+/// The server's caps (`limits` in `GET /v1/me`). Caps added later are
+/// ignored by this build.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
     /// The largest `max_active_threads` a user may set.
     pub max_active_threads: u32,
+    /// Whether `DELETE /v1/me` also deletes the sign-in user (the service
+    /// holds the sign-in provider's admin key). Absent from an older
+    /// server: `false`, the sign-in user stays.
+    #[serde(default)]
+    pub deletes_sign_in: bool,
 }
 
 /// Query of `GET /v1/usage`.
@@ -793,9 +797,16 @@ mod tests {
     }
 
     #[test]
+    fn limits_from_an_older_server_do_not_delete_the_sign_in_user() {
+        let limits: Limits = serde_json::from_str(r#"{"max_active_threads": 10}"#).expect("parses");
+        assert!(!limits.deletes_sign_in);
+    }
+
+    #[test]
     fn settings_ranges() {
         let limits = Limits {
             max_active_threads: 10,
+            deletes_sign_in: false,
         };
         let ok = SettingsPatch {
             idle_to_warm_secs: Some(60),

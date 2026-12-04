@@ -235,8 +235,13 @@ impl Store {
     /// Use an approved, unused `push_default_branch` approval whose details
     /// are exactly this update: mark it used in the same statement that
     /// finds it, so it authorises one push. The repository compares without
-    /// regard to case; ref and commits exactly. False when there is none.
-    pub async fn use_push_approval(&self, thread_id: Uuid, update: &RefUpdate<'_>) -> StoreResult<bool> {
+    /// regard to case; ref and commits exactly. Its id; `None` when there
+    /// is none.
+    pub async fn use_push_approval(
+        &self,
+        thread_id: Uuid,
+        update: &RefUpdate<'_>,
+    ) -> StoreResult<Option<Uuid>> {
         let used: Option<Uuid> = sqlx::query_scalar(
             "UPDATE approvals SET used_at = now()
              WHERE used_at IS NULL AND id = (
@@ -257,6 +262,6 @@ impl Store {
         .bind(update.new_sha)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(used.is_some())
+        Ok(used)
     }
 }

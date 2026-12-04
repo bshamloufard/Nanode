@@ -20,6 +20,18 @@ the legacy shared secret when one is configured), checks `exp`, `iss` and
 `aud = authenticated`, and takes the user from `sub`. It never sees the
 refresh token.
 
+A valid token is not enough to use the service: the operator lists who
+may (`NANODE_ALLOWED_USERS`: emails, compared without regard to case
+against the token's `email`, or user ids, compared against `sub`; `*`
+means anyone who can sign in). A user who is not listed gets 403
+`not_allowed` on every route and close code 4403 on a WebSocket, and
+nothing is stored for them. A token for an anonymous sign-in
+(`is_anonymous`) is never allowed, also not by `*`. An email in the list
+is as good as the sign-in provider's proof of it: where the project lets
+people sign up without confirming their email, a listed email that has
+not signed up yet can be taken by someone else, so an operator who allows
+that lists user ids instead.
+
 Errors use one shape everywhere:
 
 ```json
@@ -44,6 +56,30 @@ the service sends pushes to (both in `PUT /v1/devices/{device_id}`).
 
 All paths are under `/v1`. Bodies are JSON. The **Repeat** column says what
 happens when the same call is made again, for example after a lost response.
+
+**Request limit.** A user's requests to the HTTP API are limited as a
+whole: 20 a second on average, with bursts of up to 200. One more is 429
+`rate_limited` with `Retry-After` in whole seconds; nothing was done, so
+the same call can be made again after that long. The WebSocket upgrade
+counts as one request, and so does each JSON message a client sends on
+an open socket: one over the limit is answered with an `error` op,
+`rate_limited`, and is not done. Binary frames (terminal input) are not
+counted; they have their own size limits.
+
+Requests that carry no valid token (a wrong or expired one, and the
+GitHub callback page) are limited by the address they come from instead,
+at 5 a second with bursts of 50. The address is the peer's, or, when the
+service is told how many proxies stand in front of it
+(`NANODE_TRUSTED_PROXY_HOPS`), the one that many places from the end of
+`X-Forwarded-For`; an IPv6 address counts as its /64.
+
+Not limited this way: `GET /healthz`; GitHub's webhook (it has its
+signature and its size cap); the cron routes (their secret); and what a
+thread's machine calls (the daemon's socket, the model proxy, the git
+proxy), which carry Nanode's own tokens, belong to one thread and are
+metered there. The narrower limits named with their routes (live views,
+`install-url`) apply as well. The limits are kept in memory by each
+running copy of the service and start again when it restarts.
 
 ### Threads
 
@@ -197,6 +233,7 @@ monthly budget only.
 | Method and path | Body or query | Returns | Repeat |
 |---|---|---|---|
 | `GET /v1/me` | | `{user_id, settings, limits}` | Safe |
+| `DELETE /v1/me` | | 202. Starts deleting the account and everything it holds (Deleting the account). | 202 while it is being deleted, and again afterwards if the sign-in user still exists |
 | `PATCH /v1/me/settings` | any of the settings below; `notify` may hold only some of its flags | `settings` | Sets values; repeating has no further effect |
 | `GET /v1/usage` | query `from?`, `to?` (RFC 3339 timestamps) | `{total: Usage, threads: [{thread_id, title, usage}]}` | Safe |
 | `GET /v1/models` | | `{models: [{id, name}]}`: the models a thread may use | Safe |
@@ -223,6 +260,48 @@ Settings, with their defaults and the ranges `PATCH /v1/me/settings` accepts
 | `monthly_budget_usd_micros` | 0 | 0 or more; 0 means no budget |
 | `default_model` | the server's default | an `id` from `GET /v1/models` (else 400 `unknown_model`) |
 | `notify` | all true | `{turn_done, needs_input, artifact}`, booleans |
+
+**Deleting the account.** `DELETE /v1/me` needs a token issued in the
+last 5 minutes (its `iat`): a client refreshes its session just before
+the call. An older one is 403 `recent_sign_in_required` and nothing is
+done, so a token someone copied an hour ago cannot destroy the account.
+The call answers 202 once the first step is done, and the rest happens in
+the background, carried on by the reaper if the service stops in the
+middle:
+
+1. At once, in one step: the user's secrets, GitHub link and devices are
+   deleted, and every thread starts being deleted. From that moment every
+   other request with the user's token is 409 `account_deleting`, their
+   WebSockets are closed with 4403 (also when the caller hung up before
+   the answer), no trigger wakes their threads, and a
+   machine of theirs that is still running gets no secret and no git
+   credential.
+2. Every thread is deleted as `DELETE /v1/threads/{id}` deletes one: its
+   machines are destroyed first, then its stored objects, then its rows.
+3. Then every stored object still under the user's name is deleted (an
+   upload that was in flight can leave one), and their settings. Their
+   usage rows are kept without the user's id, so the service's own spend
+   still adds up.
+4. Last, when the service holds the sign-in provider's admin key, the
+   sign-in user is deleted. When it does not hold one, the sign-in user
+   stays: signing in again finds an empty account with default settings,
+   and `DELETE /v1/me` answers 202 again. `GET /v1/me` says which in
+   `limits.deletes_sign_in` (a boolean), so a client can tell the user
+   before they confirm.
+
+A token issued before the deletion finished stays refused (409
+`account_deleting`) for as long as it lives, on every route, so an old
+token on another device cannot bring the account back; one issued
+afterwards, by signing in again, starts the empty account of step 4.
+
+There is no undo. A client asks the user to confirm, signs out when it
+gets the 202, and treats 409 `account_deleting` and close code 4403 from
+then on as "signed out". What is deleted is what Nanode stores. Not
+deleted, and worth telling the user: commits, branches and pull requests
+on GitHub (and Nanode's GitHub App there, which the user removes
+themselves); whatever the model provider and the sandbox provider keep
+by their own retention rules; and the service's logs, which hold ids and
+no content.
 
 **Secrets.** A secret is a named value the user gives their agents, such
 as an API key. It is stored encrypted, is never returned by any route, and
@@ -287,8 +366,9 @@ five minutes, without linking again; someone given a new repository links
 again to see it. A repository that fails any of the checks is answered
 `repo_not_accessible`.
 
-`limits` holds the server's caps. For now it has one,
-`max_active_threads`: the largest a user may set. A reader ignores caps it
+`limits` holds the server's caps: `max_active_threads`, the largest a
+user may set, and `deletes_sign_in`, whether deleting the account also
+deletes the sign-in user (Deleting the account). A reader ignores caps it
 does not know.
 
 ### Other
@@ -370,7 +450,7 @@ gets `error` with `thread_not_found`.
 | `term.open` | `thread_id`, `terminal_id?`, `cols`, `rows`, `req_id` | `term.attached`, or `error` | With `terminal_id`: attaches again on a new channel. Without: creates another terminal each time. |
 | `term.resize` | `channel`, `cols`, `rows` | none | Sets the size |
 | `term.detach` | `channel` | none | No effect on a channel already detached |
-| `auth` | `token` | `auth.ok`, or close 4401 | Sent whenever the client refreshes its session |
+| `auth` | `token` | `auth.ok`, or close 4401; close 4403 when the user may not use the service or the account is being deleted | Sent whenever the client refreshes its session |
 | `ping` | `t?` (any JSON value) | `pong` with the same `t`, echoed as sent | |
 
 A socket is `background` until its first `presence`. The client sends
@@ -492,6 +572,7 @@ socket; a client that falls further behind is closed with 4408.
 | 1012 | Server restarting | Reconnect with backoff |
 | 4400 | Bad upgrade request (missing or malformed `device_id`) | Fix the request; do not retry unchanged |
 | 4401 | Token missing, invalid or expired | Refresh the session, then reconnect |
+| 4403 | The account is being deleted, or the user may not use this service | Sign out; do not reconnect |
 | 4408 | Client too slow to keep up | Reconnect and resubscribe |
 | 4409 | Replaced by a newer socket from the same device | Do not reconnect from this socket |
 | 4429 | Too many connections for this user | Back off |
@@ -546,15 +627,18 @@ the op failed for that reason), `turn` for `turn.completed.error.code`, and
 | `artifact_not_found` | 404 | No such artifact in this thread, or its bytes have expired |
 | `terminal_not_found` | 404 | `term.open` named a terminal that does not exist |
 | `path_not_found` | 404 | `GET …/files` named a path that does not exist |
+| `not_allowed` | 403 | The signed-in user is not one the operator lets use this service |
+| `recent_sign_in_required` | 403 | `DELETE /v1/me` with a token issued more than 5 minutes ago: refresh the session and call again |
 | `not_found` | 404 | No such route |
 | `thread_id_taken` | 409 | `POST /v1/threads` with an `id` another user holds |
 | `approval_already_resolved` | 409 | A decision on an approval that already has a different one |
 | `thread_not_active` | 409 | Files, diff, live view or desktop control asked of a thread that is not `active`; a terminal asked of a thread that cannot run |
+| `account_deleting` | 409 | Any request but `DELETE /v1/me` while the user's account is being deleted, or with a token issued before a deletion finished |
 | `thread_deleting` | 409 | Any change to a thread that is `deleting` |
 | `terminal_limit` | 409 | One more terminal or attach than a socket, a thread or a machine may have |
 | `desktop_unavailable` | 409 | The thread's sandbox cannot show a desktop, the desktop stopped while its live view was being made, or control was asked for the user while the thread has no open live view |
 | `payload_too_large` | 413 | A message `text` over 128 KiB, or a secret value over 64 KiB |
-| `rate_limited` | 429; turn | Too many requests from this user; as a turn error, the model provider's rate limit after retries |
+| `rate_limited` | 429; turn | Too many requests from this user, or from this address without a valid token (`Retry-After` says how long to wait); as a turn error, the model provider's rate limit after retries |
 | `internal` | 500 | A fault in the control plane |
 | `github_error` | 502 | GitHub did not answer as expected |
 | `unavailable` | 503; notice | The control plane cannot serve this now; retry with backoff. As a notice: the thread could not be started or resumed now and will be tried again (`message` says what failed) |
@@ -580,6 +664,6 @@ the op failed for that reason), `turn` for `turn.completed.error.code`, and
 | `capsule_failing` | notice | The thread's work could not be saved; its machine is kept and saving is tried again, less and less often |
 | `ci_trigger_limit` | notice | CI failed a fourth time on a branch the thread pushed, after three failures the agent was woken for with no message from the user between them. The agent is not woken again for that branch until the user sends a message (a passing run does not start the count again). The notice comes once |
 | `provider_busy` | notice | No machine is free for the thread now: the sandbox provider has none, or the service runs as many as it allows (`message` says which). The thread waits (`waiting_for_slot`) and is started as soon as one is |
-| `agent_runs_as_root` | notice | The agent's processes run as root; only the local development provider allows this |
+| `agent_runs_as_root` | notice | The agent's processes run as root; only the local development provider allows this. Also sent when the provider asked for ports to be closed to the agent, which no rule can do for a root agent |
 
 Close codes are listed under [Closing](#closing).

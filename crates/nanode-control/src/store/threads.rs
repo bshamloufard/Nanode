@@ -38,6 +38,8 @@ pub enum CreateOutcome {
     /// The message's `client_msg_id` already names a message of another
     /// thread. Nothing was created.
     MessageIdUsed,
+    /// The user's account is being deleted. Nothing was created.
+    AccountDeleting,
 }
 
 /// What sending a message did.
@@ -138,6 +140,12 @@ impl Store {
     /// message, in one transaction. Idempotent on the id.
     pub async fn create_thread(&self, new: &NewThread) -> StoreResult<CreateOutcome> {
         let mut tx = self.pool.begin().await?;
+        // The user's lock, which starting an account's deletion takes too.
+        super::lifecycle::lock_user(&mut tx, new.user_id).await?;
+        if super::accounts::account_deleting_in(&mut tx, new.user_id).await? {
+            tx.rollback().await?;
+            return Ok(CreateOutcome::AccountDeleting);
+        }
         let repo = match &new.repo {
             Some(r) => Some(serde_json::to_value(r).map_err(|e| StoreError::Corrupt(e.to_string()))?),
             None => None,

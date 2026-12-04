@@ -6,7 +6,7 @@ mod common;
 use chrono::Utc;
 use common::{DEFAULT_INSTALLATION, DaemonConn, TestApp};
 use nanode_control::backend::StoreBackend;
-use nanode_control::seams::{GateError, ProxyBackend, RefUpdate, RepoAccess, RepoName};
+use nanode_control::seams::{GateError, ProxyBackend, PushedBranch, RefUpdate, RepoAccess, RepoName};
 use nanode_control::tokens::{Claims, TokenKind};
 use nanode_proto::daemon::ControlToDaemon;
 use serde_json::{Value, json};
@@ -78,45 +78,52 @@ async fn a_push_approval_authorises_exactly_its_update_once() {
 
     let a = request(&mut d, 3, details(OLD, NEW)).await.unwrap();
     // Pending does not count.
-    assert!(
-        !backend
+    assert_eq!(
+        backend
             .push_approved(thread, &update("acme/web", OLD, NEW))
             .await
-            .unwrap()
+            .unwrap(),
+        None
     );
     decide(&app, &token, thread, a, "approved").await;
 
     // Another starting point, another commit, another thread: no.
-    assert!(
-        !backend
+    assert_eq!(
+        backend
             .push_approved(thread, &update("acme/web", NEW, NEW))
             .await
-            .unwrap()
+            .unwrap(),
+        None
     );
-    assert!(
-        !backend
+    assert_eq!(
+        backend
             .push_approved(thread, &update("acme/web", OLD, OLD))
             .await
-            .unwrap()
+            .unwrap(),
+        None
     );
-    assert!(
-        !backend
+    assert_eq!(
+        backend
             .push_approved(Uuid::new_v4(), &update("acme/web", OLD, NEW))
             .await
-            .unwrap()
+            .unwrap(),
+        None
     );
-    // The repository compares without regard to case; then it is used.
-    assert!(
+    // The repository compares without regard to case; then it is used,
+    // and the answer names it.
+    assert_eq!(
         backend
             .push_approved(thread, &update("ACME/Web", OLD, NEW))
             .await
-            .unwrap()
+            .unwrap(),
+        Some(a)
     );
-    assert!(
-        !backend
+    assert_eq!(
+        backend
             .push_approved(thread, &update("acme/web", OLD, NEW))
             .await
-            .unwrap()
+            .unwrap(),
+        None
     );
     let used: Option<chrono::DateTime<Utc>> =
         sqlx::query_scalar("SELECT used_at FROM approvals WHERE id = $1")
@@ -129,11 +136,12 @@ async fn a_push_approval_authorises_exactly_its_update_once() {
     // A denied approval never counts.
     let b = request(&mut d, 4, details(OLD, NEW)).await.unwrap();
     decide(&app, &token, thread, b, "denied").await;
-    assert!(
-        !backend
+    assert_eq!(
+        backend
             .push_approved(thread, &update("acme/web", OLD, NEW))
             .await
-            .unwrap()
+            .unwrap(),
+        None
     );
 
     // Two approvals of the same update authorise two pushes, no more.
@@ -143,8 +151,92 @@ async fn a_push_approval_authorises_exactly_its_update_once() {
     }
     let same = update("acme/web", OLD, NEW);
     let both = futures_util::future::join_all((0..4).map(|_| backend.push_approved(thread, &same))).await;
-    let granted = both.into_iter().filter(|r| *r.as_ref().unwrap()).count();
+    let granted = both.into_iter().filter(|r| r.as_ref().unwrap().is_some()).count();
     assert_eq!(granted, 2);
+}
+
+/// L1: each ref update GitHub accepted from a push through the git proxy
+/// is written as a `git.pushed` event, from what the control plane saw, and
+/// sent to the user's socket.
+#[tokio::test]
+async fn an_accepted_push_is_written_as_git_pushed_events() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let backend = StoreBackend::new(app.core.clone());
+    let (_, token) = app.user();
+    let thread = app.thread_with_repo(&token).await;
+    let mut socket = common::ClientConn::open(&app, &token).await;
+    socket
+        .send(&nanode_proto::client::ClientOp::Subscribe(
+            nanode_proto::client::Subscribe {
+                thread_id: thread,
+                after_seq: Some(app.core.store.thread(thread).await.unwrap().unwrap().last_seq),
+            },
+        ))
+        .await;
+    let approval = Uuid::new_v4();
+    let zero = "0".repeat(40);
+    let branches = [
+        PushedBranch {
+            branch: "main".to_owned(),
+            head_sha: Some(NEW.to_owned()),
+            old_sha: OLD.to_owned(),
+            new_sha: NEW.to_owned(),
+            approval_id: Some(approval),
+        },
+        PushedBranch {
+            branch: "nanode/gone".to_owned(),
+            head_sha: None,
+            old_sha: OLD.to_owned(),
+            new_sha: zero.clone(),
+            approval_id: None,
+        },
+    ];
+    let repo = RepoName {
+        owner: "acme".to_owned(),
+        name: "web".to_owned(),
+    };
+    backend
+        .pushed(thread, &repo, &branches, Utc::now())
+        .await
+        .unwrap();
+
+    let stored: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT type, data FROM events WHERE thread_id = $1 AND type = 'git.pushed' ORDER BY seq",
+    )
+    .bind(thread)
+    .fetch_all(&app.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored,
+        vec![
+            (
+                "git.pushed".to_owned(),
+                json!({ "repo": "acme/web", "ref": "refs/heads/main", "old_sha": OLD, "new_sha": NEW,
+                        "approval_id": approval })
+            ),
+            (
+                "git.pushed".to_owned(),
+                json!({ "repo": "acme/web", "ref": "refs/heads/nanode/gone", "old_sha": OLD, "new_sha": zero })
+            ),
+        ]
+    );
+    // Sent like any other event.
+    let sent = socket
+        .until(|m| match m {
+            nanode_proto::client::ServerMsg::Event(e) if e.event.event_type == "git.pushed" => {
+                Some(e.event.clone())
+            }
+            _ => None,
+        })
+        .await;
+    assert_eq!(sent.data["ref"], "refs/heads/main");
+    // Nothing for a thread that is gone.
+    backend
+        .pushed(Uuid::new_v4(), &repo, &branches, Utc::now())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

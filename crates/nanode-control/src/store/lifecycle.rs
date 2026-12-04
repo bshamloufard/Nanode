@@ -47,7 +47,7 @@ pub enum WakeBegin {
     /// Already `waking`, `active` or `pausing`.
     Awake,
     /// `archiving` or `deleting` (the step in flight wakes it when it ends),
-    /// or gone.
+    /// gone, or its user's account is being deleted.
     NotNow,
 }
 
@@ -164,11 +164,14 @@ pub enum ResumeRetry {
 /// What the reaper's first query found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DueThreads {
-    /// Threads some step of the tick may act on now.
+    /// Threads some step of the tick may act on now, and accounts being
+    /// deleted that are not waiting for their next try.
     pub due: i64,
     /// Threads `waking`, `active`, `pausing`, `archiving` or `deleting`.
     pub busy: i64,
-    /// When the next `warm` thread ages past its `warm_to_cold_secs`.
+    /// When the next `warm` thread ages past its `warm_to_cold_secs`; the
+    /// tick makes it sooner for later work it knows of (a webhook's, an
+    /// account deletion's next try).
     pub next_at: Option<DateTime<Utc>>,
 }
 
@@ -251,7 +254,7 @@ fn state_event(
     )
 }
 
-async fn lock_user(conn: &mut PgConnection, user_id: Uuid) -> StoreResult<()> {
+pub(super) async fn lock_user(conn: &mut PgConnection, user_id: Uuid) -> StoreResult<()> {
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(user_lock_key(user_id))
         .execute(&mut *conn)
@@ -511,7 +514,7 @@ async fn new_generation(
 
 /// Make `m` (compare-and-swap) and append `thread.state`. `false` when the
 /// thread was not in one of `m.from`.
-async fn cas_state(
+pub(super) async fn cas_state(
     conn: &mut PgConnection,
     thread_id: Uuid,
     m: &Move<'_>,
@@ -714,6 +717,10 @@ impl Store {
         };
         let mut tx = self.pool.begin().await?;
         lock_user(&mut tx, user_id).await?;
+        // Nothing of a user whose account is being deleted wakes.
+        if super::accounts::account_deleting_in(&mut tx, user_id).await? {
+            return Ok(WakeBegin::NotNow);
+        }
         if max_sandboxes > 0 {
             lock_all_slots(&mut tx).await?;
         }
@@ -1466,13 +1473,21 @@ impl Store {
     /// when the next `warm` thread ages. A queued thread is always due, so
     /// the in-process timer keeps running while anything waits.
     pub async fn due_threads(&self) -> StoreResult<DueThreads> {
+        self.due_threads_besides(&[]).await
+    }
+
+    /// [`Store::due_threads`], not counting the deletions of the accounts
+    /// in `waiting` (each waiting for its next try after a failed pass).
+    pub async fn due_threads_besides(&self, waiting: &[Uuid]) -> StoreResult<DueThreads> {
         let sql = format!(
             "SELECT count(*) FILTER (WHERE
                       t.state IN ('waking', 'active', 'pausing', 'archiving', 'deleting')
                    OR (t.state IN ('warm', 'cold') AND t.last_input_seq > t.delivered_input_seq)
                    OR ({FAILED_WAKES})
                    OR (t.state = 'warm' AND {WARM_DUE} AND {WARM_DUE_AT} < now())
-                   OR t.waiting_for_slot_at IS NOT NULL),
+                   OR t.waiting_for_slot_at IS NOT NULL)
+                      + (SELECT count(*) FROM account_deletions
+                         WHERE completed_at IS NULL AND user_id <> ALL($1)),
                     count(*) FILTER (WHERE
                       t.state IN ('waking', 'active', 'pausing', 'archiving', 'deleting')),
                     min({WARM_DUE_AT}) FILTER (WHERE t.state = 'warm' AND {WARM_DUE})
@@ -1482,6 +1497,7 @@ impl Store {
         );
         let (due, busy, next_at): (i64, i64, Option<DateTime<Utc>>) =
             sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .bind(waiting)
                 .fetch_one(&self.pool)
                 .await?;
         Ok(DueThreads { due, busy, next_at })

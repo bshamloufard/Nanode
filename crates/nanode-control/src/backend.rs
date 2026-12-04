@@ -158,6 +158,17 @@ impl ProxyBackend for StoreBackend {
         if !thread.state().admits_daemon() {
             return Err(GateError::ThreadNotRunning);
         }
+        // The model and git proxies serve nothing of an account being
+        // deleted.
+        if self
+            .core
+            .store
+            .account_deleting(thread.user_id)
+            .await
+            .map_err(unavailable)?
+        {
+            return Err(GateError::ThreadNotRunning);
+        }
         Ok(ThreadGrant {
             thread_id: thread.id,
             user_id: thread.user_id,
@@ -201,14 +212,23 @@ impl ProxyBackend for StoreBackend {
         branches: &[PushedBranch],
         answered_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), GateError> {
+        let (repo, branches) = (repo.full_name(), branches.to_vec());
         self.core
-            .store
-            .record_pushed_branches(thread_id, &repo.full_name(), branches, answered_at)
+            .commit_events(thread_id, move |store| async move {
+                store
+                    .record_pushed_branches(thread_id, &repo, &branches, answered_at)
+                    .await
+            })
             .await
+            .map(drop)
             .map_err(unavailable)
     }
 
-    async fn push_approved(&self, thread_id: Uuid, update: &RefUpdate<'_>) -> Result<bool, GateError> {
+    async fn push_approved(
+        &self,
+        thread_id: Uuid,
+        update: &RefUpdate<'_>,
+    ) -> Result<Option<Uuid>, GateError> {
         self.core
             .store
             .use_push_approval(thread_id, update)

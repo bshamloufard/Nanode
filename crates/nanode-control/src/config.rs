@@ -2,7 +2,10 @@
 //!
 //! [`Config::from_env`] is called once by the binary. Tests never touch the
 //! process environment: they start from [`Config::for_tests`] and set fields.
-//! Names and meanings are listed in `.env.example`.
+//! Names and meanings are listed in `.env.example`; [`vars::VARS`] is the
+//! same list in code, which `--check-config` and the tests use.
+
+pub mod vars;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -30,7 +33,7 @@ pub enum ConfigError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SandboxProviderConfig {
     /// Daytona, configured from the `DAYTONA_*` variables by
-    /// `nanode_sandbox::daytona::from_env`.
+    /// [`daytona_config`].
     Daytona,
     /// Sandboxes as plain processes on this computer. No isolation: allowed
     /// only with `NANODE_ALLOW_INSECURE_LOCAL_PROVIDER=1`.
@@ -86,6 +89,20 @@ pub struct AuthConfig {
     pub audience: String,
     /// Legacy shared secret for HS256 projects (`SUPABASE_JWT_SECRET`).
     pub legacy_hs256_secret: Option<Secret>,
+    /// Who may use the service (`NANODE_ALLOWED_USERS`, required). A token
+    /// that verifies but names no one here is refused.
+    pub allowed_users: crate::auth::AllowedUsers,
+}
+
+/// Supabase Auth's admin API, used only to delete the sign-in user of an
+/// account being deleted (client-protocol.md, Deleting the account).
+#[derive(Debug, Clone)]
+pub struct SignInAdminConfig {
+    /// Supabase Auth's base, `{SUPABASE_URL}/auth/v1`.
+    pub auth_url: Url,
+    /// The project's secret key (`SUPABASE_SECRET_KEY`). Sent to `auth_url`
+    /// and nowhere else; never logged.
+    pub secret_key: Secret,
 }
 
 /// Model provider settings.
@@ -151,6 +168,10 @@ pub struct ApnsConfig {
 pub struct Config {
     /// Listen port (`PORT`).
     pub port: u16,
+    /// The address to listen on (`NANODE_BIND_ADDR`, default `0.0.0.0`,
+    /// every IPv4 address, as a container needs). `127.0.0.1` keeps a
+    /// development stack off the network; `::` also takes IPv6.
+    pub bind_addr: std::net::IpAddr,
     /// The URL sandboxes and clients reach this service at, without a
     /// trailing slash (`PUBLIC_BASE_URL`). The daemon dials it; the git
     /// proxy URL given to sandboxes is built from it.
@@ -172,7 +193,8 @@ pub struct Config {
     pub daemon_token_key: Secret,
     /// Signs proxy and git tokens (`PROXY_TOKEN_SIGNING_KEY`).
     pub proxy_token_key: Secret,
-    /// Bearer the cron endpoints require (`CRON_SHARED_SECRET`).
+    /// Bearer the cron endpoints require (`CRON_SHARED_SECRET`), at least
+    /// [`crate::tokens::MIN_KEY_BYTES`] long. `None`: they refuse every call.
     pub cron_shared_secret: Option<Secret>,
     /// GitHub REST base (`GITHUB_API_URL`).
     pub github_api_url: Url,
@@ -209,8 +231,9 @@ pub struct Config {
     /// (`NANODE_TICK_INTERVAL_SECS`).
     pub tick_interval: Duration,
     /// The most sandboxes that may run at once across all users
-    /// (`NANODE_MAX_SANDBOXES`); 0 is no limit. For an account whose
-    /// provider pool is small.
+    /// (`NANODE_MAX_SANDBOXES`, default [`DEFAULT_MAX_SANDBOXES`]); 0 is no
+    /// limit. At the limit a thread waits for a slot (data-model.md, Thread
+    /// lifecycle).
     pub max_sandboxes: u32,
     /// A JSON file that overrides the built-in sandbox and storage rates
     /// (`NANODE_RATES_FILE`).
@@ -222,15 +245,43 @@ pub struct Config {
     /// or `SECRETS_ENCRYPTION_KEYS` = `version:key,…`). `None` when neither
     /// is set: the secrets routes answer `unavailable`.
     pub secrets_keys: Option<crate::secrets::KeyRing>,
+    /// Supabase Auth's admin API (`SUPABASE_SECRET_KEY`). `None` when unset:
+    /// deleting an account leaves the sign-in user, and `limits` says so.
+    pub sign_in_admin: Option<SignInAdminConfig>,
+    /// How many proxies in front of the service append to
+    /// `X-Forwarded-For` and are trusted (`NANODE_TRUSTED_PROXY_HOPS`). 0:
+    /// the header is ignored and a request's address is its peer's; n: the
+    /// nth address from the right (crate::rate).
+    pub trusted_proxy_hops: u32,
 }
 
 const DEFAULT_MODEL: &str = "claude-opus-5-5";
+
+/// `NANODE_MAX_SANDBOXES` when unset: a cap, so that a service nobody
+/// sized still cannot run an unbounded number of machines. The same as
+/// the largest `max_active_threads` a user may set by default, so one user
+/// at their own limit fits.
+pub const DEFAULT_MAX_SANDBOXES: u32 = 20;
 
 /// The `anthropic-beta` values the pinned harness sends
 /// (`docs/research/pi.md`).
 const DEFAULT_BETAS: &str = "interleaved-thinking-2025-05-14";
 
+impl ConfigError {
+    /// The variable the error is about.
+    pub fn name(&self) -> &'static str {
+        match self {
+            ConfigError::Missing(name) | ConfigError::Invalid { name, .. } => name,
+        }
+    }
+}
+
 impl Config {
+    /// Where the service listens: `NANODE_BIND_ADDR` and `PORT`.
+    pub fn listen_addr(&self) -> std::net::SocketAddr {
+        std::net::SocketAddr::new(self.bind_addr, self.port)
+    }
+
     /// Read the settings from the process environment.
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_lookup(|name| std::env::var(name).ok())
@@ -244,7 +295,7 @@ impl Config {
         let url = |name: &'static str, value: String| {
             Url::parse(value.trim_end_matches('/')).map_err(|e| ConfigError::Invalid {
                 name,
-                why: e.to_string(),
+                why: url_problem(e, "https:// or http://"),
             })
         };
         let number = |name: &'static str, default: u64| match opt(name) {
@@ -361,12 +412,32 @@ impl Config {
             }
         };
 
+        let sign_in_admin = match opt("SUPABASE_SECRET_KEY") {
+            None => None,
+            Some(key) => Some(SignInAdminConfig {
+                auth_url: url("SUPABASE_URL", format!("{}/auth/v1", trimmed(&supabase_url)))?,
+                secret_key: Secret::new(key),
+            }),
+        };
+        let trusted_proxy_hops =
+            u32::try_from(number("NANODE_TRUSTED_PROXY_HOPS", 0)?).map_err(|_| ConfigError::Invalid {
+                name: "NANODE_TRUSTED_PROXY_HOPS",
+                why: "too large".to_owned(),
+            })?;
+
         let port = number("PORT", 8080)?;
         Ok(Self {
             port: u16::try_from(port).map_err(|_| ConfigError::Invalid {
                 name: "PORT",
                 why: "not a port number".to_owned(),
             })?,
+            bind_addr: match opt("NANODE_BIND_ADDR") {
+                None => std::net::IpAddr::from([0, 0, 0, 0]),
+                Some(addr) => addr.parse().map_err(|_| ConfigError::Invalid {
+                    name: "NANODE_BIND_ADDR",
+                    why: "not an IP address (for example 0.0.0.0, 127.0.0.1 or ::)".to_owned(),
+                })?,
+            },
             public_base_url: url("PUBLIC_BASE_URL", req("PUBLIC_BASE_URL")?)?,
             env: opt("NANODE_ENV").unwrap_or_else(|| "dev".to_owned()),
             database_url: Secret::new(req("DATABASE_URL")?),
@@ -377,6 +448,15 @@ impl Config {
                 jwks_url,
                 audience: opt("SUPABASE_JWT_AUDIENCE").unwrap_or_else(|| "authenticated".to_owned()),
                 legacy_hs256_secret: opt("SUPABASE_JWT_SECRET").map(Secret::new),
+                allowed_users: crate::auth::AllowedUsers::parse(&req("NANODE_ALLOWED_USERS")?).map_err(
+                    |why| match why {
+                        None => ConfigError::Missing("NANODE_ALLOWED_USERS"),
+                        Some(why) => ConfigError::Invalid {
+                            name: "NANODE_ALLOWED_USERS",
+                            why,
+                        },
+                    },
+                )?,
             },
             anthropic: AnthropicConfig {
                 base_url: url(
@@ -392,7 +472,11 @@ impl Config {
             },
             daemon_token_key: key("DAEMON_TOKEN_SIGNING_KEY")?,
             proxy_token_key: key("PROXY_TOKEN_SIGNING_KEY")?,
-            cron_shared_secret: opt("CRON_SHARED_SECRET").map(Secret::new),
+            // When set, as long as a signing key: it is a bearer anyone may
+            // try against the public cron routes.
+            cron_shared_secret: opt("CRON_SHARED_SECRET")
+                .map(|_| key("CRON_SHARED_SECRET"))
+                .transpose()?,
             github_api_url: url(
                 "GITHUB_API_URL",
                 opt("GITHUB_API_URL").unwrap_or_else(|| "https://api.github.com".to_owned()),
@@ -412,13 +496,16 @@ impl Config {
             max_active_threads_limit: u32::try_from(number("NANODE_MAX_ACTIVE_THREADS_LIMIT", 20)?)
                 .unwrap_or(20),
             tick_interval: Duration::from_secs(number("NANODE_TICK_INTERVAL_SECS", 10)?.max(1)),
-            max_sandboxes: u32::try_from(number("NANODE_MAX_SANDBOXES", 0)?).unwrap_or(u32::MAX),
+            max_sandboxes: u32::try_from(number("NANODE_MAX_SANDBOXES", DEFAULT_MAX_SANDBOXES.into())?)
+                .unwrap_or(u32::MAX),
             rates_path: opt("NANODE_RATES_FILE").map(Into::into),
             apns,
             secrets_keys: crate::secrets::KeyRing::from_settings(
                 opt("SECRETS_ENCRYPTION_KEY"),
                 opt("SECRETS_ENCRYPTION_KEYS"),
             )?,
+            sign_in_admin,
+            trusted_proxy_hops,
         })
     }
 
@@ -439,6 +526,7 @@ impl Config {
                     "GITHUB_API_URL" => "http://127.0.0.1:1",
                     "GITHUB_GIT_URL" => "http://127.0.0.1:1",
                     "NANODE_ENV" => "test",
+                    "NANODE_ALLOWED_USERS" => "*",
                     _ => return None,
                 }
                 .to_owned(),
@@ -460,6 +548,35 @@ impl Config {
             self.daemon_token_key.expose().as_bytes(),
             self.proxy_token_key.expose().as_bytes(),
         )
+    }
+}
+
+/// The Daytona adapter's settings as the control plane takes them: read by
+/// `DaytonaConfig::from_lookup`, with `DAYTONA_SNAPSHOTS` required. The
+/// adapter's own default is Daytona's stock snapshots, which have no Nanode
+/// daemon in them, so every thread would fail on one; the provider check
+/// (`nanode-provider-check`) keeps that default for its own runs.
+pub fn daytona_config(
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<nanode_sandbox::daytona::DaytonaConfig, nanode_sandbox::ProviderError> {
+    let config = nanode_sandbox::daytona::DaytonaConfig::from_lookup(&get)?;
+    if get("DAYTONA_SNAPSHOTS").is_none_or(|v| v.trim().is_empty()) {
+        return Err(nanode_sandbox::ProviderError::fatal(
+            "DAYTONA_SNAPSHOTS is not set: it names the snapshot of Nanode's sandbox image \
+             (README.md, \"The sandbox image\"); Daytona's own snapshots have no Nanode daemon",
+        ));
+    }
+    Ok(config)
+}
+
+/// What is wrong with a value the URL parser refused, in words a person
+/// reads. The parser calls a value with no scheme a "relative URL without a
+/// base"; `start` says what a URL here starts with. Its other messages
+/// ("invalid port number", "empty host") are plain already.
+fn url_problem(e: url::ParseError, start: &str) -> String {
+    match e {
+        url::ParseError::RelativeUrlWithoutBase => format!("not a URL: it needs to start with {start}"),
+        other => other.to_string(),
     }
 }
 
@@ -495,7 +612,8 @@ fn app_link_url(value: &str) -> Result<Url, ConfigError> {
         name: "NANODE_APP_LINK_URL",
         why: why.to_owned(),
     };
-    let url = Url::parse(value.trim()).map_err(|e| invalid(&e.to_string()))?;
+    let url = Url::parse(value.trim())
+        .map_err(|e| invalid(&url_problem(e, "a scheme, such as https:// or nanode://")))?;
     // The scheme is lower-cased by the parser.
     if matches!(url.scheme(), "javascript" | "data" | "vbscript" | "file" | "blob") {
         return Err(invalid(
@@ -516,6 +634,7 @@ mod tests {
                 "NANODE_APP_LINK_URL" => Some(value.to_owned()),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
                 "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
                 _ => None,
             }
@@ -564,6 +683,123 @@ mod tests {
         assert!(c.token_signer().is_ok());
     }
 
+    /// H1: unset, the service caps its machines; 0 still says "no cap".
+    #[test]
+    fn the_machines_are_capped_unless_told_otherwise() {
+        let with = |cap: Option<&'static str>| {
+            move |name: &str| match name {
+                "NANODE_MAX_SANDBOXES" => cap.map(str::to_owned),
+                "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
+                "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                _ => None,
+            }
+        };
+        assert_eq!(Config::from_lookup(with(None)).unwrap().max_sandboxes, 20);
+        assert_eq!(Config::from_lookup(with(Some("0"))).unwrap().max_sandboxes, 0);
+        assert_eq!(Config::from_lookup(with(Some("3"))).unwrap().max_sandboxes, 3);
+    }
+
+    /// H1: the service does not start without the list.
+    #[test]
+    fn the_allowed_users_are_required() {
+        let with = |list: Option<&'static str>| {
+            move |name: &str| match name {
+                "NANODE_ALLOWED_USERS" => list.map(str::to_owned),
+                "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                _ => None,
+            }
+        };
+        for missing in [None, Some(""), Some(" , ")] {
+            assert_eq!(
+                Config::from_lookup(with(missing)).unwrap_err(),
+                ConfigError::Missing("NANODE_ALLOWED_USERS")
+            );
+        }
+        assert!(matches!(
+            Config::from_lookup(with(Some("*, a@example.test"))),
+            Err(ConfigError::Invalid {
+                name: "NANODE_ALLOWED_USERS",
+                ..
+            })
+        ));
+        assert_eq!(
+            Config::from_lookup(with(Some("*"))).unwrap().auth.allowed_users,
+            crate::auth::AllowedUsers::Anyone
+        );
+    }
+
+    /// Newcomer (1): the control plane takes no stock Daytona snapshot.
+    #[test]
+    fn daytona_needs_a_snapshot_named() {
+        let with = |snapshots: Option<&'static str>| {
+            move |name: &str| match name {
+                "DAYTONA_API_KEY" => Some("nanode-dummy-daytona".to_owned()),
+                "DAYTONA_SNAPSHOTS" => snapshots.map(str::to_owned),
+                _ => None,
+            }
+        };
+        for unset in [None, Some(""), Some("  ")] {
+            let err = daytona_config(with(unset)).unwrap_err().to_string();
+            assert!(err.contains("DAYTONA_SNAPSHOTS is not set"), "{err}");
+        }
+        let config = daytona_config(with(Some(r#"{"default": {"medium": "nanode-vm-1"}}"#))).expect("config");
+        assert_eq!(config.snapshot_for("default", "medium"), Some("nanode-vm-1"));
+        assert_eq!(config.snapshot_for("default", "small"), None);
+    }
+
+    /// Newcomer (8): a trailing slash on PUBLIC_BASE_URL is dropped where
+    /// it is read, so every address built from it is the same either way.
+    #[test]
+    fn a_trailing_slash_on_the_public_address_is_dropped() {
+        let with = |public: &'static str| {
+            move |name: &str| match name {
+                "PUBLIC_BASE_URL" => Some(public.to_owned()),
+                "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
+                "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                _ => None,
+            }
+        };
+        for (a, b) in [
+            ("https://nanode.example.test", "https://nanode.example.test/"),
+            ("https://example.test/nanode", "https://example.test/nanode/"),
+        ] {
+            let a = Config::from_lookup(with(a)).expect("config");
+            let b = Config::from_lookup(with(b)).expect("config");
+            assert_eq!(a.public_base_url, b.public_base_url);
+            assert_eq!(a.git_proxy_url(), b.git_proxy_url());
+            assert!(!a.git_proxy_url().contains("//v1"), "{}", a.git_proxy_url());
+        }
+    }
+
+    /// Newcomer (11): the URL parser's words are not passed through.
+    #[test]
+    fn a_value_that_is_not_a_url_is_said_plainly() {
+        let with = |link: &'static str| {
+            move |name: &str| match name {
+                "NANODE_APP_LINK_URL" => Some(link.to_owned()),
+                "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
+                "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                _ => None,
+            }
+        };
+        let err = Config::from_lookup(with("app.example.test/link")).unwrap_err();
+        assert_eq!(
+            err,
+            ConfigError::Invalid {
+                name: "NANODE_APP_LINK_URL",
+                why: "not a URL: it needs to start with a scheme, such as https:// or nanode://".to_owned(),
+            }
+        );
+    }
+
     #[test]
     fn debug_shows_no_secret() {
         let shown = format!("{:?}", Config::for_tests());
@@ -582,6 +818,7 @@ mod tests {
             "DAEMON_TOKEN_SIGNING_KEY" => Some("short".to_owned()),
             "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
             "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+            "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
             _ => None,
         };
         assert!(matches!(
@@ -594,11 +831,106 @@ mod tests {
     }
 
     #[test]
+    fn the_bind_address_is_what_was_asked_for() {
+        let with = |addr: Option<&'static str>| {
+            move |name: &str| match name {
+                "NANODE_BIND_ADDR" => addr.map(str::to_owned),
+                "PORT" => Some("0".to_owned()),
+                "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
+                "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                _ => None,
+            }
+        };
+        let reach = |port: u16, host: [u8; 4]| {
+            std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from((host, port)),
+                Duration::from_secs(2),
+            )
+            .is_ok()
+        };
+
+        // The default is every IPv4 address, as a container needs.
+        let every = Config::from_lookup(with(None)).unwrap();
+        assert_eq!(every.listen_addr().to_string(), "0.0.0.0:0");
+        let listener = std::net::TcpListener::bind(every.listen_addr()).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(reach(port, [127, 0, 0, 1]));
+        // Linux routes all of 127.0.0.0/8 to the loopback interface, so a
+        // second local address is at hand without any set-up.
+        let second_reachable = reach(port, [127, 0, 0, 2]);
+        drop(listener);
+
+        // 127.0.0.1: the listener is there and nowhere else.
+        let local = Config::from_lookup(with(Some("127.0.0.1"))).unwrap();
+        let listener = std::net::TcpListener::bind(local.listen_addr()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert_eq!(addr.ip().to_string(), "127.0.0.1");
+        assert!(reach(addr.port(), [127, 0, 0, 1]));
+        if second_reachable {
+            assert!(!reach(addr.port(), [127, 0, 0, 2]));
+        }
+
+        let v6 = Config::from_lookup(with(Some("::"))).unwrap();
+        assert_eq!(v6.bind_addr.to_string(), "::");
+
+        for bad in ["localhost", "0.0.0.0:8080", "256.0.0.1", "every"] {
+            assert!(
+                matches!(
+                    Config::from_lookup(with(Some(bad))),
+                    Err(ConfigError::Invalid {
+                        name: "NANODE_BIND_ADDR",
+                        ..
+                    })
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_cron_secret_is_as_long_as_a_signing_key() {
+        let with = |secret: Option<String>| {
+            move |name: &str| match name {
+                "CRON_SHARED_SECRET" => secret.clone(),
+                "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
+                "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                _ => None,
+            }
+        };
+        assert!(
+            Config::from_lookup(with(None))
+                .unwrap()
+                .cron_shared_secret
+                .is_none()
+        );
+        assert!(
+            Config::from_lookup(with(Some(" ".to_owned())))
+                .unwrap()
+                .cron_shared_secret
+                .is_none()
+        );
+        assert!(matches!(
+            Config::from_lookup(with(Some("c".repeat(31)))),
+            Err(ConfigError::Invalid {
+                name: "CRON_SHARED_SECRET",
+                ..
+            })
+        ));
+        let config = Config::from_lookup(with(Some("c".repeat(32)))).unwrap();
+        assert_eq!(config.cron_shared_secret.unwrap().expose(), "c".repeat(32));
+    }
+
+    #[test]
     fn the_local_provider_needs_the_explicit_switch() {
         let base = |name: &str| match name {
             "NANODE_SANDBOX_PROVIDER" => Some("local".to_owned()),
             "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
             "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+            "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
             "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
             _ => None,
         };
@@ -621,6 +953,7 @@ mod tests {
                 "APNS_TOPICS" => topics.map(str::to_owned),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
                 "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
                 _ => None,
             }
@@ -651,6 +984,38 @@ mod tests {
     }
 
     #[test]
+    fn the_sign_in_admin_key_and_proxy_hops_are_read() {
+        let with = |key: Option<&'static str>, hops: Option<&'static str>| {
+            move |name: &str| match name {
+                "SUPABASE_SECRET_KEY" => key.map(str::to_owned),
+                "NANODE_TRUSTED_PROXY_HOPS" => hops.map(str::to_owned),
+                "PUBLIC_BASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+                "SUPABASE_URL" => Some("http://127.0.0.1:2/".to_owned()),
+                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
+                "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                _ => None,
+            }
+        };
+        let none = Config::from_lookup(with(None, None)).expect("config");
+        assert!(none.sign_in_admin.is_none());
+        assert_eq!(none.trusted_proxy_hops, 0);
+        let set = Config::from_lookup(with(Some("sb_secret_dummy"), Some("2"))).expect("config");
+        let admin = set.sign_in_admin.expect("the admin API");
+        assert_eq!(admin.auth_url.as_str(), "http://127.0.0.1:2/auth/v1");
+        assert_eq!(admin.secret_key.expose(), "sb_secret_dummy");
+        assert_eq!(set.trusted_proxy_hops, 2);
+        assert!(!format!("{:?}", Config::from_lookup(with(Some("sb_secret_dummy"), None))).contains("dummy"));
+        assert!(matches!(
+            Config::from_lookup(with(None, Some("one"))),
+            Err(ConfigError::Invalid {
+                name: "NANODE_TRUSTED_PROXY_HOPS",
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn the_local_agent_user_is_optional() {
         let with = |agent_user: Option<&'static str>| {
             move |name: &str| match name {
@@ -661,6 +1026,7 @@ mod tests {
                 "NANODE_LOCAL_AGENT_USER" => agent_user.map(str::to_owned),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
                 "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
                 _ => None,
             }

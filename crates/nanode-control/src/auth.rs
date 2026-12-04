@@ -7,8 +7,13 @@
 //! trusted within ten minutes. Nothing is fetched while no token arrives.
 //! If that fetch fails the old set stays in use and the fetch is retried
 //! at most once a minute.
+//!
+//! A token that verifies is then held against the operator's list of who
+//! may use the service ([`AllowedUsers`]): an anonymous sign-in
+//! (`is_anonymous`) is never allowed, and anyone else only by their user id
+//! (`sub`) or email (`email`), as Supabase Auth names those claims.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -37,6 +42,8 @@ pub struct AuthUser {
     pub user_id: Uuid,
     /// From `exp`.
     pub expires_at: DateTime<Utc>,
+    /// From `iat`, when the token has one.
+    pub issued_at: Option<DateTime<Utc>>,
 }
 
 /// Why a token was refused. The caller answers 401 or closes with 4401 for
@@ -58,12 +65,91 @@ pub enum AuthError {
     /// The key set could not be fetched.
     #[error("key set unavailable")]
     KeysUnavailable,
+    /// A valid token for a user the operator does not let in, or for an
+    /// anonymous sign-in. Answered 403 `not_allowed`, or closed with 4403,
+    /// unlike the others.
+    #[error("user not allowed")]
+    NotAllowed,
 }
 
 #[derive(Debug, Deserialize)]
 struct Claims {
     sub: String,
     exp: i64,
+    #[serde(default)]
+    iat: Option<i64>,
+    /// Empty for a user without one (a phone or anonymous sign-in).
+    #[serde(default)]
+    email: Option<String>,
+    /// Absent counts as false.
+    #[serde(default)]
+    is_anonymous: Option<bool>,
+}
+
+/// Who may use the service (`NANODE_ALLOWED_USERS`): a comma-separated list
+/// of emails, compared without regard to case with the token's `email`,
+/// and user ids, compared with `sub`; or `*` alone, anyone who can sign in.
+/// Anonymous sign-ins are refused either way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AllowedUsers {
+    /// `*`.
+    Anyone,
+    /// Only these.
+    Listed {
+        /// Lower-cased.
+        emails: BTreeSet<String>,
+        /// User ids.
+        ids: BTreeSet<Uuid>,
+    },
+}
+
+impl AllowedUsers {
+    /// Read the setting. `Err(None)`: it names no one; `Err(Some(why))`: an
+    /// entry is neither an email nor a user id, or `*` is not alone.
+    pub fn parse(value: &str) -> Result<Self, Option<String>> {
+        let entries: Vec<&str> = value
+            .split(',')
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .collect();
+        if entries.is_empty() {
+            return Err(None);
+        }
+        if entries.contains(&"*") {
+            return if entries.len() == 1 {
+                Ok(Self::Anyone)
+            } else {
+                Err(Some("* lets in anyone and must be the only entry".to_owned()))
+            };
+        }
+        let (mut emails, mut ids) = (BTreeSet::new(), BTreeSet::new());
+        for (i, entry) in entries.iter().enumerate() {
+            if let Ok(id) = Uuid::parse_str(entry) {
+                ids.insert(id);
+            } else if entry.contains('@') && !entry.contains(char::is_whitespace) {
+                emails.insert(entry.to_lowercase());
+            } else {
+                // The position, not the value: the check never prints one.
+                return Err(Some(format!("entry {} is neither an email nor a user id", i + 1)));
+            }
+        }
+        Ok(Self::Listed { emails, ids })
+    }
+
+    /// Whether a non-anonymous user with this id and email may use the
+    /// service.
+    pub fn allows(&self, user_id: Uuid, email: Option<&str>) -> bool {
+        match self {
+            Self::Anyone => true,
+            Self::Listed { emails, ids } => {
+                ids.contains(&user_id)
+                    || email
+                        .map(str::trim)
+                        .filter(|e| !e.is_empty())
+                        .is_some_and(|e| emails.contains(&e.to_lowercase()))
+            }
+        }
+    }
 }
 
 struct KeySet {
@@ -217,7 +303,8 @@ impl Verifier {
             .ok_or(AuthError::UnknownKey)
     }
 
-    /// Verify a token and name its user.
+    /// Verify a token and name its user, if the user may use the service
+    /// ([`AuthError::NotAllowed`] otherwise).
     pub async fn verify(&self, token: &str) -> Result<AuthUser, AuthError> {
         if token.is_empty() {
             return Err(AuthError::Missing);
@@ -255,7 +342,20 @@ impl Verifier {
         let user_id =
             Uuid::parse_str(&data.claims.sub).map_err(|_| AuthError::Invalid("sub is not a UUID".into()))?;
         let expires_at = DateTime::from_timestamp(data.claims.exp, 0).ok_or(AuthError::Malformed)?;
-        Ok(AuthUser { user_id, expires_at })
+        let issued_at = data.claims.iat.and_then(|t| DateTime::from_timestamp(t, 0));
+        if data.claims.is_anonymous == Some(true)
+            || !self
+                .config
+                .allowed_users
+                .allows(user_id, data.claims.email.as_deref())
+        {
+            return Err(AuthError::NotAllowed);
+        }
+        Ok(AuthUser {
+            user_id,
+            expires_at,
+            issued_at,
+        })
     }
 }
 

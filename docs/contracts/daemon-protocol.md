@@ -28,8 +28,8 @@ generation, and expire.
 |---|---|---|
 | Boot token | 15 minutes, **single use** | Delivered in the boot file (below). Opens a WebSocket when the daemon has no valid session token. |
 | Session token | 24 hours | Returned in every `welcome`. Reopens the WebSocket after a drop. Kept in daemon memory and in a root-only file (`$NANODE_HOME/run/session_token`, mode 0600, owner root) so a restarted daemon can reconnect. |
-| Proxy token | 1 hour | Returned in `welcome`, refreshed by a `token` message before it expires. Authorises model calls for this thread only. |
-| Git token | 1 hour | Returned in `welcome`, refreshed together with the proxy token. Authorises the git proxy for this thread's repository only. |
+| Proxy token | 15 minutes | Returned in `welcome`, refreshed by a `token` message before it expires (the control plane sends a new pair when a third of the lifetime is left). Authorises model calls for this thread only. |
+| Git token | 15 minutes | Returned in `welcome`, refreshed together with the proxy token. Authorises the git proxy for this thread's repository only. |
 
 Rules:
 
@@ -682,7 +682,7 @@ Per-thread limits. Defaults are configuration of the control plane.
 | `terminal_limit` | `res` to `term.open` | The machine already has 8 user terminals |
 | `path_not_found` | `res` to `fs.read` | No such path |
 | `desktop_unavailable` | `res` to `desktop.*` | The machine has no desktop (a program it needs is missing); or `desktop.control` asked to give the user control while no desktop runs |
-| `harness_unavailable` | `res` from the daemon | The harness is not running: three crashes in five minutes, no harness or no usable agent user in the machine, or the metadata firewall the daemon was asked for (`NANODE_FIREWALL`, sandbox-provider.md) is not in place |
+| `harness_unavailable` | `res` from the daemon | The harness is not running: three crashes in five minutes, no harness or no usable agent user in the machine, or a firewall rule the daemon was asked for (`NANODE_FIREWALL`, `NANODE_FIREWALL_CLOSED_PORTS`, sandbox-provider.md) is not in place, at start or at any later reading: the daemon reads the rules again every 30 seconds while the agent runs as a user other than root, adds them once more when they are gone, and when they are still missing stops the harness, ends every terminal, refuses new ones and sends a `harness_unavailable` notice |
 | `unauthorized` | git proxy 401 | Missing or invalid git token |
 | `thread_not_running` | model and git proxy 403; `res` to `capsule.begin`, `capsule.commit`, `artifact.begin`, `artifact.commit` | The thread is not `waking`, `active` or `pausing`. For a capsule or artifact request also: the daemon's generation is no longer the thread's. For a capsule request also: the thread is `waking` with its restore not yet done |
 | `proxy_unauthorized` | model proxy 401 | Missing, invalid or expired proxy token |

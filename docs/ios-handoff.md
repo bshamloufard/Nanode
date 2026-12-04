@@ -1,7 +1,8 @@
 # iOS handoff
 
-Written 2026-12-03, on the `phase-6-terminal-and-connectors` branch. For
-the engineer (or agent) who builds the Nanode iOS app on a Mac.
+Written 2026-12-03, and revised after phase 6 and again after phase 7
+(the last backend phase). For the engineer (or agent) who builds the
+Nanode iOS app on a Mac.
 
 Nanode is a mobile-first cloud coding agent. Each thread is an agent
 working in its own cloud VM; the user watches it, steers it and gets video
@@ -46,45 +47,45 @@ plane only verifies the resulting JWT.
 
 | Part | State |
 |---|---|
-| Control plane (`crates/nanode-control`): HTTP API, client WebSocket, lifecycle, model proxy, git proxy, metering, budgets, push sender, artifacts, live view | Built. Every external vendor is a fake in every test so far. |
-| In-VM daemon (`crates/nanode-daemon`), Pi harness, harness extension | Built; run as real programs against fakes. |
-| Fakes (`crates/nanode-fakes`): model API, Supabase Auth, GitHub, S3 storage, Apple push, Daytona | Built. Written from vendor documentation; each test that passes against them proves Nanode's side only. |
-| Command-line client (`crates/nanode-cli`) | Built. Your working example of every call through phase 5. |
+| Control plane (`crates/nanode-control`): HTTP API, client WebSocket, lifecycle, model proxy, git proxy, metering, budgets, push sender, artifacts, live view, terminal relay, secrets, GitHub linking, webhooks and CI triggers | Built. Every external vendor is a fake in every test so far. |
+| In-VM daemon (`crates/nanode-daemon`), Pi harness, harness extension, terminals and the shared shell | Built; run as real programs against fakes. |
+| Fakes (`crates/nanode-fakes`): model API, Supabase Auth, GitHub (with its linking pages, CI and signed webhooks), S3 storage, Apple push, Daytona | Built. Written from vendor documentation; each test that passes against them proves Nanode's side only. |
+| Command-line client (`crates/nanode-cli`) | Built. Your working example of every call, phase 6 included: `nanode term` (`term.rs`), `secrets`, `github`, `files` and `diff` (`cli.rs`). |
 | iOS app | Not started. |
-| Phase 6: terminals, secrets, GitHub linking, webhooks and CI triggers | **In progress** on this branch. The contracts are final; the code is being written now. See below. |
 
 Phases done: 0 (contracts), 1 (walking skeleton), 3 (sleep and capsule),
 4 (many threads), 5 (screen). Their reports are in `docs/reports/`. Every
 exit test passed **against fakes only**: no real Daytona, Supabase,
 GitHub, Apple or model account has been used.
 
-**Phase 6 on this branch today.** The contracts in `docs/contracts/` and
-the message shapes in `crates/nanode-proto` are final, but the server does
-not serve them yet:
-
-- `term.open`, `term.resize` and `term.detach` answer `error` with
-  `invalid_request` ("Terminals are not available yet.") and binary
-  frames are ignored (`client_ws.rs`).
-- `GET /v1/threads/{id}/files`, `GET /v1/threads/{id}/diff`, the
-  `/v1/secrets` routes and the `/v1/github/*` routes are not routed: they
-  answer 404 `not_found`.
-- Creating a thread on a repository uses the phase 1 check (the user's
-  record links them to the GitHub App installation of the repository's
-  owner), which `scripts/dev-up.sh` seeds for the dev user on `acme`.
-
-Build the phase 6 screens from the contracts and check them when the
-phase 6 report lands in `docs/reports/phase-6.md`.
+**Phase 6** (terminals, secrets, GitHub linking, webhooks and CI
+triggers) is built, was reviewed for security and correctness, and the
+fixes the reviews called for are joined (`docs/reports/phase-6/`: the
+two reviews and `fix-decisions.md`). Its final verification run was in
+progress when this revision was written; its report will be
+`docs/reports/phase-6.md`. Like the rest, it has run against fakes only.
+Two review findings changed what the app must do, and this document
+follows them: GitHub linking now ends in the app (finding S3; section 6,
+Settings), and a terminal emulator must refuse some escape sequences
+(S8; section 6, Terminal).
 
 ### Running the backend locally
 
-`scripts/dev-up.sh [port]` starts a whole Nanode on one computer: every
-vendor fake, a throwaway Postgres, and a control plane whose sandboxes are
-local processes (no isolation). Ctrl-C stops everything.
+`scripts/setup.sh` is the one command (README, "Try it in one command"):
+it checks what is installed, says how to install what is missing, and
+then runs `scripts/dev-up.sh [port]`, which starts a whole Nanode on one
+computer: every vendor fake, a throwaway Postgres, and a control plane
+whose sandboxes are local processes (no isolation). Ctrl-C stops
+everything. `scripts/setup.sh env` prints the settings below again from
+another terminal. Everything listens on 127.0.0.1 only, the run
+directory is private to the user who started it, and only the dev user
+is allowed in (`NANODE_ALLOWED_USERS`): a second test user is refused
+with `not_allowed`, which is also how to see that code.
 
 Needs, from the script and the repository:
 
 - Rust (`rust-toolchain.toml` pins 1.97.0), Postgres server binaries,
-  `psql`, `curl`, git.
+  `psql`, `curl`, `openssl`, git.
 - Node 22.19 or later, and `(cd harness && npm ci --ignore-scripts)` once.
 - For the desktop, live view and video (phase 5): Xvfb, openbox, x11vnc,
   noVNC, xdotool, xprop, ffmpeg and a Chromium on the same computer
@@ -92,7 +93,10 @@ Needs, from the script and the repository:
 
 Environment it reads: `NANODE_MAX_SANDBOXES=n` (a service-wide machine
 cap; 0, the default, means none) and `TMPDIR` (state goes under
-`$TMPDIR/nanode-dev`). The port defaults to 8080.
+`$TMPDIR/nanode-dev`). The port defaults to 8080. The control plane it
+starts inherits the script's environment, so a setting the script does
+not set itself, such as `NANODE_APP_LINK_URL` (section 6, Settings),
+can be exported before running it; nobody has tried that yet.
 
 **This stack has only ever run on Linux.** The local sandbox provider
 uses Linux's `/proc` and `setsid` to pause and stop machines (on other
@@ -104,9 +108,12 @@ and the screen may not work. Nobody has tried either yet.
 What it does, in order: builds the binaries; makes a fresh database
 (`nanode_dev`) every run; starts the fakes with one user and one
 repository; starts the control plane with the local provider, a price for
-local machines, and the fakes' settings; inserts the dev user into
-`auth.users` and links them to the fake GitHub App's installation on
-`acme`. Then it prints:
+local machines, the fakes' settings and a key for secrets; inserts the
+dev user into `auth.users`; and links the dev user's GitHub account
+through the real linking flow, driving `nanode github link` with the
+fake GitHub user `acme` (admin of `acme/web`). It also writes
+`$TMPDIR/nanode-dev/ci-fail`, which sends GitHub's signed webhook for a
+failed CI run (section 10). Then it prints:
 
 ```text
 export NANODE_URL=http://127.0.0.1:8080
@@ -129,7 +136,7 @@ What is faked, and what that means for the app:
 |---|---|---|
 | Supabase Auth | `POST /auth/v1/token?grant_type=password` and `grant_type=refresh_token`, `GET /auth/v1/user`, `POST /auth/v1/logout`, the JWKS. Access tokens live 3600 seconds; refresh tokens are single use. **No `id_token` grant**: Sign in with Apple cannot be tried locally. | Sign in with the dev email and password in debug builds. |
 | Model API | Answers only scripted prompts (below); anything else gets a fixed reply. | You drive the agent by writing scripts into your messages. |
-| GitHub | Real git repositories in memory; `acme/web` with a README on `main`. | Pull-request artifacts link to the fake's URL. |
+| GitHub | Real git repositories in memory; `acme/web` with a README on `main`; the App's install and authorise pages; CI runs and signed webhooks to the control plane. A browser is "signed in to GitHub" only by the cookie `user_session=<session>` the script prints; the fake's sign-in page has no form. | Pull-request artifacts link to the fake's URL. Linking from a browser on the local stack needs that cookie (section 12). |
 | S3 storage | Checks signatures, sizes and expiry. | Artifact downloads come from a local URL. |
 | Apple push | Accepts pushes for the topic `dev.nanode.app`; delivers nothing to a real device or simulator. | Register with bundle id `dev.nanode.app` on this stack; test the app's handling with `xcrun simctl push` (section 7). |
 | Sandbox | Local processes under `$TMPDIR/nanode-dev/sb`. Live-view URLs are `http://127.0.0.1:<port>/…`, bound to loopback. | The live view works only in a simulator on the same computer (or through port forwarding). |
@@ -183,6 +190,10 @@ stored log; `nanode approve <thread> <approval> [--deny]`,
 `nanode artifacts <thread>`, `nanode usage`, and
 `nanode settings set idle_to_warm_secs 60` (the shortest allowed) cover
 the rest. `nanode settings set max_active_threads 2` makes threads queue.
+For phase 6: `nanode term <thread> [--terminal agent|u1|…]` (Ctrl-]
+leaves the terminal running), `nanode secrets [set NAME | delete NAME]`
+(the value is read from standard input), `nanode github link | repos |
+unlink`, `nanode files <thread> [path]` and `nanode diff <thread>`.
 
 ---
 
@@ -199,13 +210,15 @@ their executable form, and its JSON fixtures are your test vectors.
 | `docs/contracts/data-model.md` | "Thread lifecycle" (the states), "Tables" (what a client may read directly), "Usage" (budgets) |
 | `docs/contracts/webhooks.md` | "CI runs": what a CI trigger looks like in a thread |
 | `docs/decisions/0018-screen-rules.md` | Rule 1 closely: what taking control of the desktop does not do |
-| `docs/decisions/0019-connectors-rules.md` | Linking GitHub, terminals and secrets |
+| `docs/decisions/0019-connectors-rules.md` | Linking GitHub (rule 2: why it ends in the app), terminals (rules 9 to 11) and secrets (rule 12) |
 | `docs/decisions/0002-durable-events-and-ephemeral-deltas.md` | Why there are two kinds of thing on the wire |
+| `docs/reports/phase-6/review-security.md` | Findings S3, S4 and S8: why linking, the terminal screen and the terminal emulator are as section 6 says |
 
 Fixtures, one JSON file per case:
 
 - `crates/nanode-proto/fixtures/client/http/`: request and response bodies
-  (`thread.json`, `me.json`, `push.payload__*.json`, …).
+  (`thread.json`, `me.json`, `push.payload__*.json`, `files.response__*.json`,
+  `diff.response*.json`, `github.*.json`, `secrets.*.json`, …).
 - `crates/nanode-proto/fixtures/client/ws/client/` and `…/ws/server/`:
   every op in each direction, including an unknown one
   (`zz_unknown.*.json`) your decoder must ignore.
@@ -256,6 +269,25 @@ on HTTP and close code 4401 on the socket. The first request from a new
 user creates their settings row; there is no sign-up route on the control
 plane.
 
+**A valid token is not enough.** The operator lists who may use their
+Nanode (`NANODE_ALLOWED_USERS`; decision 0020). A signed-in user who is
+not listed gets 403 `not_allowed` on every route and close code 4403 on
+the socket, and so does every anonymous sign-in. Show "this account may
+not use this server", offer sign out, and do not retry. On the local
+stack the dev user is listed.
+
+**The request limit.** A user's requests are limited as a whole: 20 a
+second on average with bursts of 200, counting every HTTP request, the
+socket upgrade and each JSON message sent on an open socket (terminal
+input frames are binary and are not counted). One too many is 429
+`rate_limited` with `Retry-After` in whole seconds on HTTP, and an
+`error` op with `rate_limited` on the socket; nothing was done, so send
+it again after that long. A request with no valid token is limited by
+network address instead (5 a second, bursts of 50), so a loop that keeps
+sending an expired token is cut off quickly: refresh first. An app that
+pages a long history politely will not meet the limit; one that resends
+on every keystroke can.
+
 **What the app does:**
 
 1. Sign in with Supabase Auth. In release builds: native Sign in with
@@ -293,6 +325,8 @@ plane.
    end the Supabase session (the CLI posts to
    `/auth/v1/logout?scope=local`), delete the Keychain items, close the
    socket and wipe the local cache.
+8. **Delete account** (section 6, Settings): `DELETE /v1/me`, then the
+   same clean-up as sign out without the device call.
 
 The access token is a credential: never log it, never put it in a URL,
 and never send it anywhere but the control plane and Supabase Auth (in
@@ -306,7 +340,7 @@ header).
 `GET /v1/ws?device_id=<device_id>` upgraded to a WebSocket, with the
 `Authorization` header. One socket carries every open thread, the thread
 list and every attached terminal. Text frames are JSON objects with an
-`op`; binary frames carry terminal bytes (phase 6).
+`op`; binary frames carry terminal bytes (section 6, Terminal).
 
 ### device_id
 
@@ -442,7 +476,7 @@ order, across any number of drops (events.md, guarantees 7, 8 and 10).
 | `unsubscribe` | `thread_id` | none |
 | `ping` | `t?` (any JSON) | `pong` with the same `t` |
 | `auth` | `token` | `auth.ok`, or close 4401 |
-| `term.open`, `term.resize`, `term.detach` | section 6, Terminal | phase 6 |
+| `term.open`, `term.resize`, `term.detach` | section 6, Terminal | `term.attached` or `error` (`term.open`); none |
 
 Every mutating op has an HTTP twin with the same idempotency. A message is
 acknowledged only after its event is committed; if you got no `ack` (or
@@ -459,16 +493,15 @@ are delivered in order.
 | Code | Meaning | What the app does |
 |---|---|---|
 | 1000, 1001 | Normal (also used when the server's pings go unanswered) | Reconnect when the socket is next needed |
-| 1009 | A frame too large (terminal input over 64 KiB) | A bug in the app; reconnect |
+| 1009 | A frame too large (a terminal input frame over 64 KiB, or any frame over 1 MiB) | A bug in the app; reconnect |
+| 1011 | The server could not set the connection up (for example the user's records on connect) | Reconnect with backoff |
 | 1012 | Server restarting | Reconnect with backoff |
 | 4400 | Missing or malformed `device_id` | A bug; do not retry unchanged |
 | 4401 | Token missing, invalid or expired | Refresh the session, then reconnect at once |
-| 4408 | Too slow to keep up (the server's per-socket queue, 4096 messages, filled) | Reconnect and resubscribe |
+| 4403 | The account is being deleted, or the user may not use this server | Treat as signed out: do not reconnect. Ask `GET /v1/me` once to tell which (`not_allowed` or `account_deleting`) |
+| 4408 | Too slow to keep up (the server's per-socket queue, 4096 messages, filled, or more than 4 MiB of terminal output unsent) | Reconnect and resubscribe; reattach terminals |
 | 4409 | Replaced by a newer socket with the same `device_id` | Do not reconnect from this socket |
 | 4429 | Too many sockets for this user (20 in the code) | Back off |
-
-The code also closes with 1011 when it cannot set up the user on connect
-(see Differences); treat it like 1012.
 
 Backoff: exponential from 0.5 seconds, doubling, capped at 15 seconds,
 with jitter (the CLI subtracts up to half at random). Reset after a
@@ -539,7 +572,11 @@ cache. Wipe it on sign-out.
 
 **Never stored on the device:** deltas and streamed partial text (a
 resubscribe brings a fresh snapshot), terminal bytes, live-view URLs,
-artifact download URLs, secret values, and tokens outside the Keychain.
+artifact download URLs, secret values, GitHub install URLs and link
+codes, and tokens outside the Keychain. The contracts say nothing about
+caching file contents and diffs read from a thread; they are read fresh
+from a running machine and can hold what redaction missed, so keeping
+them in memory only is the safer choice.
 
 **Opening instantly:** render the thread list and the open thread from the
 cache; connect; re-read the list; subscribe with `after_seq = lastApplied`.
@@ -574,8 +611,8 @@ every route needs the bearer token.
 Routes: `GET /v1/threads?include_archived=` (newest `last_activity_at`
 first, no paging), `POST /v1/threads`, `PATCH /v1/threads/{id}`
 (`title`, `archived`), `DELETE /v1/threads/{id}`, `thread.patch` on the
-socket, `GET /v1/github/repos` (phase 6) and `GET /v1/models` for the new
-thread form.
+socket, `GET /v1/github/repos` (the repository picker) and
+`GET /v1/models` for the new thread form.
 
 Each row shows:
 
@@ -601,7 +638,8 @@ chooses), `repo?` (`{provider: "github", owner, name, base_branch?}`),
 with the `Thread` when created, 200 when that `id` already exists for this
 user (so a retry is safe; the message is not sent twice). Show the thread
 optimistically from the outbox. Errors: `repo_not_accessible` (400; the
-repository is not linked), `github_error` (502), `unknown_model` (400),
+repository is not one the user linked, or their GitHub account can no
+longer push to it), `github_error` (502), `unknown_model` (400),
 `thread_id_taken` (409; pick a new id), `invalid_request` (for example a
 `client_msg_id` already used), `payload_too_large` (413).
 
@@ -616,8 +654,8 @@ Routes and ops: `subscribe`/`unsubscribe`, `send`, `abort`, `approve`
 (or their HTTP twins `POST …/messages`, `POST …/abort`,
 `POST …/approvals/{approval_id}`), `GET …/events`, `PUT …/read` with
 `{seq}` (never moves backwards, so call it freely with the highest `seq`
-on screen), `GET …/artifacts/{artifact_id}/url`, `GET …/usage`, and in
-phase 6 `GET …/files?path=` and `GET …/diff`.
+on screen), `GET …/artifacts/{artifact_id}/url`, `GET …/usage`,
+`GET …/files?path=` and `GET …/diff`.
 
 Render the log, event by event (`events.md` has every field):
 
@@ -625,12 +663,13 @@ Render the log, event by event (`events.md` has every field):
 |---|---|
 | `thread.created` | The header: title, repository and branch, model |
 | `message.user` | The user's bubble. `mode: steer` gets a small mark. Its fate (below) decides whether it shows as queued |
-| `trigger.received` | An input from outside, not from the user: show `summary` and `source` (`github_ci`, `schedule`, `webhook`, `recovery`), with `text` collapsed (it is the prompt the agent sees, and for CI it quotes a log). `ref` is free-form: show `run_url` as a link only if present, opened on an explicit tap |
+| `trigger.received` | An input from outside, not from the user: show `summary` and `source` (`github_ci`, `schedule`, `webhook`, `recovery`), with `text` collapsed (it is the prompt the agent sees, and for CI it quotes a log). `ref` is free-form: show `run_url` as a link only if present, opened on an explicit tap. CI triggers: see "CI triggers" below |
 | `turn.started` | A turn boundary; the turn is open until its `turn.completed` |
 | `item.started` / `item.completed` | Items (below) |
 | `input.consumed`, `input.cancelled` | Update the fate of the inputs they name |
 | `turn.completed` | How the turn ended: `completed`; `aborted` with `aborted_by` (`user`, `max_turn`, `no_events`, `offline`); `failed` with `error.code` (section 9). Show `usage.model_cost_usd_micros` for the turn if you like |
 | `approval.requested` / `approval.resolved` | The approval card (below) |
+| `git.pushed` | A line "pushed `ref` in `repo`", with `old_sha` and `new_sha` shortened (`new_sha` of forty zeros: the ref was deleted; `old_sha` of forty zeros: it was created). Written by the control plane from what it saw GitHub accept, not by the agent, so it is the trustworthy record of what left the machine. `approval_id?` links it to the approval card that let a default-branch push through |
 | `artifact.created` | The artifact (below) |
 | `notice` | A line styled by `level` (`info`, `warning`, `error`) with `message`; codes in section 9 |
 | `thread.state` | Update the header; optionally a quiet line with `reason` (`user_message`, `pending_input`, `idle`, `aged`, `trigger`, `capacity`, `capsule_stale`, `capsule_incomplete`, `deleted`, `error`, or a value you do not know) |
@@ -649,9 +688,9 @@ Render the log, event by event (`events.md` has every field):
   `accessibility`, `nanode`, `other`), `input` (JSON), `status`
   (`running`, `ok`, `error`), `output` (`{text, truncated, total_bytes}`;
   the event keeps the first 8 KiB joined to the last 24 KiB when
-  `truncated`), `exit_code?`, `terminal_id?` (offer "open in terminal" in
-  phase 6), `duration_ms` on completion. Output streams as `tool_output`
-  deltas; render it monospaced.
+  `truncated`), `exit_code?`, `terminal_id?` (offer "open in terminal":
+  the agent's shell commands carry `agent`), `duration_ms` on completion.
+  Output streams as `tool_output` deltas; render it monospaced.
 - An unknown `kind`: a generic step showing `title`.
 
 **An input's fate** (`events.md`, Conversation). An input is a
@@ -682,7 +721,15 @@ notice. Either way the next message tries again.
 For `push_default_branch`, `details` is `{repo, ref, old_sha, new_sha}`:
 show the repository, the branch and both commits (an `old_sha` of forty
 zeros means the branch does not exist yet). Other kinds: show `summary`
-and `details` as data. Until its `approval.resolved` arrives, show Approve
+and `details` as data. **Only `push_default_branch` is enforced**: the
+control plane checks those four values against the push it then lets
+through, once. Every other kind, and every `summary`, is the agent's own
+text: the agent asks because it was told to, nothing stops one that does
+not ask, and nothing checks what it wrote (`events.md`, Approvals;
+decision 0020, rules 4 and 6). Label such a card as the agent's request
+("The agent asks: …"), never as something Nanode verified, and do not
+tell the user that denying a `deploy` or `spend` request prevents the
+deploy or the spend. Until its `approval.resolved` arrives, show Approve
 and Deny on the card. `approval.resolved` has `decision` (`approved`,
 `denied`, `cancelled`) and `by` (`user`, `timeout`, `policy`, `daemon`,
 `turn_closed`). Repeating the same decision is harmless (204); a
@@ -729,56 +776,202 @@ one older than your cache (see Gaps).
 `stored_bytes`) arrives with every patch; `GET …/usage` gives the same
 on demand.
 
-**Files and diff** (phase 6). `GET …/files?path=` answers a directory
-(`{entries: [{name, kind, bytes?}]}`, `kind` one of `file`, `directory`,
-`symlink`, `other`) or a file (`{path, bytes, text?, truncated}`; no
-`text` for a file that is not text). `GET …/diff` answers
-`{repos: [{path, base, diff, truncated}]}`. Both need an `active` thread
-(409 `thread_not_active`; a missing path is 404 `path_not_found`).
+**Files and diff.** Two read-only views of the thread's workspace, read
+from its running machine (`client-protocol.md`, Files;
+`daemon-protocol.md`, Files and diffs; `nanode files` and `nanode diff`
+in `crates/nanode-cli/src/cli.rs` show a client).
 
-### Terminal (phase 6, in progress)
+- `GET …/files?path=<path>`: `path` is relative to the workspace (the
+  folder that holds the thread's repositories); without it, the
+  workspace itself. A directory answers `{entries: [{name, kind, bytes?}], truncated?}`:
+  `kind` is `file`, `directory`, `symlink` or `other` (keep an unknown
+  value and show it as `other`), `bytes` is absent for a directory, the
+  entries are sorted by name and at most 2,000, and `truncated: true`
+  (absent when false) says the directory has more. A file answers
+  `{path, bytes, text?, truncated}`: `bytes` is the whole size, `text`
+  is up to the first 256 KiB when the file is UTF-8 text and absent
+  otherwise ("not a text file": offer nothing else, there is no download
+  route), and `truncated` says `text` was cut. Tell the two apart by the
+  presence of `entries`. A symbolic link is listed, not followed; a path
+  that does not exist, or leaves the workspace by `..` or a link, is 404
+  `path_not_found` (go up a directory).
+- `GET …/diff`: `{repos: [{path, base, diff, truncated}]}`, one entry
+  per git repository in the workspace (at most 64; an empty list when
+  there is none). `diff` is a unified diff of the working tree, untracked
+  files included, against `base` (the commit the work branched from;
+  treat it as an opaque id to show shortened), cut to 1 MiB with
+  `truncated: true`. Render it as a diff, monospaced, and say when it was
+  cut.
+- Both need an `active` thread: 409 `thread_not_active` otherwise ("the
+  thread is asleep"; see section 12 on waking it). Neither wakes a
+  thread or keeps it awake.
+- **Time.** A file read is answered within about 10 seconds; a diff can
+  take up to about a minute (the control plane waits 65 seconds for the
+  machine, and the request is cut at 90). Give the diff request a
+  timeout above 90 seconds (URLSession's default request timeout is 60)
+  and show progress. When the machine does not answer in time the route
+  is 503 `unavailable`: offer to try again.
+- What the user's secrets would show in a file or a diff is replaced by
+  `[redacted:<NAME>]`, best effort, as in events.
 
-A real terminal attached to the same session the agent uses. Ops:
+**CI triggers.** When a CI run fails on a branch the thread pushed, at
+the commit it pushed, the control plane appends a `trigger.received`
+with `source: github_ci` and wakes the thread, cold or not
+(`webhooks.md`, CI runs). Show it in the timeline as an input that did
+not come from the user: `summary` ("CI failed: <workflow> on <branch>")
+as the line, `ref.run_url` as a link opened on an explicit tap, and
+`text` collapsed. `text` is the prompt the agent receives, and quotes the
+end of the failing job's log between two marked lines; it is written by
+whatever ran in CI, so render it as plain monospaced text and never act
+on it (section 8, item 8). Its fate and the turn it starts are rendered
+like a message's. `trigger_id` is `github_ci:<run id>:<run attempt>`; a
+thread gets the same one at most once. The trigger itself sends no push;
+the turn it starts sends `turn_done` when it ends (section 7).
 
-- `term.open` `{thread_id, terminal_id?, cols, rows, req_id}`. With
-  `terminal_id: "agent"` it attaches to the terminal the agent's shell
-  commands run in (decision 0019, rule 10: the user can watch it and type
-  into it, and a program left running there blocks the agent). Without
-  `terminal_id` it creates a new user terminal each time. Opening wakes a
-  sleeping thread: the answer comes when the thread is active, or
-  `unavailable` after 90 seconds. On a thread that cannot run (`failed`,
-  `deleting`, archived) it is refused at once.
-- Answer: `term.attached {req_id, thread_id, terminal_id, channel, cols, rows}`,
-  always before any output for that channel. Channels start at 1 and are
-  never reused on one socket; they do not survive the socket.
+What does not wake the thread, so the app sees nothing: a passing run, a
+run for an older commit, a run from a fork's pull request, a run started
+by hand or by a schedule, and anything on an archived, `failed` or
+deleted thread. After three
+CI triggers on a branch with no message from the user between them, the
+fourth failure appends one `notice` with `level: warning` and
+`code: ci_trigger_limit`, and nothing wakes; later failures append
+nothing at all. A passing run does not start the count again; only a
+message from the user does. Show the notice as a warning line that says
+the agent will not be woken for CI on that branch until the user sends a
+message, and put the composer in reach. A user who wants the agent to
+look again simply sends a message.
+
+### Terminal
+
+A real terminal in the thread's machine. The user can attach to the
+terminal the agent's shell commands run in, watching them as they run
+and typing into the same shell, or open terminals of their own
+(`client-protocol.md`, `term.*` and Binary frames; decision 0019, rules
+9 to 11). `crates/nanode-cli/src/term.rs` is a complete, tested client.
+
+**The screen.** A list of the thread's terminals (the agent's first),
+from `caught_up.terminals` and kept current by the `terminal.opened`
+and `terminal.closed` events (`terminal_id`, `title`, `owner` `agent` or
+`user`, `cols`, `rows`). Treat ids as opaque: today the agent's is
+`agent` and the user's are `u1`, `u2`, …, never reused in a machine's
+life. A button opens a new terminal; a `tool_call` with `terminal_id`
+offers to open that one. There is no op that ends a terminal: the user
+ends one by ending its shell (`exit`). Above the terminal, every time,
+show this or words to the same effect:
+
+> Every terminal runs as the agent's user, so the agent can see what
+> you type here.
+
+*Why:* every terminal's shell, the user's own included, runs as the
+agent's user in the agent's home, so the agent can read what is typed
+into any of them and change how its shell behaves (it owns the shell's
+start-up files and history). The protocol requires a client to say so
+where a terminal is opened (finding S4). Whether the user's terminals
+should run as a second user is the owner's open choice (item 15 of
+`NEEDS_FROM_OWNER.md`); until then the sentence is the only protection.
+In the agent's terminal, also say that a program the user leaves running
+there blocks the agent: its next command waits 10 seconds for the prompt
+and then fails, telling the agent the user is using the terminal.
+
+**Opening.**
+
+- `term.open {thread_id, terminal_id?, cols, rows, req_id}`, with a
+  fresh `req_id` (1 to 64 ASCII characters; a lower-cased UUID will do).
+  With `terminal_id` it attaches to that terminal; `agent` is the agent's
+  (the daemon makes it if it does not exist yet). Without `terminal_id`
+  it creates a new user terminal **each time**, so never resend a
+  `term.open` without `terminal_id` to retry: after a lost answer,
+  attach to the terminal that `terminal.opened` announced instead.
+- Opening wakes a sleeping thread like a message. The answer comes when
+  the thread is active, or `error` `unavailable` after 90 seconds; show
+  progress meanwhile. On a thread that cannot run (`failed`, `deleting`,
+  archived) it is refused at once with `thread_not_active`.
+- The answer is `term.attached {req_id, thread_id, terminal_id, channel, cols, rows}`,
+  always before any output for that channel, or `error` with `ref` the
+  `req_id`. Channels are 16-bit numbers from 1, never reused on one
+  socket, and gone with the socket.
+- Errors: `terminal_not_found` (an unknown or ended `terminal_id`:
+  refresh the list), `terminal_limit` (more than 8 channels on the
+  socket, 16 attaches to the thread across sockets, or 8 user terminals
+  in the machine: say so and offer to close one), `invalid_request`
+  (a size out of range, a malformed op), `thread_not_active`,
+  `thread_not_found`, `unavailable`.
+
+**The wire.**
+
 - Output arrives as binary frames: byte 0 is `2`, bytes 1–2 the channel
-  (big-endian), the rest raw bytes. Input goes as byte 0 `1`, the channel,
-  the bytes; at most 64 KiB per frame (a larger one closes the socket with
-  1009). A frame for a channel you do not hold is dropped. Feed output to
-  a terminal emulator as bytes; it is not guaranteed to be valid UTF-8 at
-  frame boundaries.
-- `term.resize {channel, cols, rows}` on every size change; `cols` 2 to
-  500, `rows` 1 to 200 (else `invalid_request`).
-- `term.detach {channel}` when the view closes.
-- `term.closed {channel, exit_code?}`: with `exit_code` the shell ended
-  and the terminal is gone. Without it only the attach ended (the thread
-  slept, the machine's connection dropped, or you detached): attach again
-  with `term.open` and the same `terminal_id`.
-- **On every attach the server first sends the scrollback** (up to
-  256 KiB) as ordinary output, from the start. Clear the view before
-  reattaching, or the user sees it twice.
-- Limits: 8 attached channels per socket, 16 per thread across sockets,
-  8 user terminals per thread; one more is 409 `terminal_limit`. An
-  unknown `terminal_id` is `terminal_not_found`.
-- The list of terminals comes from `caught_up.terminals` and the
-  `terminal.opened` / `terminal.closed` events (`owner` `agent` or
-  `user`).
-- A terminal survives the thread going `warm` (frozen) and is gone, with
-  its scrollback, when the thread is restored on a new machine. Only an
-  attached terminal producing output or being typed into keeps the thread
-  awake.
-- Secrets appear in terminals unredacted (it is the user's own shell).
-  Terminal bytes are never stored, on the server or on the phone.
+  (unsigned, big-endian), the rest raw bytes, at most 64 KiB per frame.
+  Input goes as byte 0 `1`, the channel, the bytes: at most 64 KiB of
+  bytes per frame (a larger one, or any frame over 1 MiB, closes the
+  socket with 1009). A frame for a channel you do not hold is dropped.
+  Output bytes are not guaranteed to be valid UTF-8 at frame boundaries:
+  feed them to the emulator as bytes (the CLI keeps a split character
+  whole, `Utf8Carry` in `term.rs`).
+- Input faster than the machine takes it is slowed down, not refused:
+  the server stops reading the socket for a moment, which delays
+  everything else on that socket too. Send keystrokes as typed and pastes
+  in pieces of at most 64 KiB.
+- More than 4 MiB of output unsent to the phone closes the socket with
+  4408: reconnect and reattach.
+- `term.resize {channel, cols, rows}` on every size change and rotation;
+  `cols` 2 to 500, `rows` 1 to 200 (else `invalid_request`). The last
+  attach to resize wins, so a terminal watched from two devices takes
+  the size of the one that resized last.
+- `term.detach {channel}` when the view closes. The server answers it
+  with `term.closed` without `exit_code`; do not reattach after a detach
+  of your own.
+
+**`term.closed {channel, exit_code?}`.** With `exit_code` the terminal's
+shell exited and the terminal is gone: show the code and remove it from
+the list (the `terminal.closed` event says the same). Without it only this
+attach ended and the terminal may still be there: the thread went to
+sleep, the connection to its machine was lost, or you detached. If the
+user is still on the screen and did not detach, attach again with
+`term.open` and the same `terminal_id`; `terminal_not_found` then means
+it is gone. (A known rough edge, review finding C12: when the agent's
+shell exits and a new one starts while the machine's connection drops,
+an attach to the new `agent` terminal can end at once; attaching again
+fixes it.) After a socket drop every channel is gone: reconnect and
+reattach the terminals on screen.
+
+**Scrollback.** On every attach the server first sends the terminal's
+recent output (at most 256 KiB) as ordinary output frames, from the
+start. Clear the emulator before every attach after the first, or the
+user sees it twice (the CLI writes `ESC [H ESC [2J ESC [3J`).
+
+**What the emulator must not honour.** Terminal bytes are written by
+whatever runs in the machine, the agent included, and the server relays
+them unchanged (finding S8). The emulator must:
+
+- answer no query whose answer says something about the device or the
+  user: no clipboard read by OSC 52, no window title or icon report, no
+  colour report. Every answer would be typed into the agent's shell as
+  if the user had typed it, where the agent reads it. Answers that only
+  describe the terminal's own state (the cursor's position, the
+  terminal's type and size) are fine, and full-screen programs wait for
+  them;
+- not write the device's clipboard (OSC 52 set) without the user
+  agreeing each time;
+- show a hyperlink's target (OSC 8) before opening it, and open it only
+  on the user's tap, outside the app (section 8, item 8).
+
+The agent's terminal also carries the shell's own marks (OSC 6973
+sequences around each of the agent's commands); an emulator that ignores
+OSC numbers it does not know shows nothing for them.
+
+**Lifetime.** A terminal lives in the thread's machine. It survives the
+thread going `warm` (its programs are frozen and carry on) and is gone,
+with its scrollback, once the thread is restored on a new machine or
+the machine's daemon restarts. Only an attached terminal that is
+producing output or being typed into keeps the thread awake; an open
+terminal nobody watches does not, and a watched, silent one does not
+either, so a user reading a quiet terminal sees the thread go to sleep
+after the idle time (the attach then ends without `exit_code`).
+
+**Secrets and storage.** The user's secrets are in every terminal's
+environment and appear unredacted there (it is the user's own shell).
+Terminal bytes are never stored, on the server or on the phone (section
+8, item 6).
 
 ### Desktop
 
@@ -817,7 +1010,7 @@ Routes: `POST …/desktop/live-view` and `POST …/desktop/control`; the
 Routes: `GET /v1/me` (`{user_id, settings, limits}`),
 `PATCH /v1/me/settings` (any subset; `notify` may hold only some flags),
 `GET /v1/models`, `GET /v1/usage?from=&to=`, `PUT`/`DELETE /v1/devices/{device_id}`,
-and in phase 6 the secrets and GitHub routes.
+the secrets routes and the GitHub routes.
 
 | Setting | Default | Range (else 400 `setting_out_of_range`) | UI |
 |---|---|---|---|
@@ -840,33 +1033,199 @@ and in phase 6 the secrets and GitHub routes.
   answers `{total, threads: [{thread_id, title, usage}]}`; `total`
   includes deleted threads, so it can exceed the sum of `threads`.
   `stored_bytes` is always the amount stored now.
-- **Connected accounts: GitHub** (phase 6). `GET /v1/github/repos`
-  answers `{github_login?, installations: [{installation_id, account, repos: [{owner, name, default_branch}]}]}`;
-  `github_login` is absent when nothing is linked. These repositories are
-  the new-thread picker. Linking: `GET /v1/github/install-url` answers
-  `{url, authorize_url, expires_at}`, both good for ten minutes. Open
-  `url` to install the App or add repositories, `authorize_url` to let
-  Nanode read again which repositories the user can reach. Open it in a
-  system web authentication session (section 8). It ends on the
-  control plane's confirmation page, which the user must confirm; then
-  close the session and re-read `GET /v1/github/repos`. One GitHub account
-  per user; linking again replaces the set. `DELETE /v1/github/link`
-  forgets it (threads keep their history; their next git call is
-  refused). A repository the user can no longer push to is refused within
-  five minutes (`repo_not_accessible`).
-- **Secrets** (phase 6). `GET /v1/secrets` answers
-  `{secrets: [{name, updated_at}]}`; values are never returned.
-  `PUT /v1/secrets/{name}` with `{value}` (1 byte to 64 KiB, no NUL) sets
-  one; `DELETE` removes one. `name` matches `[A-Z_][A-Z0-9_]{0,63}` and is
-  not `PATH`, `HOME`, `USER`, `SHELL`, `TERM` or anything starting
-  `NANODE_`, `PI_` or `LD_` (else `invalid_request`); at most 100. A
-  secret reaches every thread of the user: terminals opened from then on,
-  and the agent when its machine next starts. In events and streamed text
-  a value of 8 characters or more is replaced by `[redacted:<NAME>]`.
-  Without an encryption key on the server the routes answer 503
-  `unavailable`: say secrets are not available.
+- **Connected accounts: GitHub** and **Secrets**: below.
 - **Notifications**: the `notify` flags, plus the system permission.
 - **Sign out**: section 3.
+- **Delete account**: `DELETE /v1/me` (`client-protocol.md`, Deleting the
+  account). Apple requires this of an app with sign-in. The steps:
+  1. Read `limits.deletes_sign_in` from `GET /v1/me`. Tell the user what
+     will be deleted (every thread, its machine and saved work, secrets,
+     the GitHub link, devices, settings) and what will not: commits,
+     branches and pull requests on GitHub, and Nanode's GitHub App there,
+     which they remove themselves; what the model and sandbox providers
+     keep by their own rules. When `deletes_sign_in` is false, also say
+     that the sign-in itself remains and signing in again starts an empty
+     account. There is no undo: ask for an explicit confirmation.
+  2. **Refresh the session just before the call.** The token must have
+     been issued in the last 5 minutes (its `iat`); an older one is 403
+     `recent_sign_in_required` and nothing was done: refresh and call
+     once more.
+  3. On 202, sign out locally (Keychain, cache, socket). Do not call
+     `DELETE /v1/devices/{device_id}` afterwards: the devices are already
+     gone, and every other request now answers 409 `account_deleting`.
+  4. From then on treat 409 `account_deleting` and close code 4403 as
+     "signed out", on any device: a token issued before the deletion
+     finished stays refused for as long as it lives. The deletion carries
+     on in the background; there is no progress to show.
+
+#### GitHub
+
+`GET /v1/github/repos` answers
+`{github_login?, installations: [{installation_id, account, repos: [{owner, name, default_branch}]}]}`;
+`github_login` is absent when nothing is linked. These repositories are
+the new-thread picker. One GitHub account per user; linking again
+replaces the whole set. A repository the user can no longer push to is
+refused within five minutes of losing access (`repo_not_accessible`), and
+a repository given to them later appears only after they link again.
+`GET /v1/github/repos` asks GitHub, so it can be slow or answer 502
+`github_error`: keep the last answer in the account cache (section 5)
+and show it while refreshing.
+
+**Linking ends in the app.** The flow (`client-protocol.md`, Linking
+GitHub; decision 0019, rules 1 and 2; `nanode github link` in
+`crates/nanode-cli/src/cli.rs` is a working client):
+
+1. The user taps "Link GitHub" (or "Add repositories"). The app calls
+   `GET /v1/github/install-url` with the bearer token. It answers
+   `{url, authorize_url, expires_at}`, both good for ten minutes. `url`
+   installs Nanode's GitHub App or adds repositories to it;
+   `authorize_url` is for a user whose repositories already have the App
+   and who wants Nanode to read again which of them they can reach.
+   Offer both, plainly worded. The URLs are credentials of this one
+   linking: never log, store or share them.
+2. The app opens the chosen URL in an `ASWebAuthenticationSession` (the
+   recommended choice, reasons below) or, failing that, in the system
+   browser. Never in a web view the app controls.
+3. The user signs in to GitHub there and approves; GitHub sends the
+   browser to Nanode's own page (`GET /v1/github/callback`), which reads
+   as that GitHub user which repositories they can push to. Nothing is
+   linked yet. The page names the GitHub account and the repositories and
+   shows a **link code**, good for ten minutes, with the warning not to
+   give it to anyone. When the service is configured with
+   `NANODE_APP_LINK_URL`, the page also has a link, "Open the Nanode app",
+   to `<that address>?code=<link code>` (`&code=` when the address already
+   has a query).
+4. The app receives the code (below) and sends
+   `POST /v1/github/link {"code": "<link code>"}` with the bearer token.
+   204 means linked: the user's GitHub account and repositories are now
+   what the page listed. Then re-read `GET /v1/github/repos` and show the
+   repositories.
+
+*Why it ends in the app* (review finding S3): the address that starts
+linking can be sent to someone else, and GitHub does not ask again for
+an App a person has already authorised, so in the first design a victim
+who opened an attacker's link and clicked once on a page on Nanode's own
+address gave the attacker their repositories. Now the page only shows a
+code, and the link is written only when a signed-in client sends that
+code for the same Nanode user who asked for the install URL, so a
+tricked person gets a code their own app is refused and the attacker
+never sees.
+
+**Why `ASWebAuthenticationSession`.** The final page is Nanode's and
+must hand a code back to the app. The session returns the URL of the
+page's "Open the Nanode app" link to the code that opened it, so the
+link code can only land in the linking this app instance just started,
+not in a general URL handler that anything on the phone can call; it is
+a system browser the app cannot read or script, which GitHub's sign-in
+requires (section 8, item 4); and by default it shares Safari's cookies,
+so a user already signed in to GitHub there is not asked again. With a
+custom scheme as the callback (for example `nanode://github-link`) this
+works on the iOS versions the app is likely to target; an `https`
+callback (a universal link) needs iOS 17.4 or later and an associated
+domain, as Apple documents it (check Apple's current documentation; the
+minimum iOS version is still open, section 11). The system browser also
+works, but the code then comes back through the app's URL handler,
+where the app must match it to a linking in progress itself, and the
+user has to switch back to the app by hand.
+
+**What the app team registers, and what the backend owner sets.** The
+app team chooses the address: a custom URL scheme (registered in the
+app's `Info.plist`, and given to the session as its callback scheme) or
+a universal link (an associated domain with an `apple-app-site-association`
+file on a domain the owner controls). They tell the backend owner, who
+sets `NANODE_APP_LINK_URL` on the control plane to exactly that address
+(`.env.example` shows `nanode://github-link` and
+`https://app.example.com/github-link` as shapes; `javascript:`, `data:`,
+`vbscript:`, `file:` and `blob:` are refused at start). Without it the
+page only shows the code to copy, and the session does not complete by
+itself.
+
+**Accepting a code.**
+
+- Take the code only from the callback of the session this linking
+  started, or, for the system browser, from an incoming link that
+  arrives while a linking this app started is in progress (within ten
+  minutes of its `install-url`). An incoming link with a code when no
+  linking is in progress is ignored: show nothing actionable and send
+  nothing.
+- When the service has no app address, or the session was closed after
+  the page showed the code, the linking screen may offer a field "paste
+  the code the GitHub page just showed you", only on that screen and only
+  while its linking is in progress. Never offer a code field anywhere
+  else, and never ask the user to type or paste a code someone sent them.
+  *Why:* the server refuses a code made for another user's linking, but
+  the page tells people never to hand a code over, and an app that
+  accepts codes from links or messages teaches the habit the phishing
+  depended on.
+- Check the code's shape as the CLI does: letters, digits, `-` and `_`
+  (today 43 characters; do not rely on the length). Read it from the
+  `code` query item of the callback URL. Never log it or keep it after
+  the `POST`.
+
+**Limits and errors.**
+
+| Route | Answer | The app |
+|---|---|---|
+| `GET /v1/github/install-url` | 429 `rate_limited` with `Retry-After`: at most 6 a minute per user | Wait; do not call it on screen load, only on the tap |
+| `GET /v1/github/install-url` | 503 `unavailable`: linking is not configured on this server | Say GitHub linking is not available |
+| `POST /v1/github/link` | 400 `invalid_request`, one message whatever the reason: the code is unknown, used, older than ten minutes, mistyped, or from another user's linking | "The code did not work; start linking again" |
+| `GET /v1/github/repos` | 502 `github_error` | Show the cached list; retry later |
+| The browser pages | "GitHub was not linked … start again from the Nanode app", or a page saying the account reaches more repositories than Nanode reads (narrow the App's installation) | The session ends without a callback when the user closes it: offer to start again |
+
+`DELETE /v1/github/link` (204, also when nothing was linked) forgets the
+user's GitHub account and repositories. Threads keep their history;
+their next git or GitHub call is refused. Ask before unlinking, and
+re-read `GET /v1/github/repos` after.
+
+#### Secrets
+
+A secret is a named value the user gives their agents, such as an API
+key (`client-protocol.md`, Secrets; decision 0019, rule 12;
+`nanode secrets` in `crates/nanode-cli/src/cli.rs`).
+
+- `GET /v1/secrets` answers `{secrets: [{name, updated_at}]}`. **Values
+  are never returned**, by any route; the list shows names and
+  `updated_at` only.
+- `PUT /v1/secrets/{name}` with `{"value": "…"}` sets one (204; it
+  replaces a value of the same name). `DELETE /v1/secrets/{name}` removes
+  one (204, also when it did not exist).
+- `name` matches `[A-Z_][A-Z0-9_]{0,63}` and is not a reserved name: the
+  list is in `client-protocol.md` (the `PUT /v1/secrets/{name}` row) and
+  in `nanode_proto::client::is_reserved_secret_name`; check it in the app
+  for a friendly message, and let the server's 400 `invalid_request` be
+  the last word.
+- Limits: a value is 1 byte to 64 KiB with no NUL byte (over 64 KiB is
+  413 `payload_too_large`; empty or with a NUL is 400); a user has at most
+  100 secrets, and their values together hold at most 256 KiB (400
+  `invalid_request` past either). Show the counts in the screen.
+- Without an encryption key on the server the three routes answer 503
+  `unavailable`: say secrets are not available on this server.
+- When it takes effect: a secret reaches every thread of the user. A
+  running thread gets a new or changed value in terminals opened from then
+  on, and in the agent when its machine next starts; a terminal already
+  open keeps the values it started with. What the agent prints is
+  scrubbed of the new value at once.
+
+**Where a secret's value ends up** (decision 0019, rule 12): encrypted in
+Nanode's database; in the control plane's memory while it hands the
+secrets to a machine; in the environment of the agent's processes and of
+every terminal; and, whenever the agent prints it, in what the model
+provider is sent, since a tool's result goes to the model as the tool
+gave it. In the thread's events and streamed text a value of 8
+characters or more is replaced by `[redacted:<NAME>]`, best effort; in a
+terminal it is not. The agent can read its own environment, so a secret
+given to the agent is given to whatever the agent runs.
+
+The settings screen should say so before the first secret is saved, in
+words to this effect:
+
+> Secrets are given to the agent in every one of your threads, as
+> environment variables. The agent, and any program it runs, can read
+> them. If the agent prints a secret, it is sent to the model provider
+> with the rest of the conversation. Nanode hides secret values in the
+> thread's history, but not in terminals.
+
+Section 8, item 5 says how the app handles a value.
 
 ---
 
@@ -990,27 +1349,35 @@ them; each has its reason.
    credential). Control left with a user who walked away leaves the agent
    without its input tools until the last view expires (rule 5).
 
-4. **Link GitHub in a system web authentication session.** Open `url` or
+4. **Link GitHub in a system web authentication session, and accept a
+   link code only for a linking the app started.** Open `url` or
    `authorize_url` in `ASWebAuthenticationSession` (or the system
    browser), never in a web view the app can read or script. The app
-   never sees GitHub credentials or codes. The control plane's
-   confirmation page, which names the Nanode account, the GitHub account
-   and the repositories, must be shown to the user and confirmed by them;
-   never skip it, auto-submit it or script it. *Why:* decision 0019,
-   rules 1 and 2. The link that starts linking can be sent to someone
-   else; GitHub does not ask again for an App already authorised, so the
-   page is the only moment a tricked user sees what they are handing
-   over. An app that clicked it would remove the protection. The pages
-   carry no script and cannot be framed, by design.
+   never sees GitHub credentials or GitHub's own codes; the only thing it
+   receives is Nanode's link code, from the session's callback (or an
+   incoming link while its own linking is in progress), and it sends that
+   code once to `POST /v1/github/link`. Never accept a code when no
+   linking is in progress, never offer a code field outside the linking
+   screen, and never ask the user to type a code someone sent them
+   (section 6, GitHub). *Why:* decision 0019, rules 1 and 2, and review
+   finding S3. The link that starts linking can be sent to someone else,
+   and GitHub does not ask again for an App already authorised; the link
+   code, sent only by the signed-in app of the user who started, is what
+   stops a tricked person from handing over their repositories. An app
+   that took codes from anywhere would teach users to pass them around.
+   The pages carry no script and cannot be framed, by design.
 
 5. **Secrets are write-only.** Accept a value, send it once with
    `PUT /v1/secrets/{name}`, and forget it: never display it after entry,
    never cache it, never log it, never put it in the outbox or a crash
    report. Use a secure text field and exclude it from autocorrect and
    the clipboard history where the system allows. The list shows names
-   and `updated_at` only. *Why:* decision 0019, rule 12: a secret's value
-   is meant to exist in three places, all on the server side. A fourth on
-   the phone is a leak waiting to happen.
+   and `updated_at` only. Say where the value goes before the first one
+   is saved (section 6, Secrets). *Why:* decision 0019, rule 12: a
+   secret's value is meant to exist in four places, none of them the
+   phone (the database, encrypted; the control plane's memory; the
+   agent's environment; what the model provider is sent when the agent
+   prints it). A fifth on the phone is a leak waiting to happen.
 
 6. **Terminal bytes live only as long as the session.** Do not write them
    to disk, the cache, logs or crash reports. On reattach the server
@@ -1020,29 +1387,46 @@ them; each has its reason.
    expects their shell to be kept. The clear is what keeps the view
    correct, since the replay is not incremental.
 
-7. **Text from the agent, tools, CI and repositories is data.** Render it;
+7. **Say that a terminal is the agent's, and do not let its bytes act on
+   the phone.** Show, wherever a terminal is opened, that every terminal
+   runs as the agent's user and the agent can see what is typed there.
+   The terminal emulator answers no query about the device or the user
+   (OSC 52 clipboard read, title and icon reports, colour reports; the
+   cursor's position and the terminal's type and size are fine), writes
+   the clipboard only with the user's agreement, and shows a hyperlink's
+   target before opening it (section 6, Terminal). *Why:* review findings S4 and S8,
+   `client-protocol.md`, Binary frames. The agent owns every terminal's
+   shell, and the bytes are written by whatever runs in the machine: an
+   emulator that answered a query would type the answer, a clipboard's
+   contents included, into the agent's shell.
+
+8. **Text from the agent, tools, CI and repositories is data.** Render it;
    never act on it. No link opens by itself; a tapped link shows its full
    URL or host first and opens outside the app. Markdown rendering must
    not load remote images or other resources automatically. Never infer
    an approval, a setting change or any other action from text (a message
    saying "approved", a deep link in agent output, a CI log). Do not
    register a URL scheme or universal link that performs an action
-   without the user confirming it in the app. *Why:* the sandbox runs
+   without the user confirming it in the app; the one address that
+   carries data in, the GitHub link code's, acts only as the end of a
+   linking the user started in the app (item 4). *Why:* the sandbox runs
    untrusted code and reads untrusted pages and logs (plan, Security:
    "Text from repositories, web pages and tool output is data, not
    instructions"; decision 0019, rule 6). An automatic image load from an
    agent message is a way to send data out of the user's phone; an
    automatic action is a way to act as the user.
 
-8. **Approvals are explicit taps on the approval itself.** Approve or deny
+9. **Approvals are explicit taps on the approval itself.** Approve or deny
    only from the approval card, which shows what is being approved (for a
    push to the default branch: repository, branch, both commits), and
    send that card's `approval_id`. No approval from a notification action,
    a lock-screen action, a bulk "approve all", or a typed message.
-   *Why:* approvals are how pushing to a default branch, deploying and
-   spending money stay under the user's control (plan, Security). The git
-   proxy lets a push through only against an approval with the same four
-   values, once; the decision must be the user's informed one.
+   *Why:* an approval of a push to a default branch is enforced: the git
+   proxy lets the push through only against an approval with the same
+   four values, once, so the decision must be the user's informed one.
+   Approvals of other kinds are the agent's own request and are not
+   enforced by anything (section 6, Approvals); the card must not look
+   as if they were.
 
 ---
 
@@ -1058,28 +1442,31 @@ people; you may show it.
 
 | Code | Status | The app |
 |---|---|---|
-| `invalid_request` | 400 | A bug, or input the user can fix (a secret name, a reused `client_msg_id`). Do not retry unchanged |
+| `invalid_request` | 400 | A bug, or input the user can fix (a secret name, too many secrets, a reused `client_msg_id`, a terminal size), or a GitHub link code that did not work (start linking again). Do not retry unchanged |
 | `setting_out_of_range` | 400 | Show the range (section 6) |
 | `unknown_model` | 400 | Re-read `GET /v1/models` |
-| `repo_not_accessible` | 400 | Offer to link GitHub again |
+| `repo_not_accessible` | 400 | The repository is not linked, or the user's GitHub account can no longer push to it: offer to link GitHub again |
 | `unauthorized` | 401 | Refresh once and retry; else sign in |
+| `not_allowed` | 403 | The operator has not listed this user: say so, offer sign out, do not retry |
+| `recent_sign_in_required` | 403 | Only from `DELETE /v1/me`: refresh the session and call once more |
 | `thread_not_found` | 404 | Remove the thread locally (also answers a malformed thread id in a path) |
 | `approval_not_found` | 404 | Remove the card's buttons |
 | `artifact_not_found` | 404 | "Expired or unavailable" |
-| `terminal_not_found` | 404 | Refresh the terminals list |
+| `terminal_not_found` | 404 | `term.open` named a terminal that does not exist or has ended: refresh the terminals list |
 | `path_not_found` | 404 | Go up a directory |
-| `not_found` | 404 | No such route: a server older than the app (phase 6 routes today) |
+| `not_found` | 404 | No such route: a server older than the app |
 | `thread_id_taken` | 409 | New thread: choose a new id and retry |
 | `approval_already_resolved` | 409 | Show the resolution from the log |
-| `thread_not_active` | 409 | Files, diff, live view, desktop control: say the thread is asleep (see Gaps) |
+| `thread_not_active` | 409 | Files, diff, live view, desktop control: say the thread is asleep (see Gaps). `term.open`: the thread cannot run (`failed`, `deleting`, archived) |
 | `thread_deleting` | 409 | Hide the thread |
-| `terminal_limit` | 409 | Say how many terminals are open; offer to close one |
+| `account_deleting` | 409 | The account is being or was deleted: treat as signed out (section 6, Settings) |
+| `terminal_limit` | 409 | Too many channels on the socket (8), attaches to the thread (16) or user terminals in the machine (8): say so; offer to close one |
 | `desktop_unavailable` | 409 | Explain; for control, open a live view first |
 | `payload_too_large` | 413 | Message over 128 KiB, or secret over 64 KiB |
-| `rate_limited` | 429 | Wait `Retry-After` seconds |
+| `rate_limited` | 429 | Wait `Retry-After` seconds, then send the same call again (the general limit, section 3; live views and `install-url`: 6 a minute each). On the socket it comes as an `error` op with no `Retry-After`: wait a second |
 | `internal` | 500 | Retry later |
-| `github_error` | 502 | Retry later |
-| `unavailable` | 503 | Retry with backoff (secrets: not configured) |
+| `github_error` | 502 | GitHub did not answer as expected (thread creation, `GET /v1/github/repos`): retry later |
+| `unavailable` | 503 | Retry with backoff. Also: secrets or GitHub linking not configured on the server (say so, do not retry); files or diff when the machine did not answer in time; `term.open` when the thread did not become active within 90 seconds |
 
 **`turn.completed.error.code`** (status `failed`, or `rate_limited`
 after retries): `daemon_lost` (the machine was gone for 120 seconds or did
@@ -1104,7 +1491,7 @@ user can send a message to carry on.
 | `restored_older_capsule` | Restored from an older save; recent work was lost |
 | `capsule_incomplete` | The latest save could not carry everything; the machine is kept |
 | `capsule_failing` | Work could not be saved; retrying |
-| `ci_trigger_limit` | CI failed again; the agent will not be woken for that branch until the user sends a message or a run passes |
+| `ci_trigger_limit` | CI failed a fourth time on a branch since the user's last message; the agent will not be woken for CI on that branch until the user sends a message (a passing run does not change that). Sent once; later failures are silent |
 | `provider_busy` | No machine is free; the thread waits and starts by itself |
 | `unavailable` | The thread could not run (for example its machine left a message untaken); the next message tries again |
 | `agent_runs_as_root` | Local development only |
@@ -1167,30 +1554,50 @@ screen programs on the backend's computer (section 1).
 4. Leave the screen: control returns to the agent (`desktop.state`
    shows `control: agent`) and the URL is gone from memory.
 
-### Phase 6: terminal and connectors (in progress)
+### Phase 6: terminal and connectors
 
 The plan: **a failing CI run wakes a cold thread, which pushes a fix.**
-The backend test is `failing_ci_wakes_a_cold_thread`
-(`docs/specs/p6-overview.md`); the app's part is the terminal, linking
-GitHub, secrets and showing the CI trigger. When the phase 6 report
-lands:
+The backend's half is `failing_ci_wakes_a_cold_thread` in
+`crates/nanode-e2e/tests/phase6.rs` (with `a_terminal_is_shared` and
+`a_secret_reaches_the_agent_only` beside it), run against fakes; read
+the phase 6 report for its result once it lands. The app's part is
+linking GitHub, the terminal, secrets and showing the CI trigger.
 
-1. Link GitHub from Settings through the system authentication session
-   against the fake, confirm on the server's page, and see the
-   repositories in the new-thread picker.
-2. Show a CI trigger: the `trigger.received` card (`source: github_ci`)
-   on a thread that was cold, the thread waking, the agent's fix and the
-   push. How to make the fake report a failed run from outside a test is
-   not settled yet; read the phase 6 report.
-3. Terminal (`a_terminal_is_shared` is the backend's version): attach to
-   the `agent` terminal while the agent runs a command and see its
-   output; open a terminal of your own, type a command, read the answer;
-   cut the network, reconnect, reattach, and see the scrollback once (the
-   view was cleared); type into the `agent` terminal something the
-   agent's next command sees.
-4. Secrets (`a_secret_reaches_the_agent_only`): set one from Settings; it
-   is never shown again; on the next wake the agent can use it; when the
-   agent prints it, the thread shows `[redacted:NAME]`.
+1. Linking: start the stack with `NANODE_APP_LINK_URL` exported as the
+   address the app registered (section 1). From Settings, start linking;
+   the session opens the fake's install page. The fake knows a browser
+   only by its `user_session` cookie and has no sign-in form (section
+   12), so on the local stack either give the simulator's browser that
+   cookie, or open the same `url` with
+   `curl -H 'Cookie: user_session=<session>'` on the Mac, follow the
+   redirect to Nanode's page, and hand its "Open the Nanode app" address
+   to the simulator with `xcrun simctl openurl booted '<address>'` while
+   the app's linking is in progress (this exercises the system-browser
+   path). Check: the app sends the code once, gets 204, and the
+   repositories appear in the new-thread picker; the same address opened
+   again after that, when no linking is in progress, does nothing; a
+   mistyped code shows "start again". Real GitHub in a real
+   `ASWebAuthenticationSession` needs the owner's GitHub App (section 11).
+2. A CI trigger: have a thread on `acme/web` push a branch (a scripted
+   prompt with a `bash:` step that commits and runs `git push`), let it
+   go to sleep, then run `$TMPDIR/nanode-dev/ci-fail <branch>`. The
+   thread wakes (restored if it was cold) with the `trigger.received`
+   card (`source: github_ci`, the log not fetched on the fake); the turn
+   it starts ends with a `turn_done` push. Send it four times with no
+   message between: three triggers, then one `ci_trigger_limit` warning;
+   a fifth shows nothing. A message from the user starts the count again.
+3. Terminal: attach to the `agent` terminal while the agent runs a
+   command and see its output; open a terminal of your own, type a
+   command, read the answer; cut the network, reconnect, reattach, and
+   see the scrollback once (the view was cleared); type into the `agent`
+   terminal something the agent's next command sees (an `export`). Check
+   the sentence about the agent seeing what is typed is on screen, and
+   that `printf '\e]52;c;?\a'` typed into a terminal makes the emulator
+   answer nothing.
+4. Secrets: set one from Settings; it is never shown again; a terminal
+   opened after has it; on the next wake the agent can use it; when the
+   agent prints it, the thread shows `[redacted:NAME]` and the terminal
+   shows the value.
 
 ---
 
@@ -1221,29 +1628,52 @@ during app work, and report what you find.
 - **Real storage.** That a signed download honours the media type and
   attachment disposition and serves byte ranges (a video player that
   streams needs them; downloading first avoids the question).
+- **Real GitHub.** Linking (the App's install and authorise pages, the
+  exchange of GitHub's code, which repositories GitHub reports a user can
+  push to), webhooks and their signatures, CI run payloads and job logs,
+  and the access check at use have run only against a fake GitHub
+  written from GitHub's documentation. Unverified too: that a GitHub page
+  inside `ASWebAuthenticationSession` reaches Nanode's page and that the
+  session completes on its "Open the Nanode app" link.
+- **Terminals over a real network and on Daytona.** The relay and the
+  shared shell have run between local processes only; how typing feels
+  over a phone's network is unmeasured.
 - **The local stack on macOS**, and with a physical phone (section 1).
 - **A control-plane restart** forgets live views (they expire by
-  themselves after 15 minutes) and any pushes waiting to be sent.
+  themselves after 15 minutes), terminal attaches (the client attaches
+  again) and any pushes waiting to be sent.
 
 Open questions for the owner that affect the app:
 
 1. **The app's bundle id and the Apple push key** (item 9). Until then
    pushes cannot be tested for real, and `APNS_TOPICS` must list the
    bundle id.
-2. **The Apple provider in Supabase Auth.** Native Sign in with Apple needs
-   the Apple provider enabled in the Supabase project with the app's
-   bundle id. This is not on `NEEDS_FROM_OWNER.md` yet. Also: should a
-   release build offer email and password at all?
+2. **The Apple provider in Supabase Auth** (item 14). Native Sign in with
+   Apple needs the Apple provider enabled in the Supabase project with
+   the app's bundle id. Also: should a release build offer email and
+   password at all?
 3. **The control plane's public address** (items 2 and 8: Railway, and
    on Daytona's lower tiers a `*.railway.app` address). The app's release
    configuration needs it, and GitHub's callback URL depends on it.
 4. **A private desktop** (item 10). If the owner chooses a second user for
    the display, the warning in section 8 changes.
-5. **Distribution**: development builds register as `sandbox`, TestFlight
+5. **Private user terminals** (item 15). If the owner chooses a second
+   user for the user's own terminals, the sentence on the terminal screen
+   changes for them (it stays for the agent's terminal).
+6. **The app's link address.** The app team picks a custom scheme or a
+   universal link for the GitHub link code (section 6, GitHub); the owner
+   sets it as `NANODE_APP_LINK_URL`, and for a universal link serves the
+   association file from a domain they control. Not on
+   `NEEDS_FROM_OWNER.md` yet.
+7. **Distribution**: development builds register as `sandbox`, TestFlight
    and App Store builds as `production`. App Store release is out of scope
    in the plan; say which builds the owner will run.
-6. **The minimum iOS version**, which no document sets.
-7. **The GitHub App** (item 12), for linking against real GitHub.
+8. **The minimum iOS version**, which no document sets. It decides
+   whether the GitHub link may use a universal link as the session's
+   callback (iOS 17.4 or later).
+9. **The GitHub App** (item 12), for linking against real GitHub.
+10. **The secrets key** (item 13). Without it the secrets screen can only
+    say secrets are not available.
 
 ---
 
@@ -1266,74 +1696,60 @@ invented here as API; each is a request to the backend.
 3. **No way to wake a thread without sending it something.** Live view,
    files and diff need an `active` thread (409 `thread_not_active`), and
    only a message, a trigger or `term.open` wakes one. A user who wants
-   to look at a sleeping thread's desktop or diff has to send a message.
-4. **Phase 6 is not served yet** on this branch: terminal ops answer
-   `invalid_request`; files, diff, secrets and GitHub routes answer 404.
-5. **Linking GitHub does not return to the app.** The flow ends on a
-   server page with no redirect to an app URL scheme, so a web
-   authentication session cannot finish by callback; the user closes it
-   and the app re-reads `GET /v1/github/repos`.
-6. **Before phase 6 there is no repository list.** The new-thread form
-   needs a typed `owner/name` (`acme/web` on the local stack).
-7. **Local live views are loopback-only `http`.** They work in a
+   to look at a sleeping thread's desktop or diff has to send a message
+   or open a terminal first.
+4. **The fake GitHub has no sign-in form.** It knows a browser only by
+   its `user_session` cookie, so linking from a browser on the local
+   stack needs that cookie (section 10 shows a way round with `curl` and
+   `simctl openurl`). `scripts/dev-up.sh` links the dev user itself.
+5. **Local live views are loopback-only `http`.** They work in a
    simulator on the backend's computer with a debug-only ATS exception;
    not on a phone.
-8. **The fake push service delivers nothing**, and has no outside way to
+6. **The fake push service delivers nothing**, and has no outside way to
    see what it received; test tap handling with `simctl push`.
-9. **No paging of `GET /v1/threads` or `GET /v1/usage`** (phase 4 report,
+7. **No paging of `GET /v1/threads` or `GET /v1/usage`** (phase 4 report,
    gap 9).
-10. **No push or event says a push was dropped** (pushes are held in
-    memory and rationed); the app must not rely on them for state.
-11. **No route deletes an account.** App Store release is out of scope,
-    but Apple requires one for apps with sign-in.
-12. **Push alerts are fixed English text** with no localisation key, by
+8. **No push or event says a push was dropped** (pushes are held in
+   memory and rationed); the app must not rely on them for state.
+9. **Account deletion shows no progress and cannot be undone.**
+   `DELETE /v1/me` answers 202 and the rest happens in the background;
+   no route says when it finished. Whether the sign-in user is deleted
+   too depends on the server holding Supabase's secret key
+   (`limits.deletes_sign_in`).
+10. **The request limit is per server process and held in memory**: it
+    starts again when the service restarts, and the socket's
+    `rate_limited` error carries no wait time.
+11. **Push alerts are fixed English text** with no localisation key, by
     the privacy rule that keeps thread content off the lock screen.
+12. **Files cannot be downloaded or edited.** `GET …/files` gives at most
+    the first 256 KiB of a text file and nothing of any other file; there
+    is no write route.
 
 ---
 
 ## 13. Differences found
 
-Where the documents, fixtures and code disagree. Nothing here was changed;
-each is for the orchestrator to settle.
+Where the documents, fixtures and code disagree. Last checked against the
+contracts, the fixtures and the code on 2026-12-03, after phase 7. Nothing
+here was changed; each is for the orchestrator to settle. This document
+follows the code and `webhooks.md` where they differ from a contract
+line.
 
-1. **Who may write settings directly.** Decision 0003 says clients never
-   write tables directly "except their own settings row". `data-model.md`
-   says clients write nothing directly, and the migration grants
-   `authenticated` SELECT only on `user_settings`. The app should use
-   `PATCH /v1/me/settings`.
-2. **Close code 1011.** `client_ws.rs` closes with 1011 when it cannot set
-   up the user on connect (`ensure_user` failing). The Closing table has
-   no 1011.
-3. **The `trigger.received` fixture and `webhooks.md`.** The fixture
-   `trigger.received__github_ci.json` has `trigger_id` `trg_…`, `ref`
-   keys `repo`, `branch` and `run_url`, and a one-line `text`.
-   `webhooks.md` says `trigger_id` is `github_ci:<run id>:<run attempt>`,
-   `ref` holds `repo_full_name`, `branch`, `head_sha`, `run_id` and
-   `run_url`, and the text quotes the log. `ref` is documented as
-   free-form, so the app must not depend on its keys beyond showing
-   `run_url` when present.
-4. **`thread_not_active` for desktop control.** The Codes table gives it
-   for files, diff or live view; `POST …/desktop/control` also answers it
-   when the thread is not `active` (`desktop.rs`).
-5. **Device registration when push is off.** The contract says that when
-   the service sends no pushes, any bundle id is stored. The code still
-   refuses one that is not shaped like a bundle id (letters, digits, dots
-   and dashes, at most 155 characters) with 400 `invalid_request`.
-6. **The push-default-branch fixture** has `old_sha: "1a2b3c4"`, a short
-   id, where `events.md` describes full commit ids (forty zeros for a
-   missing branch). Display either; do not validate the length.
-7. **`caught_up.open_items`.** The contract says one entry per open item
-   per delta kind; the code holds one kind per item (the kind the item
-   streams: `text` for `agent_message`, `reasoning` for `reasoning`,
-   `tool_output` for `tool_call`). An open item that has had no delta yet
-   is sent with empty `text` at offset 0. No client difference in
-   practice.
-8. **Token expiry on the socket.** HTTP and the socket's opening accept a
-   token up to 30 seconds past `exp` (leeway); an open socket is closed
-   with 4401 at `exp` itself. Refresh ahead of expiry and this never
-   matters.
-9. **`unavailable` as a notice code.** The Codes table lists
-   `unavailable` only as HTTP 503. `client-protocol.md` (the `Thread`
-   notes) and `data-model.md` (failed resumes, the reaper's step 3b) post
-   it as a `notice`, and the lifecycle code does. Section 9 lists it with
-   the notices.
+The nine differences listed in the first version of this document were
+all settled in the contracts and fixtures during phase 6 (settings are
+written only through `PATCH /v1/me/settings`; close code 1011,
+`thread_not_active` for desktop control, the bundle-id shape check, the
+token leeway, one `open_items` entry per item, and `unavailable` as a
+notice are in `client-protocol.md`; the CI trigger and push-default-branch
+fixtures match `webhooks.md` and `events.md`).
+
+The five differences listed after phase 6 were checked again after
+phase 7. Four are settled in `client-protocol.md` (the `ci_trigger_limit`
+row, `install-url` answering 503 when linking is not configured, a
+listing's optional `truncated`, and `base` being git's empty-tree id for
+a repository with no commit). One remains:
+
+1. **Terminal ids in fixtures.** The `terminal.opened` and
+   `terminal.closed` fixtures use ids such as `t_2`; the daemon names user
+   terminals `u1`, `u2`, … (`daemon-protocol.md`, Terminals). Ids are
+   opaque; no client difference.

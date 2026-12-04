@@ -33,7 +33,10 @@ use crate::store::{CreateOutcome, NewThread, ThreadRow};
 /// Characters of the first message used as a thread's title.
 const TITLE_FROM_MESSAGE_CHARS: usize = 80;
 
-/// The user a request is made for, from its bearer token.
+/// The user a request is made for, from its bearer token. A user the
+/// operator does not let in is refused with 403 `not_allowed` before
+/// anything is stored for them; a user whose account is being deleted with
+/// 409 `account_deleting`.
 #[derive(Debug, Clone, Copy)]
 pub struct User(pub Uuid);
 
@@ -41,14 +44,34 @@ impl FromRequestParts<Core> for User {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, core: &Core) -> Result<Self, ApiError> {
-        let token = crate::auth::bearer(&parts.headers).ok_or_else(ApiError::unauthorized)?;
-        let user = core.verifier.verify(token).await.map_err(|e| {
-            tracing::debug!(error = %e, "access token refused");
-            ApiError::unauthorized()
-        })?;
-        core.ensure_user(user.user_id).await?;
-        Ok(Self(user.user_id))
+        let auth = verified_user(parts, core).await?;
+        let user = auth.user_id;
+        // Before `ensure_user`, which would make a settings row again.
+        if core.store.account_deletion(user).await?.refuses(auth.issued_at) {
+            return Err(crate::account::account_deleting());
+        }
+        if !core.ensure_user(user).await? {
+            return Err(ApiError::unauthorized());
+        }
+        Ok(Self(user))
     }
+}
+
+/// The user a valid bearer token names, verified by the request limit
+/// already or here.
+pub(crate) async fn verified_user(parts: &Parts, core: &Core) -> Result<crate::auth::AuthUser, ApiError> {
+    if let Some(crate::rate::Verified(user)) = parts.extensions.get() {
+        return Ok(*user);
+    }
+    let token = crate::auth::bearer(&parts.headers).ok_or_else(ApiError::unauthorized)?;
+    core.verifier.verify(token).await.map_err(|e| {
+        tracing::debug!(error = %e, "access token refused");
+        if e == crate::auth::AuthError::NotAllowed {
+            ApiError::not_allowed()
+        } else {
+            ApiError::unauthorized()
+        }
+    })
 }
 
 /// A JSON body; a malformed one is 400 `invalid_request`.
@@ -113,7 +136,7 @@ pub fn router() -> Router<Core> {
         .route("/v1/threads/{id}/messages", post(send_message))
         .route("/v1/threads/{id}/abort", post(abort))
         .route("/v1/threads/{id}/approvals/{approval_id}", post(decide))
-        .route("/v1/me", get(me))
+        .route("/v1/me", get(me).delete(crate::account::delete_me))
         .route("/v1/me/settings", axum::routing::patch(patch_settings))
         .route("/v1/models", get(models))
         .route("/internal/cron/tick", post(cron_tick))
@@ -271,6 +294,7 @@ async fn create_thread(
         CreateOutcome::MessageIdUsed => Err(ApiError::invalid(
             "message.client_msg_id is already used by a message of another thread.",
         )),
+        CreateOutcome::AccountDeleting => Err(crate::account::account_deleting()),
     }
 }
 
@@ -342,20 +366,36 @@ fn cron_authorized(core: &Core, headers: &HeaderMap) -> ApiResult<()> {
     }
 }
 
-/// `POST /internal/cron/tick`: one reaper pass.
-async fn cron_tick(State(core): State<Core>, headers: HeaderMap) -> ApiResult<Json<serde_json::Value>> {
+/// `POST /internal/cron/tick`: start one reaper pass and answer 202 at
+/// once, so that neither the request's time limit nor a caller that hangs
+/// up cuts it short (data-model.md, The reaper). The tick is safe to run
+/// beside another.
+async fn cron_tick(
+    State(core): State<Core>,
+    headers: HeaderMap,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     cron_authorized(&core, &headers)?;
-    let due = core.tick().await?;
-    Ok(Json(serde_json::json!({ "due": due.due, "busy": due.busy })))
+    tokio::spawn(async move {
+        if let Err(e) = core.tick().await {
+            tracing::warn!(error = %e, "cron tick failed");
+        }
+    });
+    Ok((StatusCode::ACCEPTED, Json(serde_json::json!({ "started": true }))))
 }
 
-/// `POST /internal/cron/sweep`: the hourly sweep.
+/// `POST /internal/cron/sweep`: start the sweep and answer 202 at once;
+/// `started` is false when a sweep already runs in this process, which is
+/// then not started again.
 async fn cron_sweep(
     State(core): State<Core>,
     headers: HeaderMap,
-) -> ApiResult<Json<crate::lifecycle::SweepReport>> {
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     cron_authorized(&core, &headers)?;
-    Ok(Json(core.sweep().await?))
+    let started = core.sweep_soon();
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "started": started })),
+    ))
 }
 
 async fn patch_thread(
@@ -493,6 +533,7 @@ async fn decide(
 fn limits(core: &Core) -> Limits {
     Limits {
         max_active_threads: core.config.max_active_threads_limit,
+        deletes_sign_in: core.config.sign_in_admin.is_some(),
     }
 }
 

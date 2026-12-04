@@ -10,5 +10,5 @@
     "default_model": "claude-opus-5-5",
     "notify": { "turn_done": true, "needs_input": true, "artifact": true }
   },
-  "limits": { "max_active_threads": 10 }
+  "limits": { "max_active_threads": 10, "deletes_sign_in": true }
 }

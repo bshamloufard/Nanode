@@ -234,6 +234,26 @@ daemon, the file and every program belong to the user running the provider.
   and DHCP server, and its credentials are served at `169.254.169.254`.
   The local provider never asks for the rules: its machines are processes
   on the operator's own computer.
+- **The provider's own services in the machine are closed to the agent.**
+  Where the provider runs services of its own inside the machine that
+  take commands from anyone who reaches them, the adapter also starts the
+  daemon with `NANODE_FIREWALL_CLOSED_PORTS` set to those TCP ports,
+  separated by commas. The daemon then adds a rule, with the others and
+  before anything of the agent runs, that refuses every connection the
+  agent's user makes to those ports, on every address, loopback and the
+  machine's own included; root and the provider's own user still reach
+  them. A value it cannot read, or a rule it cannot add and read back,
+  keeps the agent from running, as for the metadata rules. When the agent
+  runs as root (`NANODE_ALLOW_ROOT_AGENT=1`) no rule can hold against it:
+  the daemon adds none and says so in an `agent_runs_as_root` warning
+  notice. The local provider never sets it. The same ports are never
+  shown in a live view. Two limits of the rule: it names ports, not
+  addresses, so the agent cannot reach those ports on any other host
+  either (an SSH server on 22222, say); and it closes the agent's own
+  connections to those ports, not another route to the same services
+  that the provider may offer from outside the machine. The daemon reads
+  its rules again every 30 seconds while it runs; when they are gone and
+  cannot be put back it stops the agent and its terminals.
 - **The image decides the isolation class** on vendors where that is how it
   works. The adapter checks at startup that the configured template yields
   the isolation it reports, and refuses to start otherwise.
@@ -277,7 +297,7 @@ and checks at startup that each is `linux-vm`.
 | Operation | Daytona v0 |
 |---|---|
 | `create` | `POST /api/sandbox` with `name` = `spec.key`, the snapshot, `labels`, `autoStopInterval: 0`, `autoPauseInterval: 0`, `autoDeleteInterval: -1`, `target` = region; then poll `GET /api/sandbox/{name}` until `started`. A name already taken is answered by fetching that sandbox. |
-| `start_daemon` | Toolbox: make `/run/nanode` (0700, root); upload the boot file under a temporary name there, set it to 0600 and root, then move it onto `boot.json`, so the daemon never reads half a file. Then `POST /process/session` (`nanode`) and `POST /process/session/nanode/exec` with `runAsync: true` running `/opt/nanode/bin/nanoded --boot-file /run/nanode/boot.json` as root (through `sudo -n` when the toolbox's user is not root). A session that already runs the daemon is left alone. A 404 from a toolbox file call is `NotFound` only when the sandbox itself is gone; otherwise `Fatal`. |
+| `start_daemon` | Toolbox: make `/run/nanode` (0700, root); upload the boot file under a temporary name there, set it to 0600 and root, then move it onto `boot.json`, so the daemon never reads half a file. Then `POST /process/session` (`nanode`) and `POST /process/session/nanode/exec` with `runAsync: true` running `/usr/bin/env NANODE_FIREWALL=metadata NANODE_FIREWALL_CLOSED_PORTS=2280,22220,22222,33333 /opt/nanode/bin/nanoded --boot-file /run/nanode/boot.json` as root (through `sudo -n` when the toolbox's user is not root). The ports are Daytona's own daemon in the machine (toolbox 2280, SSH 22220, web terminal 22222, recording dashboard 33333), which by its published source listens on every address and does not authenticate callers inside the machine; whether the hosted service uses the same ports is to be confirmed on a real sandbox. A session that already runs the daemon is left alone. A 404 from a toolbox file call is `NotFound` only when the sandbox itself is gone; otherwise `Fatal`. |
 | `pause` | `POST /api/sandbox/{id}/pause`, poll until `paused`. `Memory`. A rollback to `started` is `Transient`. |
 | `resume` | `POST /api/sandbox/{id}/start` (the toolbox does not answer while the sandbox is paused), poll until `started`, then upload a fresh boot file. From `paused`: `Memory`. From `stopped`: `start_daemon`, `Restarted`. |
 | `destroy` | `DELETE /api/sandbox/{id}`, poll until `destroyed` or 404. |

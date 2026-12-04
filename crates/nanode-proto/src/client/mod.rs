@@ -25,6 +25,12 @@ pub mod close {
     pub const BAD_REQUEST: u16 = 4400;
     /// Token missing, invalid or expired: refresh, then reconnect.
     pub const UNAUTHORIZED: u16 = 4401;
+    /// The account is being deleted: sign out, do not reconnect.
+    pub const ACCOUNT_DELETING: u16 = 4403;
+    /// The user may not use this service (not in `NANODE_ALLOWED_USERS`, or
+    /// an anonymous sign-in): sign out, do not reconnect. The same code as
+    /// [`ACCOUNT_DELETING`].
+    pub const NOT_ALLOWED: u16 = 4403;
     /// Client too slow: reconnect and resubscribe.
     pub const TOO_SLOW: u16 = 4408;
     /// Replaced by a newer socket from the same device: do not reconnect.

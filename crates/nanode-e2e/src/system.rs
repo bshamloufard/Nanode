@@ -10,6 +10,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use nanode_control::config::{
     ApnsConfig, Config, GitHubAppConfig, LocalSandboxConfig, S3Config, SandboxProviderConfig,
+    SignInAdminConfig,
 };
 use nanode_control::{Core, Deps, Tunables};
 use nanode_fakes::anthropic::{FakeAnthropic, FakeAnthropicConfig};
@@ -84,6 +85,9 @@ pub struct Options {
     /// The user the daemons run the agent as. Needs the tests to run as
     /// root, and the user to exist; the system is skipped otherwise.
     pub agent_user: Option<String>,
+    /// Give the control plane the fake Supabase Auth's secret key, so
+    /// deleting an account deletes the sign-in user too.
+    pub delete_sign_in: bool,
 }
 
 impl Default for Options {
@@ -93,11 +97,16 @@ impl Default for Options {
                 create_auth_users: true,
                 min_idle_to_warm_secs: 1,
                 min_warm_to_cold_secs: 1,
+                // The sweep's own timer would run in the middle of a
+                // test's checks that nothing touches the provider or
+                // storage; a test sweeps with the cron route.
+                sweep_first_after: Duration::from_secs(3600),
                 ..Tunables::default()
             },
             tick_interval: None,
             sign_in: true,
             agent_user: None,
+            delete_sign_in: false,
         }
     }
 }
@@ -486,6 +495,10 @@ impl System {
         config.database_url = Secret::new(db.url.to_string());
         config.auth.issuer = auth.issuer().to_owned();
         config.auth.jwks_url = auth.jwks_url().parse().context("JWKS URL")?;
+        // Users are made during a test (`System::create_user`), after the
+        // service starts, so the list is `*`: anyone the fake sign-in
+        // knows. The list itself is tested in nanode-control's client tests.
+        config.auth.allowed_users = nanode_control::auth::AllowedUsers::Anyone;
         config.anthropic.base_url = anthropic.base_url().clone();
         config.anthropic.api_key = Secret::new(anthropic.api_key());
         config.github_api_url = github.api_url().clone();
@@ -527,6 +540,12 @@ impl System {
         config.cron_shared_secret = Some(Secret::new(cron_secret.clone()));
         if let Some(tick) = options.tick_interval {
             config.tick_interval = tick;
+        }
+        if options.delete_sign_in {
+            config.sign_in_admin = Some(SignInAdminConfig {
+                auth_url: auth.issuer().parse().context("auth URL")?,
+                secret_key: Secret::new(auth.secret_key().to_owned()),
+            });
         }
         // The local provider has one size class; the default names another.
         config.sandbox_size = nanode_sandbox::local::SIZE.to_owned();

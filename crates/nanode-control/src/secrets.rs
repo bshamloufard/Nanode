@@ -427,6 +427,11 @@ pub async fn for_daemon(core: &Core, user_id: Uuid) -> StoreResult<SecretsListRe
     let Some(ring) = core.config.secrets_keys.as_ref() else {
         return Ok(SecretsListResult { secrets: Vec::new() });
     };
+    // None for a machine of an account being deleted (its rows are gone
+    // too; this holds for one written since).
+    if core.store.account_deleting(user_id).await? {
+        return Ok(SecretsListResult { secrets: Vec::new() });
+    }
     let mut secrets = Vec::new();
     for row in core.store.sealed_secrets(user_id).await? {
         if is_reserved_name(&row.name) {

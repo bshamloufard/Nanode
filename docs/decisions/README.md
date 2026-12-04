@@ -25,3 +25,4 @@ decision always overrides. Newest last.
 | [0017](0017-many-threads-rules.md) | Many threads: nothing a sandbox does can cost more than the limits say | Provisional |
 | [0018](0018-screen-rules.md) | The screen: the desktop is the agent's own; only a URL the owner asked for reaches it | Provisional; owner may choose a second user for the display |
 | [0019](0019-connectors-rules.md) | Connectors: every use of GitHub is tied to a person GitHub vouched for; what arrives from outside is data | Provisional |
+| [0020](0020-who-may-use-it-and-what-is-enforced.md) | Who may use the service (an allowlist), and which promises are enforced rather than asked of the model | Provisional |

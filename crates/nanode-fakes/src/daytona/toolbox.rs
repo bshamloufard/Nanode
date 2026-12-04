@@ -78,9 +78,19 @@ impl Running {
 
     fn map_command(&self, s: &Shared, command: &str) -> String {
         // The sandboxes are processes on this computer: the daemon the
-        // adapter starts with NANODE_FIREWALL=metadata must not change this
-        // computer's firewall.
-        let command = &command.replace("NANODE_FIREWALL=metadata", "NANODE_FIREWALL=off");
+        // adapter starts with NANODE_FIREWALL=metadata and
+        // NANODE_FIREWALL_CLOSED_PORTS must not change this computer's
+        // firewall.
+        let command = command
+            .split(' ')
+            .map(|word| match word {
+                "NANODE_FIREWALL=metadata" => "NANODE_FIREWALL=off",
+                w if w.starts_with("NANODE_FIREWALL_CLOSED_PORTS=") => "NANODE_FIREWALL_CLOSED_PORTS=",
+                w => w,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let command = &command;
         let daemon = s
             .cfg
             .daemon_bin
