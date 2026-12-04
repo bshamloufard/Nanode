@@ -253,7 +253,7 @@ each item blocks; [.env.example](.env.example) lists every setting.
 | Account | Why | Cost (from the vendors' documentation, read 2026-12-04; the page is named where it matters) | Variables |
 |---|---|---|---|
 | Supabase project | Sign-in, Postgres, Storage for capsules and videos | Free: 1 GB of Storage and **at most 50 MB per file** (Supabase's "File limits" page), while Nanode stores a capsule or a video of up to 512 MiB, so on Free any larger than 50 MB fails to save; a Free project is paused after 7 days of low activity. Pro: $25 a month per organisation, with $10 of compute credits (one Micro instance); 100 GB of Storage included, then $0.021 per GB-month; files up to 500 GB, once the project's file-size limit is raised above 512 MiB (Supabase's "Billing on Supabase" and "File limits" pages) | `SUPABASE_URL`, `DATABASE_URL` (the session pooler, port 5432); for Storage `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` (the service starts without these five, but then nothing is saved: a thread's work lives only as long as its machine, and there are no videos); `SUPABASE_SECRET_KEY` (optional: lets account deletion remove the sign-in too) |
-| Daytona | One VM per thread | $200 of free compute; 2 vCPU and 4 GiB is about $0.17 an hour running ($0.0504 per vCPU-hour, $0.0162 per GiB-hour, Daytona's pricing page; a separate VM price is not published), paused costs disk only. **No spend cap**: Daytona's billing page documents a prepaid wallet with optional automatic top-up, and no cap or budget alert; with automatic top-up off, the balance is the limit (inferred, not stated). Tier 1 (a verified email): 10 vCPU and 10 GiB of memory in the tier table of Daytona's limits page, 20 GiB in the same page's second table; at 4 GiB per machine, 10 GiB runs **two** machines at once. Quotas are counted per sandbox class and per region, and Daytona's troubleshooting page speaks of "a tier upgrade for VM access", so which tier gives VM quota is not stated: the dashboard's Limits page shows it. A custom domain for the control plane needs Tier 3 ($500 top-up) | `DAYTONA_API_KEY`; `DAYTONA_SNAPSHOTS` (required: the snapshot you make from Nanode's sandbox image, see "The sandbox image" below; Daytona's stock snapshots do not contain Nanode's daemon); `DAYTONA_TARGET` (the snapshot's region, `us` or `eu`); `NANODE_MAX_SANDBOXES` and `DAYTONA_POOL` set to what the account holds (the default of 20 machines is far above Tier 1). `DAYTONA_ORGANIZATION_ID` is not needed: "An API key belongs to one organization" (Daytona's API keys page); the organisation id is for signing in with a JWT token (Daytona's configuration page) |
+| Daytona | One machine per thread: a VM (class `linux-vm`, the default), or a container if the account has no VM quota (decision 0021; see "Security, briefly" for what a container gives up) | $200 of free compute; 2 vCPU and 4 GiB is about $0.17 an hour running ($0.0504 per vCPU-hour, $0.0162 per GiB-hour, Daytona's pricing page; a separate VM price is not published), paused costs disk only. **No spend cap**: Daytona's billing page documents a prepaid wallet with optional automatic top-up, and no cap or budget alert; with automatic top-up off, the balance is the limit (inferred, not stated). Tier 1 (a verified email): 10 vCPU and 10 GiB of memory in the tier table of Daytona's limits page, 20 GiB in the same page's second table; at 4 GiB per machine, 10 GiB runs **two** machines at once. Quotas are counted per sandbox class and per region, and Daytona's troubleshooting page speaks of "a tier upgrade for VM access", so which tier gives VM quota is not stated: the dashboard's Limits page shows it. A custom domain for the control plane needs Tier 3 ($500 top-up) | `DAYTONA_API_KEY`; `DAYTONA_SNAPSHOTS` (required: the snapshot you make from Nanode's sandbox image, see "The sandbox image" below; Daytona's stock snapshots do not contain Nanode's daemon); `DAYTONA_TARGET` (the snapshot's region, `us` or `eu`); `DAYTONA_SANDBOX_CLASS` (`linux-vm`, the default, or `container`; every snapshot must be of that class, and any other value stops the service at start); `NANODE_MAX_SANDBOXES` and `DAYTONA_POOL` set to what the account holds (the default of 20 machines is far above Tier 1). `DAYTONA_ORGANIZATION_ID` is not needed: "An API key belongs to one organization" (Daytona's API keys page); the organisation id is for signing in with a JWT token (Daytona's configuration page) |
 | Anthropic | The model; the key stays in the control plane | Opus 5.5: $4 per million input tokens, $20 per million output | `ANTHROPIC_API_KEY` |
 | GitHub App (yours) | Clone, push, pull requests, CI webhooks | Free | `GITHUB_APP_ID`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET` |
 | Railway | Hosts the control plane | Hobby plan $5 a month, including $5 of usage. The Free plan's services always sleep when idle (Railway's plans page), which stops the control plane's own timers, so it does not suit | `PUBLIC_BASE_URL` (the service's `https://<name>.up.railway.app` address), `PORT` |
@@ -456,8 +456,8 @@ body must finish uploading within 5 minutes; WebSockets are exempt
 `images/sandbox/Dockerfile` (Ubuntu 24.04, the toolchains, the pinned
 harness, `nanoded`, the desktop programs, Chromium, ffmpeg; the users
 `daytona` and `agent`) for `linux/amd64`, the architecture Daytona runs,
-and checks its layout. Daytona makes a VM only from an image in a
-registry or a snapshot of a sandbox, not from a Dockerfile, and the
+and checks its layout. Daytona makes a VM snapshot only from an image in
+a registry or a snapshot of a sandbox, not from a Dockerfile, and the
 image's reference needs a tag or a digest other than `latest`, `lts` or
 `stable` (Daytona's snapshots page). Two steps:
 
@@ -469,7 +469,9 @@ image's reference needs a tag or a digest other than `latest`, `lts` or
    is private: make it public in the package's settings, or add ghcr.io
    under Daytona's Registries with a token that has `read:packages`.
 2. `scripts/daytona-snapshot.sh <image reference> [name]` makes the
-   snapshot from it: class `linux-vm`, 2 vCPU, 4 GB memory and 8 GB disk
+   snapshot from it: class `linux-vm` (or `container`, run with
+   `DAYTONA_SANDBOX_CLASS=container`, which then also goes on the
+   control plane), 2 vCPU, 4 GB memory and 8 GB disk
    (Nanode's `medium` size; Daytona sizes a machine from its snapshot,
    and the CLI's defaults are 1/1/3), in the region `DAYTONA_TARGET`
    names (`us` or `eu`; unset, the organisation's default). It reads
@@ -485,7 +487,7 @@ snapshots have no `nanoded`, so the control plane does not start without
 it, and `--check-config` names it missing on its sandbox line. (Daytona's
 v0 command line, now named `daytona-v0`, has `snapshot push`, but it has
 no sandbox class option and so makes a container snapshot, which Nanode
-refuses.)
+refuses unless `DAYTONA_SANDBOX_CLASS=container`.)
 
 ## The repository
 
@@ -526,6 +528,13 @@ Enforced by the code, whatever the model does:
 - Sandboxes take no inbound connections; the daemon dials out. In the
   sandbox image the agent is an unprivileged user, and the daemon blocks
   the cloud metadata addresses.
+- On Daytona each thread has a machine of its own. With the default class
+  `linux-vm` it is a VM with its own kernel. With
+  `DAYTONA_SANDBOX_CLASS=container` ([decision 0021](docs/decisions/0021-daytona-container-sandboxes.md))
+  it is a container that **shares the host's kernel** with other
+  sandboxes: a fault in that kernel or in Daytona's container runtime is
+  a way out of the sandbox that a VM does not offer. The service says
+  which it has (`--check-config`, and the start-up log).
 - No GitHub token enters a sandbox: git goes through the control plane's
   proxy, which adds a token scoped to the thread's one repository and holds
   a push to the default branch until you approve it.
