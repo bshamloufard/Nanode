@@ -1153,6 +1153,15 @@ async fn a_harness_a_killed_daemon_left_running_is_ended_by_the_next() {
             (below.len() >= children).then_some(below)
         })
         .await;
+    // The daemon records the group it started just after starting it; a
+    // daemon killed before that leaves nothing for the next one to find.
+    // On a busy machine the harness can have its children before then.
+    let record = sb.home.join("run/harness.pid");
+    cp.wait("the daemon to record the harness's group", |_| {
+        let text = std::fs::read_to_string(&record).ok()?;
+        (text.split_whitespace().next() == Some(old.to_string().as_str())).then_some(())
+    })
+    .await;
 
     // Only the daemon dies.
     kill(Pid::from_raw(daemon.pid), Signal::SIGKILL).expect("kill");
