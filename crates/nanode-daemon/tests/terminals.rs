@@ -697,7 +697,13 @@ async fn abort_and_the_timeout_stop_a_command_and_the_shell_carries_on() {
     let done =
         s.cp.wait_event("turn.completed", |e| e.turn_id == Some(turn))
             .await;
-    assert_eq!(done.data["status"], "aborted");
+    assert_eq!(
+        done.data["status"],
+        "aborted",
+        "{}; its command: {:?}",
+        done.data,
+        bash_items(&s.cp)
+    );
     s.cp.wait("the command to stop", |_| {
         running("sleep 4170021").is_empty().then_some(())
     })
