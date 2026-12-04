@@ -1080,6 +1080,33 @@ fn mp4_boxes(bytes: &[u8]) -> Vec<String> {
     out
 }
 
+/// The recording's file, once `ffmpeg` has written its header (`ftyp`),
+/// which it does with its first frame: some time after `record.start`
+/// answers, and on a busy computer later than any fixed wait.
+async fn recording_begun(rig: &Rig) -> PathBuf {
+    use std::io::Read as _;
+    let has_header = |file: &Path| {
+        let mut head = [0u8; 8];
+        std::fs::File::open(file)
+            .and_then(|mut f| f.read_exact(&mut head))
+            .is_ok()
+            && &head[4..] == b"ftyp"
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let file = std::fs::read_dir(&rig.record_dir)
+            .ok()
+            .and_then(|mut entries| entries.next())
+            .and_then(Result::ok)
+            .map(|entry| entry.path());
+        if let Some(file) = file.filter(|f| has_header(f)) {
+            return file;
+        }
+        assert!(Instant::now() < deadline, "the recorder wrote no header");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn ffprobe(file: &Path) -> Value {
     let out = tokio::process::Command::new("ffprobe")
         .args([
@@ -1352,7 +1379,7 @@ async fn a_publish_has_one_deadline_and_a_lost_commit_answer_may_have_published(
     )
     .await;
     rig.ok("record.start", json!({})).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    recording_begun(&rig).await;
     let stopping = Instant::now();
     let stopped = rig.ok("record.stop", json!({})).await;
     let text = stopped["text"].as_str().unwrap();
@@ -1377,15 +1404,10 @@ async fn a_recording_file_that_is_not_an_mp4_is_not_published() {
     let display = display(1280, 800).await;
     let rig = rig(bin, &display, None, crate::record::MAX_DURATION).await;
     rig.ok("record.start", json!({})).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
     // What any agent process can do: the file is the agent's. Its start
-    // (the `ftyp` box) is gone; `ffmpeg` writes on past the hole.
-    let file = std::fs::read_dir(&rig.record_dir)
-        .unwrap()
-        .next()
-        .expect("the recording's file")
-        .unwrap()
-        .path();
+    // (the `ftyp` box, once written) is gone; `ffmpeg` writes on past the
+    // hole.
+    let file = recording_begun(&rig).await;
     std::fs::OpenOptions::new()
         .write(true)
         .open(&file)
@@ -1444,7 +1466,7 @@ async fn the_browser_and_the_recorder_run_as_the_agent_user() {
         "{}",
         socket.display()
     );
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    recording_begun(&rig).await;
     let stopped = rig.ok("record.stop", json!({})).await;
     assert!(stopped["artifact_id"].is_string(), "{stopped}");
 
