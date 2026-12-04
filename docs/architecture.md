@@ -366,7 +366,7 @@ What a compromised sandbox can and cannot do, with the agent not root:
 
 If the owner gives the agent root (item 6 of
 [NEEDS_FROM_OWNER.md](../NEEDS_FROM_OWNER.md)), the fourth "cannot" row
-goes. Whether a process in a Daytona VM can reach Daytona's toolbox
+goes. Whether a process in a Daytona machine can reach Daytona's toolbox
 without credentials, and so become root anyway, is not yet known.
 
 ## 7. Sleep and the capsule
@@ -387,7 +387,9 @@ checksums, sizes, the `seq` and the input mark at capture.
 keys and credential files are denied), ignored files, caches and build
 output, stashes, other branches, submodule contents, LFS objects, files
 over the caps; each is listed in `omitted`. Running processes, the
-desktop and terminals are not carried: a terminal survives `warm` only.
+desktop and terminals are not carried: a terminal survives `warm` only,
+and only where the pause keeps memory (not on a Daytona container,
+which is stopped).
 
 **How it is written.** At the end of every turn, before every pause, and
 every 10 minutes of a long turn. Parts are stored under their SHA-256;
@@ -399,7 +401,8 @@ takes sizes from storage, assigns `n` and keeps the two newest manifests.
 
 1. From `warm`, `resume` the paused machine. `Memory`: the processes
    survived and the daemon reconnects by itself. `Restarted`: the adapter
-   started the daemon again. `NotFound`, or no daemon in time: restore
+   started the daemon again (always so for a Daytona container, whose
+   pause is a stop: the disk is kept, the processes are not). `NotFound`, or no daemon in time: restore
    from the capsule as if cold.
 2. From `cold`, create a machine and offer the restore in every `welcome`
    until `restore.done`. Workspace and session first, then `restore.done`,
@@ -585,8 +588,15 @@ wherever a user's token is accepted (`auth.rs`, `AllowedUsers`): the HTTP
 extractors, the client socket and its `auth` op. Anyone else, and every
 anonymous sign-in, gets 403 `not_allowed` or close code 4403 before
 anything is read or stored for them. The provider's `verify()` runs at
-start, so a Daytona snapshot that is not a VM stops the service instead
-of running agents in containers.
+start, so a Daytona snapshot that is not of the class
+`DAYTONA_SANDBOX_CLASS` asks for stops the service: agents never run in
+containers when VMs were asked for, nor the other way round. The class is
+`linux-vm` by default; `container` (decision
+[0021](decisions/0021-daytona-container-sandboxes.md)) gives up the VM's
+own kernel: the machines share the host's, so a fault in that kernel or in
+Daytona's container runtime is a way out that a VM does not offer. A
+container cannot pause, so it is stopped instead and its daemon started
+again on wake.
 
 **The request limit** (`rate.rs`). A token bucket per user (20 a second,
 bursts of 200) over every HTTP request, the socket upgrade and each JSON
@@ -677,7 +687,7 @@ lists 34 guesses the fake Daytona encodes.
 
 What a deployer must supply is in
 [NEEDS_FROM_OWNER.md](../NEEDS_FROM_OWNER.md) (accounts, keys, the
-Daytona VM snapshot, the GitHub App's settings, the decisions still open)
+Daytona snapshot, the GitHub App's settings, the decisions still open)
 and [`.env.example`](../.env.example) (every setting, no real value).
 Besides those, the control plane reads `NANODE_MAX_SANDBOXES`,
 `NANODE_MAX_ACTIVE_THREADS_LIMIT`, `NANODE_RATES_FILE` and

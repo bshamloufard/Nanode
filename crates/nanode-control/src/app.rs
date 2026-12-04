@@ -193,10 +193,11 @@ pub fn configured_provider(config: &Config) -> anyhow::Result<ProviderHandle> {
 }
 
 /// The Daytona adapter for `config`, once every snapshot it names has
-/// passed its start-up check: it exists, is of class `linux-vm` and is
-/// active (decision 0020, rule 3). A failure names the snapshot, and the
-/// service does not start, because the snapshot's class decides whether
-/// threads share a kernel.
+/// passed its start-up check: it exists, is of the class
+/// `DAYTONA_SANDBOX_CLASS` asks for (`linux-vm` unless set to `container`,
+/// decision 0021) and is active (decision 0020, rule 3). A failure names
+/// the snapshot and both classes, and the service does not start, because
+/// the snapshot's class decides whether threads share a kernel.
 pub async fn verified_daytona(
     config: nanode_sandbox::daytona::DaytonaConfig,
 ) -> anyhow::Result<ProviderHandle> {
@@ -230,8 +231,8 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
             .check_priced(configured_provider_name(&config), &config.sandbox_size)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
-    // Before anything is stored: a Daytona snapshot that is not a VM stops
-    // the start here.
+    // Before anything is stored: a Daytona snapshot that is not of the
+    // configured class stops the start here.
     let provider = match deps.provider {
         Some(p) => p,
         None => match (&config.sandbox, deps.daytona) {
@@ -488,14 +489,18 @@ mod tests {
 
     /// M1: with the Daytona provider, a snapshot of class `container`
     /// stops the start, and the error names it; a VM snapshot starts.
+    /// With `DAYTONA_SANDBOX_CLASS=container` (decision 0021) it is the
+    /// other way round, and the service reports container isolation.
     #[tokio::test]
     async fn a_container_snapshot_stops_the_start() {
         use std::collections::BTreeMap;
 
         use nanode_fakes::daytona::{FakeDaytona, FakeDaytonaConfig};
+        use nanode_sandbox::daytona::SandboxClass;
         let fake = FakeDaytona::start(FakeDaytonaConfig::default()).await.unwrap();
-        let daytona = |snapshot: &str| {
+        let daytona = |class: SandboxClass, snapshot: &str| {
             let mut c = nanode_sandbox::daytona::DaytonaConfig::new(fake.api_url(), fake.api_key());
+            c.sandbox_class = class;
             c.snapshots = BTreeMap::from([(
                 "default".to_owned(),
                 BTreeMap::from([("medium".to_owned(), snapshot.to_owned())]),
@@ -503,8 +508,17 @@ mod tests {
             c
         };
         // A pool that never connects: nothing here needs the database.
+        let deps_of = |class: SandboxClass, snapshot: &str| Deps {
+            daytona: Some(daytona(class, snapshot)),
+            pool: Some(
+                sqlx::postgres::PgPoolOptions::new()
+                    .connect_lazy("postgres://postgres@127.0.0.1:1/nanode")
+                    .unwrap(),
+            ),
+            ..Deps::default()
+        };
         let deps = |snapshot: &str| Deps {
-            daytona: Some(daytona(snapshot)),
+            daytona: Some(daytona(SandboxClass::LinuxVm, snapshot)),
             pool: Some(
                 sqlx::postgres::PgPoolOptions::new()
                     .connect_lazy("postgres://postgres@127.0.0.1:1/nanode")
@@ -519,9 +533,30 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("nanode-ctr") && err.contains("linux-vm"), "{err}");
-        let service = build(config, deps("nanode-vm"))
+        let service = build(config.clone(), deps("nanode-vm"))
             .await
             .expect("a VM snapshot starts");
+        service.shutdown().await;
+
+        // Containers asked for: a VM snapshot stops the start, naming both
+        // classes; a container snapshot starts.
+        let err = build(config.clone(), deps_of(SandboxClass::Container, "nanode-vm"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("nanode-vm") && err.contains("\"linux-vm\"") && err.contains("asks for container"),
+            "{err}"
+        );
+        let provider = verified_daytona(daytona(SandboxClass::Container, "nanode-ctr"))
+            .await
+            .expect("a container snapshot passes");
+        let caps = provider.provider.capabilities();
+        assert_eq!(caps.isolation, nanode_sandbox::Isolation::Container);
+        assert_eq!(caps.pause, Some(nanode_sandbox::PauseKind::Disk));
+        let service = build(config, deps_of(SandboxClass::Container, "nanode-ctr"))
+            .await
+            .expect("a container snapshot starts when containers are asked for");
         service.shutdown().await;
         fake.shutdown().await;
     }

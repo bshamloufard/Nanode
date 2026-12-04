@@ -13,6 +13,12 @@ Findings that shaped the interface (details in `docs/research/daytona.md`):
   The adapter checks at startup that the configured snapshot is `linux-vm`.
 - Pause with memory exists for the VM class only. Resume is the `start`
   call. Processes survive a pause, so the daemon reconnects by itself.
+
+  (Later: [decision 0021](0021-daytona-container-sandboxes.md) allows
+  `container` sandboxes by a setting, `DAYTONA_SANDBOX_CLASS`. The check
+  above is then for that class, and a container, which cannot pause, is
+  stopped and its daemon started again on resume. `linux-vm` stays the
+  default.)
 - Nothing starts the daemon for us. The adapter starts it through Daytona's
   process API after create and after a stop and start, never after a
   resume.

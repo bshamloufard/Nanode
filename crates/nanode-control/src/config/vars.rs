@@ -181,6 +181,9 @@ pub struct Var {
     /// next. `None`: the check goes on with the variable unset (it has a
     /// default, or unset turns its feature off).
     pub stand_in: Option<&'static str>,
+    /// Its value is one word of a fixed list that `--check-config` prints
+    /// as it is (every other value it hides).
+    pub plain: bool,
 }
 
 const fn var(name: &'static str, feature: Feature, need: Need) -> Var {
@@ -191,10 +194,16 @@ const fn var(name: &'static str, feature: Feature, need: Need) -> Var {
         secret: false,
         read_by: ReadBy::Config,
         stand_in: None,
+        plain: false,
     }
 }
 
 impl Var {
+    const fn plain(mut self) -> Self {
+        self.plain = true;
+        self
+    }
+
     const fn secret(mut self) -> Self {
         self.secret = true;
         self
@@ -278,6 +287,10 @@ pub const VARS: &[Var] = &[
         .stand_in(DUMMY_KEY),
     var("DAYTONA_ORGANIZATION_ID", F::Sandbox, Optional).read_by(ReadBy::Daytona),
     var("DAYTONA_TARGET", F::Sandbox, Optional).read_by(ReadBy::Daytona),
+    // linux-vm (the default) or container: decision 0021.
+    var("DAYTONA_SANDBOX_CLASS", F::Sandbox, Optional)
+        .read_by(ReadBy::Daytona)
+        .plain(),
     // Required: the adapter's default, Daytona's stock snapshots, has no
     // Nanode daemon (super::daytona_config).
     var("DAYTONA_SNAPSHOTS", F::Sandbox, Required)

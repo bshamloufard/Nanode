@@ -193,7 +193,9 @@ daemon, the file and every program belong to the user running the provider.
   hides that and returns when the machine has reached the requested state
   or the deadline has passed.
 - **Nanode owns the clocks.** The adapter turns off the vendor's own
-  auto-stop, auto-pause and auto-delete timers at create. Idle and age are
+  auto-stop, auto-pause and auto-delete timers at create (a timer the
+  vendor cannot turn off is set to its longest, and the adapter's section
+  says so). Idle and age are
   decided by the control plane alone. A vendor that caps run time regardless
   reports it in `max_run`. No adapter here reports a cap; until one does
   the control plane only logs the value at startup, and a machine its
@@ -211,8 +213,10 @@ daemon, the file and every program belong to the user running the provider.
   the machine is running, not when the daemon has connected; the control
   plane waits for the daemon separately.
 - **Isolation is explicit.** An adapter that can produce more than one
-  isolation class creates the strongest one and reports it in
-  `capabilities()`. The control plane refuses to start with a provider whose
+  isolation class creates the strongest one, unless its configuration
+  names a weaker one (Daytona's `DAYTONA_SANDBOX_CLASS=container`,
+  decision 0021), and reports what it creates in `capabilities()`. It
+  never mixes classes. The control plane refuses to start with a provider whose
   isolation is `Process` unless `NANODE_ALLOW_INSECURE_LOCAL_PROVIDER=1`.
 - **Network policy.** Nothing in a machine may reach a cloud metadata
   service, which hands out the host account's credentials. Where the
@@ -270,7 +274,7 @@ daemon, the file and every program belong to the user running the provider.
 
 | Name | Isolation | Pause | Used for |
 |---|---|---|---|
-| `daytona` | VM | Memory | Production default. Daytona v0, below. |
+| `daytona` | VM (class `linux-vm`, the default) or Container (`DAYTONA_SANDBOX_CLASS=container`) | Memory for a VM; Disk for a container, which is stopped | Production default. Daytona v0, below. |
 | `local` | Process | Memory | Development and tests. Runs the daemon as a child process, in a session of its own, in a temporary directory. No isolation whatsoever. |
 
 **Local.** A machine is a process group led by a placeholder, which every
@@ -298,14 +302,22 @@ be tested without a vendor.
 
 Facts from `docs/research/daytona.md`. Sizing comes from the snapshot, so
 the adapter's configuration maps each (`image`, `size`) pair to a snapshot,
-and checks at startup that each is `linux-vm`.
+and checks at startup that each is of the class `DAYTONA_SANDBOX_CLASS`
+names: `linux-vm` (the default) or `container` (decision 0021). A snapshot
+of the other class stops the start; the message names the class found and
+the class asked for. The class decides the capabilities: `linux-vm` is
+`Isolation::Vm` with a `Memory` pause, `container` is
+`Isolation::Container` with a `Disk` pause. A container shares the host's
+kernel: a fault in that kernel or in Daytona's container runtime is a way
+out of the sandbox that a VM does not offer. Any other value of the
+setting stops the start with a message naming the two.
 
 | Operation | Daytona v0 |
 |---|---|
-| `create` | `POST /api/sandbox` with `name` = `spec.key`, the snapshot, `labels`, `autoStopInterval: 0`, `autoPauseInterval: 0`, `autoDeleteInterval: -1`, `target` = region; then poll `GET /api/sandbox/{name}` until `started`. A name already taken is answered by fetching that sandbox. |
+| `create` | `POST /api/sandbox` with `name` = `spec.key`, the snapshot, `labels`, `autoStopInterval: 0`, `autoDeleteInterval: -1`, `target` = region, and for a VM `autoPauseInterval: 0`, for a container `autoArchiveInterval: 0` (each class is sent only the timer it has); then poll `GET /api/sandbox/{name}` until `started`. A name already taken is answered by fetching that sandbox. |
 | `start_daemon` | Toolbox: make `/run/nanode` (0700, root); upload the boot file under a temporary name there, set it to 0600 and root, then move it onto `boot.json`, so the daemon never reads half a file. Then `POST /process/session` (`nanode`) and `POST /process/session/nanode/exec` with `runAsync: true` running `/usr/bin/env NANODE_FIREWALL=metadata NANODE_FIREWALL_CLOSED_PORTS=2280,22220,22222,33333 /opt/nanode/bin/nanoded --boot-file /run/nanode/boot.json` as root (through `sudo -n` when the toolbox's user is not root). The ports are Daytona's own daemon in the machine (toolbox 2280, SSH 22220, web terminal 22222, recording dashboard 33333), which by its published source (v0.190) listens on every address and does not authenticate callers inside the machine. Daytona's documentation (its preview and custom preview proxy pages) lists only 2280, 22222 and 33333; 22220 comes from the source alone, and closing it to the agent user costs nothing. Whether the hosted service uses these ports, and whether they answer unauthenticated callers inside the machine, is to be confirmed on a real sandbox. A session that already runs the daemon is left alone. A 404 from a toolbox file call is `NotFound` only when the sandbox itself is gone; otherwise `Fatal`. |
-| `pause` | `POST /api/sandbox/{id}/pause`, poll until `paused`. `Memory`. A rollback to `started` is `Transient`. |
-| `resume` | `POST /api/sandbox/{id}/start` (the toolbox does not answer while the sandbox is paused), poll until `started`, then upload a fresh boot file. From `paused`: `Memory`. From `stopped`: `start_daemon`, `Restarted`. |
+| `pause` | VM: `POST /api/sandbox/{id}/pause`, poll until `paused`. `Memory`. A rollback to `started` is `Transient`. Container: Daytona's `pause` is never called (it is for VMs only); `POST /api/sandbox/{id}/stop`, poll until `stopped`. `Disk`. Either class: a sandbox found `stopped` or `archived` is left as it is, `Disk`. |
+| `resume` | `POST /api/sandbox/{id}/start` (the toolbox does not answer while the sandbox is paused), poll until `started`, then upload a fresh boot file. From `paused`: `Memory`. From `stopped` or `archived` (a container's pause, or a VM stopped by anyone): `start_daemon`, `Restarted`. |
 | `destroy` | `DELETE /api/sandbox/{id}`, poll until `destroyed` or 404. |
 | `list` | `GET /api/sandbox?labels=<json>&limit=200&includeErroredDeleted=true`, following `nextCursor`, so the sweep also sees machines in `error`. |
 | `exec` | Toolbox `POST /process/execute` with the argv shell-quoted into `command`, run through `sudo -u <user>` when `user` is set, `timeout` in seconds. Daytona answers a timeout with 408, which the adapter reports as exit code 124; the exit code of a program that cannot be started is whatever Daytona reports. |
@@ -313,7 +325,49 @@ and checks at startup that each is `linux-vm`.
 | `revoke_port` | `POST /api/sandbox/{id}/ports/{port}/signed-preview-url/{token}/expire`. |
 
 `autoArchiveInterval` cannot be turned off; it applies to stopped containers
-only and does not affect VMs.
+only and does not affect VMs. Daytona's documentation: "Zero does not
+disable auto-archive or auto-delete: auto-archive set to zero uses the
+maximum interval of 30 days" (Linux sandboxes page, Timeouts). So there is
+no value that means "never" for a container: the adapter sends `0` (30
+days, the longest), and a container left stopped that long is archived by
+Daytona. Archiving moves its filesystem to object storage; `start` restores
+it (Daytona's persistence page), so `resume` handles `archived` like
+`stopped`, only slower. The timers check (provider check, step 3) wants a
+container's `autoArchiveInterval` at that maximum. Nanode archives a
+thread's machine itself long before (`warm_to_cold_secs`, three days by
+default), so Daytona's archive should never be reached.
+
+**Seen on a real account, 2026-12-04.** Plain HTTP calls to the API (no
+Nanode code), on two container sandboxes made from Daytona's
+`daytona-small` snapshot and deleted afterwards:
+
+- `GET /api/snapshots/daytona-small`: `sandboxClass: "container"`, 1 vCPU,
+  1 GiB, 3 GiB.
+- A create of a container with `autoPauseInterval: 0` is accepted (200);
+  the sandbox reads back `autoPauseInterval: 0`. A container created
+  without the field also reads back `autoPauseInterval: 0`. A create with
+  `autoArchiveInterval: 0` reads back `43200`; without it, `10080`.
+- `POST /sandbox/{id}/pause` on a started container: 422 "Pausing is not
+  supported for this sandbox"; on a stopped one: 400 "Sandbox must be in
+  started state to pause" (the state is checked before the class).
+- `POST /sandbox/{id}/autoarchive/{n}`: `-1` is 400 "Auto-archive interval
+  must be non-negative"; `0` reads back `43200`; `50000` is accepted and
+  reads back `43200`.
+- `autoDeleteInterval: 0` at create makes the sandbox ephemeral: a later
+  `POST /sandbox/{id}/autodelete/-1` is 400 "Ephemeral sandboxes cannot be
+  made persistent; ephemeral is fixed at creation". The adapter sends `-1`
+  at create.
+- `POST /sandbox/{id}/stop` on a started container: 200 with
+  `state: "stopping"`, then `stopped` within 2 seconds; a second stop is
+  400 "Sandbox is not in a stoppable state". While stopped the toolbox
+  answers `process/execute` with 400, code `SANDBOX_NOT_RUNNING` ("Is the
+  Sandbox started?"). The sandbox still reports its `toolboxProxyUrl`.
+- `POST /sandbox/{id}/start` on a stopped container: 200, `started` at
+  once. A file written before the stop was there; a background process
+  started before it was not.
+- Inside, the toolbox ran commands as `daytona` (uid 1001), and
+  `/proc/sys/kernel/random/boot_id` did not change across the stop and
+  start (the host's kernel). `/run` is not a tmpfs on that image.
 
 State mapping:
 
@@ -371,19 +425,22 @@ that is the API's host or ends with `DAYTONA_TOOLBOX_HOST_SUFFIX` (default:
 the last two labels of the API's host). Anything else is `Fatal` and
 nothing is sent.
 
-1. `capabilities()`; with `Vm` isolation, the configured image yields it.
+1. `capabilities()`; with `Vm` or `Container` isolation, the configured
+   image yields it (on Daytona, the adapter's start-up check of the
+   snapshots' class).
 2. Two concurrent `create` calls with one key make one machine; `get`
    reports `Running`.
 3. The vendor's auto-stop, auto-pause and auto-delete timers read back as
-   off (through a per-vendor hook in the adapter).
+   off, and one that cannot be turned off (a Daytona container's
+   auto-archive) as its longest (through a per-vendor hook in the adapter).
 4. `exec` a program as the default user and as the agent's user and read
    its output; the kernel is the machine's own when isolation claims `Vm`.
 5. `start_daemon`; the daemon, dialling out from inside the machine, reaches
    the check's control-plane URL and sends `hello`. This is where a vendor's
    egress limits show. A second `start_daemon` leaves one daemon running.
 6. Write a file and start a background process.
-7. `pause`; `get` reports `Paused`; time it. `exec` fails and `get` still
-   reports `Paused`.
+7. `pause`; `get` reports `Paused` (after a `Disk` pause, `Stopped` or
+   `Paused`); time it. `exec` fails and `get` still reports the same.
 8. `resume`; time it; it reports `Memory` when `capabilities().pause` is
    `Memory`; the file is there; the background process is still running;
    the daemon reconnects.

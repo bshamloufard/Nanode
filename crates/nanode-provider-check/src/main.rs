@@ -188,7 +188,10 @@ fn local_target(root: PathBuf, daemon_bin: Option<PathBuf>) -> anyhow::Result<Ch
     })
 }
 
-/// The Daytona arm, configured from the `DAYTONA_*` environment variables.
+/// The Daytona arm, configured from the `DAYTONA_*` environment variables,
+/// as the control plane reads them; `DAYTONA_SANDBOX_CLASS` (`linux-vm` by
+/// default, or `container`) decides which class of snapshot step 1 accepts
+/// and whether step 7 pauses or stops the machine.
 fn daytona_target() -> anyhow::Result<CheckTarget> {
     let provider = Arc::new(nanode_sandbox::daytona::from_env().context("configuring the Daytona provider")?);
     let verifier = provider.clone();

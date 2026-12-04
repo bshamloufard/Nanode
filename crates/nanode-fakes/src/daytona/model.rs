@@ -2,7 +2,7 @@
 //! Everything sits behind one `std::sync::Mutex` that is never held across
 //! an `.await`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -19,6 +19,22 @@ use super::procs;
 /// Sandbox classes that can pause with memory.
 pub fn class_can_pause(class: &str) -> bool {
     matches!(class, "linux-vm" | "windows")
+}
+
+/// The longest auto-archive interval, in minutes (30 days): what `0` asks
+/// for, and what a larger value is clamped to (seen on a real account,
+/// 2026-12-04, through the setter).
+pub const MAX_AUTO_ARCHIVE: i64 = 43_200;
+
+/// An auto-archive interval as Daytona stores it, or its refusal of a
+/// negative one (seen through the setter; the same check at create is a
+/// guess).
+pub fn auto_archive(minutes: i64) -> Result<i64, &'static str> {
+    match minutes {
+        m if m < 0 => Err("Auto-archive interval must be non-negative"),
+        0 => Ok(MAX_AUTO_ARCHIVE),
+        m => Ok(m.min(MAX_AUTO_ARCHIVE)),
+    }
 }
 
 /// A snapshot the fake knows.
@@ -128,6 +144,9 @@ pub struct Sandbox {
     /// users that do not exist on this machine, so it records them).
     pub owners: BTreeMap<PathBuf, String>,
     pub preview_token: String,
+    /// The top-level fields of the create request, so a test can tell
+    /// that a field was never sent (a VM-only one for a container, say).
+    pub create_fields: BTreeSet<String>,
 }
 
 impl Sandbox {

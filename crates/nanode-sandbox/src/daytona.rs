@@ -7,8 +7,13 @@
 //! every call reads what it needs from Daytona, so a restarted control
 //! plane loses nothing.
 //!
-//! Proved against the fake in `nanode-fakes` only: no Daytona account has
-//! been used yet.
+//! Proved against the fake in `nanode-fakes` only. A few facts of
+//! Daytona's API that shaped the container path (decision 0021) were seen
+//! on a real account with plain HTTP calls; the contract marks them.
+//!
+//! `DAYTONA_SANDBOX_CLASS` picks the class: `linux-vm` (the default; a VM
+//! with its own kernel, paused with memory) or `container` (the host's
+//! kernel is shared; `pause` stops it and `resume` starts the daemon again).
 
 mod config;
 mod http;
@@ -25,7 +30,9 @@ use reqwest::Method;
 use tokio::time::Instant;
 use url::Url;
 
-pub use config::{DEFAULT_API_URL, DaytonaConfig, Deadlines, default_pool, default_rates, default_sizes};
+pub use config::{
+    DEFAULT_API_URL, DaytonaConfig, Deadlines, SandboxClass, default_pool, default_rates, default_sizes,
+};
 pub use quote::{quote_arg, quote_argv};
 
 use http::{Failure, Http, is_inactive_snapshot_message, jittered, sleep_before};
@@ -36,8 +43,8 @@ use wire::{
 
 use crate::{
     BOOT_FILE_PATH, BootFile, Capabilities, EXEC_OUTPUT_CAP, EXEC_TIMEOUT_EXIT_CODE, ExecOutput, ExecSpec,
-    ExposedPort, Isolation, LiveViewKind, PauseKind, ProviderCheckHooks, ProviderError, ResumeOutcome,
-    SandboxInfo, SandboxProvider, SandboxRef, SandboxSpec,
+    ExposedPort, LiveViewKind, PauseKind, ProviderCheckHooks, ProviderError, ResumeOutcome, SandboxInfo,
+    SandboxProvider, SandboxRef, SandboxSpec,
 };
 
 /// The provider name in every [`SandboxRef`] this adapter makes.
@@ -65,6 +72,13 @@ pub const RESERVED_PORTS: [u16; 4] = [2280, 22220, 22222, 33333];
 /// sandbox's own user, which the adapter drives the machine as, still reach
 /// them.
 pub const AGENT_CLOSED_PORTS: [u16; 4] = [2280, 22220, 22222, 33333];
+
+/// The longest auto-archive interval Daytona takes, in minutes (30 days).
+/// A container's auto-archive cannot be turned off: `0` asks for this
+/// maximum, and Daytona reads it back as this value (seen on a real
+/// account, 2026-12-04; larger values are clamped to it, negative ones
+/// refused). Archiving keeps the disk: `start` restores it.
+pub const MAX_AUTO_ARCHIVE_MINUTES: f64 = 43_200.0;
 
 /// Most pages `list` reads (200 sandboxes each).
 const MAX_LIST_PAGES: usize = 500;
@@ -123,9 +137,11 @@ impl DaytonaProvider {
             config.organization_id.clone(),
             config.deadlines.request,
         )?;
+        // The class decides both (decision 0021): a VM pauses with memory;
+        // a container cannot pause, so `pause` stops it.
         let capabilities = Capabilities {
-            pause: Some(PauseKind::Memory),
-            isolation: Isolation::Vm,
+            pause: Some(config.sandbox_class.pause_kind()),
+            isolation: config.sandbox_class.isolation(),
             live_view_kind: Some(LiveViewKind::NoVncPage),
             // Daytona v0 has no denylist. The daemon is started with
             // NANODE_FIREWALL=metadata (`daemon_command`): it refuses the
@@ -152,11 +168,18 @@ impl DaytonaProvider {
         &self.config
     }
 
-    /// The startup check: every configured snapshot exists, is of class
-    /// `linux-vm`, and is active (an inactive one is activated). Refuses
-    /// otherwise, because the snapshot decides the isolation class and the
-    /// adapter reports `Vm`.
+    /// The startup check: every configured snapshot exists, is of the
+    /// configured class (`DAYTONA_SANDBOX_CLASS`), and is active (an
+    /// inactive one is activated). Refuses otherwise, because the snapshot
+    /// decides the isolation class and the adapter reports the configured
+    /// one. Classes are never mixed.
     pub async fn verify(&self) -> Result<(), ProviderError> {
+        let class = self.config.sandbox_class;
+        tracing::info!(
+            sandbox_class = class.as_str(),
+            isolation = ?class.isolation(),
+            "daytona sandbox class"
+        );
         let mut checked = BTreeSet::new();
         for (image, sizes) in &self.config.snapshots {
             for (size, snapshot) in sizes {
@@ -187,9 +210,11 @@ impl DaytonaProvider {
             Err(f) => return Err(f.to_error()),
         };
         let class = snap.sandbox_class.as_deref().unwrap_or("unknown");
-        if class != "linux-vm" {
+        let wanted = self.config.sandbox_class.as_str();
+        if class != wanted {
             return Err(ProviderError::fatal(format!(
-                "snapshot {name:?} is of class {class:?}, not linux-vm; refusing to start"
+                "snapshot {name:?} is of class {class:?}, but DAYTONA_SANDBOX_CLASS asks for {wanted}; \
+                 refusing to start"
             )));
         }
         match snap.state.as_deref().unwrap_or("unknown") {
@@ -214,7 +239,7 @@ impl DaytonaProvider {
                 );
             }
         }
-        tracing::info!(snapshot = name, image, size, "daytona snapshot verified");
+        tracing::info!(snapshot = name, image, size, class, "daytona snapshot verified");
         Ok(())
     }
 
@@ -654,6 +679,26 @@ impl DaytonaProvider {
     }
 }
 
+/// Whether Daytona will never stop, pause or delete the sandbox by itself:
+/// auto-stop is 0 (off) and auto-delete negative (off) for both classes. A
+/// VM's auto-pause must read 0. A container has no auto-pause (Daytona
+/// reports 0 or nothing), and its auto-archive cannot be turned off, so it
+/// must be at the maximum, [`MAX_AUTO_ARCHIVE_MINUTES`]; an archived
+/// container keeps its disk and `resume` starts it from there.
+fn timers_off(class: SandboxClass, sb: &WireSandbox) -> bool {
+    let common = sb.auto_stop_interval == Some(0.0) && sb.auto_delete_interval.is_some_and(|d| d < 0.0);
+    common
+        && match class {
+            SandboxClass::LinuxVm => sb.auto_pause_interval == Some(0.0),
+            SandboxClass::Container => {
+                sb.auto_pause_interval.is_none_or(|p| p == 0.0)
+                    && sb
+                        .auto_archive_interval
+                        .is_some_and(|a| a >= MAX_AUTO_ARCHIVE_MINUTES)
+            }
+        }
+}
+
 fn local_failure(e: ProviderError) -> Failure {
     Failure::local_fatal(e.to_string())
 }
@@ -690,6 +735,15 @@ impl SandboxProvider for DaytonaProvider {
                 spec.image, spec.size
             ))
         })?;
+        // Nanode owns the clocks: auto-stop off (0), auto-delete off (-1).
+        // A VM's auto-pause is off (0); a container has none, and its
+        // auto-archive, which cannot be turned off, is at its longest (0
+        // asks for Daytona's maximum, 30 days). Each class is sent only the
+        // fields Daytona documents for it (decision 0021, rule 5).
+        let (auto_pause_interval, auto_archive_interval) = match self.config.sandbox_class {
+            SandboxClass::LinuxVm => (Some(0), None),
+            SandboxClass::Container => (None, Some(0)),
+        };
         let body = CreateSandbox {
             name: &spec.key,
             snapshot,
@@ -697,7 +751,8 @@ impl SandboxProvider for DaytonaProvider {
             labels: &spec.labels,
             public: false,
             auto_stop_interval: 0,
-            auto_pause_interval: 0,
+            auto_pause_interval,
+            auto_archive_interval,
             auto_delete_interval: -1,
             target: spec.region.as_deref().or(self.config.target.as_deref()),
         };
@@ -767,6 +822,13 @@ impl SandboxProvider for DaytonaProvider {
     async fn pause(&self, sandbox: &SandboxRef) -> Result<PauseKind, ProviderError> {
         let id = Self::check_ref(sandbox)?;
         let deadline = Instant::now() + self.config.deadlines.lifecycle;
+        if self.config.sandbox_class == SandboxClass::Container {
+            // Daytona's `pause` is for VMs only (it answers a container
+            // 422): a container is stopped, which keeps its disk and loses
+            // its processes. `resume` starts it and the daemon again.
+            self.stop_until_stopped(id, deadline).await?;
+            return Ok(PauseKind::Disk);
+        }
         // Set once Daytona has answered the pause with a pausing sandbox; a
         // later `started` is then the runner rolling the pause back.
         let mut accepted = false;
@@ -1061,14 +1123,21 @@ impl ProviderCheckHooks for DaytonaProvider {
         let id = Self::check_ref(sandbox)?;
         let deadline = Instant::now() + self.config.deadlines.request;
         let sb = self.fetch(id, deadline).await.map_err(|f| f.to_error())?;
-        Ok(sb.auto_stop_interval == Some(0.0)
-            && sb.auto_pause_interval == Some(0.0)
-            && sb.auto_delete_interval.is_some_and(|d| d < 0.0))
+        Ok(timers_off(self.config.sandbox_class, &sb))
     }
 
     async fn force_stop(&self, sandbox: &SandboxRef) -> Result<(), ProviderError> {
         let id = Self::check_ref(sandbox)?;
         let deadline = Instant::now() + self.config.deadlines.lifecycle;
+        self.stop_until_stopped(id, deadline).await
+    }
+}
+
+impl DaytonaProvider {
+    /// `POST /sandbox/{id}/stop` until the sandbox is `stopped` (or
+    /// `archived`): the provider check's stop hook, and a container's
+    /// `pause`. Idempotent: a stopped sandbox is left as it is.
+    async fn stop_until_stopped(&self, id: &str, deadline: Instant) -> Result<(), ProviderError> {
         loop {
             let mut hint = None;
             let sb = self.read(id, deadline).await?.ok_or(ProviderError::NotFound)?;
@@ -1092,6 +1161,7 @@ impl ProviderCheckHooks for DaytonaProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Isolation;
 
     #[test]
     fn ids_cannot_escape_their_path_segment() {
@@ -1119,6 +1189,101 @@ mod tests {
         assert!(!c.blocks_metadata);
         assert_eq!(c.sizes.len(), 3);
         assert!(!format!("{p:?}").contains("nanode-dummy-key"));
+    }
+
+    #[test]
+    fn capabilities_of_a_container_are_container_with_disk_pause() {
+        let mut config =
+            DaytonaConfig::new(Url::parse("http://127.0.0.1:9/api").unwrap(), "nanode-dummy-key");
+        config.sandbox_class = SandboxClass::Container;
+        let p = DaytonaProvider::new(config).unwrap();
+        let c = p.capabilities();
+        assert_eq!(c.isolation, Isolation::Container);
+        assert_eq!(c.pause, Some(PauseKind::Disk));
+        // Everything else is as for a VM.
+        assert_eq!(c.live_view_kind, Some(LiveViewKind::NoVncPage));
+        assert!(!c.blocks_metadata);
+        assert_eq!(c.reserved_ports, RESERVED_PORTS.to_vec());
+    }
+
+    /// The create body of each class carries only the timers that class has.
+    #[test]
+    fn the_create_body_carries_the_timers_of_its_class_only() {
+        let labels = BTreeMap::new();
+        let body = |pause: Option<i64>, archive: Option<i64>| {
+            serde_json::to_value(CreateSandbox {
+                name: "k",
+                snapshot: "s",
+                user: "u",
+                labels: &labels,
+                public: false,
+                auto_stop_interval: 0,
+                auto_pause_interval: pause,
+                auto_archive_interval: archive,
+                auto_delete_interval: -1,
+                target: None,
+            })
+            .unwrap()
+        };
+        let vm = body(Some(0), None);
+        assert_eq!(vm["autoPauseInterval"], 0);
+        assert!(vm.get("autoArchiveInterval").is_none());
+        let ctr = body(None, Some(0));
+        assert!(ctr.get("autoPauseInterval").is_none());
+        assert_eq!(ctr["autoArchiveInterval"], 0);
+        assert_eq!(
+            (ctr["autoStopInterval"].clone(), ctr["autoDeleteInterval"].clone()),
+            (0.into(), (-1).into())
+        );
+    }
+
+    #[test]
+    fn timers_off_per_class() {
+        let sb = |stop: Option<f64>, pause: Option<f64>, archive: Option<f64>, delete: Option<f64>| {
+            let mut sb: WireSandbox = serde_json::from_value(serde_json::json!({ "id": "x" })).unwrap();
+            sb.auto_stop_interval = stop;
+            sb.auto_pause_interval = pause;
+            sb.auto_archive_interval = archive;
+            sb.auto_delete_interval = delete;
+            sb
+        };
+        let vm = SandboxClass::LinuxVm;
+        let ctr = SandboxClass::Container;
+        // What Daytona reads back after Nanode's create (a container as
+        // seen on a real account: auto-pause 0, auto-archive 43200).
+        assert!(timers_off(
+            vm,
+            &sb(Some(0.0), Some(0.0), Some(10080.0), Some(-1.0))
+        ));
+        assert!(timers_off(
+            ctr,
+            &sb(Some(0.0), Some(0.0), Some(43200.0), Some(-1.0))
+        ));
+        assert!(timers_off(ctr, &sb(Some(0.0), None, Some(43200.0), Some(-1.0))));
+        // Any timer on, for either class.
+        for class in [vm, ctr] {
+            assert!(!timers_off(
+                class,
+                &sb(Some(15.0), Some(0.0), Some(43200.0), Some(-1.0))
+            ));
+            assert!(!timers_off(
+                class,
+                &sb(Some(0.0), Some(0.0), Some(43200.0), Some(0.0))
+            ));
+            assert!(!timers_off(class, &sb(Some(0.0), Some(0.0), Some(43200.0), None)));
+            assert!(!timers_off(
+                class,
+                &sb(Some(0.0), Some(60.0), Some(43200.0), Some(-1.0))
+            ));
+        }
+        // A VM's auto-pause must read back as off; a container's archive
+        // must be at its longest.
+        assert!(!timers_off(vm, &sb(Some(0.0), None, None, Some(-1.0))));
+        assert!(!timers_off(
+            ctr,
+            &sb(Some(0.0), Some(0.0), Some(10080.0), Some(-1.0))
+        ));
+        assert!(!timers_off(ctr, &sb(Some(0.0), Some(0.0), None, Some(-1.0))));
     }
 
     /// A list endpoint that hands out a new cursor on every page, after
