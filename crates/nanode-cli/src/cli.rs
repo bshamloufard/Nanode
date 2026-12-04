@@ -10,7 +10,9 @@ use std::time::Duration;
 use anyhow::{Context as _, bail};
 use clap::{Parser, Subcommand};
 use nanode_proto::client::{CreateThread, EventsQuery, FileKind, FilesResult, NewMessage};
-use nanode_proto::common::{ApprovalDecision, ControlHolder, MessageMode, RepoProvider, RepoRef, TurnStatus};
+use nanode_proto::common::{
+    ApprovalDecision, ControlHolder, MessageMode, RepoProvider, RepoRef, ThreadState, TurnStatus,
+};
 use nanode_proto::events::{Delta, Event, EventData};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -90,7 +92,8 @@ pub enum Command {
         after: Option<i64>,
     },
     /// Start a thread with a message and follow it until the turn that
-    /// message started ends. Exit status: 0 completed, 2 failed, 3 aborted.
+    /// message started ends. Exit status: 0 completed, 2 failed (the turn,
+    /// or the thread before the turn ended), 3 aborted.
     Run(NewArgs),
     /// Delete a thread: its machines, capsules and history go, in the
     /// background. Repeating it is harmless.
@@ -1113,9 +1116,29 @@ impl Handler for RunWatch {
                 });
                 return ControlFlow::Break(());
             }
+            // The thread gave up (it could not wake, say) before the turn
+            // ended or began: no `turn.completed` is coming. Only a failure
+            // after this run's own message counts, not one in the history.
+            Ok(EventData::ThreadState(s))
+                if s.state == ThreadState::Failed && self.input_seq.is_some_and(|i| event.seq > i) =>
+            {
+                if !self.printer.is_json() {
+                    eprintln!("nanode: {}", failed_thread(s.detail.as_deref()));
+                }
+                self.outcome = Some(EXIT_FAILED);
+                return ControlFlow::Break(());
+            }
             _ => {}
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// What `run` says when the thread fails under it.
+fn failed_thread(detail: Option<&str>) -> String {
+    match detail {
+        Some(detail) if !detail.is_empty() => format!("the thread failed: {detail}"),
+        _ => "the thread failed".to_owned(),
     }
 }
 
@@ -1254,5 +1277,95 @@ mod tests {
         assert!(link_code("two words").is_err());
         assert!(link_code("<code id=\"link-code\">").is_err());
         assert!(link_code("https://example.test/no-code").is_err());
+    }
+
+    fn run_watch() -> RunWatch {
+        RunWatch {
+            printer: Printer::new(false),
+            client_msg_id: "m-run".to_owned(),
+            input_seq: None,
+            turn: None,
+            outcome: None,
+        }
+    }
+
+    fn event(log: &ThreadLog, seq: i64, ty: &str, turn: Option<Uuid>, data: Value) -> Event {
+        serde_json::from_value(json!({
+            "thread_id": log.thread_id, "seq": seq, "ts": "2026-12-04T01:02:03.123Z",
+            "type": ty, "turn_id": turn, "data": data,
+        }))
+        .expect("an event")
+    }
+
+    fn failed(log: &ThreadLog, seq: i64) -> Event {
+        event(
+            log,
+            seq,
+            "thread.state",
+            None,
+            json!({"state": "failed", "reason": "error", "detail": "start_daemon: provider error: no"}),
+        )
+    }
+
+    fn message(log: &ThreadLog, seq: i64, client_msg_id: &str) -> Event {
+        event(
+            log,
+            seq,
+            "message.user",
+            None,
+            json!({"client_msg_id": client_msg_id, "text": "hi", "mode": "queue"}),
+        )
+    }
+
+    #[test]
+    fn run_ends_failed_when_the_thread_fails_after_its_message() {
+        let log = ThreadLog::new(Uuid::now_v7(), None);
+        let mut watch = run_watch();
+        // A failure in the history, and another sender's message, before
+        // this run's message: not this run's.
+        assert!(watch.applied(&log, &failed(&log, 1)).is_continue());
+        assert!(watch.applied(&log, &message(&log, 2, "m-other")).is_continue());
+        assert!(watch.applied(&log, &failed(&log, 3)).is_continue());
+        assert_eq!(watch.outcome, None);
+        assert!(watch.applied(&log, &message(&log, 4, "m-run")).is_continue());
+        let waking = event(
+            &log,
+            5,
+            "thread.state",
+            None,
+            json!({"state": "waking", "reason": "user_message"}),
+        );
+        assert!(watch.applied(&log, &waking).is_continue());
+        assert!(watch.applied(&log, &failed(&log, 6)).is_break());
+        assert_eq!(watch.outcome, Some(EXIT_FAILED));
+    }
+
+    #[test]
+    fn run_ends_failed_when_the_thread_fails_during_its_turn() {
+        let log = ThreadLog::new(Uuid::now_v7(), None);
+        let mut watch = run_watch();
+        let turn = Uuid::now_v7();
+        assert!(watch.applied(&log, &message(&log, 1, "m-run")).is_continue());
+        let started = event(
+            &log,
+            2,
+            "turn.started",
+            Some(turn),
+            json!({"trigger": "user", "input_seqs": [1]}),
+        );
+        assert!(watch.applied(&log, &started).is_continue());
+        assert_eq!(watch.turn, Some(turn));
+        assert!(watch.applied(&log, &failed(&log, 3)).is_break());
+        assert_eq!(watch.outcome, Some(EXIT_FAILED));
+    }
+
+    #[test]
+    fn a_failed_thread_says_why() {
+        assert_eq!(
+            failed_thread(Some("start_daemon: provider error: no")),
+            "the thread failed: start_daemon: provider error: no"
+        );
+        assert_eq!(failed_thread(Some("")), "the thread failed");
+        assert_eq!(failed_thread(None), "the thread failed");
     }
 }

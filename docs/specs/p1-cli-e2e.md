@@ -25,7 +25,9 @@ Read `p1-overview.md` first, then `docs/contracts/client-protocol.md` and
      [--title t] [message]`, `send <thread> <text> [--steer]`,
      `watch <thread> [--from-start|--after n]`, `run …` (`new` with a
      message, then `watch` until the turn that message started completes;
-     exit status 0 for `completed`, 2 for `failed`, 3 for `aborted`),
+     exit status 0 for `completed`, 2 for `failed`, 3 for `aborted`;
+     2 also when the thread fails after the message, before that turn
+     ends),
      `abort <thread>`, `approve <thread> <approval> [--deny]`,
      `events <thread> [--after n] [--before n] [--limit n]`,
      `usage [<thread>]`, `settings [get|set key value]`.

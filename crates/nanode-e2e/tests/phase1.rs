@@ -748,6 +748,65 @@ async fn abort_stops_turn() {
     sys.stop().await;
 }
 
+/// A thread that fails before its first turn starts ends `run` with 2 and
+/// the reason, instead of leaving it waiting for a turn that never comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn run_ends_when_the_thread_fails_before_its_turn() {
+    let defaults = Options::default();
+    let sys = system_or_skip!(
+        "run_ends_when_the_thread_fails_before_its_turn",
+        Options {
+            tunables: nanode_control::Tunables {
+                waking_deadline: Duration::from_secs(2),
+                max_wake_attempts: 1,
+                ..defaults.tunables
+            },
+            tick_interval: Some(Duration::from_millis(200)),
+            daemon_bin: Some(PathBuf::from("/nonexistent/nanoded")),
+            ..defaults
+        }
+    );
+
+    let out = sys.run_nanode(&sys.device, &["run", "Hello."], TURN_LIMIT).await;
+    assert_eq!(
+        out.code(),
+        2,
+        "run exits 2 for a failed thread: {}\nstdout:\n{}",
+        out.stderr,
+        out.stdout()
+    );
+    assert!(
+        out.stderr
+            .contains("the thread failed: the daemon did not connect in time"),
+        "run says why: {}",
+        out.stderr
+    );
+
+    let out = sys
+        .run_nanode(&sys.device, &["run", "--json", "Hello again."], TURN_LIMIT)
+        .await;
+    assert_eq!(
+        out.code(),
+        2,
+        "run --json: {}\nstdout:\n{}",
+        out.stderr,
+        out.stdout()
+    );
+    let records = out.records();
+    let first = records.ops("event").first().cloned().expect("an event");
+    let events = assert_gap_free(&records, &thread_of(&first).to_string());
+    let last = events.last().expect("events");
+    assert_eq!(last["type"], "thread.state", "{:#?}", types(&events));
+    assert_eq!(last["data"]["state"], "failed");
+    assert_eq!(last["data"]["detail"], "the daemon did not connect in time");
+    assert!(
+        !events.iter().any(|e| e["type"] == "turn.started"),
+        "{:#?}",
+        types(&events)
+    );
+    sys.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn reconnect_misses_nothing() {
     let sys = system_or_skip!("reconnect_misses_nothing");
