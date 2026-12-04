@@ -30,28 +30,34 @@ final class ChunkedHTTP: HTTPTransport {
         throw URLError(.unsupportedURL)
     }
 
-    func stream(_ request: URLRequest, followRedirects: Bool) async throws
-        -> (HTTPURLResponse, AsyncThrowingStream<Data, any Error>)
-    {
+    /// Writes the chunks to a temporary file as they are released, as the
+    /// system's download task does; removes it when cut or cancelled.
+    func download(_ request: URLRequest, followRedirects: Bool) async throws -> (URL, HTTPURLResponse) {
         log.withLock { $0.append((request, followRedirects)) }
         let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
-        let (chunks, failAfter, gated, gate) = (chunks, failAfter, gated, gate)
-        let stream = AsyncThrowingStream<Data, any Error> { c in
-            let producer = Task {
-                for (i, chunk) in chunks.enumerated() {
-                    if gated { _ = try? await gate.pop() }
-                    if i == failAfter {
-                        c.finish(throwing: URLError(.networkConnectionLost))
-                        return
-                    }
-                    c.yield(chunk)
-                }
-                c.finish()
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("chunked-\(UUID())")
+        FileManager.default.createFile(atPath: file.path, contents: nil)
+        temp.withLock { $0 = file }
+        let handle = try FileHandle(forWritingTo: file)
+        do {
+            for (i, chunk) in chunks.enumerated() {
+                if gated { _ = try await gate.pop() }
+                try Task.checkCancellation()
+                if i == failAfter { throw URLError(.networkConnectionLost) }
+                try handle.write(contentsOf: chunk)
             }
-            c.onTermination = { _ in producer.cancel() }
+            try handle.close()
+        } catch {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: file)
+            throw error
         }
-        return (response, stream)
+        return (file, response)
     }
+
+    private let temp = Mutex<URL?>(nil)
+    /// The temporary file of the last download.
+    var temporaryFile: URL? { temp.withLock { $0 } }
 }
 
 @Suite struct DownloadTests {
@@ -76,34 +82,49 @@ final class ChunkedHTTP: HTTPTransport {
 
     func chunk(_ byte: UInt8, _ n: Int = 1000) -> Data { Data(repeating: byte, count: n) }
 
-    @Test func theBodyIsWrittenAsItArrives() async throws {
+    func exists(_ file: URL) -> Bool { FileManager.default.fileExists(atPath: file.path) }
+
+    /// The body goes to a temporary file as it comes; the destination gets
+    /// it only once whole (an older file there stays until then).
+    @Test func theBodyReplacesTheDestinationOnlyWhenWhole() async throws {
         let http = ChunkedHTTP(
             chunks: [chunk(1), chunk(2), chunk(3)], headers: ["Content-Type": "video/mp4"], gated: true)
         let api = api(http)
         let file = dir.appendingPathComponent("a.mp4")
+        try Data("old".utf8).write(to: file)
         let url = url
         let download = Task { try await api.download(url, to: file) }
         http.gate.push(0)
         http.gate.push(0)
-        try await eventually("two chunks on disk") { self.size(file) == 2000 }
+        try await eventually("two chunks in the temporary file") {
+            http.temporaryFile.flatMap { self.size($0) } == 2000
+        }
+        #expect(try Data(contentsOf: file) == Data("old".utf8))
         http.gate.push(0)
         let (bytes, mime) = try await download.value
         #expect(bytes == 3000)
         #expect(mime == "video/mp4")
         #expect(try Data(contentsOf: file) == chunk(1) + chunk(2) + chunk(3))
+        #expect(!exists(http.temporaryFile!))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["a.mp4"])
         let (request, followRedirects) = try #require(http.requests.first)
         #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
         #expect(request.allHTTPHeaderFields?.isEmpty ?? true)
         #expect(followRedirects)
     }
 
-    @Test func aCutLeavesNoFile() async throws {
+    @Test func aCutLeavesTheDestinationAlone() async throws {
         let http = ChunkedHTTP(chunks: [chunk(1), chunk(2), chunk(3)], failAfter: 2)
         let file = dir.appendingPathComponent("b")
+        try Data("old".utf8).write(to: file)
         let error = await #expect(throws: APIError.self) { try await api(http).download(url, to: file) }
         #expect(error?.code == .clientNetwork)
         #expect(!String(describing: error).contains("deadbeef"))
-        #expect(!FileManager.default.fileExists(atPath: file.path))
+        #expect(try Data(contentsOf: file) == Data("old".utf8))
+        #expect(!exists(http.temporaryFile!))
+        let fresh = dir.appendingPathComponent("b2")
+        await #expect(throws: APIError.self) { try await api(http).download(url, to: fresh) }
+        #expect(!exists(fresh))
     }
 
     @Test func overTheCapLeavesNoFile() async throws {
@@ -111,12 +132,11 @@ final class ChunkedHTTP: HTTPTransport {
         let streamed = ChunkedHTTP(chunks: [chunk(1), chunk(2), chunk(3)])
         let error = await #expect(throws: APIError.self) { try await api(streamed).download(url, to: file, maxBytes: 2500) }
         #expect(error?.code == .payloadTooLarge)
-        #expect(!FileManager.default.fileExists(atPath: file.path))
-        // A declared length over the cap is refused before anything is read.
+        #expect(!exists(file))
+        #expect(!exists(streamed.temporaryFile!))
         let declared = ChunkedHTTP(chunks: [chunk(1)], headers: ["Content-Length": "5000"])
         await #expect(throws: APIError.self) { try await api(declared).download(url, to: file, maxBytes: 2500) }
-        #expect(!FileManager.default.fileExists(atPath: file.path))
-        // At the cap exactly is fine.
+        #expect(!exists(file))
         let exact = ChunkedHTTP(chunks: [chunk(1), chunk(2)])
         #expect(try await api(exact).download(url, to: file, maxBytes: 2000).bytes == 2000)
     }
@@ -127,20 +147,33 @@ final class ChunkedHTTP: HTTPTransport {
         let error = await #expect(throws: APIError.self) { try await api(http).download(url, to: file) }
         #expect(error?.status == 404)
         #expect(error?.code.rawValue == "download_failed")
-        #expect(!FileManager.default.fileExists(atPath: file.path))
+        #expect(!exists(file))
+        #expect(!exists(http.temporaryFile!))
     }
 
-    @Test func cancellingLeavesNoFile() async throws {
+    @Test func cancellingLeavesTheDestinationAlone() async throws {
         let http = ChunkedHTTP(chunks: [chunk(1), chunk(2), chunk(3)], gated: true)
         let api = api(http)
         let file = dir.appendingPathComponent("e")
+        try Data("old".utf8).write(to: file)
         let url = url
         let download = Task { try await api.download(url, to: file) }
         http.gate.push(0)
-        try await eventually("one chunk on disk") { self.size(file) == 1000 }
+        try await eventually("one chunk in") { http.temporaryFile.flatMap { self.size($0) } == 1000 }
         download.cancel()
+        http.gate.push(0)
         let result = await download.result
         #expect((try? result.get()) == nil)
-        #expect(!FileManager.default.fileExists(atPath: file.path))
+        #expect(try Data(contentsOf: file) == Data("old".utf8))
+        #expect(!exists(http.temporaryFile!))
+    }
+
+    /// A failure to put the file in place is the store's, not the network's.
+    @Test func aDestinationThatCannotBeWrittenIsAStoreError() async throws {
+        let http = ChunkedHTTP(chunks: [chunk(1)])
+        let file = dir.appendingPathComponent("missing-folder/f")
+        let error = await #expect(throws: APIError.self) { try await api(http).download(url, to: file) }
+        #expect(error?.code == .clientStore)
+        #expect(!exists(http.temporaryFile!))
     }
 }

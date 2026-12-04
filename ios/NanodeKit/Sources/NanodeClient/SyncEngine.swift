@@ -103,14 +103,19 @@ public actor SyncEngine {
     struct HeldChannel {
         let threadID: UUIDString
         let terminalID: String
+        let token: TerminalChannel
         let buffer: TerminalBuffer
     }
     struct PendingOpen {
         let connection: Int
-        let continuation: CheckedContinuation<(TermAttached, TerminalBuffer), any Error>
+        let continuation: CheckedContinuation<(TermAttached, TerminalChannel, TerminalBuffer), any Error>
         let timeout: Task<Void, Never>
     }
+    /// By wire channel (this socket's), and the app's tokens to them.
     var channels: [UInt16: HeldChannel] = [:]
+    var wireChannels: [TerminalChannel: UInt16] = [:]
+    /// Tokens handed out so far (never reused).
+    var terminalTokens: UInt64 = 0
     var pendingOpens: [String: PendingOpen] = [:]
 
     // The current socket.

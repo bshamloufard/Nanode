@@ -250,7 +250,8 @@ struct LiveTests {
         try await eventually("scrollback again", timeout: .seconds(30)) { !againReader.bytes.isEmpty }
         await settle(500)
         liveLog("scrollback: \(before) bytes before the cut, \(againReader.bytes.count) after the reattach")
-        #expect(againReader.bytes.count >= before / 2)
+        // The whole scrollback again (it can only have grown).
+        #expect(againReader.bytes.count >= before)
         await engine.detachTerminal(channel: again.channel)
         try await eventually("detached", timeout: .seconds(10)) { againReader.end != nil }
         #expect(againReader.end == .detached)

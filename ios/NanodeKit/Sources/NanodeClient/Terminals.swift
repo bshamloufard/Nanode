@@ -25,18 +25,29 @@ public enum TerminalEvent: Sendable, Hashable {
     case ended(TerminalEnd)
 }
 
+/// One attach of a terminal, as the app names it: unique for the engine's
+/// lifetime and never reused, across sockets too (the wire's channel numbers
+/// start again at 1 on every socket). Once its attach has ended, input and
+/// detach for it go nowhere.
+public struct TerminalChannel: Hashable, Sendable, CustomStringConvertible {
+    let id: UInt64
+    public var description: String { "terminal-channel-\(id)" }
+}
+
 /// An attached terminal channel (``SyncEngine/openTerminal(threadID:terminalID:cols:rows:)``).
 public struct TerminalHandle: Sendable {
-    /// The channel on this socket (from `term.attached`).
-    public let channel: UInt16
+    /// This attach (pass it to `sendInput`, `resizeTerminal`,
+    /// `detachTerminal`).
+    public let channel: TerminalChannel
     /// The terminal (`agent`, `u1`, …): attach to it again with this.
     public let terminalID: String
     public let cols: Int
     public let rows: Int
     public let threadID: UUIDString
     /// Output from the attach on (the scrollback first), then the end. Read
-    /// it once. Nothing is lost between `term.attached` and the first read:
-    /// it is buffered, up to 4 MiB unread.
+    /// it once, by one reader. Nothing is lost between `term.attached` and
+    /// the first read: it is buffered, up to 4 MiB unread. A reader that stops
+    /// (its task cancelled, or the stream let go) detaches the channel.
     public let output: AsyncStream<TerminalEvent>
 }
 
@@ -100,13 +111,16 @@ final class TerminalBuffer: Sendable {
         }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (c: CheckedContinuation<TerminalEvent?, Never>) in
+                let cancelled = Task.isCancelled
                 let ready = state.withLock { s -> TerminalEvent?? in
                     if !s.events.isEmpty {
                         let e = s.events.removeFirst()
                         if case .output(let d) = e { s.bytes -= d.count }
                         return .some(e)
                     }
-                    if s.ended { return .some(nil) }
+                    // Ended, a reader already cancelled (its cancel handler
+                    // may have run before this), or a second reader: no more.
+                    if s.ended || cancelled || s.waiter != nil { return .some(nil) }
                     s.waiter = c
                     s.waiterID = id
                     return .none
@@ -123,11 +137,38 @@ final class TerminalBuffer: Sendable {
         }
     }
 
-    var stream: AsyncStream<TerminalEvent> {
-        AsyncStream(unfolding: { [self] in await self.next() })
+    /// The reader's stream. `readerGone` is called (once or more) when its
+    /// iteration is cancelled or the stream is let go.
+    func stream(readerGone: @escaping @Sendable () -> Void) -> AsyncStream<TerminalEvent> {
+        let lease = ReaderLease(readerGone)
+        return AsyncStream(
+            unfolding: { [self, lease] in
+                _ = lease
+                return await self.next()
+            }, onCancel: readerGone)
+    }
+
+    /// Drop what is buffered (nobody will read it) and end.
+    func discard() {
+        let waiter = state.withLock { s -> CheckedContinuation<TerminalEvent?, Never>? in
+            s.events.removeAll()
+            s.bytes = 0
+            s.ended = true
+            defer { s.waiter = nil }
+            return s.waiter
+        }
+        waiter?.resume(returning: nil)
     }
 
     var isEnded: Bool { state.withLock { $0.ended } }
+    var bufferedBytes: Int { state.withLock { $0.bytes } }
+}
+
+/// Calls back when the stream that holds it is let go.
+final class ReaderLease: Sendable {
+    let gone: @Sendable () -> Void
+    init(_ gone: @escaping @Sendable () -> Void) { self.gone = gone }
+    deinit { gone() }
 }
 
 extension ErrorCode {
@@ -155,6 +196,7 @@ extension SyncEngine {
         -> TerminalHandle
     {
         try Self.checkSize(cols: cols, rows: rows)
+        try Task.checkCancellation()
         guard readySeen, conn != nil else {
             throw APIError(status: 0, code: .clientNotConnected, message: "Not connected: the terminal cannot open now.")
         }
@@ -163,48 +205,74 @@ extension SyncEngine {
         let open = TermOpen(threadID: threadID, terminalID: terminalID, cols: cols, rows: rows, reqID: reqID)
         let timeout = options.terminalOpenTimeout
         let clock = clock
-        let (attached, buffer) = try await withCheckedThrowingContinuation {
-            (c: CheckedContinuation<(TermAttached, TerminalBuffer), any Error>) in
-            let timer = Task {
-                do { try await clock.sleep(for: timeout) } catch { return }
-                self.terminalOpenFailed(
-                    reqID: reqID,
-                    APIError(status: 0, code: .unavailable, message: "The terminal did not open in time."))
+        let (attached, token, buffer) = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation {
+                (c: CheckedContinuation<(TermAttached, TerminalChannel, TerminalBuffer), any Error>) in
+                guard !Task.isCancelled else {
+                    c.resume(throwing: CancellationError())
+                    return
+                }
+                let timer = Task {
+                    do { try await clock.sleep(for: timeout) } catch { return }
+                    self.terminalOpenFailed(
+                        reqID: reqID,
+                        APIError(status: 0, code: .unavailable, message: "The terminal did not open in time."))
+                }
+                pendingOpens[reqID] = PendingOpen(connection: connection, continuation: c, timeout: timer)
+                sendOp(.termOpen(open))
             }
-            pendingOpens[reqID] = PendingOpen(connection: connection, continuation: c, timeout: timer)
-            sendOp(.termOpen(open))
+        } onCancel: {
+            // Given up: stop waiting now; an attach that still comes is let go.
+            Task { await self.terminalOpenFailed(reqID: reqID, CancellationError()) }
+        }
+        let output = buffer.stream { [weak self] in
+            Task { await self?.readerGone(token) }
         }
         return TerminalHandle(
-            channel: attached.channel, terminalID: attached.terminalID, cols: attached.cols, rows: attached.rows,
-            threadID: attached.threadID, output: buffer.stream)
+            channel: token, terminalID: attached.terminalID, cols: attached.cols, rows: attached.rows,
+            threadID: attached.threadID, output: output)
     }
 
     /// Type into a held channel: frames of at most 64 KiB. Dropped when the
     /// channel is not held (or the socket is gone).
-    public func sendInput(channel: UInt16, _ data: Data) {
-        guard !data.isEmpty, channels[channel] != nil, readySeen, let conn else { return }
-        for frame in TermFrame.inputFrames(channel: channel, data: data) { conn.send(data: frame.encode()) }
+    public func sendInput(channel: TerminalChannel, _ data: Data) {
+        guard !data.isEmpty, let wire = wireChannels[channel], readySeen, let conn else { return }
+        for frame in TermFrame.inputFrames(channel: wire, data: data) { conn.send(data: frame.encode()) }
     }
 
     /// Resize a held channel (`cols` 2 to 500, `rows` 1 to 200, checked
     /// here; throws `invalid_request` otherwise). The last attach to resize
     /// wins.
-    public func resizeTerminal(channel: UInt16, cols: Int, rows: Int) throws {
+    public func resizeTerminal(channel: TerminalChannel, cols: Int, rows: Int) throws {
         try Self.checkSize(cols: cols, rows: rows)
-        guard channels[channel] != nil else { return }
-        sendOp(.termResize(TermResize(channel: channel, cols: cols, rows: rows)))
+        guard let wire = wireChannels[channel] else { return }
+        sendOp(.termResize(TermResize(channel: wire, cols: cols, rows: rows)))
     }
 
     /// Leave a channel. Its stream ends with `.detached` when the server's
     /// `term.closed` comes, or at once when the socket is gone.
-    public func detachTerminal(channel: UInt16) {
-        guard let held = channels[channel] else { return }
+    public func detachTerminal(channel: TerminalChannel) {
+        guard let wire = wireChannels[channel], let held = channels[wire] else { return }
         guard readySeen, conn != nil else {
-            channels[channel] = nil
+            release(wire)
             held.buffer.finish(.detached)
             return
         }
-        sendOp(.termDetach(TermDetach(channel: channel)))
+        sendOp(.termDetach(TermDetach(channel: wire)))
+    }
+
+    /// The reader stopped (cancelled, or let the stream go): detach now and
+    /// free what was buffered for it.
+    func readerGone(_ token: TerminalChannel) {
+        guard let wire = wireChannels[token], let held = channels[wire] else { return }
+        release(wire)
+        held.buffer.discard()
+        sendOp(.termDetach(TermDetach(channel: wire)))
+    }
+
+    /// Forget a wire channel and its token.
+    private func release(_ wire: UInt16) {
+        if let held = channels.removeValue(forKey: wire) { wireChannels[held.token] = nil }
     }
 
     static func checkSize(cols: Int, rows: Int) throws {
@@ -224,14 +292,18 @@ extension SyncEngine {
         }
         pending.timeout.cancel()
         let buffer = TerminalBuffer(limit: options.terminalBufferLimit)
+        terminalTokens += 1
+        let token = TerminalChannel(id: terminalTokens)
         // Held from now: output that follows is buffered until read.
         channels[attached.channel] = HeldChannel(
-            threadID: attached.threadID, terminalID: attached.terminalID, buffer: buffer)
-        pending.continuation.resume(returning: (attached, buffer))
+            threadID: attached.threadID, terminalID: attached.terminalID, token: token, buffer: buffer)
+        wireChannels[token] = attached.channel
+        pending.continuation.resume(returning: (attached, token, buffer))
     }
 
     func onTermClosed(_ closed: TermClosed) {
-        guard let held = channels.removeValue(forKey: closed.channel) else { return }
+        guard let held = channels[closed.channel] else { return }
+        release(closed.channel)
         held.buffer.finish(closed.exitCode.map { .exited(code: $0) } ?? .detached)
     }
 
@@ -241,7 +313,7 @@ extension SyncEngine {
         guard let frame = try? TermFrame.decode(bytes), frame.kind == .output, let held = channels[frame.channel]
         else { return }
         if !held.buffer.push(frame.data) {
-            channels[frame.channel] = nil
+            release(frame.channel)
             sendOp(.termDetach(TermDetach(channel: frame.channel)))
             held.buffer.finish(.connectionLost)
         }
@@ -250,7 +322,7 @@ extension SyncEngine {
     /// Fails a waiting `term.open` (an `error` op with its `req_id`, the
     /// timeout). Returns whether `reqID` was one.
     @discardableResult
-    func terminalOpenFailed(reqID: String, _ error: APIError) -> Bool {
+    func terminalOpenFailed(reqID: String, _ error: any Error) -> Bool {
         guard let pending = pendingOpens.removeValue(forKey: reqID) else { return false }
         pending.timeout.cancel()
         pending.continuation.resume(throwing: error)
@@ -261,6 +333,7 @@ extension SyncEngine {
     func terminalsLost() {
         let held = channels
         channels.removeAll()
+        wireChannels.removeAll()
         for (_, h) in held { h.buffer.finish(.connectionLost) }
         let waiting = pendingOpens
         pendingOpens.removeAll()
@@ -271,4 +344,9 @@ extension SyncEngine {
                     status: 0, code: .clientNetwork, message: "The socket closed before the terminal attached."))
         }
     }
+}
+
+extension SyncEngine {
+    /// Tests: the wire channel an attach has on the current socket.
+    func wireChannel(of channel: TerminalChannel) -> UInt16? { wireChannels[channel] }
 }

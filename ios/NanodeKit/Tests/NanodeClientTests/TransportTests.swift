@@ -10,6 +10,7 @@ import Testing
 /// body `ok`. Every request's URL is recorded.
 final class RedirectingProtocol: URLProtocol, @unchecked Sendable {
     static let seen = Mutex<[String]>([])
+    static let chunked = Data((0..<200_000).map { UInt8($0 % 253) })
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -30,6 +31,16 @@ final class RedirectingProtocol: URLProtocol, @unchecked Sendable {
         }
         let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if url.path == "/stall" {
+            // One chunk, then nothing until cancelled.
+            client?.urlProtocol(self, didLoad: Data("partial".utf8))
+            return
+        }
+        if url.path.hasSuffix("/chunks") {
+            for i in 0..<4 { client?.urlProtocol(self, didLoad: Self.chunked.subdata(in: (i * 50_000)..<((i + 1) * 50_000))) }
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
         client?.urlProtocol(self, didLoad: Data("ok".utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
@@ -68,26 +79,42 @@ final class RedirectingProtocol: URLProtocol, @unchecked Sendable {
         #expect(RedirectingProtocol.seen.withLock { $0 }.contains("http://elsewhere.test/redirect/object"))
     }
 
-    /// The streaming download on the real transport: redirects followed for
-    /// it, refused for anything else.
-    @Test func theStreamingDownloadFollowsOnlyItsOwnRedirect() async throws {
+    /// The real transport's download: a body in several chunks lands whole
+    /// in the file, after its redirect; a non-download request does not
+    /// follow one.
+    @Test func theRealDownloadWritesAMultiChunkBody() async throws {
         RedirectingProtocol.seen.withLock { $0.removeAll() }
         let http = transport()
+        let api = api(http)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("nanode-real-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let (bytes, _) = try await api.download(Secret("http://storage.test/redirect/chunks"), to: file)
+        #expect(bytes == Int64(RedirectingProtocol.chunked.count))
+        #expect(try Data(contentsOf: file) == RedirectingProtocol.chunked)
+        #expect(RedirectingProtocol.seen.withLock { $0 }.contains("http://elsewhere.test/redirect/chunks"))
+        let (_, response) = try await http.send(
+            URLRequest(url: URL(string: "http://nanode.test/redirect/v1/me")!), followRedirects: false)
+        #expect(response.statusCode == 302)
+    }
+
+    /// The real transport's download, cancelled mid-body: no file.
+    @Test func theRealDownloadCancelledLeavesNoFile() async throws {
+        let api = api(transport())
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("nanode-real-\(UUID())")
+        let download = Task { try await api.download(Secret("http://storage.test/stall"), to: file) }
+        try await eventually("started") { RedirectingProtocol.seen.withLock { $0 }.contains("http://storage.test/stall") }
+        await settle(100)
+        download.cancel()
+        let result = await download.result
+        #expect((try? result.get()) == nil)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func api(_ http: any HTTPTransport) -> APIClient {
         let config = ServerConfig(
             nanodeURL: URL(string: "http://nanode.test")!, supabaseURL: URL(string: "http://supabase.test")!,
             publishableKey: "k")
         let auth = AuthSession(config: config, keychain: InMemoryKeychain(), http: http, clock: InstantClock())
-        let api = APIClient(config: config, auth: auth, http: http, clock: InstantClock())
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("nanode-stream-\(UUID())")
-        defer { try? FileManager.default.removeItem(at: file) }
-        let (bytes, _) = try await api.download(Secret("http://storage.test/redirect/object"), to: file)
-        #expect(bytes == 2)
-        #expect(try Data(contentsOf: file) == Data("ok".utf8))
-        #expect(RedirectingProtocol.seen.withLock { $0 }.contains("http://elsewhere.test/redirect/object"))
-
-        let (response, body) = try await http.stream(
-            URLRequest(url: URL(string: "http://nanode.test/redirect/v1/me")!), followRedirects: false)
-        #expect(response.statusCode == 302)
-        for try await _ in body {}
+        return APIClient(config: config, auth: auth, http: http, clock: InstantClock())
     }
 }

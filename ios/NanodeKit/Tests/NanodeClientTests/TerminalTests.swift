@@ -53,7 +53,7 @@ func drain(_ handle: TerminalHandle) async -> [TerminalEvent] {
         let (h, engine, _, tid) = try await live()
         h.server.update { $0.termScrollback = ["scroll", "back|"] }
         let handle = try await engine.openTerminal(threadID: tid, terminalID: nil, cols: 80, rows: 24)
-        #expect(handle.channel == 1)
+        #expect(await engine.wireChannel(of: handle.channel) == 1)
         #expect(handle.terminalID == "u1")
         #expect(handle.threadID == tid)
         #expect((handle.cols, handle.rows) == (80, 24))
@@ -127,10 +127,10 @@ func drain(_ handle: TerminalHandle) async -> [TerminalEvent] {
         let handle = try await engine.openTerminal(threadID: tid, terminalID: "agent", cols: 80, rows: 24)
         let paste = Data((0..<(150 * 1024)).map { UInt8($0 % 251) })
         await engine.sendInput(channel: handle.channel, paste)
-        await engine.sendInput(channel: 77, Data("nobody".utf8))
+        await engine.sendInput(channel: TerminalChannel(id: 9999), Data("nobody".utf8))
         let frames = try h.server.current!.sentData.map { try TermFrame.decode($0) }
         #expect(frames.map(\.data.count) == [65536, 65536, 22528])
-        #expect(frames.allSatisfy { $0.kind == .input && $0.channel == handle.channel })
+        #expect(frames.allSatisfy { $0.kind == .input && $0.channel == 1 })
         #expect(frames.reduce(Data()) { $0 + $1.data } == paste)
         await engine.stop()
     }
@@ -152,7 +152,7 @@ func drain(_ handle: TerminalHandle) async -> [TerminalEvent] {
     @Test func detachEndsTheStreamWhenTheServerCloses() async throws {
         let (h, engine, _, tid) = try await live()
         let handle = try await engine.openTerminal(threadID: tid, terminalID: "agent", cols: 80, rows: 24)
-        h.server.current?.pushOutput(handle.channel, "x")
+        h.server.current?.pushOutput(1, "x")
         await engine.detachTerminal(channel: handle.channel)
         #expect(await drain(handle) == [.output(Data("x".utf8)), .ended(.detached)])
         #expect(h.server.sent("term.detach").count == 1)
@@ -166,8 +166,8 @@ func drain(_ handle: TerminalHandle) async -> [TerminalEvent] {
         let (h, engine, _, tid) = try await live()
         let a = try await engine.openTerminal(threadID: tid, terminalID: nil, cols: 80, rows: 24)
         let b = try await engine.openTerminal(threadID: tid, terminalID: "agent", cols: 80, rows: 24)
-        h.server.current?.push(.termClosed(TermClosed(channel: a.channel, exitCode: 3)))
-        h.server.current?.push(.termClosed(TermClosed(channel: b.channel)))
+        h.server.current?.push(.termClosed(TermClosed(channel: 1, exitCode: 3)))
+        h.server.current?.push(.termClosed(TermClosed(channel: 2)))
         #expect(await drain(a) == [.ended(.exited(code: 3))])
         #expect(await drain(b) == [.ended(.detached)])
         await engine.stop()
@@ -186,7 +186,7 @@ func drain(_ handle: TerminalHandle) async -> [TerminalEvent] {
         #expect(h.server.sent("term.open").count == 2)
         #expect(h.server.transport.connections[1].sentMessages.allSatisfy { !$0.op.hasPrefix("term.") })
         // A channel number from the old socket is not held on the new one.
-        h.server.current?.pushOutput(a.channel, "stale")
+        h.server.current?.pushOutput(1, "stale")
         await engine.sendInput(channel: a.channel, Data("x".utf8))
         #expect(h.server.current?.sentData.isEmpty == true)
         await engine.stop()
@@ -207,13 +207,13 @@ func drain(_ handle: TerminalHandle) async -> [TerminalEvent] {
         let ra = TerminalReader(a)
         let rb = TerminalReader(b)
         let c = try #require(h.server.current)
-        c.pushOutput(a.channel, "A1")
+        c.pushOutput(1, "A1")
         c.pushOutput(99, "nobody")
-        c.pushOutput(b.channel, "B1")
-        c.pushOutput(a.channel, "A2")
-        c.pushBinary(TermFrame(kind: .input, channel: a.channel, data: Data("wrong way".utf8)).encode())
+        c.pushOutput(2, "B1")
+        c.pushOutput(1, "A2")
+        c.pushBinary(TermFrame(kind: .input, channel: 1, data: Data("wrong way".utf8)).encode())
         c.pushBinary(Data([2]))
-        c.pushOutput(b.channel, "B2")
+        c.pushOutput(2, "B2")
         try await eventually("both") { ra.text == "A1A2" && rb.text == "B1B2" }
         await settle(50)
         #expect(ra.text == "A1A2")
@@ -228,7 +228,7 @@ func drain(_ handle: TerminalHandle) async -> [TerminalEvent] {
         await engine.start()
         try await h.waitLive(engine)
         let handle = try await engine.openTerminal(threadID: tid, terminalID: "agent", cols: 80, rows: 24)
-        for _ in 0..<5 { h.server.current?.pushOutput(handle.channel, String(repeating: "x", count: 300)) }
+        for _ in 0..<5 { h.server.current?.pushOutput(1, String(repeating: "x", count: 300)) }
         try await eventually("detached") { h.server.sent("term.detach").count == 1 }
         let events = await drain(handle)
         #expect(events.last == .ended(.connectionLost))
@@ -254,5 +254,108 @@ func drain(_ handle: TerminalHandle) async -> [TerminalEvent] {
         }
         #expect(await engine.snapshot(threadID: tid)?.terminals.isEmpty == true)
         await engine.stop()
+    }
+
+    // MARK: - Review follow-ups
+
+    /// T1: after a reconnect the wire's channel 1 is another terminal; the
+    /// old handle reaches nothing, the new one reaches wire 1.
+    @Test func anOldHandleCannotReachANewTerminal() async throws {
+        let (h, engine, _, tid) = try await live()
+        let old = try await engine.openTerminal(threadID: tid, terminalID: "agent", cols: 80, rows: 24)
+        #expect(await engine.wireChannel(of: old.channel) == 1)
+        h.server.dropSockets()
+        #expect(await drain(old) == [.ended(.connectionLost)])
+        try await h.reconnect(engine)
+        try await h.waitLive(engine)
+        let fresh = try await engine.openTerminal(threadID: tid, terminalID: nil, cols: 80, rows: 24)
+        #expect(await engine.wireChannel(of: fresh.channel) == 1)
+        #expect(fresh.channel != old.channel)
+        await engine.sendInput(channel: old.channel, Data("old".utf8))
+        try await engine.resizeTerminal(channel: old.channel, cols: 90, rows: 30)
+        await engine.detachTerminal(channel: old.channel)
+        let socket = try #require(h.server.current)
+        #expect(socket.sentData.isEmpty)
+        #expect(!socket.sentMessages.contains { $0.op == "term.resize" || $0.op == "term.detach" })
+        await engine.sendInput(channel: fresh.channel, Data("new".utf8))
+        let frames = try socket.sentData.map { try TermFrame.decode($0) }
+        #expect(frames == [TermFrame(kind: .input, channel: 1, data: Data("new".utf8))])
+        await engine.stop()
+    }
+
+    /// T2: an open given up (task cancelled) returns at once; the attach that
+    /// comes after is let go.
+    @Test func aCancelledOpenReturnsAtOnce() async throws {
+        let (h, engine, _, tid) = try await live()
+        h.server.update { $0.termOpenSilent = true }
+        let done = Mutex<(any Error)?>(nil)
+        let opening = Task {
+            do {
+                _ = try await engine.openTerminal(threadID: tid, terminalID: nil, cols: 80, rows: 24)
+            } catch {
+                done.withLock { $0 = error }
+            }
+        }
+        try await eventually("sent") { h.server.sent("term.open").count == 1 }
+        opening.cancel()
+        try await eventually("returned", timeout: .seconds(2)) { done.withLock { $0 } != nil }
+        #expect(done.withLock { $0 } is CancellationError)
+        let open = try #require(h.server.state.withLock { $0.termOpens.first })
+        h.server.current?.push(
+            .termAttached(TermAttached(reqID: open.reqID, threadID: tid, terminalID: "u1", channel: 1, cols: 80, rows: 24)))
+        try await eventually("let go") { h.server.sent("term.detach").count == 1 }
+        await engine.stop()
+    }
+
+    /// T3: a reader whose task is cancelled detaches its channel.
+    @Test func aReaderThatStopsDetaches() async throws {
+        let (h, engine, _, tid) = try await live()
+        let handle = try await engine.openTerminal(threadID: tid, terminalID: "agent", cols: 80, rows: 24)
+        let reader = Task { for await _ in handle.output {} }
+        h.server.current?.pushOutput(1, "x")
+        await settle(50)
+        reader.cancel()
+        try await eventually("detached") { h.server.sent("term.detach").count == 1 }
+        await engine.sendInput(channel: handle.channel, Data("y".utf8))
+        #expect(h.server.current?.sentData.isEmpty == true)
+        #expect(await engine.wireChannel(of: handle.channel) == nil)
+        await engine.stop()
+    }
+
+    /// T3: a handle let go without reading detaches its channel.
+    @Test func aDroppedHandleDetaches() async throws {
+        let (h, engine, _, tid) = try await live()
+        var channel: TerminalChannel?
+        do {
+            let handle = try await engine.openTerminal(threadID: tid, terminalID: "agent", cols: 80, rows: 24)
+            channel = handle.channel
+        }
+        try await eventually("detached") { h.server.sent("term.detach").count == 1 }
+        #expect(await engine.wireChannel(of: channel!) == nil)
+        await engine.stop()
+    }
+
+    /// T4: a read from a task already cancelled ends at once.
+    @Test func aReadFromACancelledTaskEnds() async throws {
+        let buffer = TerminalBuffer(limit: 100)
+        let done = Mutex(false)
+        let task = Task { () -> TerminalEvent? in
+            withUnsafeCurrentTask { $0?.cancel() }
+            let e = await buffer.next()
+            done.withLock { $0 = true }
+            return e
+        }
+        try await eventually("returned", timeout: .seconds(2)) { done.withLock { $0 } }
+        #expect(await task.value == nil)
+    }
+
+    /// T4: a second reader gets an end at once; the first keeps its place.
+    @Test func aSecondReaderEndsAtOnce() async throws {
+        let buffer = TerminalBuffer(limit: 100)
+        let first = Task { await buffer.next() }
+        await settle(50)
+        #expect(await buffer.next() == nil)
+        _ = buffer.push(Data("x".utf8))
+        #expect(await first.value == .output(Data("x".utf8)))
     }
 }

@@ -297,13 +297,14 @@ public final class APIClient: Sendable {
         return (data, response.value(forHTTPHeaderField: "Content-Type"))
     }
 
-    /// The bytes behind a signed URL, written to `destination` as they
-    /// arrive (never whole in memory), and their `Content-Type`. As
-    /// ``download(_:)``: no `Authorization` header, redirects followed, the
-    /// URL in no error. The file is created "complete until first user
-    /// authentication" on iOS (replacing one already there). On any failure
-    /// or cancellation, or when the body would pass `maxBytes`
-    /// (`payload_too_large`), the partial file is removed.
+    /// The bytes behind a signed URL, written to `destination`, and their
+    /// `Content-Type`. As ``download(_:)``: no `Authorization` header,
+    /// redirects followed, the URL in no error. The body goes to a temporary
+    /// file first (never whole in memory); only when it came whole and is
+    /// within `maxBytes` (else `payload_too_large`) does it replace
+    /// `destination`, in one step, protected "complete until first user
+    /// authentication" on iOS. A failure or a cancellation leaves
+    /// `destination` as it was, and no partial file there.
     public func download(_ url: Secret, to destination: URL, maxBytes: Int64? = nil) async throws
         -> (bytes: Int64, mime: String?)
     {
@@ -312,53 +313,48 @@ public final class APIClient: Sendable {
         }
         var request = URLRequest(url: target)
         request.timeoutInterval = 120
+        let fm = FileManager.default
+        let temporary: URL
         let response: HTTPURLResponse
-        let body: AsyncThrowingStream<Data, any Error>
         do {
-            (response, body) = try await http.stream(request, followRedirects: true)
+            (temporary, response) = try await http.download(request, followRedirects: true)
         } catch {
             throw APIError.network(error)
         }
+        defer { try? fm.removeItem(at: temporary) }
         guard (200..<300).contains(response.statusCode) else {
             throw APIError(
                 status: response.statusCode, code: "download_failed", message: "The storage refused the URL.")
         }
-        let tooLarge = APIError(
-            status: 0, code: .payloadTooLarge, message: "The download is larger than \(maxBytes ?? 0) bytes.")
-        if let maxBytes, response.expectedContentLength > maxBytes { throw tooLarge }
-
-        let fm = FileManager.default
-        var attributes: [FileAttributeKey: Any] = [:]
-        #if os(iOS)
-            attributes[.protectionKey] = FileProtectionType.completeUntilFirstUserAuthentication
-        #endif
-        try? fm.removeItem(at: destination)
-        guard fm.createFile(atPath: destination.path, contents: nil, attributes: attributes),
-            let file = try? FileHandle(forWritingTo: destination)
-        else {
-            throw APIError(status: 0, code: .clientStore, message: "Cannot create the download's file.")
+        let size = ((try? fm.attributesOfItem(atPath: temporary.path))?[.size] as? NSNumber)?.int64Value ?? 0
+        if let maxBytes, response.expectedContentLength > maxBytes || size > maxBytes {
+            throw APIError(
+                status: 0, code: .payloadTooLarge, message: "The download is larger than \(maxBytes) bytes.")
         }
-        var written: Int64 = 0
         do {
-            for try await chunk in body {
-                try Task.checkCancellation()
-                written += Int64(chunk.count)
-                if let maxBytes, written > maxBytes { throw tooLarge }
-                try file.write(contentsOf: chunk)
-            }
-            // A cancelled reader's stream just ends: that is not a whole file.
             try Task.checkCancellation()
-            try file.close()
         } catch {
-            try? file.close()
-            try? fm.removeItem(at: destination)
-            switch error {
-            case let e as APIError: throw e
-            case is CocoaError: throw APIError(status: 0, code: .clientStore, message: "Cannot write the download.")
-            default: throw APIError.network(error)
-            }
+            throw APIError.network(error)
         }
-        return (written, response.value(forHTTPHeaderField: "Content-Type"))
+        // Beside the destination (same volume), protected, then into place.
+        let staged = destination.deletingLastPathComponent()
+            .appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).partial")
+        do {
+            try fm.moveItem(at: temporary, to: staged)
+            #if os(iOS)
+                try fm.setAttributes(
+                    [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: staged.path)
+            #endif
+            if fm.fileExists(atPath: destination.path) {
+                _ = try fm.replaceItemAt(destination, withItemAt: staged)
+            } else {
+                try fm.moveItem(at: staged, to: destination)
+            }
+        } catch {
+            try? fm.removeItem(at: staged)
+            throw APIError(status: 0, code: .clientStore, message: "Cannot put the download in place.")
+        }
+        return (size, response.value(forHTTPHeaderField: "Content-Type"))
     }
 
     // MARK: - The call
