@@ -1,8 +1,10 @@
 # Needed from the owner
 
 Everything the build needs from you, why, and what it blocks, in one list.
-The backend is built and its tests pass, **against fakes only**: no real
-Daytona, Anthropic, Supabase, GitHub or Apple service has been called.
+The backend is built, and since 2026-12-04 it runs on real Supabase,
+Railway, Daytona and Anthropic accounts (see "Where things stand"). No
+GitHub App or Apple service has been called, and most of the tests still
+pass **against fakes only**.
 Give secrets as environment variables (Railway's variables, or a local
 `.env` that is never committed), never in the repository or in a chat.
 `nanode-control --check-config` tells you which are missing or malformed
@@ -13,75 +15,70 @@ deploying their own Nanode can read "you" as themselves; items 5 and 23
 (this repository's pull requests) and the offers to do things through
 the owner's connected accounts are not theirs.
 
-## Where things stand (2026-12-04)
+## Where things stand (2026-12-04, after the first real run)
 
-The code is on `main`. **Nothing has yet run end to end on real
-services.** What is real so far:
+**The backend runs on your real accounts.** The service is up on Railway
+(`https://nanode-control-production.up.railway.app`), and real threads
+have run end to end through it on Daytona container sandboxes with the
+command-line client: a plain answer, a turn using tools, a turn using the
+browser, an idle thread stopped and woken again. The record, with what it
+found and what has still never run for real, is
+[docs/reports/real-services-2026-12-04.md](docs/reports/real-services-2026-12-04.md).
+Each of those was done once, by hand. Everything not named there (the
+GitHub App's features, recordings, the live view, terminals, restoring a
+cold thread, push notifications) has still passed against fakes only.
 
-- **Supabase** (project `cdvgqkoxdboovkbrxixq`): new sign-ups and anonymous
-  sign-ins are off, the database password and the service's secret key are
-  set, the private bucket `nanode` exists, the site URL is the Railway
-  address.
-- **Railway** (project `nanode`, service `nanode-control`,
-  `https://nanode-control-production.up.railway.app`): its source is this
-  repository's `main`, but **a push does not deploy by itself yet**:
-  Railway says "no one in the project has access to" the repository, so
-  it reads it as any public repository and gets no notice of a push
-  (needed item 3 below). Until then a deploy is started by API. Railway
-  builds the image. The service then stops
-  at start and names what it lacks: who may sign in, the model key, the
-  Daytona key and snapshot, the two storage keys. It reports the database,
-  sign-in and secrets settings as ok. That is a refusal to start, not a
-  running service, and no request has been served.
-- **The sandbox image** is in the registry:
-  `ghcr.io/bshamloufard/nanode-sandbox:<git sha>`, pushed by the workflow
-  on `main`. The package is private.
-- **Daytona**: the key works. The account has no Linux VM sandboxes (no
-  quota for that class, and the VM snapshots are offered in no region),
-  and **you decided on 2026-12-04 to use container sandboxes instead**
-  (decision 0021). Nanode now takes either, by `DAYTONA_SANDBOX_CLASS`.
-  On a real container sandbox the daemon's kind of firewall rules load
-  and take effect and the Railway address answers. The image package is
-  public now and Daytona pulled it: the container snapshot
-  `nanode-ctr-ce322032d63c` exists, and in a sandbox made from it the
-  browser, a screenshot and a screen recording worked when started by
-  hand. The daemon itself has not run there yet; that needs the service
-  running on Railway. Four things a container changes: Chrome's own
-  sandbox does not start in it, so the browser runs without that layer
-  (the daemon does this by itself and says so in its log); it shares the host's kernel (weaker
-  isolation than a VM); it cannot be paused with its memory, so an idle
-  thread's processes and terminals end and the daemon starts again on
-  resume (files are kept); and on this account's tier a sandbox reaches
-  only a list of common hosts (GitHub, npm, PyPI and the like), not the
-  open web, so the agent's browser cannot open arbitrary sites.
-- **GitHub's CI is not reliably green on `main`.** Ten tests have failed
-  there at one time or another, a different one each run, because they
-  assume a faster machine than GitHub's two-core runner. Four are fixed;
-  the rest, and the pattern behind them, are being worked on (item 23).
-  The last two runs on `main` were red for this reason.
+Things to know:
+
+- **Your sign-in exists**, for the one address you allowed, with a random
+  password you do not have (needed item 1 below). New sign-ups are off.
+- **Containers, not VMs** (your decision of 2026-12-04, decision 0021):
+  weaker isolation than a VM, no pause with memory (an idle thread's
+  processes and terminals end; its files are kept), and Chrome runs
+  without its own sandbox.
+- **Your Daytona tier is small for this.** Two machines run at once and
+  three exist at once, running or stopped, because a stopped machine
+  keeps its disk. After three threads a fourth waits until you delete one
+  or one goes cold (three days by default; `nanode settings` can lower
+  that to an hour). And a sandbox reaches only some hosts (GitHub, npm,
+  PyPI and the like), so the agent's browser shows many pages unstyled or
+  not at all.
+- **A push to `main` deploys on Railway**, now that Railway has access to
+  the repository.
+- **GitHub's CI**: the suite used to fail there, a different test each
+  run. The whole suite was run under a CPU limit until it was clean three
+  times in a row, and what fell out was fixed
+  ([pull request 14](https://github.com/bshamloufard/Nanode/pull/14)):
+  four faults in the product and a dozen tests that waited a fixed time.
+  Its check passed on GitHub (1,102 tests). One clean run is not proof;
+  two tests named in that pull request failed once each under a harsher
+  limit and were not explained. GitHub's runner turned out to have four
+  cores, not two.
 
 What is needed from you now, in order:
 
-1. **Daytona** (item 1): a key with no expiry for the service; the
-   present one ends 2026-12-11. (Containers are decided; nothing else is
-   needed from Daytona. A higher tier would open the web to the agent's
-   browser and raise the limit of two machines at once; that is a paid
-   step and yours to choose later.)
-2. ~~Let Daytona pull the sandbox image~~ Done 2026-12-04: the package
-   is public and the snapshot is made.
-3. **Railway's access to the repository**, so that a push to `main`
-   deploys: in Railway, Account Settings, connect your GitHub account;
-   and at github.com/settings/installations give the Railway app access
-   to `bshamloufard/Nanode`. Then, in the service's Settings, Source,
-   disconnect and connect the repository again (or tell me and I will).
-4. **Who may sign in** (item 16): the email addresses.
-5. **Three values pasted into Railway's variables** (project `nanode`,
-   service `nanode-control`, Variables): `ANTHROPIC_API_KEY` (item 4),
-   `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` (item 7; Supabase,
-   Storage, S3 Configuration, New access key).
-6. **The GitHub App** (item 12), one click from the manifest
-   (`docs/github-app-manifest.json`; the README says how).
-7. Later: the Supabase plan (item 7), and the items of the iOS track.
+1. **Set your own password**, when you want to sign in yourself. In
+   Supabase, SQL Editor, run this with your address and a password of
+   your own in place of the words in capitals:
+   `update auth.users set encrypted_password =
+   extensions.crypt('YOUR PASSWORD', extensions.gen_salt('bf'))
+   where email = 'YOUR ADDRESS';`
+   Then `nanode login --email <your address>` asks for it.
+2. **A Daytona key with no expiry** (item 1), if the one you pasted into
+   Railway has an end date: the service stops making machines the day it
+   ends.
+3. **Decide about Daytona's limits**: stay on this tier and live with
+   three threads at a time; or raise the tier (a paid step, yours to
+   take), which would also open the web to the agent's browser; or tell
+   me to make the service free the longest-idle machine by itself when it
+   needs room (the thread stays, restored from its capsule when next
+   used).
+4. **The GitHub App** (item 12), one click from the manifest
+   (`docs/github-app-manifest.json`; the README says how). Without it the
+   agent cannot clone private repositories, push or open pull requests.
+5. Later: the Supabase plan (item 7; on the free plan a file over 50 MB
+   is refused), `CRON_SHARED_SECRET` (item 10), and the items of the iOS
+   track.
 
 ## In what order (as first written)
 
@@ -126,5 +123,5 @@ What is needed from you now, in order:
 | 20 | **On GitHub, for every repository you link**: protect the default branch, and set the workflow token's default permissions to read-only (Settings, Actions, General). | Nanode holds only a push to the default branch for your approval. A branch the agent pushes runs that repository's CI like anyone's branch, with whatever secrets its workflows use, and Nanode cannot see or stop that (finding M2). These two settings are GitHub's own guard. | Nothing in the build. It is what makes linking a repository with deploy secrets safe. |
 | 21 | **One check on the real Railway deployment** (I run it once item 8 exists): that `NANODE_TRUSTED_PROXY_HOPS` has the right value there. The README says 2, from Railway's documentation; it was never observed. | The request limit for callers without a token counts per network address, which the control plane reads from the `X-Forwarded-For` header, counted from the right. Too low and everyone shares one limit; too high and a caller can forge their address. Signed-in users are limited per user and are not affected. | Trusting the per-address limit |
 | 22 | **A decision on one line of the plan**: "deploying or spending money needs approval". As built it is a rule the agent is told to follow and asks you about, not one Nanode can enforce: an agent with a deploy token in its secrets and a shell can deploy without asking (finding M3). Only a push to a default branch is enforced by the control plane. Options: **(a)** accept it as stated (it is now written down in decision [0020](docs/decisions/0020-who-may-use-it-and-what-is-enforced.md), the events contract and the README); **(b)** have me design real enforcement: secrets that are released per approval, or an outbound allowlist per thread. That is new work of about a phase. | The plan's security list reads as if this were enforced. I did not want to change the plan's wording or build something that large unasked. | Nothing. (a) stands until you say otherwise. |
-| 23 | **Done 2026-12-04:** all seven are merged and `main` holds everything. Pull request 5 was merged with its build check red: one daemon test (`the_input_mark_survives_sigkill_of_the_daemon`) failed once on GitHub's runner on that branch, having passed there the day before and on the later branches; it was looked into by someone who did not write it, and it was a fault in that branch's test, not in the daemon: the test killed the daemon the moment `turn.started` arrived and expected the input's mark to be on disk already, which the contract does not promise (events.md, guarantee 12: an input the daemon had not yet recorded is delivered again). It was reproduced on demand (10 of 40 runs on one loaded core; 10 of 10 with a delay put in). Phase 5 had already corrected the test, so `main` was never affected. Still untested on `main`: the window itself, a daemon dying between `turn.started` and the mark. Four more tests failed on GitHub's runner in the same way (a fixed wait that a slow machine overruns) and were fixed as they appeared; others may remain. Original item: **The pull requests, merged in order** once item 5 is decided: [2](https://github.com/bshamloufard/Nanode/pull/2), [3](https://github.com/bshamloufard/Nanode/pull/3), [4](https://github.com/bshamloufard/Nanode/pull/4), [5](https://github.com/bshamloufard/Nanode/pull/5), [6](https://github.com/bshamloufard/Nanode/pull/6), [7](https://github.com/bshamloufard/Nanode/pull/7) and [8](https://github.com/bshamloufard/Nanode/pull/8). Each is based on the one before, so merging them in order needs no rebase. I will merge them myself as soon as the check is green or you choose (c) of item 5. | You asked for one pull request per phase, merged by me when the phase's test passes. Every phase's test passes (against fakes); the one red check is the false alarm of item 5. | `main` holding the work. All of it is on the branch `phase-7-finish` meanwhile. |
+| 23 | **Done 2026-12-04:** all seven are merged and `main` holds everything. Pull request 5 was merged with its build check red: one daemon test (`the_input_mark_survives_sigkill_of_the_daemon`) failed once on GitHub's runner on that branch, having passed there the day before and on the later branches; it was looked into by someone who did not write it, and it was a fault in that branch's test, not in the daemon: the test killed the daemon the moment `turn.started` arrived and expected the input's mark to be on disk already, which the contract does not promise (events.md, guarantee 12: an input the daemon had not yet recorded is delivered again). It was reproduced on demand (10 of 40 runs on one loaded core; 10 of 10 with a delay put in). Phase 5 had already corrected the test, so `main` was never affected. Still untested on `main`: the window itself, a daemon dying between `turn.started` and the mark. More tests failed on GitHub's runner in the same way (a fixed wait that a slow machine overruns); they were hunted down together in [pull request 14](https://github.com/bshamloufard/Nanode/pull/14). Original item: **The pull requests, merged in order** once item 5 is decided: [2](https://github.com/bshamloufard/Nanode/pull/2), [3](https://github.com/bshamloufard/Nanode/pull/3), [4](https://github.com/bshamloufard/Nanode/pull/4), [5](https://github.com/bshamloufard/Nanode/pull/5), [6](https://github.com/bshamloufard/Nanode/pull/6), [7](https://github.com/bshamloufard/Nanode/pull/7) and [8](https://github.com/bshamloufard/Nanode/pull/8). Each is based on the one before, so merging them in order needs no rebase. I will merge them myself as soon as the check is green or you choose (c) of item 5. | You asked for one pull request per phase, merged by me when the phase's test passes. Every phase's test passes (against fakes); the one red check is the false alarm of item 5. | `main` holding the work. All of it is on the branch `phase-7-finish` meanwhile. |
 | 24 | **For the iOS track: a Mac with Xcode and an iPhone**, which this cloud session does not have. | Phase 2 (the app) and the app's screens of phases 5 and 6 were out of scope here. [docs/ios-handoff.md](docs/ios-handoff.md) is written for whoever builds them: the contracts, the socket algorithm, each screen's data, the exit tests the app owns, and what the backend relies on the app to get right. | The app |
