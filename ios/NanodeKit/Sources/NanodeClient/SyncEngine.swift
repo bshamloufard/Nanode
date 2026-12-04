@@ -30,6 +30,13 @@ public struct EngineOptions: Sendable {
     /// While a subscription replays, events are emitted in batches of up to
     /// this many (and at `caught_up`).
     public var replayBatch = 200
+    /// How long ``SyncEngine/openTerminal(threadID:terminalID:cols:rows:)``
+    /// waits for `term.attached`: a little past the server's own 90 s, so
+    /// its `unavailable` comes first.
+    public var terminalOpenTimeout: Duration = .seconds(95)
+    /// Unread output a terminal channel may hold before it is detached and
+    /// its stream ends with `.connectionLost`.
+    public var terminalBufferLimit = 4 << 20
 
     public init() {}
 }
@@ -57,7 +64,6 @@ public actor SyncEngine {
     let options: EngineOptions
 
     private let hub = Broadcaster<EngineUpdate>()
-    private let terminalHub = Broadcaster<Data>()
 
     // Threads and open logs.
     private var threads: [UUIDString: NanodeThread] = [:]
@@ -93,11 +99,25 @@ public actor SyncEngine {
     private var loopGeneration = 0
     private var authListener: Task<Void, Never>?
 
+    // Terminal channels of the current socket, and `term.open`s out.
+    struct HeldChannel {
+        let threadID: UUIDString
+        let terminalID: String
+        let buffer: TerminalBuffer
+    }
+    struct PendingOpen {
+        let connection: Int
+        let continuation: CheckedContinuation<(TermAttached, TerminalBuffer), any Error>
+        let timeout: Task<Void, Never>
+    }
+    var channels: [UInt16: HeldChannel] = [:]
+    var pendingOpens: [String: PendingOpen] = [:]
+
     // The current socket.
-    private var conn: (any SocketConnection)?
-    private var connID = 0
+    var conn: (any SocketConnection)?
+    var connID = 0
     /// `ready` received on the current socket: ops may be sent.
-    private var readySeen = false
+    var readySeen = false
     /// The opening steps are done: subscribe and send the outbox.
     private var live = false
     private var lastHeard: Duration = .zero
@@ -149,9 +169,6 @@ public actor SyncEngine {
 
     /// A new subscriber to everything the engine reports from now on.
     public nonisolated var updates: AsyncStream<EngineUpdate> { hub.stream() }
-
-    /// Binary frames (terminal output), undecoded, for phase D.
-    public nonisolated var terminalFrames: AsyncStream<Data> { terminalHub.stream() }
 
     /// The socket's state now.
     public var connectionState: ConnectionState { state }
@@ -479,7 +496,7 @@ public actor SyncEngine {
             lastHeard = clock.uptime()
             switch frame {
             case .binary(let data):
-                terminalHub.yield(data)
+                onTerminalFrame(data)
             case .text(let text):
                 guard let message = try? ServerMessage(jsonString: text) else {
                     droppedFrames += 1
@@ -506,6 +523,7 @@ public actor SyncEngine {
     }
 
     private func teardownConnection() {
+        terminalsLost()
         conn = nil
         readySeen = false
         live = false
@@ -605,7 +623,7 @@ public actor SyncEngine {
         pumpOutbox()
     }
 
-    private func sendOp(_ message: ClientMessage) {
+    func sendOp(_ message: ClientMessage) {
         guard readySeen, let conn, let text = try? message.jsonString() else { return }
         conn.send(text: text)
     }
@@ -662,7 +680,11 @@ public actor SyncEngine {
             onAck(ack)
         case .error(let error):
             onServerError(error)
-        case .authOK, .pong, .termAttached, .termClosed, .unknown:
+        case .termAttached(let attached):
+            onTermAttached(attached)
+        case .termClosed(let closed):
+            onTermClosed(closed)
+        case .authOK, .pong, .unknown:
             break
         }
     }
@@ -878,6 +900,7 @@ public actor SyncEngine {
             emit(.failure(context: "socket", apiError))
             return
         }
+        if terminalOpenFailed(reqID: ref, apiError) { return }
         if let row = outbox.first(where: { $0.clientMsgID == ref }) {
             inflight[ref] = nil
             ackTimers.removeValue(forKey: ref)?.cancel()

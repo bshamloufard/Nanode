@@ -52,6 +52,15 @@ final class FakeServer: Sendable {
         var takeAll = false
         var closeAfterReady: [Int] = []
         var subscribeErrorOnce: [UUIDString: String] = [:]
+        /// `term.open`: answer this error code instead.
+        var termOpenError: String?
+        /// `term.open`: answer nothing.
+        var termOpenSilent = false
+        /// Output sent right after each `term.attached` (the scrollback).
+        var termScrollback: [String] = []
+        var termChannels: [Int: UInt16] = [:]
+        var termUserCount = 0
+        var termOpens: [TermOpen] = []
         var keychainCheck: (@Sendable (String) -> Bool)?
         var tokenUseViolations = 0
     }
@@ -270,6 +279,36 @@ final class FakeServer: Sendable {
             } else {
                 c.serverClose(CloseCode.unauthorized)
             }
+        case .termOpen(let o):
+            log("ws> term.open \(o.terminalID ?? "new")")
+            let (error, silent, scrollback, channel, terminal) = state.withLock {
+                s -> (String?, Bool, [String], UInt16, String) in
+                s.termOpens.append(o)
+                let ch = s.termChannels[c.id, default: 0] + 1
+                s.termChannels[c.id] = ch
+                var terminal = o.terminalID ?? ""
+                if o.terminalID == nil {
+                    s.termUserCount += 1
+                    terminal = "u\(s.termUserCount)"
+                }
+                return (s.termOpenError, s.termOpenSilent, s.termScrollback, ch, terminal)
+            }
+            if let error {
+                c.push(.error(ServerError(code: ErrorCode(rawValue: error), message: "no", ref: o.reqID)))
+                return
+            }
+            if silent { return }
+            c.push(
+                .termAttached(
+                    TermAttached(
+                        reqID: o.reqID, threadID: o.threadID, terminalID: terminal, channel: channel, cols: o.cols,
+                        rows: o.rows)))
+            for text in scrollback { c.pushOutput(channel, text) }
+        case .termDetach(let d):
+            log("ws> term.detach \(d.channel)")
+            c.push(.termClosed(TermClosed(channel: d.channel)))
+        case .termResize(let r):
+            log("ws> term.resize \(r.channel) \(r.cols)x\(r.rows)")
         default:
             log("ws> \(message.op)")
         }

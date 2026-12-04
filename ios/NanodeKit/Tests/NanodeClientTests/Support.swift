@@ -225,7 +225,22 @@ final class FakeConnection: SocketConnection {
         onSend(self, text)
     }
 
-    func send(data: Data) {}
+    func send(data: Data) {
+        guard !inbox.isFinished else { return }
+        sentDataLog.withLock { $0.append(data) }
+    }
+
+    private let sentDataLog = Mutex<[Data]>([])
+    /// Binary frames sent, in order.
+    var sentData: [Data] { sentDataLog.withLock { $0 } }
+
+    /// A binary frame from the server.
+    func pushBinary(_ data: Data) { inbox.push(.binary(data)) }
+
+    /// Terminal output on `channel`.
+    func pushOutput(_ channel: UInt16, _ text: String) {
+        pushBinary(TermFrame(kind: .output, channel: channel, data: Data(text.utf8)).encode())
+    }
 
     func close(code: Int) {
         clientClose.withLock { $0 = $0 ?? code }

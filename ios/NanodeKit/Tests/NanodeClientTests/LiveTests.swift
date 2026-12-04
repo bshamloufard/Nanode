@@ -169,4 +169,92 @@ struct LiveTests {
         liveLog("dropped frames: \(await engine.droppedFrames); failures: \(updates.all.filter { if case .failure = $0 { true } else { false } })")
         await engine.stop()
     }
+
+    static let awake = """
+        Stay awake for a while.
+
+        [[nanode-fake-script
+        1:
+          bash: sleep 120
+        2:
+          say: Done.
+        ]]
+        """
+
+    @Test(.timeLimit(.minutes(5)))
+    func terminalsOnALiveThread() async throws {
+        let env = liveEnvironment
+        let config = ServerConfig(
+            nanodeURL: URL(string: env["NANODE_URL"]!)!, supabaseURL: URL(string: env["SUPABASE_URL"]!)!,
+            publishableKey: env["SUPABASE_PUBLISHABLE_KEY"]!)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("nanode-live-term-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let socket = RecordingSocket()
+        let session = try NanodeSession.make(config: config, keychain: InMemoryKeychain(), socket: socket, storeRoot: root)
+        let start = ContinuousClock.now
+        func at() -> String { String(format: "%.2fs", (ContinuousClock.now - start).seconds) }
+        func took(_ since: ContinuousClock.Instant) -> String { String(format: "%.2fs", (ContinuousClock.now - since).seconds) }
+        let signedIn = try await session.signIn(
+            email: env["DEV_EMAIL"] ?? "dev@example.test", password: env["DEV_PASSWORD"] ?? "pw-dev")
+        let engine = signedIn.engine
+        await engine.start()
+        try await eventually("connected", timeout: .seconds(20)) { await engine.connectionState == .connected }
+        let tid = await engine.createThread(
+            repo: RepoRef(owner: "acme", name: "web"), title: "iOS terminal live test", message: Self.awake)
+        await engine.open(tid)
+        try await eventually("created", timeout: .seconds(30)) {
+            await engine.currentThreads().first { $0.id == tid }?.state != .pendingCreate
+        }
+        let state0 = await engine.currentThreads().first { $0.id == tid }?.state.rawValue ?? "?"
+        liveLog("\(at()) thread \(tid) created (\(state0))")
+
+        // The agent's terminal, opened while the thread is still waking.
+        var t = ContinuousClock.now
+        let agent = try await engine.openTerminal(threadID: tid, terminalID: "agent", cols: 80, rows: 24)
+        liveLog("\(at()) term.open agent on a \(state0) thread answered in \(took(t)): channel \(agent.channel)")
+        let agentReader = TerminalReader(agent)
+        try await eventually("active", timeout: .seconds(60)) {
+            await engine.currentThreads().first { $0.id == tid }?.state == .active
+        }
+        try await eventually("agent output", timeout: .seconds(30)) { !agentReader.bytes.isEmpty }
+        liveLog("\(at()) agent terminal output so far: \(agentReader.bytes.count) bytes")
+
+        // A terminal of the user's own, on the active thread.
+        t = ContinuousClock.now
+        let user = try await engine.openTerminal(threadID: tid, terminalID: nil, cols: 80, rows: 24)
+        liveLog("\(at()) term.open (new) on the active thread answered in \(took(t)): \(user.terminalID), channel \(user.channel)")
+        let userReader = TerminalReader(user)
+        await engine.sendInput(channel: user.channel, Data("echo nanode-term-$((6*7))\n".utf8))
+        t = ContinuousClock.now
+        try await eventually("echo", timeout: .seconds(30)) { userReader.text.contains("nanode-term-42") }
+        liveLog("\(at()) echo answered in \(took(t))")
+        try await engine.resizeTerminal(channel: user.channel, cols: 100, rows: 30)
+        await engine.sendInput(channel: user.channel, Data("exit\n".utf8))
+        try await eventually("exited", timeout: .seconds(30)) { userReader.end != nil }
+        #expect(userReader.end == .exited(code: 0))
+        liveLog("\(at()) user terminal ended: \(String(describing: userReader.end))")
+
+        // Cut the socket: the agent's channel is lost; attach again by id.
+        let before = agentReader.bytes.count
+        socket.dropNewest()
+        try await eventually("lost", timeout: .seconds(10)) { agentReader.end != nil }
+        #expect(agentReader.end == .connectionLost)
+        try await eventually("reconnected", timeout: .seconds(30)) {
+            let state = await engine.connectionState
+            return socket.connections.count >= 2 && state == .connected
+        }
+        t = ContinuousClock.now
+        let again = try await engine.openTerminal(threadID: tid, terminalID: agent.terminalID, cols: 80, rows: 24)
+        liveLog("\(at()) reattached agent in \(took(t)): channel \(again.channel) on socket 2")
+        let againReader = TerminalReader(again)
+        try await eventually("scrollback again", timeout: .seconds(30)) { !againReader.bytes.isEmpty }
+        await settle(500)
+        liveLog("scrollback: \(before) bytes before the cut, \(againReader.bytes.count) after the reattach")
+        #expect(againReader.bytes.count >= before / 2)
+        await engine.detachTerminal(channel: again.channel)
+        try await eventually("detached", timeout: .seconds(10)) { againReader.end != nil }
+        #expect(againReader.end == .detached)
+        liveLog("\(at()) detached: \(String(describing: againReader.end))")
+        await engine.stop()
+    }
 }
