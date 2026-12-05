@@ -55,30 +55,29 @@ Things to know:
   limit and were not explained. GitHub's runner turned out to have four
   cores, not two.
 
-**The iOS app exists** (2026-12-04, `ios/`; not merged, on local
-branches `ios-phase-a-b`, `ios-phase-c` and `ios-phase-d`). It signs in,
+**The iOS app exists** (2026-12-04, `ios/`, on `main`). It signs in,
 lists and starts threads, follows a thread through network cuts with no
 gaps, shows the machine's screen and lets you take control, opens
 videos, has a terminal, settings, GitHub linking and secrets, and
 handles push. **All of it has passed against the fakes on a Mac only**
 (`docs/reports/ios-phase-a-b.md`, `ios-phase-c.md`, `ios-phase-d.md`).
 Phases A to D of the iOS plan are done and reviewed by a second agent;
-**the last phase is yours to start**: it is fixes from your own use of
-the app, and nothing has been pushed or opened as a pull request yet.
+**the last phase is yours**: it is fixes from your own use of the app.
+On 2026-12-05 the app was signed with your Apple team and installed on
+your iPhone, with `ios/Config/Local.xcconfig` (untracked) pointing at
+the real service; no agent has seen it past the sign-in screen there,
+so what works on the real service is known only to you.
 What the app needs from you, none of which the build waited for:
 
-- **To try it on the real service:** copy
-  `ios/Config/Local.xcconfig.example` to `Local.xcconfig`, put in the
-  control plane's address above, the Supabase address and its
-  publishable key, build, and sign in with your own password (needed
-  item 1). An agent must not type your password, so this first real run
-  is yours.
+- **To sign in:** the one account is the address in Supabase's user
+  list, with the password you set (needed item 1). An agent must not
+  type your password. To rebuild, see "On a phone" in the README.
 - **The name.** The design calls the app Tern; the app is built as
   Nanode with the bundle id `dev.nanode.app`. Say which it is. The
   bundle id has to be listed in `APNS_TOPICS` (item 9).
-- **Your Apple developer team** (`DEVELOPMENT_TEAM` in
-  `Local.xcconfig`), to run it on your phone, and the push key (item 9)
-  for real pushes.
+- **The push key** (item 9), for real pushes. Your Apple developer
+  team is set in `Local.xcconfig`, and the phone build carries the push
+  entitlement.
 - **`NANODE_APP_LINK_URL=nanode://github-link`** on the service, with
   the GitHub App (item 12): it is the address the linking page hands the
   code back to. Without it the page only shows the code to paste.
