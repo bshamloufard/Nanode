@@ -255,9 +255,18 @@ about a minute, most of it Docker Desktop releasing the published ports.
 
 The app is in `ios/`: a Swift package with no interface (`ios/NanodeKit`:
 the wire types, the event log, sign-in, the API, the socket and the
-on-device store) under SwiftUI screens (`ios/App`). Decision 0022 says how
-it is put together; `docs/reports/ios-phase-a-b.md` says where it stands.
-It needs a Mac with Xcode 27 and [XcodeGen](https://github.com/yonaskolb/XcodeGen).
+on-device store) under SwiftUI screens (`ios/App`). It signs in, lists
+and starts threads, follows a thread through network cuts with no gaps or
+repeats, shows the machine's screen and lets you take control of it, opens
+the agent's videos and files, has a terminal into the machine, and holds
+settings, GitHub linking, secrets and push. Decision 0022 says how it is
+put together. **It has passed its tests against the local stand-ins
+only**, never against the real services or on a phone; the reports say
+what was and was not shown (`docs/reports/ios-phase-a-b.md`,
+`ios-phase-c.md`, `ios-phase-d.md`), and
+[NEEDS_FROM_OWNER.md](NEEDS_FROM_OWNER.md) says what a first real run
+needs. It needs a Mac with Xcode 27 and
+[XcodeGen](https://github.com/yonaskolb/XcodeGen); iOS 26 or later.
 
 ```text
 (cd ios/NanodeKit && swift test)          # the package's tests, no simulator

@@ -62,6 +62,9 @@ gaps, shows the machine's screen and lets you take control, opens
 videos, has a terminal, settings, GitHub linking and secrets, and
 handles push. **All of it has passed against the fakes on a Mac only**
 (`docs/reports/ios-phase-a-b.md`, `ios-phase-c.md`, `ios-phase-d.md`).
+Phases A to D of the iOS plan are done and reviewed by a second agent;
+**the last phase is yours to start**: it is fixes from your own use of
+the app, and nothing has been pushed or opened as a pull request yet.
 What the app needs from you, none of which the build waited for:
 
 - **To try it on the real service:** copy
