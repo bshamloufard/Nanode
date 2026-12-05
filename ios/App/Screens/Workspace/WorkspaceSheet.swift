@@ -95,7 +95,7 @@ private struct WorkspacePage: View {
     private var title: String {
         let p = route.path
         if p.isEmpty { return "Workspace" }
-        return p.split(separator: "/").last.map(String.init) ?? p
+        return DisplayText.name(p.split(separator: "/").last.map(String.init) ?? p)
     }
 
     var body: some View {
@@ -177,7 +177,7 @@ private struct WorkspacePage: View {
                 .foregroundStyle(entry.kind == .directory ? Palette.blue : Palette.text(0.5))
                 .frame(width: 22)
                 .accessibilityHidden(true)
-            Text(entry.name)
+            Text(DisplayText.name(entry.name))
                 .type(.mono)
                 .foregroundStyle(Palette.text(entry.kind == .other ? 0.5 : 1))
                 .lineLimit(1)
@@ -230,7 +230,8 @@ private struct WorkspacePage: View {
                             Text("\(index + 1)")
                                 .foregroundStyle(Palette.text(0.25))
                                 .frame(minWidth: 28, alignment: .trailing)
-                            Text(String(line))
+                            // Escaped invisibles; a very long line is cut (D7).
+                            Text(DisplayText.line(line))
                                 .foregroundStyle(Palette.text(0.88))
                                 .fixedSize()
                         }
@@ -338,7 +339,7 @@ private struct DiffList: View {
                 ForEach(repos) { repo in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 8) {
-                            Text(repo.path)
+                            Text(DisplayText.name(repo.path))
                                 .type(.mono, weight: .semibold)
                                 .foregroundStyle(Palette.text)
                             Text("from \(repo.base)")
@@ -382,7 +383,8 @@ private struct DiffLineRow: View, Equatable {
     let minWidth: CGFloat
 
     var body: some View {
-        Text(line.text.isEmpty ? " " : line.text)
+        // Escaped invisibles; a very long line is cut (D7).
+        Text(line.text.isEmpty ? " " : DisplayText.line(line.text))
             .type(.monoSmall, weight: line.kind == .header ? .semibold : .regular)
             .foregroundStyle(foreground)
             .fixedSize()

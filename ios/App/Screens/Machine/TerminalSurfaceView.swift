@@ -7,8 +7,14 @@ import UIKit
 /// section 6 ("What the emulator must not honour") and section 8, items 6
 /// and 7.
 ///
+/// - What the machine prints passes `TerminalOutputFilter` first (in the
+///   model's `TerminalPipe`): no image sequence reaches the emulator.
 /// - Its answers to what the machine printed pass `TerminalResponseFilter`
 ///   (cursor position, device attributes, sizes and mode reports only).
+///   A paste comes out of the emulator by the same door; it alone passes
+///   unfiltered, while the view's own paste call runs (SwiftTerm has
+///   already cleaned it: ESC, DEL and the tty's control bytes become
+///   spaces, so a pasted "end of paste" marker cannot end the paste).
 /// - The clipboard: an OSC 52 read gets nothing (the delegate answers
 ///   nil), an OSC 52 write is ignored (the delegate does nothing), the
 ///   kitty clipboard protocol has no capability; the Paste menu item asks
@@ -25,12 +31,24 @@ final class GuardedTerminalView: TerminalView {
     var onResponseVerdicts: (([TerminalResponseFilter.Verdict]) -> Void)?
     /// The Paste menu item: the host asks first.
     var onPaste: ((String) -> Void)?
+    /// Tells the paste (SwiftTerm sends it synchronously from inside
+    /// `paste(text:)`, on the main thread) from the answers.
+    private let gate = TerminalSendGate()
+
+    /// Pastes through SwiftTerm's own encoding (bracketed when the program
+    /// asked for it, cleaned either way); the result passes unfiltered.
+    func paste(text: String) {
+        gate.paste { pasteText(text) }
+    }
 
     nonisolated override func send(source: Terminal, data: ArraySlice<UInt8>) {
-        let (allowed, verdicts) = TerminalResponseFilter.filter(Array(data))
-        let report = verdicts
-        DispatchQueue.main.async { [weak self] in
-            MainActor.assumeIsolated { self?.onResponseVerdicts?(report) }
+        // The paste as it is; answers through the filter.
+        let (allowed, verdicts) = gate.route(Array(data), onMainThread: Thread.isMainThread)
+        if !verdicts.isEmpty {
+            let report = verdicts
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.onResponseVerdicts?(report) }
+            }
         }
         guard !allowed.isEmpty else { return }
         super.send(source: source, data: allowed[...])
@@ -104,6 +122,7 @@ struct TerminalSurfaceView: UIViewRepresentable {
         for verdict in verdicts {
             switch verdict {
             case .allow(let kind): logger.debug("terminal answer sent: \(kind, privacy: .public)")
+            case .rewrite(let kind, _): logger.debug("terminal answer sent, rewritten: \(kind, privacy: .public)")
             case .drop(let kind): logger.notice("terminal answer dropped: \(kind, privacy: .public)")
             }
         }
@@ -242,7 +261,7 @@ extension TerminalSurfaceView.Coordinator {
 
     /// Pasted text, through the emulator's bracketed paste.
     func paste(_ text: String) {
-        view?.pasteText(text)
+        view?.paste(text: text)
     }
 
     func focus() {

@@ -776,7 +776,10 @@ final class LiveAppModel: AppModel {
                 try await nano.deleteAccount(signedIn)
             }
         } catch let error as APIError where error.code == .accountDeleting {
-            // Already being deleted (another device): the same end.
+            // Already being deleted (another device): the same end. The
+            // client has ended the auth session; the engine stops and the
+            // store is wiped here, as `deleteAccount` does on success.
+            await nano.sessionEnded(signedIn, reason: .accountDeleting)
         } catch {
             return Self.message(error)
         }

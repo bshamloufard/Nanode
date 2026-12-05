@@ -81,7 +81,7 @@ final class ArtifactOpener {
             ?? artifact.bytes ?? 0
         switch type {
         case "video/mp4": return .video(file: file)
-        case "image/png", "image/jpeg": return .image(file: file)
+        case "image/png", "image/jpeg": return image(artifact, file: file, size: size)
         case "application/pdf": return .pdf(file: file)
         case "text/plain":
             // At most the first MiB is read and shown, with a line saying so.
@@ -95,12 +95,21 @@ final class ArtifactOpener {
             if type.isEmpty {
                 switch artifact.kind {
                 case .video: return .video(file: file)
-                case .screenshot: return .image(file: file)
+                case .screenshot: return image(artifact, file: file, size: size)
                 default: break
                 }
             }
             return .file(file: file, name: Self.fileName(artifact, mime: type), bytes: size)
         }
+    }
+
+    /// An image is decoded only when its bytes are a PNG or a JPEG
+    /// (`ImageCheck`); anything else is offered to "Save to Files".
+    private static func image(_ artifact: ArtifactCreated, file: URL, size: Int64) -> ArtifactContent {
+        guard ImageCheck.shownType(of: file) != nil else {
+            return .file(file: file, name: Self.fileName(artifact, mime: ""), bytes: size)
+        }
+        return .image(file: file)
     }
 
     // MARK: The cache

@@ -85,29 +85,47 @@ protocol TerminalSurface: AnyObject {
     func focus()
 }
 
-/// Carries output from the model to the emulator on screen. Holds no
-/// bytes: with no emulator on screen, output is dropped (the next attach
-/// replays the scrollback).
+/// Carries output from the model to the emulator on screen, through
+/// `TerminalOutputFilter` (no image sequence reaches the emulator). Holds
+/// no output: with no emulator on screen, output is dropped (the next
+/// attach replays the scrollback); the filter holds at most the start of
+/// one sequence.
 @MainActor
 final class TerminalPipe {
     weak var surface: (any TerminalSurface)?
     /// The surface came or went (the model attaches only with one).
     var onSurfaceChange: () -> Void = {}
+    /// Follows the emulator's parser; starts over with every emulator and
+    /// every reset.
+    private var outputFilter = TerminalOutputFilter()
 
     func connect(_ surface: any TerminalSurface) {
         self.surface = surface
+        outputFilter = TerminalOutputFilter()
         onSurfaceChange()
     }
 
     func disconnect(_ surface: any TerminalSurface) {
         guard self.surface === surface else { return }
         self.surface = nil
+        outputFilter = TerminalOutputFilter()
         onSurfaceChange()
     }
 
     var hasSurface: Bool { surface != nil }
-    func feed(_ data: Data) { surface?.feed(data) }
-    func reset() { surface?.reset() }
+
+    func feed(_ data: Data) {
+        guard let surface else { return }
+        let bytes = outputFilter.filter(data)
+        if !bytes.isEmpty { surface.feed(Data(bytes)) }
+    }
+
+    /// Empties the emulator, before every attach and when the thread or
+    /// the terminal on screen changes.
+    func reset() {
+        outputFilter = TerminalOutputFilter()
+        surface?.reset()
+    }
     var gridSize: (cols: Int, rows: Int) { surface?.gridSize ?? (80, 24) }
     func press(_ key: TerminalKey) { surface?.press(key) }
     func paste(_ text: String) { surface?.paste(text) }

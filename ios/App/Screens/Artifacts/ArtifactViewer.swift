@@ -11,7 +11,7 @@ import UniformTypeIdentifiers
 struct ArtifactViewer: View {
     let state: ArtifactViewerState
     let close: () -> Void
-    @State private var pendingLink: URL?
+    @State private var pendingLink: String?
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
 
@@ -27,17 +27,7 @@ struct ArtifactViewer: View {
                 Palette.background.ignoresSafeArea()
             }
         }
-        .confirmationDialog(
-            "Open this link outside Nanode?",
-            isPresented: Binding(get: { pendingLink != nil }, set: { if !$0 { pendingLink = nil } }),
-            titleVisibility: .visible,
-            presenting: pendingLink
-        ) { url in
-            Button("Open in Safari") { openURL(url) }
-            Button("Cancel", role: .cancel) {}
-        } message: { url in
-            Text(url.absoluteString)
-        }
+        .linkConfirmation($pendingLink) { url in openURL(url) }
         .preferredColorScheme(.dark)
     }
 
@@ -81,7 +71,7 @@ struct ArtifactViewer: View {
             case .pdf(let file):
                 PDFKitView(file: file, link: { url in
                     // A link in the PDF shows its URL first; only http(s) is offered.
-                    if let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" { pendingLink = url }
+                    if let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" { pendingLink = url.absoluteString }
                 })
                 .ignoresSafeArea(edges: .bottom)
             case .file(let file, let name, let bytes): ArtifactFile(file: file, name: name, bytes: bytes)
@@ -213,7 +203,7 @@ private struct ArtifactText: View {
                 }
                 ForEach(lines.indices, id: \.self) { i in
                     let line = String(lines[i])
-                    Text(line.isEmpty ? " " : line)
+                    Text(line.isEmpty ? " " : DisplayText.line(line))
                         .type(.monoSmall)
                         .foregroundStyle(color(line))
                         .fixedSize()

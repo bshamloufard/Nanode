@@ -77,12 +77,15 @@ final class TerminalController {
     func update(threadID: UUIDString?, terminals: [TerminalInfo]?, active: Bool) {
         if threadID != self.threadID {
             leave()
+            // The last thread's output does not stay under this one.
+            pipe.reset()
             self.threadID = threadID
             infos = []
             newSince = nil
             state = TerminalPanelState(
-                terminals: Self.tabs([]), selectedID: TerminalPanelState.agentID, phase: .idle,
+                terminals: Self.tabs([]), selectedID: state.selectedID, phase: .idle,
                 notice: nil, expandRequest: state.expandRequest)
+            setSelected(TerminalPanelState.agentID)
         }
         threadActive = active
         if let terminals {
@@ -142,10 +145,18 @@ final class TerminalController {
     private func select(_ id: String) {
         guard id != state.selectedID || handle == nil else { return }
         leave()
-        state.selectedID = id
+        setSelected(id)
         state.notice = nil
         reattachBudget = 1
         if wanted { attachSelected() }
+    }
+
+    /// The only writer of the terminal on screen: a different terminal
+    /// starts on an empty emulator, so no output of one shows under another.
+    private func setSelected(_ id: String) {
+        guard id != state.selectedID else { return }
+        pipe.reset()
+        state.selectedID = id
     }
 
     // MARK: Attaching
@@ -203,7 +214,7 @@ final class TerminalController {
                     return
                 }
                 self.opening = nil
-                self.state.selectedID = handle.terminalID
+                self.setSelected(handle.terminalID)
                 self.begin(handle, generation: mine)
             } catch {
                 guard mine == self.generation else { return }
@@ -227,7 +238,7 @@ final class TerminalController {
         guard let known = newSince,
               let new = infos.first(where: { $0.owner == .user && !known.contains($0.terminalID) }) else { return }
         newSince = nil
-        state.selectedID = new.terminalID
+        setSelected(new.terminalID)
         reattachBudget = 1
         if wanted { attachSelected() }
     }
@@ -262,7 +273,7 @@ final class TerminalController {
             state.terminals = Self.tabs(infos)
             state.notice = "\(id == TerminalPanelState.agentID ? "The agent's terminal" : "The terminal") exited with code \(code)."
             state.phase = .stopped(message: "Exited with code \(code).", retry: id == TerminalPanelState.agentID)
-            if id != TerminalPanelState.agentID { state.selectedID = TerminalPanelState.agentID }
+            setSelected(TerminalPanelState.agentID)
         case .detached:
             // Not by us (ours change the generation first): the thread went
             // to sleep or its machine's connection was lost. Once more,
@@ -300,7 +311,7 @@ final class TerminalController {
                 infos.removeAll { $0.terminalID == target }
                 state.terminals = Self.tabs(infos)
                 state.notice = "That terminal has ended."
-                state.selectedID = TerminalPanelState.agentID
+                setSelected(TerminalPanelState.agentID)
                 attachSelected()
             } else {
                 state.phase = .stopped(message: "The agent's terminal is not there.", retry: true)

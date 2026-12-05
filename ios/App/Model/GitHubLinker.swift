@@ -30,6 +30,8 @@ final class GitHubLinker: NSObject {
 
     private var api: APIClient?
     private var session: ASWebAuthenticationSession?
+    /// Where the session's sheet is shown (the session holds it weakly).
+    private var sheetAnchor: SheetAnchor?
     /// When the linking in progress stops being good (ten minutes after
     /// its install URL, or the URL's own expiry if sooner).
     private var deadline: Date?
@@ -113,6 +115,12 @@ final class GitHubLinker: NSObject {
     }
 
     private func open(_ url: URL, generation mine: Int) {
+        guard let scene = Self.windowScene() else {
+            finish(message: "The sign-in sheet did not open. Try again.", error: true)
+            return
+        }
+        let anchor = SheetAnchor(
+            fallback: scene.keyWindow ?? scene.windows.first ?? ASPresentationAnchor(windowScene: scene))
         let session = ASWebAuthenticationSession(
             url: url, callback: .customScheme(Self.callbackScheme)
         ) { [weak self] callbackURL, error in
@@ -121,7 +129,8 @@ final class GitHubLinker: NSObject {
                 self?.sessionEnded(callbackURL: callbackURL, error: error, generation: mine)
             }
         }
-        session.presentationContextProvider = self
+        sheetAnchor = anchor
+        session.presentationContextProvider = anchor
         // Safari's cookies: a user signed in to GitHub there is not asked again.
         session.prefersEphemeralWebBrowserSession = false
         self.session = session
@@ -267,20 +276,39 @@ final class GitHubLinker: NSObject {
     private func end() {
         session?.cancel()
         session = nil
+        sheetAnchor = nil
         expiry?.cancel()
         expiry = nil
         deadline = nil
     }
 }
 
-extension GitHubLinker: ASWebAuthenticationPresentationContextProviding {
+extension GitHubLinker {
+    /// The app's window scene, the one in front first. The sheet opens only
+    /// when there is one (`open`).
+    static func windowScene() -> UIWindowScene? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+    }
+}
+
+/// Where the sign-in sheet is shown: the window of the app's scene when the
+/// session asks, otherwise the window taken when the sheet was opened. The
+/// scene can disconnect between `open` and the session's question; a window
+/// made without a scene is deprecated on iOS 26, so the fallback is a window
+/// taken while there was one. No crash on any path: at worst the session
+/// fails to present and ends with an error (`sessionEnded`).
+private final class SheetAnchor: NSObject, ASWebAuthenticationPresentationContextProviding {
+    let fallback: ASPresentationAnchor
+
+    init(fallback: ASPresentationAnchor) {
+        self.fallback = fallback
+    }
+
     nonisolated func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
         MainActor.assumeIsolated {
-            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-            let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
-            if let window = scene?.keyWindow ?? scene?.windows.first { return window }
-            if let scene { return ASPresentationAnchor(windowScene: scene) }
-            return ASPresentationAnchor()
+            guard let scene = GitHubLinker.windowScene() else { return fallback }
+            return scene.keyWindow ?? scene.windows.first ?? fallback
         }
     }
 }

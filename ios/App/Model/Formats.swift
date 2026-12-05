@@ -30,12 +30,12 @@ nonisolated enum Formats {
     }
 
     /// Dollars as typed → micro-dollars, read with the user's locale: its
-    /// decimal separator, and its grouping separator only between groups
-    /// of three digits ("1,234.56"; "1.234,56" where the comma is the
-    /// decimal). Nil for anything else: empty, negative, not a number, more
-    /// than six decimals, more than a billion dollars, or ambiguous (a
-    /// grouping separator in the wrong place, as "12,50" where the decimal
-    /// is a point). Integers throughout.
+    /// decimal separator, and its grouping separator only between whole
+    /// groups ("1,234.56"; "1.234,56" where the comma is the decimal;
+    /// "1,23,456.78" in India). Nil for anything else: empty, negative, not
+    /// a number, more than six decimals, more than a billion dollars, or
+    /// ambiguous (a grouping separator not followed by three digits, as
+    /// "12,50" where the decimal is a point). Integers throughout.
     static func micros(fromDollars text: String, locale: Locale = .current) -> Int64? {
         let decimal = locale.decimalSeparator ?? "."
         var grouping = locale.groupingSeparator ?? ","
@@ -46,8 +46,8 @@ nonisolated enum Formats {
         if cleaned.hasPrefix("$") { cleaned.removeFirst() }
         cleaned = cleaned.trimmingCharacters(in: .whitespaces)
         cleaned = String(cleaned.map { spaces.contains($0) ? " " : $0 })
-        guard !cleaned.isEmpty, decimal.count == 1, grouping.count == 1, decimal != grouping else { return nil }
-        let d = decimal.first!, g = grouping.first!
+        guard !cleaned.isEmpty, decimal.count == 1, grouping.count == 1, decimal != grouping,
+              let d = decimal.first, let g = grouping.first else { return nil }
         // Only digits and the two separators.
         guard cleaned.allSatisfy({ $0.isASCIIDigit || $0 == d || $0 == g }) else { return nil }
         let parts = cleaned.split(separator: d, omittingEmptySubsequences: false)
@@ -56,17 +56,49 @@ nonisolated enum Formats {
         let fractionText = parts.count == 2 ? parts[1] : ""
         guard fractionText.allSatisfy(\.isASCIIDigit), fractionText.count <= 6 else { return nil }
         guard !(wholeText.isEmpty && fractionText.isEmpty) else { return nil }
-        // Groups: the first of 1 to 3 digits, the others of exactly 3.
         let groups = wholeText.split(separator: g, omittingEmptySubsequences: false)
         if groups.count > 1 {
-            guard let first = groups.first, (1...3).contains(first.count),
-                  groups.dropFirst().allSatisfy({ $0.count == 3 }) else { return nil }
+            // The last group of three digits; the ones before it of three,
+            // or of the locale's second size (two in India); the first of
+            // one digit up to that size.
+            let secondary = Self.secondaryGrouping(locale)
+            let middle: Set<Int> = [3, secondary]
+            // A first group of 0 ("0,125") is not grouping: refused.
+            guard let first = groups.first, (1...max(3, secondary)).contains(first.count),
+                  first.first != "0",
+                  groups.last?.count == 3,
+                  groups.dropFirst().dropLast().allSatisfy({ middle.contains($0.count) }) else { return nil }
         }
         let digits = groups.joined()
         guard digits.allSatisfy(\.isASCIIDigit), digits.count <= 9 else { return nil }
         let whole = Int64(digits.isEmpty ? "0" : digits) ?? 0
         let padded = String(fractionText) + String(repeating: "0", count: 6 - fractionText.count)
         return whole * 1_000_000 + (Int64(padded) ?? 0)
+    }
+
+    /// The size of the groups before the last one: 2 where numbers are
+    /// grouped as 12,34,567 (India), otherwise 3.
+    private static func secondaryGrouping(_ locale: Locale) -> Int {
+        let formatter = NumberFormatter()
+        formatter.locale = locale
+        formatter.numberStyle = .decimal
+        let size = formatter.secondaryGroupingSize
+        return size > 0 ? size : 3
+    }
+
+    /// An amount as the editor reads it back before Save: "$1250.00",
+    /// "1250,00 $". Without grouping, so the preview never repeats the
+    /// separators as typed: "1,250" read as 1250 shows "$1250.00", which a
+    /// user who meant 1.25 can see is wrong. Exact (a decimal, not a
+    /// floating-point number), two to six decimals.
+    static func dollarsPreview(_ micros: Int64, locale: Locale = .current) -> String {
+        let amount = Decimal(sign: micros < 0 ? .minus : .plus, exponent: -6, significand: Decimal(abs(micros)))
+        return amount.formatted(.currency(code: "USD").locale(locale).grouping(.never).precision(.fractionLength(2...6)))
+    }
+
+    /// "12.50" with the locale's decimal separator, for the editor's hint.
+    static func exampleDollars(locale: Locale = .current) -> String {
+        "12\(locale.decimalSeparator ?? ".")50"
     }
 
     // MARK: Time

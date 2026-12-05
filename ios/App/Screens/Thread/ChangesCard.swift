@@ -29,7 +29,7 @@ struct ChangesCard: View {
                     .padding(.bottom, 6)
                     ForEach(files.prefix(Self.shownFiles)) { file in
                         HStack(spacing: 8) {
-                            Text(file.path)
+                            Text(DisplayText.name(file.path))
                                 .foregroundStyle(Palette.text(0.85))
                                 .lineLimit(1)
                                 .truncationMode(.head)
@@ -43,7 +43,7 @@ struct ChangesCard: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
                         .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("\(file.path), \(file.added) added, \(file.removed) removed")
+                        .accessibilityLabel("\(DisplayText.name(file.path)), \(file.added) added, \(file.removed) removed")
                     }
                     if files.count > Self.shownFiles {
                         Text("and \(files.count - Self.shownFiles) more")

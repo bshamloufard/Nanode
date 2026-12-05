@@ -79,21 +79,7 @@ struct TerminalPane: View {
                 ctrlLatched = false
             }
         }
-        .confirmationDialog(
-            "Open this link outside Nanode?",
-            isPresented: Binding(get: { pendingLink != nil }, set: { if !$0 { pendingLink = nil } }),
-            titleVisibility: .visible,
-            presenting: pendingLink
-        ) { link in
-            if let url = Self.webURL(link) {
-                Button("Open in Safari") { openURL(url) }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: { link in
-            Text(Self.webURL(link) == nil
-                 ? "\(link)\n\nOnly web addresses open from the terminal."
-                 : link)
-        }
+        .linkConfirmation($pendingLink) { url in openURL(url) }
         .confirmationDialog(
             "Paste into the terminal?",
             isPresented: Binding(get: { pendingPaste != nil }, set: { if !$0 { pendingPaste = nil } }),
@@ -321,13 +307,5 @@ struct TerminalPane: View {
 
     static func lineCount(_ text: String) -> Int {
         text.split(separator: "\n", omittingEmptySubsequences: false).count
-    }
-
-    /// http and https only.
-    static func webURL(_ link: String) -> URL? {
-        guard let url = URL(string: link.trimmingCharacters(in: .whitespacesAndNewlines)),
-              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              url.host?.isEmpty == false else { return nil }
-        return url
     }
 }

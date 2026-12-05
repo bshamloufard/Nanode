@@ -265,7 +265,15 @@ It needs a Mac with Xcode 27 and [XcodeGen](https://github.com/yonaskolb/XcodeGe
 xcodebuild -project ios/Nanode.xcodeproj -scheme Nanode \
   -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
   -derivedDataPath ios/.build-xcode -skipPackagePluginValidation build
+xcodebuild test -project ios/Nanode.xcodeproj -scheme NanodeAppTests \
+  -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
+  -skipPackagePluginValidation            # the app's own tests, in a simulator
 ```
+
+The app's tests cover its pure parts (the terminal's two filters, the
+paste gate, what is shown of a link or a long line, typed amounts). They
+run from Xcode's default build folder: with `-derivedDataPath` under
+`~/Documents` the test bundle does not load.
 
 The one package from outside is the terminal emulator, SwiftTerm, pinned
 to an exact version in `ios/project.yml`. It generates a source file with

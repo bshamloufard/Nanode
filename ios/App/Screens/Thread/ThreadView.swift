@@ -11,7 +11,8 @@ struct ThreadView: View {
     @Binding var sheetUp: Bool
 
     @State private var presentedApprovalID: String?
-    @State private var pendingLink: URL?
+    /// A tapped link, shown before it opens outside the app.
+    @State private var pendingLink: String?
     @State private var focusComposer = false
     @State private var workspaceMode: WorkspaceMode?
     @Environment(\.openURL) private var systemOpenURL
@@ -38,7 +39,7 @@ struct ThreadView: View {
                     decide: { id, approve in actions.decide(id, approve) },
                     review: { id in present(id) },
                     openArtifact: { artifact in
-                        if let link = artifact.link { pendingLink = link } else { actions.openArtifact(artifact.id) }
+                        if let link = artifact.link { pendingLink = link.absoluteString } else { actions.openArtifact(artifact.id) }
                     },
                     loadOlder: actions.loadOlder,
                     loadChanges: actions.loadChanges,
@@ -52,7 +53,7 @@ struct ThreadView: View {
             .environment(\.openURL, OpenURLAction { url in
                 // Text from the agent, tools and CI is data: no link opens by
                 // itself. Show the full URL first; open outside the app on tap.
-                pendingLink = url
+                pendingLink = url.absoluteString
                 return .handled
             })
             .safeAreaInset(edge: .top, spacing: 0) { header }
@@ -86,19 +87,7 @@ struct ThreadView: View {
                 asleep: state.machine.status == .asleep || state.machine.status == .failed,
                 actions: workspace)
         }
-        .confirmationDialog(
-            "Open this link outside Nanode?",
-            isPresented: Binding(get: { pendingLink != nil }, set: { if !$0 { pendingLink = nil } }),
-            titleVisibility: .visible,
-            presenting: pendingLink
-        ) { url in
-            if url.scheme == "https" || url.scheme == "http" {
-                Button("Open in Safari") { systemOpenURL(url) }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: { url in
-            Text(url.absoluteString)
-        }
+        .linkConfirmation($pendingLink) { url in systemOpenURL(url) }
     }
 
     private func present(_ approvalID: String) {

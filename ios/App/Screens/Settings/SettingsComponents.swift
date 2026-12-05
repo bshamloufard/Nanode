@@ -115,7 +115,7 @@ struct SettingsToggleRow: View {
     var detail: String?
     let isOn: Bool
     var enabled = true
-    let set: (Bool) -> Void
+    let set: @MainActor (Bool) -> Void
 
     var body: some View {
         Toggle(isOn: Binding(get: { isOn }, set: set)) {
@@ -285,7 +285,8 @@ struct DurationEditor: View {
     }
 }
 
-/// Dollars, then Save. The text is read back as integer micro-dollars.
+/// Dollars, then Save. The text is read back as integer micro-dollars,
+/// with the user's locale, and the amount it reads is shown before Save.
 struct MoneyEditor: View {
     let micros: Int64
     let commit: (Int64) -> Void
@@ -293,6 +294,9 @@ struct MoneyEditor: View {
     @State private var text = ""
     @State private var invalid = false
     @FocusState private var focused: Bool
+
+    /// What the field reads now (nil while empty or not an amount).
+    private var parsed: Int64? { Formats.micros(fromDollars: text) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -310,14 +314,16 @@ struct MoneyEditor: View {
             .frame(height: 44)
             .background(Palette.field, in: .capsule)
             HStack {
-                Text(invalid ? "Enter an amount like 25 or 12.50" : "0 is no budget")
+                Text(hint)
                     .type(.caption)
                     .foregroundStyle(invalid ? Palette.red : Palette.text(0.45))
+                    .contentTransition(.numericText())
+                    .accessibilityAddTraits(.updatesFrequently)
                 Spacer()
                 Button("Cancel", action: close)
                     .buttonStyle(SecondaryButtonStyle(height: 36))
                 Button("Save") {
-                    guard let value = Formats.micros(fromDollars: text) else {
+                    guard let value = parsed else {
                         invalid = true
                         return
                     }
@@ -329,8 +335,24 @@ struct MoneyEditor: View {
         }
         .onChange(of: text) { _, _ in invalid = false }
         .onAppear {
-            text = micros > 0 ? Formats.exactDollars(micros) : ""
+            text = micros > 0 ? Self.editable(micros) : ""
             focused = true
         }
+    }
+
+    /// The amount Save would keep, or why it would not.
+    private var hint: String {
+        if invalid || (parsed == nil && !text.trimmingCharacters(in: .whitespaces).isEmpty) {
+            return "Not an amount. Type it like 25 or \(Formats.exampleDollars())"
+        }
+        guard let parsed, parsed > 0 else { return "0 is no budget" }
+        return "Saves \(Formats.dollarsPreview(parsed))"
+    }
+
+    /// The stored amount as the user types one: their decimal separator, no grouping.
+    private static func editable(_ micros: Int64) -> String {
+        let text = Formats.exactDollars(micros)
+        let decimal = Locale.current.decimalSeparator ?? "."
+        return decimal == "." ? text : text.replacingOccurrences(of: ".", with: decimal)
     }
 }

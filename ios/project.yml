@@ -96,7 +96,41 @@ targets:
         CODE_SIGN_IDENTITY: "-"
         SUPPORTS_MACCATALYST: NO
         SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+  # Logic tests of the app's pure types (no host app): the money parser,
+  # the terminal's output and answer filters, what links and file names
+  # show, the image check. They compile those files directly and feed
+  # SwiftTerm itself. Run:
+  #   xcodebuild test -project Nanode.xcodeproj -scheme NanodeAppTests \
+  #     -destination 'platform=iOS Simulator,name=iPhone 17 Pro' -skipPackagePluginValidation
+  NanodeAppTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: AppTests
+      - path: App/Model/Formats.swift
+      - path: App/Model/TerminalOutputFilter.swift
+      - path: App/Model/DisplayText.swift
+      - path: App/Model/ImageCheck.swift
+      - path: App/Screens/Machine/TerminalResponseFilter.swift
+    dependencies:
+      - package: SwiftTerm
+        product: SwiftTerm
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.nanode.app.tests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_STRICT_CONCURRENCY: complete
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "-"
 schemes:
+  NanodeAppTests:
+    build:
+      targets:
+        NanodeAppTests: [test]
+    test:
+      config: Debug
+      targets:
+        - NanodeAppTests
   Nanode:
     build:
       targets:
