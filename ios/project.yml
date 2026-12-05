@@ -93,7 +93,12 @@ targets:
         SWIFT_STRICT_CONCURRENCY: complete
         ENABLE_PREVIEWS: YES
         CODE_SIGN_STYLE: Automatic
-        CODE_SIGN_IDENTITY: "-"
+        # The simulator needs no certificate; a phone build is signed by
+        # Xcode for DEVELOPMENT_TEAM (Config/Local.xcconfig).
+        "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
+        # Config/Base.xcconfig names the entitlements file; Local.xcconfig
+        # can point at the one without push, for a free Apple account.
+        CODE_SIGN_ENTITLEMENTS: "$(NANODE_ENTITLEMENTS)"
         SUPPORTS_MACCATALYST: NO
         SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
   # Logic tests of the app's pure types (no host app): the money parser,

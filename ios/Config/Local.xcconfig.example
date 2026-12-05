@@ -8,3 +8,8 @@ NANODE_SUPABASE_PUBLISHABLE_KEY = sb_publishable_your_key
 
 // Your Apple developer team, to run on a phone.
 DEVELOPMENT_TEAM = ABCDE12345
+
+// With a free Apple account (no paid Developer membership) the build
+// cannot carry the push entitlement: uncomment this to build without
+// push. Everything else works; the phone gets no notifications.
+// NANODE_ENTITLEMENTS = App/Resources/NanodeNoPush.entitlements

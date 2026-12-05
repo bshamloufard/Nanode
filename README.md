@@ -308,6 +308,13 @@ screens on sample data with no backend. `ios/Tests/exit-test-b.sh` is the
 test that cuts the network mid-stream and compares what the app stored
 with the server's log.
 
+On a phone: put your Apple team id in `ios/Config/Local.xcconfig`
+(`DEVELOPMENT_TEAM`), regenerate the project, open
+`ios/Nanode.xcodeproj` in Xcode, choose the phone and run. Xcode signs
+it. Push needs a paid Apple Developer membership; with a free Apple
+account, uncomment the `NANODE_ENTITLEMENTS` line in `Local.xcconfig` to
+build without it. The phone needs iOS 26 or later.
+
 ## Run it with your own keys
 
 None of this has been run against the real services yet; the first run

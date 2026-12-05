@@ -12,4 +12,8 @@ NANODE_SUPABASE_PUBLISHABLE_KEY =
 // needs none.
 DEVELOPMENT_TEAM =
 
+// Push needs a paid Apple Developer membership. Local.xcconfig can set
+// this to App/Resources/NanodeNoPush.entitlements to build without it.
+NANODE_ENTITLEMENTS = App/Resources/Nanode.entitlements
+
 #include? "Local.xcconfig"
