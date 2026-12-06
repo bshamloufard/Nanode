@@ -15,7 +15,7 @@ use axum::{Json, Router};
 use nanode_proto::ErrorCode;
 use nanode_proto::client::{
     CreateThread, DecideApproval, EventsPage, EventsQuery, Health, Limits, ListThreadsQuery, MarkRead, Me,
-    MessageAccepted, ModelInfo, ModelList, NewMessage, PatchThread, Settings, SettingsPatch, Thread,
+    MessageAccepted, ModelList, NewMessage, PatchThread, Settings, SettingsPatch, Thread,
     ThreadList,
 };
 use nanode_proto::common::{ThreadState, ThreadStateReason};
@@ -231,6 +231,16 @@ async fn create_thread(
         Some(_) => return Err(ApiError::new(ErrorCode::UnknownModel, "No such model.")),
         None => user_default_model(&core, user).await?,
     };
+    let effort = match &create.effort {
+        None => None,
+        Some(e) if crate::models::accepts_effort(&model, e) => Some(e.clone()),
+        Some(_) => {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                format!("{model} does not take that effort."),
+            ));
+        }
+    };
     let repo = match create.repo.clone() {
         None => None,
         Some(mut repo) => {
@@ -264,6 +274,7 @@ async fn create_thread(
         title: title_for(&create),
         repo,
         model,
+        effort,
         message: create
             .message
             .as_ref()
@@ -600,15 +611,6 @@ async fn patch_settings(
 
 async fn models(State(core): State<Core>, _user: User) -> Json<ModelList> {
     Json(ModelList {
-        models: core
-            .config
-            .anthropic
-            .allowed_models
-            .iter()
-            .map(|id| ModelInfo {
-                id: id.clone(),
-                name: id.clone(),
-            })
-            .collect(),
+        models: crate::models::list(&core.config.anthropic.allowed_models),
     })
 }

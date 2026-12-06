@@ -265,6 +265,7 @@ async fn handle(shared: &Shared, req: Request) -> Result<Response, Response> {
             thread_model: &grant.model,
             allowed_models: &s.config.anthropic.allowed_models,
             rewrite_thinking,
+            effort: grant.effort.as_deref(),
         },
     )
     .map_err(|r| refuse(StatusCode::BAD_REQUEST, r.code, r.message))?;

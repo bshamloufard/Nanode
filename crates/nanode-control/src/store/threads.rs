@@ -22,6 +22,8 @@ pub struct NewThread {
     pub repo: Option<RepoRef>,
     /// Model, already checked.
     pub model: String,
+    /// Effort, already checked against the model; `None` for its default.
+    pub effort: Option<String>,
     /// A first message: `client_msg_id`, text, mode.
     pub message: Option<(String, String, MessageMode)>,
 }
@@ -151,7 +153,7 @@ impl Store {
             None => None,
         };
         let inserted = sqlx::query(
-            "INSERT INTO threads (id, user_id, title, repo, model) VALUES ($1, $2, $3, $4, $5)
+            "INSERT INTO threads (id, user_id, title, repo, model, effort) VALUES ($1, $2, $3, $4, $5, $6)
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(new.id)
@@ -159,6 +161,7 @@ impl Store {
         .bind(&new.title)
         .bind(repo)
         .bind(&new.model)
+        .bind(&new.effort)
         .execute(&mut *tx)
         .await?
         .rows_affected();

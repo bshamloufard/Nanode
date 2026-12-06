@@ -82,8 +82,7 @@ nonisolated enum Palette {
     static let green = Color(oklch: 0.78, 0.12, 155)   // done
     static let red = Color(oklch: 0.72, 0.12, 25)      // failed or destructive
 
-    // The brand's silver: the two ends of the mark's fill on the app icon.
-    static let silverLight = Color(hex: 0xFFFFFF)
+    // The app icon's silver, at its darker end: the idle glow.
     static let silverDark = Color(hex: 0x8C8C8C)
 
     // Layers, back to front (see `Tokens.swift`).

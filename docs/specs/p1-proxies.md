@@ -31,7 +31,7 @@ with an in-memory implementation of it.
      `nanode-proto` as a type with a fixture; it is not there yet.
    - Check the budget (`ProxyBackend`; 402 `budget_exceeded`).
    - Parse the body as JSON only as far as needed: `model` must be in
-     `ANTHROPIC_ALLOWED_MODELS` and is the thread's model (else 400);
+     `ANTHROPIC_ALLOWED_MODELS` and is the thread's model (else 400); set the thread's effort, if it has one, as `output_config.effort`;
      `stream` may be true or false; apply the thinking compatibility step
      of decision 0010 for models flagged for it in the price table.
      Bodies over 32 MiB are refused.

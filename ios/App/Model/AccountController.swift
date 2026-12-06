@@ -364,7 +364,7 @@ final class AccountController {
         } else {
             next.values = nil
         }
-        next.models = models.map { ModelChoice(id: $0.id, name: $0.name) }
+        next.models = models.map(ModelChoice.init)
         next.saving = Set(pending.keys)
         next.usage = Self.usageState(usage, loading: state.usage.isLoading, failed: state.usage.failed)
         next.github.login = repos?.githubLogin

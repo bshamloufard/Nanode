@@ -699,7 +699,7 @@ This table is the plan made before the code. The list the control plane reads is
 | `ANTHROPIC_BASE_URL` | | `https://api.anthropic.com` |
 | `ANTHROPIC_API_KEY` | S | real key; held only by the control plane |
 | `ANTHROPIC_VERSION_DEFAULT` | | `2023-06-01`; used when the VM sends none |
-| `ANTHROPIC_ALLOWED_MODELS` | | comma list; the proxy rejects other models |
+| `ANTHROPIC_ALLOWED_MODELS` | | comma list; the proxy rejects other models (default: Opus 5.5, Fable 5.2, Sonnet 5.5 and Haiku 5.5) |
 | `ANTHROPIC_ALLOWED_BETAS` | | comma list of `anthropic-beta` values the proxy passes on (default `interleaved-thinking-2025-05-14`); others are dropped |
 | `PROXY_TOKEN_SIGNING_KEY` | S | signs per-thread short-lived proxy tokens given to the VM |
 | `DAEMON_TOKEN_SIGNING_KEY` | S | signs daemon WebSocket credentials |

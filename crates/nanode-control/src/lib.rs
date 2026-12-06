@@ -41,6 +41,7 @@ pub mod tokens;
 pub mod git_proxy;
 pub mod github;
 pub mod model_proxy;
+pub mod models;
 pub mod pricing;
 
 // Phase 6, GitHub: what GitHub tells the control plane, and CI triggers.

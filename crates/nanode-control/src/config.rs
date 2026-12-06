@@ -116,7 +116,8 @@ pub struct AnthropicConfig {
     /// `anthropic-version` when the caller sends none
     /// (`ANTHROPIC_VERSION_DEFAULT`).
     pub version_default: String,
-    /// Models a thread may use (`ANTHROPIC_ALLOWED_MODELS`, comma-separated).
+    /// Models a thread may use (`ANTHROPIC_ALLOWED_MODELS`, comma-separated;
+    /// when unset, the catalog's featured models, `crate::models`).
     pub allowed_models: Vec<String>,
     /// The model of a thread that names none (`NANODE_DEFAULT_MODEL`).
     pub default_model: String,
@@ -332,7 +333,8 @@ impl Config {
                     .filter(|m| !m.is_empty())
                     .collect()
             })
-            .unwrap_or_default();
+            // Unset: the models the catalog features (crate::models).
+            .unwrap_or_else(crate::models::default_allowed);
         if !allowed_models.contains(&default_model) {
             allowed_models.push(default_model.clone());
         }
@@ -670,7 +672,8 @@ mod tests {
     fn test_configuration_is_complete_and_names_no_real_host() {
         let c = Config::for_tests();
         assert_eq!(c.anthropic.default_model, DEFAULT_MODEL);
-        assert_eq!(c.anthropic.allowed_models, vec![DEFAULT_MODEL.to_owned()]);
+        assert_eq!(c.anthropic.allowed_models, crate::models::default_allowed());
+        assert!(c.anthropic.allowed_models.contains(&c.anthropic.default_model));
         assert_eq!(c.anthropic.allowed_betas, ["interleaved-thinking-2025-05-14"]);
         assert_eq!(c.auth.issuer, "http://127.0.0.1:1/auth/v1");
         assert_eq!(

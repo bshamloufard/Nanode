@@ -47,6 +47,10 @@ pub struct Thread {
     pub repo: Option<RepoRef>,
     /// Its model.
     pub model: String,
+    /// How hard the model works (one of the model's `efforts`); omitted
+    /// for the model's own default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// Its lifecycle state.
     pub state: ThreadState,
     /// Increases on every change; a client keeps the highest it has seen.
@@ -110,6 +114,10 @@ pub struct CreateThread {
     /// The model; the user's default when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The effort, one of the model's `efforts`; the model's default when
+    /// absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// A first message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<NewMessage>,
@@ -572,6 +580,19 @@ pub struct ModelInfo {
     pub id: String,
     /// For people.
     pub name: String,
+    /// One line on what it is for; omitted when the server knows none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The efforts a thread may ask of it, least first; empty when it has
+    /// no effort setting.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
+    /// The effort it runs at when a thread names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+    /// Shown first, where a client picks a model; the rest are "more models".
+    #[serde(default)]
+    pub featured: bool,
 }
 
 string_enum! {

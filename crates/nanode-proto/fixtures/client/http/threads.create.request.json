@@ -3,6 +3,7 @@
   "title": "Fix flaky login test",
   "repo": { "provider": "github", "owner": "acme", "name": "web", "base_branch": "main" },
   "model": "claude-opus-5-5",
+  "effort": "high",
   "message": {
     "client_msg_id": "ios-6f1c2a90",
     "text": "The login test fails about one run in five. Find out why and fix it.",

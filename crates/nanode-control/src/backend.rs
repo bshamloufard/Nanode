@@ -173,6 +173,7 @@ impl ProxyBackend for StoreBackend {
             thread_id: thread.id,
             user_id: thread.user_id,
             model: thread.model.clone(),
+            effort: thread.effort.clone(),
             repo: thread.repo().map(|r| RepoName {
                 owner: r.owner,
                 name: r.name,

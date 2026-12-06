@@ -1021,7 +1021,7 @@ the secrets routes and the GitHub routes.
 | `max_turn_secs` | 7200 | 300 to 86400 | Longest turn |
 | `thread_budget_usd_micros` | 0 | 0 or more; 0 is no budget | Per-thread budget |
 | `monthly_budget_usd_micros` | 0 | 0 or more; 0 is no budget | Monthly budget |
-| `default_model` | the server's | an `id` from `GET /v1/models` (else 400 `unknown_model`) | Model picker (`{id, name}`) |
+| `default_model` | the server's | an `id` from `GET /v1/models` (else 400 `unknown_model`) | Model sheet (`ModelInfo`: name, description, efforts) |
 | `notify` | all true | `{turn_done, needs_input, artifact}` | Notification choices |
 
 - **Budgets** are checked before each model call. Over budget, the turn

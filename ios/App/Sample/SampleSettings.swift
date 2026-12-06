@@ -8,7 +8,7 @@ enum SampleSettings {
         var state = SettingsState(email: email, server: server, version: version)
         state.values = SettingsValues(
             idleToWarmSecs: 600, warmToColdSecs: 259_200, maxActiveThreads: 3, maxActiveThreadsLimit: 5,
-            maxTurnSecs: 7_200, threadBudgetMicros: 5_000_000, monthlyBudgetMicros: 40_000_000, defaultModelID: "opus",
+            maxTurnSecs: 7_200, threadBudgetMicros: 5_000_000, monthlyBudgetMicros: 40_000_000, defaultModelID: "claude-opus-5-5",
             notifyTurnDone: true, notifyNeedsInput: true, notifyArtifact: false, deletesSignIn: false)
         state.models = SampleData.models
         state.notifications = .allowed

@@ -850,6 +850,7 @@ fn grant(thread: Uuid, user: Uuid) -> ThreadGrant {
         thread_id: thread,
         user_id: user,
         model: "m".to_owned(),
+        effort: None,
         repo: None,
     }
 }

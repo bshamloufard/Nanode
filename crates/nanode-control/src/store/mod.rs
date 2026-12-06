@@ -171,7 +171,7 @@ impl Store {
 }
 
 /// The columns of `threads` that [`ThreadRow`] reads.
-pub(crate) const THREAD_COLS: &str = "id, user_id, title, repo, model, state, state_since, state_deadline, rev, \
+pub(crate) const THREAD_COLS: &str = "id, user_id, title, repo, model, effort, state, state_since, state_deadline, rev, \
      generation, waiting_for_slot_at, last_seq, last_read_seq, last_input_seq, delivered_input_seq, \
      last_activity_at, last_used_at, open_turn_id, turn_started_at, last_daemon_output_at, pending_abort, \
      abort_requested_at, recovery_turn_id, daemon_boot_id, acked_event_n, wake_attempts, archived_at, \
@@ -192,6 +192,8 @@ pub struct ThreadRow {
     pub repo: Option<Value>,
     /// Model.
     pub model: String,
+    /// Effort; `None` for the model's default.
+    pub effort: Option<String>,
     /// Lifecycle state.
     pub state: String,
     /// When it entered the state.
@@ -321,6 +323,7 @@ impl ThreadRow {
             title: self.title.clone(),
             repo: self.repo(),
             model: self.model.clone(),
+            effort: self.effort.clone(),
             state: self.state(),
             rev: self.rev,
             last_seq: self.last_seq,

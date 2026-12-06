@@ -47,6 +47,8 @@ pub struct ThreadGrant {
     pub user_id: Uuid,
     /// The model the thread may call.
     pub model: String,
+    /// The effort its calls run at; `None` leaves each call's own.
+    pub effort: Option<String>,
     /// The thread's repository, if it has one.
     pub repo: Option<RepoName>,
 }

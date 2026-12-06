@@ -35,6 +35,8 @@ public struct NanodeThread: Codable, Hashable, Sendable, Identifiable {
     /// Omitted for a thread without a repository.
     public var repo: RepoRef?
     public var model: String
+    /// What `model` runs at; nil for the model's default.
+    public var effort: String?
     public var state: ThreadState
     /// Increases on every change; a client keeps the highest it has seen.
     public var rev: Int64
@@ -51,7 +53,8 @@ public struct NanodeThread: Codable, Hashable, Sendable, Identifiable {
     public var usage: Usage
 
     public init(
-        id: UUIDString, title: String, repo: RepoRef? = nil, model: String, state: ThreadState, rev: Int64,
+        id: UUIDString, title: String, repo: RepoRef? = nil, model: String, effort: String? = nil,
+        state: ThreadState, rev: Int64,
         lastSeq: Int64, lastReadSeq: Int64, lastActivityAt: Timestamp, createdAt: Timestamp,
         archived: Bool = false, waitingForSlot: Bool = false, usage: Usage = Usage()
     ) {
@@ -59,6 +62,7 @@ public struct NanodeThread: Codable, Hashable, Sendable, Identifiable {
         self.title = title
         self.repo = repo
         self.model = model
+        self.effort = effort
         self.state = state
         self.rev = rev
         self.lastSeq = lastSeq
@@ -74,7 +78,7 @@ public struct NanodeThread: Codable, Hashable, Sendable, Identifiable {
     public var isUnread: Bool { lastSeq > lastReadSeq }
 
     enum CodingKeys: String, CodingKey {
-        case id, title, repo, model, state, rev
+        case id, title, repo, model, effort, state, rev
         case lastSeq = "last_seq"
         case lastReadSeq = "last_read_seq"
         case lastActivityAt = "last_activity_at"
@@ -116,16 +120,20 @@ public struct CreateThreadRequest: Codable, Hashable, Sendable {
     public var repo: RepoRef?
     /// The user's default when absent.
     public var model: String?
+    /// One of the model's `efforts`; the model's default when absent.
+    public var effort: String?
     /// A first message.
     public var message: NewMessage?
 
     public init(
-        id: UUIDString, title: String? = nil, repo: RepoRef? = nil, model: String? = nil, message: NewMessage? = nil
+        id: UUIDString, title: String? = nil, repo: RepoRef? = nil, model: String? = nil, effort: String? = nil,
+        message: NewMessage? = nil
     ) {
         self.id = id
         self.title = title
         self.repo = repo
         self.model = model
+        self.effort = effort
         self.message = message
     }
 }
@@ -715,12 +723,52 @@ public struct ModelList: Codable, Hashable, Sendable {
 public struct ModelInfo: Codable, Hashable, Sendable, Identifiable {
     /// What `model` fields hold.
     public var id: String
-    /// For people.
+    /// For people: "Opus 5.5".
     public var name: String
+    /// A line on what it is for.
+    public var description: String?
+    /// The efforts it takes, least first; empty when it takes none.
+    public var efforts: [String]
+    /// What it runs at when a thread names no effort.
+    public var defaultEffort: String?
+    /// In the picker's first list; the rest are "More models".
+    public var featured: Bool
 
-    public init(id: String, name: String) {
+    public init(
+        id: String, name: String, description: String? = nil, efforts: [String] = [], defaultEffort: String? = nil,
+        featured: Bool = false
+    ) {
         self.id = id
         self.name = name
+        self.description = description
+        self.efforts = efforts
+        self.defaultEffort = defaultEffort
+        self.featured = featured
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, description, efforts, featured
+        case defaultEffort = "default_effort"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        description = try c.decodeIfPresent(String.self, forKey: .description)
+        efforts = try c.decodeIfPresent([String].self, forKey: .efforts) ?? []
+        defaultEffort = try c.decodeIfPresent(String.self, forKey: .defaultEffort)
+        featured = try c.decodeIfPresent(Bool.self, forKey: .featured) ?? false
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encodeIfPresent(description, forKey: .description)
+        if !efforts.isEmpty { try c.encode(efforts, forKey: .efforts) }
+        try c.encodeIfPresent(defaultEffort, forKey: .defaultEffort)
+        try c.encode(featured, forKey: .featured)
     }
 }
 

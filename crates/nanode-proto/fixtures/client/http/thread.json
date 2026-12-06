@@ -3,6 +3,7 @@
   "title": "Fix flaky login test",
   "repo": { "provider": "github", "owner": "acme", "name": "web", "base_branch": "main" },
   "model": "claude-opus-5-5",
+  "effort": "high",
   "state": "active",
   "rev": 311,
   "last_seq": 118,

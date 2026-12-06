@@ -1,7 +1,7 @@
 //! Reading a Messages request body as far as the proxy needs: the model, the
-//! fields that could reach another model, and the thinking setting. The
-//! body is forwarded byte for byte unless the thinking step of decision 0010
-//! changes it.
+//! fields that could reach another model, the thinking setting and the
+//! effort. The body is forwarded byte for byte unless the thinking step of
+//! decision 0010 or the thread's effort changes it.
 //!
 //! The top level is read as a list of keys with their raw JSON values, so
 //! nothing below it is parsed or copied, and a key that appears twice is
@@ -39,7 +39,7 @@ impl Refused {
 pub(super) struct Checked {
     /// The bytes to forward: the caller's, or the rewritten ones.
     pub body: Bytes,
-    /// Whether the thinking step changed the body.
+    /// Whether the thinking step or the thread's effort changed the body.
     pub rewritten: bool,
     /// The body's `max_tokens`, when it is a whole number. It bounds what a
     /// call cut short is charged for its output.
@@ -54,6 +54,10 @@ pub(super) struct Rules<'a> {
     pub allowed_models: &'a [String],
     /// Apply decision 0010's thinking step.
     pub rewrite_thinking: bool,
+    /// The thread's effort, set as `output_config.effort` on every call. The
+    /// same on every call of a thread, so it never breaks the prompt cache.
+    /// `None` leaves the body's own.
+    pub effort: Option<&'a str>,
 }
 
 /// Check the body and apply the thinking step.
@@ -98,39 +102,49 @@ pub(super) fn check(body: Bytes, rules: &Rules<'_>) -> Result<Checked, Refused> 
     let max_tokens = top
         .get("max_tokens")
         .and_then(|v| serde_json::from_str::<i64>(v.get()).ok());
-    let unchanged = |body| {
-        Ok(Checked {
+    let mut changes: Vec<(&'static str, Option<String>)> = Vec::new();
+
+    if rules.rewrite_thinking {
+        if let Some(thinking) = top.get("thinking") {
+            let kind = serde_json::from_str::<ThinkingHead>(thinking.get())
+                .ok()
+                .and_then(|t| t.kind);
+            match kind.as_deref() {
+                // Dropped: on these models thinking cannot be turned off.
+                Some("disabled") => changes.push(("thinking", None)),
+                // Budgets are gone; adaptive thinking takes their place.
+                Some("enabled") => changes.push(("thinking", Some(r#"{"type":"adaptive"}"#.to_owned()))),
+                // Anything else is left to the provider.
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(effort) = rules.effort {
+        let mut config = match top.get("output_config") {
+            None => serde_json::Map::new(),
+            Some(raw) => serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw.get())
+                .map_err(|_| Refused::invalid("output_config must be an object"))?,
+        };
+        if config.get("effort").and_then(|v| v.as_str()) != Some(effort) {
+            config.insert("effort".to_owned(), serde_json::Value::from(effort));
+            // A map of JSON values always serialises.
+            changes.push(("output_config", Some(serde_json::Value::Object(config).to_string())));
+        }
+    }
+
+    if changes.is_empty() {
+        return Ok(Checked {
             body,
             rewritten: false,
             max_tokens,
-        })
-    };
-    if !rules.rewrite_thinking {
-        return unchanged(body);
+        });
     }
-    let Some(thinking) = top.get("thinking") else {
-        return unchanged(body);
-    };
-    let kind = serde_json::from_str::<ThinkingHead>(thinking.get())
-        .ok()
-        .and_then(|t| t.kind);
-    let replacement = match kind.as_deref() {
-        // Dropped: on these models thinking cannot be turned off.
-        Some("disabled") => Replacement::Drop,
-        // Budgets are gone; adaptive thinking takes their place.
-        Some("enabled") => Replacement::Adaptive,
-        _ => return unchanged(body),
-    };
     Ok(Checked {
-        body: top.write_with_thinking(replacement),
+        body: top.write_with(&changes),
         rewritten: true,
         max_tokens,
     })
-}
-
-enum Replacement {
-    Drop,
-    Adaptive,
 }
 
 #[derive(Deserialize)]
@@ -153,20 +167,16 @@ impl TopLevel {
         self.0.iter().find(|(k, _)| k == key).map(|(_, v)| &**v)
     }
 
-    /// The object again, every member as it was except `thinking`.
-    fn write_with_thinking(&self, replacement: Replacement) -> Bytes {
-        let mut out = Vec::with_capacity(self.0.iter().map(|(k, v)| k.len() + v.get().len() + 4).sum());
-        out.push(b'{');
+    /// The object again, every member as it was except the changed ones: a
+    /// change with a value replaces the member in place (or is added at the
+    /// end), one without drops it.
+    fn write_with(&self, changes: &[(&str, Option<String>)]) -> Bytes {
+        let mut out = Vec::with_capacity(
+            self.0.iter().map(|(k, v)| k.len() + v.get().len() + 4).sum::<usize>()
+                + changes.iter().map(|(k, v)| k.len() + v.as_ref().map_or(0, String::len) + 4).sum::<usize>(),
+        );
         let mut first = true;
-        for (key, value) in &self.0 {
-            let value = if key == "thinking" {
-                match replacement {
-                    Replacement::Drop => continue,
-                    Replacement::Adaptive => r#"{"type":"adaptive"}"#,
-                }
-            } else {
-                value.get()
-            };
+        let mut member = |out: &mut Vec<u8>, key: &str, value: &str| {
             if !first {
                 out.push(b',');
             }
@@ -175,6 +185,21 @@ impl TopLevel {
             out.extend_from_slice(serde_json::to_string(key).unwrap_or_default().as_bytes());
             out.push(b':');
             out.extend_from_slice(value.as_bytes());
+        };
+        out.push(b'{');
+        for (key, value) in &self.0 {
+            match changes.iter().find(|(k, _)| k == key) {
+                Some((_, None)) => {}
+                Some((_, Some(new))) => member(&mut out, key, new),
+                None => member(&mut out, key, value.get()),
+            }
+        }
+        for (key, value) in changes {
+            if let Some(value) = value {
+                if self.get(key).is_none() {
+                    member(&mut out, key, value);
+                }
+            }
         }
         out.push(b'}');
         Bytes::from(out)
@@ -219,6 +244,10 @@ mod tests {
     }
 
     fn run(body: &str, rewrite: bool) -> Result<Checked, Refused> {
+        run_at(body, rewrite, None)
+    }
+
+    fn run_at(body: &str, rewrite: bool, effort: Option<&str>) -> Result<Checked, Refused> {
         let (allowed, rewrite) = rules(rewrite);
         check(
             Bytes::from(body.to_owned()),
@@ -226,8 +255,56 @@ mod tests {
                 thread_model: MODEL,
                 allowed_models: &allowed,
                 rewrite_thinking: rewrite,
+                effort,
             },
         )
+    }
+
+    #[test]
+    fn the_threads_effort_is_set_on_every_call() {
+        // Added at the end when the body has no output_config.
+        let out = run_at(r#"{"model":"claude-opus-5-5","max_tokens":10}"#, false, Some("high")).unwrap();
+        assert!(out.rewritten);
+        assert_eq!(
+            out.body,
+            r#"{"model":"claude-opus-5-5","max_tokens":10,"output_config":{"effort":"high"}}"#.as_bytes()
+        );
+
+        // Replaced in place, keeping the rest of output_config.
+        let out = run_at(
+            r#"{"model":"claude-opus-5-5","output_config":{"effort":"low","format":{"type":"json_schema"}},"stream":true}"#,
+            false,
+            Some("xhigh"),
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.body).unwrap();
+        assert_eq!(v["output_config"]["effort"], "xhigh");
+        assert_eq!(v["output_config"]["format"]["type"], "json_schema");
+        assert!(String::from_utf8_lossy(&out.body).ends_with(r#","stream":true}"#));
+
+        // Already the thread's effort: the same bytes.
+        let body = r#"{"model":"claude-opus-5-5","output_config":{"effort":"max"}}"#;
+        let out = run_at(body, false, Some("max")).unwrap();
+        assert!(!out.rewritten);
+        assert_eq!(out.body, body.as_bytes());
+
+        // With the thinking step in the same call.
+        let out = run_at(
+            r#"{"model":"claude-opus-5-5","thinking":{"type":"disabled"}}"#,
+            true,
+            Some("low"),
+        )
+        .unwrap();
+        assert_eq!(
+            out.body,
+            r#"{"model":"claude-opus-5-5","output_config":{"effort":"low"}}"#.as_bytes()
+        );
+
+        // An output_config that is not an object is refused.
+        assert!(run_at(r#"{"model":"claude-opus-5-5","output_config":"high"}"#, false, Some("high")).is_err());
+        // No thread effort: output_config is the caller's.
+        let body = r#"{"model":"claude-opus-5-5","output_config":"anything"}"#;
+        assert_eq!(run(body, false).unwrap().body, body.as_bytes());
     }
 
     #[test]

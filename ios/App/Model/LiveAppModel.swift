@@ -113,8 +113,8 @@ final class LiveAppModel: AppModel {
         AppActions(
             selectThread: { [weak self] id in self?.select(id) },
             newThread: { [weak self] in self?.showNewThread() },
-            createThread: { [weak self] repo, branch, modelID, text in
-                self?.createThread(repo: repo, branch: branch, modelID: modelID, text: text)
+            createThread: { [weak self] repo, branch, modelID, effort, text in
+                self?.createThread(repo: repo, branch: branch, modelID: modelID, effort: effort, text: text)
             },
             archive: { [weak self] id in self?.archive(id) },
             delete: { [weak self] id in self?.delete(id) },
@@ -307,7 +307,7 @@ final class LiveAppModel: AppModel {
         guard let text = value("-devNewThread"), !text.isEmpty else { return }
         let parts = (value("-devRepo") ?? "").split(separator: "/").map(String.init)
         let repo = parts.count == 2 ? RepoChoice(owner: parts[0], name: parts[1], defaultBranch: "") : nil
-        createThread(repo: repo, branch: nil, modelID: nil, text: text)
+        createThread(repo: repo, branch: nil, modelID: nil, effort: nil, text: text)
     }
     #endif
 
@@ -511,7 +511,7 @@ final class LiveAppModel: AppModel {
         if account.repos == nil { Task { await self.account.refresh() } }
     }
 
-    private func createThread(repo: RepoChoice?, branch: String?, modelID: String?, text: String) {
+    private func createThread(repo: RepoChoice?, branch: String?, modelID: String?, effort: String?, text: String) {
         guard let engine = signedIn?.engine else { return }
         let id = UUIDString.random()
         let ref = repo.map { choice in
@@ -528,7 +528,7 @@ final class LiveAppModel: AppModel {
         redrawThread()
         Task {
             if let previous { await engine.close(previous) }
-            _ = await engine.createThread(id: id, repo: ref, model: modelID, title: nil, message: text)
+            _ = await engine.createThread(id: id, repo: ref, model: modelID, effort: effort, title: nil, message: text)
             await engine.open(id)
             await engine.setVisibleThread(id)
         }
@@ -746,7 +746,7 @@ final class LiveAppModel: AppModel {
             RepoChoice(owner: $0.owner, name: $0.name, defaultBranch: $0.defaultBranch)
         }
         let form = NewThreadState(
-            repos: choices, models: account.models.map { ModelChoice(id: $0.id, name: $0.name) },
+            repos: choices, models: account.models.map(ModelChoice.init),
             defaultModelID: account.me?.settings.defaultModel, recent: Array(rows.prefix(3)),
             connection: connection, githubLinked: repos?.githubLogin != nil, isLoadingRepos: account.loadingRepos)
         if newThread != form { newThread = form }

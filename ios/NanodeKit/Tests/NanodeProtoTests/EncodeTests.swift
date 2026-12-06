@@ -89,7 +89,7 @@ struct EncodeTests {
         try expectEncodes(
             CreateThreadRequest(
                 id: threadID, title: "Fix flaky login test",
-                repo: RepoRef(owner: "acme", name: "web", baseBranch: "main"), model: "claude-opus-5-5",
+                repo: RepoRef(owner: "acme", name: "web", baseBranch: "main"), model: "claude-opus-5-5", effort: "high",
                 message: NewMessage(
                     clientMsgID: "ios-6f1c2a90", text: "The login test fails about one run in five. Find out why and fix it.",
                     mode: .queue)),

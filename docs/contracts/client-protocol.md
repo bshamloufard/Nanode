@@ -85,7 +85,7 @@ running copy of the service and start again when it restarts.
 
 | Method and path | Body or query | Returns | Repeat |
 |---|---|---|---|
-| `POST /v1/threads` | `id` (a UUID the client chooses), `title?` (when absent the server takes the start of the first message, else `New thread`), `repo?` (`{provider: "github", owner, name, base_branch?}`; when `base_branch` is absent the control plane fills in the repository's default branch), `model?`, `message?` (`{client_msg_id, text, mode?}`) | `Thread`, 201 when created | Same `id` from the same user: 200 with the existing `Thread`; the body is ignored and the message is not sent again. An `id` another user holds: 409 `thread_id_taken`. A `message.client_msg_id` the user already used in another thread: 400 `invalid_request`, and nothing is created. |
+| `POST /v1/threads` | `id` (a UUID the client chooses), `title?` (when absent the server takes the start of the first message, else `New thread`), `repo?` (`{provider: "github", owner, name, base_branch?}`; when `base_branch` is absent the control plane fills in the repository's default branch), `model?`, `effort?` (one of the model's `efforts` from `GET /v1/models`, else 400 `invalid_request`; absent leaves the model's default), `message?` (`{client_msg_id, text, mode?}`) | `Thread`, 201 when created | Same `id` from the same user: 200 with the existing `Thread`; the body is ignored and the message is not sent again. An `id` another user holds: 409 `thread_id_taken`. A `message.client_msg_id` the user already used in another thread: 400 `invalid_request`, and nothing is created. |
 | `GET /v1/threads` | query `include_archived?` (default false) | `{threads: [Thread]}`, by `last_activity_at`, newest first | Safe |
 | `GET /v1/threads/{id}` | | `Thread` | Safe |
 | `PATCH /v1/threads/{id}` | `title?`, `archived?` | `Thread` | Sets values; repeating has no further effect |
@@ -171,6 +171,7 @@ route answers `artifact_not_found`.
   "id": "…", "title": "Fix flaky login test",
   "repo": { "provider": "github", "owner": "acme", "name": "web", "base_branch": "main" },
   "model": "claude-opus-5-5",
+  "effort": "high",
   "state": "active",
   "rev": 311,
   "last_seq": 118,
@@ -185,6 +186,10 @@ route answers `artifact_not_found`.
 }
 ```
 
+- `effort` is present only when the thread was created with one. The model
+  proxy sets it as `output_config.effort` on every model call the thread
+  makes, so it is fixed for the thread's life and never breaks the prompt
+  cache. Absent, each call runs at the model's own default.
 - `state` is one of the lifecycle states in [data-model.md](data-model.md).
   A client that wants only the plan's three states maps `waking`, `active`
   and `pausing` to active, `warm` and `archiving` to warm, and `cold` and
@@ -236,7 +241,7 @@ monthly budget only.
 | `DELETE /v1/me` | | 202. Starts deleting the account and everything it holds (Deleting the account). | 202 while it is being deleted, and again afterwards if the sign-in user still exists |
 | `PATCH /v1/me/settings` | any of the settings below; `notify` may hold only some of its flags | `settings` | Sets values; repeating has no further effect |
 | `GET /v1/usage` | query `from?`, `to?` (RFC 3339 timestamps) | `{total: Usage, threads: [{thread_id, title, usage}]}` | Safe |
-| `GET /v1/models` | | `{models: [{id, name}]}`: the models a thread may use | Safe |
+| `GET /v1/models` | | `{models: [ModelInfo]}`: the models a thread may use, in the order a picker shows them. `ModelInfo` is `{id, name, description?, efforts?, default_effort?, featured}`: `name` is for people (`Opus 5.5`), `efforts` the values `effort` may take, least first (absent: the model takes none), and `featured` puts it in the picker's first list; the rest go under "More models". A model the server's catalog does not know is listed with its id as its name and nothing else. | Safe |
 | `PUT /v1/devices/{device_id}` | `apns_token` (hex), `environment` (`sandbox`, `production`; anything else is 400 `invalid_request`), `bundle_id` (one of the apps the service is configured to push to; any other is 400 `invalid_request`. When the service sends no pushes, any bundle id of the right shape is stored: letters, digits, dots and dashes, at most 155 characters) | 204. A `device_id` that is not a UUID is 400 `invalid_request`. Registers the device for push. An APNs token belongs to one device of one user at a time: registering it removes it from any other device row, of any user. A user has at most 10 devices with a token: registering an eleventh is 400 `invalid_request`, while registering a `device_id` the user already has is always allowed. | Upsert; repeating has no further effect |
 | `DELETE /v1/devices/{device_id}` | | 204 | 204 whether or not the device exists |
 | `GET /v1/secrets` | | `{secrets: [{name, updated_at}]}`; values are never returned | Safe |

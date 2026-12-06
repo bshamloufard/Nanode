@@ -1061,6 +1061,7 @@ async fn create(ctx: &Ctx, a: &NewArgs) -> anyhow::Result<Created> {
             title: a.title.clone(),
             repo,
             model: a.model.clone(),
+            effort: None,
             message,
         })
         .await?;

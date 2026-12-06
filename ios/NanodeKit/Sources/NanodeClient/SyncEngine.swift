@@ -1186,12 +1186,12 @@ public actor SyncEngine {
     /// the thread's id.
     @discardableResult
     public func createThread(
-        id: UUIDString = .random(), repo: RepoRef? = nil, model: String? = nil, title: String? = nil,
-        message: String? = nil, mode: MessageMode? = nil
+        id: UUIDString = .random(), repo: RepoRef? = nil, model: String? = nil, effort: String? = nil,
+        title: String? = nil, message: String? = nil, mode: MessageMode? = nil
     ) -> UUIDString {
         let key = newLowercasedUUID()
         let body = CreateThreadRequest(
-            id: id, title: title, repo: repo, model: model,
+            id: id, title: title, repo: repo, model: model, effort: effort,
             message: message.map { NewMessage(clientMsgID: key, text: $0, mode: mode) })
         add(OutboxRow(clientMsgID: key, threadID: id, kind: .createThread(body), createdAt: Timestamp(clock.now())))
         emitThreads()

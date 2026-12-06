@@ -49,6 +49,7 @@ impl MemBackend {
                 thread_id: Uuid::new_v4(),
                 user_id: Uuid::new_v4(),
                 model: model.to_owned(),
+                effort: None,
                 repo: repo.map(|(owner, name)| RepoName {
                     owner: owner.to_owned(),
                     name: name.to_owned(),

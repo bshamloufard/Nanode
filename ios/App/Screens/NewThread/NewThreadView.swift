@@ -1,12 +1,12 @@
 import SwiftUI
 
-/// "What should the agent work on?": pick a repository, a base branch and a
-/// model, describe the task, send. Recent threads sit underneath to reopen.
+/// "What should the agent work on?": pick a repository, a base branch, a
+/// model and its effort, describe the task, send. Recent threads sit underneath to reopen.
 struct NewThreadView: View {
     let state: NewThreadState
     let openSidebar: () -> Void
     let selectThread: (String) -> Void
-    let create: (RepoChoice?, String?, String?, String) -> Void
+    let create: (RepoChoice?, String?, String?, String?, String) -> Void
     /// Opens Settings on the GitHub page.
     let linkGitHub: () -> Void
 
@@ -15,6 +15,9 @@ struct NewThreadView: View {
     @State private var repoChosen = false
     @State private var branch: String?
     @State private var modelID: String?
+    /// Picked in the model sheet; nil runs the model's default.
+    @State private var effort: String?
+    @State private var pickingModel = false
     @State private var editingBranch = false
     @State private var branchDraft = ""
     @State private var pickingRepo = false
@@ -38,11 +41,9 @@ struct NewThreadView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                // The mark, the question, and under it the repository it
-                // is asked of: a heading and its caption.
+                // The question, and under it the repository it is asked
+                // of: a heading and its caption.
                 VStack(alignment: .leading, spacing: 0) {
-                    BrandMark(.medium)
-                        .padding(.bottom, Spacing.xl)
                     Text("What should the agent work on?")
                         .type(.display)
                         .foregroundStyle(Palette.text)
@@ -79,6 +80,10 @@ struct NewThreadView: View {
                 branch = nil
                 pickingRepo = false
             }
+        }
+        .sheet(isPresented: $pickingModel) {
+            ModelSheet(models: state.models, modelID: Binding(get: { model?.id }, set: { modelID = $0 }),
+                       effort: $effort)
         }
         .alert("Base branch", isPresented: $editingBranch) {
             TextField("main", text: $branchDraft)
@@ -237,20 +242,15 @@ struct NewThreadView: View {
                     .accessibilityLabel("Base branch: \(effectiveBranch ?? "default")")
                 }
                 if !state.models.isEmpty {
-                    Menu {
-                        Picker("Model", selection: Binding(
-                            get: { model?.id },
-                            set: { modelID = $0 }
-                        )) {
-                            ForEach(state.models) { m in
-                                Text(m.name).tag(Optional(m.id))
-                            }
-                        }
+                    Button {
+                        composerFocused = false
+                        pickingModel = true
                     } label: {
-                        ChipLabel(text: model?.name ?? "Model", chevron: .down)
+                        ChipLabel(text: modelSummary, chevron: .down)
                     }
+                    .buttonStyle(.press())
                     .inBar()
-                    .accessibilityLabel("Model: \(model?.name ?? "default")")
+                    .accessibilityLabel("Model: \(modelSummary)")
                 }
                 Spacer(minLength: 0)
                 SendButton(enabled: canSend, action: send)
@@ -260,10 +260,19 @@ struct NewThreadView: View {
         .floatingBar()
     }
 
+    /// "Opus 5.5 · High": the model, and its effort when it takes one.
+    private var modelSummary: String {
+        guard let model else { return "Model" }
+        guard let level = model.effort(effort) else { return model.name }
+        return "\(model.name) · \(EffortLabel.name(level))"
+    }
+
     private func send() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        create(repo, repo == nil ? nil : effectiveBranch, model?.id, text)
+        // Only an effort the model takes, and none for its default.
+        let chosen = effort.flatMap { e in model?.efforts.contains(e) == true ? e : nil }
+        create(repo, repo == nil ? nil : effectiveBranch, model?.id, chosen, text)
         draft = ""
         composerFocused = false
     }

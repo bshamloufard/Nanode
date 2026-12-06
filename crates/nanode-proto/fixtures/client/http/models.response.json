@@ -1,6 +1,1 @@
-{
-  "models": [
-    { "id": "claude-opus-5-5", "name": "Claude Opus 5.5" },
-    { "id": "claude-sonnet-5", "name": "Claude Sonnet 5" }
-  ]
-}
+{"models":[{"id":"claude-opus-5-5","name":"Opus 5.5","description":"For complex work and everyday tasks","efforts":["low","medium","high","xhigh","max"],"default_effort":"medium","featured":true},{"id":"claude-opus-4-8","name":"claude-opus-4-8","featured":false}]}

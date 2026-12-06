@@ -38,7 +38,7 @@ final class DemoAppModel: AppModel {
         session = .signedIn
         sidebar = SidebarState(rows: [], selectedID: nil, accountName: SampleData.account,
                                spendText: "$18.40 this month", budgetFraction: 0.46, connection: .live)
-        newThread = NewThreadState(repos: SampleData.repos, models: SampleData.models, defaultModelID: "opus",
+        newThread = NewThreadState(repos: SampleData.repos, models: SampleData.models, defaultModelID: "claude-opus-5-5",
                                    recent: [], connection: .live, githubLinked: true, isLoadingRepos: false)
         settings = SampleSettings.state(email: SampleData.account, server: SampleData.server, version: Self.version)
 
@@ -135,7 +135,7 @@ final class DemoAppModel: AppModel {
         AppActions(
             selectThread: { [weak self] id in self?.select(id) },
             newThread: { [weak self] in self?.showNewThread() },
-            createThread: { [weak self] repo, branch, modelID, text in
+            createThread: { [weak self] repo, branch, _, _, text in
                 self?.startDemo(text: text, repo: repo, branch: branch, jumpTo: .sent)
             },
             archive: { [weak self] id in self?.remove(id, toast: "Archived") },

@@ -14,11 +14,20 @@ enum SampleData {
         RepoChoice(owner: "acme", name: "web", defaultBranch: "main"),
     ]
 
-    static let models: [ModelChoice] = [
-        ModelChoice(id: "opus", name: "Opus 4.5"),
-        ModelChoice(id: "sonnet", name: "Sonnet 4.5"),
-        ModelChoice(id: "haiku", name: "Haiku 4.5"),
-    ]
+    /// The server's catalog (`crates/nanode-control/src/models.rs`).
+    static let models: [ModelChoice] = {
+        let efforts = ["low", "medium", "high", "xhigh", "max"]
+        return [
+            ModelChoice(id: "claude-opus-5-5", name: "Opus 5.5", description: "For complex work and everyday tasks",
+                        efforts: efforts, defaultEffort: "medium"),
+            ModelChoice(id: "claude-fable-5-2", name: "Fable 5.2", description: "For your toughest challenges",
+                        efforts: efforts, defaultEffort: "high"),
+            ModelChoice(id: "claude-sonnet-5-5", name: "Sonnet 5.5", description: "Most efficient for simpler tasks",
+                        efforts: efforts, defaultEffort: "high"),
+            ModelChoice(id: "claude-haiku-5-5", name: "Haiku 5.5", description: "Fastest for quick tasks",
+                        efforts: efforts, defaultEffort: "medium"),
+        ]
+    }()
 
     static func ago(_ seconds: TimeInterval) -> Date { Date.now.addingTimeInterval(-seconds) }
 

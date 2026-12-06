@@ -27,9 +27,7 @@ struct SignInView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     VStack(alignment: .leading, spacing: Spacing.s) {
-                        BrandMark(.large)
-                            .padding(.bottom, Spacing.l)
-                        Text("Sign in")
+                        Text("Sign in to Nanode")
                             .type(.display)
                             .foregroundStyle(Palette.text)
                             .accessibilityAddTraits(.isHeader)
