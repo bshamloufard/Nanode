@@ -284,7 +284,7 @@ final class TerminalController {
                 attachSelected()
             } else {
                 state.phase = .stopped(
-                    message: "The terminal closed. The thread may be asleep: typing a message wakes it, and so does opening the terminal again.",
+                    message: "The terminal closed. The machine may be paused: typing a message wakes it, and so does opening the terminal again.",
                     retry: true)
             }
         case .connectionLost:

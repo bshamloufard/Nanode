@@ -418,7 +418,7 @@ async fn an_old_token_stays_refused_and_a_new_sign_in_starts_an_empty_account() 
     let fresh = app.jwks.token_issued(user, Utc::now().timestamp() + 2, 3600);
     let (s, me) = app.get(&fresh, "/v1/me").await;
     assert_eq!(s, 200, "{me}");
-    assert_eq!(me["settings"]["idle_to_warm_secs"], 600);
+    assert_eq!(me["settings"]["idle_to_warm_secs"], 300);
     let (s, list) = app.get(&fresh, "/v1/threads").await;
     assert_eq!(s, 200);
     assert_eq!(list["threads"], json!([]));

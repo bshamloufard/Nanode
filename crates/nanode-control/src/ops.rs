@@ -1,5 +1,6 @@
-//! What a client can ask of a thread, shared by the HTTP API and the client
-//! socket: send a message, abort the open turn, decide an approval.
+//! What a client can ask of a thread: send a message, abort the open turn,
+//! decide an approval (each shared by the HTTP API and the client socket),
+//! and pause the machine.
 
 use nanode_proto::ErrorCode;
 use nanode_proto::client::MAX_MESSAGE_TEXT_BYTES;
@@ -99,6 +100,52 @@ pub async fn abort(core: &Core, user_id: Uuid, thread_id: Uuid) -> ApiResult<()>
     }
     send_abort(core, &thread, AbortReason::User).await?;
     Ok(())
+}
+
+/// Pause the thread's machine now, by the same path as an idle pause: the
+/// capsule is written first, so nothing is lost. Nothing to do for a
+/// thread with no machine running. Refused while a turn runs or an input
+/// waits for one, and while the machine is still starting.
+pub async fn pause(core: &Core, user_id: Uuid, thread_id: Uuid) -> ApiResult<()> {
+    let thread = writable_thread(core, user_id, thread_id).await?;
+    if !pausable(&thread)? || core.pause_now(thread_id).await? {
+        return Ok(());
+    }
+    // It changed since it was read: answer for what it is now.
+    let now = writable_thread(core, user_id, thread_id).await?;
+    if pausable(&now)? {
+        return Err(still_starting());
+    }
+    Ok(())
+}
+
+/// Whether the user's pause moves `thread`: `false` when no machine of it
+/// runs to pause (`pausing` already, asleep, or `failed`, whose machine is
+/// destroyed or kept paused).
+fn pausable(thread: &ThreadRow) -> ApiResult<bool> {
+    match thread.state() {
+        ThreadState::Active if thread.open_turn_id.is_some() || thread.has_pending_inputs() => {
+            Err(ApiError::new(
+                ErrorCode::TurnOpen,
+                "A turn is running. Stop it first, then pause.",
+            ))
+        }
+        ThreadState::Active if thread.restore_n.is_some() => Err(still_starting()),
+        ThreadState::Active => Ok(true),
+        ThreadState::Pausing
+        | ThreadState::Warm
+        | ThreadState::Archiving
+        | ThreadState::Cold
+        | ThreadState::Failed => Ok(false),
+        _ => Err(still_starting()),
+    }
+}
+
+fn still_starting() -> ApiError {
+    ApiError::new(
+        ErrorCode::ThreadNotActive,
+        "The thread's machine is still starting; pause it once it runs.",
+    )
 }
 
 /// Ask the daemon to stop the turn that was open in `thread` with `reason`.

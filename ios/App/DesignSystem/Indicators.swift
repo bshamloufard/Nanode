@@ -3,6 +3,9 @@ import SwiftUI
 /// A state dot. Pulsing (the prototype's tern-pulse: opacity 1 → .35, scale
 /// 1 → .8) means something is happening right now.
 struct StatusDot: View {
+    /// Beside small text: a header's status line.
+    static let small: CGFloat = 6
+
     var color: Color
     var size: CGFloat = 8
     var pulsing = false

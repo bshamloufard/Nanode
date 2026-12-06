@@ -69,6 +69,22 @@ pub struct Thread {
     pub archived: bool,
     /// True when it should be awake but the user is at `max_active_threads`.
     pub waiting_for_slot: bool,
+    /// When its machine pauses if nothing uses it first: set while `active`
+    /// with no turn open, moved by every use.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::time::ts_opt"
+    )]
+    pub pauses_at: Option<DateTime<Utc>>,
+    /// When its paused machine is shut down and only the saved work is
+    /// kept: set while `warm`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::time::ts_opt"
+    )]
+    pub shuts_down_at: Option<DateTime<Utc>>,
     /// Its usage so far.
     pub usage: Usage,
 }
@@ -375,7 +391,7 @@ pub struct Me {
 /// A user's settings, as `GET /v1/me` and `PATCH /v1/me/settings` return them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
-    /// Idle time before an active thread pauses. 60 to 86400; default 600.
+    /// Idle time before an active thread pauses. 60 to 86400; default 300.
     pub idle_to_warm_secs: u64,
     /// Warm time before a thread is archived. 3600 to 2592000; default 259200.
     pub warm_to_cold_secs: u64,
@@ -869,7 +885,7 @@ mod tests {
         }
 
         let mut settings = Settings {
-            idle_to_warm_secs: 600,
+            idle_to_warm_secs: 300,
             warm_to_cold_secs: 259_200,
             max_active_threads: 5,
             max_turn_secs: 7200,

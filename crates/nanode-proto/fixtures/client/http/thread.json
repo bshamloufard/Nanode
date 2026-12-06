@@ -12,6 +12,7 @@
   "created_at": "2026-12-02T22:00:00.000Z",
   "archived": false,
   "waiting_for_slot": false,
+  "pauses_at": "2026-12-03T01:07:03.123Z",
   "usage": {
     "input_tokens": 512330, "output_tokens": 40210, "cache_read_tokens": 2802100, "cache_write_tokens": 101200,
     "model_calls": 88, "model_cost_usd_micros": 6120440,

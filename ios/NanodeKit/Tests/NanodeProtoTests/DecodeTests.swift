@@ -21,6 +21,11 @@ struct DecodeTests {
         #expect(t.usage.modelCostUSDMicros == 6_120_440)
         #expect(t.usage.storedBytes == 63_110_211)
         #expect(!t.archived && !t.waitingForSlot)
+        #expect(t.pausesAt?.rfc3339 == "2026-12-03T01:07:03.123Z" && t.shutsDownAt == nil)
+
+        let warm = try Fixtures.decode(NanodeThread.self, "client/http/thread__warm.json")
+        #expect(warm.state == .warm && warm.pausesAt == nil)
+        #expect(warm.shutsDownAt?.rfc3339 == "2026-12-06T01:08:10.400Z")
 
         let unknown = try Fixtures.decode(NanodeThread.self, "client/http/thread__unknown_state.json")
         #expect(unknown.state.rawValue == "hibernating")
@@ -29,12 +34,13 @@ struct DecodeTests {
         let noRepo = try Fixtures.decode(NanodeThread.self, "client/http/thread__no_repo_cold_waiting.json")
         #expect(noRepo.repo == nil)
         #expect(noRepo.state == .cold && noRepo.waitingForSlot)
+        #expect(noRepo.pausesAt == nil && noRepo.shutsDownAt == nil)
     }
 
     @Test func meAndSettings() throws {
         let me = try Fixtures.decode(Me.self, "client/http/me.json")
         #expect(me.userID == "7c0f5a9e-2d4b-4e8a-9c1f-6b3e2a1d0c55")
-        #expect(me.settings.idleToWarmSecs == 600 && me.settings.maxActiveThreads == 5)
+        #expect(me.settings.idleToWarmSecs == 300 && me.settings.maxActiveThreads == 5)
         #expect(me.settings.notify == Notify())
         #expect(me.limits == Limits(maxActiveThreads: 10, deletesSignIn: true))
         let models = try Fixtures.decode(ModelList.self, "client/http/models.response.json")

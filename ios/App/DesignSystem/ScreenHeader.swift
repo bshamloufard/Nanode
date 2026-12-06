@@ -2,11 +2,14 @@ import SwiftUI
 
 /// The floating header every full-screen place shares: a leading control,
 /// a centred title with an optional monospaced subtitle, and trailing
-/// controls. With no trailing controls the title still centres.
+/// controls. With no trailing controls the title still centres. A
+/// `status` in place of the subtitle makes the title a control.
 struct ScreenHeader<Leading: View, Trailing: View>: View {
     var title: String?
     var subtitle: String?
     var subtitleColor: Color = Palette.textTertiary
+    /// A state under the title that opens more about it; wins over `subtitle`.
+    var status: HeaderStatus?
     /// Fades scrolled content out under the header.
     var fades = false
     @ViewBuilder var leading: Leading
@@ -15,23 +18,15 @@ struct ScreenHeader<Leading: View, Trailing: View>: View {
     var body: some View {
         HStack(spacing: Spacing.s) {
             leading
-            VStack(spacing: Spacing.xxs) {
-                if let title {
-                    Text(title)
-                        .type(.rowTitle, weight: .semibold)
-                        .foregroundStyle(Palette.text)
-                        .lineLimit(1)
+            if let status {
+                Button(action: status.action) {
+                    titles.frame(minHeight: Layout.tapTarget)
                 }
-                if let subtitle {
-                    Text(subtitle)
-                        .type(.monoSmall)
-                        .foregroundStyle(subtitleColor)
-                        .lineLimit(1)
-                }
+                .buttonStyle(.press())
+                .accessibilityHint(status.hint)
+            } else {
+                titles
             }
-            .frame(maxWidth: .infinity)
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(title == nil ? [] : .isHeader)
             trailing
         }
         .padding(.horizontal, Layout.edge)
@@ -42,6 +37,72 @@ struct ScreenHeader<Leading: View, Trailing: View>: View {
             // be read through it.
             if fades { EdgeFade(height: 190, solid: 0.7).offset(y: 44) }
         }
+    }
+
+    private var titles: some View {
+        VStack(spacing: Spacing.xxs) {
+            if let title {
+                Text(title)
+                    .type(.rowTitle, weight: .semibold)
+                    .foregroundStyle(Palette.text)
+                    .lineLimit(1)
+            }
+            if let status {
+                HeaderStatusLine(status: status)
+            } else if let subtitle {
+                Text(subtitle)
+                    .type(.monoSmall)
+                    .foregroundStyle(subtitleColor)
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(title == nil ? [] : .isHeader)
+    }
+}
+
+/// A header's subtitle as a control, like a title menu: a state dot, a few
+/// words, and a chevron that says a tap opens more.
+struct HeaderStatus {
+    var dot: Color
+    var pulsing = false
+    /// The words at a moment. Asked again every second while `ticks`.
+    var text: (Date) -> String
+    /// The words count down.
+    var ticks = false
+    /// What a tap opens, for VoiceOver.
+    var hint: String
+    var action: () -> Void
+}
+
+private struct HeaderStatusLine: View {
+    let status: HeaderStatus
+
+    var body: some View {
+        HStack(spacing: Spacing.xs + Spacing.xxs) {
+            StatusDot(color: status.dot, size: StatusDot.small, pulsing: status.pulsing)
+                .animation(Motion.tone, value: status.dot)
+            Group {
+                if status.ticks {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in line(context.date) }
+                } else {
+                    line(.now)
+                }
+            }
+            Image(systemName: "chevron.down")
+                .icon(.micro)
+                .foregroundStyle(Palette.textTertiary)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private func line(_ now: Date) -> some View {
+        Text(status.text(now))
+            .type(.caption, weight: .medium)
+            .monospacedDigit()
+            .foregroundStyle(Palette.textSecondary)
+            .lineLimit(1)
     }
 }
 

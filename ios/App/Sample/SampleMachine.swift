@@ -53,6 +53,22 @@ enum DemoLaunch {
     }
 
     @MainActor private static var workspaceTaken = false
+
+    /// `-demoSheet machine` opens the thread's machine sheet at launch,
+    /// once, over whichever scene.
+    @MainActor static func takeMachineSheet() -> Bool {
+        #if DEBUG
+        guard !machineSheetTaken else { return false }
+        machineSheetTaken = true
+        let arguments = ProcessInfo.processInfo.arguments
+        guard let i = arguments.firstIndex(of: "-demoSheet"), arguments.indices.contains(i + 1) else { return false }
+        return arguments[i + 1] == "machine"
+        #else
+        return false
+        #endif
+    }
+
+    @MainActor private static var machineSheetTaken = false
 }
 
 /// The demo's stand-in for the live view: a drawn desktop with a browser

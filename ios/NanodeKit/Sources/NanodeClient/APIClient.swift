@@ -118,6 +118,12 @@ public final class APIClient: Sendable {
         _ = try await call("POST", "/v1/threads/\(id)/abort")
     }
 
+    /// `POST /v1/threads/{id}/pause`: pause an idle `active` thread now. 409
+    /// `turn_open` while a turn runs.
+    public func pause(_ id: UUIDString) async throws {
+        _ = try await call("POST", "/v1/threads/\(id)/pause")
+    }
+
     /// `POST /v1/threads/{id}/approvals/{approval_id}`.
     public func decide(_ id: UUIDString, approvalID: UUIDString, decision: ApprovalDecision) async throws {
         _ = try await call(
@@ -155,6 +161,12 @@ public final class APIClient: Sendable {
     /// `POST /v1/threads/{id}/desktop/control`.
     public func desktopControl(_ id: UUIDString, holder: ControlHolder) async throws {
         _ = try await call("POST", "/v1/threads/\(id)/desktop/control", body: DesktopControlRequest(holder: holder))
+    }
+
+    /// `POST /v1/threads/{id}/desktop/keepalive`: the user still drives the
+    /// desktop, so its machine stays awake. Only while the user holds control.
+    public func desktopKeepalive(_ id: UUIDString) async throws {
+        _ = try await call("POST", "/v1/threads/\(id)/desktop/keepalive")
     }
 
     // MARK: - Account

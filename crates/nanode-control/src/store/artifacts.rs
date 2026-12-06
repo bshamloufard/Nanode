@@ -21,7 +21,7 @@ use super::capsules::to_i64;
 use super::events::{NewEvent, append_into};
 use super::requests::finish;
 use super::usage::{held_bytes, lock_thread_owner, record_storage};
-use super::{Committed, Store, StoreResult, StoredResponse, ThreadRow};
+use super::{Committed, Store, StoreResult, StoredResponse, THREAD_COLS, ThreadRow};
 use crate::objects::artifact_key;
 
 /// What `artifact.begin` records.
@@ -423,19 +423,24 @@ impl Store {
         Ok(thread)
     }
 
-    /// A user asked something of their `active` thread's machine (a live
-    /// view, the desktop's control): the idle clock starts again. Nothing
-    /// for a thread that is not the user's or not `active`.
-    pub async fn touch_used(&self, user_id: Uuid, thread_id: Uuid) -> StoreResult<bool> {
-        Ok(sqlx::query(
-            "UPDATE threads SET last_used_at = now() WHERE id = $1 AND user_id = $2 AND state = 'active'",
-        )
-        .bind(thread_id)
-        .bind(user_id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected()
-            == 1)
+    /// A user used their `active` thread's machine (a live view, the
+    /// desktop, a terminal): the idle clock starts again. With no turn open
+    /// that moves `pauses_at`, so `rev` too, and the row is returned for a
+    /// `thread.patch`; `None` otherwise. Nothing is done for a thread that
+    /// is not the user's or not `active`.
+    pub async fn touch_used(&self, user_id: Uuid, thread_id: Uuid) -> StoreResult<Option<ThreadRow>> {
+        let sql = format!(
+            "UPDATE threads SET last_used_at = now(),
+               rev = rev + CASE WHEN open_turn_id IS NULL THEN 1 ELSE 0 END
+             WHERE id = $1 AND user_id = $2 AND state = 'active'
+             RETURNING {THREAD_COLS}"
+        );
+        let row: Option<ThreadRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(thread_id)
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.filter(|t| t.open_turn_id.is_none()))
     }
 }
 

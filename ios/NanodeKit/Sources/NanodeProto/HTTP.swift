@@ -50,13 +50,20 @@ public struct NanodeThread: Codable, Hashable, Sendable, Identifiable {
     public var archived: Bool
     /// True when it should be awake but has no machine yet.
     public var waitingForSlot: Bool
+    /// When its machine pauses if nothing uses it first: set while `active`
+    /// with no turn open, moved by every use.
+    public var pausesAt: Timestamp?
+    /// When its paused machine is shut down and only the saved work is
+    /// kept: set while `warm`.
+    public var shutsDownAt: Timestamp?
     public var usage: Usage
 
     public init(
         id: UUIDString, title: String, repo: RepoRef? = nil, model: String, effort: String? = nil,
         state: ThreadState, rev: Int64,
         lastSeq: Int64, lastReadSeq: Int64, lastActivityAt: Timestamp, createdAt: Timestamp,
-        archived: Bool = false, waitingForSlot: Bool = false, usage: Usage = Usage()
+        archived: Bool = false, waitingForSlot: Bool = false, pausesAt: Timestamp? = nil,
+        shutsDownAt: Timestamp? = nil, usage: Usage = Usage()
     ) {
         self.id = id
         self.title = title
@@ -71,6 +78,8 @@ public struct NanodeThread: Codable, Hashable, Sendable, Identifiable {
         self.createdAt = createdAt
         self.archived = archived
         self.waitingForSlot = waitingForSlot
+        self.pausesAt = pausesAt
+        self.shutsDownAt = shutsDownAt
         self.usage = usage
     }
 
@@ -85,6 +94,8 @@ public struct NanodeThread: Codable, Hashable, Sendable, Identifiable {
         case createdAt = "created_at"
         case archived
         case waitingForSlot = "waiting_for_slot"
+        case pausesAt = "pauses_at"
+        case shutsDownAt = "shuts_down_at"
         case usage
     }
 }
@@ -490,7 +501,7 @@ public struct Me: Codable, Hashable, Sendable {
 
 /// A user's settings, as `GET /v1/me` and `PATCH /v1/me/settings` return them.
 public struct Settings: Codable, Hashable, Sendable {
-    /// 60 to 86400; default 600.
+    /// 60 to 86400; default 300.
     public var idleToWarmSecs: Int64
     /// 3600 to 2592000; default 259200.
     public var warmToColdSecs: Int64
@@ -507,7 +518,7 @@ public struct Settings: Codable, Hashable, Sendable {
     public var notify: Notify
 
     public init(
-        idleToWarmSecs: Int64 = 600, warmToColdSecs: Int64 = 259_200, maxActiveThreads: Int = 5,
+        idleToWarmSecs: Int64 = 300, warmToColdSecs: Int64 = 259_200, maxActiveThreads: Int = 5,
         maxTurnSecs: Int64 = 7200, threadBudgetUSDMicros: Int64 = 0, monthlyBudgetUSDMicros: Int64 = 0,
         defaultModel: String, notify: Notify = Notify()
     ) {

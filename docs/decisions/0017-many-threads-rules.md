@@ -37,6 +37,12 @@ limits say.**
    the thread is paused and marked failed; the user's next message starts
    it again. *Why:* a daemon that had been taken over could keep its
    machine, and its slot, for ever.
+   *Amended 2026-12-06:* the user sees the rule at work and can act on it.
+   A thread shows when its machine pauses if nothing uses it first
+   (`pauses_at`) and, once paused, when it is shut down (`shuts_down_at`);
+   the user can pause an idle machine at once (`POST …/pause`), by the same
+   path as an idle pause, but never in the middle of a turn. The default
+   idle time is five minutes, not ten.
 5. **The service-wide cap is shared.** The next free slot goes to the
    waiting user who holds the fewest. While another user waits, an idle
    thread of a user above their share is paused after a minute instead of

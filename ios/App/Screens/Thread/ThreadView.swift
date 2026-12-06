@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// One thread: the floating header, the timeline, the status pill, the
-/// composer and the decision sheet.
+/// composer, the decision sheet and the machine sheet.
 struct ThreadView: View {
     let state: ThreadScreenState
     let actions: ThreadActions
@@ -11,6 +11,8 @@ struct ThreadView: View {
     @Binding var sheetUp: Bool
 
     @State private var presentedApprovalID: String?
+    /// The machine sheet, opened from the header's status line.
+    @State private var machineSheetUp = false
     /// A tapped link, shown before it opens outside the app.
     @State private var pendingLink: String?
     @State private var focusComposer = false
@@ -87,12 +89,16 @@ struct ThreadView: View {
                 )
             }
         }
+        .bottomSheet(isPresented: machineSheetUp, dismiss: dismissMachineSheet) {
+            MachineSheet(power: state.power, pause: actions.pause, stopTurn: actions.abort, dismiss: dismissMachineSheet)
+        }
         .animation(Motion.tone, value: state.machine.status == .agentDriving)
         // An approval that was already waiting does not spring up when the
         // thread opens; the pill's Review and the card open it.
         .onAppear {
             actions.markRead()
             if let mode = DemoLaunch.takeWorkspaceMode() { workspaceMode = mode }
+            if DemoLaunch.takeMachineSheet() { presentMachineSheet() }
         }
         .onChange(of: state.entries.count) { _, _ in actions.markRead() }
         .onChange(of: state.pendingApproval?.id) { old, new in
@@ -102,7 +108,7 @@ struct ThreadView: View {
         .sheet(item: $workspaceMode) { mode in
             WorkspaceSheet(
                 threadID: state.id, mode: mode,
-                asleep: state.machine.status == .asleep || state.machine.status == .failed,
+                asleep: state.machine.status.isOff || state.machine.status == .failed,
                 actions: workspace)
         }
         .linkConfirmation($pendingLink) { url in systemOpenURL(url) }
@@ -110,8 +116,23 @@ struct ThreadView: View {
 
     private func present(_ approvalID: String) {
         withAnimation(Motion.arrive(reduced: reduceMotion)) {
+            machineSheetUp = false
             presentedApprovalID = approvalID
             sheetUp = true
+        }
+    }
+
+    private func presentMachineSheet() {
+        withAnimation(Motion.arrive(reduced: reduceMotion)) {
+            machineSheetUp = true
+            sheetUp = true
+        }
+    }
+
+    private func dismissMachineSheet() {
+        withAnimation(Motion.dismiss(reduced: reduceMotion)) {
+            machineSheetUp = false
+            sheetUp = false
         }
     }
 
@@ -124,10 +145,13 @@ struct ThreadView: View {
 
     // MARK: Header
 
+    /// The machine's state under the title; the connection's while it is
+    /// not live, as that makes the state stale.
     private var header: some View {
         ScreenHeader(
-            title: state.title, subtitle: subtitleText,
+            title: state.title, subtitle: connectionText,
             subtitleColor: state.connection == .offline ? Palette.red : Palette.textTertiary,
+            status: state.connection == .live ? machineStatus : nil,
             fades: true
         ) {
             IconButton(label: "Threads", action: openSidebar) { MenuGlyph() }
@@ -137,12 +161,19 @@ struct ThreadView: View {
         }
     }
 
-    private var subtitleText: String {
+    private var connectionText: String? {
         switch state.connection {
-        case .live: state.subtitle
+        case .live: nil
         case .connecting: "Connecting…"
         case .offline: "Offline"
         }
+    }
+
+    private var machineStatus: HeaderStatus {
+        let power = state.power
+        return HeaderStatus(
+            dot: power.tone.color, pulsing: power.pulsing, text: power.headline(now:), ticks: power.counts,
+            hint: "Shows whether the machine is running and what it costs", action: presentMachineSheet)
     }
 
     // MARK: Pill and composer

@@ -1474,6 +1474,12 @@ public actor SyncEngine {
         try await api.abort(tid)
     }
 
+    /// Pause an idle thread's machine now (`POST …/pause`); `thread.patch`
+    /// follows with `pausing`, then `warm`.
+    public func pause(_ tid: UUIDString) async throws {
+        try await api.pause(tid)
+    }
+
     /// Approve or deny an approval (`POST …/approvals/{id}`);
     /// `approval.resolved` follows in the log.
     public func decide(threadID tid: UUIDString, approvalID: UUIDString, decision: ApprovalDecision) async throws {

@@ -29,6 +29,7 @@ public struct ErrorCode: OpenEnum, Error {
     public static let accountDeleting: Self = "account_deleting"
     public static let threadDeleting: Self = "thread_deleting"
     public static let desktopUnavailable: Self = "desktop_unavailable"
+    public static let turnOpen: Self = "turn_open"
     public static let payloadTooLarge: Self = "payload_too_large"
     public static let rateLimited: Self = "rate_limited"
     public static let `internal`: Self = "internal"
@@ -88,6 +89,7 @@ public struct ErrorCode: OpenEnum, Error {
         .accountDeleting,
         .threadDeleting,
         .desktopUnavailable,
+        .turnOpen,
         .payloadTooLarge,
         .rateLimited,
         .`internal`,
@@ -137,7 +139,7 @@ public struct ErrorCode: OpenEnum, Error {
         case .threadNotFound, .approvalNotFound, .artifactNotFound, .terminalNotFound, .pathNotFound, .notFound:
             404
         case .threadIDTaken, .approvalAlreadyResolved, .threadNotActive, .accountDeleting, .threadDeleting,
-            .terminalLimit, .desktopUnavailable:
+            .terminalLimit, .desktopUnavailable, .turnOpen:
             409
         case .payloadTooLarge: 413
         case .rateLimited: 429

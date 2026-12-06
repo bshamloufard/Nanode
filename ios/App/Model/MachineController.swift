@@ -1,6 +1,7 @@
 import Foundation
 import NanodeClient
 import NanodeProto
+import OSLog
 import UIKit
 
 /// The machine panel's live view and control, against the backend.
@@ -16,10 +17,16 @@ import UIKit
 ///   `caught_up.desktop`), not from what was last asked.
 /// - Leaving (the panel closing, the app going to the background, another
 ///   thread, signing out) hands control back and drops the page, every time.
+/// - While the user drives, the server cannot see that the machine is in
+///   use: a keepalive every minute stops it pausing under their hands.
 @MainActor
 final class MachineController {
     private(set) var state = MachineViewState.idle {
-        didSet { if state != oldValue { onChange(state) } }
+        didSet {
+            guard state != oldValue else { return }
+            onChange(state)
+            keepAlive()
+        }
     }
     var onChange: (MachineViewState) -> Void = { _ in }
     var onMessage: (String) -> Void = { _ in }
@@ -39,6 +46,7 @@ final class MachineController {
     private var requestTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private var pendingTimeout: Task<Void, Never>?
+    private var keepaliveTask: Task<Void, Never>?
     /// Bumped on every leave: an answer to an older ask is thrown away
     /// (its URL never reaches the screen).
     private var generation = 0
@@ -382,7 +390,38 @@ final class MachineController {
         }
     }
 
+    // MARK: Keepalive
+
+    /// While the user drives, `POST …/desktop/keepalive` every minute. The
+    /// first waits a minute: taking control already counted as use. Stops
+    /// with control (hand back, leave, background, another thread). A
+    /// failure is not shown and the next minute tries again: if control is
+    /// gone, `desktop.state` says so and ends this.
+    private func keepAlive() {
+        guard state.userInControl, let api, let threadID else {
+            keepaliveTask?.cancel()
+            keepaliveTask = nil
+            return
+        }
+        guard keepaliveTask == nil else { return }
+        let generation = self.generation
+        keepaliveTask = Task {
+            while true {
+                try? await Task.sleep(for: .seconds(60))
+                guard !Task.isCancelled, generation == self.generation, self.state.userInControl else { return }
+                do {
+                    try await api.desktopKeepalive(threadID)
+                } catch {
+                    let code = (error as? APIError)?.code.rawValue ?? "failed"
+                    Self.logger.debug("keepalive not sent: \(code, privacy: .public)")
+                }
+            }
+        }
+    }
+
     // MARK: Small things
+
+    private static let logger = Logger(subsystem: "dev.nanode.app", category: "machine")
 
     private static func control(_ desktop: DesktopInfo?) -> ControlState {
         guard let desktop, desktop.running else { return .none }
@@ -393,7 +432,7 @@ final class MachineController {
         guard let api = error as? APIError else { return "Control could not be changed" }
         switch api.code.rawValue {
         case "desktop_unavailable": return "The machine has no screen right now"
-        case "thread_not_active": return "The thread is asleep"
+        case "thread_not_active": return "The machine isn't running"
         case "rate_limited": return "Too many requests; try again in a moment"
         default: return api.isNetwork ? "Can't reach the server" : (api.message.isEmpty ? api.code.rawValue : api.message)
         }

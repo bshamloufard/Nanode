@@ -86,7 +86,13 @@ final class LiveAppModel: AppModel {
                                    connection: .connecting, githubLinked: false, isLoadingRepos: false)
         settings = SettingsState(email: lastEmail ?? "", server: server.controlPlaneURL, version: Self.version)
         account = AccountController(email: lastEmail ?? "", server: server.controlPlaneURL, version: Self.version)
-        account.onChange = { [weak self] state in self?.settings = state }
+        account.onChange = { [weak self] state in
+            guard let self else { return }
+            // The machine sheet says when a paused machine shuts down.
+            let shutDownChanged = state.values?.warmToColdSecs != self.settings.values?.warmToColdSecs
+            self.settings = state
+            if shutDownChanged, self.open != nil { self.redrawThread() }
+        }
         account.onListsChanged = { [weak self] in self?.rebuildLists() }
         account.onMessage = { [weak self] text in self?.show(text) }
         account.onAccountGone = { [weak self] in self?.sessionEnded(.accountDeleting) }
@@ -130,6 +136,7 @@ final class LiveAppModel: AppModel {
         ThreadActions(
             send: { [weak self] text, mode in self?.send(text, mode: mode) },
             abort: { [weak self] in self?.abort() },
+            pause: { [weak self] in await self?.pause() ?? false },
             decide: { [weak self] approvalID, approve in self?.decide(approvalID, approve: approve) },
             openArtifact: { [weak self] id in self?.openArtifact(id) },
             loadOlder: { [weak self] in self?.loadOlder() },
@@ -569,6 +576,19 @@ final class LiveAppModel: AppModel {
         }
     }
 
+    /// `POST …/pause`; the patches that follow move the sheet to Pausing,
+    /// then Paused. A refusal (409 `turn_open`) is said in a toast.
+    private func pause() async -> Bool {
+        guard let current = open, let engine = signedIn?.engine else { return false }
+        do {
+            try await engine.pause(current.id)
+            return true
+        } catch {
+            show(Self.message(error))
+            return false
+        }
+    }
+
     /// Only ever called from a tap on the approval's own card or sheet.
     private func decide(_ approvalID: String, approve: Bool) {
         guard let current = open, let approval = UUIDString(approvalID), let engine = signedIn?.engine else { return }
@@ -639,7 +659,8 @@ final class LiveAppModel: AppModel {
             isLoadingOlder: current.isLoadingOlder,
             hasOlder: current.hasOlder,
             answeredApprovals: current.answered,
-            expiredArtifacts: current.expiredArtifacts))
+            expiredArtifacts: current.expiredArtifacts,
+            shutsDownAfterSecs: settings.values?.warmToColdSecs))
         next.entries = withChanges(next.entries, current: current, turnOpen: next.turnOpen)
         if thread != next { thread = next }
         machine.update(

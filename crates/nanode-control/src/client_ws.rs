@@ -407,7 +407,7 @@ impl Conn {
         if let Some(user_id) = target.touch {
             let (core, thread_id) = (self.core.clone(), target.thread_id);
             tokio::spawn(async move {
-                if let Err(e) = core.store.touch_used(user_id, thread_id).await {
+                if let Err(e) = core.touch_used(user_id, thread_id).await {
                     tracing::debug!(%thread_id, error = %e, "recording terminal use failed");
                 }
             });

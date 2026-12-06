@@ -36,7 +36,7 @@ nonisolated enum WorkspaceProblem: Error, Sendable, Equatable {
 
     var text: String {
         switch self {
-        case .asleep: "The thread is asleep. Send a message to wake it."
+        case .asleep: "The machine isn't running. Send a message to wake it."
         case .notFound: "That is no longer there."
         case .unavailable: "The machine did not answer in time. Try again."
         case .offline: "Can't reach the server."

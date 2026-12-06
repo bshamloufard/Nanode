@@ -90,7 +90,7 @@ nanode diff $T
 **2. Sleep and wake.** A thread with nothing to do goes to sleep: its
 machine is paused (*warm*), and later destroyed once its state is saved
 (*cold*). A message wakes it. Make the idle time a minute (the least
-allowed; the default is ten minutes), wait, then send a message:
+allowed; the default is five minutes), wait, then send a message:
 
 <!-- check-readme
 expect: warm

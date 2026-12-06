@@ -30,6 +30,7 @@ enum SampleData {
     }()
 
     static func ago(_ seconds: TimeInterval) -> Date { Date.now.addingTimeInterval(-seconds) }
+    static func ahead(_ seconds: TimeInterval) -> Date { Date.now.addingTimeInterval(seconds) }
 
     // MARK: Threads
 
@@ -75,9 +76,9 @@ enum SampleData {
         return ThreadScreenState(
             id: "stripe",
             title: "Stripe webhook retries",
-            subtitle: "northwind/api · fix/webhook-retries",
             tone: .user,
             machine: MachineState(title: "api-runner", subtitle: "Ubuntu 24.04 · 4 vCPU", status: .agentDriving, detail: "Waiting for your decision on the migration"),
+            power: MachinePowerState(phase: .running, turnOpen: true, shutsDownAfterSecs: 259_200, cost: "$0.90", repo: "northwind/api"),
             entries: [
                 .userMessage(UserMessageState(id: "m1", text: "Webhook deliveries that fail more than 3 times are dropped. Make retries back off exponentially and backfill the ones we lost last week.", isSteer: false, fate: .taken)),
                 .reasoning(ReasoningState(id: "r1", text: "The retry count lives in the `webhook_events` table; the worker reads `attempts` but never sets `next_attempt_at`. A backfill needs the dropped rows, which are still there with `status = 'dropped'`.", streaming: false, durationText: "6s")),
@@ -119,9 +120,9 @@ enum SampleData {
         ThreadScreenState(
             id: "nightly",
             title: "Nightly e2e on main",
-            subtitle: "northwind/checkout-web · main",
             tone: .failed,
             machine: MachineState(title: "e2e-runner", subtitle: "Ubuntu 24.04 · 8 vCPU", status: .failed, detail: "The machine stopped responding"),
+            power: MachinePowerState(phase: .failed, cost: "$0.21", repo: "northwind/checkout-web"),
             entries: [
                 .quiet(QuietState(id: "q1", text: "Woke for a CI failure", mono: false)),
                 .trigger(TriggerState(
@@ -163,9 +164,9 @@ enum SampleData {
         ThreadScreenState(
             id: "node22",
             title: "Upgrade to Node 22",
-            subtitle: "northwind/api · chore/node-22",
             tone: .agent,
             machine: MachineState(title: "api-runner", subtitle: "Ubuntu 24.04 · 4 vCPU · 1280×800", status: .agentDriving, detail: "Running the test suite"),
+            power: MachinePowerState(phase: .working, turnOpen: true, shutsDownAfterSecs: 259_200, cost: "$0.62", repo: "northwind/api"),
             entries: [
                 .userMessage(UserMessageState(id: "m1", text: "Upgrade the API to Node 22 and fix whatever breaks.", isSteer: false, fate: .taken)),
                 .reasoning(ReasoningState(id: "r1", text: "Check .nvmrc, the Dockerfile, CI's setup-node and engines in package.json. Then run the suite.", streaming: false, durationText: "2s")),
@@ -193,14 +194,14 @@ enum SampleData {
         ThreadScreenState(
             id: "receipts",
             title: "Dark mode for receipts",
-            subtitle: "northwind/checkout-web · feat/dark-receipts",
             tone: .agent,
             machine: MachineState(title: "web-runner", subtitle: "Ubuntu 24.04 · 4 vCPU", status: .waking, detail: "Restoring the workspace"),
+            power: MachinePowerState(phase: .waking, shutsDownAfterSecs: 259_200, cost: "$0.31", repo: "northwind/checkout-web"),
             entries: [
                 .userMessage(UserMessageState(id: "m1", text: "Add a dark theme to the emailed receipts.", isSteer: false, fate: .taken)),
                 .agentText(AgentTextState(id: "a1", text: "Done: receipts follow `prefers-color-scheme`, with a forced-light fallback for clients that ignore it.", streaming: false)),
                 .turnEnd(TurnEndState(id: "e1", outcome: .completed, detail: "1m 48s · $0.22")),
-                .quiet(QuietState(id: "q1", text: "Asleep after 15 minutes idle", mono: false)),
+                .quiet(QuietState(id: "q1", text: "Machine paused", mono: false)),
                 .userMessage(UserMessageState(id: "m2", text: "Gmail on Android inverts the logo. Can you check?", isSteer: false, fate: .waitingForWake)),
                 .quiet(QuietState(id: "q2", text: "Waking for your message", mono: false)),
             ],
@@ -219,9 +220,9 @@ enum SampleData {
         ThreadScreenState(
             id: "playwright",
             title: "Bump Playwright to 1.50",
-            subtitle: "northwind/checkout-web · chore/playwright",
             tone: .agent,
             machine: MachineState(title: "Machine", subtitle: "Not started yet", status: .waitingForMachine, detail: "Starts by itself when one is free"),
+            power: MachinePowerState(phase: .waitingForMachine, cost: "$0.00", repo: "northwind/checkout-web"),
             entries: [
                 .userMessage(UserMessageState(id: "m1", text: "Bump Playwright to 1.50 and update the snapshots.", isSteer: false, fate: .waiting)),
                 .notice(NoticeState(id: "n1", level: .info, text: "All your machines are busy (3 of 3). This thread starts by itself when one is free.")),
@@ -235,15 +236,15 @@ enum SampleData {
         )
     }
 
-    // MARK: Earlier: asleep, every artifact kind
+    // MARK: Earlier: paused, every artifact kind
 
     static func rateLimit() -> ThreadScreenState {
         ThreadScreenState(
             id: "ratelimit",
             title: "Rate-limit login endpoint",
-            subtitle: "northwind/api · feat/login-rate-limit",
             tone: .idle,
-            machine: MachineState(title: "api-runner", subtitle: "Ubuntu 24.04 · 4 vCPU", status: .asleep, detail: nil),
+            machine: MachineState(title: "api-runner", subtitle: "Ubuntu 24.04 · 4 vCPU", status: .paused, detail: nil),
+            power: MachinePowerState(phase: .paused, shutsDownAt: ahead(70 * 3600), cost: "$0.46", repo: "northwind/api"),
             entries: [
                 .userMessage(UserMessageState(id: "m1", text: "Rate-limit POST /login to 5 attempts a minute per IP and per account. Record a video of the lockout working.", isSteer: false, fate: .taken)),
                 .reasoning(ReasoningState(id: "r1", text: "There's already a Redis client; a sliding window per key is enough.", streaming: false, durationText: "4s")),
@@ -271,7 +272,7 @@ enum SampleData {
                     FileChangeState(path: "test/auth/limiter.test.ts", added: 52, removed: 0),
                 ])),
             ],
-            status: StatusPillState(tone: .idle, pulsing: false, text: "Asleep", since: nil, action: nil),
+            status: StatusPillState(tone: .idle, pulsing: false, text: "Paused", since: nil, action: nil),
             pendingApproval: nil,
             turnOpen: false,
             connection: .live,
@@ -286,9 +287,9 @@ enum SampleData {
         ThreadScreenState(
             id: "review482",
             title: "Address review on #482",
-            subtitle: "northwind/infra · fix/review-482",
             tone: .idle,
-            machine: MachineState(title: "infra-runner", subtitle: "Ubuntu 24.04 · 2 vCPU", status: .asleep, detail: nil),
+            machine: MachineState(title: "infra-runner", subtitle: "Ubuntu 24.04 · 2 vCPU", status: .paused, detail: nil),
+            power: MachinePowerState(phase: .paused, shutsDownAt: ahead(50 * 3600), cost: "$0.27", repo: "northwind/infra"),
             entries: [
                 .userMessage(UserMessageState(id: "m1", text: "Address Dana's review on #482, then ship it.", isSteer: false, fate: .taken)),
                 .agentText(AgentTextState(id: "a1", text: "Addressed all four comments. Tests pass. Pushing to trunk needs your approval.", streaming: false)),
@@ -314,9 +315,9 @@ enum SampleData {
                 )),
                 .userMessage(UserMessageState(id: "m2", text: "Also bump the Terraform provider.", isSteer: false, fate: .cancelled(reason: "you stopped the turn"))),
                 .turnEnd(TurnEndState(id: "e1", outcome: .stopped(reason: "Stopped by you"), detail: "6m 40s")),
-                .quiet(QuietState(id: "q2", text: "Asleep after 15 minutes idle", mono: false)),
+                .quiet(QuietState(id: "q2", text: "Machine paused", mono: false)),
             ],
-            status: StatusPillState(tone: .idle, pulsing: false, text: "Asleep", since: nil, action: nil),
+            status: StatusPillState(tone: .idle, pulsing: false, text: "Paused", since: nil, action: nil),
             pendingApproval: nil,
             turnOpen: false,
             connection: .live,
@@ -331,15 +332,15 @@ enum SampleData {
         ThreadScreenState(
             id: "cimondays",
             title: "Why is CI slow on Mondays?",
-            subtitle: "northwind/checkout-web · main",
             tone: .idle,
-            machine: MachineState(title: "web-runner", subtitle: "Ubuntu 24.04 · 4 vCPU", status: .asleep, detail: nil),
+            machine: MachineState(title: "web-runner", subtitle: "Ubuntu 24.04 · 4 vCPU", status: .shutDown, detail: nil),
+            power: MachinePowerState(phase: .shutDown, cost: "$0.04", repo: "northwind/checkout-web"),
             entries: [
                 .userMessage(UserMessageState(id: "m1", text: "Why is CI slow on Mondays?", isSteer: false, fate: .taken)),
                 .agentText(AgentTextState(id: "a1", text: "The dependency cache key includes the week number, so every Monday starts cold: about **4 minutes** of installs per job. Keying it on the lockfile hash alone fixes it.", streaming: false)),
                 .turnEnd(TurnEndState(id: "e1", outcome: .completed, detail: "48s · $0.06")),
             ],
-            status: StatusPillState(tone: .idle, pulsing: false, text: "Asleep", since: nil, action: nil),
+            status: StatusPillState(tone: .idle, pulsing: false, text: "Shut down", since: nil, action: nil),
             pendingApproval: nil,
             turnOpen: false,
             connection: .live,

@@ -7,6 +7,9 @@ struct ThreadActions {
     var send: @MainActor (_ text: String, _ mode: SendMode) -> Void
     /// Abort the open turn (safe to repeat).
     var abort: @MainActor () -> Void
+    /// Pause the idle machine now. False when it was refused (the model
+    /// says why); true once the server took it and the state will follow.
+    var pause: @MainActor () async -> Bool
     /// Approve or deny one approval. Only ever called from an explicit tap
     /// on that approval's card or sheet.
     var decide: @MainActor (_ approvalID: String, _ approve: Bool) -> Void
@@ -25,7 +28,7 @@ struct ThreadActions {
     var openTerminal: @MainActor (_ terminalID: String) -> Void
 
     static let none = ThreadActions(
-        send: { _, _ in }, abort: {}, decide: { _, _ in }, openArtifact: { _ in },
+        send: { _, _ in }, abort: {}, pause: { false }, decide: { _, _ in }, openArtifact: { _ in },
         loadOlder: {}, openMachine: {}, markRead: {}, loadChanges: { _ in }, openTerminal: { _ in }
     )
 }

@@ -96,6 +96,8 @@ string_enum! {
         Capacity => "capacity",
         /// Woken to write a capsule that a pause could not.
         CapsuleStale => "capsule_stale",
+        /// The user paused it (`POST …/pause`).
+        UserPause => "user_pause",
         /// Deleted by the user.
         Deleted => "deleted",
         /// A failure.

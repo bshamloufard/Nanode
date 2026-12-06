@@ -38,8 +38,8 @@ use crate::capsule::{CapsuleThread, VerifyOutcome};
 use crate::core::Core;
 use crate::hub::DaemonCmd;
 use crate::store::{
-    CapacityTimes, CapacityWait, Committed, DueThreads, Move, PauseRule, RestoreFailed, ResumeRetry,
-    StoreResult, ThreadRow, WaitWhy, WakeBegin, WakeStep, WakeWay,
+    CapacityTimes, CapacityWait, Committed, DueThreads, Move, PauseAsk, PauseRule, RestoreFailed,
+    ResumeRetry, StoreResult, ThreadRow, WaitWhy, WakeBegin, WakeStep, WakeWay,
 };
 use crate::tokens::TokenKind;
 
@@ -928,7 +928,7 @@ impl Core {
             return Ok(());
         }
         tracing::warn!(%thread_id, "the daemon left inputs untaken; stopping the thread");
-        self.pause_with(thread_id, true).await?;
+        self.pause_with(thread_id, PauseAsk::GivenUp).await?;
         let Some(now) = self.store.thread(thread_id).await? else {
             return Ok(());
         };
@@ -1022,7 +1022,24 @@ impl Core {
     /// for `capsule_stale`), then drive the pause. Inputs that arrive from
     /// now on are held back from the daemon.
     pub async fn pause(&self, thread_id: Uuid) -> StoreResult<()> {
-        self.pause_with(thread_id, false).await
+        self.pause_with(thread_id, PauseAsk::Due).await
+    }
+
+    /// The user's pause (`POST …/pause`): `active → pausing` at once if the
+    /// thread may pause at all (no turn open, nothing waiting, no restore
+    /// pending), then the pause is driven in the background as any other,
+    /// capsule first. `false` when the thread did not move.
+    pub async fn pause_now(&self, thread_id: Uuid) -> StoreResult<bool> {
+        let Some(reason) = self.begin_pause(thread_id, PauseAsk::User).await? else {
+            return Ok(false);
+        };
+        let core = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = core.drive_pause(thread_id, reason).await {
+                tracing::warn!(%thread_id, error = %e, "pause failed");
+            }
+        });
+        Ok(true)
     }
 
     /// The rule that makes an `active` thread due to pause.
@@ -1034,30 +1051,34 @@ impl Core {
         }
     }
 
-    /// [`Core::pause`]; with `given_up`, whenever the thread may pause at
-    /// all, and the pause ends the thread `failed` (see
-    /// [`Core::give_up_inputs`]).
-    async fn pause_with(&self, thread_id: Uuid, given_up: bool) -> StoreResult<()> {
-        let deadline = self.tunables.pausing_deadline;
-        let hub = self.hub.clone();
-        let rule = self.pause_rule();
-        let begun = self
-            .commit(thread_id, move |store| async move {
-                match store.begin_pause(thread_id, deadline, &rule, given_up).await? {
-                    Some((reason, c)) => {
-                        // Under the thread's lock: every input published
-                        // after this is held.
-                        hub.to_daemon(thread_id, DaemonCmd::HoldInputs);
-                        Ok((Some(reason), c))
-                    }
-                    None => Ok((None, Committed::none())),
-                }
-            })
-            .await?;
-        match begun {
+    /// [`Core::pause`] as `ask` allows; for [`PauseAsk::GivenUp`] the pause
+    /// ends the thread `failed` (see [`Core::give_up_inputs`]).
+    async fn pause_with(&self, thread_id: Uuid, ask: PauseAsk) -> StoreResult<()> {
+        match self.begin_pause(thread_id, ask).await? {
             Some(reason) => self.drive_pause(thread_id, reason).await,
             None => Ok(()),
         }
+    }
+
+    /// `active → pausing` as `ask` allows
+    /// ([`crate::store::Store::begin_pause`]); the reason, when the thread
+    /// moved.
+    async fn begin_pause(&self, thread_id: Uuid, ask: PauseAsk) -> StoreResult<Option<ThreadStateReason>> {
+        let deadline = self.tunables.pausing_deadline;
+        let hub = self.hub.clone();
+        let rule = self.pause_rule();
+        self.commit(thread_id, move |store| async move {
+            match store.begin_pause(thread_id, deadline, &rule, ask).await? {
+                Some((reason, c)) => {
+                    // Under the thread's lock: every input published after
+                    // this is held.
+                    hub.to_daemon(thread_id, DaemonCmd::HoldInputs);
+                    Ok((Some(reason), c))
+                }
+                None => Ok((None, Committed::none())),
+            }
+        })
+        .await
     }
 
     /// Drive a `pausing` thread from the step the database says it is at:

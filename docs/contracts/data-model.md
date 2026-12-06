@@ -45,7 +45,7 @@ append) and so locked the user's row.
 
 | Table | One row per | Key columns |
 |---|---|---|
-| `user_settings` | user | `user_id`, `idle_to_warm_secs` (600), `warm_to_cold_secs` (259200), `max_active_threads` (5), `max_turn_secs` (7200), `thread_budget_usd_micros` (0), `monthly_budget_usd_micros` (0), `default_model`, `notify` |
+| `user_settings` | user | `user_id`, `idle_to_warm_secs` (300), `warm_to_cold_secs` (259200), `max_active_threads` (5), `max_turn_secs` (7200), `thread_budget_usd_micros` (0), `monthly_budget_usd_micros` (0), `default_model`, `notify` |
 | `threads` | thread | `id` (chosen by the client), `user_id`, `title`, `repo` (json), `model`, `effort` (null for the model's default), `state`, `state_since`, `state_deadline`, `rev`, `generation`, `waiting_for_slot_at`, `capsule_stale`, `capsule_failures`, `capsule_retry_at`, `capsule_incomplete_n`, `resume_failures`, `resume_retry_at`, `capacity_failures`, `capacity_retry_at`, `capacity_since`, `busy_noticed`, `budget_notice`, `budget_notice_month`, `last_seq`, `last_read_seq`, `delivered_input_seq`, `last_activity_at`, `last_used_at`, `open_turn_id`, `open_turn_for_input`, `turn_started_at`, `last_daemon_output_at`, `pending_abort`, `daemon_boot_id`, `acked_event_n`, `sandbox_id`, `capsule_n`, `archived_at`, `created_at`, usage totals (the `Usage` fields of client-protocol.md) |
 | `events` | durable event | `(thread_id, seq)` primary key, `user_id`, `ts`, `type`, `turn_id`, `data` (json), `boot_id`, `boot_n`; unique `(thread_id, boot_id, boot_n)` when `boot_id` is set |
 | `client_messages` | accepted client message | `(user_id, client_msg_id)` primary key, `thread_id`, `seq`. Makes resends idempotent. |
@@ -75,10 +75,21 @@ Notes on `threads`:
 - `last_activity_at` moves only when an input is appended or the daemon
   appends an event. `last_used_at` is the idle clock: it moves when an input
   is appended, when a turn that served an input ends (`turn.completed`), on
-  terminal traffic (at most once a minute) and on live-view and
+  terminal traffic (at most once a minute), on live-view and
   desktop-control requests (the request, not what passes through the
-  live view afterwards). Other
+  live view afterwards) and on desktop keepalives, which the control plane
+  takes only while the user holds control of an open live view. Other
   daemon events and daemon reports (`status`, deltas) do not move it.
+  Moving it with no turn open moves the client's `pauses_at`, so `rev`
+  too.
+- The client's `pauses_at` and `shuts_down_at` are not stored: they are
+  worked out from the row and the user's settings, by the reaper's rules
+  (`GREATEST(last_used_at, state_since) + idle_to_warm_secs` while
+  `active` with no turn open; `state_since + warm_to_cold_secs` while
+  `warm`, unless the machine holds unsaved work). The SQL functions
+  `user_idle_to_warm_secs(user_id)` and `user_warm_to_cold_secs(user_id)`
+  are the one place both read the settings from, with their defaults.
+  Changing either setting bumps `rev` on the user's threads it moves.
 - `open_turn_for_input` is set while the open turn serves an input: its
   `turn.started` named an input still owed a turn, or it took one in
   (`input.consumed`). Only such a turn moves the idle clock when it ends.
@@ -162,7 +173,7 @@ event. A thread **has pending inputs** when an input event has a `seq` above
    cold ───────────────────────────────▶ waking ───────────────────────────────▶ active
      ▲                                     ▲                                        │
      │ capsule verified,                   │ message, trigger, terminal            │ idle for idle_to_warm_secs,
-     │ sandbox destroyed                   │                                        │ no turn open
+     │ sandbox destroyed                   │                                        │ no turn open; or the user's pause
      │                                     │                                        ▼
  archiving ◀──────────────────────────── warm ◀──────────────────────────────── pausing
               warm for warm_to_cold_secs          capsule written (or capsule_stale), sandbox paused
@@ -324,12 +335,18 @@ whether the provider or the service's own limit made the thread wait.
   cannot be read to verify the capsule the thread goes back to `warm`,
   nothing destroyed, and is archived on a later try.
 - **Activity resets the idle clock** (`last_used_at`): a user input, the
-  end of a turn that served an input, terminal traffic, or a live-view
-  request. A turn in progress blocks pausing entirely; with no turn open,
-  nothing the daemon reports keeps the thread awake. A daemon cannot hold
+  end of a turn that served an input, terminal traffic, a live-view
+  request, or a keepalive while the user drives the desktop. A turn in
+  progress blocks pausing entirely; with no turn open, nothing the daemon
+  reports keeps the thread awake. A daemon cannot hold
   its machine by itself: it may open a turn only for an input still owed
   one (daemon-protocol.md, Inputs and turns), and an input it never takes
   is given up on (The reaper, step 3b).
+- **The user may pause a thread at once** (`POST …/pause`): an `active`
+  thread that may pause at all (no turn open, nothing waiting, no restore
+  pending) moves into `pausing` with reason `user_pause`, and the pause
+  goes on as an idle one does, capsule first. An open turn is never
+  interrupted for it: the client aborts the turn first.
 - **Daemon tokens are accepted only while** the thread is `waking`,
   `active` or `pausing` (daemon-protocol.md, Tokens). A revoked session
   token presented again bumps `generation` and re-drives the thread.

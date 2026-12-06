@@ -99,6 +99,18 @@ pub struct PauseRule {
     pub waking_deadline: Duration,
 }
 
+/// What asks an `active` thread to pause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseAsk {
+    /// The reaper: only once the thread is due ([`pause_due`]).
+    Due,
+    /// The reaper gave up on inputs its daemon never took: as soon as it
+    /// may pause at all, and the pause ends the thread `failed`.
+    GivenUp,
+    /// The user (`POST …/pause`): as soon as it may pause at all.
+    User,
+}
+
 /// A queued thread, for the promotion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Waiter {
@@ -586,17 +598,15 @@ async fn held_and_cap(
 }
 
 /// The user's `idle_to_warm_secs`, for a query over `threads t`.
-const IDLE_SECS: &str =
-    "COALESCE((SELECT idle_to_warm_secs FROM user_settings s WHERE s.user_id = t.user_id), 600)";
+const IDLE_SECS: &str = "public.user_idle_to_warm_secs(t.user_id)";
 /// The user's `warm_to_cold_secs`, for a query over `threads t`.
-const WARM_SECS: &str =
-    "COALESCE((SELECT warm_to_cold_secs FROM user_settings s WHERE s.user_id = t.user_id), 259200)";
+const WARM_SECS: &str = "public.user_warm_to_cold_secs(t.user_id)";
 
 /// When a `warm` thread is due to be archived, or, with `capsule_stale`
 /// set, woken to write a capsule: once warm for the user's
 /// `warm_to_cold_secs`, and for a stale one not before `capsule_retry_at`.
-const WARM_DUE_AT: &str = "GREATEST(t.state_since + make_interval(secs => COALESCE(
-      (SELECT warm_to_cold_secs FROM user_settings s WHERE s.user_id = t.user_id), 259200)),
+const WARM_DUE_AT: &str =
+    "GREATEST(t.state_since + make_interval(secs => public.user_warm_to_cold_secs(t.user_id)),
       CASE WHEN t.capsule_stale THEN t.capsule_retry_at END)";
 
 /// A thread whose latest capsule was found incomplete: not archived until
@@ -1106,22 +1116,21 @@ impl Store {
         self.transition(thread_id, None, &m).await
     }
 
-    /// `active` → `pausing`, if the thread is due ([`pause_due`]), or, with
-    /// `given_up`, as soon as it may pause at all (the reaper gave up on
-    /// inputs its daemon never took). Clears `woken_for`. Returns the
-    /// reason with what was committed.
+    /// `active` → `pausing`: for [`PauseAsk::Due`] if the thread is due
+    /// ([`pause_due`]), otherwise as soon as it may pause at all
+    /// ([`MAY_PAUSE`]). Clears `woken_for`. Returns the reason with what was
+    /// committed.
     pub async fn begin_pause(
         &self,
         thread_id: Uuid,
         deadline: Duration,
         rule: &PauseRule,
-        given_up: bool,
+        ask: PauseAsk,
     ) -> StoreResult<Option<(ThreadStateReason, Committed)>> {
         let mut tx = self.pool.begin().await?;
-        let due = if given_up {
-            MAY_PAUSE.to_owned()
-        } else {
-            pause_due(rule)
+        let due = match ask {
+            PauseAsk::Due => pause_due(rule),
+            PauseAsk::GivenUp | PauseAsk::User => MAY_PAUSE.to_owned(),
         };
         let sql = format!("SELECT t.woken_for FROM threads t WHERE t.id = $1 AND {due} FOR UPDATE OF t");
         let row: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
@@ -1131,12 +1140,11 @@ impl Store {
         let Some(woken_for) = row else {
             return Ok(None);
         };
-        let reason = if given_up {
-            ThreadStateReason::Error
-        } else if woken_for.as_deref() == Some("capsule_stale") {
-            ThreadStateReason::CapsuleStale
-        } else {
-            ThreadStateReason::Idle
+        let reason = match ask {
+            PauseAsk::GivenUp => ThreadStateReason::Error,
+            PauseAsk::User => ThreadStateReason::UserPause,
+            PauseAsk::Due if woken_for.as_deref() == Some("capsule_stale") => ThreadStateReason::CapsuleStale,
+            PauseAsk::Due => ThreadStateReason::Idle,
         };
         let mut committed = Committed::none();
         let m = Move::new(&["active"], ThreadState::Pausing, reason.clone()).deadline(deadline);

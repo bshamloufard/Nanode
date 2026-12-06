@@ -7,7 +7,7 @@ enum SampleSettings {
     static func state(email: String, server: String, version: String) -> SettingsState {
         var state = SettingsState(email: email, server: server, version: version)
         state.values = SettingsValues(
-            idleToWarmSecs: 600, warmToColdSecs: 259_200, maxActiveThreads: 3, maxActiveThreadsLimit: 5,
+            idleToWarmSecs: 300, warmToColdSecs: 259_200, maxActiveThreads: 3, maxActiveThreadsLimit: 5,
             maxTurnSecs: 7_200, threadBudgetMicros: 5_000_000, monthlyBudgetMicros: 40_000_000, defaultModelID: "claude-opus-5-5",
             notifyTurnDone: true, notifyNeedsInput: true, notifyArtifact: false, deletesSignIn: false)
         state.models = SampleData.models

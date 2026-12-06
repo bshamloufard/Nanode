@@ -38,6 +38,15 @@ outside are a URL the owner asked for and the owner's own requests.**
    request counts as use once. A thread has two live views at most and a
    user six requests a minute. *Why:* each one is a call to the
    provider under the operator's key.
+   *Amended 2026-12-06:* actively controlling the screen is use, as Ona
+   counts keyboard and mouse input as activity. While the user holds
+   control, the app sends a keepalive about once a minute
+   (`POST …/desktop/keepalive`), and each moves the idle clock; the
+   control plane takes it only while the user holds control of an open
+   live view, six a minute at most. Passively watching is still not use
+   and never keeps a machine awake. *Why:* a user driving the desktop
+   for longer than the idle time would have its machine paused under
+   their hands.
 5. **Control goes back to the agent by itself**: when the desktop stops,
    and when the thread's last live view ends. The user can hold control
    only while a live view is open. *Why:* an agent left without its

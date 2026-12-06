@@ -462,6 +462,16 @@ impl Core {
         }
     }
 
+    /// The user used their `active` thread's machine: move its idle clock
+    /// ([`Store::touch_used`]) and send the `thread.patch` for its new
+    /// `pauses_at`. Every use outside the event log comes through here.
+    pub async fn touch_used(&self, user_id: Uuid, thread_id: Uuid) -> StoreResult<()> {
+        if let Some(thread) = self.store.touch_used(user_id, thread_id).await? {
+            self.hub.thread_patch(&thread.to_api(), user_id);
+        }
+        Ok(())
+    }
+
     /// Make sure the user has a settings row (first sight of the user).
     /// `false` when the sign-in user no longer exists (deleted with the
     /// account): the caller refuses the token.

@@ -1125,7 +1125,7 @@ impl Session {
                 if let Some(user_id) = touch {
                     let (core, thread_id) = (self.core.clone(), self.thread_id);
                     tokio::spawn(async move {
-                        if let Err(e) = core.store.touch_used(user_id, thread_id).await {
+                        if let Err(e) = core.touch_used(user_id, thread_id).await {
                             tracing::debug!(%thread_id, error = %e, "recording terminal use failed");
                         }
                     });

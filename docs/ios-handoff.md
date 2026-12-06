@@ -627,6 +627,10 @@ Each row shows:
   but has no machine yet (the user's `max_active_threads`, the service's
   limit, or the provider is full). Show it as waiting; it starts by
   itself. Its place in the queue is not promised.
+- **Machine.** `pauses_at` (while `active` with no turn open) is when the
+  machine pauses if nothing uses it first; `shuts_down_at` (while `warm`)
+  is when the paused machine is destroyed and only the saved work kept.
+  Both come with `rev`, so a `thread.patch` moves them.
 - **Unread** when `last_seq > last_read_seq`.
 - **Last activity** from `last_activity_at` (moves only when an input is
   accepted or the agent appends an event).
@@ -653,7 +657,8 @@ unless `include_archived=true`.
 
 Routes and ops: `subscribe`/`unsubscribe`, `send`, `abort`, `approve`
 (or their HTTP twins `POST …/messages`, `POST …/abort`,
-`POST …/approvals/{approval_id}`), `GET …/events`, `PUT …/read` with
+`POST …/approvals/{approval_id}`), `POST …/pause` (pause the machine now;
+409 `turn_open` while a turn runs: abort it first), `GET …/events`, `PUT …/read` with
 `{seq}` (never moves backwards, so call it freely with the highest `seq`
 on screen), `GET …/artifacts/{artifact_id}/url`, `GET …/usage`,
 `GET …/files?path=` and `GET …/diff`.
@@ -976,8 +981,9 @@ Terminal bytes are never stored, on the server or on the phone (section
 
 ### Desktop
 
-Routes: `POST …/desktop/live-view` and `POST …/desktop/control`; the
-`desktop.state` event and `caught_up.desktop`.
+Routes: `POST …/desktop/live-view`, `POST …/desktop/control` and
+`POST …/desktop/keepalive`; the `desktop.state` event and
+`caught_up.desktop`.
 
 - `POST …/desktop/live-view` starts the desktop if needed and answers
   `{url, kind, expires_at}`. `kind` is `novnc_page` (an HTTPS page running
@@ -1002,6 +1008,11 @@ Routes: `POST …/desktop/live-view` and `POST …/desktop/control`; the
   whenever the desktop stops.
 - **Show who holds control from `desktop.state` and `caught_up.desktop`,
   not from what you last asked for.**
+- While the user holds control and the view is open, send
+  `POST …/desktop/keepalive` (204) about once a minute: driving the
+  desktop is use, so the machine stays awake. Stop when control goes back
+  or the view closes. 409 `desktop_unavailable` when the user does not
+  hold control; six a minute at most (429).
 - Before taking control, show the warning in section 8. When the user
   leaves the screen, hand control back (`holder: "agent"`) and drop the
   URL.
@@ -1015,7 +1026,7 @@ the secrets routes and the GitHub routes.
 
 | Setting | Default | Range (else 400 `setting_out_of_range`) | UI |
 |---|---|---|---|
-| `idle_to_warm_secs` | 600 | 60 to 86400 | Idle timer: active to warm |
+| `idle_to_warm_secs` | 300 | 60 to 86400 | Idle timer: active to warm |
 | `warm_to_cold_secs` | 259200 | 3600 to 2592000 | Idle timer: warm to cold |
 | `max_active_threads` | 5 | 1 to `limits.max_active_threads` | Threads running at once |
 | `max_turn_secs` | 7200 | 300 to 86400 | Longest turn |

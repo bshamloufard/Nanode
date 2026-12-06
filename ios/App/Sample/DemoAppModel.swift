@@ -8,7 +8,10 @@ import Observation
 /// `-demoScene signin | notallowed | new | run | decision | done | machine |
 /// machine-control | artifact-video | artifact-image | artifact-text |
 /// artifact-diff | artifact-pdf | artifact-file | settings | github | secrets |
-/// delete-account | files | diff | terminal | <thread id>`.
+/// delete-account | files | diff | terminal | idle | working | paused |
+/// shutdown | <thread id>`. The machine's states: `idle` (running after a
+/// turn, counting down to its pause), `working`, `paused`, `shutdown`.
+/// `-demoSheet machine` opens the machine sheet over the scene.
 @Observable
 final class DemoAppModel: AppModel {
     var session: SessionState
@@ -58,10 +61,12 @@ final class DemoAppModel: AppModel {
         case "new": break
         case "run": startDemo(text: "Retry the Safari checkout flake", repo: SampleData.repos[0], jumpTo: .sent)
         case "decision": startDemo(text: "Retry the Safari checkout flake", repo: SampleData.repos[0], jumpTo: .decision)
-        case "done":
+        case "done", "idle":
             startDemo(text: "Retry the Safari checkout flake", repo: SampleData.repos[0], jumpTo: .sent)
             if let id = sidebar.selectedID { scripts[id]?.finishInstantly() }
-        case "machine", "files", "diff": select("node22")
+        case "machine", "files", "diff", "working": select("node22")
+        case "paused": select("ratelimit")
+        case "shutdown": select("cimondays")
         case "terminal":
             select("node22")
             terminal.expandRequest = 1
@@ -158,6 +163,7 @@ final class DemoAppModel: AppModel {
         ThreadActions(
             send: { [weak self] text, mode in self?.send(text, mode: mode) },
             abort: { [weak self] in self?.abort() },
+            pause: { [weak self] in await self?.pause() ?? false },
             decide: { [weak self] id, approve in self?.decide(id, approve: approve) },
             openArtifact: { [weak self] id in self?.openArtifact(id) },
             loadOlder: { [weak self] in self?.loadOlder() },
@@ -198,12 +204,19 @@ final class DemoAppModel: AppModel {
     /// Changes a thread wherever it lives: on screen or in the store.
     func mutate(_ id: String, _ body: (inout ThreadScreenState) -> Void) {
         if var t = thread, t.id == id {
-            body(&t)
+            change(&t, body)
             thread = t
         } else if var t = store[id] {
-            body(&t)
+            change(&t, body)
             store[id] = t
         }
+    }
+
+    private func change(_ t: inout ThreadScreenState, _ body: (inout ThreadScreenState) -> Void) {
+        let pausesAt = t.power.pausesAt
+        body(&t)
+        settlePower(&t)
+        if let deadline = t.power.pausesAt, deadline != pausesAt { pauseWhenIdle(t.id, at: deadline) }
     }
 
     func updateRow(_ id: String, _ body: (inout ThreadRowState) -> Void) {
@@ -259,9 +272,9 @@ final class DemoAppModel: AppModel {
         let title = text.count > 48 ? String(text.prefix(46)) + "…" : text
         let t = ThreadScreenState(
             id: id, title: title,
-            subtitle: "\(repoName) · fix/safari-flake",
             tone: .agent,
             machine: MachineState(title: "webkit-runner", subtitle: "Ubuntu 24.04 · 4 vCPU · 1280×800", status: .waking, detail: nil),
+            power: MachinePowerState(phase: .starting, cost: "$0.02", repo: repoName),
             entries: [], status: nil, pendingApproval: nil, turnOpen: true,
             connection: .live, isLoadingOlder: false, hasOlder: false
         )
@@ -291,7 +304,7 @@ final class DemoAppModel: AppModel {
         let msgID = "m-\(UUID().uuidString.prefix(6))"
         let replyID = "a-\(UUID().uuidString.prefix(6))"
         let start = Date.now
-        let asleep = t.machine.status == .asleep || t.machine.status == .failed
+        let asleep = t.machine.status.isOff || t.machine.status == .failed
         mutate(id) { t in
             t.entries.append(.userMessage(UserMessageState(id: msgID, text: text, isSteer: t.turnOpen && mode == .steer,
                                                            fate: asleep ? .waitingForWake : .waiting)))
@@ -366,7 +379,7 @@ final class DemoAppModel: AppModel {
                         return e
                     }
                 }
-                t.machine.status = .asleep
+                t.machine.status = .agentDriving
                 t.machine.detail = nil
                 t.entries.append(.turnEnd(TurnEndState(id: "end-stop-\(UUID().uuidString.prefix(4))", outcome: .stopped(reason: "Stopped by you"), detail: nil)))
                 t.status = StatusPillState(tone: .idle, pulsing: false, text: "Stopped", since: nil, action: nil)
@@ -376,6 +389,81 @@ final class DemoAppModel: AppModel {
             updateRow(t.id) { $0.group = .earlier; $0.tone = .idle; $0.pulsing = false; $0.subtitle = "Stopped by you · now" }
         }
         toast = ToastState(text: "Stopped the agent")
+    }
+
+    // MARK: The machine's power, as the server's patches would move it
+
+    /// A turn keeps the machine on; the idle time after one counts down
+    /// to a pause (Settings' "Pause when idle for"). Paused and shut down
+    /// are the demo's to set.
+    private func settlePower(_ t: inout ThreadScreenState) {
+        var power = t.power
+        power.turnOpen = t.turnOpen
+        switch t.machine.status {
+        case .waking: power.phase = .waking
+        case .waitingForMachine: power.phase = .waitingForMachine
+        case .failed: power.phase = .failed
+        case .paused, .shutDown: return
+        case .agentDriving, .userInControl:
+            if power.phase == .pausing { break }
+            power.phase = t.turnOpen && t.pendingApproval == nil ? .working : .running
+            power.shutsDownAt = nil
+            power.shutsDownAfterSecs = settings.values?.warmToColdSecs
+            if t.turnOpen {
+                power.pausesAt = nil
+            } else if power.pausesAt == nil {
+                power.pausesAt = .now.addingTimeInterval(TimeInterval(settings.values?.idleToWarmSecs ?? 300))
+            }
+        }
+        t.power = power
+    }
+
+    private func pauseWhenIdle(_ id: String, at deadline: Date) {
+        Task { [weak self] in
+            // The server's patch lands a moment after the deadline.
+            try? await Task.sleep(for: .seconds(deadline.timeIntervalSinceNow + 2))
+            guard let self, self.power(of: id)?.pausesAt == deadline else { return }
+            self.pauseMachine(id)
+        }
+    }
+
+    private func power(of id: String) -> MachinePowerState? {
+        thread?.id == id ? thread?.power : store[id]?.power
+    }
+
+    /// The sheet's Pause now: refused while a turn is open, as the server does.
+    private func pause() async -> Bool {
+        guard let t = thread else { return false }
+        try? await Task.sleep(for: .milliseconds(500))
+        guard t.power.canPause else {
+            toast = ToastState(text: "A turn is open. Stop it first.")
+            return false
+        }
+        pauseMachine(t.id)
+        return true
+    }
+
+    /// Pausing, then paused a moment later.
+    private func pauseMachine(_ id: String) {
+        mutate(id) { t in
+            t.power.phase = .pausing
+            t.power.pausesAt = nil
+        }
+        updateRow(id) { $0.subtitle = "Pausing · now" }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard let self, self.power(of: id)?.phase == .pausing else { return }
+            let shutsDownAfter = TimeInterval(self.settings.values?.warmToColdSecs ?? 259_200)
+            self.mutate(id) { t in
+                t.machine.status = .paused
+                t.power.phase = .paused
+                t.power.shutsDownAt = .now.addingTimeInterval(shutsDownAfter)
+                t.entries.append(.quiet(QuietState(id: "paused-\(UUID().uuidString.prefix(6))", text: "Machine paused", mono: false)))
+                t.status = StatusPillState(tone: .idle, pulsing: false, text: "Paused", since: nil, action: nil)
+                t.tone = .idle
+            }
+            self.updateRow(id) { $0.group = .earlier; $0.tone = .idle; $0.pulsing = false; $0.subtitle = "Paused · now" }
+        }
     }
 
     private func decide(_ approvalID: String, approve: Bool) {

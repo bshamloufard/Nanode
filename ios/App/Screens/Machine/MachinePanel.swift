@@ -169,7 +169,7 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
         switch state.status {
         case .agentDriving, .waking, .waitingForMachine: return Palette.outline(of: Palette.blue)
         case .userInControl: return Palette.outline(of: Palette.amber)
-        case .asleep: return Palette.hairline
+        case .paused, .shutDown: return Palette.hairline
         case .failed: return Palette.outline(of: Palette.red)
         }
     }
@@ -186,7 +186,7 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
                 StatusDot(color: tone.color, pulsing: userHolds || state.pulsing)
                 Text(userHolds ? (view.takenHere ? "You're in control" : "In control from elsewhere") : statusText)
                     .type(.button)
-                    .foregroundStyle(state.status == .asleep && !userHolds ? Palette.textSecondary : tone.color)
+                    .foregroundStyle(state.status.isOff && !userHolds ? Palette.textSecondary : tone.color)
                 if view.offline {
                     Text("· Offline").type(.button).foregroundStyle(Palette.textTertiary)
                 }
@@ -470,7 +470,7 @@ struct MachineScreenMessage: View {
         case .loading: "Opening the screen…"
         case .waking: "Waking the machine…"
         case .waitingForMachine: "Waiting for a machine"
-        case .asleep: "The thread is asleep"
+        case .asleep: "The machine isn't running"
         case .unavailable: "No screen right now"
         case .failed: "The thread failed"
         case .error(let text): text

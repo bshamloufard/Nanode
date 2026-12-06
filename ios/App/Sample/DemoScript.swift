@@ -91,7 +91,8 @@ final class DemoScript {
             t.pendingApproval = nil
             t.turnOpen = false
             t.tone = .idle
-            t.machine.status = .asleep
+            // Still on: it pauses after the idle time, as a real one does.
+            t.machine.status = .agentDriving
             t.machine.detail = nil
         }
         model?.updateRow(threadID) { $0.group = .earlier; $0.tone = .idle; $0.pulsing = false; $0.subtitle = "Stopped by you · now" }
@@ -239,7 +240,8 @@ final class DemoScript {
             t.status = StatusPillState(tone: .done, pulsing: false, text: "Done in \(StatusPill.clock(Date.now.timeIntervalSince(self.startedAt)))", since: nil, action: nil)
             t.turnOpen = false
             t.tone = .done
-            t.machine.status = .asleep
+            // Still on: it pauses after the idle time, as a real one does.
+            t.machine.status = .agentDriving
             t.machine.detail = nil
         }
         model?.updateRow(threadID) { $0.group = .earlier; $0.tone = .done; $0.pulsing = false; $0.subtitle = subtitle }

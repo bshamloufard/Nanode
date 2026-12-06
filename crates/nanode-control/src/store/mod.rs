@@ -29,7 +29,7 @@ pub(crate) mod webhooks;
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use nanode_proto::Event;
 use nanode_proto::client::Thread;
 use nanode_proto::common::{RepoRef, ThreadState, Usage};
@@ -47,8 +47,8 @@ pub use installations::{
     FoundInstallation, FoundLink, FoundRepo, GitHubLink, LinkedInstallation, LinkedRepo,
 };
 pub use lifecycle::{
-    ANY_STATE, CapacityTimes, CapacityWait, DueThreads, Move, PauseRule, RestoreFailed, ResumeRetry, WaitWhy,
-    Waiter, WakeBegin, WakeStep, WakeWay,
+    ANY_STATE, CapacityTimes, CapacityWait, DueThreads, Move, PauseAsk, PauseRule, RestoreFailed,
+    ResumeRetry, WaitWhy, Waiter, WakeBegin, WakeStep, WakeWay,
 };
 pub use requests::{LinkedArtifact, StoredResponse};
 pub use sandboxes::{SandboxRow, SessionCheck};
@@ -177,7 +177,9 @@ pub(crate) const THREAD_COLS: &str = "id, user_id, title, repo, model, effort, s
      abort_requested_at, recovery_turn_id, daemon_boot_id, acked_event_n, wake_attempts, archived_at, \
      created_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, model_calls, \
      model_cost_usd_micros, sandbox_secs, sandbox_cost_usd_micros, stored_bytes, capsule_stale, capsule_n, \
-     woken_for, restore_n, restore_fallback_n, capsule_incomplete_n";
+     woken_for, restore_n, restore_fallback_n, capsule_incomplete_n, \
+     public.user_idle_to_warm_secs(user_id) AS idle_to_warm_secs, \
+     public.user_warm_to_cold_secs(user_id) AS warm_to_cold_secs";
 
 /// A `threads` row.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
@@ -272,6 +274,10 @@ pub struct ThreadRow {
     pub restore_fallback_n: Option<i64>,
     /// The latest capsule, when verification found it incomplete.
     pub capsule_incomplete_n: Option<i64>,
+    /// Its user's `idle_to_warm_secs`, as the reaper reads it.
+    pub idle_to_warm_secs: i32,
+    /// Its user's `warm_to_cold_secs`, as the reaper reads it.
+    pub warm_to_cold_secs: i32,
 }
 
 fn unsigned(v: i64) -> u64 {
@@ -299,6 +305,24 @@ impl ThreadRow {
     /// destroyed after a failure (decision 0016, rules 4 and 5).
     pub fn holds_unsaved_work(&self) -> bool {
         self.capsule_stale || (self.capsule_n.is_some() && self.capsule_incomplete_n == self.capsule_n)
+    }
+
+    /// When the reaper pauses it if nothing moves the idle clock first:
+    /// while `active` with no turn open, the idle clock plus the user's
+    /// `idle_to_warm_secs` (the reaper's rule, `pause_due`). Under the
+    /// service-wide cap it may pause sooner, to give another user a slot.
+    pub fn pauses_at(&self) -> Option<DateTime<Utc>> {
+        (self.state() == ThreadState::Active && self.open_turn_id.is_none()).then(|| {
+            self.last_used_at.max(self.state_since) + TimeDelta::seconds(self.idle_to_warm_secs.into())
+        })
+    }
+
+    /// When the reaper archives it, destroying its paused machine: while
+    /// `warm`, `warm_to_cold_secs` after it became `warm`. Never for a
+    /// machine that holds unsaved work, which is kept.
+    pub fn shuts_down_at(&self) -> Option<DateTime<Utc>> {
+        (self.state() == ThreadState::Warm && !self.holds_unsaved_work())
+            .then(|| self.state_since + TimeDelta::seconds(self.warm_to_cold_secs.into()))
     }
 
     /// The usage totals.
@@ -332,6 +356,8 @@ impl ThreadRow {
             created_at: self.created_at,
             archived: self.archived_at.is_some(),
             waiting_for_slot: self.waiting_for_slot_at.is_some(),
+            pauses_at: self.pauses_at(),
+            shuts_down_at: self.shuts_down_at(),
             usage: self.usage(),
         }
     }

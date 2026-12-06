@@ -78,7 +78,7 @@ signature and its size cap); the cron routes (their secret); and what a
 thread's machine calls (the daemon's socket, the model proxy, the git
 proxy), which carry Nanode's own tokens, belong to one thread and are
 metered there. The narrower limits named with their routes (live views,
-`install-url`) apply as well. The limits are kept in memory by each
+desktop keepalives, `install-url`) apply as well. The limits are kept in memory by each
 running copy of the service and start again when it restarts.
 
 ### Threads
@@ -94,6 +94,7 @@ running copy of the service and start again when it restarts.
 | `GET /v1/threads/{id}/events` | query `after_seq` or `before_seq` (not both; default `after_seq=0`), `limit` (default 500; a value outside 1 to 2000 is clamped into that range, not refused) | `{events: [Event], last_seq}` | Safe |
 | `POST /v1/threads/{id}/messages` | `client_msg_id`, `text`, `mode?` (`queue` or `steer`, default `queue`) | `{seq}`, 202 | Same `client_msg_id` from the same user: 202 with the original `seq`; nothing is appended |
 | `POST /v1/threads/{id}/abort` | | 202. Aborts the open turn, if any; the turn ends with `status: aborted`, `aborted_by: user`. | Aborting with no open turn does nothing and still answers 202 |
+| `POST /v1/threads/{id}/pause` | | 202. Pauses an `active` thread's machine now, as being idle would (see Pausing now below) | 202 while `pausing`, `warm`, `archiving`, `cold` or `failed`: nothing to do |
 | `POST /v1/threads/{id}/approvals/{approval_id}` | `decision` (`approved`, `denied`) | 204 | The same decision again: 204. A different decision, or any decision on an approval resolved otherwise: 409 `approval_already_resolved`. |
 | `GET /v1/threads/{id}/artifacts/{artifact_id}/url` | | `{url, expires_at}`; the URL is signed and good for five minutes. It answers with the artifact's media type and as an attachment (see Artifacts below) | Each call signs a new URL |
 | `GET /v1/threads/{id}/usage` | | `Usage` | Safe |
@@ -101,6 +102,7 @@ running copy of the service and start again when it restarts.
 | `GET /v1/threads/{id}/diff` | | `{repos: [{path, base, diff, truncated}]}`, `base` being the base commit id (git's empty-tree id for a repository with no commit); needs an `active` thread; may take up to 65 seconds | Safe |
 | `POST /v1/threads/{id}/desktop/live-view` | | `{url, kind, expires_at}`; needs an `active` thread | Each call signs a new URL, and counts against the limits below |
 | `POST /v1/threads/{id}/desktop/control` | `holder` (`user`, `agent`) | 204. `user` needs an open live view of this thread (409 `desktop_unavailable` otherwise) | Sets the holder; repeating has no further effect |
+| `POST /v1/threads/{id}/desktop/keepalive` | | 204. The user still drives the desktop: the idle clock starts again. Needs an `active` thread (409 `thread_not_active`), an open live view of it and the user holding control (409 `desktop_unavailable` otherwise) | Each call moves the clock, and counts against the limit below |
 
 `GET /v1/threads/{id}/events` returns events in ascending `seq` order in
 both directions. With `after_seq=s` it returns the first `limit` events with
@@ -117,6 +119,16 @@ What the agent's secrets would show in a file or a diff is replaced as in
 events (`[redacted:<NAME>]`). A directory listing is told from a file
 by having `entries`. `text` is absent for a file that is not text.
 
+**Pausing now.** `POST …/pause` moves an `active` thread into `pausing`
+(`thread.state` reason `user_pause`) and answers once it has: its
+work is saved in a capsule, then its machine is paused, exactly as when it
+pauses for being idle, so nothing is lost and the next message resumes it.
+While a turn runs, or a message waits for one, it is 409 `turn_open` and
+nothing is done: abort the turn first (`POST …/abort`), then pause. A
+thread whose machine is still starting (`waking`, or `active` before its
+restore is done) is 409 `thread_not_active`; one with no machine running
+answers 202 and nothing changes.
+
 **Live view.** `POST …/desktop/live-view` starts the desktop if it is not
 running, then returns a URL signed by the sandbox provider, scoped to the
 desktop's port and expiring at `expires_at` (at most one hour ahead).
@@ -131,12 +143,18 @@ desktop stops or the thread leaves `active`.
   the view closes. It lives 15 minutes by default.
 - **Limits.** A thread has at most two live views: a third revokes the
   oldest. A user may ask for six a minute across their threads; more is
-  429 `rate_limited` with `Retry-After` in seconds.
-- **A live view does not keep the machine awake.** The request counts as
-  use once, like a message; watching does not. A thread watched and left
-  alone goes idle and pauses like any other, the desktop stops, and the
-  URL is revoked. The desktop does not start again by itself after a
-  pause: the client asks for a live view again.
+  429 `rate_limited` with `Retry-After` in seconds. The same holds, apart,
+  for keepalives.
+- **Watching does not keep the machine awake; driving does.** The
+  live-view request counts as use once, like a message; watching does
+  not. A thread watched and left alone goes idle and pauses like any
+  other, the desktop stops, and the URL is revoked. While the user holds
+  control, the client sends `POST …/desktop/keepalive` about once a minute
+  while the view is open: each moves the idle clock, as typing in a
+  terminal does. It stops when the user gives control back or closes the
+  view, and the control plane refuses it whenever the user does not hold
+  control. The desktop does not start again by itself after a pause: the
+  client asks for a live view again.
 
 **Control.** `POST …/desktop/control` with `user` lets the viewer's mouse
 and keyboard reach the desktop and stops the agent's input tools (they
@@ -180,6 +198,7 @@ route answers `artifact_not_found`.
   "created_at": "2026-12-02T22:00:00.000Z",
   "archived": false,
   "waiting_for_slot": false,
+  "pauses_at": "2026-12-03T01:07:03.123Z",
   "usage": { "input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0,
              "model_calls": 0, "model_cost_usd_micros": 0,
              "sandbox_secs": 0, "sandbox_cost_usd_micros": 0, "stored_bytes": 0 }
@@ -214,6 +233,16 @@ route answers `artifact_not_found`.
   message (and any others it owes a turn) cancelled (`input.cancelled`,
   reason `no_events`), gets a `notice` (`unavailable`), and is `failed`;
   the user's next message starts it again.
+- `pauses_at` is present while the thread is `active` with no turn open:
+  when its machine pauses if nothing uses it first (the idle clock plus
+  the user's `idle_to_warm_secs`). Every use moves it: a message, the end
+  of a turn that served one, a terminal, a live-view or control request, a
+  keepalive. Under the service's own limit, while another user waits, an
+  idle machine may pause sooner. `shuts_down_at` is present while the
+  thread is `warm`: when its paused machine is destroyed and only the
+  saved work is kept (`warm_to_cold_secs` after it paused); absent while
+  the machine holds work no capsule has, since such a machine is kept.
+  Both move with `rev`, also when the user changes either setting.
 - `title` is always present (see `POST /v1/threads` for the server's choice
   when the client gives none).
 - `repo` is omitted for a thread without a repository. Its `base_branch` is
@@ -257,7 +286,7 @@ Settings, with their defaults and the ranges `PATCH /v1/me/settings` accepts
 
 | Setting | Default | Range |
 |---|---|---|
-| `idle_to_warm_secs` | 600 | 60 to 86400 |
+| `idle_to_warm_secs` | 300 | 60 to 86400 |
 | `warm_to_cold_secs` | 259200 | 3600 to 2592000 |
 | `max_active_threads` | 5 | 1 to `limits.max_active_threads` |
 | `max_turn_secs` | 7200 | 300 to 86400 |
@@ -637,11 +666,12 @@ the op failed for that reason), `turn` for `turn.completed.error.code`, and
 | `not_found` | 404 | No such route |
 | `thread_id_taken` | 409 | `POST /v1/threads` with an `id` another user holds |
 | `approval_already_resolved` | 409 | A decision on an approval that already has a different one |
-| `thread_not_active` | 409 | Files, diff, live view or desktop control asked of a thread that is not `active`; a terminal asked of a thread that cannot run |
+| `thread_not_active` | 409 | Files, diff, live view, desktop control or a keepalive asked of a thread that is not `active`; a terminal asked of a thread that cannot run; a pause asked of a thread whose machine is still starting |
 | `account_deleting` | 409 | Any request but `DELETE /v1/me` while the user's account is being deleted, or with a token issued before a deletion finished |
 | `thread_deleting` | 409 | Any change to a thread that is `deleting` |
 | `terminal_limit` | 409 | One more terminal or attach than a socket, a thread or a machine may have |
-| `desktop_unavailable` | 409 | The thread's sandbox cannot show a desktop, the desktop stopped while its live view was being made, or control was asked for the user while the thread has no open live view |
+| `desktop_unavailable` | 409 | The thread's sandbox cannot show a desktop, the desktop stopped while its live view was being made, control was asked for the user while the thread has no open live view, or a keepalive was sent while the user does not hold control of an open live view |
+| `turn_open` | 409 | `POST …/pause` while a turn runs or a message waits for one: abort the turn first |
 | `payload_too_large` | 413 | A message `text` over 128 KiB, or a secret value over 64 KiB |
 | `rate_limited` | 429; turn | Too many requests from this user, or from this address without a valid token (`Retry-After` says how long to wait); as a turn error, the model provider's rate limit after retries |
 | `internal` | 500 | A fault in the control plane |

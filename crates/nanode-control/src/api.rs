@@ -15,8 +15,7 @@ use axum::{Json, Router};
 use nanode_proto::ErrorCode;
 use nanode_proto::client::{
     CreateThread, DecideApproval, EventsPage, EventsQuery, Health, Limits, ListThreadsQuery, MarkRead, Me,
-    MessageAccepted, ModelList, NewMessage, PatchThread, Settings, SettingsPatch, Thread,
-    ThreadList,
+    MessageAccepted, ModelList, NewMessage, PatchThread, Settings, SettingsPatch, Thread, ThreadList,
 };
 use nanode_proto::common::{ThreadState, ThreadStateReason};
 use nanode_proto::text::cut_to_chars;
@@ -135,6 +134,7 @@ pub fn router() -> Router<Core> {
         .route("/v1/threads/{id}/events", get(events))
         .route("/v1/threads/{id}/messages", post(send_message))
         .route("/v1/threads/{id}/abort", post(abort))
+        .route("/v1/threads/{id}/pause", post(pause))
         .route("/v1/threads/{id}/approvals/{approval_id}", post(decide))
         .route("/v1/me", get(me).delete(crate::account::delete_me))
         .route("/v1/me/settings", axum::routing::patch(patch_settings))
@@ -529,6 +529,11 @@ async fn abort(State(core): State<Core>, User(user): User, P(id): P<Uuid>) -> Ap
     Ok(StatusCode::ACCEPTED)
 }
 
+async fn pause(State(core): State<Core>, User(user): User, P(id): P<Uuid>) -> ApiResult<StatusCode> {
+    ops::pause(&core, user, id).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
 async fn decide(
     State(core): State<Core>,
     User(user): User,
@@ -601,12 +606,18 @@ async fn patch_settings(
     patch.apply(&mut settings);
     // A user who never chose a model keeps following the server default.
     let model = patch.default_model.as_deref().or(row.default_model.as_deref());
-    let row = core.store.put_settings(user, &settings, model).await?;
+    let saved = core.store.put_settings(user, &settings, model).await?;
+    if (saved.idle_to_warm_secs, saved.warm_to_cold_secs) != (row.idle_to_warm_secs, row.warm_to_cold_secs) {
+        // The times a client shows (`pauses_at`, `shuts_down_at`) moved.
+        for thread in core.store.sleep_times_changed(user).await? {
+            core.hub.thread_patch(&thread.to_api(), user);
+        }
+    }
     if patch.max_active_threads.is_some() {
         // A raised cap starts queued threads at once.
         core.slot_freed(user);
     }
-    Ok(Json(row.to_api(&core.config.anthropic.default_model)))
+    Ok(Json(saved.to_api(&core.config.anthropic.default_model)))
 }
 
 async fn models(State(core): State<Core>, _user: User) -> Json<ModelList> {

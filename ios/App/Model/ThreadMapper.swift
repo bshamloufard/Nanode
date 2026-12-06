@@ -30,6 +30,8 @@ nonisolated struct ThreadInputs: Sendable {
     var answeredApprovals: Set<String> = []
     /// Stored artifacts the server answered 404 `artifact_not_found` for.
     var expiredArtifacts: Set<String> = []
+    /// The user's "Shut down when paused for", when the account is known.
+    var shutsDownAfterSecs: Int64?
 }
 
 /// Pure functions from what the backend sent to what the screens show.
@@ -162,9 +164,11 @@ nonisolated enum ThreadMapper {
         return ThreadScreenState(
             id: input.threadID,
             title: title(thread: thread, header: timeline.header),
-            subtitle: subtitle(thread: thread, header: timeline.header),
             tone: tone,
             machine: machine(thread: thread, desktop: desktop, detail: lastToolLine),
+            power: power(
+                thread: thread, repo: repo(thread: thread, header: timeline.header), working: working,
+                needsDecision: pendingApproval != nil, shutsDownAfterSecs: input.shutsDownAfterSecs),
             entries: entries,
             status: status,
             pendingApproval: pendingApproval,
@@ -200,8 +204,8 @@ nonisolated enum ThreadMapper {
             let what: String
             if thread.waitingForSlot { what = "Waiting for a machine" }
             else if thread.state == .waking { what = "Waking" }
-            else if thread.state == .pausing { what = "Going to sleep" }
-            else { what = "Awake" }
+            else if thread.state == .pausing { what = "Pausing" }
+            else { what = "Running" }
             subtitle = "\(what) · \(ago)"
         } else {
             group = .earlier; tone = .idle
@@ -230,12 +234,36 @@ nonisolated enum ThreadMapper {
         return title.isEmpty ? "New thread" : title
     }
 
-    private static func subtitle(thread: NanodeThread?, header: ThreadCreated?) -> String {
-        if let repo = thread?.repo ?? header?.repo {
-            let base = repo.baseBranch.map { "@" + $0 } ?? ""
-            return "\(repo.owner)/\(repo.name)\(base)"
-        }
-        return thread?.model ?? header?.model ?? ""
+    /// "acme/web@main", or nil for a thread without a repository.
+    private static func repo(thread: NanodeThread?, header: ThreadCreated?) -> String? {
+        guard let repo = thread?.repo ?? header?.repo else { return nil }
+        let base = repo.baseBranch.map { "@" + $0 } ?? ""
+        return "\(repo.owner)/\(repo.name)\(base)"
+    }
+
+    /// Whether the machine is on and what it has cost. Waiting on a
+    /// decision is not work, but the open turn still keeps the machine on.
+    private static func power(
+        thread: NanodeThread?, repo: String?, working: Bool, needsDecision: Bool, shutsDownAfterSecs: Int64?
+    ) -> MachinePowerState {
+        guard let thread else { return MachinePowerState(phase: .starting, turnOpen: working, repo: repo) }
+        let phase: MachinePhase
+        if thread.state == .failed { phase = .failed }
+        else if thread.waitingForSlot { phase = .waitingForMachine }
+        else if thread.state == .pendingCreate { phase = .starting }
+        else if thread.state == .waking { phase = .waking }
+        else if thread.state == .active { phase = working && !needsDecision ? .working : .running }
+        else if thread.state == .pausing { phase = .pausing }
+        else if thread.state == .warm { phase = .paused }
+        else if thread.state == .archiving { phase = .shuttingDown }
+        else { phase = .shutDown }
+        return MachinePowerState(
+            phase: phase, turnOpen: working,
+            pausesAt: thread.state == .active && !working ? thread.pausesAt?.date : nil,
+            shutsDownAt: thread.state == .warm ? thread.shutsDownAt?.date : nil,
+            shutsDownAfterSecs: shutsDownAfterSecs,
+            cost: money(thread.usage.sandboxCostUSDMicros),
+            repo: repo)
     }
 
     private static func machine(thread: NanodeThread?, desktop: DesktopState?, detail: String?) -> MachineState {
@@ -246,7 +274,7 @@ nonisolated enum ThreadMapper {
             else if thread.state == .waking { status = .waking }
             else if thread.state == .active || thread.state == .pausing {
                 status = (desktop?.running == true && desktop?.control == .user) ? .userInControl : .agentDriving
-            } else { status = .asleep }
+            } else { status = thread.state == .warm ? .paused : .shutDown }
         } else {
             status = .waking
         }
@@ -286,7 +314,8 @@ nonisolated enum ThreadMapper {
             return StatusPillState(tone: .agent, pulsing: true, text: "Sending…", since: nil, action: nil)
         }
         if isAsleep(thread.state) {
-            return StatusPillState(tone: .idle, pulsing: false, text: "Asleep", since: nil, action: nil)
+            let text = thread.state == .warm ? "Paused" : (thread.state == .archiving ? "Shutting down…" : "Shut down")
+            return StatusPillState(tone: .idle, pulsing: false, text: text, since: nil, action: nil)
         }
         guard let end = timeline.lastTurnEnd else { return nil }
         switch end.outcome {
@@ -461,8 +490,8 @@ nonisolated enum ThreadMapper {
     /// The states worth a line in the conversation; the rest only move the
     /// header and the pill.
     private static func stateLine(_ change: ThreadStateChanged) -> String? {
-        if change.state == .warm { return "Went to sleep" }
-        if change.state == .cold { return "Saved and put away" }
+        if change.state == .warm { return "Machine paused" }
+        if change.state == .cold { return "Machine shut down · work saved" }
         if change.state == .failed {
             return change.detail.map { "Failed: \($0)" } ?? "Failed"
         }

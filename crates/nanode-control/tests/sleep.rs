@@ -781,6 +781,139 @@ async fn a_message_while_pausing_wins_and_is_delivered_once() {
     assert_eq!(states[states.len() - 3..], ["pausing", "waking", "active"]);
 }
 
+/// The reason of the thread's latest move into `state`.
+async fn reason_of(app: &TestApp, thread: Uuid, state: &str) -> String {
+    sqlx::query_scalar(
+        "SELECT data->>'reason' FROM events
+         WHERE thread_id = $1 AND type = 'thread.state' AND data->>'state' = $2
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(thread)
+    .bind(state)
+    .fetch_one(&app.db.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn the_user_pauses_an_idle_thread_the_way_idleness_does() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 3600, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+    let path = format!("/v1/threads/{thread}/pause");
+
+    // Idle and awake: when it would pause by itself.
+    let (_, t) = app.get(&token, &format!("/v1/threads/{thread}")).await;
+    let r = row(&app, thread).await;
+    let pauses_at = r.last_used_at.max(r.state_since) + chrono::Duration::seconds(3600);
+    assert_eq!(r.to_api().pauses_at, Some(pauses_at));
+    assert!(t["pauses_at"].is_string(), "{t}");
+    assert!(t.get("shuts_down_at").is_none(), "{t}");
+
+    // Paused now, by the normal path: a capsule first, then the machine.
+    let (status, body) = app.post(&token, &path, json!({})).await;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(app.state(thread).await, "pausing");
+    assert_eq!(reason_of(&app, thread, "pausing").await, "user_pause");
+    assert_eq!(d.write_capsule(thread, true, mark).await, Some(1));
+    assert_eq!(d.closed().await, GOING_AWAY);
+    app.wait_state(thread, "warm").await;
+    assert_eq!(app.provider.with(|s| s.paused.clone()), ["m-1"]);
+    assert!(!row(&app, thread).await.capsule_stale);
+
+    // Warm: when its machine is shut down. Asking again does nothing.
+    let r = row(&app, thread).await;
+    let api = r.to_api();
+    assert_eq!(api.pauses_at, None);
+    assert_eq!(
+        api.shuts_down_at,
+        Some(r.state_since + chrono::Duration::seconds(3600))
+    );
+    let (status, _) = app.post(&token, &path, json!({})).await;
+    assert_eq!(status, 202);
+    assert_eq!(app.states(thread).await.last().map(String::as_str), Some("warm"));
+}
+
+#[tokio::test]
+async fn a_pause_is_refused_while_a_turn_runs_or_the_machine_starts() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 3600, 3600).await;
+    let refusal = |(status, body): (u16, serde_json::Value)| (status, body["error"]["code"].clone());
+    let pause = |thread: Uuid| format!("/v1/threads/{thread}/pause");
+
+    // A turn runs: stop it first. No `pauses_at` meanwhile.
+    let (thread, mut d, _, _) = idle_thread(&app, &token).await;
+    let seq = app.message(&token, thread, "m-turn", "work").await;
+    assert_eq!(next_input(&mut d).await, seq);
+    assert_eq!(
+        refusal(app.post(&token, &pause(thread), json!({})).await),
+        (409, json!("turn_open")),
+        "an input waits for its turn"
+    );
+    d.event(turn_started(1, Uuid::new_v4(), &[seq])).await.unwrap();
+    assert_eq!(
+        refusal(app.post(&token, &pause(thread), json!({})).await),
+        (409, json!("turn_open"))
+    );
+    assert_eq!(app.state(thread).await, "active");
+    assert_eq!(row(&app, thread).await.to_api().pauses_at, None);
+
+    // Still starting.
+    let waking = app.thread(&token).await;
+    app.message(&token, waking, "m-waking", "hi").await;
+    app.wait_state(waking, "waking").await;
+    assert_eq!(
+        refusal(app.post(&token, &pause(waking), json!({})).await),
+        (409, json!("thread_not_active"))
+    );
+
+    // Nothing runs: nothing to do. Another user's: no such thread.
+    let cold = app.thread(&token).await;
+    let (status, _) = app.post(&token, &pause(cold), json!({})).await;
+    assert_eq!(status, 202);
+    assert_eq!(app.state(cold).await, "cold");
+    let (_, stranger) = app.user();
+    assert_eq!(
+        refusal(app.post(&stranger, &pause(thread), json!({})).await),
+        (404, json!("thread_not_found"))
+    );
+}
+
+#[tokio::test]
+async fn a_change_of_the_sleep_intervals_is_sent_to_clients() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 3600, 3600).await;
+    let (thread, _d, _, _) = idle_thread(&app, &token).await;
+    let mut client = ClientConn::open(&app, &token).await;
+    let before = row(&app, thread).await;
+
+    app.intervals(&token, 600, 3600).await;
+    let sent = client
+        .until(|m| match m {
+            ServerMsg::ThreadPatch(ThreadPatch::Full { thread: t }) if t.id == thread => Some(t.clone()),
+            _ => None,
+        })
+        .await;
+    assert!(sent.rev > before.rev);
+    let pauses_at = before.last_used_at.max(before.state_since) + chrono::Duration::seconds(600);
+    // To the millisecond, as the wire carries it.
+    assert_eq!(
+        sent.pauses_at.map(|t| t.timestamp_millis()),
+        Some(pauses_at.timestamp_millis())
+    );
+
+    // The same values again move nothing.
+    let rev = row(&app, thread).await.rev;
+    app.intervals(&token, 600, 3600).await;
+    assert_eq!(row(&app, thread).await.rev, rev);
+}
+
 #[tokio::test]
 async fn a_message_while_archiving_wins_and_is_delivered_once() {
     let db = need_db!();

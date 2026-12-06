@@ -367,7 +367,7 @@ private struct WorkspaceProblemView: View {
     var body: some View {
         EmptyState(
             mark: .symbol(problem == .asleep ? "moon.zzz" : "exclamationmark.triangle"),
-            title: problem == .asleep ? "Asleep" : "Not read",
+            title: problem == .asleep ? "Not running" : "Not read",
             detail: problem.text
         ) {
             if let retry {

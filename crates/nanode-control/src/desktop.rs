@@ -16,6 +16,9 @@
 //! Nothing that happens through the URL afterwards does, and neither does a
 //! running desktop; a user who only watches gets the thread's idle time
 //! from their last request, then the thread pauses and the URL is revoked.
+//! A user who drives the desktop is using it (decision 0018, rule 4): while
+//! they hold control, the client sends a keepalive about once a minute, and
+//! each moves `last_used_at`.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -39,6 +42,10 @@ use crate::api::{Body, P, User};
 use crate::core::Core;
 use crate::error::{ApiError, ApiResult};
 use crate::ops::writable_thread;
+
+/// Keepalives a user may send a minute, across their threads. A client
+/// sends one about every minute for a desktop the user drives.
+const KEEPALIVES_PER_MINUTE: usize = 6;
 
 /// The longest a live-view URL may live (client-protocol.md: one hour).
 pub const LIVE_VIEW_MAX_TTL: Duration = Duration::from_secs(60 * 60);
@@ -75,6 +82,8 @@ pub struct LiveViews {
     inner: Mutex<Views>,
     /// Each user's live-view requests of the last minute.
     requests: crate::rate::PerMinute,
+    /// Each user's keepalives of the last minute.
+    keepalives: crate::rate::PerMinute,
 }
 
 /// One live-view request watching its thread; dropping it ends the watch.
@@ -282,6 +291,7 @@ pub fn routes() -> Router<Core> {
     Router::new()
         .route("/v1/threads/{id}/desktop/live-view", post(live_view))
         .route("/v1/threads/{id}/desktop/control", post(control))
+        .route("/v1/threads/{id}/desktop/keepalive", post(keepalive))
 }
 
 fn not_active() -> ApiError {
@@ -413,7 +423,7 @@ async fn make_live_view(core: Core, user: Uuid, id: Uuid) -> ApiResult<Json<Live
         ));
     };
     let generation = thread.generation;
-    core.store.touch_used(user, id).await?;
+    core.touch_used(user, id).await?;
     // From here on, a stop of the desktop or the thread revokes what this
     // request is about to expose.
     let watch = core.watch_live_views(id);
@@ -609,7 +619,7 @@ async fn control(
             "Open a live view of the desktop before taking control of it.",
         ));
     }
-    core.store.touch_used(user, id).await?;
+    core.touch_used(user, id).await?;
     let call = ControlCall::DesktopControl(DesktopControlParams { holder: body.holder });
     let answer = core
         .ask_daemon(id, thread.generation, call, core.tunables.desktop_timeout)
@@ -619,6 +629,42 @@ async fn control(
         return Err(daemon_refused(&answer));
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /v1/threads/{id}/desktop/keepalive`: the user still drives the
+/// desktop, so the idle clock starts again. Only while the thread is
+/// `active`, a live view of it is open and the user holds control, as the
+/// daemon last reported it; watching alone keeps nothing awake. A user may
+/// send [`KEEPALIVES_PER_MINUTE`] a minute; more answer 429 `rate_limited`.
+async fn keepalive(State(core): State<Core>, User(user): User, P(id): P<Uuid>) -> HttpResponse {
+    if let Err(wait) = core
+        .live_views
+        .keepalives
+        .admit(user, KEEPALIVES_PER_MINUTE, Instant::now())
+    {
+        return crate::rate::rate_limited(wait, "Too many keepalives; retry after the time given.");
+    }
+    keep_alive(&core, user, id)
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
+        .into_response()
+}
+
+/// The keepalive, once the request is admitted.
+async fn keep_alive(core: &Core, user: Uuid, id: Uuid) -> ApiResult<()> {
+    let thread = writable_thread(core, user, id).await?;
+    if thread.state() != ThreadState::Active {
+        return Err(not_active());
+    }
+    let desktop = core.hub.desktop(id);
+    let driving = desktop.running && desktop.control == ControlHolder::User;
+    if !driving || !core.live_views.has_open(id) {
+        return Err(unavailable_desktop(
+            "The user does not hold control of the desktop.",
+        ));
+    }
+    core.touch_used(user, id).await?;
+    Ok(())
 }
 
 #[cfg(test)]

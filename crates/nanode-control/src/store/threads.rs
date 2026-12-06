@@ -308,6 +308,21 @@ impl Store {
             .await?)
     }
 
+    /// The user changed `idle_to_warm_secs` or `warm_to_cold_secs`: bump
+    /// `rev` on their threads whose `pauses_at` or `shuts_down_at` moved
+    /// with it, and return them.
+    pub async fn sleep_times_changed(&self, user_id: Uuid) -> StoreResult<Vec<ThreadRow>> {
+        let sql = format!(
+            "UPDATE threads SET rev = rev + 1
+             WHERE user_id = $1 AND ((state = 'active' AND open_turn_id IS NULL) OR state = 'warm')
+             RETURNING {THREAD_COLS}"
+        );
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
     /// Mirror the daemon's input mark. It only moves forward, and never past
     /// the newest input: a daemon cannot hold its thread awake by reporting
     /// a lower mark (only a restore, which the control plane records itself,

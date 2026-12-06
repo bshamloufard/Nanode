@@ -187,7 +187,7 @@ struct CommonTests {
     }
 
     @Test func codesAreDistinctAndKnown() {
-        #expect(ErrorCode.known.count == 57)
+        #expect(ErrorCode.known.count == 58)
         #expect(Set(ErrorCode.known).count == ErrorCode.known.count)
         #expect(ErrorCode.known.allSatisfy { $0.isKnown })
         #expect(ErrorCode.internal.rawValue == "internal")

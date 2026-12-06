@@ -677,7 +677,7 @@ async fn open_inner(core: &Core, sink: &ClientSink, user_id: Uuid, op: client::T
         };
         if !touched {
             // Opening a terminal counts as use, as a live view does.
-            core.store.touch_used(user_id, thread_id).await?;
+            core.touch_used(user_id, thread_id).await?;
             touched = true;
         }
         let (reply, answer) = tokio::sync::oneshot::channel();

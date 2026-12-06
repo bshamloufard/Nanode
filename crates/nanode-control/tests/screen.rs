@@ -12,7 +12,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use common::*;
 use nanode_control::Tunables;
-use nanode_proto::client::{ClientOp, ServerMsg, Subscribe};
+use nanode_proto::client::{ClientOp, ServerMsg, Subscribe, ThreadPatch};
 use nanode_proto::common::{ArtifactKind, ControlHolder, DesktopInfo};
 use nanode_proto::daemon::{
     ArtifactBegin, ArtifactCommit, ArtifactLink, ControlCall, ControlToDaemon, DaemonCall, DaemonRequest,
@@ -1430,4 +1430,89 @@ async fn control_reaches_the_daemon_and_the_state_reaches_clients() {
 
     let (status, _) = app.post(&token, &path, json!({ "holder": "nobody" })).await;
     assert_eq!(status, 400);
+}
+
+#[tokio::test]
+async fn a_keepalive_moves_the_idle_clock_only_while_the_user_drives_the_desktop() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 300, 3600).await;
+    let keepalive = |thread: Uuid| format!("/v1/threads/{thread}/desktop/keepalive");
+    let refusal = |(status, body): (u16, Value)| (status, body["error"]["code"].clone());
+
+    // A thread that is not running.
+    let cold = app.thread(&token).await;
+    assert_eq!(
+        refusal(app.post(&token, &keepalive(cold), json!({})).await),
+        (409, json!("thread_not_active"))
+    );
+
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let mark = next_input(&mut d).await;
+    d.send(&desktop_status(false, ControlHolder::Agent, mark)).await;
+    let mut c = ClientConn::open(&app, &token).await;
+
+    // No live view open, then one the user only watches: watching is not
+    // use.
+    assert_eq!(
+        refusal(app.post(&token, &keepalive(thread), json!({})).await),
+        (409, json!("desktop_unavailable"))
+    );
+    let (status, _) = live_view(&app, &token, thread, &mut d).await;
+    assert_eq!(status, 200);
+    d.send(&desktop_status(true, ControlHolder::Agent, mark)).await;
+    eventually("the desktop runs", || async {
+        app.core.hub.desktop(thread).running
+    })
+    .await;
+    assert_eq!(
+        refusal(app.post(&token, &keepalive(thread), json!({})).await),
+        (409, json!("desktop_unavailable"))
+    );
+
+    // The user drives it: each keepalive moves the idle clock, and clients
+    // are sent the new `pauses_at`.
+    take_control(&app, &token, thread, &mut d).await;
+    d.send(&desktop_status(true, ControlHolder::User, mark)).await;
+    eventually("the user holds control", || async {
+        app.core.hub.desktop(thread).control == ControlHolder::User
+    })
+    .await;
+    sqlx::query("UPDATE threads SET last_used_at = now() - interval '1 hour' WHERE id = $1")
+        .bind(thread)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    let before = row(&app, thread).await;
+    let (status, body) = app.post(&token, &keepalive(thread), json!({})).await;
+    assert_eq!(status, 204, "{body}");
+    let after = row(&app, thread).await;
+    assert!(after.last_used_at > before.last_used_at + chrono::Duration::minutes(59));
+    assert!(after.rev > before.rev);
+    let pauses_at = after.to_api().pauses_at.expect("an idle thread pauses");
+    assert_eq!(pauses_at, after.last_used_at + chrono::Duration::seconds(300));
+    let sent = c
+        .until(|m| match m {
+            ServerMsg::ThreadPatch(ThreadPatch::Full { thread: t })
+                if t.id == thread && t.rev == after.rev =>
+            {
+                Some(t.pauses_at)
+            }
+            _ => None,
+        })
+        .await;
+    // To the millisecond, as the wire carries it.
+    assert_eq!(
+        sent.map(|t| t.timestamp_millis()),
+        Some(pauses_at.timestamp_millis())
+    );
+
+    // Six a minute: the client sends one about every minute.
+    let mut statuses = Vec::new();
+    for _ in 0..3 {
+        statuses.push(app.post(&token, &keepalive(thread), json!({})).await.0);
+    }
+    assert_eq!(statuses, [204, 204, 429]);
 }

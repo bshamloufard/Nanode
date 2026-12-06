@@ -48,6 +48,8 @@ pub const ACCOUNT_DELETING: &str = "account_deleting";
 pub const THREAD_DELETING: &str = "thread_deleting";
 /// HTTP 409. The thread's sandbox cannot show a desktop. Also `res` to `desktop.*`.
 pub const DESKTOP_UNAVAILABLE: &str = "desktop_unavailable";
+/// HTTP 409. `POST …/pause` while a turn runs or inputs wait for one.
+pub const TURN_OPEN: &str = "turn_open";
 /// HTTP 413. A message `text` over 128 KiB, or a secret value over 64 KiB.
 pub const PAYLOAD_TOO_LARGE: &str = "payload_too_large";
 /// HTTP 429; turn. Too many requests, or the model provider's rate limit after retries.
@@ -151,6 +153,7 @@ pub const ALL: &[&str] = &[
     ACCOUNT_DELETING,
     THREAD_DELETING,
     DESKTOP_UNAVAILABLE,
+    TURN_OPEN,
     PAYLOAD_TOO_LARGE,
     RATE_LIMITED,
     INTERNAL,
@@ -235,6 +238,8 @@ string_enum! {
         ThreadDeleting => "thread_deleting",
         /// See [`DESKTOP_UNAVAILABLE`].
         DesktopUnavailable => "desktop_unavailable",
+        /// See [`TURN_OPEN`].
+        TurnOpen => "turn_open",
         /// See [`PAYLOAD_TOO_LARGE`].
         PayloadTooLarge => "payload_too_large",
         /// See [`RATE_LIMITED`].
@@ -330,7 +335,8 @@ impl ErrorCode {
             | AccountDeleting
             | ThreadDeleting
             | TerminalLimit
-            | DesktopUnavailable => 409,
+            | DesktopUnavailable
+            | TurnOpen => 409,
             PayloadTooLarge => 413,
             RateLimited => 429,
             Internal => 500,

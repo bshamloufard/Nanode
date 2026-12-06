@@ -4,12 +4,13 @@ import Foundation
 nonisolated struct ThreadScreenState: Identifiable, Sendable, Equatable {
     var id: String
     var title: String
-    /// Monospaced, under the title: the repository and branch ("acme/web · fix/flake").
-    var subtitle: String
     /// The ambient glow's hue.
     var tone: Tone
     /// The thread's machine: the header's machine button and the machine panel.
     var machine: MachineState
+    /// Whether the machine is on and what it costs: the line under the
+    /// title, and the machine sheet it opens.
+    var power: MachinePowerState
     /// The event log, oldest first.
     var entries: [TimelineEntry]
     /// The pill above the composer; nil hides it.
@@ -39,7 +40,7 @@ nonisolated struct MachineState: Sendable, Equatable {
         switch status {
         case .agentDriving, .waking, .waitingForMachine: .agent
         case .userInControl: .user
-        case .asleep: .idle
+        case .paused, .shutDown: .idle
         case .failed: .failed
         }
     }
@@ -48,7 +49,7 @@ nonisolated struct MachineState: Sendable, Equatable {
     var pulsing: Bool {
         switch status {
         case .agentDriving, .waking, .waitingForMachine, .userInControl: true
-        case .asleep, .failed: false
+        case .paused, .shutDown, .failed: false
         }
     }
 
@@ -58,7 +59,8 @@ nonisolated struct MachineState: Sendable, Equatable {
         case .userInControl: "You're in control"
         case .waking: "Waking…"
         case .waitingForMachine: "Waiting for a machine"
-        case .asleep: "Asleep"
+        case .paused: "Paused"
+        case .shutDown: "Shut down"
         case .failed: "Failed"
         }
     }
@@ -69,8 +71,14 @@ nonisolated enum MachineStatus: Sendable, Hashable {
     case userInControl
     case waking
     case waitingForMachine
-    case asleep
+    /// Stopped, its disk kept.
+    case paused
+    /// Removed; the work is saved for the next message.
+    case shutDown
     case failed
+
+    /// Not running: a message starts it again.
+    var isOff: Bool { self == .paused || self == .shutDown }
 }
 
 /// The pill above the composer.
@@ -78,7 +86,7 @@ nonisolated struct StatusPillState: Sendable, Equatable {
     var tone: Tone
     var pulsing: Bool
     /// "Working", "Needs your decision", "Waking…", "Waiting for a machine",
-    /// "Done", "Failed", "Asleep".
+    /// "Done", "Failed", "Paused", "Shut down".
     var text: String
     /// When set, the pill appends a running clock (" · m:ss") counted from
     /// this moment, so the model does not have to tick every second.
