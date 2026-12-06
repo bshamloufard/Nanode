@@ -195,7 +195,7 @@ struct TerminalPane: View {
         .padding(.vertical, Spacing.m)
         // Opaque enough to read over whatever the terminal last drew.
         .background(Palette.card, in: .rounded(Radius.row))
-        .padding(.horizontal, Layout.margin)
+        .padding(.horizontal, Layout.edge)
     }
 
     // MARK: Key row (full height)

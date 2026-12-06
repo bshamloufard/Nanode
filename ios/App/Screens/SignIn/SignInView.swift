@@ -78,7 +78,7 @@ struct SignInView: View {
                     serverDisclosure
                         .padding(.top, Spacing.xxl)
                 }
-                .padding(.horizontal, Layout.margin)
+                .padding(.horizontal, Layout.edge)
                 .padding(.bottom, Spacing.xxl)
             }
             .scrollDismissesKeyboard(.interactively)
@@ -225,7 +225,7 @@ struct NotAllowedView: View {
                     .buttonStyle(.action(.secondary, size: .large))
                     .padding(.bottom, Spacing.m)
             }
-            .padding(.horizontal, Layout.margin)
+            .padding(.horizontal, Layout.edge)
         }
     }
 }

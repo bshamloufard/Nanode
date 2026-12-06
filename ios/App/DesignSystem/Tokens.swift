@@ -43,11 +43,13 @@ nonisolated enum Spacing {
 
 /// Where things sit, and how big controls are.
 nonisolated enum Layout {
-    /// The navigation layer's distance from the screen's edge: header
-    /// controls and floating bars share one left and right edge.
-    static let edge: CGFloat = 12
-    /// The reading column: timeline text, headings, list text.
-    static let margin: CGFloat = 20
+    /// A panel's one left and right edge. Header controls, floating bars,
+    /// headings, the timeline's text and list text all start and end on it,
+    /// so everything on a panel lines up in one column.
+    static let edge: CGFloat = 20
+    /// The space between the top safe area and a header's controls, and
+    /// between the bottom bars and the bottom safe area.
+    static let edgeVertical: CGFloat = Spacing.xs
     /// Pages inside a system sheet (their cards pad 16 again inside).
     static let pageMargin: CGFloat = 16
     /// A custom bottom sheet's distance from the screen's edge.
@@ -55,8 +57,17 @@ nonisolated enum Layout {
 
     /// The smallest thing a finger is asked to hit.
     static let tapTarget: CGFloat = 44
+    /// A round control on a panel's bottom row (the thread list's account
+    /// and new-thread buttons): the large action button's height.
+    static let largeControl: CGFloat = 52
     /// A one-row floating bar.
     static let barHeight: CGFloat = 56
+    /// The padding inside a floating bar. A control in it is drawn at 36 pt
+    /// inside a 44 pt target, so its fill lands 10 pt in: concentric with
+    /// the bar's corners (`Radius.bar` 28 = 18 + 10).
+    static let barInset: CGFloat = 6
+    /// Where text in a floating bar starts: on a chip's label.
+    static let barText: CGFloat = Spacing.l
     /// A row in a card of rows.
     static let rowHeight: CGFloat = 50
     /// A text field on the content layer.
@@ -64,9 +75,9 @@ nonisolated enum Layout {
     /// Padding inside a card or a panel.
     static let cardPadding: CGFloat = 16
     /// A pressable row's own horizontal padding. Inset by `rowInset`, its
-    /// text lands on `margin`.
+    /// text lands on `edge` and its highlight reaches past it.
     static let rowPadding: CGFloat = 12
-    static let rowInset: CGFloat = margin - rowPadding
+    static let rowInset: CGFloat = edge - rowPadding
 }
 
 /// The two shadows: under a floating bar, and under a sheet or a panel.

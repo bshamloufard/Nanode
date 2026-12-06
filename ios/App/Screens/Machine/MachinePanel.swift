@@ -80,7 +80,7 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
 
                 if !terminalFull {
                     statusLine
-                        .padding(.horizontal, Layout.margin)
+                        .padding(.horizontal, Layout.edge)
                         .padding(.top, Spacing.l)
                         .layoutPriority(1)
                         .transition(.opacity)
@@ -248,7 +248,7 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
                 Button("Back to thread", action: close)
                     .buttonStyle(.action(.secondary))
             }
-            .padding(.horizontal, Spacing.s - Spacing.xxs)
+            .padding(.horizontal, Layout.barInset)
             .floatingBar()
 
             Text("Swipe right to return")
@@ -271,7 +271,7 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
             }
             handBackButton(fullWidth: view.takenHere)
         }
-        .padding(.horizontal, Spacing.s - Spacing.xxs)
+        .padding(.horizontal, Layout.barInset)
         .floatingBar()
     }
 

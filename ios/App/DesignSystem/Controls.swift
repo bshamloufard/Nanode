@@ -14,17 +14,25 @@ enum ControlSurface {
     case fill
     /// Inside a row: the symbol alone, with a 44 pt target.
     case plain
+    /// The one primary action of a place, on the navigation layer: a
+    /// white circle (the primary action button's fill).
+    case primary
 }
 
 extension View {
     /// Draws a glyph as a round control on `surface`. For a `Menu`'s label;
     /// buttons use `IconButton`.
+    /// `diameter` sizes the glass and primary circles: a header's 44 pt, or
+    /// `Layout.largeControl` on a bottom row.
     @ViewBuilder
-    func iconControl(_ surface: ControlSurface = .glass, isOn: Bool = false) -> some View {
+    func iconControl(_ surface: ControlSurface = .glass, isOn: Bool = false, diameter: CGFloat = Layout.tapTarget) -> some View {
         switch surface {
         case .glass:
-            frame(width: Layout.tapTarget, height: Layout.tapTarget)
+            frame(width: diameter, height: diameter)
                 .glassEffect(.regular.interactive(), in: .circle)
+        case .primary:
+            frame(width: diameter, height: diameter)
+                .background(Palette.text, in: .circle)
         case .fill:
             frame(width: 36, height: 36)
                 .background(isOn ? Palette.fillStrong : Palette.fill, in: .circle)
@@ -70,12 +78,13 @@ struct IconButton<Label: View>: View {
     let label: String
     var surface: ControlSurface = .glass
     var isOn = false
+    var diameter: CGFloat = Layout.tapTarget
     let action: () -> Void
     @ViewBuilder var glyph: () -> Label
 
     var body: some View {
         Button(action: action) {
-            glyph().iconControl(surface, isOn: isOn)
+            glyph().iconControl(surface, isOn: isOn, diameter: diameter)
         }
         .buttonStyle(.press(.icon))
         .accessibilityLabel(label)
@@ -87,11 +96,25 @@ extension IconButton where Label == Glyph {
     ///   - label: what VoiceOver says.
     init(
         _ systemName: String, label: String, surface: ControlSurface = .glass, isOn: Bool = false,
-        action: @escaping () -> Void
+        diameter: CGFloat = Layout.tapTarget, action: @escaping () -> Void
     ) {
-        self.init(label: label, surface: surface, isOn: isOn, action: action) {
-            Glyph(systemName, size: surface == .glass ? .medium : .small,
-                  color: surface == .plain ? Palette.textSecondary : Palette.text)
+        self.init(label: label, surface: surface, isOn: isOn, diameter: diameter, action: action) {
+            Glyph(systemName, size: Self.glyphSize(surface, diameter: diameter), color: Self.glyphColor(surface))
+        }
+    }
+
+    private static func glyphSize(_ surface: ControlSurface, diameter: CGFloat) -> IconSize {
+        switch surface {
+        case .glass, .primary: diameter > Layout.tapTarget ? .large : .medium
+        case .fill, .plain: .small
+        }
+    }
+
+    private static func glyphColor(_ surface: ControlSurface) -> Color {
+        switch surface {
+        case .plain: Palette.textSecondary
+        case .primary: Palette.onPrimary
+        case .glass, .fill: Palette.text
         }
     }
 }
@@ -147,6 +170,16 @@ extension View {
             .background(tint.map { Palette.wash(of: $0) } ?? Palette.fill, in: .capsule)
             .frame(minHeight: Layout.tapTarget)
             .contentShape(.rect)
+    }
+}
+
+extension View {
+    /// A chip inside a floating bar: 4 pt of target on each side, as a
+    /// 36 pt round control has inside its 44 pt target, so every fill in
+    /// the bar lands 10 pt in (`Layout.barInset`) and chips side by side
+    /// sit 8 pt apart.
+    func inBar() -> some View {
+        padding(.horizontal, Spacing.xs)
     }
 }
 

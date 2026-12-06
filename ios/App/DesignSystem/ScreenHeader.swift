@@ -35,12 +35,12 @@ struct ScreenHeader<Leading: View, Trailing: View>: View {
             trailing
         }
         .padding(.horizontal, Layout.edge)
-        .padding(.top, Spacing.xs)
+        .padding(.top, Layout.edgeVertical)
         .padding(.bottom, Spacing.s)
         .background(alignment: .bottom) {
             // Opaque behind the title, so text scrolling under it cannot
             // be read through it.
-            if fades { TopFade(height: 190, solid: 0.7).offset(y: 44) }
+            if fades { EdgeFade(height: 190, solid: 0.7).offset(y: 44) }
         }
     }
 }

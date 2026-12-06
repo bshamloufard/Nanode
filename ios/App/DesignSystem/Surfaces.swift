@@ -143,16 +143,18 @@ extension View {
     /// layer's edge.
     func floatingBarInset() -> some View {
         padding(.horizontal, Layout.edge)
-            .padding(.bottom, Spacing.xs)
+            .padding(.bottom, Layout.edgeVertical)
     }
 }
 
-/// A soft gradient under a floating header so scrolled content fades out
-/// instead of colliding with the glass controls.
-struct TopFade: View {
+/// A soft gradient under a floating header (or over a bottom row) so
+/// scrolled content fades out instead of colliding with the glass controls.
+struct EdgeFade: View {
+    /// The edge the fade is solid at.
+    var edge: VerticalEdge = .top
     var height: CGFloat = 120
     var color: Color = Palette.background
-    /// How far down the fade stays opaque, as a fraction of its height.
+    /// How far in from `edge` the fade stays opaque, as a fraction of its height.
     var solid: CGFloat = 0.45
 
     var body: some View {
@@ -162,7 +164,7 @@ struct TopFade: View {
                 .init(color: color, location: solid),
                 .init(color: color.opacity(0), location: 1),
             ],
-            startPoint: .top, endPoint: .bottom
+            startPoint: edge == .top ? .top : .bottom, endPoint: edge == .top ? .bottom : .top
         )
         .frame(height: height)
         .allowsHitTesting(false)

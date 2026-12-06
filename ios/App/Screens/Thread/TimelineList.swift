@@ -50,7 +50,7 @@ struct TimelineList: View, Equatable {
             .padding(.bottom, Spacing.xxl)
             .animation(Motion.rise(reduced: reduceMotion), value: entries.count)
         }
-        .contentMargins(.horizontal, Layout.margin, for: .scrollContent)
+        .contentMargins(.horizontal, Layout.edge, for: .scrollContent)
         .scrollPosition($position)
         .defaultScrollAnchor(.top, for: .alignment)
         .scrollIndicators(.hidden)

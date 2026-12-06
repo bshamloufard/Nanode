@@ -16,9 +16,10 @@ struct Composer: View {
     private var canSend: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: Spacing.s) {
+        HStack(alignment: .bottom, spacing: 0) {
             if turnOpen {
                 modeMenu
+                    .inBar()
                     .transition(.scale(scale: 0.6).combined(with: .opacity))
             }
             TextField(
@@ -31,7 +32,8 @@ struct Composer: View {
             .foregroundStyle(Palette.text)
             .lineLimit(1...5)
             .focused($focused)
-            .padding(.leading, turnOpen ? 0 : Spacing.m)
+            // On a chip's label; beside the mode chip, a chip's gap from it.
+            .padding(.leading, turnOpen ? Spacing.xs : Layout.barText)
             .padding(.vertical, Spacing.m)
             .frame(minHeight: Layout.tapTarget)
             .contentShape(Rectangle())
@@ -39,7 +41,7 @@ struct Composer: View {
             .accessibilityLabel("Message")
             SendButton(enabled: canSend, action: submit)
         }
-        .padding(Spacing.s - Spacing.xxs)
+        .padding(Layout.barInset)
         .floatingBar()
         .animation(Motion.pop(), value: turnOpen)
         .onChange(of: displaced) { _, away in

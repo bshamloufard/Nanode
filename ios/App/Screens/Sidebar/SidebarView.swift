@@ -1,7 +1,12 @@
 import SwiftUI
 
-/// The thread list: search, new thread, three groups (Needs you, Running,
-/// Earlier) and the account footer, which opens Settings.
+/// The thread list: a title and search at the top, three groups (Needs
+/// you, Running, Earlier), and the bottom row: the account (which opens
+/// Settings) and a new thread.
+///
+/// Everything sits on one column (`Layout.edge`); the top row is level with
+/// the main panel's header, and both rows are glass over the list, which
+/// fades out under them.
 struct SidebarView: View {
     let state: SidebarState
     /// 0 closed … 1 open; rows fade and slide in with it.
@@ -14,29 +19,45 @@ struct SidebarView: View {
     let openSettings: () -> Void
 
     @State private var query = ""
+    @State private var searching = false
     @State private var pendingDelete: ThreadRowState?
     @FocusState private var searchFocused: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(spacing: 0) {
-            searchBar
+        ScrollView {
+            groups
+                .padding(.horizontal, Layout.rowInset)
+                .padding(.top, Spacing.l)
+                .padding(.bottom, Spacing.l)
+        }
+        .scrollIndicators(.hidden)
+        .scrollDismissesKeyboard(.immediately)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            topRow
                 .padding(.horizontal, Layout.edge)
-                .padding(.top, Spacing.xs)
-
-            ScrollView {
-                groups
-                    .padding(.horizontal, Layout.rowInset)
-                    .padding(.top, Spacing.xl)
-                    .padding(.bottom, Spacing.l)
+                .padding(.top, Layout.edgeVertical)
+                .background(alignment: .top) {
+                    EdgeFade(edge: .top, height: 96, color: Palette.backdrop, solid: 0.55)
+                        .ignoresSafeArea(edges: .top)
+                }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            // Typing a search, the keyboard has the bottom: the row would
+            // only ride up over the results.
+            if !searchFocused {
+                bottomRow
+                    .padding(.horizontal, Layout.edge)
+                    .padding(.bottom, Layout.edgeVertical)
+                    .background(alignment: .bottom) {
+                        EdgeFade(edge: .bottom, height: 96, color: Palette.backdrop, solid: 0.35)
+                            .ignoresSafeArea(edges: .bottom)
+                    }
+                    .transition(.opacity)
             }
-            .scrollIndicators(.hidden)
-            .scrollDismissesKeyboard(.immediately)
-
-            footer
         }
         .onChange(of: progress < 0.01) { _, closed in
-            if closed { searchFocused = false }
+            if closed { endSearch() }
         }
         .alert(
             "Delete this thread?",
@@ -50,32 +71,91 @@ struct SidebarView: View {
         }
     }
 
-    // MARK: Search and new thread
+    // MARK: Top row: the title, or the search field
 
-    private var searchBar: some View {
+    private var topRow: some View {
         HStack(spacing: Spacing.s) {
-            HStack(spacing: Spacing.s) {
-                Glyph("magnifyingglass", size: .small, color: Palette.textTertiary)
-                TextField("", text: $query, prompt: Text("Search threads").foregroundStyle(Palette.textTertiary))
-                    .type(.body)
+            if searching {
+                searchField
+                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .trailing)))
+                IconButton("xmark", label: "Close search", action: endSearch)
+            } else {
+                Text("Threads")
+                    .type(.sheetTitle)
                     .foregroundStyle(Palette.text)
-                    .focused($searchFocused)
-                    .submitLabel(.search)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                if !query.isEmpty {
-                    IconButton("xmark.circle.fill", label: "Clear search", surface: .plain) { query = "" }
+                    .accessibilityAddTraits(.isHeader)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .transition(.opacity)
+                IconButton("magnifyingglass", label: "Search threads") {
+                    withAnimation(Motion.pop()) { searching = true }
+                    searchFocused = true
                 }
             }
-            .padding(.leading, Spacing.l)
-            .padding(.trailing, query.isEmpty ? Spacing.l : 0)
-            .frame(height: Layout.tapTarget)
-            .background(Palette.field, in: .capsule)
-
-            // The same glass control as the header's, in the same place a
-            // panel over: every way between places looks alike.
-            IconButton("plus", label: "New thread", action: newThread)
         }
+        .frame(height: Layout.tapTarget)
+    }
+
+    private var searchField: some View {
+        HStack(spacing: Spacing.s) {
+            Glyph("magnifyingglass", size: .small, color: Palette.textTertiary)
+            TextField("", text: $query, prompt: Text("Search threads").foregroundStyle(Palette.textTertiary))
+                .type(.body)
+                .foregroundStyle(Palette.text)
+                .focused($searchFocused)
+                .submitLabel(.search)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+        }
+        .padding(.horizontal, Spacing.l)
+        .frame(maxWidth: .infinity, minHeight: Layout.tapTarget, maxHeight: Layout.tapTarget)
+        // The same glass as the buttons beside it: one material per row.
+        .navGlass(in: .capsule)
+    }
+
+    private func endSearch() {
+        searchFocused = false
+        guard searching else { return }
+        withAnimation(Motion.pop()) {
+            searching = false
+            query = ""
+        }
+    }
+
+    // MARK: Bottom row: the account, and a new thread
+
+    private var bottomRow: some View {
+        HStack {
+            accountButton
+            Spacer(minLength: 0)
+            IconButton("plus", label: "New thread", surface: .primary, diameter: Layout.largeControl) {
+                endSearch()
+                newThread()
+            }
+        }
+    }
+
+    /// The account's initial on glass. Tapping it opens Settings, where the
+    /// email, the month's spend and the rest live. A red dot says something
+    /// there needs a look: the app is offline, or the budget is spent.
+    private var accountButton: some View {
+        let alert = state.connection == .offline || (state.budgetFraction ?? 0) >= 1
+        return IconButton(label: "Account and settings", diameter: Layout.largeControl, action: openSettings) {
+            Text(String(state.accountName.prefix(1)).uppercased())
+                .type(.headline, weight: .semibold)
+                .foregroundStyle(Palette.text)
+        }
+        .overlay(alignment: .topTrailing) {
+            if alert {
+                StatusDot(color: Palette.red)
+                    .padding(Spacing.xxs)
+                    .background(Palette.backdrop, in: .circle)
+                    .offset(x: Spacing.xxs, y: -Spacing.xxs)
+                    .allowsHitTesting(false)
+                    .transition(.scale.combined(with: .opacity))
+            }
+        }
+        .animation(Motion.tone, value: alert)
+        .accessibilityValue(state.connection == .offline ? "Offline" : (alert ? "Budget reached" : ""))
     }
 
     // MARK: Groups
@@ -177,48 +257,6 @@ struct SidebarView: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel(row.accessibilityText)
         .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    // MARK: Footer
-
-    private var footer: some View {
-        Button(action: openSettings) {
-            HStack(spacing: Spacing.m) {
-                Text(String(state.accountName.prefix(1)).uppercased())
-                    .type(.callout, weight: .semibold)
-                    .foregroundStyle(Palette.text)
-                    .frame(width: 36, height: 36)
-                    .background(Palette.raised, in: .circle)
-                VStack(alignment: .leading, spacing: Spacing.xs) {
-                    Text(state.accountName)
-                        .type(.rowTitle)
-                        .foregroundStyle(Palette.text)
-                        .lineLimit(1)
-                    if let fraction = state.budgetFraction {
-                        Meter(fraction: fraction, color: fraction >= 1 ? Palette.red : Palette.textSecondary)
-                    }
-                    HStack(spacing: Spacing.xs) {
-                        Text(state.spendText)
-                        if state.connection != .live {
-                            Text("·")
-                            Text(state.connection == .offline ? "Offline" : "Connecting…")
-                                .foregroundStyle(state.connection == .offline ? Palette.red : Palette.textTertiary)
-                        }
-                    }
-                    .type(.caption)
-                    .foregroundStyle(Palette.textTertiary)
-                    .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                Glyph("gearshape", color: Palette.textTertiary)
-            }
-            .padding(.horizontal, Layout.rowPadding)
-            .padding(.vertical, Spacing.m)
-        }
-        .buttonStyle(.row())
-        .padding(.horizontal, Layout.rowInset)
-        .padding(.bottom, Spacing.xs)
-        .accessibilityLabel("Settings, \(state.accountName), \(state.spendText)")
     }
 }
 

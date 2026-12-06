@@ -38,17 +38,19 @@ struct NewThreadView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                VStack(alignment: .leading, spacing: Spacing.s) {
+                // The mark, the question, and under it the repository it
+                // is asked of: a heading and its caption.
+                VStack(alignment: .leading, spacing: 0) {
                     BrandMark(.medium)
-                        .padding(.bottom, Spacing.m)
-                    repoPicker
+                        .padding(.bottom, Spacing.xl)
                     Text("What should the agent work on?")
                         .type(.display)
                         .foregroundStyle(Palette.text)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityAddTraits(.isHeader)
+                    repoPicker
                 }
-                .padding(.horizontal, Layout.margin)
+                .padding(.horizontal, Layout.edge)
                 .padding(.top, Spacing.xxl)
 
                 if !state.recent.isEmpty {
@@ -202,7 +204,7 @@ struct NewThreadView: View {
     // MARK: Composer
 
     private var composer: some View {
-        VStack(alignment: .leading, spacing: Spacing.s) {
+        VStack(alignment: .leading, spacing: 0) {
             TextField(
                 "",
                 text: $draft,
@@ -213,14 +215,16 @@ struct NewThreadView: View {
             .foregroundStyle(Palette.text)
             .lineLimit(1...6)
             .focused($composerFocused)
-            .padding(.horizontal, Spacing.s)
+            // On the chips' labels below it.
+            .padding(.horizontal, Layout.barText)
+            .padding(.top, Spacing.xs)
             .frame(minHeight: Layout.tapTarget, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
             .onTapGesture { composerFocused = true }
             .accessibilityLabel("Task")
 
-            HStack(spacing: Spacing.s) {
+            HStack(spacing: 0) {
                 if repo != nil {
                     Button {
                         branchDraft = effectiveBranch ?? ""
@@ -229,6 +233,7 @@ struct NewThreadView: View {
                         ChipLabel(text: effectiveBranch ?? "main", mono: true, chevron: .down)
                     }
                     .buttonStyle(.press())
+                    .inBar()
                     .accessibilityLabel("Base branch: \(effectiveBranch ?? "default")")
                 }
                 if !state.models.isEmpty {
@@ -244,15 +249,14 @@ struct NewThreadView: View {
                     } label: {
                         ChipLabel(text: model?.name ?? "Model", chevron: .down)
                     }
+                    .inBar()
                     .accessibilityLabel("Model: \(model?.name ?? "default")")
                 }
                 Spacer(minLength: 0)
                 SendButton(enabled: canSend, action: send)
             }
         }
-        .padding(.top, Spacing.m)
-        .padding(.horizontal, Spacing.s - Spacing.xxs)
-        .padding(.bottom, Spacing.s - Spacing.xxs)
+        .padding(Layout.barInset)
         .floatingBar()
     }
 

@@ -31,7 +31,7 @@ struct PanelNavigator: View {
     }
 
     var body: some View {
-        FullScreenStage { size, insets in
+        FullScreenStage { size, insets, keyboardUp in
             let width = size.width
             let sidebarWidth = (width * Stage.sidebarFraction).rounded()
             // Not `model.thread`: reading it here would re-render the
@@ -70,13 +70,13 @@ struct PanelNavigator: View {
                 .opacity(sidebar > 0 ? 1 : 0)
                 .accessibilityHidden(sidebar < 0.5)
 
-                mainPanel(insets: insets, sidebarWidth: sidebarWidth)
+                mainPanel(size: size, insets: insets, sidebarWidth: sidebarWidth, keyboardUp: keyboardUp)
 
                 if hasThread {
                     MachineHost(model: model, visible: machine == 1, close: { settle(machine: 0) })
                         .safeAreaPadding(insets)
                         .frame(width: width)
-                        .clipShape(.rounded(Radius.display))
+                        .clipShape(Stage.panelShape(Radius.display, keyboardUp: keyboardUp))
                         .elevation(.sheet, visible: machine > 0)
                         .offset(x: (1 - machine) * (width + Stage.machineGap))
                         .accessibilityHidden(machine < 0.5)
@@ -133,8 +133,12 @@ struct PanelNavigator: View {
     /// The main panel is one card: its surface, its content and the scrim
     /// over it share one shape and move together. Its content keeps the
     /// screen's safe areas wherever the card is (see `FullScreenStage`).
-    private func mainPanel(insets: EdgeInsets, sidebarWidth: CGFloat) -> some View {
+    private func mainPanel(size: CGSize, insets: EdgeInsets, sidebarWidth: CGFloat, keyboardUp: Bool) -> some View {
         let away = min(1, (sidebar + machine) * 4)
+        // The panel recedes about its header's row, so its header controls
+        // stay level with the thread list's while the list is open.
+        let headerRow = insets.top + Layout.edgeVertical + Layout.tapTarget / 2
+        let anchor = UnitPoint(x: machine > 0 ? 0.5 : 0, y: size.height > 0 ? headerRow / size.height : 0)
         return ZStack {
             MainBackground(model: model)
             MainPanel(
@@ -169,9 +173,10 @@ struct PanelNavigator: View {
                 .accessibilityLabel("Close threads")
                 .accessibilityHidden(sidebar < 0.5)
         }
-        .clipShape(.rounded(Radius.display - (Radius.display - Radius.sheet) * away))
+        .clipShape(Stage.panelShape(Radius.display - (Radius.display - Radius.sheet) * away,
+                                    keyboardUp: keyboardUp && away == 0))
         .elevation(.sheet, visible: sidebar > 0)
-        .scaleEffect(1 - sidebar * Stage.sidebarRecede - machine * Stage.machineRecede)
+        .scaleEffect(1 - sidebar * Stage.sidebarRecede - machine * Stage.machineRecede, anchor: anchor)
         .offset(x: sidebar * sidebarWidth - machine * Stage.machineShift)
         .accessibilityHidden(sidebar > 0.5 || machine > 0.5)
     }
@@ -264,6 +269,16 @@ private enum Stage {
     static let machineShift: CGFloat = 110
     /// The gap that keeps the machine's shadow off screen while it is away.
     static let machineGap: CGFloat = 40
+
+    /// A panel's outline. Over the keyboard its bottom corners are square:
+    /// they rest on the keyboard, not on the display's rounded corners.
+    static func panelShape(_ radius: CGFloat, keyboardUp: Bool) -> UnevenRoundedRectangle {
+        let bottom = keyboardUp ? 0 : radius
+        return UnevenRoundedRectangle(
+            topLeadingRadius: radius, bottomLeadingRadius: bottom,
+            bottomTrailingRadius: bottom, topTrailingRadius: radius,
+            style: .continuous)
+    }
 }
 
 struct SettingsPresentation: Identifiable {
