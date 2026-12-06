@@ -54,15 +54,13 @@ struct SettingsSheet: View {
                         .frame(maxWidth: .infinity, minHeight: 80)
                     }
                     accountsSection
-                    SettingsSection(title: "About") {
-                        SettingsValueRow(label: "Version", value: state.version, mono: true)
-                    }
                     Button("Sign out") { confirmSignOut = true }
                         .buttonStyle(.action(.secondary, size: .large))
                     SettingsSection(title: "Danger zone") {
                         SettingsLinkRow(label: "Delete account", systemImage: "trash", tint: Palette.red,
                                         value: SettingsPage.deleteAccount)
                     }
+                    BrandFooter(version: state.version)
                 }
                 .pageContent()
             }

@@ -68,8 +68,10 @@ extension Color {
     }
 }
 
-/// Every colour the app uses. Colour means whose turn it is: only the hue
-/// moves between the four state colours; lightness and chroma stay put.
+/// Every colour the app uses. The brand is monochrome (silver on
+/// graphite, as on the app icon), so every neutral is a true grey. Colour
+/// means whose turn it is: only the hue moves between the four state
+/// colours; lightness and chroma stay put.
 ///
 /// Screens name a role (`textSecondary`, `fill`, `wash(of:)`), never an
 /// opacity of their own.
@@ -80,24 +82,28 @@ nonisolated enum Palette {
     static let green = Color(oklch: 0.78, 0.12, 155)   // done
     static let red = Color(oklch: 0.72, 0.12, 25)      // failed or destructive
 
+    // The brand's silver: the two ends of the mark's fill on the app icon.
+    static let silverLight = Color(hex: 0xFFFFFF)
+    static let silverDark = Color(hex: 0x8C8C8C)
+
     // Layers, back to front (see `Tokens.swift`).
     /// What panels slide over; the thread list sits on it.
-    static let backdrop = Color(hex: 0x050506)
+    static let backdrop = Color(hex: 0x050505)
     /// A panel or a sheet.
-    static let background = Color(hex: 0x0A0A0B)
+    static let background = Color(hex: 0x0A0A0A)
     /// A card on a surface.
-    static let card = Color(hex: 0x141416)
+    static let card = Color(hex: 0x141414)
     /// A recess: the machine's screen before it shows, a code block.
-    static let well = Color(hex: 0x111113)
+    static let well = Color(hex: 0x111111)
     /// A text field, and the selected row.
-    static let field = Color(hex: 0x1C1C1F)
+    static let field = Color(hex: 0x1C1C1C)
     /// The user's own words, and a thumbnail's plate.
-    static let raised = Color(hex: 0x1F1F23)
+    static let raised = Color(hex: 0x202020)
     /// The tint that darkens a glass sheet enough to read on.
-    static let sheetTint = Color(hex: 0x1C1C20, opacity: 0.7)
+    static let sheetTint = Color(hex: 0x1C1C1C, opacity: 0.7)
 
     // Text: five levels and no others.
-    static let text = Color(hex: 0xF2F2F3)
+    static let text = Color(hex: 0xF2F2F2)
     /// Long reading text and values: just under full strength.
     static let textStrong = text.opacity(0.8)
     /// Supporting lines: subtitles, details.
@@ -107,7 +113,7 @@ nonisolated enum Palette {
     /// Chevrons, disabled marks, hints.
     static let textFaint = text.opacity(0.3)
     /// Text and glyphs on the white primary fill.
-    static let onPrimary = Color(hex: 0x0A0A0B)
+    static let onPrimary = Color(hex: 0x0A0A0A)
 
     // Neutral fills on a surface or on glass.
     /// A pressed row, a panel inside a card or a sheet.
@@ -150,7 +156,8 @@ extension Tone {
         case .user: (Palette.amber, Color(oklch: 0.70, 0.12, 50))
         case .done: (Palette.green, Color(oklch: 0.72, 0.10, 185))
         case .failed: (Palette.red, Color(oklch: 0.62, 0.12, 5))
-        case .idle: (Color(oklch: 0.62, 0.08, 250), Color(oklch: 0.55, 0.08, 285))
+        // Nobody's turn: the brand's own silver, no hue.
+        case .idle: (Palette.silverDark, Color(hex: 0x5A5A5A))
         }
     }
 }

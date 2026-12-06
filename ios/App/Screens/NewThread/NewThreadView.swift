@@ -39,6 +39,8 @@ struct NewThreadView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 VStack(alignment: .leading, spacing: Spacing.s) {
+                    BrandMark(.medium)
+                        .padding(.bottom, Spacing.m)
                     repoPicker
                     Text("What should the agent work on?")
                         .type(.display)
