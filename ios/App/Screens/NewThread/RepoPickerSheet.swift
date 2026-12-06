@@ -57,7 +57,7 @@ struct RepoPickerSheet: View {
                 }
             }
         }
-        .presentationDetents([.large])
+        .appSheet()
     }
 
     private func row(title: String, subtitle: String, id: String?) -> some View {
@@ -65,19 +65,17 @@ struct RepoPickerSheet: View {
             choose(id)
         } label: {
             HStack {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: Spacing.xxs) {
                     Text(title)
                         .type(id == nil ? .rowTitle : .mono, weight: .medium)
                         .foregroundStyle(Palette.text)
                     Text(subtitle)
                         .type(id == nil ? .caption : .monoTiny)
-                        .foregroundStyle(Palette.text(0.45))
+                        .foregroundStyle(Palette.textTertiary)
                 }
                 Spacer()
                 if id == selectedID {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Palette.text)
+                    Glyph("checkmark", size: .small)
                 }
             }
             .contentShape(.rect)

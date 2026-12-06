@@ -18,24 +18,19 @@ struct GitHubPage: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
+            VStack(alignment: .leading, spacing: Spacing.xxl) {
                 statusCard
                 if linking.phase == .waitingForCode { pasteCard }
                 if !linking.unavailable { buttons }
                 if let message = linking.message {
                     Text(message)
-                        .type(.subtitle)
-                        .foregroundStyle(linking.messageIsError ? Palette.red : Palette.text(0.6))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 16)
+                        .cardCaption(linking.messageIsError ? Palette.red : Palette.textSecondary)
                         .accessibilityLabel(linking.messageIsError ? "Error: \(message)" : message)
                 }
                 repositories
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 40)
-            .animation(.snappy(duration: 0.3), value: linking)
+            .pageContent()
+            .animation(Motion.disclose, value: linking)
         }
         .scrollDismissesKeyboard(.interactively)
         .background(Palette.background)
@@ -57,23 +52,19 @@ struct GitHubPage: View {
     // MARK: Status
 
     private var statusCard: some View {
-        HStack(spacing: 14) {
-            ZStack {
-                Circle().fill(Palette.avatar)
-                Image(systemName: state.login == nil ? "link" : "checkmark")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(state.login == nil ? Palette.text(0.6) : Palette.green)
-            }
-            .frame(width: 48, height: 48)
-            .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
+        HStack(spacing: Spacing.m) {
+            Glyph(state.login == nil ? "link" : "checkmark",
+                  color: state.login == nil ? Palette.textSecondary : Palette.green)
+                .frame(width: Layout.fieldHeight, height: Layout.fieldHeight)
+                .background(Palette.raised, in: .circle)
+            VStack(alignment: .leading, spacing: Spacing.xs) {
                 if let login = state.login {
                     Text("@\(login)")
                         .type(.headline, weight: .semibold)
                         .foregroundStyle(Palette.text)
                     Text("\(state.repoCount) \(state.repoCount == 1 ? "repository" : "repositories") the agent can push to")
                         .type(.subtitle)
-                        .foregroundStyle(Palette.text(0.5))
+                        .foregroundStyle(Palette.textSecondary)
                 } else {
                     Text(state.known ? "Not linked" : "GitHub")
                         .type(.headline, weight: .semibold)
@@ -82,17 +73,14 @@ struct GitHubPage: View {
                          ? "GitHub linking is not available on this server."
                          : "Link GitHub to let the agent work on your repositories.")
                         .type(.subtitle)
-                        .foregroundStyle(Palette.text(0.5))
+                        .foregroundStyle(Palette.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 0)
-            if state.isRefreshing || busy {
-                ProgressView().controlSize(.small).tint(Palette.text(0.5))
-            }
+            if state.isRefreshing || busy { Spinner() }
         }
-        .padding(16)
-        .background(Palette.card, in: .rect(cornerRadius: 22, style: .continuous))
+        .card(padding: Layout.cardPadding)
         .accessibilityElement(children: .combine)
     }
 
@@ -101,94 +89,85 @@ struct GitHubPage: View {
     @ViewBuilder
     private var buttons: some View {
         let waiting = linking.waitUntil.map { $0 > Date() } ?? false
-        VStack(spacing: 10) {
+        VStack(spacing: Spacing.s) {
             switch linking.phase {
             case .starting:
                 progressLine("Opening GitHub…")
             case .browser:
                 progressLine("Finish on GitHub. The code comes back by itself.")
                 Button("Cancel linking", action: actions.cancelLink)
-                    .buttonStyle(SecondaryButtonStyle(height: 46, fullWidth: true))
+                    .buttonStyle(.action(.secondary, fullWidth: true))
             case .sending:
                 progressLine("Linking…")
             case .idle, .waitingForCode:
                 if state.login == nil {
                     Button(linking.phase == .waitingForCode ? "Start again" : "Link GitHub") { actions.link(.install) }
-                        .buttonStyle(PrimaryButtonStyle(height: 52))
+                        .buttonStyle(.action(.primary, size: .large))
                         .disabled(waiting)
                     Button("My repositories already have Nanode's app") { actions.link(.authorize) }
-                        .buttonStyle(SecondaryButtonStyle(height: 46, fullWidth: true))
+                        .buttonStyle(.action(.secondary, fullWidth: true))
                         .disabled(waiting)
                 } else {
                     Button("Add repositories") { actions.link(.install) }
-                        .buttonStyle(SecondaryButtonStyle(height: 46, fullWidth: true))
+                        .buttonStyle(.action(.secondary, fullWidth: true))
                         .disabled(waiting)
                     Button("Refresh access") { actions.link(.authorize) }
-                        .buttonStyle(SecondaryButtonStyle(height: 46, fullWidth: true))
+                        .buttonStyle(.action(.secondary, fullWidth: true))
                         .disabled(waiting)
                 }
                 if linking.phase == .waitingForCode {
                     Button("Cancel linking", action: actions.cancelLink)
-                        .buttonStyle(SecondaryButtonStyle(height: 46, fullWidth: true))
+                        .buttonStyle(.action(.secondary, fullWidth: true))
                 }
             }
             if linking.phase == .idle {
                 Text(state.login == nil
                      ? "GitHub asks which repositories Nanode may use. Then a Nanode page shows a link code, which comes back to this app. Never give a link code to anyone."
                      : "Add repositories installs Nanode's app on more of them. Refresh access reads again which repositories you can push to.")
-                    .type(.caption)
-                    .foregroundStyle(Palette.text(0.45))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 2)
+                    .cardCaption()
+                    .padding(.top, Spacing.xxs)
             }
         }
     }
 
     private func progressLine(_ text: String) -> some View {
-        HStack(spacing: 10) {
-            ProgressView().controlSize(.small).tint(Palette.text(0.6))
+        HStack(spacing: Spacing.s) {
+            Spinner()
             Text(text)
                 .type(.subtitle)
-                .foregroundStyle(Palette.text(0.7))
+                .foregroundStyle(Palette.textStrong)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 16)
-        .frame(minHeight: 46)
-        .background(Palette.card, in: .capsule)
+        .panel(padding: Spacing.m)
     }
 
     /// Only while this page's linking is in progress.
     private var pasteCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: Spacing.s) {
             Text("Paste the link code the GitHub page just showed you")
                 .type(.callout)
                 .foregroundStyle(Palette.text)
-            TextField("", text: $pasted, prompt: Text("Link code").foregroundStyle(Palette.text(0.3)))
+            TextField("", text: $pasted, prompt: Text("Link code").foregroundStyle(Palette.textFaint))
                 .type(.mono)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .textContentType(.oneTimeCode)
                 .focused($pasteFocused)
-                .padding(.horizontal, 14)
-                .frame(height: 44)
-                .background(Palette.field, in: .capsule)
+                .inputField()
                 .submitLabel(.go)
                 .onSubmit(submit)
             HStack {
                 Text("Only a code from your own linking works. Never use a code someone sent you.")
                     .type(.caption)
-                    .foregroundStyle(Palette.text(0.45))
+                    .foregroundStyle(Palette.textTertiary)
                     .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 8)
+                Spacer(minLength: Spacing.s)
                 Button("Link", action: submit)
-                    .buttonStyle(SecondaryButtonStyle(height: 36))
+                    .buttonStyle(.action(.secondary, size: .small))
                     .disabled(pasted.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
-        .padding(16)
-        .background(Palette.card, in: .rect(cornerRadius: 22, style: .continuous))
+        .card(padding: Layout.cardPadding)
         .transition(.opacity.combined(with: .move(edge: .top)))
     }
 
@@ -205,18 +184,15 @@ struct GitHubPage: View {
     private var repositories: some View {
         if state.showingCached {
             Text("GitHub did not answer; this is the last list read.")
-                .type(.caption)
-                .foregroundStyle(Palette.amber)
-                .padding(.horizontal, 16)
+                .cardCaption(Palette.amber)
         }
         ForEach(state.installations) { installation in
             SettingsSection(title: installation.account) {
                 if installation.repos.isEmpty {
                     Text("No repositories")
                         .type(.subtitle)
-                        .foregroundStyle(Palette.text(0.45))
-                        .padding(.horizontal, 16)
-                        .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
+                        .foregroundStyle(Palette.textTertiary)
+                        .listRow(alignment: .leading)
                 }
                 ForEach(installation.repos) { repo in
                     HStack {
@@ -224,20 +200,19 @@ struct GitHubPage: View {
                             .type(.mono)
                             .foregroundStyle(Palette.text)
                             .lineLimit(1)
-                        Spacer(minLength: 8)
+                        Spacer(minLength: Spacing.s)
                         Text(repo.defaultBranch)
                             .type(.monoTiny)
-                            .foregroundStyle(Palette.text(0.4))
+                            .foregroundStyle(Palette.textTertiary)
                     }
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 46)
+                    .listRow()
                     .accessibilityElement(children: .combine)
                 }
             }
         }
         if state.login != nil {
             Button("Unlink GitHub", role: .destructive) { confirmUnlink = true }
-                .buttonStyle(DestructiveButtonStyle(height: 50))
+                .buttonStyle(.action(.destructive, size: .large))
                 .disabled(busy)
         }
     }

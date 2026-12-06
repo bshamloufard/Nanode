@@ -62,14 +62,32 @@ struct ThreadView: View {
             if state.machine.status == .agentDriving && !sheetUp {
                 EdgeHint()
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-                    .padding(.trailing, 5)
+                    .padding(.trailing, Spacing.xs)
                     .offset(y: -30)
                     .transition(.opacity)
             }
-
-            decisionSheet
         }
-        .animation(.easeInOut(duration: 0.4), value: state.machine.status == .agentDriving)
+        .bottomSheet(isPresented: presentedApproval != nil, dismiss: dismissSheet) {
+            if let approval = presentedApproval {
+                DecisionSheet(
+                    approval: approval,
+                    decide: { approve in
+                        actions.decide(approval.id, approve)
+                        dismissSheet()
+                    },
+                    takeOver: {
+                        dismissSheet()
+                        openMachine()
+                    },
+                    replyInstead: {
+                        dismissSheet()
+                        focusComposer = true
+                    },
+                    dismiss: dismissSheet
+                )
+            }
+        }
+        .animation(Motion.tone, value: state.machine.status == .agentDriving)
         // An approval that was already waiting does not spring up when the
         // thread opens; the pill's Review and the card open it.
         .onAppear {
@@ -98,7 +116,7 @@ struct ThreadView: View {
     }
 
     private func dismissSheet() {
-        withAnimation(Motion.navigation(reduced: reduceMotion, duration: 0.45)) {
+        withAnimation(Motion.dismiss(reduced: reduceMotion)) {
             presentedApprovalID = nil
             sheetUp = false
         }
@@ -107,32 +125,15 @@ struct ThreadView: View {
     // MARK: Header
 
     private var header: some View {
-        HStack(spacing: 10) {
-            GlassIconButton(accessibilityLabel: "Threads", action: openSidebar) { MenuGlyph() }
-            VStack(spacing: 3) {
-                Text(state.title)
-                    .type(.rowTitle, weight: .semibold)
-                    .foregroundStyle(Palette.text)
-                    .lineLimit(1)
-                Text(subtitleText)
-                    .type(.monoSmall)
-                    .foregroundStyle(state.connection == .offline ? Palette.red.opacity(0.9) : Palette.text(0.45))
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity)
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(.isHeader)
+        ScreenHeader(
+            title: state.title, subtitle: subtitleText,
+            subtitleColor: state.connection == .offline ? Palette.red : Palette.textTertiary,
+            fades: true
+        ) {
+            IconButton(label: "Threads", action: openSidebar) { MenuGlyph() }
+        } trailing: {
             WorkspaceButton(open: { workspaceMode = $0 })
             MachineButton(machine: state.machine, action: openMachine)
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 4)
-        .padding(.bottom, 8)
-        .background(alignment: .bottom) {
-            // Scrolled content fades out under the status bar and the header.
-            // Opaque behind the title, so a long message scrolling under it
-            // cannot be read through it.
-            TopFade(height: 190, solid: 0.7).offset(y: 44)
         }
     }
 
@@ -147,7 +148,7 @@ struct ThreadView: View {
     // MARK: Pill and composer
 
     private var bottomBar: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: Spacing.s) {
             if let status = state.status {
                 StatusPill(status: status, action: { action in
                     switch action {
@@ -155,7 +156,7 @@ struct ThreadView: View {
                     case .review: if let id = state.pendingApproval?.id { present(id) }
                     }
                 })
-                .transition(.opacity.combined(with: .offset(y: 8)))
+                .transition(.opacity.combined(with: .offset(y: Spacing.s)))
             }
             Composer(
                 turnOpen: state.turnOpen,
@@ -163,48 +164,8 @@ struct ThreadView: View {
                 send: { text, mode in actions.send(text, mode) }
             )
         }
-        .padding(.horizontal, 10)
-        .padding(.bottom, 4)
+        .floatingBarInset()
         .animation(Motion.arrive(reduced: reduceMotion), value: state.status)
-    }
-
-    // MARK: Decision sheet
-
-    @ViewBuilder
-    private var decisionSheet: some View {
-        ZStack(alignment: .bottom) {
-            if presentedApprovalID != nil {
-                Color.black.opacity(0.45)
-                    .ignoresSafeArea()
-                    .onTapGesture(perform: dismissSheet)
-                    .transition(.opacity)
-                    .accessibilityLabel("Close")
-                    .accessibilityAddTraits(.isButton)
-            }
-            if let approval = presentedApproval {
-                DecisionSheet(
-                    approval: approval,
-                    decide: { approve in
-                        actions.decide(approval.id, approve)
-                        dismissSheet()
-                    },
-                    takeOver: {
-                        dismissSheet()
-                        openMachine()
-                    },
-                    replyInstead: {
-                        dismissSheet()
-                        focusComposer = true
-                    },
-                    dismiss: dismissSheet
-                )
-                .padding(.horizontal, 8)
-                .padding(.bottom, 8)
-                .transition(.move(edge: .bottom).combined(with: .offset(y: 40)))
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-        .ignoresSafeArea(edges: .bottom)
     }
 }
 
@@ -217,11 +178,7 @@ private struct WorkspaceButton: View {
             Button("Files", systemImage: "folder") { open(.files) }
             Button("Changes", systemImage: "plusminus") { open(.changes) }
         } label: {
-            Image(systemName: "folder")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(Palette.text)
-                .frame(width: 44, height: 44)
-                .glassEffect(.regular.interactive(), in: .circle)
+            Glyph("folder").iconControl(.glass)
         }
         .accessibilityLabel("Workspace")
     }
@@ -234,18 +191,14 @@ private struct MachineButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 7) {
-                StatusDot(color: machine.tone.color, size: 7, pulsing: machine.pulsing)
-                    .animation(.easeInOut(duration: 0.6), value: machine.tone)
-                Image(systemName: "display")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Palette.text)
+            HStack(spacing: Spacing.s) {
+                StatusDot(color: machine.tone.color, pulsing: machine.pulsing)
+                    .animation(Motion.tone, value: machine.tone)
+                Glyph("display")
             }
-            .padding(.horizontal, 14)
-            .frame(height: 44)
-            .glassEffect(.regular.interactive(), in: .capsule)
+            .headerPill()
         }
-        .buttonStyle(.press(0.9))
+        .buttonStyle(.press(.icon))
         .accessibilityLabel("Machine, \(machine.statusText)")
     }
 }

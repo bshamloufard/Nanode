@@ -12,30 +12,29 @@ struct MarkdownText: View {
 
     var body: some View {
         let blocks = MarkdownBlocks.parse(source)
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: Spacing.m) {
             ForEach(blocks.indices, id: \.self) { i in
                 switch blocks[i] {
                 case .text(let attributed):
                     Text(attributed)
                         .type(.body)
                         .lineSpacing(5)
-                        .foregroundStyle(Palette.text(0.92))
+                        .foregroundStyle(Palette.text)
                         .tint(Palette.text)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 case .code(let code):
                     ScrollView(.horizontal) {
                         Text(code)
-                            .type(.mono, size: 12.5)
-                            .foregroundStyle(Palette.text(0.8))
+                            .type(.mono)
+                            .foregroundStyle(Palette.textStrong)
                             .textSelection(.enabled)
                             .fixedSize()
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
+                            .padding(Spacing.m)
                     }
                     .scrollIndicators(.hidden)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Palette.card, in: .rect(cornerRadius: 12, style: .continuous))
+                    .background(Palette.card, in: .rounded(Radius.inset))
                 }
             }
         }
@@ -122,7 +121,7 @@ nonisolated enum MarkdownBlocks {
         for run in attributed.runs {
             if let intent = run.inlinePresentationIntent, intent.contains(.code) {
                 attributed[run.range].font = .system(size: 14.5, design: .monospaced)
-                attributed[run.range].backgroundColor = Color.white.opacity(0.07)
+                attributed[run.range].backgroundColor = Palette.fillQuiet
             }
             if run.link != nil {
                 attributed[run.range].underlineStyle = .single

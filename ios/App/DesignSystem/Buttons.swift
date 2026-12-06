@@ -1,179 +1,224 @@
 import SwiftUI
 
-/// Every press scales down (.88–.96; smaller targets compress more) and
-/// releases with a spring.
-struct PressStyle: ButtonStyle {
-    var scale: CGFloat = 0.94
-    /// Whether a disabled button fades. Off for controls that draw their own
-    /// disabled look (the send button).
-    var dimsWhenDisabled = true
+// Every button in the app is one of four things:
+//
+// - an action button (`.buttonStyle(.action(…))`): a capsule with a title;
+// - an icon button (`IconButton`, `Controls.swift`): a circle with a symbol;
+// - a row (`.buttonStyle(.row())`): a wide target that highlights;
+// - a bare pressable (`.buttonStyle(.press())`): a card, a chip or a custom
+//   label, with only the shared press response.
+//
+// They all press the same way (`PressEffect`).
 
-    func makeBody(configuration: Configuration) -> some View {
-        PressBody(configuration: configuration, scale: scale, dims: dimsWhenDisabled)
-    }
+// MARK: - The press response
 
-    private struct PressBody: View {
-        let configuration: Configuration
-        let scale: CGFloat
-        let dims: Bool
-        @Environment(\.isEnabled) private var isEnabled
+/// How far a press compresses. Smaller targets compress more.
+enum PressDepth {
+    /// Rows and cards that span the width.
+    case row
+    /// Buttons and chips.
+    case control
+    /// Round icon buttons and keys.
+    case icon
 
-        var body: some View {
-            configuration.label
-                .contentShape(.rect)
-                .scaleEffect(configuration.isPressed ? scale : 1)
-                .opacity(isEnabled || !dims ? 1 : 0.4)
-                .animation(configuration.isPressed ? Motion.pressDown : Motion.pressRelease,
-                           value: configuration.isPressed)
+    var scale: CGFloat {
+        switch self {
+        case .row: 0.98
+        case .control: 0.95
+        case .icon: 0.88
         }
     }
 }
 
-extension ButtonStyle where Self == PressStyle {
-    static func press(_ scale: CGFloat = 0.94, dimsWhenDisabled: Bool = true) -> PressStyle {
-        PressStyle(scale: scale, dimsWhenDisabled: dimsWhenDisabled)
-    }
-}
-
-/// The one primary action per screen: filled white.
-struct PrimaryButtonStyle: ButtonStyle {
-    var height: CGFloat = 52
-    var fullWidth = true
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .type(.button, size: height >= 50 ? 16 : 15)
-            .foregroundStyle(Palette.onPrimary)
-            .padding(.horizontal, 20)
-            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: height)
-            .background(Palette.text, in: .capsule)
-            .modifier(PressEffect(isPressed: configuration.isPressed, scale: 0.96))
-    }
-}
-
-/// Secondary: tinted glass on the navigation layer, a quiet fill on content.
-struct SecondaryButtonStyle: ButtonStyle {
-    var height: CGFloat = 46
-    var fullWidth = false
-    var glass = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        let label = configuration.label
-            .type(.rowTitle)
-            .foregroundStyle(Palette.text)
-            .padding(.horizontal, 18)
-            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: height)
-        Group {
-            if glass {
-                label.glassEffect(.regular.tint(.white.opacity(0.06)).interactive(), in: .capsule)
-            } else {
-                label.background(configuration.isPressed ? Palette.text(0.16) : Palette.secondaryFill, in: .capsule)
-            }
-        }
-        .modifier(PressEffect(isPressed: configuration.isPressed, scale: 0.95))
-    }
-}
-
-/// "Take control" and other actions that hand the turn to the user: an amber ring.
-struct AmberRingButtonStyle: ButtonStyle {
-    var height: CGFloat = 46
-    var fullWidth = true
-    var weight: Font.Weight = .medium
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .type(.rowTitle, weight: weight)
-            .foregroundStyle(Palette.amber)
-            .padding(.horizontal, 18)
-            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: height)
-            .background(configuration.isPressed ? Palette.amber.opacity(0.14) : .clear, in: .capsule)
-            .overlay { Capsule().strokeBorder(Palette.amber.opacity(0.55), lineWidth: 1) }
-            .contentShape(.capsule)
-            .modifier(PressEffect(isPressed: configuration.isPressed, scale: 0.95))
-    }
-}
-
-/// A destructive action: red text on a quiet fill.
-struct DestructiveButtonStyle: ButtonStyle {
-    var height: CGFloat = 50
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .type(.button, size: 16)
-            .foregroundStyle(Palette.red)
-            .frame(maxWidth: .infinity, minHeight: height)
-            .background(Palette.red.opacity(configuration.isPressed ? 0.2 : 0.12), in: .capsule)
-            .modifier(PressEffect(isPressed: configuration.isPressed, scale: 0.96))
-    }
-}
-
-/// The shared press response, plus the disabled look.
+/// The press response every control shares: it compresses, releases with a
+/// spring, and fades while disabled.
 struct PressEffect: ViewModifier {
     let isPressed: Bool
-    var scale: CGFloat
+    var depth: PressDepth = .control
+    /// Off for controls that draw their own disabled look (the send button).
+    var dimsWhenDisabled = true
     @Environment(\.isEnabled) private var isEnabled
 
     func body(content: Content) -> some View {
         content
-            .scaleEffect(isPressed ? scale : 1)
-            .opacity(isEnabled ? 1 : 0.38)
+            .scaleEffect(isPressed ? depth.scale : 1)
+            .opacity(isEnabled || !dimsWhenDisabled ? 1 : 0.4)
             .animation(isPressed ? Motion.pressDown : Motion.pressRelease, value: isPressed)
     }
 }
 
-/// A 44 pt round glass button for the navigation layer (menu, back).
-struct GlassIconButton<Label: View>: View {
-    let accessibilityLabel: String
-    let action: () -> Void
-    @ViewBuilder var label: () -> Label
+/// A bare pressable: the label as given, with the shared press response.
+struct PressStyle: ButtonStyle {
+    var depth: PressDepth = .control
+    var dimsWhenDisabled = true
 
-    var body: some View {
-        Button(action: action) {
-            label()
-                .frame(width: 44, height: 44)
-                .glassEffect(.regular.interactive(), in: .circle)
-        }
-        .buttonStyle(.press(0.88))
-        .accessibilityLabel(accessibilityLabel)
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .contentShape(.rect)
+            .modifier(PressEffect(isPressed: configuration.isPressed, depth: depth, dimsWhenDisabled: dimsWhenDisabled))
     }
 }
 
-/// The prototype's three-bar menu glyph (16, 16 and 10 pt bars).
-struct MenuGlyph: View {
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            bar(16)
-            bar(16)
-            bar(10)
-        }
-        .frame(width: 16)
-        .accessibilityHidden(true)
-    }
-
-    private func bar(_ width: CGFloat) -> some View {
-        RoundedRectangle(cornerRadius: 1).fill(Palette.text).frame(width: width, height: 1.6)
+extension ButtonStyle where Self == PressStyle {
+    static func press(_ depth: PressDepth = .control, dimsWhenDisabled: Bool = true) -> PressStyle {
+        PressStyle(depth: depth, dimsWhenDisabled: dimsWhenDisabled)
     }
 }
 
-/// The round send button: dim until there is something to send, then white
-/// and slightly larger.
-struct SendButton: View {
-    let enabled: Bool
-    let action: () -> Void
+// MARK: - Action buttons
+
+/// A capsule with a title. What it means picks the kind; how much room
+/// there is picks the size.
+struct ActionButtonStyle: ButtonStyle {
+    enum Kind {
+        /// The one primary action on a screen or a sheet: filled white.
+        case primary
+        /// Everything else that is a real choice: a quiet fill.
+        case secondary
+        /// An action in a state's colour: a soft fill and an outline.
+        case tinted(Color)
+        /// A way out that should not compete: text only.
+        case plain
+
+        /// Hands the turn to the user (take control, approve, review).
+        static var attention: Kind { .tinted(Palette.amber) }
+        /// Removes something.
+        static var destructive: Kind { .tinted(Palette.red) }
+    }
+
+    enum Size {
+        /// 52 pt: the bottom of a page or a sheet. Spans the width.
+        case large
+        /// 44 pt: bars, cards, pairs of choices.
+        case regular
+        /// 36 pt drawn, 44 pt to touch: inside a row or a pill.
+        case small
+
+        var height: CGFloat {
+            switch self {
+            case .large: 52
+            case .regular: 44
+            case .small: 36
+            }
+        }
+
+        fileprivate var padding: CGFloat {
+            switch self {
+            case .large: Spacing.xl
+            case .regular: Spacing.l + Spacing.xxs
+            case .small: Spacing.l
+            }
+        }
+
+        fileprivate var typeStyle: TypeStyle {
+            switch self {
+            case .large: .body
+            case .regular: .button
+            case .small: .callout
+            }
+        }
+    }
+
+    var kind: Kind = .secondary
+    var size: Size = .regular
+    /// Nil: a large button spans the width, the others hug their title.
+    var fullWidth: Bool?
+
+    func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed
+        configuration.label
+            .type(size.typeStyle, weight: weight)
+            .lineLimit(1)
+            .foregroundStyle(foreground)
+            // A spinner in the label takes the title's colour.
+            .tint(foreground)
+            .padding(.horizontal, size.padding)
+            .frame(maxWidth: fullWidth ?? (size == .large) ? .infinity : nil, minHeight: size.height)
+            .background(background(pressed: pressed), in: .capsule)
+            .overlay {
+                if case .tinted(let color) = kind {
+                    Capsule().strokeBorder(Palette.outline(of: color), lineWidth: 1)
+                }
+            }
+            .frame(minHeight: Layout.tapTarget)
+            .contentShape(.rect)
+            .modifier(PressEffect(isPressed: pressed))
+    }
+
+    private var weight: Font.Weight {
+        switch kind {
+        case .primary, .tinted: .semibold
+        case .secondary, .plain: .medium
+        }
+    }
+
+    private var foreground: Color {
+        switch kind {
+        case .primary: Palette.onPrimary
+        case .secondary: Palette.text
+        case .tinted(let color): color
+        case .plain: Palette.textSecondary
+        }
+    }
+
+    private func background(pressed: Bool) -> Color {
+        switch kind {
+        case .primary: Palette.text
+        case .secondary: pressed ? Palette.fillStrong : Palette.fill
+        case .tinted(let color): Palette.wash(of: color, pressed: pressed)
+        case .plain: pressed ? Palette.fillQuiet : .clear
+        }
+    }
+}
+
+extension ButtonStyle where Self == ActionButtonStyle {
+    static func action(
+        _ kind: ActionButtonStyle.Kind = .secondary,
+        size: ActionButtonStyle.Size = .regular,
+        fullWidth: Bool? = nil
+    ) -> ActionButtonStyle {
+        ActionButtonStyle(kind: kind, size: size, fullWidth: fullWidth)
+    }
+}
+
+/// An action button's label that shows a spinner while its action is in
+/// flight. The spinner takes the button's own colour.
+struct BusyLabel: View {
+    let title: String
+    let busy: Bool
+
+    init(_ title: String, busy: Bool) {
+        self.title = title
+        self.busy = busy
+    }
 
     var body: some View {
-        Button(action: action) {
-            Image(systemName: "arrow.up")
-                .font(.system(size: 16, weight: .bold))
-                .foregroundStyle(Palette.onPrimary)
-                .frame(width: 36, height: 36)
-                .background(enabled ? Palette.text : Palette.text(0.22), in: .circle)
-                .scaleEffect(enabled ? 1.08 : 1)
-                .animation(.spring(duration: 0.35, bounce: 0.5), value: enabled)
-                .frame(width: 44, height: 44)
+        HStack(spacing: Spacing.s) {
+            if busy { ProgressView().controlSize(.small) }
+            Text(title)
         }
-        .buttonStyle(.press(0.8, dimsWhenDisabled: false))
-        .disabled(!enabled)
-        .accessibilityLabel("Send")
     }
+}
+
+// MARK: - Rows
+
+/// A wide target (a thread, a step, a suggestion): it highlights while
+/// pressed, and holds a fill while selected. The label brings its own
+/// padding (`Layout.rowPadding`).
+struct RowButtonStyle: ButtonStyle {
+    var selected = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .contentShape(.rect)
+            .background(
+                configuration.isPressed ? Palette.fillQuiet : (selected ? Palette.field : .clear),
+                in: .rounded(Radius.row)
+            )
+            .modifier(PressEffect(isPressed: configuration.isPressed, depth: .row))
+    }
+}
+
+extension ButtonStyle where Self == RowButtonStyle {
+    static func row(selected: Bool = false) -> RowButtonStyle { RowButtonStyle(selected: selected) }
 }

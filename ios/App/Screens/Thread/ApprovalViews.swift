@@ -14,46 +14,40 @@ struct ApprovalCard: View {
     private var pending: Bool { state.resolution == .pending }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: Spacing.m) {
             Button(action: review) {
-                VStack(alignment: .leading, spacing: 10) {
-                    ResolutionHeader(resolution: state.resolution)
-                    ApprovalTitle(state: state, size: 17)
+                VStack(alignment: .leading, spacing: Spacing.s) {
+                    ResolutionLabel(resolution: state.resolution)
+                    ApprovalTitle(state: state, style: .headline)
                     if !state.details.isEmpty {
                         DetailRows(details: state.details, compact: true)
                     }
                     TrustNote(state: state)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(.rect)
             }
-            .buttonStyle(.press(0.98))
+            .buttonStyle(.press(.row))
             .disabled(!pending)
             .accessibilityHint(pending ? "Opens the decision" : "")
 
             if pending {
-                HStack(spacing: 10) {
+                HStack(spacing: Spacing.s) {
                     Button("Deny") { decide(false) }
-                        .buttonStyle(SecondaryButtonStyle(height: 44, fullWidth: true))
+                        .buttonStyle(.action(.secondary, fullWidth: true))
                     Button("Approve") { decide(true) }
-                        .buttonStyle(AmberFillButtonStyle())
+                        .buttonStyle(.action(.attention, fullWidth: true))
                 }
             }
         }
-        .padding(16)
-        .background(Palette.card, in: .rect(cornerRadius: 22, style: .continuous))
-        .overlay {
-            if pending {
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .strokeBorder(Palette.amber.opacity(0.45), lineWidth: 1)
-            }
-        }
+        .card(padding: Layout.cardPadding)
+        .outline(pending ? Palette.outline(of: Palette.amber) : .clear, in: .rounded(Radius.card))
         .opacity(pending ? 1 : 0.85)
-        .animation(.easeInOut(duration: 0.4), value: state.resolution)
+        .animation(Motion.tone, value: state.resolution)
     }
 }
 
-/// The decision sheet: an approval, up close.
+/// The decision sheet's content: an approval, up close. Presented with
+/// `bottomSheet`, which brings the chrome.
 struct DecisionSheet: View {
     let approval: ApprovalState
     let decide: (Bool) -> Void
@@ -61,122 +55,79 @@ struct DecisionSheet: View {
     let replyInstead: () -> Void
     let dismiss: () -> Void
 
-    @State private var dragY: CGFloat = 0
     private var pending: Bool { approval.resolution == .pending }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Capsule()
-                .fill(Color.white.opacity(0.25))
-                .frame(width: 38, height: 5)
-                .frame(maxWidth: .infinity)
-                .padding(.top, 2)
-                .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 10) {
-                ResolutionHeader(resolution: approval.resolution)
-                ApprovalTitle(state: approval, size: 22)
-            }
-            .padding(.horizontal, 6)
-
-            if !approval.details.isEmpty {
-                DetailRows(details: approval.details, compact: false)
-            }
-            TrustNote(state: approval)
-                .padding(.horizontal, 6)
-
-            if pending {
-                VStack(spacing: 10) {
-                    Button("Approve") { decide(true) }
-                        .buttonStyle(PrimaryButtonStyle(height: 52))
-                    HStack(spacing: 10) {
-                        Button("Deny") { decide(false) }
-                            .buttonStyle(SecondaryButtonStyle(height: 46))
-                        Button("Take over the machine", action: takeOver)
-                            .buttonStyle(AmberRingButtonStyle(height: 46))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                    }
-                    Button("Reply instead", action: replyInstead)
-                        .type(.rowTitle)
-                        .foregroundStyle(Palette.text(0.6))
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .buttonStyle(.press(0.95))
-                }
-            } else {
-                Button("Close", action: dismiss)
-                    .buttonStyle(SecondaryButtonStyle(height: 46, fullWidth: true))
-            }
+        SheetHeading(status: ResolutionLabel(resolution: approval.resolution).label) {
+            ApprovalTitle(state: approval, style: .sheetTitle)
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 10)
-        .padding(.bottom, 26)
-        // Darker than default glass: the sheet carries reading, not just controls.
-        .glassEffect(.regular.tint(Color(hex: 0x1C1C20, opacity: 0.7)), in: .rect(cornerRadius: 40, style: .continuous))
-        .shadow(color: .black.opacity(0.5), radius: 20, y: -10)
-        .offset(y: max(0, dragY))
-        .gesture(
-            DragGesture(minimumDistance: 8)
-                .onChanged { dragY = $0.translation.height }
-                .onEnded { value in
-                    if value.translation.height > 120 || value.predictedEndTranslation.height > 260 {
-                        dismiss()
-                    }
-                    withAnimation(.spring(duration: 0.4, bounce: 0.25)) { dragY = 0 }
+
+        if !approval.details.isEmpty {
+            DetailRows(details: approval.details, compact: false)
+        }
+        TrustNote(state: approval)
+            .padding(.horizontal, Spacing.xs)
+
+        if pending {
+            VStack(spacing: Spacing.xs) {
+                Button("Approve") { decide(true) }
+                    .buttonStyle(.action(.primary, size: .large))
+                HStack(spacing: Spacing.s) {
+                    Button("Deny") { decide(false) }
+                        .buttonStyle(.action(.secondary))
+                    Button("Take over the machine", action: takeOver)
+                        .buttonStyle(.action(.attention, fullWidth: true))
+                        .minimumScaleFactor(0.85)
                 }
-        )
-        .accessibilityAddTraits(.isModal)
-        .accessibilityAction(.escape, dismiss)
+                Button("Reply instead", action: replyInstead)
+                    .buttonStyle(.action(.plain, fullWidth: true))
+            }
+        } else {
+            Button("Close", action: dismiss)
+                .buttonStyle(.action(.secondary, fullWidth: true))
+        }
     }
 }
 
 // MARK: - Shared pieces
 
 /// "Needs your decision" while pending; how it was resolved after.
-private struct ResolutionHeader: View {
+private struct ResolutionLabel: View {
     let resolution: ApprovalResolution
 
-    var body: some View {
-        HStack(spacing: 8) {
-            switch resolution {
-            case .pending:
-                RingingDot()
-                Text("Needs your decision").foregroundStyle(Palette.amber)
-            case .approved:
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(Palette.green)
-                Text("Approved").foregroundStyle(Palette.green)
-            case .denied:
-                Image(systemName: "xmark.circle.fill").foregroundStyle(Palette.red)
-                Text("Denied").foregroundStyle(Palette.red)
-            case .cancelled(let by):
-                Image(systemName: "minus.circle").foregroundStyle(Palette.text(0.45))
-                Text("Cancelled · \(by)").foregroundStyle(Palette.text(0.5))
-            }
+    var label: StatusLabel {
+        switch resolution {
+        case .pending: StatusLabel("Needs your decision", color: Palette.amber, mark: .ringing)
+        case .approved: StatusLabel("Approved", color: Palette.green, mark: .symbol("checkmark.circle.fill"))
+        case .denied: StatusLabel("Denied", color: Palette.red, mark: .symbol("xmark.circle.fill"))
+        case .cancelled(let by):
+            StatusLabel("Cancelled · \(by)", color: Palette.textSecondary, mark: .symbol("minus.circle"))
         }
-        .type(.label, weight: .semibold)
-        .accessibilityElement(children: .combine)
     }
+
+    var body: some View { label }
 }
 
 /// The summary. For anything but an enforced push it reads as the agent's
 /// own words: "The agent asks: …".
 private struct ApprovalTitle: View {
     let state: ApprovalState
-    let size: CGFloat
+    /// `.headline` on the card, `.sheetTitle` on the sheet.
+    let style: TypeStyle
 
     var body: some View {
         if state.enforced {
             Text(state.summary)
-                .type(.sheetTitle, size: size)
+                .type(style, weight: .bold)
                 .foregroundStyle(Palette.text)
                 .fixedSize(horizontal: false, vertical: true)
         } else {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: Spacing.xs) {
                 Text("The agent asks:")
                     .type(.callout, weight: .regular)
-                    .foregroundStyle(Palette.text(0.55))
+                    .foregroundStyle(Palette.textSecondary)
                 Text("“\(state.summary)”")
-                    .type(.sheetTitle, weight: .semibold, size: size)
+                    .type(style, weight: .semibold)
                     .foregroundStyle(Palette.text)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -185,38 +136,33 @@ private struct ApprovalTitle: View {
     }
 }
 
-/// Labelled rows: repository, branch, commits; or the agent's details as data.
+/// Labelled rows: repository, branch, commits; or the agent's details as
+/// data. Compact on the card; in a panel on the sheet.
 private struct DetailRows: View {
     let details: [ApprovalDetail]
     let compact: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let rows = VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(details.enumerated()), id: \.offset) { index, d in
-                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                if index > 0 && !compact { RowDivider() }
+                HStack(alignment: .firstTextBaseline, spacing: Spacing.m) {
                     Text(d.label)
                         .type(.subtitle)
-                        .foregroundStyle(Palette.text(0.5))
+                        .foregroundStyle(Palette.textSecondary)
                         .frame(minWidth: 80, alignment: .leading)
                     Text(d.value)
-                        .type(d.mono ? .mono : .subtitle, size: d.mono ? 13 : 14)
-                        .foregroundStyle(Palette.text(0.9))
+                        .type(d.mono ? .mono : .callout, weight: .regular)
+                        .foregroundStyle(Palette.textStrong)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .textSelection(.enabled)
                 }
-                .padding(.vertical, compact ? 6 : 10)
-                .padding(.horizontal, compact ? 0 : 14)
+                .padding(.vertical, compact ? Spacing.xs : Spacing.m)
+                .padding(.horizontal, compact ? 0 : Layout.cardPadding)
                 .accessibilityElement(children: .combine)
-                if index < details.count - 1 && !compact {
-                    Rectangle().fill(Palette.hairline).frame(height: 0.5).padding(.leading, 14)
-                }
             }
         }
-        .background {
-            if !compact {
-                RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color.white.opacity(0.05))
-            }
-        }
+        if compact { rows } else { rows.panel(padding: 0) }
     }
 }
 
@@ -226,30 +172,17 @@ private struct TrustNote: View {
 
     var body: some View {
         if state.resolution == .pending {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
                 Image(systemName: state.enforced ? "lock.fill" : "text.bubble")
-                    .font(.system(size: 11, weight: .semibold))
+                    .icon(.micro)
                     .accessibilityHidden(true)
                 Text(state.enforced
                      ? "Nanode lets exactly this push through, once."
                      : "Written by the agent. Nanode doesn't check or enforce it.")
             }
             .type(.caption)
-            .foregroundStyle(Palette.text(0.45))
+            .foregroundStyle(Palette.textTertiary)
             .fixedSize(horizontal: false, vertical: true)
         }
-    }
-}
-
-/// Approve on the card: the user's colour, filled softly (the sheet's
-/// Approve is the screen's primary).
-private struct AmberFillButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .type(.button)
-            .foregroundStyle(Palette.amber)
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .background(Palette.amber.opacity(configuration.isPressed ? 0.26 : 0.16), in: .capsule)
-            .modifier(PressEffect(isPressed: configuration.isPressed, scale: 0.95))
     }
 }

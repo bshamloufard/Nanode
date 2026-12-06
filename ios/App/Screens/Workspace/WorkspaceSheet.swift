@@ -23,9 +23,7 @@ struct WorkspaceSheet: View {
             case .changes: ChangesView(threadID: threadID, asleep: asleep, actions: actions)
             }
         }
-        .presentationDetents([.large])
-        .presentationDragIndicator(.visible)
-        .presentationBackground(Palette.background)
+        .appSheet()
     }
 }
 
@@ -115,7 +113,7 @@ private struct WorkspacePage: View {
     private var content: some View {
         switch phase {
         case .loading:
-            ProgressView().tint(Palette.text(0.5)).frame(maxWidth: .infinity, maxHeight: .infinity)
+            EmptyState(mark: .progress, title: "")
         case .failed(let problem):
             WorkspaceProblemView(problem: problem, retry: problem == .unavailable || problem == .offline ? { attempt += 1 } : nil)
         case .loaded(.directory(let entries, let truncated)):
@@ -139,61 +137,59 @@ private struct WorkspacePage: View {
     }
 
     private func directory(_ entries: [WorkspaceEntry], truncated: Bool) -> some View {
-        List {
-            if let notice {
-                Text(notice)
-                    .type(.caption)
-                    .foregroundStyle(Palette.amber)
-                    .listRowBackground(Color.clear)
+        ScrollView {
+            VStack(alignment: .leading, spacing: Spacing.s) {
+                if let notice {
+                    Text(notice).cardCaption(Palette.amber)
+                }
+                // Lazy: a directory lists up to 2,000 entries.
+                LazyVStack(spacing: 0) {
+                    if entries.isEmpty {
+                        Text("Empty")
+                            .type(.subtitle)
+                            .foregroundStyle(Palette.textTertiary)
+                            .listRow(alignment: .leading)
+                    }
+                    ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                        if index > 0 { RowDivider() }
+                        entryRow(entry)
+                    }
+                }
+                .card()
+                if truncated {
+                    Text("This directory has more entries than are shown (at most 2,000).").cardCaption()
+                }
             }
-            if entries.isEmpty {
-                Text("Empty")
-                    .type(.subtitle)
-                    .foregroundStyle(Palette.text(0.45))
-                    .listRowBackground(Palette.card)
-            }
-            ForEach(entries) { entry in
-                entryRow(entry)
-                    .listRowBackground(Palette.card)
-            }
-            if truncated {
-                Text("This directory has more entries than are shown (at most 2,000).")
-                    .type(.caption)
-                    .foregroundStyle(Palette.text(0.45))
-                    .listRowBackground(Color.clear)
-            }
+            .pageContent()
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
         .refreshable { attempt += 1 }
     }
 
     @ViewBuilder
     private func entryRow(_ entry: WorkspaceEntry) -> some View {
         let child = route.path.isEmpty ? entry.name : "\(route.path)/\(entry.name)"
-        let label = HStack(spacing: 12) {
-            Image(systemName: symbol(entry.kind))
-                .font(.system(size: 15))
-                .foregroundStyle(entry.kind == .directory ? Palette.blue : Palette.text(0.5))
+        let label = HStack(spacing: Spacing.m) {
+            Glyph(symbol(entry.kind), color: entry.kind == .directory ? Palette.blue : Palette.textSecondary)
                 .frame(width: 22)
-                .accessibilityHidden(true)
             Text(DisplayText.name(entry.name))
                 .type(.mono)
-                .foregroundStyle(Palette.text(entry.kind == .other ? 0.5 : 1))
+                .foregroundStyle(entry.kind == .other ? Palette.textTertiary : Palette.text)
                 .lineLimit(1)
                 .truncationMode(.middle)
-            Spacer(minLength: 8)
+            Spacer(minLength: Spacing.s)
             Text(entry.kind == .symlink ? "link" : entry.kind == .other ? "other" : entry.size ?? "")
                 .type(.monoTiny)
-                .foregroundStyle(Palette.text(0.4))
+                .foregroundStyle(Palette.textTertiary)
         }
-        .frame(minHeight: 36)
+        .listRow()
         switch entry.kind {
         case .directory:
-            Button { open(.directory(child)) } label: { label.contentShape(.rect) }
+            Button { open(.directory(child)) } label: { label }
+                .buttonStyle(.press(.row))
                 .accessibilityHint("Opens the folder")
         case .file:
-            Button { open(.file(child)) } label: { label.contentShape(.rect) }
+            Button { open(.file(child)) } label: { label }
+                .buttonStyle(.press(.row))
                 .accessibilityHint("Shows the file")
         case .symlink, .other:
             // A link is listed, not followed.
@@ -216,35 +212,16 @@ private struct WorkspacePage: View {
             // A final newline ends the last line; it does not start another.
             let body = text.hasSuffix("\n") ? String(text.dropLast()) : text
             let lines = body.split(separator: "\n", omittingEmptySubsequences: false)
-            ScrollView([.vertical, .horizontal]) {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 6) {
-                        Text(size)
-                        if truncated { Text("· Showing the first 256 KB") }
-                    }
-                    .type(.caption)
-                    .foregroundStyle(truncated ? Palette.amber : Palette.text(0.45))
-                    .padding(.bottom, 10)
-                    ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
-                        HStack(alignment: .firstTextBaseline, spacing: 12) {
-                            Text("\(index + 1)")
-                                .foregroundStyle(Palette.text(0.25))
-                                .frame(minWidth: 28, alignment: .trailing)
-                            // Escaped invisibles; a very long line is cut (D7).
-                            Text(DisplayText.line(line))
-                                .foregroundStyle(Palette.text(0.88))
-                                .fixedSize()
-                        }
-                        .type(.monoSmall)
-                        .frame(minHeight: 17)
-                    }
+            CodeScroll { _ in
+                CodeNote(truncated ? "\(size) · Showing the first 256 KB" : size,
+                         color: truncated ? Palette.amber : Palette.textTertiary)
+                ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                    CodeLine(text: String(line), number: index + 1)
                 }
-                .padding(16)
-                .textSelection(.enabled)
             }
-            .defaultScrollAnchor(.topLeading)
         } else {
-            WorkspaceMessage(symbol: "doc", title: "Not a text file", detail: "\(size). Only text files can be shown; there is no download.")
+            EmptyState(mark: .symbol("doc"), title: "Not a text file",
+                       detail: "\(size). Only text files can be shown; there is no download.")
         }
     }
 }
@@ -298,27 +275,24 @@ private struct ChangesView: View {
     private var content: some View {
         switch phase {
         case .loading:
-            VStack(spacing: 14) {
-                ProgressView().tint(Palette.text(0.6))
-                Text("Reading the changes")
-                    .type(.callout)
-                    .foregroundStyle(Palette.text(0.8))
+            EmptyState(mark: .progress, title: "Reading the changes") {
                 TimelineView(.periodic(from: started, by: 1)) { context in
                     let seconds = Int(context.date.timeIntervalSince(started))
                     Text(seconds < 5 ? " " : "\(seconds)s · a large workspace can take a minute or more")
                         .type(.caption)
-                        .foregroundStyle(Palette.text(0.45))
+                        .foregroundStyle(Palette.textTertiary)
                         .monospacedDigit()
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .failed(let problem):
             WorkspaceProblemView(problem: problem, retry: problem == .unavailable || problem == .offline ? { attempt += 1 } : nil)
         case .loaded(let repos):
             if repos.isEmpty {
-                WorkspaceMessage(symbol: "square.stack.3d.up.slash", title: "No repository", detail: "The workspace holds no git repository.")
+                EmptyState(mark: .symbol("square.stack.3d.up.slash"), title: "No repository",
+                           detail: "The workspace holds no git repository.")
             } else if repos.allSatisfy({ $0.lines.isEmpty }) {
-                WorkspaceMessage(symbol: "checkmark", title: "No changes", detail: "Nothing differs from where the work branched off.")
+                EmptyState(mark: .symbol("checkmark"), title: "No changes",
+                           detail: "Nothing differs from where the work branched off.")
             } else {
                 DiffList(repos: repos)
                     .refreshable { attempt += 1 }
@@ -331,43 +305,37 @@ private struct ChangesView: View {
 /// green and removed lines red.
 private struct DiffList: View {
     let repos: [RepoDiffState]
-    @State private var width: CGFloat = 0
 
     var body: some View {
-        ScrollView([.vertical, .horizontal]) {
-            LazyVStack(alignment: .leading, spacing: 0, pinnedViews: []) {
-                ForEach(repos) { repo in
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 8) {
-                            Text(DisplayText.name(repo.path))
-                                .type(.mono, weight: .semibold)
-                                .foregroundStyle(Palette.text)
-                            Text("from \(repo.base)")
-                                .type(.monoTiny)
-                                .foregroundStyle(Palette.text(0.45))
-                        }
-                        Text(summary(repo))
-                            .type(.caption)
-                            .foregroundStyle(Palette.text(0.5))
-                        if repo.truncated {
-                            Text("This diff was cut at 1 MB.")
-                                .type(.caption)
-                                .foregroundStyle(Palette.amber)
-                        }
+        CodeScroll { width in
+            ForEach(repos) { repo in
+                VStack(alignment: .leading, spacing: Spacing.xs) {
+                    HStack(spacing: Spacing.s) {
+                        Text(DisplayText.name(repo.path))
+                            .type(.mono, weight: .semibold)
+                            .foregroundStyle(Palette.text)
+                        Text("from \(repo.base)")
+                            .type(.monoTiny)
+                            .foregroundStyle(Palette.textTertiary)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 18)
-                    .padding(.bottom, 10)
-                    ForEach(repo.lines) { line in
-                        DiffLineRow(line: line, minWidth: width)
-                    }
+                    Text(summary(repo))
+                        .type(.caption)
+                        .foregroundStyle(Palette.textSecondary)
+                }
+                .padding(.horizontal, Layout.pageMargin)
+                .padding(.top, Spacing.s)
+                .padding(.bottom, Spacing.s)
+                if repo.truncated {
+                    CodeNote("This diff was cut at 1 MB.", color: Palette.amber)
+                }
+                ForEach(repo.lines) { line in
+                    CodeLine(text: line.text, tone: CodeTone(line.kind), minWidth: width)
+                        .equatable()
+                        // A new file's diff stands apart from the last one's.
+                        .padding(.top, line.kind == .header && line.text.hasPrefix("diff --git") ? Spacing.s : 0)
                 }
             }
-            .padding(.bottom, 30)
-            .textSelection(.enabled)
         }
-        .defaultScrollAnchor(.topLeading)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
     }
 
     private func summary(_ repo: RepoDiffState) -> String {
@@ -378,38 +346,14 @@ private struct DiffList: View {
     }
 }
 
-private struct DiffLineRow: View, Equatable {
-    let line: DiffLine
-    let minWidth: CGFloat
-
-    var body: some View {
-        // Escaped invisibles; a very long line is cut (D7).
-        Text(line.text.isEmpty ? " " : DisplayText.line(line.text))
-            .type(.monoSmall, weight: line.kind == .header ? .semibold : .regular)
-            .foregroundStyle(foreground)
-            .fixedSize()
-            .padding(.horizontal, 16)
-            .frame(minWidth: minWidth, minHeight: 17, alignment: .leading)
-            .background(background)
-            .padding(.top, line.kind == .header && line.text.hasPrefix("diff --git") ? 10 : 0)
-    }
-
-    private var foreground: Color {
-        switch line.kind {
-        case .added: Palette.green
-        case .removed: Palette.red
-        case .hunk: Palette.blue.opacity(0.85)
-        case .header: Palette.text(0.75)
-        case .context: Palette.text(0.7)
-        }
-    }
-
-    private var background: Color {
-        switch line.kind {
-        case .added: Palette.green.opacity(0.10)
-        case .removed: Palette.red.opacity(0.10)
-        case .hunk: Palette.blue.opacity(0.06)
-        default: .clear
+private extension CodeTone {
+    init(_ kind: DiffLineKind) {
+        switch kind {
+        case .added: self = .added
+        case .removed: self = .removed
+        case .hunk: self = .hunk
+        case .header: self = .header
+        case .context: self = .plain
         }
     }
 }
@@ -421,42 +365,15 @@ private struct WorkspaceProblemView: View {
     let retry: (() -> Void)?
 
     var body: some View {
-        VStack(spacing: 16) {
-            WorkspaceMessage(
-                symbol: problem == .asleep ? "moon.zzz" : "exclamationmark.triangle",
-                title: problem == .asleep ? "Asleep" : "Not read",
-                detail: problem.text)
-                .frame(maxHeight: 260)
+        EmptyState(
+            mark: .symbol(problem == .asleep ? "moon.zzz" : "exclamationmark.triangle"),
+            title: problem == .asleep ? "Asleep" : "Not read",
+            detail: problem.text
+        ) {
             if let retry {
                 Button("Try again", action: retry)
-                    .buttonStyle(SecondaryButtonStyle(height: 44))
+                    .buttonStyle(.action(.secondary))
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-private struct WorkspaceMessage: View {
-    let symbol: String
-    let title: String
-    let detail: String
-
-    var body: some View {
-        VStack(spacing: 10) {
-            Image(systemName: symbol)
-                .font(.system(size: 28, weight: .light))
-                .foregroundStyle(Palette.text(0.4))
-                .accessibilityHidden(true)
-            Text(title)
-                .type(.headline, weight: .semibold)
-                .foregroundStyle(Palette.text)
-            Text(detail)
-                .type(.subtitle)
-                .foregroundStyle(Palette.text(0.55))
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.horizontal, 40)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

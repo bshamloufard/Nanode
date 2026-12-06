@@ -11,7 +11,7 @@ struct SecretsPage: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: Spacing.xxl) {
                 if state.unavailable {
                     note("Secrets are not available on this server.")
                 } else {
@@ -19,14 +19,12 @@ struct SecretsPage: View {
                         SecretsNotice()
                     }
                     Button("Add a secret") { editor = SecretEditor(name: nil) }
-                        .buttonStyle(PrimaryButtonStyle(height: 52))
+                        .buttonStyle(.action(.primary, size: .large))
                         .disabled(!state.loaded || state.secrets.count >= SecretsState.maxCount)
                     list
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 40)
+            .pageContent()
         }
         .background(Palette.background)
         .refreshable { actions.load() }
@@ -53,7 +51,7 @@ struct SecretsPage: View {
     private var list: some View {
         if !state.loaded {
             if state.isLoading {
-                ProgressView().tint(Palette.text(0.5)).frame(maxWidth: .infinity, minHeight: 80)
+                EmptyState(mark: .progress, title: "").frame(minHeight: 120)
             } else if let error = state.error {
                 note(error)
             }
@@ -65,9 +63,8 @@ struct SecretsPage: View {
                 if state.secrets.isEmpty {
                     Text("No secrets yet")
                         .type(.subtitle)
-                        .foregroundStyle(Palette.text(0.45))
-                        .padding(.horizontal, 16)
-                        .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
+                        .foregroundStyle(Palette.textTertiary)
+                        .listRow(alignment: .leading)
                 }
                 ForEach(state.secrets) { secret in row(secret) }
             }
@@ -76,8 +73,8 @@ struct SecretsPage: View {
     }
 
     private func row(_ secret: SecretRowState) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
+        HStack(spacing: Spacing.m) {
+            VStack(alignment: .leading, spacing: Spacing.xs) {
                 Text(secret.name)
                     .type(.mono)
                     .foregroundStyle(Palette.text)
@@ -85,34 +82,31 @@ struct SecretsPage: View {
                     .truncationMode(.middle)
                 Text(secret.updated)
                     .type(.caption)
-                    .foregroundStyle(Palette.text(0.45))
+                    .foregroundStyle(Palette.textTertiary)
             }
-            Spacer(minLength: 8)
+            Spacer(minLength: Spacing.s)
             Menu {
                 Button("Replace value", systemImage: "pencil") { editor = SecretEditor(name: secret.name) }
                 Button("Delete", systemImage: "trash", role: .destructive) { deleting = secret.name }
             } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Palette.text(0.6))
-                    .frame(width: 44, height: 44)
-                    .contentShape(.rect)
+                Glyph("ellipsis", color: Palette.textSecondary).iconControl(.plain)
             }
             .accessibilityLabel("Actions for \(secret.name)")
+            // The control's target reaches the card's edge; its glyph sits
+            // on the card's inset.
+            .padding(.trailing, -Spacing.m)
         }
-        .padding(.leading, 16)
-        .padding(.trailing, 6)
-        .frame(minHeight: 56)
+        .padding(.vertical, Spacing.xs)
+        .listRow()
     }
 
     private func note(_ text: String) -> some View {
         Text(text)
             .type(.subtitle)
-            .foregroundStyle(Palette.text(0.6))
+            .foregroundStyle(Palette.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
-            .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Palette.card, in: .rect(cornerRadius: 20, style: .continuous))
+            .card(padding: Layout.cardPadding)
     }
 }
 
@@ -125,23 +119,15 @@ private struct SecretEditor: Identifiable {
 /// one is saved.
 struct SecretsNotice: View {
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "eye")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(Palette.amber)
-                .padding(.top, 2)
-                .accessibilityHidden(true)
+        HStack(alignment: .top, spacing: Spacing.m) {
+            Glyph("eye", color: Palette.amber)
+                .padding(.top, Spacing.xxs)
             Text("Secrets are given to the agent in every one of your threads, as environment variables. The agent, and any program it runs, can read them. If the agent prints a secret, it is sent to the model provider with the rest of the conversation. Nanode hides secret values in the thread's history, but not in terminals.")
                 .type(.subtitle)
-                .foregroundStyle(Palette.text(0.75))
+                .foregroundStyle(Palette.textStrong)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(16)
-        .background(Palette.amber.opacity(0.08), in: .rect(cornerRadius: 20, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(Palette.amber.opacity(0.25), lineWidth: 1)
-        }
+        .panel(tint: Palette.amber, outlined: true)
     }
 }
 
@@ -171,21 +157,16 @@ private struct AddSecretSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
+                VStack(alignment: .leading, spacing: Spacing.xl) {
                     SecretsNotice()
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Name")
-                            .type(.label)
-                            .foregroundStyle(Palette.text(0.45))
-                            .padding(.horizontal, 16)
-                        TextField("", text: $name, prompt: Text("OPENAI_API_KEY").foregroundStyle(Palette.text(0.25)))
+                    VStack(alignment: .leading, spacing: Spacing.s) {
+                        SectionLabel("Name").padding(.horizontal, Layout.cardPadding)
+                        TextField("", text: $name, prompt: Text("OPENAI_API_KEY").foregroundStyle(Palette.textFaint))
                             .type(.mono)
                             .textInputAutocapitalization(.characters)
                             .autocorrectionDisabled()
                             .disabled(fixedName != nil)
-                            .padding(.horizontal, 16)
-                            .frame(height: 48)
-                            .background(Palette.field, in: .capsule)
+                            .inputField()
                         if let nameProblem {
                             SettingsMessage(text: nameProblem)
                         } else if !trimmed.isEmpty && trimmed != name {
@@ -194,19 +175,12 @@ private struct AddSecretSheet: View {
                             SettingsMessage(text: "Saving replaces the value of \(trimmed).", isError: false)
                         }
                     }
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Value")
-                            .type(.label)
-                            .foregroundStyle(Palette.text(0.45))
-                            .padding(.horizontal, 16)
+                    VStack(alignment: .leading, spacing: Spacing.s) {
+                        SectionLabel("Value").padding(.horizontal, Layout.cardPadding)
                         SecretValueField(handle: field, hasText: $hasValue)
-                            .padding(.horizontal, 16)
-                            .frame(height: 48)
-                            .background(Palette.field, in: .capsule)
+                            .inputField()
                         Text("Shown as dots, sent once, never shown again.")
-                            .type(.caption)
-                            .foregroundStyle(Palette.text(0.45))
-                            .padding(.horizontal, 16)
+                            .cardCaption()
                     }
                     if let error {
                         SettingsMessage(text: error)
@@ -214,14 +188,12 @@ private struct AddSecretSheet: View {
                     Button {
                         submit()
                     } label: {
-                        if saving { ProgressView().tint(Palette.onPrimary) } else { Text("Save") }
+                        BusyLabel("Save", busy: saving)
                     }
-                    .buttonStyle(PrimaryButtonStyle(height: 52))
+                    .buttonStyle(.action(.primary, size: .large))
                     .disabled(saving || trimmed.isEmpty || nameProblem != nil || !hasValue)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 30)
+                .pageContent()
             }
             .scrollDismissesKeyboard(.interactively)
             .background(Palette.background)
@@ -236,8 +208,7 @@ private struct AddSecretSheet: View {
                 }
             }
         }
-        .presentationDetents([.large])
-        .presentationBackground(Palette.background)
+        .appSheet()
         .interactiveDismissDisabled(saving)
         .onAppear { if let fixedName { name = fixedName } }
         .onDisappear { field.clear() }
@@ -303,9 +274,9 @@ private struct SecretValueField: UIViewRepresentable {
         field.passwordRules = nil
         field.textColor = UIColor(Palette.text)
         field.tintColor = UIColor(Palette.text)
-        field.font = .monospacedSystemFont(ofSize: 15, weight: .regular)
+        field.font = .monospacedSystemFont(ofSize: TypeStyle.mono.size, weight: .regular)
         field.attributedPlaceholder = NSAttributedString(
-            string: "Value", attributes: [.foregroundColor: UIColor(Palette.text(0.25))])
+            string: "Value", attributes: [.foregroundColor: UIColor(Palette.textFaint)])
         field.accessibilityLabel = "Secret value"
         field.addTarget(context.coordinator, action: #selector(Coordinator.changed(_:)), for: .editingChanged)
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)

@@ -19,11 +19,12 @@ struct DeleteAccountPage: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: Spacing.xxl) {
                 Text("Deleting your account cannot be undone.")
                     .type(.sheetTitle)
                     .foregroundStyle(Palette.text)
                     .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, Layout.cardPadding)
                     .accessibilityAddTraits(.isHeader)
 
                 list("Deleted", symbol: "xmark.circle.fill", color: Palette.red, items: [
@@ -33,21 +34,17 @@ struct DeleteAccountPage: View {
                     "Your devices and their notifications",
                     "Your settings",
                 ])
-                list("Not deleted", symbol: "minus.circle.fill", color: Palette.text(0.45), items: notDeleted)
+                list("Not deleted", symbol: "minus.circle.fill", color: Palette.textTertiary, items: notDeleted)
 
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Type your email to confirm")
-                        .type(.label)
-                        .foregroundStyle(Palette.text(0.45))
-                        .padding(.horizontal, 16)
-                    TextField("", text: $typed, prompt: Text(email).foregroundStyle(Palette.text(0.25)))
+                VStack(alignment: .leading, spacing: Spacing.s) {
+                    SectionLabel("Type your email to confirm")
+                        .padding(.horizontal, Layout.cardPadding)
+                    TextField("", text: $typed, prompt: Text(email).foregroundStyle(Palette.textFaint))
                         .type(.rowTitle, weight: .regular)
                         .keyboardType(.emailAddress)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .padding(.horizontal, 16)
-                        .frame(height: 48)
-                        .background(Palette.field, in: .capsule)
+                        .inputField()
                         .disabled(working)
                         .accessibilityLabel("Type your email, \(email), to confirm")
                 }
@@ -59,14 +56,12 @@ struct DeleteAccountPage: View {
                 Button {
                     confirming = true
                 } label: {
-                    if working { ProgressView().tint(Palette.red) } else { Text("Delete account") }
+                    BusyLabel("Delete account", busy: working)
                 }
-                .buttonStyle(DestructiveButtonStyle(height: 52))
+                .buttonStyle(.action(.destructive, size: .large))
                 .disabled(!matches || working || deletesSignIn == nil)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 40)
+            .pageContent()
         }
         .scrollDismissesKeyboard(.interactively)
         .background(Palette.background)
@@ -108,19 +103,14 @@ struct DeleteAccountPage: View {
     private func list(_ title: String, symbol: String, color: Color, items: [String]) -> some View {
         SettingsSection(title: title) {
             ForEach(items, id: \.self) { item in
-                HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    Image(systemName: symbol)
-                        .font(.system(size: 13))
-                        .foregroundStyle(color)
-                        .accessibilityHidden(true)
-                    Text(item)
-                        .type(.rowTitle, weight: .regular)
-                        .foregroundStyle(Palette.text(0.85))
+                HStack(alignment: .firstTextBaseline, spacing: Spacing.m) {
+                    Glyph(symbol, size: .small, color: color)
+                    RowLabel(item, color: Palette.textStrong)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 13)
+                .padding(.vertical, Spacing.m)
+                .listRow(alignment: .leading)
             }
         }
     }

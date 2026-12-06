@@ -16,7 +16,7 @@ struct Composer: View {
     private var canSend: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: 8) {
+        HStack(alignment: .bottom, spacing: Spacing.s) {
             if turnOpen {
                 modeMenu
                     .transition(.scale(scale: 0.6).combined(with: .opacity))
@@ -24,27 +24,24 @@ struct Composer: View {
             TextField(
                 "",
                 text: $draft,
-                prompt: Text(turnOpen ? "Steer the agent" : "Message the agent").foregroundStyle(Palette.text(0.4)),
+                prompt: Text(turnOpen ? "Steer the agent" : "Message the agent").foregroundStyle(Palette.textTertiary),
                 axis: .vertical
             )
             .type(.body)
             .foregroundStyle(Palette.text)
             .lineLimit(1...5)
             .focused($focused)
-            .padding(.leading, turnOpen ? 0 : 8)
-            .padding(.vertical, 12)
-            .frame(minHeight: 44)
+            .padding(.leading, turnOpen ? 0 : Spacing.m)
+            .padding(.vertical, Spacing.m)
+            .frame(minHeight: Layout.tapTarget)
             .contentShape(Rectangle())
             .onTapGesture { focused = true }
             .accessibilityLabel("Message")
             SendButton(enabled: canSend, action: submit)
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 6)
-        .frame(minHeight: 56)
-        .navGlass(in: .rect(cornerRadius: 28, style: .continuous))
-        .shadow(color: .black.opacity(0.4), radius: 15, y: 10)
-        .animation(.spring(duration: 0.35, bounce: 0.3), value: turnOpen)
+        .padding(Spacing.s - Spacing.xxs)
+        .floatingBar()
+        .animation(Motion.pop(), value: turnOpen)
         .onChange(of: displaced) { _, away in
             if away { focused = false }
         }
@@ -84,18 +81,10 @@ struct Composer: View {
                 }
             }
         } label: {
-            HStack(spacing: 5) {
-                Image(systemName: mode == .steer ? "arrow.turn.down.right" : "text.append")
-                    .font(.system(size: 12, weight: .semibold))
-                Text(mode == .steer ? "Steer" : "Queue")
-                    .type(.label)
-            }
-            .foregroundStyle(mode == .steer ? Palette.blue : Palette.text(0.8))
-            .padding(.horizontal, 12)
-            .frame(height: 36)
-            .background(mode == .steer ? Palette.blue.opacity(0.14) : Palette.quietFill, in: .capsule)
-            .frame(minHeight: 44)
-            .contentShape(.rect)
+            ChipLabel(
+                text: mode == .steer ? "Steer" : "Queue",
+                systemImage: mode == .steer ? "arrow.turn.down.right" : "text.append",
+                tint: mode == .steer ? Palette.blue : nil)
         }
         .accessibilityLabel("Send mode: \(mode == .steer ? "Steer" : "Queue")")
     }

@@ -38,18 +38,18 @@ struct SettingsSheet: View {
         NavigationStack(path: $path) {
             ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 28) {
+                VStack(alignment: .leading, spacing: Spacing.xxl) {
                     accountSection
                     if let values = state.values {
                         agentSection(values)
                         budgetSection(values)
                         notificationSection(values)
                     } else {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small).tint(Palette.text(0.5))
+                        HStack(spacing: Spacing.s) {
+                            Spinner()
                             Text("Reading your settings…")
                                 .type(.subtitle)
-                                .foregroundStyle(Palette.text(0.5))
+                                .foregroundStyle(Palette.textSecondary)
                         }
                         .frame(maxWidth: .infinity, minHeight: 80)
                     }
@@ -58,15 +58,13 @@ struct SettingsSheet: View {
                         SettingsValueRow(label: "Version", value: state.version, mono: true)
                     }
                     Button("Sign out") { confirmSignOut = true }
-                        .buttonStyle(SecondaryButtonStyle(height: 50, fullWidth: true))
+                        .buttonStyle(.action(.secondary, size: .large))
                     SettingsSection(title: "Danger zone") {
                         SettingsLinkRow(label: "Delete account", systemImage: "trash", tint: Palette.red,
                                         value: SettingsPage.deleteAccount)
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 40)
+                .pageContent()
             }
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: editing) { _, field in
@@ -74,7 +72,7 @@ struct SettingsSheet: View {
                 Task {
                     // After the keyboard is up: the editor's Save above it.
                     try? await Task.sleep(for: .milliseconds(450))
-                    withAnimation(.snappy) { proxy.scrollTo(SettingsEditorAnchor.id, anchor: .bottom) }
+                    withAnimation(Motion.disclose) { proxy.scrollTo(SettingsEditorAnchor.id, anchor: .bottom) }
                 }
             }
             }
@@ -97,9 +95,7 @@ struct SettingsSheet: View {
                 }
             }
         }
-        .presentationDetents([.large])
-        .presentationDragIndicator(.visible)
-        .presentationBackground(Palette.background)
+        .appSheet()
         .task {
             // Opened for one page (the new-thread screen's "Link GitHub"):
             // pushed once the sheet is up, so Back leads to Settings.
@@ -150,13 +146,9 @@ struct SettingsSheet: View {
     private func modelRow(_ values: SettingsValues) -> some View {
         VStack(spacing: 0) {
             HStack {
-                Text("Default model")
-                    .type(.rowTitle, weight: .regular)
-                    .foregroundStyle(Palette.text)
-                Spacer(minLength: 12)
-                if state.saving.contains(.defaultModel) {
-                    ProgressView().controlSize(.mini).tint(Palette.text(0.5))
-                }
+                RowLabel("Default model")
+                Spacer(minLength: Spacing.m)
+                if state.saving.contains(.defaultModel) { Spinner(.mini) }
                 Menu {
                     Picker("Default model", selection: Binding(
                         get: { values.defaultModelID },
@@ -165,21 +157,18 @@ struct SettingsSheet: View {
                         ForEach(state.models) { model in Text(model.name).tag(model.id) }
                     }
                 } label: {
-                    HStack(spacing: 5) {
-                        Text(state.models.first { $0.id == values.defaultModelID }?.name ?? values.defaultModelID)
+                    HStack(spacing: Spacing.xs) {
+                        RowLabel(state.models.first { $0.id == values.defaultModelID }?.name ?? values.defaultModelID,
+                                 color: Palette.textSecondary)
                             .lineLimit(1)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
+                        Glyph("chevron.up.chevron.down", size: .micro, color: Palette.textTertiary)
                     }
-                    .type(.rowTitle, weight: .regular)
-                    .foregroundStyle(Palette.text(0.6))
-                    .frame(minHeight: 44)
+                    .frame(minHeight: Layout.tapTarget)
                     .contentShape(.rect)
                 }
                 .disabled(state.models.isEmpty)
             }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 50)
+            .listRow()
             if let error = state.errors[.defaultModel] { SettingsMessage(text: error) }
         }
     }
@@ -190,22 +179,17 @@ struct SettingsSheet: View {
                 get: { values.maxActiveThreads },
                 set: { actions.change(.maxActiveThreads($0)) }
             ), in: 1...max(1, values.maxActiveThreadsLimit)) {
-                HStack(spacing: 8) {
-                    Text("Threads running at once")
-                        .type(.rowTitle, weight: .regular)
-                        .foregroundStyle(Palette.text)
-                    Spacer(minLength: 4)
-                    if state.saving.contains(.maxActiveThreads) {
-                        ProgressView().controlSize(.mini).tint(Palette.text(0.5))
-                    }
+                HStack(spacing: Spacing.s) {
+                    RowLabel("Threads running at once")
+                    Spacer(minLength: Spacing.xs)
+                    if state.saving.contains(.maxActiveThreads) { Spinner(.mini) }
                     Text("\(values.maxActiveThreads)")
                         .type(.mono)
-                        .foregroundStyle(Palette.text(0.6))
+                        .foregroundStyle(Palette.textSecondary)
                         .contentTransition(.numericText())
                 }
             }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 50)
+            .listRow()
             SettingsMessage(
                 text: state.errors[.maxActiveThreads]
                     ?? SettingRanges.text(.maxActiveThreads, limit: values.maxActiveThreadsLimit) + ". More wait for a free machine.",
@@ -288,35 +272,32 @@ struct SettingsSheet: View {
     @ViewBuilder
     private var permissionRow: some View {
         HStack {
-            Text("On this phone")
-                .type(.rowTitle, weight: .regular)
-                .foregroundStyle(Palette.text)
+            RowLabel("On this phone")
             Spacer()
             switch state.notifications {
             case .allowed:
-                Text("Allowed").type(.rowTitle, weight: .regular).foregroundStyle(Palette.text(0.6))
+                RowLabel("Allowed", color: Palette.textSecondary)
             case .denied:
                 Button("Open Settings") {
                     if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
                         UIApplication.shared.open(url)
                     }
                 }
-                .buttonStyle(SecondaryButtonStyle(height: 34))
+                .buttonStyle(.action(.secondary, size: .small))
             case .notAsked:
                 Button("Allow", action: actions.requestNotifications)
-                    .buttonStyle(SecondaryButtonStyle(height: 34))
+                    .buttonStyle(.action(.secondary, size: .small))
             case .unknown:
-                ProgressView().controlSize(.mini).tint(Palette.text(0.5))
+                Spinner(.mini)
             }
         }
-        .padding(.horizontal, 16)
-        .frame(minHeight: 50)
+        .listRow()
     }
 
     // MARK: Usage, GitHub, secrets
 
     private var accountsSection: some View {
-        VStack(alignment: .leading, spacing: 28) {
+        VStack(alignment: .leading, spacing: Spacing.xxl) {
             SettingsSection(title: "Usage") {
                 SettingsLinkRow(
                     label: state.usage.period.isEmpty ? "This month" : state.usage.period,
@@ -347,6 +328,6 @@ struct SettingsSheet: View {
     }
 
     private func close(_ field: SettingField) {
-        withAnimation(.snappy(duration: 0.3)) { if editing == field { editing = nil } }
+        withAnimation(Motion.disclose) { if editing == field { editing = nil } }
     }
 }

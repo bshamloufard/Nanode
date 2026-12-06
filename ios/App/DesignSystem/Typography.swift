@@ -6,7 +6,7 @@ import SwiftUI
 enum TypeStyle {
     case display        // 30 bold, the new-thread headline
     case sheetTitle     // 22 bold
-    case headline       // 17 regular, composer input
+    case headline       // 17 regular, composer input; semibold for a card's or an empty state's title
     case body           // 16 regular, timeline text
     case rowTitle       // 15 medium
     case button         // 15 semibold
@@ -78,8 +78,8 @@ private struct ScaledFont: ViewModifier {
     private let design: Font.Design
     private let tracking: CGFloat
 
-    init(style: TypeStyle, weight: Font.Weight?, size: CGFloat?) {
-        _size = ScaledMetric(wrappedValue: size ?? style.size, relativeTo: style.relativeTo)
+    init(style: TypeStyle, weight: Font.Weight?) {
+        _size = ScaledMetric(wrappedValue: style.size, relativeTo: style.relativeTo)
         self.weight = weight ?? style.weight
         self.design = style.design
         self.tracking = style.tracking
@@ -93,8 +93,48 @@ private struct ScaledFont: ViewModifier {
 }
 
 extension View {
-    /// Applies one of the app's type styles, optionally overriding weight or size.
-    func type(_ style: TypeStyle, weight: Font.Weight? = nil, size: CGFloat? = nil) -> some View {
-        modifier(ScaledFont(style: style, weight: weight, size: size))
+    /// Applies one of the app's type styles. The weight may be overridden;
+    /// the size may not: a size that is not on the ramp is a new style.
+    func type(_ style: TypeStyle, weight: Font.Weight? = nil) -> some View {
+        modifier(ScaledFont(style: style, weight: weight))
+    }
+}
+
+/// The sizes a symbol is drawn at. Like the type ramp, there are no others.
+enum IconSize {
+    /// Chevrons and marks beside small text.
+    case micro
+    /// Glyphs inside chips, rows and small controls.
+    case small
+    /// Glyphs that are a control by themselves (header buttons).
+    case medium
+    /// A card's thumbnail glyph.
+    case large
+    /// An empty state's mark.
+    case hero
+
+    var points: CGFloat {
+        switch self {
+        case .micro: 10
+        case .small: 13
+        case .medium: 16
+        case .large: 20
+        case .hero: 28
+        }
+    }
+
+    var weight: Font.Weight {
+        switch self {
+        case .micro, .small, .medium: .semibold
+        case .large: .medium
+        case .hero: .light
+        }
+    }
+}
+
+extension View {
+    /// Draws a symbol at one of the app's icon sizes.
+    func icon(_ size: IconSize, weight: Font.Weight? = nil) -> some View {
+        font(.system(size: size.points, weight: weight ?? size.weight))
     }
 }

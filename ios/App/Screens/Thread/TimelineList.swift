@@ -35,7 +35,7 @@ struct TimelineList: View, Equatable {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 18) {
+            LazyVStack(alignment: .leading, spacing: Spacing.xl) {
                 if hasOlder || isLoadingOlder {
                     olderLoader
                 }
@@ -46,11 +46,11 @@ struct TimelineList: View, Equatable {
                 }
             }
             .scrollTargetLayout()
-            .padding(.top, 8)
-            .padding(.bottom, 24)
+            .padding(.top, Spacing.s)
+            .padding(.bottom, Spacing.xxl)
             .animation(Motion.rise(reduced: reduceMotion), value: entries.count)
         }
-        .contentMargins(.horizontal, 20, for: .scrollContent)
+        .contentMargins(.horizontal, Layout.margin, for: .scrollContent)
         .scrollPosition($position)
         .defaultScrollAnchor(.top, for: .alignment)
         .scrollIndicators(.hidden)
@@ -102,13 +102,10 @@ struct TimelineList: View, Equatable {
         HStack {
             Spacer()
             if isLoadingOlder {
-                ProgressView().controlSize(.small).tint(Palette.text(0.4))
+                Spinner().frame(height: Layout.tapTarget)
             } else {
                 Button("Load earlier") { handlers.loadOlder() }
-                    .type(.label)
-                    .foregroundStyle(Palette.text(0.45))
-                    .frame(minHeight: 44)
-                    .buttonStyle(.press(0.94))
+                    .buttonStyle(.action(.plain, size: .small))
             }
             Spacer()
         }

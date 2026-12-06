@@ -15,27 +15,28 @@ struct UserBubble: View {
     var body: some View {
         HStack {
             Spacer(minLength: 56)
-            VStack(alignment: .trailing, spacing: 6) {
+            VStack(alignment: .trailing, spacing: Spacing.xs) {
                 if state.isSteer {
                     Label("Steer", systemImage: "arrow.turn.down.right")
                         .labelStyle(.titleAndIcon)
                         .type(.caption, weight: .medium)
-                        .foregroundStyle(Palette.blue.opacity(0.9))
+                        .foregroundStyle(Palette.blue)
                         .accessibilityLabel("Sent as a steer")
                 }
                 Text(state.text)
                     .type(.body)
                     .lineSpacing(3)
-                    .foregroundStyle(Palette.text(cancelled ? 0.5 : 1))
-                    .strikethrough(cancelled, color: Palette.text(0.3))
+                    .foregroundStyle(cancelled ? Palette.textSecondary : Palette.text)
+                    .strikethrough(cancelled, color: Palette.textFaint)
                     .textSelection(.enabled)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
+                    .padding(.horizontal, Layout.cardPadding)
+                    .padding(.vertical, Spacing.m)
+                    // A card's corners, with the tail corner tucked in.
                     .background(
-                        Palette.userBubble,
+                        Palette.raised,
                         in: UnevenRoundedRectangle(
-                            topLeadingRadius: 22, bottomLeadingRadius: 22,
-                            bottomTrailingRadius: 6, topTrailingRadius: 22,
+                            topLeadingRadius: Radius.card, bottomLeadingRadius: Radius.card,
+                            bottomTrailingRadius: Spacing.s, topTrailingRadius: Radius.card,
                             style: .continuous
                         )
                     )
@@ -56,13 +57,13 @@ struct FateLine: View {
             EmptyView()
         case .waiting:
             Label("Waiting for the agent", systemImage: "clock")
-                .modifier(FateStyle(color: Palette.text(0.45)))
+                .modifier(FateStyle(color: Palette.textTertiary))
         case .waitingForWake:
             Label("Will be delivered when the thread wakes", systemImage: "moon.zzz")
-                .modifier(FateStyle(color: Palette.text(0.45)))
+                .modifier(FateStyle(color: Palette.textTertiary))
         case .cancelled(let reason):
             Label("Not delivered · \(reason)", systemImage: "xmark.circle")
-                .modifier(FateStyle(color: Palette.text(0.4)))
+                .modifier(FateStyle(color: Palette.textTertiary))
         }
     }
 
@@ -88,31 +89,24 @@ struct TriggerRow: View {
     @Environment(\.openURL) private var openURL
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+        VStack(alignment: .leading, spacing: Spacing.s) {
+            HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
                 Text(state.source.uppercased())
                     .type(.monoTiny, weight: .semibold)
-                    .foregroundStyle(Palette.text(0.6))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Palette.quietFill, in: .capsule)
+                    .foregroundStyle(Palette.textSecondary)
+                    .padding(.horizontal, Spacing.s)
+                    .padding(.vertical, Spacing.xxs)
+                    .background(Palette.fill, in: .capsule)
                 Text(state.summary)
                     .type(.rowTitle)
                     .foregroundStyle(Palette.text)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            HStack(spacing: 16) {
+            HStack(spacing: Spacing.l) {
                 if state.prompt != nil {
-                    Button {
+                    DisclosureButton(expanded ? "Hide prompt" : "Show prompt", expanded: expanded) {
                         withAnimation(Motion.rise()) { expanded.toggle() }
-                    } label: {
-                        Label(expanded ? "Hide prompt" : "Show prompt",
-                              systemImage: expanded ? "chevron.up" : "chevron.down")
-                            .labelStyle(.titleAndIcon)
-                            .imageScale(.small)
-                            .frame(minHeight: 32)
                     }
-                    .buttonStyle(.press(0.94))
                 }
                 if let url = state.runURL {
                     Button {
@@ -121,34 +115,31 @@ struct TriggerRow: View {
                         Label(url.host() ?? "Run", systemImage: "arrow.up.right")
                             .labelStyle(.titleAndIcon)
                             .imageScale(.small)
-                            .frame(minHeight: 32)
+                            .type(.label)
+                            .foregroundStyle(Palette.textSecondary)
+                            .frame(minHeight: Layout.tapTarget)
                     }
-                    .buttonStyle(.press(0.94))
+                    .buttonStyle(.press())
                     .accessibilityLabel("Open the run at \(url.host() ?? "its host")")
                 }
             }
-            .type(.label)
-            .foregroundStyle(Palette.text(0.5))
 
             if expanded, let prompt = state.prompt {
                 ScrollView {
                     Text(prompt)
                         .type(.monoSmall)
-                        .foregroundStyle(Palette.text(0.6))
+                        .foregroundStyle(Palette.textSecondary)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(maxHeight: 220)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(Palette.background, in: .rect(cornerRadius: 10, style: .continuous))
+                .well()
                 .transition(.rise)
             }
             FateLine(fate: state.fate)
         }
-        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Palette.card, in: .rect(cornerRadius: 22, style: .continuous))
+        .card(padding: Layout.cardPadding)
     }
 }
 
@@ -165,22 +156,12 @@ struct ReasoningRow: View {
             ShimmerText(text: "Thinking")
                 .accessibilityLabel("Thinking")
         } else {
-            VStack(alignment: .leading, spacing: 8) {
-                Button {
+            VStack(alignment: .leading, spacing: Spacing.xs) {
+                DisclosureButton(
+                    ["Thought", state.durationText].compactMap { $0 }.joined(separator: " "), expanded: expanded
+                ) {
                     withAnimation(Motion.rise()) { expanded.toggle() }
-                } label: {
-                    HStack(spacing: 5) {
-                        Text(["Thought", state.durationText].compactMap { $0 }.joined(separator: " "))
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .rotationEffect(.degrees(expanded ? 90 : 0))
-                    }
-                    .type(.label)
-                    .foregroundStyle(Palette.text(0.4))
-                    .frame(minHeight: 28)
-                    .contentShape(.rect)
                 }
-                .buttonStyle(.press(0.96))
                 .disabled(state.text.isEmpty)
                 .accessibilityHint(expanded ? "Hides the reasoning" : "Shows the reasoning")
 
@@ -188,7 +169,7 @@ struct ReasoningRow: View {
                     Text(state.text)
                         .type(.callout, weight: .regular)
                         .lineSpacing(3)
-                        .foregroundStyle(Palette.text(0.55))
+                        .foregroundStyle(Palette.textSecondary)
                         .textSelection(.enabled)
                         .transition(.rise)
                 }
@@ -216,23 +197,21 @@ struct NoticeRow: View {
     let state: NoticeState
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
+        let line = HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
             Image(systemName: icon)
-                .font(.system(size: 13, weight: .semibold))
+                .icon(.small)
                 .foregroundStyle(color)
                 .accessibilityHidden(true)
             Text(state.text)
-                .type(.subtitle, size: 13.5)
-                .foregroundStyle(state.level == .info ? Palette.text(0.6) : Palette.text(0.85))
+                .type(.subtitle)
+                .foregroundStyle(state.level == .info ? Palette.textSecondary : Palette.textStrong)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, state.level == .info ? 2 : 14)
-        .padding(.vertical, state.level == .info ? 0 : 12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            if state.level != .info {
-                RoundedRectangle(cornerRadius: 16, style: .continuous).fill(color.opacity(0.09))
-            }
+        Group {
+            // A note is a quiet line; a warning or an error is a panel in
+            // its colour.
+            if state.level == .info { line } else { line.panel(tint: color) }
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(levelName): \(state.text)")
@@ -248,7 +227,7 @@ struct NoticeRow: View {
 
     private var color: Color {
         switch state.level {
-        case .info: Palette.text(0.45)
+        case .info: Palette.textTertiary
         case .warning: Palette.amber
         case .error: Palette.red
         }
@@ -270,11 +249,11 @@ struct QuietRow: View {
     let state: QuietState
 
     var body: some View {
-        HStack(spacing: 10) {
-            Capsule().fill(Palette.text(0.15)).frame(width: 12, height: 1)
+        HStack(spacing: Spacing.s) {
+            Capsule().fill(Palette.textFaint).frame(width: 12, height: 1)
             Text(state.text)
                 .type(state.mono ? .monoSmall : .caption)
-                .foregroundStyle(Palette.text(0.4))
+                .foregroundStyle(Palette.textTertiary)
                 .lineLimit(2)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -290,39 +269,21 @@ struct TurnEndRow: View {
     var body: some View {
         switch state.outcome {
         case .completed:
-            line(icon: "checkmark.circle.fill", color: Palette.green, title: "Done")
+            StatusLabel("Done", color: Palette.green, mark: .symbol("checkmark.circle.fill"), detail: state.detail)
         case .stopped(let reason):
-            line(icon: "stop.circle", color: Palette.text(0.5), title: reason)
+            StatusLabel(reason, color: Palette.textSecondary, mark: .symbol("stop.circle"), detail: state.detail)
         case .failed(let message):
-            VStack(alignment: .leading, spacing: 6) {
-                line(icon: "exclamationmark.circle.fill", color: Palette.red, title: "Failed")
+            VStack(alignment: .leading, spacing: Spacing.xs) {
+                StatusLabel("Failed", color: Palette.red, mark: .symbol("exclamationmark.circle.fill"),
+                            detail: state.detail)
                 Text(message)
-                    .type(.subtitle, size: 13.5)
-                    .foregroundStyle(Palette.text(0.7))
+                    .type(.subtitle)
+                    .foregroundStyle(Palette.textStrong)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
-            .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Palette.red.opacity(0.08), in: .rect(cornerRadius: 16, style: .continuous))
+            .panel(tint: Palette.red)
         }
-    }
-
-    private func line(icon: String, color: Color, title: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(color)
-                .accessibilityHidden(true)
-            Text(title)
-                .type(.label, weight: .semibold)
-                .foregroundStyle(color == Palette.text(0.5) ? Palette.text(0.6) : color)
-            if let detail = state.detail {
-                Text(detail)
-                    .type(.label, weight: .regular)
-                    .foregroundStyle(Palette.text(0.4))
-            }
-        }
-        .accessibilityElement(children: .combine)
     }
 }

@@ -48,32 +48,27 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
 
     var body: some View {
         ZStack {
-            Palette.machineBackground.ignoresSafeArea()
+            Palette.backdrop.ignoresSafeArea()
             RadialGradient(colors: [tone.color, .clear], center: UnitPoint(x: 0.5, y: 0.3),
                            startRadius: 0, endRadius: 420)
                 .opacity(0.22)
                 .ignoresSafeArea()
-                .animation(.easeInOut(duration: 1), value: tone)
+                .animation(Motion.hueFade, value: tone)
                 .allowsHitTesting(false)
 
             VStack(spacing: 0) {
                 header
-                    .padding(.horizontal, 16)
-                    .padding(.top, 4)
 
                 screen()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .aspectRatio(16 / 10, contentMode: .fit)
-                    .clipShape(.rect(cornerRadius: 20, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            .strokeBorder(ringColor, lineWidth: inControl ? 2 : 1)
-                    }
-                    .shadow(color: inControl ? Palette.amber.opacity(0.35) : .clear, radius: 20)
+                    .clipShape(.rounded(Radius.card))
+                    .outline(ringColor, in: .rounded(Radius.card), lineWidth: inControl ? 2 : 1)
+                    .shadow(color: inControl ? Palette.outline(of: Palette.amber) : .clear, radius: 20)
                     .opacity(view.offline ? 0.5 : 1)
-                    .padding(.horizontal, 8)
-                    .padding(.top, 16)
-                    .animation(.easeInOut(duration: 0.6), value: inControl)
+                    .padding(.horizontal, Layout.edge)
+                    .padding(.top, Spacing.s)
+                    .animation(Motion.tone, value: inControl)
                     // Full width first; only the keyboard may squeeze it.
                     .layoutPriority(keyboardUp && fieldFocused ? 0 : 2)
                     // At full height the terminal takes the room; the
@@ -85,22 +80,22 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
 
                 if !terminalFull {
                     statusLine
-                        .padding(.horizontal, 20)
-                        .padding(.top, 16)
+                        .padding(.horizontal, Layout.margin)
+                        .padding(.top, Spacing.l)
                         .layoutPriority(1)
                         .transition(.opacity)
                 }
 
                 if keyboardUp && fieldFocused {
                     // The keyboard needs the room; the screen stays.
-                    Spacer(minLength: 8)
+                    Spacer(minLength: Spacing.s)
                 } else {
                     terminal($terminalFull)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .clipShape(.rect(cornerRadius: 20, style: .continuous))
-                        .padding(.horizontal, 8)
-                        .padding(.top, terminalFull ? 10 : 16)
-                        .padding(.bottom, terminalFull ? 4 : 12)
+                        .clipShape(.rounded(Radius.card))
+                        .padding(.horizontal, Layout.edge)
+                        .padding(.top, terminalFull ? Spacing.s : Spacing.l)
+                        .padding(.bottom, terminalFull ? Spacing.xs : Spacing.m)
                 }
             }
         }
@@ -113,29 +108,35 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
                             removal: .opacity))
                 } else if userHolds {
                     heldBar
-                        .transition(.opacity.combined(with: .offset(y: 12)))
+                        .transition(.opacity.combined(with: .offset(y: Spacing.m)))
                 } else if !terminalFull {
                     // At full height the terminal's key row is the bar.
                     watchBar
-                        .transition(.opacity.combined(with: .offset(y: 12)))
+                        .transition(.opacity.combined(with: .offset(y: Spacing.m)))
                 }
             }
+            .floatingBarInset()
             .animation(Motion.arrive(reduced: reduceMotion), value: inControl)
             .animation(Motion.arrive(reduced: reduceMotion), value: userHolds)
         }
         // Over the bottom bar too.
-        .overlay { warningSheet }
+        .bottomSheet(isPresented: warningUp, dismiss: dismissWarning) {
+            TakeControlWarning(
+                confirm: {
+                    warned = true
+                    dismissWarning()
+                    actions.takeControl()
+                },
+                cancel: dismissWarning
+            )
+        }
         // The app switcher's snapshot shows neither the desktop nor what was
         // typed: covered whenever the app is not active.
         .overlay {
             if scenePhase != .active {
-                ZStack {
-                    Palette.machineBackground
-                    Image(systemName: "display")
-                        .font(.system(size: 28, weight: .light))
-                        .foregroundStyle(Palette.text(0.3))
-                }
-                .ignoresSafeArea()
+                EmptyState(mark: .symbol("display"), title: "")
+                    .background(Palette.backdrop)
+                    .ignoresSafeArea()
             }
         }
         .onChange(of: visible) { _, now in
@@ -166,56 +167,38 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
     private var ringColor: Color {
         if inControl { return Palette.amber }
         switch state.status {
-        case .agentDriving, .waking, .waitingForMachine: return Palette.blue.opacity(0.35)
-        case .userInControl: return Palette.amber.opacity(0.6)
-        case .asleep: return Color.white.opacity(0.08)
-        case .failed: return Palette.red.opacity(0.35)
+        case .agentDriving, .waking, .waitingForMachine: return Palette.outline(of: Palette.blue)
+        case .userInControl: return Palette.outline(of: Palette.amber)
+        case .asleep: return Palette.hairline
+        case .failed: return Palette.outline(of: Palette.red)
         }
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
-            GlassIconButton(accessibilityLabel: "Back to thread", action: close) {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(Palette.text)
-            }
-            VStack(spacing: 3) {
-                Text(state.title)
-                    .type(.rowTitle, weight: .semibold)
-                    .foregroundStyle(Palette.text)
-                    .lineLimit(1)
-                Text(state.subtitle)
-                    .type(.monoSmall)
-                    .foregroundStyle(Palette.text(0.45))
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity)
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(.isHeader)
-            Color.clear.frame(width: 44, height: 44)
+        ScreenHeader(title: state.title, subtitle: state.subtitle) {
+            IconButton("chevron.left", label: "Back to thread", action: close)
         }
     }
 
     private var statusLine: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                StatusDot(color: tone.color, size: 8, pulsing: userHolds || state.pulsing)
+        VStack(alignment: .leading, spacing: Spacing.xs) {
+            HStack(spacing: Spacing.s) {
+                StatusDot(color: tone.color, pulsing: userHolds || state.pulsing)
                 Text(userHolds ? (view.takenHere ? "You're in control" : "In control from elsewhere") : statusText)
                     .type(.button)
-                    .foregroundStyle(state.status == .asleep && !userHolds ? Palette.text(0.5) : tone.color)
+                    .foregroundStyle(state.status == .asleep && !userHolds ? Palette.textSecondary : tone.color)
                 if view.offline {
-                    Text("· Offline").type(.button).foregroundStyle(Palette.text(0.45))
+                    Text("· Offline").type(.button).foregroundStyle(Palette.textTertiary)
                 }
             }
             Text(detailText)
-                .type(.subtitle, size: 13.5)
-                .foregroundStyle(Palette.text(0.6))
+                .type(.subtitle)
+                .foregroundStyle(Palette.textSecondary)
                 .lineLimit(2)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
-        .animation(.easeInOut(duration: 0.5), value: inControl)
+        .animation(Motion.tone, value: inControl)
         .accessibilityElement(children: .combine)
     }
 
@@ -248,8 +231,8 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
     }
 
     private var watchBar: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 8) {
+        VStack(spacing: Spacing.s) {
+            HStack(spacing: Spacing.s) {
                 Button {
                     if warned {
                         actions.takeControl()
@@ -257,73 +240,61 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
                         withAnimation(Motion.arrive(reduced: reduceMotion)) { warningUp = true }
                     }
                 } label: {
-                    HStack(spacing: 8) {
-                        if view.controlPending { ProgressView().controlSize(.small).tint(Palette.amber) }
-                        Text("Take control")
-                    }
+                    BusyLabel("Take control", busy: view.controlPending)
                 }
-                .buttonStyle(AmberRingButtonStyle(height: 46, weight: .semibold))
+                .buttonStyle(.action(.attention, fullWidth: true))
                 .disabled(!canTakeControl)
 
                 Button("Back to thread", action: close)
-                    .buttonStyle(SecondaryButtonStyle(height: 46))
+                    .buttonStyle(.action(.secondary))
             }
-            .padding(.horizontal, 8)
-            .frame(height: 62)
-            .navGlass(in: .capsule)
+            .padding(.horizontal, Spacing.s - Spacing.xxs)
+            .floatingBar()
 
             Text("Swipe right to return")
                 .type(.caption)
-                .foregroundStyle(Palette.text(0.35))
+                .foregroundStyle(Palette.textFaint)
                 .accessibilityHidden(true)
         }
-        .padding(.horizontal, 10)
-        .padding(.bottom, 4)
     }
 
     // MARK: Held without a live screen here: Hand back, or Continue
 
     private var heldBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: Spacing.s) {
             if !view.takenHere {
                 Button("Continue") {
                     withAnimation(Motion.arrive(reduced: reduceMotion)) { warningUp = true }
                 }
-                .buttonStyle(AmberRingButtonStyle(height: 46, weight: .semibold))
+                .buttonStyle(.action(.attention, fullWidth: true))
                 .disabled(!screenConnected || view.controlPending)
             }
-            Button(action: actions.handBack) {
-                HStack(spacing: 6) {
-                    if view.controlPending { ProgressView().controlSize(.small).tint(Palette.onPrimary) }
-                    Text("Hand back")
-                }
-            }
-            .buttonStyle(PrimaryButtonStyle(height: 46, fullWidth: view.takenHere))
-            .disabled(view.controlPending)
+            handBackButton(fullWidth: view.takenHere)
         }
-        .padding(.horizontal, 8)
-        .frame(height: 62)
-        .navGlass(in: .capsule)
-        .padding(.horizontal, 10)
-        .padding(.bottom, 4)
+        .padding(.horizontal, Spacing.s - Spacing.xxs)
+        .floatingBar()
+    }
+
+    private func handBackButton(fullWidth: Bool) -> some View {
+        Button(action: actions.handBack) {
+            BusyLabel("Hand back", busy: view.controlPending)
+        }
+        .buttonStyle(.action(.primary, fullWidth: fullWidth))
+        .disabled(view.controlPending)
     }
 
     // MARK: In control: keys, text, Hand back
 
     private var controlBar: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: Spacing.s) {
             if keyboardUp {
-                TextField("", text: $typed, prompt: Text("Type into the machine").foregroundStyle(Palette.text(0.4)))
-                    .type(.callout, weight: .regular)
-                    .fontDesign(.monospaced)
-                    .foregroundStyle(Palette.text)
+                TextField("", text: $typed, prompt: Text("Type into the machine").foregroundStyle(Palette.textTertiary))
+                    .type(.mono)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .submitLabel(.return)
                     .focused($fieldFocused)
-                    .padding(.horizontal, 14)
-                    .frame(height: 40)
-                    .background(Color.black.opacity(0.3), in: .capsule)
+                    .inputField()
                     .onChange(of: typed) { _, new in send(to: new) }
                     .onSubmit {
                         remote?.press(.enter, modifiers: takeLatched())
@@ -335,77 +306,35 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
                     .transition(.rise)
                     .accessibilityLabel("Type into the machine")
             }
-            ScrollView(.horizontal) {
-                HStack(spacing: 6) {
-                    ForEach(Self.keyRow, id: \.key) { item in
-                        Button {
-                            tap(item.key)
-                        } label: {
-                            Text(item.label)
-                                .type(.label)
-                                .fontDesign(.monospaced)
-                                .foregroundStyle(latched.contains(item.key) ? Palette.onPrimary : Palette.text)
-                                .frame(minWidth: 34)
-                                .padding(.horizontal, 9)
-                                .frame(height: 34)
-                                .background(
-                                    latched.contains(item.key) ? Palette.amber : Color.white.opacity(0.09),
-                                    in: .rect(cornerRadius: 10, style: .continuous))
-                                .frame(minHeight: 44)
-                        }
-                        .buttonStyle(.press(0.88))
-                        .accessibilityLabel(item.spoken)
-                        .accessibilityAddTraits(latched.contains(item.key) ? .isSelected : [])
-                    }
+            KeyRow {
+                ForEach(Self.keyRow, id: \.key) { item in
+                    KeyCap(item.label, spoken: item.spoken, latched: latched.contains(item.key)) { tap(item.key) }
                 }
             }
-            .scrollIndicators(.hidden)
-            // Its own row: a horizontal scroll view would otherwise give up
-            // its height when the keyboard squeezes the bar.
-            .frame(height: 44)
 
-            HStack(spacing: 8) {
-                Button {
+            HStack(spacing: Spacing.s) {
+                IconButton(
+                    "keyboard", label: keyboardUp ? "Hide the keyboard" : "Type into the machine",
+                    surface: .fill, isOn: keyboardUp
+                ) {
                     withAnimation(Motion.rise(reduced: reduceMotion)) { keyboardUp.toggle() }
                     fieldFocused = keyboardUp
-                } label: {
-                    Text("Aa")
-                        .type(.label)
-                        .fontDesign(.monospaced)
-                        .foregroundStyle(Palette.text)
-                        .frame(width: 40, height: 40)
-                        .background(keyboardUp ? Color.white.opacity(0.22) : Color.white.opacity(0.09), in: .circle)
-                        .frame(width: 44, height: 44)
                 }
-                .buttonStyle(.press(0.88))
-                .accessibilityLabel(keyboardUp ? "Hide the keyboard" : "Type into the machine")
 
                 Text("Tap to click · two fingers to scroll")
                     .type(.caption)
-                    .foregroundStyle(Palette.text(0.45))
+                    .foregroundStyle(Palette.textTertiary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
                     .frame(maxWidth: .infinity)
 
-                Button(action: actions.handBack) {
-                    HStack(spacing: 6) {
-                        if view.controlPending { ProgressView().controlSize(.small).tint(Palette.onPrimary) }
-                        Text("Hand back")
-                    }
-                }
-                .buttonStyle(PrimaryButtonStyle(height: 40, fullWidth: false))
-                .disabled(view.controlPending)
+                handBackButton(fullWidth: false)
             }
         }
-        .padding(10)
+        .padding(Spacing.s)
         // The bar keeps its rows; the screen above gives way instead.
         .fixedSize(horizontal: false, vertical: true)
-        .navGlass(in: .rect(cornerRadius: 30, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 30, style: .continuous).strokeBorder(Palette.amber.opacity(0.35), lineWidth: 1)
-        }
-        .padding(.horizontal, 10)
-        .padding(.bottom, 4)
+        .floatingBar(ring: Palette.outline(of: Palette.amber))
     }
 
     private static var keyRow: [(key: LiveViewRemote.Key, label: String, spoken: String)] { machineKeyRow }
@@ -445,35 +374,8 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
 
     // MARK: The warning before taking control
 
-    @ViewBuilder
-    private var warningSheet: some View {
-        ZStack(alignment: .bottom) {
-            if warningUp {
-                Color.black.opacity(0.45)
-                    .ignoresSafeArea()
-                    .onTapGesture { dismissWarning() }
-                    .transition(.opacity)
-                    .accessibilityLabel("Close")
-                    .accessibilityAddTraits(.isButton)
-                TakeControlWarning(
-                    confirm: {
-                        warned = true
-                        dismissWarning()
-                        actions.takeControl()
-                    },
-                    cancel: dismissWarning
-                )
-                .padding(.horizontal, 8)
-                .padding(.bottom, 8)
-                .transition(.move(edge: .bottom).combined(with: .offset(y: 40)))
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-        .ignoresSafeArea(edges: .bottom)
-    }
-
     private func dismissWarning() {
-        withAnimation(Motion.navigation(reduced: reduceMotion, duration: 0.45)) { warningUp = false }
+        withAnimation(Motion.dismiss(reduced: reduceMotion)) { warningUp = false }
     }
 }
 
@@ -484,71 +386,44 @@ private let machineKeyRow: [(key: LiveViewRemote.Key, label: String, spoken: Str
         (.up, "↑", "Up arrow"), (.down, "↓", "Down arrow"), (.right, "→", "Right arrow"),
     ]
 
-/// What taking control means, in plain words (handoff 8.1).
+/// What taking control means, in plain words (handoff 8.1). Presented
+/// with `bottomSheet`, which brings the chrome.
 private struct TakeControlWarning: View {
     let confirm: () -> Void
     let cancel: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Capsule()
-                .fill(Color.white.opacity(0.25))
-                .frame(width: 38, height: 5)
-                .frame(maxWidth: .infinity)
-                .padding(.top, 2)
-                .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    RingingDot()
-                    Text("Before you take control").foregroundStyle(Palette.amber)
-                }
-                .type(.label, weight: .semibold)
-                Text("The agent still sees this machine")
-                    .type(.sheetTitle)
-                    .foregroundStyle(Palette.text)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityAddTraits(.isHeader)
-            }
-            .padding(.horizontal, 6)
-
-            VStack(alignment: .leading, spacing: 12) {
-                point("eye", "The agent can see the screen and everything you type here.")
-                point("person.badge.key", "Whatever you sign in to stays in the agent's browser.")
-                point("stop.circle", "Taking control doesn't stop the agent. Stop in the thread does.")
-            }
-            .padding(16)
-            .background(Color.white.opacity(0.05), in: .rect(cornerRadius: 18, style: .continuous))
-
-            VStack(spacing: 10) {
-                Button("Take control", action: confirm)
-                    .buttonStyle(PrimaryButtonStyle(height: 52))
-                Button("Not now", action: cancel)
-                    .type(.rowTitle)
-                    .foregroundStyle(Palette.text(0.6))
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .buttonStyle(.press(0.95))
-            }
+        SheetHeading(status: StatusLabel("Before you take control", color: Palette.amber, mark: .ringing)) {
+            Text("The agent still sees this machine")
+                .type(.sheetTitle)
+                .foregroundStyle(Palette.text)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 10)
-        .padding(.bottom, 26)
-        .glassEffect(.regular.tint(Color(hex: 0x1C1C20, opacity: 0.7)), in: .rect(cornerRadius: 40, style: .continuous))
-        .shadow(color: .black.opacity(0.5), radius: 20, y: -10)
-        .accessibilityAddTraits(.isModal)
-        .accessibilityAction(.escape, cancel)
+
+        VStack(alignment: .leading, spacing: Spacing.m) {
+            point("eye", "The agent can see the screen and everything you type here.")
+            point("person.badge.key", "Whatever you sign in to stays in the agent's browser.")
+            point("stop.circle", "Taking control doesn't stop the agent. Stop in the thread does.")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .panel()
+
+        VStack(spacing: Spacing.xs) {
+            Button("Take control", action: confirm)
+                .buttonStyle(.action(.primary, size: .large))
+            Button("Not now", action: cancel)
+                .buttonStyle(.action(.plain, fullWidth: true))
+        }
     }
 
     private func point(_ symbol: String, _ text: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Image(systemName: symbol)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(Palette.amber)
+        HStack(alignment: .firstTextBaseline, spacing: Spacing.m) {
+            Glyph(symbol, size: .small, color: Palette.amber)
                 .frame(width: 20)
-                .accessibilityHidden(true)
             Text(text)
                 .type(.callout, weight: .regular)
-                .foregroundStyle(Palette.text(0.85))
+                .foregroundStyle(Palette.textStrong)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -563,40 +438,19 @@ struct MachineScreenMessage: View {
     var allowsRetry = true
 
     var body: some View {
-        ZStack {
-            Palette.well
-            VStack(spacing: 10) {
-                icon
-                Text(title)
-                    .type(.subtitle, weight: .semibold)
-                    .foregroundStyle(Palette.text(0.75))
-                if let detail {
-                    Text(detail)
-                        .type(.caption)
-                        .foregroundStyle(Palette.text(0.5))
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if canRetry {
-                    Button("Try again", action: retry)
-                        .buttonStyle(SecondaryButtonStyle(height: 34))
-                        .padding(.top, 2)
-                }
+        EmptyState(mark: mark, title: title, detail: detail) {
+            if canRetry {
+                Button("Try again", action: retry)
+                    .buttonStyle(.action(.secondary, size: .small))
             }
-            .padding(.horizontal, 24)
         }
-        .accessibilityElement(children: .combine)
+        .background(Palette.well)
     }
 
-    @ViewBuilder
-    private var icon: some View {
+    private var mark: EmptyMark {
         switch phase {
-        case .loading, .waking, .waitingForMachine:
-            ProgressView().tint(Palette.text(0.5))
-        default:
-            Image(systemName: symbol)
-                .font(.system(size: 24, weight: .light))
-                .foregroundStyle(Palette.text(0.4))
+        case .loading, .waking, .waitingForMachine: .progress
+        default: .symbol(symbol)
         }
     }
 

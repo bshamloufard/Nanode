@@ -10,10 +10,10 @@ struct ToastView: View {
             .type(.callout)
             .foregroundStyle(Palette.text)
             .lineLimit(1)
-            .padding(.horizontal, 16)
-            .frame(height: 38)
+            .padding(.horizontal, Spacing.l)
+            .frame(height: Layout.tapTarget)
             .navGlass(in: .capsule)
-            .shadow(color: .black.opacity(0.4), radius: 10, y: 8)
+            .elevation(.bar)
             .accessibilityAddTraits(.isStaticText)
     }
 }

@@ -70,6 +70,9 @@ extension Color {
 
 /// Every colour the app uses. Colour means whose turn it is: only the hue
 /// moves between the four state colours; lightness and chroma stay put.
+///
+/// Screens name a role (`textSecondary`, `fill`, `wash(of:)`), never an
+/// opacity of their own.
 nonisolated enum Palette {
     // State hues.
     static let blue = Color(oklch: 0.78, 0.12, 245)    // the agent is working or driving
@@ -77,25 +80,54 @@ nonisolated enum Palette {
     static let green = Color(oklch: 0.78, 0.12, 155)   // done
     static let red = Color(oklch: 0.72, 0.12, 25)      // failed or destructive
 
-    // Neutrals.
+    // Layers, back to front (see `Tokens.swift`).
+    /// What panels slide over; the thread list sits on it.
+    static let backdrop = Color(hex: 0x050506)
+    /// A panel or a sheet.
     static let background = Color(hex: 0x0A0A0B)
-    static let machineBackground = Color(hex: 0x050506)
+    /// A card on a surface.
     static let card = Color(hex: 0x141416)
-    static let userBubble = Color(hex: 0x1F1F23)
-    static let field = Color(hex: 0x1C1C1F)
-    static let avatar = Color(hex: 0x2A2A2E)
+    /// A recess: the machine's screen before it shows, a code block.
     static let well = Color(hex: 0x111113)
+    /// A text field, and the selected row.
+    static let field = Color(hex: 0x1C1C1F)
+    /// The user's own words, and a thumbnail's plate.
+    static let raised = Color(hex: 0x1F1F23)
+    /// The tint that darkens a glass sheet enough to read on.
+    static let sheetTint = Color(hex: 0x1C1C20, opacity: 0.7)
+
+    // Text: five levels and no others.
     static let text = Color(hex: 0xF2F2F3)
+    /// Long reading text and values: just under full strength.
+    static let textStrong = text.opacity(0.8)
+    /// Supporting lines: subtitles, details.
+    static let textSecondary = text.opacity(0.6)
+    /// Labels, captions, placeholders.
+    static let textTertiary = text.opacity(0.45)
+    /// Chevrons, disabled marks, hints.
+    static let textFaint = text.opacity(0.3)
+    /// Text and glyphs on the white primary fill.
     static let onPrimary = Color(hex: 0x0A0A0B)
 
-    /// Text at one of the prototype's opacities.
-    static func text(_ opacity: Double) -> Color { text.opacity(opacity) }
-
-    static let secondaryText = text(0.5)
-    static let tertiaryText = text(0.4)
-    static let quietFill = Color.white.opacity(0.08)
-    static let secondaryFill = Color.white.opacity(0.10)
+    // Neutral fills on a surface or on glass.
+    /// A pressed row, a panel inside a card or a sheet.
+    static let fillQuiet = Color.white.opacity(0.06)
+    /// Chips, keys, secondary buttons.
+    static let fill = Color.white.opacity(0.10)
+    /// The pressed or switched-on state of `fill`.
+    static let fillStrong = Color.white.opacity(0.18)
+    /// Dividers and neutral outlines.
     static let hairline = Color.white.opacity(0.10)
+    /// What dims the screen behind a sheet or an opened panel.
+    static let scrim = Color.black.opacity(0.5)
+
+    /// A state colour as a soft background (a notice, a tinted button).
+    static func wash(of color: Color, pressed: Bool = false) -> Color {
+        color.opacity(pressed ? 0.24 : 0.12)
+    }
+
+    /// A state colour as a one-point outline.
+    static func outline(of color: Color) -> Color { color.opacity(0.45) }
 }
 
 /// A colour family per turn. `idle` is neutral.
@@ -106,7 +138,7 @@ extension Tone {
         case .user: Palette.amber
         case .done: Palette.green
         case .failed: Palette.red
-        case .idle: Palette.text(0.3)
+        case .idle: Palette.textFaint
         }
     }
 

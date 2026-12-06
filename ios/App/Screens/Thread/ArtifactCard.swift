@@ -9,24 +9,21 @@ struct ArtifactCard: View {
 
     var body: some View {
         Button(action: open) {
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Palette.userBubble)
-                    Image(systemName: symbol)
-                        .font(.system(size: 20, weight: .medium))
-                        .foregroundStyle(Palette.text(state.expired ? 0.3 : 0.75))
-                }
-                .frame(width: 56, height: 56)
-                .accessibilityHidden(true)
+            HStack(spacing: Spacing.m) {
+                Image(systemName: symbol)
+                    .icon(.large)
+                    .foregroundStyle(state.expired ? Palette.textFaint : Palette.textStrong)
+                    .frame(width: 56, height: 56)
+                    .background(Palette.raised, in: .rounded(Radius.inset))
+                    .accessibilityHidden(true)
 
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: Spacing.xs) {
                     Text(state.title)
                         .type(.rowTitle)
-                        .foregroundStyle(Palette.text(state.expired ? 0.5 : 1))
+                        .foregroundStyle(state.expired ? Palette.textSecondary : Palette.text)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
-                    HStack(spacing: 6) {
+                    HStack(spacing: Spacing.xs) {
                         Text(kindName)
                         if state.expired {
                             Text("· Expired")
@@ -36,23 +33,21 @@ struct ArtifactCard: View {
                         }
                     }
                     .type(.caption)
-                    .foregroundStyle(Palette.text(0.45))
+                    .foregroundStyle(Palette.textTertiary)
                     .lineLimit(1)
                 }
                 Spacer(minLength: 0)
                 if !state.expired {
-                    Image(systemName: state.link != nil ? "arrow.up.right" : "chevron.right")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Palette.text(0.35))
-                        .padding(.trailing, 6)
-                        .accessibilityHidden(true)
+                    Glyph(state.link != nil ? "arrow.up.right" : "chevron.right", size: .small, color: Palette.textFaint)
+                        .padding(.trailing, Spacing.s)
                 }
             }
-            .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Palette.card, in: .rect(cornerRadius: 22, style: .continuous))
+            // Tighter than a text card, so the thumbnail's corners sit
+            // inside the card's.
+            .card(padding: Spacing.m)
         }
-        .buttonStyle(.press(0.97))
+        .buttonStyle(.press(.row))
         .disabled(state.expired)
         .accessibilityLabel("\(kindName): \(state.title)\(state.expired ? ", expired" : state.detail.map { ", \($0)" } ?? "")")
         .accessibilityHint(state.link != nil ? "Shows the link before opening it" : "Opens it")

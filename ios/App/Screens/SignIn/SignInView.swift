@@ -26,23 +26,23 @@ struct SignInView: View {
             AmbientGlow(tone: .idle)
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: Spacing.s) {
                         Text("NANODE")
                             .type(.monoSmall, weight: .medium)
                             .tracking(1.2)
-                            .foregroundStyle(Palette.text(0.45))
+                            .foregroundStyle(Palette.textTertiary)
                         Text("Sign in")
                             .type(.display)
                             .foregroundStyle(Palette.text)
                             .accessibilityAddTraits(.isHeader)
                         Text("Your agent and its computer, from your phone.")
                             .type(.callout, weight: .regular)
-                            .foregroundStyle(Palette.text(0.6))
+                            .foregroundStyle(Palette.textSecondary)
                     }
                     .padding(.top, 72)
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, Layout.rowInset)
 
-                    VStack(spacing: 10) {
+                    VStack(spacing: Spacing.s) {
                         InputField(placeholder: "Email", text: $email)
                             .textContentType(.username)
                             .keyboardType(.emailAddress)
@@ -57,34 +57,31 @@ struct SignInView: View {
                             .focused($field, equals: .password)
                             .onSubmit(submit)
                     }
-                    .padding(.top, 36)
+                    .padding(.top, Spacing.xxl)
 
                     if let error {
                         Label(error, systemImage: "exclamationmark.circle.fill")
                             .labelStyle(.titleAndIcon)
-                            .type(.subtitle, size: 13.5)
+                            .type(.subtitle)
                             .foregroundStyle(Palette.red)
                             .fixedSize(horizontal: false, vertical: true)
-                            .padding(.horizontal, 8)
-                            .padding(.top, 12)
+                            .padding(.horizontal, Layout.rowInset)
+                            .padding(.top, Spacing.m)
                             .transition(.rise)
                     }
 
                     Button(action: submit) {
-                        ZStack {
-                            Text("Sign in").opacity(busy ? 0 : 1)
-                            if busy { ProgressView().tint(Palette.onPrimary) }
-                        }
+                        BusyLabel("Sign in", busy: busy)
                     }
-                    .buttonStyle(PrimaryButtonStyle(height: 52))
+                    .buttonStyle(.action(.primary, size: .large))
                     .disabled(!canSubmit)
-                    .padding(.top, 20)
+                    .padding(.top, Spacing.xl)
 
                     serverDisclosure
-                        .padding(.top, 28)
+                        .padding(.top, Spacing.xxl)
                 }
-                .padding(.horizontal, 20)
-                .padding(.bottom, 40)
+                .padding(.horizontal, Layout.margin)
+                .padding(.bottom, Spacing.xxl)
             }
             .scrollDismissesKeyboard(.interactively)
             .scrollIndicators(.hidden)
@@ -98,55 +95,43 @@ struct SignInView: View {
     }
 
     private var serverDisclosure: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Button {
-                withAnimation(Motion.rise(reduced: reduceMotion)) { showServer.toggle() }
-            } label: {
-                HStack(spacing: 6) {
-                    Text("Server")
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .rotationEffect(.degrees(showServer ? 90 : 0))
-                    Spacer()
-                    if !showServer, let host = URL(string: server.controlPlaneURL)?.host() {
-                        Text(host).type(.monoSmall)
-                    }
+        VStack(alignment: .leading, spacing: Spacing.m) {
+            HStack {
+                DisclosureButton("Server", expanded: showServer) {
+                    withAnimation(Motion.rise(reduced: reduceMotion)) { showServer.toggle() }
                 }
-                .type(.label)
-                .foregroundStyle(Palette.text(0.45))
-                .frame(minHeight: 44)
-                .contentShape(.rect)
+                .accessibilityHint(showServer ? "Hides the server settings" : "Shows the server settings")
+                Spacer()
+                if !showServer, let host = URL(string: server.controlPlaneURL)?.host() {
+                    Text(host)
+                        .type(.monoSmall)
+                        .foregroundStyle(Palette.textTertiary)
+                }
             }
-            .buttonStyle(.press(0.97))
-            .padding(.horizontal, 8)
-            .accessibilityHint(showServer ? "Hides the server settings" : "Shows the server settings")
+            .padding(.horizontal, Layout.rowInset)
 
             if showServer {
-                VStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: Spacing.m) {
                     LabeledField(label: "Control plane URL", text: $server.controlPlaneURL, placeholder: "https://nanode.example.com")
                         .focused($field, equals: .controlPlane)
                     LabeledField(label: "Supabase URL", text: $server.supabaseURL, placeholder: "https://project.supabase.co")
                         .focused($field, equals: .supabase)
                     LabeledField(label: "Publishable key", text: $server.publishableKey, placeholder: "sb_publishable_…")
                         .focused($field, equals: .key)
-                    HStack {
-                        Button {
-                            server = .localStack
-                            if email.isEmpty { email = "dev@example.test" }
-                            field = .supabase
-                        } label: {
-                            Label("Local stack", systemImage: "laptopcomputer")
-                                .labelStyle(.titleAndIcon)
-                        }
-                        .buttonStyle(SecondaryButtonStyle(height: 40))
-                        Spacer()
+                    Button {
+                        server = .localStack
+                        if email.isEmpty { email = "dev@example.test" }
+                        field = .supabase
+                    } label: {
+                        Label("Local stack", systemImage: "laptopcomputer")
+                            .labelStyle(.titleAndIcon)
                     }
+                    .buttonStyle(.action(.secondary))
                     Text("The local stack (scripts/dev-up.sh) prints the Supabase URL and key when it starts.")
                         .type(.caption)
-                        .foregroundStyle(Palette.text(0.4))
+                        .foregroundStyle(Palette.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, Layout.rowInset)
                 }
                 .transition(.rise)
             }
@@ -170,7 +155,7 @@ struct SignInView: View {
     }
 }
 
-/// A rounded input on the dark surface (not glass: it is content).
+/// A sign-in field: the shared input, with its placeholder as its name.
 private struct InputField: View {
     let placeholder: String
     @Binding var text: String
@@ -179,16 +164,13 @@ private struct InputField: View {
     var body: some View {
         Group {
             if secure {
-                SecureField("", text: $text, prompt: Text(placeholder).foregroundStyle(Palette.text(0.4)))
+                SecureField("", text: $text, prompt: Text(placeholder).foregroundStyle(Palette.textTertiary))
             } else {
-                TextField("", text: $text, prompt: Text(placeholder).foregroundStyle(Palette.text(0.4)))
+                TextField("", text: $text, prompt: Text(placeholder).foregroundStyle(Palette.textTertiary))
             }
         }
         .type(.headline)
-        .foregroundStyle(Palette.text)
-        .padding(.horizontal, 18)
-        .frame(height: 52)
-        .background(Palette.field, in: .capsule)
+        .inputField()
         .accessibilityLabel(placeholder)
     }
 }
@@ -199,20 +181,14 @@ private struct LabeledField: View {
     let placeholder: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(label)
-                .type(.caption, weight: .medium)
-                .foregroundStyle(Palette.text(0.5))
-                .padding(.horizontal, 8)
-            TextField("", text: $text, prompt: Text(placeholder).foregroundStyle(Palette.text(0.3)))
+        VStack(alignment: .leading, spacing: Spacing.s) {
+            SectionLabel(label).padding(.horizontal, Layout.rowInset)
+            TextField("", text: $text, prompt: Text(placeholder).foregroundStyle(Palette.textFaint))
                 .type(.mono)
-                .foregroundStyle(Palette.text)
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-                .padding(.horizontal, 16)
-                .frame(height: 46)
-                .background(Palette.field, in: .rect(cornerRadius: 16, style: .continuous))
+                .inputField()
                 .accessibilityLabel(label)
         }
     }
@@ -229,13 +205,8 @@ struct NotAllowedView: View {
             AmbientGlow(tone: .failed, intensity: 0.6)
             VStack(alignment: .leading, spacing: 0) {
                 Spacer()
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 8) {
-                        StatusDot(color: Palette.red, size: 8)
-                        Text("Not allowed")
-                            .type(.label, weight: .semibold)
-                            .foregroundStyle(Palette.red)
-                    }
+                VStack(alignment: .leading, spacing: Spacing.m) {
+                    StatusLabel("Not allowed", color: Palette.red)
                     Text("This account can't use this server")
                         .type(.display)
                         .foregroundStyle(Palette.text)
@@ -243,20 +214,20 @@ struct NotAllowedView: View {
                         .accessibilityAddTraits(.isHeader)
                     Text("The server's operator hasn't added \(email). Ask them to, or sign in with another account.")
                         .type(.callout, weight: .regular)
-                        .foregroundStyle(Palette.text(0.6))
+                        .foregroundStyle(Palette.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                     Text(server)
                         .type(.mono)
-                        .foregroundStyle(Palette.text(0.4))
-                        .padding(.top, 4)
+                        .foregroundStyle(Palette.textTertiary)
+                        .padding(.top, Spacing.xs)
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, Layout.rowInset)
                 Spacer()
                 Button("Sign out", action: signOut)
-                    .buttonStyle(DestructiveButtonStyle(height: 52))
-                    .padding(.bottom, 12)
+                    .buttonStyle(.action(.secondary, size: .large))
+                    .padding(.bottom, Spacing.m)
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, Layout.margin)
         }
     }
 }

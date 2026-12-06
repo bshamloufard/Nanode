@@ -82,10 +82,10 @@ struct TerminalSurfaceView: UIViewRepresentable {
         options.enableOsc8Hyperlinks = true
         let view = GuardedTerminalView(frame: .zero, font: Self.font, options: options)
         view.terminalDelegate = context.coordinator
-        view.nativeBackgroundColor = UIColor(Palette.machineBackground)
+        view.nativeBackgroundColor = UIColor(Palette.backdrop)
         view.nativeForegroundColor = UIColor(Palette.text)
-        view.caretColor = UIColor(Palette.text(0.85))
-        view.backgroundColor = UIColor(Palette.machineBackground)
+        view.caretColor = UIColor(Palette.textStrong)
+        view.backgroundColor = UIColor(Palette.backdrop)
         view.keyboardAppearance = .dark
         view.optionAsMetaKey = true
         // Touch has no hover: OSC 8 links are underlined and a tap hands

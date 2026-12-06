@@ -21,21 +21,20 @@ struct SidebarView: View {
     var body: some View {
         VStack(spacing: 0) {
             searchBar
-                .padding(.horizontal, 18)
-                .padding(.top, 10)
+                .padding(.horizontal, Layout.edge)
+                .padding(.top, Spacing.xs)
 
             ScrollView {
                 groups
-                    .padding(.horizontal, 10)
-                    .padding(.top, 24)
-                    .padding(.bottom, 16)
+                    .padding(.horizontal, Layout.rowInset)
+                    .padding(.top, Spacing.xl)
+                    .padding(.bottom, Spacing.l)
             }
             .scrollIndicators(.hidden)
             .scrollDismissesKeyboard(.immediately)
 
             footer
         }
-        .background(Palette.background.ignoresSafeArea())
         .onChange(of: progress < 0.01) { _, closed in
             if closed { searchFocused = false }
         }
@@ -54,13 +53,10 @@ struct SidebarView: View {
     // MARK: Search and new thread
 
     private var searchBar: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(Palette.text(0.4))
-                    .accessibilityHidden(true)
-                TextField("", text: $query, prompt: Text("Search threads").foregroundStyle(Palette.text(0.4)))
+        HStack(spacing: Spacing.s) {
+            HStack(spacing: Spacing.s) {
+                Glyph("magnifyingglass", size: .small, color: Palette.textTertiary)
+                TextField("", text: $query, prompt: Text("Search threads").foregroundStyle(Palette.textTertiary))
                     .type(.body)
                     .foregroundStyle(Palette.text)
                     .focused($searchFocused)
@@ -68,32 +64,17 @@ struct SidebarView: View {
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                 if !query.isEmpty {
-                    Button {
-                        query = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(Palette.text(0.35))
-                            .frame(width: 32, height: 42)
-                    }
-                    .buttonStyle(.press(0.85))
-                    .accessibilityLabel("Clear search")
+                    IconButton("xmark.circle.fill", label: "Clear search", surface: .plain) { query = "" }
                 }
             }
-            .padding(.leading, 14)
-            .padding(.trailing, query.isEmpty ? 14 : 4)
-            .frame(height: 42)
+            .padding(.leading, Spacing.l)
+            .padding(.trailing, query.isEmpty ? Spacing.l : 0)
+            .frame(height: Layout.tapTarget)
             .background(Palette.field, in: .capsule)
 
-            Button(action: newThread) {
-                Image(systemName: "plus")
-                    .font(.system(size: 20, weight: .regular))
-                    .foregroundStyle(Palette.onPrimary)
-                    .frame(width: 42, height: 42)
-                    .background(Palette.text, in: .circle)
-                    .frame(width: 44, height: 44)
-            }
-            .buttonStyle(NewThreadButtonStyle())
-            .accessibilityLabel("New thread")
+            // The same glass control as the header's, in the same place a
+            // panel over: every way between places looks alike.
+            IconButton("plus", label: "New thread", action: newThread)
         }
     }
 
@@ -111,16 +92,16 @@ struct SidebarView: View {
         if rows.isEmpty {
             Text(state.rows.isEmpty ? "No threads yet" : "No threads match “\(query)”")
                 .type(.subtitle)
-                .foregroundStyle(Palette.text(0.4))
+                .foregroundStyle(Palette.textTertiary)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 12)
+                .padding(.horizontal, Layout.rowPadding)
         } else {
             let grouped = ThreadGroup.allCases.map { g in (g, rows.filter { $0.group == g }) }
             let indexed = Self.indices(for: grouped.map(\.1))
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: Spacing.xl) {
                 ForEach(grouped, id: \.0) { group, groupRows in
                     if !groupRows.isEmpty {
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: Spacing.xxs) {
                             header(group, count: groupRows.count)
                             ForEach(groupRows) { row in
                                 rowView(row, index: indexed[row.id] ?? 0)
@@ -146,9 +127,9 @@ struct SidebarView: View {
             if group != .earlier { Text("\(count)") }
         }
         .type(.label, weight: .semibold)
-        .foregroundStyle(group == .needsYou ? Palette.amber : Palette.text(0.4))
-        .padding(.horizontal, 12)
-        .padding(.bottom, 8)
+        .foregroundStyle(group == .needsYou ? Palette.amber : Palette.textTertiary)
+        .padding(.horizontal, Layout.rowPadding)
+        .padding(.bottom, Spacing.s)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
     }
@@ -159,34 +140,30 @@ struct SidebarView: View {
         return Button {
             select(row.id)
         } label: {
-            HStack(alignment: .top, spacing: 10) {
-                StatusDot(color: row.dotColor, size: 8, pulsing: row.pulsing)
+            HStack(alignment: .top, spacing: Spacing.m) {
+                StatusDot(color: row.dotColor, pulsing: row.pulsing)
                     .padding(.top, 6)
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: Spacing.xxs) {
                     Text(row.title)
                         .type(.rowTitle, weight: row.unread ? .semibold : .medium)
-                        .foregroundStyle(Palette.text(dim ? 0.75 : 1))
+                        .foregroundStyle(dim ? Palette.textStrong : Palette.text)
                         .lineLimit(2)
                     Text(row.subtitle)
                         .type(.subtitle)
-                        .foregroundStyle(row.tone == .failed ? Palette.red.opacity(0.85) : Palette.text(0.5))
+                        .foregroundStyle(row.tone == .failed ? Palette.red : Palette.textSecondary)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
                 if row.unread {
-                    Circle()
-                        .fill(Palette.text)
-                        .frame(width: 7, height: 7)
-                        .padding(.top, 7)
-                        .accessibilityHidden(true)
+                    StatusDot(color: Palette.text)
+                        .padding(.top, 6)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(minHeight: 44)
+            .padding(.horizontal, Layout.rowPadding)
+            .padding(.vertical, Spacing.m)
+            .frame(maxWidth: .infinity, minHeight: Layout.tapTarget, alignment: .leading)
         }
-        .buttonStyle(RowButtonStyle(selected: selected))
+        .buttonStyle(.row(selected: selected))
         .opacity(0.2 + progress * 0.8)
         .offset(x: (1 - progress) * -24)
         .animation(
@@ -206,53 +183,41 @@ struct SidebarView: View {
 
     private var footer: some View {
         Button(action: openSettings) {
-            HStack(spacing: 12) {
+            HStack(spacing: Spacing.m) {
                 Text(String(state.accountName.prefix(1)).uppercased())
                     .type(.callout, weight: .semibold)
                     .foregroundStyle(Palette.text)
                     .frame(width: 36, height: 36)
-                    .background(Palette.avatar, in: .circle)
-                VStack(alignment: .leading, spacing: 6) {
+                    .background(Palette.raised, in: .circle)
+                VStack(alignment: .leading, spacing: Spacing.xs) {
                     Text(state.accountName)
                         .type(.rowTitle)
                         .foregroundStyle(Palette.text)
                         .lineLimit(1)
                     if let fraction = state.budgetFraction {
-                        GeometryReader { geo in
-                            ZStack(alignment: .leading) {
-                                Capsule().fill(Color.white.opacity(0.1))
-                                Capsule()
-                                    .fill(fraction >= 1 ? Palette.red : Palette.text(0.6))
-                                    .frame(width: geo.size.width * min(1, max(0, fraction)))
-                            }
-                        }
-                        .frame(height: 3)
-                        .accessibilityHidden(true)
+                        Meter(fraction: fraction, color: fraction >= 1 ? Palette.red : Palette.textSecondary)
                     }
-                    HStack(spacing: 6) {
+                    HStack(spacing: Spacing.xs) {
                         Text(state.spendText)
                         if state.connection != .live {
                             Text("·")
                             Text(state.connection == .offline ? "Offline" : "Connecting…")
-                                .foregroundStyle(state.connection == .offline ? Palette.red : Palette.text(0.45))
+                                .foregroundStyle(state.connection == .offline ? Palette.red : Palette.textTertiary)
                         }
                     }
                     .type(.caption)
-                    .foregroundStyle(Palette.text(0.45))
+                    .foregroundStyle(Palette.textTertiary)
                     .lineLimit(1)
                 }
                 Spacer(minLength: 0)
-                Image(systemName: "gearshape")
-                    .font(.system(size: 16, weight: .regular))
-                    .foregroundStyle(Palette.text(0.35))
-                    .accessibilityHidden(true)
+                Glyph("gearshape", color: Palette.textTertiary)
             }
-            .padding(.horizontal, 20)
-            .padding(.top, 14)
-            .padding(.bottom, 8)
-            .contentShape(.rect)
+            .padding(.horizontal, Layout.rowPadding)
+            .padding(.vertical, Spacing.m)
         }
-        .buttonStyle(.press(0.97))
+        .buttonStyle(.row())
+        .padding(.horizontal, Layout.rowInset)
+        .padding(.bottom, Spacing.xs)
         .accessibilityLabel("Settings, \(state.accountName), \(state.spendText)")
     }
 }
@@ -270,7 +235,7 @@ private extension ThreadGroup {
 private extension ThreadRowState {
     var dotColor: Color {
         switch tone {
-        case .idle: Palette.text(0.18)
+        case .idle: Palette.textFaint
         default: tone.color
         }
     }
@@ -279,31 +244,5 @@ private extension ThreadRowState {
         var parts = [title, subtitle]
         if unread { parts.append("unread") }
         return parts.joined(separator: ", ")
-    }
-}
-
-/// A row highlights while pressed and compresses a little.
-private struct RowButtonStyle: ButtonStyle {
-    let selected: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .background(
-                configuration.isPressed ? Color.white.opacity(0.06) : (selected ? Palette.field : .clear),
-                in: .rect(cornerRadius: 16, style: .continuous)
-            )
-            .scaleEffect(configuration.isPressed ? 0.98 : 1)
-            .animation(configuration.isPressed ? Motion.pressDown : Motion.pressRelease, value: configuration.isPressed)
-    }
-}
-
-/// The new-thread button turns a quarter as it compresses.
-private struct NewThreadButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.85 : 1)
-            .rotationEffect(.degrees(configuration.isPressed ? 90 : 0))
-            .animation(configuration.isPressed ? Motion.pressDown : .spring(duration: 0.3, bounce: 0.5),
-                       value: configuration.isPressed)
     }
 }

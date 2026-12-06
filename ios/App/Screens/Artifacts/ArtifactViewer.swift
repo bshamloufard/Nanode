@@ -32,37 +32,21 @@ struct ArtifactViewer: View {
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
-            GlassIconButton(accessibilityLabel: "Close", action: close) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Palette.text)
-            }
-            Text(state.title)
-                .type(.rowTitle, weight: .semibold)
-                .foregroundStyle(Palette.text)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity)
-                .accessibilityAddTraits(.isHeader)
-            Color.clear.frame(width: 44, height: 44)
+        ScreenHeader(title: state.title) {
+            IconButton("xmark", label: "Close", action: close)
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 4)
-        .padding(.bottom, 8)
     }
 
     @ViewBuilder
     private var content: some View {
         switch state.phase {
         case .loading:
-            VStack(spacing: 12) {
-                ProgressView().tint(Palette.text(0.6))
-                Text("Downloading…").type(.subtitle).foregroundStyle(Palette.text(0.5))
-            }
+            EmptyState(mark: .progress, title: "", detail: "Downloading…")
         case .expired:
-            message("clock.badge.xmark", "Expired", "Stored files are kept for 30 days. This one is gone.")
+            EmptyState(mark: .symbol("clock.badge.xmark"), title: "Expired",
+                       detail: "Stored files are kept for 30 days. This one is gone.")
         case .failed(let text):
-            message("exclamationmark.circle", "Couldn't open it", text)
+            EmptyState(mark: .symbol("exclamationmark.triangle"), title: "Couldn't open it", detail: text)
         case .ready(let content):
             switch content {
             case .video(let file): ArtifactVideo(file: file)
@@ -77,21 +61,6 @@ struct ArtifactViewer: View {
             case .file(let file, let name, let bytes): ArtifactFile(file: file, name: name, bytes: bytes)
             }
         }
-    }
-
-    private func message(_ symbol: String, _ title: String, _ detail: String) -> some View {
-        VStack(spacing: 10) {
-            Image(systemName: symbol)
-                .font(.system(size: 30, weight: .light))
-                .foregroundStyle(Palette.text(0.4))
-            Text(title).type(.headline, weight: .semibold).foregroundStyle(Palette.text)
-            Text(detail)
-                .type(.subtitle)
-                .foregroundStyle(Palette.text(0.55))
-                .multilineTextAlignment(.center)
-        }
-        .padding(.horizontal, 40)
-        .accessibilityElement(children: .combine)
     }
 }
 
@@ -193,45 +162,15 @@ private struct ArtifactText: View {
 
     var body: some View {
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
-        ScrollView([.vertical, .horizontal]) {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                if truncated {
-                    Text("Only the first megabyte is shown.")
-                        .type(.caption)
-                        .foregroundStyle(Palette.amber)
-                        .padding(.bottom, 8)
-                }
-                ForEach(lines.indices, id: \.self) { i in
-                    let line = String(lines[i])
-                    Text(line.isEmpty ? " " : DisplayText.line(line))
-                        .type(.monoSmall)
-                        .foregroundStyle(color(line))
-                        .fixedSize()
-                        .padding(.horizontal, 4)
-                        .background(background(line))
-                }
+        CodeScroll { width in
+            if truncated {
+                CodeNote("Only the first megabyte is shown.", color: Palette.amber)
             }
-            .padding(16)
-            .textSelection(.enabled)
+            ForEach(lines.indices, id: \.self) { i in
+                CodeLine(text: String(lines[i]), tone: diff ? CodeTone(diffLine: lines[i]) : .plain, minWidth: width)
+            }
         }
-        .defaultScrollAnchor(.topLeading)
         .scrollIndicators(.hidden)
-    }
-
-    private func color(_ line: String) -> Color {
-        guard diff else { return Palette.text(0.85) }
-        if line.hasPrefix("+++") || line.hasPrefix("---") { return Palette.text(0.6) }
-        if line.hasPrefix("+") { return Palette.green }
-        if line.hasPrefix("-") { return Palette.red }
-        if line.hasPrefix("@@") { return Palette.blue }
-        return Palette.text(0.75)
-    }
-
-    private func background(_ line: String) -> Color {
-        guard diff, !line.hasPrefix("+++"), !line.hasPrefix("---") else { return .clear }
-        if line.hasPrefix("+") { return Palette.green.opacity(0.08) }
-        if line.hasPrefix("-") { return Palette.red.opacity(0.08) }
-        return .clear
     }
 }
 
@@ -275,26 +214,13 @@ private struct ArtifactFile: View {
     @State private var saved = false
 
     var body: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "doc.zipper")
-                .font(.system(size: 40, weight: .light))
-                .foregroundStyle(Palette.text(0.5))
-            Text(name)
-                .type(.headline, weight: .semibold)
-                .foregroundStyle(Palette.text)
-                .multilineTextAlignment(.center)
-            Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
-                .type(.subtitle)
-                .foregroundStyle(Palette.text(0.5))
-            Text("Nanode doesn't open files like this one. Save it to Files to look at it elsewhere.")
-                .type(.caption)
-                .foregroundStyle(Palette.text(0.45))
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 30)
+        EmptyState(
+            mark: .symbol("doc.zipper"), title: name,
+            detail: "\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)). Nanode doesn't open files like this one. Save it to Files to look at it elsewhere."
+        ) {
             Button(saved ? "Saved" : "Save to Files") { exporting = true }
-                .buttonStyle(PrimaryButtonStyle(height: 52))
-                .padding(.horizontal, 30)
-                .padding(.top, 8)
+                .buttonStyle(.action(.primary, size: .large))
+                .padding(.top, Spacing.s)
         }
         .fileExporter(
             isPresented: $exporting,

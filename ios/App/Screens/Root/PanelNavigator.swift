@@ -31,15 +31,17 @@ struct PanelNavigator: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
-            let width = geo.size.width
-            let sidebarWidth = (width * 0.815).rounded()
+        FullScreenStage { size, insets in
+            let width = size.width
+            let sidebarWidth = (width * Stage.sidebarFraction).rounded()
             // Not `model.thread`: reading it here would re-render the
             // navigator (and the sidebar) on every streamed character.
             let hasThread = model.sidebar.selectedID != nil
 
             ZStack(alignment: .topLeading) {
-                mainPanel(width: width, sidebarWidth: sidebarWidth)
+                // The backdrop every panel slides over. The thread list
+                // sits directly on it.
+                Palette.backdrop
 
                 SidebarView(
                     state: model.sidebar,
@@ -60,15 +62,23 @@ struct PanelNavigator: View {
                         settingsSheet = SettingsPresentation(startPage: nil)
                     }
                 )
+                .safeAreaPadding(insets)
                 .frame(width: sidebarWidth)
-                .offset(x: (sidebar - 1) * sidebarWidth)
+                .offset(x: (sidebar - 1) * sidebarWidth * Stage.sidebarParallax)
+                // Closed, it is not drawn: the main panel's rounded corners
+                // would show slivers of it.
+                .opacity(sidebar > 0 ? 1 : 0)
                 .accessibilityHidden(sidebar < 0.5)
+
+                mainPanel(insets: insets, sidebarWidth: sidebarWidth)
 
                 if hasThread {
                     MachineHost(model: model, visible: machine == 1, close: { settle(machine: 0) })
+                        .safeAreaPadding(insets)
                         .frame(width: width)
-                        .offset(x: (1 - machine) * (width + 40))
-                        .shadow(color: .black.opacity(machine > 0 ? 0.6 : 0), radius: 30, x: -20)
+                        .clipShape(.rounded(Radius.display))
+                        .elevation(.sheet, visible: machine > 0)
+                        .offset(x: (1 - machine) * (width + Stage.machineGap))
                         .accessibilityHidden(machine < 0.5)
                 }
             }
@@ -97,7 +107,6 @@ struct PanelNavigator: View {
                 if gone { model.machineActions.panelVisible(false) }
             }
         }
-        .background(Color.black.ignoresSafeArea())
         .fullScreenCover(item: Binding(
             get: { model.artifactViewer },
             set: { if $0 == nil { model.artifactActions.close() } }
@@ -121,16 +130,13 @@ struct PanelNavigator: View {
 
     // MARK: The main panel
 
-    private func mainPanel(width: CGFloat, sidebarWidth: CGFloat) -> some View {
+    /// The main panel is one card: its surface, its content and the scrim
+    /// over it share one shape and move together. Its content keeps the
+    /// screen's safe areas wherever the card is (see `FullScreenStage`).
+    private func mainPanel(insets: EdgeInsets, sidebarWidth: CGFloat) -> some View {
         let away = min(1, (sidebar + machine) * 4)
-        let shape = RoundedRectangle(cornerRadius: 60 - 20 * away, style: .continuous)
-        // The surface (colour and glow) fills the screen and carries the
-        // rounded corners; the content keeps the safe areas (and the
-        // keyboard's), and both move together.
         return ZStack {
             MainBackground(model: model)
-                .clipShape(shape)
-                .ignoresSafeArea()
             MainPanel(
                 model: model,
                 openSidebar: { settle(sidebar: 1) },
@@ -144,6 +150,7 @@ struct PanelNavigator: View {
                     settingsSheet = SettingsPresentation(startPage: .github)
                 }
             )
+            .safeAreaPadding(insets)
             // Displaced, the main panel takes no taps (a tap meant for the
             // sliding sidebar must not land on a composer) and its fields
             // give up the keyboard.
@@ -151,22 +158,21 @@ struct PanelNavigator: View {
             .environment(\.mainPanelDisplaced, sidebar > 0 || machine > 0)
             // The scrim: tap to close the sidebar. Its colour fades in from
             // nothing, so a clear layer with a shape takes the taps.
-            Color.black
-                .opacity(sidebar * 0.5)
-                .clipShape(shape)
-                .ignoresSafeArea()
+            Palette.scrim
+                .opacity(sidebar)
                 .allowsHitTesting(false)
             Color.clear
                 .contentShape(.rect)
-                .ignoresSafeArea()
                 .allowsHitTesting(sidebar > 0)
                 .onTapGesture { settle(sidebar: 0) }
                 .accessibilityAddTraits(.isButton)
                 .accessibilityLabel("Close threads")
                 .accessibilityHidden(sidebar < 0.5)
         }
-        .scaleEffect(1 - sidebar * 0.04 - machine * 0.03)
-        .offset(x: sidebar * sidebarWidth - machine * 110)
+        .clipShape(.rounded(Radius.display - (Radius.display - Radius.sheet) * away))
+        .elevation(.sheet, visible: sidebar > 0)
+        .scaleEffect(1 - sidebar * Stage.sidebarRecede - machine * Stage.machineRecede)
+        .offset(x: sidebar * sidebarWidth - machine * Stage.machineShift)
         .accessibilityHidden(sidebar > 0.5 || machine > 0.5)
     }
 
@@ -243,6 +249,21 @@ struct PanelNavigator: View {
     private func dismissKeyboard() {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
+}
+
+/// How the panels sit and move against each other.
+private enum Stage {
+    /// The thread list's share of the screen's width.
+    static let sidebarFraction: CGFloat = 0.815
+    /// The list slides in a little behind the main panel rather than with it.
+    static let sidebarParallax: CGFloat = 0.3
+    /// How much the main panel shrinks behind the list, and behind the machine.
+    static let sidebarRecede: CGFloat = 0.04
+    static let machineRecede: CGFloat = 0.03
+    /// How far the main panel slides left under the machine.
+    static let machineShift: CGFloat = 110
+    /// The gap that keeps the machine's shadow off screen while it is away.
+    static let machineGap: CGFloat = 40
 }
 
 struct SettingsPresentation: Identifiable {

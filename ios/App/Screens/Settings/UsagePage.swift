@@ -7,7 +7,7 @@ struct UsagePage: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
+            VStack(alignment: .leading, spacing: Spacing.xxl) {
                 if let total = state.total {
                     totalCard(total)
                     if !state.threads.isEmpty {
@@ -16,17 +16,17 @@ struct UsagePage: View {
                         }
                     }
                 } else if state.isLoading {
-                    ProgressView().tint(Palette.text(0.5)).frame(maxWidth: .infinity, minHeight: 120)
+                    EmptyState(mark: .progress, title: "").frame(minHeight: 240)
+                } else if state.failed {
+                    EmptyState(mark: .symbol("exclamationmark.triangle"), title: "Usage could not be read",
+                               detail: "Pull to try again.")
+                        .frame(minHeight: 240)
                 } else {
-                    Text(state.failed ? "Usage could not be read. Pull to try again." : "No usage this month.")
-                        .type(.subtitle)
-                        .foregroundStyle(Palette.text(0.5))
-                        .frame(maxWidth: .infinity, minHeight: 120)
+                    EmptyState(mark: .symbol("chart.bar"), title: "No usage this month")
+                        .frame(minHeight: 240)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 40)
+            .pageContent()
         }
         .background(Palette.background)
         .refreshable { refresh() }
@@ -36,18 +36,18 @@ struct UsagePage: View {
     }
 
     private func totalCard(_ total: UsageFigures) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: Spacing.s) {
+            VStack(alignment: .leading, spacing: Spacing.xs) {
                 Text(total.cost)
                     .type(.display)
                     .foregroundStyle(Palette.text)
                     .contentTransition(.numericText())
                 Text("Spent this month")
                     .type(.subtitle)
-                    .foregroundStyle(Palette.text(0.5))
+                    .foregroundStyle(Palette.textSecondary)
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 8)
+            .padding(.horizontal, Layout.cardPadding)
+            .padding(.bottom, Spacing.s)
             SettingsSection {
                 SettingsValueRow(label: "Model", value: total.modelCost, mono: true)
                 SettingsValueRow(label: "Machine", value: total.machineCost, mono: true)
@@ -58,32 +58,27 @@ struct UsagePage: View {
             Text(state.failed
                  ? "Showing the last figures read; the latest could not be read."
                  : "The total includes deleted threads, so it can be more than the threads below add up to.")
-                .type(.caption)
-                .foregroundStyle(state.failed ? Palette.amber : Palette.text(0.45))
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 16)
+                .cardCaption(state.failed ? Palette.amber : Palette.textTertiary)
         }
     }
 
     private func threadRow(_ row: ThreadUsageRow) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(row.title)
-                    .type(.rowTitle, weight: .regular)
-                    .foregroundStyle(Palette.text)
+        HStack(alignment: .firstTextBaseline, spacing: Spacing.m) {
+            VStack(alignment: .leading, spacing: Spacing.xs) {
+                RowLabel(row.title)
                     .lineLimit(1)
                 Text("\(row.figures.tokens) · \(row.figures.machineTime) machine · \(row.figures.stored)")
                     .type(.monoTiny)
-                    .foregroundStyle(Palette.text(0.45))
+                    .foregroundStyle(Palette.textTertiary)
                     .lineLimit(1)
             }
-            Spacer(minLength: 8)
+            Spacer(minLength: Spacing.s)
             Text(row.figures.cost)
                 .type(.mono)
-                .foregroundStyle(Palette.text(0.8))
+                .foregroundStyle(Palette.textStrong)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.vertical, Spacing.m)
+        .listRow()
         .accessibilityElement(children: .combine)
     }
 }

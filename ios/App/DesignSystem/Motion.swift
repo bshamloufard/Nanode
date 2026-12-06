@@ -42,8 +42,21 @@ enum Motion {
 
     /// Rows that land in the timeline or the steps card.
     static func rise(reduced: Bool = false) -> Animation {
-        reduced ? .easeOut(duration: reducedDuration) : .timingCurve(0.32, 0.72, 0, 1, duration: 0.5)
+        navigation(reduced: reduced)
     }
+
+    /// A sheet or an expanded panel going away: the navigation curve, a
+    /// little quicker.
+    static func dismiss(reduced: Bool = false) -> Animation {
+        navigation(reduced: reduced, duration: 0.45)
+    }
+
+    /// A row opening or closing in place (an inline editor, a disclosure).
+    static let disclose: Animation = .snappy(duration: 0.3)
+
+    /// A change of state colour on a control or a ring (the glow has its
+    /// own, slower `hueFade`).
+    static let tone: Animation = .easeInOut(duration: 0.6)
 
     /// The ambient glow's hue change.
     static let hueFade: Animation = .easeInOut(duration: 1.4)

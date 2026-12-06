@@ -25,19 +25,19 @@ struct TerminalPane: View {
     var body: some View {
         VStack(spacing: 0) {
             topBar
-                .padding(.horizontal, 12)
-                .padding(.top, 10)
+                .padding(.horizontal, Spacing.s)
+                .padding(.top, Spacing.s)
             sentence
-                .padding(.horizontal, 14)
-                .padding(.top, 6)
-                .padding(.bottom, 8)
+                .padding(.horizontal, Layout.cardPadding)
+                .padding(.top, Spacing.xs)
+                .padding(.bottom, Spacing.s)
             ZStack {
                 TerminalSurfaceView(
                     pipe: pipe, actions: actions, interactive: fullHeight,
                     openLink: { link in pendingLink = link },
                     paste: { text in askPaste(text) },
                     controlReleased: { ctrlLatched = false })
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, Spacing.s)
                     .opacity(state.phase == .live ? 1 : 0.35)
                 if !fullHeight {
                     // Compact: a tap opens it at full height.
@@ -50,19 +50,16 @@ struct TerminalPane: View {
                 }
                 phaseOverlay
             }
-            .padding(.bottom, fullHeight ? 6 : 10)
+            .padding(.bottom, Spacing.s)
             if fullHeight {
                 keyRow
-                    .padding(.horizontal, 8)
-                    .padding(.bottom, 8)
+                    .padding(.horizontal, Spacing.s)
+                    .padding(.bottom, Spacing.s)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
         }
-        .background(Palette.machineBackground, in: .rect(cornerRadius: 20, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
-        }
+        .background(Palette.backdrop, in: .rounded(Radius.card))
+        .outline(Palette.hairline, in: .rounded(Radius.card))
         .onAppear { actions.visible(onScreen) }
         .onDisappear { actions.visible(false) }
         .onChange(of: onScreen) { _, now in actions.visible(now) }
@@ -112,53 +109,36 @@ struct TerminalPane: View {
                 Divider()
                 Button("New terminal", systemImage: "plus") { actions.newTerminal() }
             } label: {
-                HStack(spacing: 7) {
-                    StatusDot(color: dotColor, size: 7, pulsing: isOpening)
-                    Image(systemName: "terminal")
-                        .font(.system(size: 12, weight: .semibold))
-                    Text(state.selectedTitle)
-                        .type(.label)
-                        .lineLimit(1)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(Palette.text(0.45))
+                HStack(spacing: Spacing.s) {
+                    StatusDot(color: dotColor, pulsing: isOpening)
+                    ChipLabel(text: state.selectedTitle, systemImage: "terminal", chevron: .upDown)
+                        .chipContent()
                 }
-                .foregroundStyle(Palette.text)
-                .padding(.horizontal, 12)
-                .frame(height: 34)
-                .background(Color.white.opacity(0.08), in: .capsule)
-                .frame(minHeight: 44)
-                .contentShape(.rect)
+                .chip()
             }
             .accessibilityLabel("Terminal: \(state.selectedTitle). Switch terminals or open a new one")
 
             Spacer(minLength: 0)
 
-            Button {
+            IconButton(
+                fullHeight ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                label: fullHeight ? "Smaller terminal" : "Full-height terminal", surface: .fill
+            ) {
                 if fullHeight { collapse() } else { expand() }
-            } label: {
-                Image(systemName: fullHeight ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Palette.text)
-                    .frame(width: 34, height: 34)
-                    .background(Color.white.opacity(0.08), in: .circle)
-                    .frame(width: 44, height: 44)
             }
-            .buttonStyle(.press(0.88))
-            .accessibilityLabel(fullHeight ? "Smaller terminal" : "Full-height terminal")
         }
     }
 
     /// Wherever a terminal is open, every time.
     private var sentence: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: Spacing.xxs) {
             Text("Every terminal runs as the agent's user, so the agent can see what you type here.")
             if state.isAgent {
                 Text("A program left running in the agent's terminal blocks the agent's next command.")
             }
         }
         .type(.caption)
-        .foregroundStyle(Palette.text(0.5))
+        .foregroundStyle(Palette.textSecondary)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
@@ -175,8 +155,8 @@ struct TerminalPane: View {
         switch state.phase {
         case .live: Palette.green
         case .opening, .connecting: Palette.blue
-        case .stopped: Palette.text(0.35)
-        case .idle: Palette.text(0.3)
+        case .stopped: Palette.textFaint
+        case .idle: Palette.textFaint
         }
     }
 
@@ -190,11 +170,11 @@ struct TerminalPane: View {
         case .connecting:
             message("Waiting for the connection…", progress: true)
         case .stopped(let text, let retry):
-            VStack(spacing: 10) {
+            VStack(spacing: Spacing.s) {
                 message(text, progress: false)
                 if retry {
                     Button("Open again", action: actions.retry)
-                        .buttonStyle(SecondaryButtonStyle(height: 36))
+                        .buttonStyle(.action(.secondary, size: .small))
                 }
             }
         case .live, .idle:
@@ -203,65 +183,41 @@ struct TerminalPane: View {
     }
 
     private func message(_ text: String, progress: Bool) -> some View {
-        HStack(spacing: 8) {
-            if progress { ProgressView().controlSize(.small).tint(Palette.text(0.6)) }
+        HStack(spacing: Spacing.s) {
+            if progress { Spinner() }
             Text(text)
                 .type(.subtitle)
-                .foregroundStyle(Palette.text(0.75))
+                .foregroundStyle(Palette.textStrong)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(Color.black.opacity(0.55), in: .rect(cornerRadius: 14, style: .continuous))
-        .padding(.horizontal, 20)
+        .padding(.horizontal, Layout.cardPadding)
+        .padding(.vertical, Spacing.m)
+        // Opaque enough to read over whatever the terminal last drew.
+        .background(Palette.card, in: .rounded(Radius.row))
+        .padding(.horizontal, Layout.margin)
     }
 
     // MARK: Key row (full height)
 
     private var keyRow: some View {
-        HStack(spacing: 6) {
-            ScrollView(.horizontal) {
-                HStack(spacing: 6) {
-                    ForEach(TerminalKey.allCases) { key in
-                        Button {
-                            if key == .ctrl { ctrlLatched.toggle() }
-                            pipe.press(key)
-                        } label: {
-                            let latched = key == .ctrl && ctrlLatched
-                            Text(key.label)
-                                .type(.label)
-                                .fontDesign(.monospaced)
-                                .foregroundStyle(latched ? Palette.onPrimary : Palette.text)
-                                .frame(minWidth: 30)
-                                .padding(.horizontal, 8)
-                                .frame(height: 34)
-                                .background(latched ? Palette.amber : Color.white.opacity(0.09),
-                                            in: .rect(cornerRadius: 10, style: .continuous))
-                                .frame(minHeight: 44)
-                        }
-                        .buttonStyle(.press(0.88))
-                        .accessibilityLabel(key.spoken)
-                        .accessibilityAddTraits(key == .ctrl && ctrlLatched ? .isSelected : [])
+        HStack(spacing: Spacing.s) {
+            KeyRow {
+                ForEach(TerminalKey.allCases) { key in
+                    KeyCap(key.label, spoken: key.spoken, latched: key == .ctrl && ctrlLatched) {
+                        if key == .ctrl { ctrlLatched.toggle() }
+                        pipe.press(key)
                     }
-                    Button {
-                        if let text = UIPasteboard.general.string, !text.isEmpty { askPaste(text) }
-                    } label: {
-                        Image(systemName: "doc.on.clipboard")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Palette.text)
-                            .frame(width: 40, height: 34)
-                            .background(Color.white.opacity(0.09), in: .rect(cornerRadius: 10, style: .continuous))
-                            .frame(minHeight: 44)
-                    }
-                    .buttonStyle(.press(0.88))
-                    .accessibilityLabel("Paste")
+                }
+                KeyCap(systemImage: "doc.on.clipboard", spoken: "Paste") {
+                    if let text = UIPasteboard.general.string, !text.isEmpty { askPaste(text) }
                 }
             }
-            .scrollIndicators(.hidden)
-            .frame(height: 44)
 
-            Button {
+            IconButton(
+                keyboardUp ? "keyboard.chevron.compact.down" : "keyboard",
+                label: keyboardUp ? "Hide the keyboard" : "Show the keyboard", surface: .fill, isOn: keyboardUp
+            ) {
                 if keyboardUp {
                     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                     keyboardUp = false
@@ -269,31 +225,21 @@ struct TerminalPane: View {
                     pipe.focus()
                     keyboardUp = true
                 }
-            } label: {
-                Image(systemName: keyboardUp ? "keyboard.chevron.compact.down" : "keyboard")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Palette.text)
-                    .frame(width: 40, height: 40)
-                    .background(Color.white.opacity(0.12), in: .circle)
-                    .frame(width: 44, height: 44)
             }
-            .buttonStyle(.press(0.88))
-            .accessibilityLabel(keyboardUp ? "Hide the keyboard" : "Show the keyboard")
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
-        .navGlass(in: .rect(cornerRadius: 26, style: .continuous))
+        .padding(.horizontal, Spacing.s)
+        .floatingBar()
     }
 
     // MARK: Actions
 
     private func expand() {
-        withAnimation(Motion.navigation(reduced: reduceMotion, duration: 0.45)) { fullHeight = true }
+        withAnimation(Motion.dismiss(reduced: reduceMotion)) { fullHeight = true }
     }
 
     private func collapse() {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        withAnimation(Motion.navigation(reduced: reduceMotion, duration: 0.45)) { fullHeight = false }
+        withAnimation(Motion.dismiss(reduced: reduceMotion)) { fullHeight = false }
     }
 
     /// More than a few lines: asked first.

@@ -10,37 +10,40 @@ struct SettingsSection<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: Spacing.s) {
             if let title {
-                Text(title)
-                    .type(.label)
-                    .foregroundStyle(Palette.text(0.45))
-                    .padding(.horizontal, 16)
-                    .accessibilityAddTraits(.isHeader)
+                SectionLabel(title).padding(.horizontal, Layout.cardPadding)
             }
             VStack(spacing: 0) {
                 Group(subviews: content) { rows in
                     ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
-                        if index > 0 { SettingsDivider() }
+                        if index > 0 { RowDivider() }
                         row
                     }
                 }
             }
-            .background(Palette.card, in: .rect(cornerRadius: 20, style: .continuous))
+            .card()
             if let footer {
-                Text(footer)
-                    .type(.caption)
-                    .foregroundStyle(Palette.text(0.45))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 16)
+                Text(footer).cardCaption()
             }
         }
     }
 }
 
-struct SettingsDivider: View {
+/// A row's name, on the left.
+struct RowLabel: View {
+    let text: String
+    var color: Color = Palette.text
+
+    init(_ text: String, color: Color = Palette.text) {
+        self.text = text
+        self.color = color
+    }
+
     var body: some View {
-        Rectangle().fill(Palette.hairline).frame(height: 0.5).padding(.leading, 16)
+        Text(text)
+            .type(.rowTitle, weight: .regular)
+            .foregroundStyle(color)
     }
 }
 
@@ -52,18 +55,15 @@ struct SettingsValueRow: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline) {
-            Text(label)
-                .type(.rowTitle, weight: .regular)
-                .foregroundStyle(Palette.text(0.6))
-            Spacer(minLength: 16)
+            RowLabel(label, color: Palette.textSecondary)
+            Spacer(minLength: Spacing.l)
             Text(value)
                 .type(mono ? .mono : .rowTitle, weight: .regular)
                 .foregroundStyle(Palette.text)
                 .lineLimit(1)
                 .truncationMode(.middle)
         }
-        .padding(.horizontal, 16)
-        .frame(minHeight: 50)
+        .listRow()
         .accessibilityElement(children: .combine)
     }
 }
@@ -78,34 +78,23 @@ struct SettingsLinkRow<Value: Hashable>: View {
 
     var body: some View {
         NavigationLink(value: value) {
-            HStack(spacing: 12) {
+            HStack(spacing: Spacing.m) {
                 if let systemImage {
-                    Image(systemName: systemImage)
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(tint.opacity(0.8))
-                        .frame(width: 22)
-                        .accessibilityHidden(true)
+                    Glyph(systemImage, color: tint).frame(width: 22)
                 }
-                Text(label)
-                    .type(.rowTitle, weight: .regular)
-                    .foregroundStyle(tint)
-                Spacer(minLength: 12)
+                RowLabel(label, color: tint)
+                Spacer(minLength: Spacing.m)
                 if let detail {
                     Text(detail)
                         .type(.subtitle)
-                        .foregroundStyle(Palette.text(0.45))
+                        .foregroundStyle(Palette.textTertiary)
                         .lineLimit(1)
                 }
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Palette.text(0.3))
-                    .accessibilityHidden(true)
+                Glyph("chevron.right", size: .micro, color: Palette.textFaint)
             }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 50)
-            .contentShape(.rect)
+            .listRow()
         }
-        .buttonStyle(.press(0.98))
+        .buttonStyle(.press(.row))
     }
 }
 
@@ -119,21 +108,18 @@ struct SettingsToggleRow: View {
 
     var body: some View {
         Toggle(isOn: Binding(get: { isOn }, set: set)) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(label)
-                    .type(.rowTitle, weight: .regular)
-                    .foregroundStyle(Palette.text)
+            VStack(alignment: .leading, spacing: Spacing.xxs) {
+                RowLabel(label)
                 if let detail {
                     Text(detail)
                         .type(.caption)
-                        .foregroundStyle(Palette.text(0.45))
+                        .foregroundStyle(Palette.textTertiary)
                 }
             }
         }
         .tint(Palette.green)
         .disabled(!enabled)
-        .padding(.horizontal, 16)
-        .frame(minHeight: 50)
+        .listRow()
     }
 }
 
@@ -144,12 +130,8 @@ struct SettingsMessage: View {
 
     var body: some View {
         Text(text)
-            .type(.caption)
-            .foregroundStyle(isError ? Palette.red : Palette.text(0.45))
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 16)
-            .padding(.bottom, 12)
+            .cardCaption(isError ? Palette.red : Palette.textTertiary)
+            .padding(.bottom, Spacing.m)
             .accessibilityLabel(isError ? "Error: \(text)" : text)
     }
 }
@@ -191,31 +173,23 @@ struct SettingsEditableRow<Editor: View>: View {
     var body: some View {
         VStack(spacing: 0) {
             Button {
-                withAnimation(.snappy(duration: 0.3)) { isEditing.toggle() }
+                withAnimation(Motion.disclose) { isEditing.toggle() }
             } label: {
                 HStack(alignment: .firstTextBaseline) {
-                    Text(label)
-                        .type(.rowTitle, weight: .regular)
-                        .foregroundStyle(Palette.text)
-                    Spacer(minLength: 12)
-                    if saving {
-                        ProgressView().controlSize(.mini).tint(Palette.text(0.5))
-                    }
-                    Text(value)
-                        .type(.rowTitle, weight: .regular)
-                        .foregroundStyle(Palette.text(isEditing ? 0.35 : 0.6))
+                    RowLabel(label)
+                    Spacer(minLength: Spacing.m)
+                    if saving { Spinner(.mini) }
+                    RowLabel(value, color: isEditing ? Palette.textFaint : Palette.textSecondary)
                         .lineLimit(1)
                 }
-                .padding(.horizontal, 16)
-                .frame(minHeight: 50)
-                .contentShape(.rect)
+                .listRow()
             }
-            .buttonStyle(.press(0.98))
+            .buttonStyle(.press(.row))
             .accessibilityHint(isEditing ? "Closes the editor" : "Edits it")
             if isEditing {
                 editor
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 12)
+                    .padding(.horizontal, Layout.cardPadding)
+                    .padding(.bottom, Spacing.m)
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
             if let error {
@@ -238,44 +212,31 @@ struct DurationEditor: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: Spacing.s) {
+            HStack(spacing: Spacing.s) {
                 TextField("", text: $text)
                     .keyboardType(.numberPad)
                     .type(.mono)
                     .focused($focused)
-                    .padding(.horizontal, 14)
-                    .frame(height: 44)
-                    .background(Palette.field, in: .capsule)
+                    .inputField()
                     .onChange(of: text) { _, new in
                         let digits = String(new.filter(\.isNumber).prefix(7))
                         if digits != new { text = digits }
                     }
                     .accessibilityLabel("Amount")
-                Picker("Unit", selection: $unit) {
-                    ForEach(units) { u in Text(u.name).tag(u) }
+                Menu {
+                    Picker("Unit", selection: $unit) {
+                        ForEach(units) { u in Text(u.name).tag(u) }
+                    }
+                } label: {
+                    ChipLabel(text: unit.name, chevron: .upDown)
                 }
-                .pickerStyle(.menu)
-                .tint(Palette.text(0.8))
-                .frame(height: 44)
-                .padding(.horizontal, 4)
-                .background(Palette.quietFill, in: .capsule)
+                .accessibilityLabel("Unit: \(unit.name)")
             }
-            HStack {
-                Text(range)
-                    .type(.caption)
-                    .foregroundStyle(Palette.text(0.45))
-                Spacer()
-                Button("Cancel", action: close)
-                    .buttonStyle(SecondaryButtonStyle(height: 36))
-                Button("Save") {
-                    guard let n = Int64(text) else { return }
-                    commit(n * unit.rawValue)
-                }
-                .buttonStyle(PrimaryButtonStyle(height: 36, fullWidth: false))
-                .disabled(Int64(text) == nil)
+            EditorActions(hint: range, canSave: Int64(text) != nil, close: close) {
+                guard let n = Int64(text) else { return }
+                commit(n * unit.rawValue)
             }
-            .id(SettingsEditorAnchor.id)
         }
         .onAppear {
             unit = units.last { secs % $0.rawValue == 0 && secs / $0.rawValue >= 1 } ?? units[0]
@@ -299,39 +260,25 @@ struct MoneyEditor: View {
     private var parsed: Int64? { Formats.micros(fromDollars: text) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: Spacing.s) {
+            HStack(spacing: Spacing.xs) {
                 Text("$")
                     .type(.mono)
-                    .foregroundStyle(Palette.text(0.5))
+                    .foregroundStyle(Palette.textSecondary)
                 TextField("0", text: $text)
                     .keyboardType(.decimalPad)
                     .type(.mono)
                     .focused($focused)
                     .accessibilityLabel("Dollars")
             }
-            .padding(.horizontal, 14)
-            .frame(height: 44)
-            .background(Palette.field, in: .capsule)
-            HStack {
-                Text(hint)
-                    .type(.caption)
-                    .foregroundStyle(invalid ? Palette.red : Palette.text(0.45))
-                    .contentTransition(.numericText())
-                    .accessibilityAddTraits(.updatesFrequently)
-                Spacer()
-                Button("Cancel", action: close)
-                    .buttonStyle(SecondaryButtonStyle(height: 36))
-                Button("Save") {
-                    guard let value = parsed else {
-                        invalid = true
-                        return
-                    }
-                    commit(value)
+            .inputField()
+            EditorActions(hint: hint, hintIsError: invalid, close: close) {
+                guard let value = parsed else {
+                    invalid = true
+                    return
                 }
-                .buttonStyle(PrimaryButtonStyle(height: 36, fullWidth: false))
+                commit(value)
             }
-            .id(SettingsEditorAnchor.id)
         }
         .onChange(of: text) { _, _ in invalid = false }
         .onAppear {
@@ -354,5 +301,32 @@ struct MoneyEditor: View {
         let text = Formats.exactDollars(micros)
         let decimal = Locale.current.decimalSeparator ?? "."
         return decimal == "." ? text : text.replacingOccurrences(of: ".", with: decimal)
+    }
+}
+
+/// An inline editor's last line: what Save would do (or why not), then
+/// Cancel and Save.
+private struct EditorActions: View {
+    let hint: String
+    var hintIsError = false
+    var canSave = true
+    let close: () -> Void
+    let save: () -> Void
+
+    var body: some View {
+        HStack(spacing: Spacing.s) {
+            Text(hint)
+                .type(.caption)
+                .foregroundStyle(hintIsError ? Palette.red : Palette.textTertiary)
+                .contentTransition(.numericText())
+                .accessibilityAddTraits(.updatesFrequently)
+            Spacer(minLength: 0)
+            Button("Cancel", action: close)
+                .buttonStyle(.action(.secondary, size: .small))
+            Button("Save", action: save)
+                .buttonStyle(.action(.primary, size: .small))
+                .disabled(!canSave)
+        }
+        .id(SettingsEditorAnchor.id)
     }
 }
