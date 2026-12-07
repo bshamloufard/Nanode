@@ -46,11 +46,13 @@ struct TimelineList: View, Equatable {
                 }
             }
             .scrollTargetLayout()
+            // The column's margins are its own, not the scroll view's: a
+            // vertical scroll view has no sideways offset to get wrong.
+            .padding(.horizontal, Layout.edge)
             .padding(.top, Spacing.s)
             .padding(.bottom, Spacing.xxl)
             .animation(Motion.rise(reduced: reduceMotion), value: entries.count)
         }
-        .contentMargins(.horizontal, Layout.edge, for: .scrollContent)
         .scrollPosition($position)
         .defaultScrollAnchor(.top, for: .alignment)
         .scrollIndicators(.hidden)
@@ -77,8 +79,8 @@ struct TimelineList: View, Equatable {
                        geo.contentSize.height - geo.containerSize.height + geo.contentInsets.bottom)
             )
         } action: { old, new in
-            // Follow growth to the bottom (scrollTo(edge:) also moves the
-            // content sideways, so scroll to the exact offset instead).
+            // Follow growth to the bottom, at the exact offset: content
+            // shorter than the screen stays at the top.
             if !openedAtBottom, new.contentHeight > 0 {
                 // Open at the newest entry. (defaultScrollAnchor(.bottom, for:
                 // .initialOffset) misplaces content shorter than the screen.)
