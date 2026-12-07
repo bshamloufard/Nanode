@@ -98,6 +98,10 @@ final class MachineController {
         next.control = Self.control(desktop)
         // A request is settled when the backend says what was asked.
         if next.controlPending, askedForUser == (next.control == .user) { next.controlPending = false }
+        // The backend says the agent has it again, and not because this
+        // visit asked (another device handed back): the visit's ask is
+        // over, so control taken elsewhere afterwards is not this visit's.
+        if askedForUser, !next.controlPending, next.control == .agent { askedForUser = false }
         next.takenHere = askedForUser
         // The backend says the agent has it (or the desktop stopped): no
         // hand-back is owed for this thread any more.
