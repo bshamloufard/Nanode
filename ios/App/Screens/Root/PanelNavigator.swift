@@ -36,8 +36,9 @@ struct PanelNavigator: View {
     }
 
     var body: some View {
-        FullScreenStage { size, insets, keyboardUp in
+        FullScreenStage { size, insets, keyboard in
             let width = size.width
+            let keyboardUp = keyboard > 1
             let sidebarWidth = (width * Stage.sidebarFraction).rounded()
             // Not `model.thread`: reading it here would re-render the
             // navigator (and the sidebar) on every streamed character.
@@ -78,11 +79,21 @@ struct PanelNavigator: View {
                 mainPanel(size: size, insets: insets, sidebarWidth: sidebarWidth, keyboardUp: keyboardUp)
 
                 if hasThread {
-                    MachineHost(model: model, visible: machineShown, close: { settle(machine: 0) })
+                    // The machine panel keeps its whole height under the
+                    // keyboard, which rises over its lower half: it is told
+                    // how far, and nothing in it moves.
+                    MachineHost(
+                        model: model, visible: machineShown, keyboard: max(0, keyboard - insets.bottom),
+                        close: { settle(machine: 0) })
                         .safeAreaPadding(insets)
-                        .frame(width: width)
-                        .clipShape(Stage.panelShape(Radius.display, keyboardUp: keyboardUp))
+                        .frame(width: width, height: size.height + keyboard)
+                        .ignoresSafeArea(.keyboard)
+                        .clipShape(Stage.panelShape(Radius.display, keyboardUp: false))
                         .elevation(.sheet, visible: machine > 0)
+                        // In the layout it is the stage's height, or the
+                        // panels beside it would be laid out as tall as
+                        // it is, their composers under the keyboard.
+                        .frame(height: size.height, alignment: .top)
                         .offset(x: (1 - machine) * (width + Stage.machineGap))
                         .accessibilityHidden(machine < 0.5)
                 }
@@ -358,6 +369,7 @@ private struct MainPanel: View {
 private struct MachineHost: View {
     let model: any AppModel
     let visible: Bool
+    let keyboard: CGFloat
     let close: () -> Void
     @State private var remote = LiveViewRemote()
     @State private var pageState: LiveViewRemote.PageState = .loading
@@ -368,15 +380,15 @@ private struct MachineHost: View {
             let view = model.machineView
             MachinePanel(
                 state: thread.machine, view: view, actions: model.machineActions, close: close,
-                visible: visible, remote: remote, screenConnected: screenConnected(view)
-            ) {
+                visible: visible, remote: remote, screenConnected: screenConnected(view), keyboard: keyboard
+            ) { stage in
                 MachineScreen(
-                    view: view, remote: remote, pageState: $pageState, retry: model.machineActions.retry,
-                    wake: model.machineActions.wake)
-            } terminal: { full in
+                    view: view, stage: stage, remote: remote, pageState: $pageState,
+                    retry: model.machineActions.retry, wake: model.machineActions.wake)
+            } terminal: { inFront in
                 TerminalPane(
                     state: model.terminal, actions: model.terminalActions, pipe: model.terminalPipe,
-                    onScreen: visible && scenePhase == .active, fullHeight: full)
+                    onScreen: visible && scenePhase == .active, inFront: inFront)
             }
         }
     }
@@ -392,10 +404,11 @@ private struct MachineHost: View {
     }
 }
 
-/// The screen area: the live page, the demo's sample, or what is said when
-/// there is nothing to show.
+/// The screen area: the live page or the demo's sample, seen through the
+/// panel's camera, or what is said when there is nothing to show.
 private struct MachineScreen: View {
     let view: MachineViewState
+    let stage: ScreenStage
     let remote: LiveViewRemote
     @Binding var pageState: LiveViewRemote.PageState
     let retry: () -> Void
@@ -405,27 +418,44 @@ private struct MachineScreen: View {
         switch view.phase {
         case .showing(let page):
             ZStack {
-                Palette.card
-                LiveViewScreen(page: page, interactive: view.userInControl && pageState == .ready, remote: remote,
-                               onState: { state in pageState = state })
-                    .id(page.id)
+                camera {
+                    LiveViewScreen(page: page, interactive: view.userInControl && pageState == .ready, remote: remote,
+                                   onState: { state in pageState = state })
+                        .id(page.id)
+                }
                 switch pageState {
                 case .ready:
                     EmptyView()
                 case .loading:
-                    MachineScreenMessage(phase: .loading, retry: retry).allowsHitTesting(false)
+                    message(.loading).allowsHitTesting(false)
                 case .failed:
-                    MachineScreenMessage(phase: .error("The screen stopped answering"), retry: retry)
+                    message(.error("The screen stopped answering"))
                 case .disconnected:
                     // noVNC's own overlay is hidden; nothing to do but wait or leave.
-                    MachineScreenMessage(phase: .unavailable, retry: retry, allowsRetry: false)
+                    message(.unavailable, allowsRetry: false)
                 }
             }
             .onChange(of: page.id) { _, _ in pageState = .loading }
         case .sample:
-            SampleMachineScreen(inControl: view.userInControl)
+            camera { SampleMachineScreen() }
         default:
-            MachineScreenMessage(phase: view.phase, retry: retry, wake: wake)
+            message(view.phase)
+        }
+    }
+
+    private func camera(@ViewBuilder _ content: @escaping () -> some View) -> some View {
+        CameraStage(camera: stage.camera, gestures: !stage.isTile, tap: stage.tap, pointer: stage.pointer,
+                    content: content)
+    }
+
+    /// What the frame says in place of the screen. A tile has no room for
+    /// words: it is the frame's grey, and the terminal says the rest.
+    @ViewBuilder
+    private func message(_ phase: LiveViewPhase, allowsRetry: Bool = true) -> some View {
+        if stage.isTile {
+            Palette.card
+        } else {
+            MachineScreenMessage(phase: phase, retry: retry, allowsRetry: allowsRetry, wake: wake)
         }
     }
 }

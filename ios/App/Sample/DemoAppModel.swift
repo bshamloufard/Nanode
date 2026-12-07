@@ -6,11 +6,12 @@ import Observation
 ///
 /// Launch arguments pick a starting scene (for screenshots and reviews):
 /// `-demoScene signin | notallowed | new | run | decision | done | machine |
-/// machine-control | artifact-video | artifact-image | artifact-text |
+/// machine-control | machine-elsewhere | artifact-video | artifact-image | artifact-text |
 /// artifact-diff | artifact-pdf | artifact-file | settings | github | secrets |
 /// delete-account | files | diff | terminal | idle | working | paused |
 /// shutdown | machine-asleep | <thread id>`. `machine-asleep` opens a
-/// paused machine's panel, whose screen and terminal start it on a tap.
+/// paused machine's panel, whose screen and terminal start it on a tap;
+/// `machine-elsewhere` one whose control another device took.
 /// The machine's states: `idle` (running after a
 /// turn, counting down to its pause), `working`, `paused`, `shutdown`.
 /// `-demoSheet machine` opens the machine sheet over the scene.
@@ -71,10 +72,13 @@ final class DemoAppModel: AppModel {
         case "shutdown": select("cimondays")
         case "terminal":
             select("node22")
-            terminal.expandRequest = 1
+            demoStartsInTerminal = true
         case "machine-control":
             select("node22")
-            demoStartsInControl = true
+            demoControl = (.user, true)
+        case "machine-elsewhere":
+            select("node22")
+            demoControl = (.user, false)
         case "machine-asleep":
             select("ratelimit")
             demoMachineAsleep = true
@@ -92,7 +96,10 @@ final class DemoAppModel: AppModel {
     }
 
     @ObservationIgnored private var demoServer: ServerConfig = .empty
-    @ObservationIgnored private var demoStartsInControl = false
+    /// Who holds control when the panel first opens, and whether it was taken on this device.
+    @ObservationIgnored private var demoControl: (holder: ControlState, here: Bool) = (.agent, false)
+    /// `-demoScene terminal`: the terminal comes in front once the panel is up to hear it.
+    @ObservationIgnored private var demoStartsInTerminal = false
     /// `-demoScene machine-asleep`: the machine waits for the user's tap.
     @ObservationIgnored private var demoMachineAsleep = false
 
@@ -104,10 +111,14 @@ final class DemoAppModel: AppModel {
                 guard let self else { return }
                 if visible {
                     self.machineView = MachineViewState(
-                        phase: self.demoMachineAsleep ? .asleep : .sample, control: self.demoStartsInControl ? .user : .agent, controlPending: false,
+                        phase: self.demoMachineAsleep ? .asleep : .sample, control: self.demoControl.holder, controlPending: false,
                         offline: false, lastToolLine: self.thread?.machine.detail,
-                        takenHere: self.demoStartsInControl)
-                    self.demoStartsInControl = false
+                        takenHere: self.demoControl.here)
+                    self.demoControl = (.agent, false)
+                    if self.demoStartsInTerminal {
+                        self.demoStartsInTerminal = false
+                        self.terminal.expandRequest += 1
+                    }
                 } else {
                     // What it says stays: only control goes back.
                     self.machineView.control = .agent

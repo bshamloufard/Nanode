@@ -26,6 +26,12 @@ import UIKit
 ///   logged (no logging of its own; SwiftTerm's `print` diagnostics carry
 ///   no output bytes) or written to disk; no state restoration.
 final class GuardedTerminalView: TerminalView {
+    /// A terminal that takes no touches (docked, or behind the screen)
+    /// takes no keyboard either. UIKit hands the keyboard back to a view
+    /// that lost it when a view above it stopped taking touches, once
+    /// that view takes them again: this refuses it.
+    override var canBecomeFirstResponder: Bool { isUserInteractionEnabled }
+
     /// Answers the filter let through, then the keyboard's bytes: both go
     /// to the host by the delegate. Here only the answers.
     var onResponseVerdicts: (([TerminalResponseFilter.Verdict]) -> Void)?
@@ -87,7 +93,7 @@ private extension SwiftUI.Color {
 struct TerminalSurfaceView: UIViewRepresentable {
     let pipe: TerminalPipe
     let actions: TerminalActions
-    /// Takes the keyboard on a tap (full height); otherwise only shows.
+    /// In front: takes touches and the keyboard. Otherwise it only shows.
     let interactive: Bool
     /// A link was tapped: the host shows its target first.
     let openLink: (String) -> Void
@@ -231,7 +237,7 @@ struct TerminalSurfaceView: UIViewRepresentable {
 }
 
 /// The key row's keys.
-enum TerminalKey: String, CaseIterable, Identifiable {
+enum TerminalKey: String, Identifiable {
     case esc, tab, ctrl, left, up, down, right, pipe, slash, tilde, dash
 
     var id: String { rawValue }

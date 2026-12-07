@@ -120,6 +120,7 @@ targets:
       - path: App/ViewState/CommonState.swift
       - path: App/ViewState/MachinePowerState.swift
       - path: App/Screens/Machine/TerminalResponseFilter.swift
+      - path: App/Screens/Machine/ScreenCamera.swift
     dependencies:
       - package: SwiftTerm
         product: SwiftTerm

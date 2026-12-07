@@ -85,11 +85,13 @@ nonisolated struct MachineViewState: Sendable, Equatable {
     /// Whether the user may type and touch: the backend says the user
     /// holds control, this visit asked for it after the warning, and a page
     /// is showing.
-    var userInControl: Bool {
-        guard control == .user, takenHere else { return false }
+    var userInControl: Bool { control == .user && takenHere && showsScreen }
+
+    /// The machine's screen is in the frame (the live page, or the demo's).
+    var showsScreen: Bool {
         switch phase {
-        case .showing, .sample: return true
-        default: return false
+        case .showing, .sample: true
+        default: false
         }
     }
 }

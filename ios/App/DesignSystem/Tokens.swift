@@ -59,6 +59,8 @@ nonisolated enum Layout {
 
     /// The smallest thing a finger is asked to hit.
     static let tapTarget: CGFloat = 44
+    /// A key of a key row as drawn, inside its tap target.
+    static let keyCap: CGFloat = 36
     /// A round control on a panel's bottom row (the thread list's account
     /// and new-thread buttons): the large action button's height.
     static let largeControl: CGFloat = 52

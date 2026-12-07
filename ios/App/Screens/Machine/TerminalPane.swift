@@ -1,78 +1,47 @@
 import SwiftUI
 import UIKit
 
-/// The machine panel's terminal area: the switcher, the sentence about who
-/// sees what is typed, the emulator, and at full height the key row.
+/// The machine panel's terminal area: the switcher, the sentences about who
+/// sees what is typed, the emulator, and in front the key row under it.
 ///
-/// Compact, it only shows (a tap opens it at full height); full height, it
-/// takes the keyboard. Wherever a terminal is open, the sentence is on
-/// screen, every time.
+/// Docked, it only shows (a tap brings it in front); in front, it stands
+/// in the screen's place, takes the keyboard, and leaves room in its top
+/// bar for the screen's live tile, which the panel puts there. Wherever a
+/// terminal is open, the sentences are on screen, every time.
 struct TerminalPane: View {
     let state: TerminalPanelState
     let actions: TerminalActions
     let pipe: TerminalPipe
     /// The panel is settled on screen and the app is active.
     let onScreen: Bool
-    @Binding var fullHeight: Bool
+    @Binding var inFront: Bool
 
     @State private var pendingLink: String?
     @State private var pendingPaste: String?
     @State private var ctrlLatched = false
-    @State private var keyboardUp = false
     @Environment(\.openURL) private var openURL
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(spacing: 0) {
-            topBar
-                .padding(.horizontal, Spacing.s)
-                .padding(.top, Spacing.s)
-            sentence
-                .padding(.horizontal, Layout.cardPadding)
-                .padding(.top, Spacing.xs)
-                .padding(.bottom, Spacing.s)
-            ZStack {
-                TerminalSurfaceView(
-                    pipe: pipe, actions: actions, interactive: fullHeight,
-                    openLink: { link in pendingLink = link },
-                    paste: { text in askPaste(text) },
-                    controlReleased: { ctrlLatched = false })
-                    .padding(.horizontal, Spacing.s)
-                    .opacity(state.phase == .live ? 1 : 0.35)
-                if !fullHeight {
-                    // Compact: a tap opens it at full height.
-                    Color.clear
-                        .contentShape(.rect)
-                        .onTapGesture { expand() }
-                        .accessibilityElement()
-                        .accessibilityLabel("\(state.selectedTitle). Opens it at full height")
-                        .accessibilityAddTraits(.isButton)
-                }
-                phaseOverlay
-            }
-            .padding(.bottom, Spacing.s)
-            if fullHeight {
+        VStack(spacing: Spacing.s) {
+            pane
+            if inFront {
+                // On the panel's edge, where the machine's key row sits.
                 keyRow
-                    .padding(.horizontal, Spacing.s)
-                    .padding(.bottom, Spacing.s)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    .padding(.horizontal, Layout.edge - Layout.sheetInset)
+                    .transition(.opacity)
             }
         }
-        .background(Palette.backdrop, in: .rounded(Radius.card))
-        .outlined(in: .rounded(Radius.card))
         .onAppear { actions.visible(onScreen) }
         .onDisappear { actions.visible(false) }
         .onChange(of: onScreen) { _, now in actions.visible(now) }
-        .onChange(of: state.expandRequest) { _, _ in expand() }
-        .onChange(of: fullHeight) { _, full in
-            if full {
+        .onChange(of: state.expandRequest) { _, _ in inFront = true }
+        .onChange(of: inFront) { _, front in
+            if front {
                 Task {
                     try? await Task.sleep(for: .milliseconds(350))
                     pipe.focus()
-                    keyboardUp = true
                 }
             } else {
-                keyboardUp = false
                 ctrlLatched = false
             }
         }
@@ -90,10 +59,46 @@ struct TerminalPane: View {
         }
     }
 
+    private var pane: some View {
+        VStack(spacing: 0) {
+            topBar
+                .padding(.leading, Spacing.s)
+                .padding(.trailing, inFront ? ScreenTile.inset : Spacing.s)
+                .padding(.top, Spacing.s)
+            sentence
+                .padding(.horizontal, Layout.cardPadding)
+                .padding(.top, Spacing.xs)
+                .padding(.bottom, Spacing.s)
+            ZStack {
+                TerminalSurfaceView(
+                    pipe: pipe, actions: actions, interactive: inFront,
+                    openLink: { link in pendingLink = link },
+                    paste: { text in askPaste(text) },
+                    controlReleased: { ctrlLatched = false })
+                    .padding(.horizontal, Spacing.s)
+                    .opacity(state.phase == .live ? 1 : 0.35)
+                if !inFront {
+                    // Docked: a tap brings it in front.
+                    Color.clear
+                        .contentShape(.rect)
+                        .onTapGesture { inFront = true }
+                        .accessibilityElement()
+                        .accessibilityLabel("\(state.selectedTitle). Brings the terminal in front")
+                        .accessibilityAddTraits(.isButton)
+                }
+                phaseOverlay
+            }
+            .padding(.bottom, Spacing.s)
+        }
+        .frame(maxHeight: .infinity)
+        .background(Palette.backdrop, in: .rounded(Radius.card))
+        .outlined(in: .rounded(Radius.card))
+    }
+
     // MARK: Top bar
 
     private var topBar: some View {
-        HStack(spacing: 8) {
+        HStack(alignment: .top, spacing: Spacing.s) {
             Menu {
                 ForEach(state.terminals) { tab in
                     Button {
@@ -120,11 +125,16 @@ struct TerminalPane: View {
 
             Spacer(minLength: 0)
 
-            IconButton(
-                fullHeight ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                label: fullHeight ? "Smaller terminal" : "Full-height terminal", surface: .fill
-            ) {
-                if fullHeight { collapse() } else { expand() }
+            if inFront {
+                // The screen's live tile sits here, centred on the row;
+                // the panel draws it, and a tap on it brings the screen back.
+                Color.clear
+                    .frame(width: ScreenTile.size.width, height: ScreenTile.size.height)
+                    .padding(.vertical, (Layout.tapTarget - ScreenTile.size.height) / 2)
+            } else {
+                IconButton("arrow.up.left.and.arrow.down.right", label: "Terminal in front", surface: .fill) {
+                    inFront = true
+                }
             }
         }
     }
@@ -132,9 +142,9 @@ struct TerminalPane: View {
     /// Wherever a terminal is open, every time.
     private var sentence: some View {
         VStack(alignment: .leading, spacing: Spacing.xxs) {
-            Text("Every terminal runs as the agent's user, so the agent can see what you type here.")
+            Text("Runs as the agent's user, so the agent sees what you type.")
             if state.isAgent {
-                Text("A program left running in the agent's terminal blocks the agent's next command.")
+                Text("A program left running here blocks the agent's next command.")
             }
         }
         .type(.caption)
@@ -215,48 +225,26 @@ struct TerminalPane: View {
             .padding(.horizontal, Layout.edge)
     }
 
-    // MARK: Key row (full height)
+    // MARK: Key row (in front)
 
     private var keyRow: some View {
-        HStack(spacing: Spacing.s) {
-            KeyRow {
-                ForEach(TerminalKey.allCases) { key in
-                    KeyCap(key.label, spoken: key.spoken, latched: key == .ctrl && ctrlLatched) {
-                        if key == .ctrl { ctrlLatched.toggle() }
-                        pipe.press(key)
-                    }
-                }
-                KeyCap(systemImage: "doc.on.clipboard", spoken: "Paste") {
-                    if let text = UIPasteboard.general.string, !text.isEmpty { askPaste(text) }
-                }
-            }
-
-            IconButton(
-                keyboardUp ? "keyboard.chevron.compact.down" : "keyboard",
-                label: keyboardUp ? "Hide the keyboard" : "Show the keyboard", surface: .fill, isOn: keyboardUp
-            ) {
-                if keyboardUp {
-                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                    keyboardUp = false
-                } else {
-                    pipe.focus()
-                    keyboardUp = true
-                }
+        KeyRow {
+            keys([.esc, .tab, .ctrl])
+            ArrowKey(press: { pipe.press($0.terminalKey) })
+            keys([.pipe, .slash, .tilde, .dash])
+            KeyCap(systemImage: "doc.on.clipboard", spoken: "Paste") {
+                if let text = UIPasteboard.general.string, !text.isEmpty { askPaste(text) }
             }
         }
-        .padding(.horizontal, Spacing.s)
-        .floatingBar()
     }
 
-    // MARK: Actions
-
-    private func expand() {
-        withAnimation(Motion.dismiss(reduced: reduceMotion)) { fullHeight = true }
-    }
-
-    private func collapse() {
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        withAnimation(Motion.dismiss(reduced: reduceMotion)) { fullHeight = false }
+    private func keys(_ keys: [TerminalKey]) -> some View {
+        ForEach(keys) { key in
+            KeyCap(key.label, spoken: key.spoken, latched: key == .ctrl && ctrlLatched) {
+                if key == .ctrl { ctrlLatched.toggle() }
+                pipe.press(key)
+            }
+        }
     }
 
     /// More than a few lines: asked first.
@@ -270,5 +258,16 @@ struct TerminalPane: View {
 
     static func lineCount(_ text: String) -> Int {
         text.split(separator: "\n", omittingEmptySubsequences: false).count
+    }
+}
+
+private extension ArrowKey.Direction {
+    var terminalKey: TerminalKey {
+        switch self {
+        case .up: .up
+        case .down: .down
+        case .left: .left
+        case .right: .right
+        }
     }
 }

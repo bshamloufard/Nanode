@@ -14,8 +14,8 @@ nonisolated struct TerminalPanelState: Sendable, Equatable {
     var phase: TerminalPhase
     /// A line about the last terminal that ended ("Exited with code 0").
     var notice: String?
-    /// Bumped when something asks for the terminal at full height (a
-    /// step's "Open in terminal").
+    /// Bumped when something asks for the terminal in front (a step's
+    /// "Open in terminal").
     var expandRequest: Int
 
     static let agentID = "agent"

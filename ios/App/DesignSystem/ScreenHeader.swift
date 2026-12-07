@@ -3,14 +3,22 @@ import SwiftUI
 /// The floating header every full-screen place shares: a leading control,
 /// a centred title with an optional monospaced subtitle, and trailing
 /// controls. With no trailing controls the title still centres. A
-/// `status` in place of the subtitle makes the title a control.
+/// `status` in place of the subtitle makes the title a control; a
+/// `titleTone` and a `detail` make the title itself the state (the
+/// machine's "Agent is driving").
 struct ScreenHeader<Leading: View, Trailing: View>: View {
     var title: String?
+    /// The title is a state: a dot in its colour goes before the words.
+    var titleTone: Tone?
+    var titlePulsing = false
     var subtitle: String?
     /// A state the subtitle reports ("Offline"): a dot in its colour goes
     /// before the words, which stay grey.
     var subtitleTone: Tone?
-    /// A state under the title that opens more about it; wins over `subtitle`.
+    /// A plain line under the title that says more about its state and
+    /// opens nothing; wins over `subtitle`.
+    var detail: String?
+    /// A state under the title that opens more about it; wins over both.
     var status: HeaderStatus?
     /// Fades scrolled content out under the header.
     var fades = false
@@ -44,13 +52,23 @@ struct ScreenHeader<Leading: View, Trailing: View>: View {
     private var titles: some View {
         VStack(spacing: Spacing.xxs) {
             if let title {
-                Text(title)
-                    .type(.rowTitle, weight: .semibold)
-                    .foregroundStyle(Palette.text)
-                    .lineLimit(1)
+                HStack(spacing: Spacing.s) {
+                    if let titleTone {
+                        StatusDot(color: titleTone.color, pulsing: titlePulsing)
+                            .animation(Motion.tone, value: titleTone)
+                    }
+                    Text(title)
+                        .type(.rowTitle, weight: .semibold)
+                        .foregroundStyle(Palette.text)
+                        .lineLimit(1)
+                        // A state's words shrink before they are cut short.
+                        .minimumScaleFactor(titleTone == nil ? 1 : 0.7)
+                }
             }
             if let status {
                 HeaderStatusLine(status: status)
+            } else if let detail {
+                Text(detail).headerStatusType().minimumScaleFactor(0.7)
             } else if let subtitle {
                 HStack(spacing: Spacing.xs + Spacing.xxs) {
                     if let subtitleTone {
@@ -106,8 +124,14 @@ private struct HeaderStatusLine: View {
     }
 
     private func line(_ now: Date) -> some View {
-        Text(status.text(now))
-            .type(.caption, weight: .medium)
+        Text(status.text(now)).headerStatusType()
+    }
+}
+
+private extension Text {
+    /// The words of a header's status line, a control or not.
+    func headerStatusType() -> some View {
+        type(.caption, weight: .medium)
             .monospacedDigit()
             .foregroundStyle(Palette.textSecondary)
             .lineLimit(1)
@@ -123,10 +147,12 @@ struct HeaderSpacer: View {
 
 extension ScreenHeader where Trailing == HeaderSpacer {
     init(
-        title: String? = nil, subtitle: String? = nil, subtitleTone: Tone? = nil,
+        title: String? = nil, titleTone: Tone? = nil, titlePulsing: Bool = false,
+        subtitle: String? = nil, subtitleTone: Tone? = nil, detail: String? = nil,
         fades: Bool = false, @ViewBuilder leading: () -> Leading
     ) {
-        self.init(title: title, subtitle: subtitle, subtitleTone: subtitleTone, fades: fades,
+        self.init(title: title, titleTone: titleTone, titlePulsing: titlePulsing, subtitle: subtitle,
+                  subtitleTone: subtitleTone, detail: detail, fades: fades,
                   leading: leading, trailing: { HeaderSpacer() })
     }
 }

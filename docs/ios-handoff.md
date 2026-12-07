@@ -863,10 +863,9 @@ and `terminal.closed` events (`terminal_id`, `title`, `owner` `agent` or
 life. A button opens a new terminal; a `tool_call` with `terminal_id`
 offers to open that one. There is no op that ends a terminal: the user
 ends one by ending its shell (`exit`). Above the terminal, every time,
-show this or words to the same effect:
+show words to this effect (the app's are these):
 
-> Every terminal runs as the agent's user, so the agent can see what
-> you type here.
+> Runs as the agent's user, so the agent sees what you type.
 
 *Why:* every terminal's shell, the user's own included, runs as the
 agent's user in the agent's home, so the agent can read what is typed
@@ -877,7 +876,20 @@ should run as a second user is the owner's open choice (item 15 of
 `NEEDS_FROM_OWNER.md`); until then the sentence is the only protection.
 In the agent's terminal, also say that a program the user leaves running
 there blocks the agent: its next command waits 10 seconds for the prompt
-and then fails, telling the agent the user is using the terminal.
+and then fails, telling the agent the user is using the terminal. The
+app's words: "A program left running here blocks the agent's next
+command."
+
+*In the app* (decision 0024). The terminal lives in the machine panel,
+in one of two places. **Docked**, under the machine's screen while the
+user watches: read-only, with the sentences above (the second in the
+agent's terminal only). **In front**, after a tap
+on it or on its expand button, or when a step's "Open in terminal" asks:
+it takes the screen's place and the keyboard, with a fixed key row (esc,
+tab, ctrl, the arrows, `|` `/` `~` `-`, paste) where the machine's key
+row sits. The screen does not close: it is a small live tile in the
+terminal's bar, the same view and so the same connection, and a tap on
+it brings the screen back. Only a terminal in front takes the keyboard.
 
 **Opening.**
 
@@ -1016,6 +1028,39 @@ Routes: `POST …/desktop/live-view`, `POST …/desktop/control` and
 - Before taking control, show the warning in section 8. When the user
   leaves the screen, hand control back (`holder: "agent"`) and drop the
   URL.
+
+*In the app* (decision 0024; the design is
+[`specs/ios-machine-deck.md`](specs/ios-machine-deck.md)). The live view
+is the `novnc_page` in a locked web view that **never takes a touch**.
+The app owns every touch and sends the page's noVNC object what it
+decides to: view-only until `desktop.state` says the user holds control,
+then pointer positions, buttons, wheel steps and keys.
+
+- **One frame.** The screen has one frame at one place whether the user
+  watches, controls or types. Under it: the terminal and Take control;
+  or a key row and a trackpad; or the key row and the keyboard.
+- **A camera.** The 1280 × 800 desktop is seen at a zoom the user
+  chooses: the whole height when watching opens, nearer when control is
+  taken. Pinch, drag and a double tap move it, a small map shows where
+  the frame is and returns to the whole desktop, and in control it
+  follows the pointer.
+- **The pointer.** A slide on the trackpad moves it, a tap clicks, two
+  fingers scroll, a hold then a slide drags, and there are Click and
+  Right click keys. A tap on the screen clicks where it lands. The app
+  draws the pointer and a "You" tag itself: noVNC draws no cursor when
+  it is driven this way.
+- **Keys.** esc, tab, ctrl, ⌥, ⇧, return and the arrows are a fixed row;
+  the system keyboard types straight into the machine through a field
+  that is never shown and never holds text. ctrl, ⌥ and ⇧ hold for the
+  next key.
+- **The header says who is driving** (`desktop.state`, never what was
+  last asked for), and Hand back is there while the user's input reaches
+  the screen. Losing control, leaving the panel or the app going
+  inactive drops the keyboard, releases a held button and stops any text
+  still being sent.
+- Run through the app against a real machine on the local stack
+  (decision 0024): what the app sends lands on the machine where the app
+  draws it. Not run on a phone or against Daytona: section 11.
 
 ### Settings
 
@@ -1637,6 +1682,18 @@ during app work, and report what you find.
 - **The live view on Daytona.** That a signed preview URL reaches only the
   desktop's port, carries the WebSocket the VNC page needs, and that
   expiring a URL cuts an open connection (phase 5 report).
+- **The app's pointer and keys on a real desktop.** The app drives the
+  noVNC page by calling its objects (`UI.rfb.sendKey`, and for the
+  pointer the private `_sendMouse` of noVNC 1.3.0). Those calls were run
+  by hand in a browser against the dev image's desktop and landed
+  exactly, and then the app itself drove a machine on the local stack
+  from the simulator: a slide, click, right click, scroll and drag
+  landed where the app drew them, and typed text arrived once and in
+  order (decision 0024). The Ubuntu 24.04 sandbox image installs the
+  same noVNC as the dev image (`1:1.3.0-2`), with the same private
+  calls. Still unverified: the same on a phone (the trackpad's feel,
+  the keyboard's real height and its one-time-code bar), and through a
+  Daytona preview URL rather than a loopback one.
 - **Real storage.** That a signed download honours the media type and
   attachment disposition and serves byte ranges (a video player that
   streams needs them; downloading first avoids the question).

@@ -25,7 +25,7 @@ extension View {
     /// `diameter` sizes the glass and primary circles: a header's 44 pt, or
     /// `Layout.largeControl` on a bottom row.
     @ViewBuilder
-    func iconControl(_ surface: ControlSurface = .glass, isOn: Bool = false, diameter: CGFloat = Layout.tapTarget) -> some View {
+    func iconControl(_ surface: ControlSurface = .glass, diameter: CGFloat = Layout.tapTarget) -> some View {
         switch surface {
         case .glass:
             frame(width: diameter, height: diameter)
@@ -35,7 +35,7 @@ extension View {
                 .background(Palette.text, in: .circle)
         case .fill:
             frame(width: 36, height: 36)
-                .background(isOn ? Palette.fillStrong : Palette.fill, in: .circle)
+                .background(Palette.fill, in: .circle)
                 .frame(width: Layout.tapTarget, height: Layout.tapTarget)
                 .contentShape(.rect)
         case .plain:
@@ -77,14 +77,13 @@ struct Glyph: View {
 struct IconButton<Label: View>: View {
     let label: String
     var surface: ControlSurface = .glass
-    var isOn = false
     var diameter: CGFloat = Layout.tapTarget
     let action: () -> Void
     @ViewBuilder var glyph: () -> Label
 
     var body: some View {
         Button(action: action) {
-            glyph().iconControl(surface, isOn: isOn, diameter: diameter)
+            glyph().iconControl(surface, diameter: diameter)
         }
         .buttonStyle(.press(.icon))
         .accessibilityLabel(label)
@@ -95,10 +94,10 @@ extension IconButton where Label == Glyph {
     /// - Parameters:
     ///   - label: what VoiceOver says.
     init(
-        _ systemName: String, label: String, surface: ControlSurface = .glass, isOn: Bool = false,
+        _ systemName: String, label: String, surface: ControlSurface = .glass,
         diameter: CGFloat = Layout.tapTarget, action: @escaping () -> Void
     ) {
-        self.init(label: label, surface: surface, isOn: isOn, diameter: diameter, action: action) {
+        self.init(label: label, surface: surface, diameter: diameter, action: action) {
             Glyph(systemName, size: Self.glyphSize(surface, diameter: diameter), color: Self.glyphColor(surface))
         }
     }
@@ -235,9 +234,11 @@ struct ChipLabel: View {
 
 // MARK: - Keys
 
-/// A key on a key row (the machine's and the terminal's). A latched
-/// modifier takes the light fill, as a latched shift does on the system
-/// keyboard.
+/// A key on a key row (the machine's and the terminal's). It takes the
+/// width its row gives it. A latched modifier takes the light fill, as a
+/// latched shift does on the system keyboard; a key that is switched on
+/// without being a modifier (the keyboard key while the keyboard is up)
+/// takes the stronger fill.
 struct KeyCap: View {
     private enum Face {
         case text(String)
@@ -247,19 +248,22 @@ struct KeyCap: View {
     private let face: Face
     private let spoken: String
     private let latched: Bool
+    private let isOn: Bool
     private let action: () -> Void
 
     init(_ label: String, spoken: String, latched: Bool = false, action: @escaping () -> Void) {
         face = .text(label)
         self.spoken = spoken
         self.latched = latched
+        isOn = false
         self.action = action
     }
 
-    init(systemImage: String, spoken: String, action: @escaping () -> Void) {
+    init(systemImage: String, spoken: String, isOn: Bool = false, action: @escaping () -> Void) {
         face = .symbol(systemImage)
         self.spoken = spoken
         latched = false
+        self.isOn = isOn
         self.action = action
     }
 
@@ -267,35 +271,208 @@ struct KeyCap: View {
         Button(action: action) {
             Group {
                 switch face {
-                case .text(let label): Text(label).type(.mono, weight: .medium)
-                case .symbol(let name): Image(systemName: name).icon(.small)
+                case .text(let label):
+                    // Nine keys share a phone's width, so a word shrinks
+                    // rather than wrapping or clipping.
+                    Text(label)
+                        .type(.mono, weight: .medium)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.5)
+                case .symbol(let name):
+                    Image(systemName: name).icon(.small)
                 }
             }
-            .foregroundStyle(latched ? Palette.onPrimary : Palette.text)
-            .frame(minWidth: 34)
-            .padding(.horizontal, Spacing.s)
-            .frame(height: 36)
-            .background(latched ? Palette.text : Palette.fill, in: .rounded(Radius.inset))
-            .frame(minHeight: Layout.tapTarget)
+            .keyFace(latched: latched, isOn: isOn)
         }
         .buttonStyle(.press(.icon))
         .accessibilityLabel(spoken)
-        .accessibilityAddTraits(latched ? .isSelected : [])
+        .accessibilityAddTraits(latched || isOn ? .isSelected : [])
     }
 }
 
-/// A row of keys that scrolls sideways when there are more than fit.
+extension View {
+    /// A key cap's face around its label: 36 pt drawn in a 44 pt target,
+    /// as wide as its row gives it. Shared by `KeyCap` and `ArrowKey`.
+    fileprivate func keyFace(latched: Bool = false, isOn: Bool) -> some View {
+        foregroundStyle(latched ? Palette.onPrimary : Palette.text)
+            .padding(.horizontal, Spacing.xxs)
+            .frame(maxWidth: .infinity)
+            .frame(height: Layout.keyCap)
+            .background(latched ? Palette.text : isOn ? Palette.fillStrong : Palette.fill, in: .rounded(Radius.inset))
+            .frame(minHeight: Layout.tapTarget)
+    }
+}
+
+/// The arrow keys in one key. A touch opens a pad of four arrows above it;
+/// sliding towards one presses it, holding repeats it, lifting ends it.
+///
+/// The pad is drawn outside the key's own bounds, over whatever is above
+/// the row, and takes no room in it: the row must sit above that content
+/// in z-order for the pad to show.
+struct ArrowKey: View {
+    enum Direction: CaseIterable, Sendable { case up, down, left, right }
+
+    /// One arrow. Called when a slide first picks a direction, and again
+    /// ten times a second once it has been held 0.4 s.
+    let press: (Direction) -> Void
+    /// The finger lifted: the hold is over.
+    var lifted: () -> Void = {}
+
+    @GestureState private var touching = false
+    @State private var aimed: Direction?
+    @State private var repeating: Task<Void, Never>?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// The pad's side: three discs across.
+    nonisolated private static let padSide: CGFloat = 108
+    /// The disc under the pressed arrow: a third of the pad.
+    nonisolated private static let discSide: CGFloat = padSide / 3
+    /// How far the finger moves before an arrow is pressed, so a touch
+    /// that only opens the pad sends nothing.
+    nonisolated private static let deadZone: CGFloat = 12
+    /// A held arrow waits this long before it repeats, as a keyboard does.
+    nonisolated private static let repeatDelay: Duration = .milliseconds(400)
+    /// Then it repeats ten times a second.
+    nonisolated private static let repeatInterval: Duration = .milliseconds(100)
+    /// From the pad's bottom to the key's top: 8 pt to the drawn cap, plus
+    /// the 4 pt of target around it.
+    nonisolated private static let padLift: CGFloat = Spacing.s + (Layout.tapTarget - Layout.keyCap) / 2
+
+    var body: some View {
+        Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
+            .icon(.small)
+            .keyFace(isOn: touching)
+            .modifier(PressEffect(isPressed: touching, depth: .icon))
+            .contentShape(.rect)
+            .overlay(alignment: .top) {
+                if touching {
+                    pad
+                        .offset(y: -(Self.padSide + Self.padLift))
+                        .transition(reduceMotion ? .opacity : .pop)
+                }
+            }
+            .animation(Motion.pressDown, value: touching)
+            // The pad overhangs the keys beside it; it draws over them.
+            .zIndex(1)
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .updating($touching) { _, touching, _ in touching = true }
+                    .onChanged { aim(Self.direction(of: $0.translation)) }
+            )
+            // Ended or cancelled: the gesture state resets either way.
+            .onChange(of: touching) { _, now in
+                if !now { lift() }
+            }
+            .onDisappear { repeating?.cancel() }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Arrow keys")
+            .accessibilityActions {
+                ForEach(Direction.allCases, id: \.self) { direction in
+                    Button(direction.spoken) {
+                        press(direction)
+                        lifted()
+                    }
+                }
+            }
+    }
+
+    private var pad: some View {
+        ZStack {
+            ForEach(Direction.allCases, id: \.self) { direction in
+                let pressed = direction == aimed
+                Image(systemName: direction.chevron)
+                    .icon(.small)
+                    .foregroundStyle(pressed ? Palette.onPrimary : Palette.textSecondary)
+                    .frame(width: Self.discSide, height: Self.discSide)
+                    .background {
+                        if pressed { Circle().fill(Palette.text) }
+                    }
+                    .offset(x: direction.unit.width * Self.discSide, y: direction.unit.height * Self.discSide)
+            }
+        }
+        .frame(width: Self.padSide, height: Self.padSide)
+        .background(Palette.raised, in: .rounded(Radius.bar))
+        .outlined(in: .rounded(Radius.bar))
+        .elevation(.bar)
+        .animation(Motion.pressDown, value: aimed)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    /// The direction a slide points, by its longer axis, once it is past
+    /// the dead zone.
+    private static func direction(of slide: CGSize) -> Direction? {
+        guard hypot(slide.width, slide.height) > deadZone else { return nil }
+        if abs(slide.width) > abs(slide.height) {
+            return slide.width > 0 ? .right : .left
+        }
+        return slide.height > 0 ? .down : .up
+    }
+
+    /// Presses a new direction at once and starts its repeat, or stops
+    /// pressing when the finger is back in the dead zone.
+    private func aim(_ direction: Direction?) {
+        guard direction != aimed else { return }
+        aimed = direction
+        repeating?.cancel()
+        repeating = nil
+        guard let direction else { return }
+        press(direction)
+        repeating = Task {
+            try? await Task.sleep(for: Self.repeatDelay)
+            while !Task.isCancelled {
+                press(direction)
+                try? await Task.sleep(for: Self.repeatInterval)
+            }
+        }
+    }
+
+    private func lift() {
+        repeating?.cancel()
+        repeating = nil
+        aimed = nil
+        lifted()
+    }
+}
+
+extension ArrowKey.Direction {
+    fileprivate var chevron: String {
+        switch self {
+        case .up: "chevron.up"
+        case .down: "chevron.down"
+        case .left: "chevron.left"
+        case .right: "chevron.right"
+        }
+    }
+
+    fileprivate var spoken: String {
+        switch self {
+        case .up: "Up"
+        case .down: "Down"
+        case .left: "Left"
+        case .right: "Right"
+        }
+    }
+
+    /// Where its chevron sits on the pad, in discs from the centre.
+    fileprivate var unit: CGSize {
+        switch self {
+        case .up: CGSize(width: 0, height: -1)
+        case .down: CGSize(width: 0, height: 1)
+        case .left: CGSize(width: -1, height: 0)
+        case .right: CGSize(width: 1, height: 0)
+        }
+    }
+}
+
+/// A row of keys of equal width across the width it is given, 6 pt apart.
+/// It never scrolls: a row holds only as many keys as fit.
 struct KeyRow<Keys: View>: View {
     @ViewBuilder var keys: Keys
 
     var body: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: Spacing.s - Spacing.xxs) { keys }
-        }
-        .scrollIndicators(.hidden)
-        // Its own height: a horizontal scroll view would otherwise give it
-        // up when the keyboard squeezes the bar.
-        .frame(height: Layout.tapTarget)
+        HStack(spacing: Spacing.s - Spacing.xxs) { keys }
+            .frame(height: Layout.tapTarget)
     }
 }
 

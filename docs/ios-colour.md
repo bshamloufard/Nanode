@@ -189,6 +189,11 @@ judgement made on one screen.
    the label (and, in a settings row, its glyph) is the failed red on the
    ordinary neutral fill, as the system's own destructive actions are.
 4. **A switch that is on** is the done green, as the system's is.
+5. **The user's pointer.** While the user controls the machine, their
+   pointer on its screen is an arrow in the user's colour with a small
+   "You" tag filled with it (`PointerMark`, decision 0024). It lies over
+   content the app does not colour and has to be found on any page, so
+   the tag is a filled plate and not a grey word.
 
 Content is not the app's colour at all: the terminal
 ([section 9](#9-the-terminal)), the machine's screen, a recording, a
