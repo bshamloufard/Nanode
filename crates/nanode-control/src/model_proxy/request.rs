@@ -104,19 +104,19 @@ pub(super) fn check(body: Bytes, rules: &Rules<'_>) -> Result<Checked, Refused> 
         .and_then(|v| serde_json::from_str::<i64>(v.get()).ok());
     let mut changes: Vec<(&'static str, Option<String>)> = Vec::new();
 
-    if rules.rewrite_thinking {
-        if let Some(thinking) = top.get("thinking") {
-            let kind = serde_json::from_str::<ThinkingHead>(thinking.get())
-                .ok()
-                .and_then(|t| t.kind);
-            match kind.as_deref() {
-                // Dropped: on these models thinking cannot be turned off.
-                Some("disabled") => changes.push(("thinking", None)),
-                // Budgets are gone; adaptive thinking takes their place.
-                Some("enabled") => changes.push(("thinking", Some(r#"{"type":"adaptive"}"#.to_owned()))),
-                // Anything else is left to the provider.
-                _ => {}
-            }
+    if rules.rewrite_thinking
+        && let Some(thinking) = top.get("thinking")
+    {
+        let kind = serde_json::from_str::<ThinkingHead>(thinking.get())
+            .ok()
+            .and_then(|t| t.kind);
+        match kind.as_deref() {
+            // Dropped: on these models thinking cannot be turned off.
+            Some("disabled") => changes.push(("thinking", None)),
+            // Budgets are gone; adaptive thinking takes their place.
+            Some("enabled") => changes.push(("thinking", Some(r#"{"type":"adaptive"}"#.to_owned()))),
+            // Anything else is left to the provider.
+            _ => {}
         }
     }
 
@@ -204,10 +204,10 @@ impl TopLevel {
             }
         }
         for (key, value) in changes {
-            if let Some(value) = value {
-                if self.get(key).is_none() {
-                    member(&mut out, key, value);
-                }
+            if let Some(value) = value
+                && self.get(key).is_none()
+            {
+                member(&mut out, key, value);
             }
         }
         out.push(b'}');
