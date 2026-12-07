@@ -145,7 +145,7 @@ short-lived signed URL. The storage path is never in an event.
 | Type | `data` | Written by |
 |---|---|---|
 | `thread.created` | `title` (always set), `repo` (optional `{provider, owner, name, base_branch}`, with `base_branch` filled in), `model` | Control plane |
-| `thread.state` | `state` (see data-model.md), `reason` (stable string such as `user_message`, `pending_input`, `idle`, `aged`, `trigger`, `capacity`, `capsule_stale`, `capsule_incomplete`, `user_pause`, `deleted`, `error`; an open list, and a reader keeps a value it does not know), `detail` (optional string, for people) | Control plane |
+| `thread.state` | `state` (see data-model.md), `reason` (stable string such as `user_message`, `pending_input`, `idle`, `aged`, `trigger`, `capacity`, `capsule_stale`, `capsule_incomplete`, `user_pause`, `user_wake`, `deleted`, `error`; an open list, and a reader keeps a value it does not know), `detail` (optional string, for people) | Control plane |
 | `capsule.written` | `capsule_n`, `at_seq`, `bytes`, `new_bytes` (uploaded this time) | Control plane, when a capsule is committed |
 | `thread.restored` | `capsule_n`, `at_seq` | Control plane, after a cold restore completes |
 | `terminal.opened` | `terminal_id`, `title`, `owner` (`agent`, `user`), `cols`, `rows` | Daemon |

@@ -354,7 +354,9 @@ private struct MachineHost: View {
                 state: thread.machine, view: view, actions: model.machineActions, close: close,
                 visible: visible, remote: remote, screenConnected: screenConnected(view)
             ) {
-                MachineScreen(view: view, remote: remote, pageState: $pageState, retry: model.machineActions.retry)
+                MachineScreen(
+                    view: view, remote: remote, pageState: $pageState, retry: model.machineActions.retry,
+                    wake: model.machineActions.wake)
             } terminal: { full in
                 TerminalPane(
                     state: model.terminal, actions: model.terminalActions, pipe: model.terminalPipe,
@@ -381,6 +383,7 @@ private struct MachineScreen: View {
     let remote: LiveViewRemote
     @Binding var pageState: LiveViewRemote.PageState
     let retry: () -> Void
+    let wake: () -> Void
 
     var body: some View {
         switch view.phase {
@@ -406,7 +409,7 @@ private struct MachineScreen: View {
         case .sample:
             SampleMachineScreen(inControl: view.userInControl)
         default:
-            MachineScreenMessage(phase: view.phase, retry: retry)
+            MachineScreenMessage(phase: view.phase, retry: retry, wake: wake)
         }
     }
 }

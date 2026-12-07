@@ -6,7 +6,9 @@ import NanodeProto
 /// items 6 and 7), on the engine's terminal channels.
 ///
 /// Attached only while the terminal area is on screen with an emulator,
-/// the app active and a thread open; detached on every way out. Output
+/// the app active and a thread open; detached on every way out. Attaching
+/// by itself never starts a machine (`no_wake`): asleep, it waits for the
+/// user's tap or a message. Output
 /// goes straight to the emulator through the pipe and is never kept.
 /// Before every attach the emulator is emptied: the server replays the
 /// terminal's scrollback from the start each time.
@@ -23,7 +25,16 @@ final class TerminalController {
     private var threadID: UUIDString?
     private var infos: [TerminalInfo] = []
     private var connected = false
-    private var threadActive = false
+    private var thread: NanodeThread?
+    private var threadActive: Bool { thread?.state == .active }
+    /// Its machine is not running and not starting: only the user (or a
+    /// message) starts it.
+    private var threadAsleep: Bool {
+        guard let thread, !thread.archived else { return false }
+        return [.pausing, .warm, .archiving, .cold].contains(thread.state)
+    }
+    /// The user asked for the machine; its `waking` has not come yet.
+    private var wakeAsked = false
     private var areaVisible = false
     private var foreground = true
 
@@ -73,8 +84,8 @@ final class TerminalController {
         }
     }
 
-    /// The open thread, its terminals and whether it is awake.
-    func update(threadID: UUIDString?, terminals: [TerminalInfo]?, active: Bool) {
+    /// The open thread, its terminals and its state.
+    func update(threadID: UUIDString?, terminals: [TerminalInfo]?, thread: NanodeThread?) {
         if threadID != self.threadID {
             leave()
             // The last thread's output does not stay under this one.
@@ -86,14 +97,37 @@ final class TerminalController {
                 terminals: Self.tabs([]), selectedID: state.selectedID, phase: .idle,
                 notice: nil, expandRequest: state.expandRequest)
             setSelected(TerminalPanelState.agentID)
+            wakeAsked = false
         }
-        threadActive = active
+        let wasAsleep = threadAsleep
+        self.thread = thread
+        if !threadAsleep { wakeAsked = false }
         if let terminals {
             infos = terminals
             state.terminals = Self.tabs(terminals)
             adoptNewTerminal()
         }
-        if case .opening = state.phase { state.phase = .opening(wakes: !active) }
+        if case .opening = state.phase { state.phase = .opening(wakes: !threadActive) }
+        // Started (by the user's tap or a message): attach now.
+        if wasAsleep, !threadAsleep, handle == nil, opening == nil, wanted {
+            switch state.phase {
+            case .asleep, .opening:
+                reattachBudget = 1
+                attachSelected()
+            default: break
+            }
+        }
+    }
+
+    /// The user tapped to start the machine (here or on the screen): it
+    /// says it is starting until the thread's states follow.
+    func setWakeAsked(_ value: Bool) {
+        wakeAsked = value
+        if value, case .asleep = state.phase {
+            state.phase = .opening(wakes: true)
+        } else if !value, case .opening = state.phase, opening == nil, threadAsleep {
+            state.phase = .asleep
+        }
     }
 
     func setConnected(_ value: Bool) {
@@ -125,7 +159,7 @@ final class TerminalController {
             newTerminal: { [weak self] in self?.openNew() },
             retry: { [weak self] in
                 self?.reattachBudget = 1
-                self?.attachSelected()
+                self?.attachSelected(wake: true)
             },
             send: { [weak self] data in self?.send(data) },
             resize: { [weak self] cols, rows in self?.resize(cols: cols, rows: rows) }
@@ -161,11 +195,17 @@ final class TerminalController {
 
     // MARK: Attaching
 
-    private func attachSelected() {
+    /// `wake`: only for the user's own "Open again"; every attach the
+    /// controller makes by itself leaves a sleeping machine asleep.
+    private func attachSelected(wake: Bool = false) {
         guard wanted, let engine, let threadID else { return }
         leave(keepPhase: true)
         guard connected else {
             state.phase = .connecting
+            return
+        }
+        if !wake, threadAsleep {
+            state.phase = wakeAsked ? .opening(wakes: true) : .asleep
             return
         }
         generation += 1
@@ -176,7 +216,7 @@ final class TerminalController {
         opening = Task {
             do {
                 let handle = try await engine.openTerminal(
-                    threadID: threadID, terminalID: target, cols: size.cols, rows: size.rows)
+                    threadID: threadID, terminalID: target, cols: size.cols, rows: size.rows, wake: wake)
                 guard mine == self.generation else {
                     await engine.detachTerminal(channel: handle.channel)
                     return
@@ -186,7 +226,7 @@ final class TerminalController {
             } catch {
                 guard mine == self.generation else { return }
                 self.opening = nil
-                self.openFailed(error, target: target)
+                self.openFailed(error, target: target, woke: wake)
             }
         }
     }
@@ -226,7 +266,7 @@ final class TerminalController {
                     self.state.phase = .connecting
                     self.adoptNewTerminal()
                 } else {
-                    self.openFailed(error, target: nil)
+                    self.openFailed(error, target: nil, woke: true)
                 }
             }
         }
@@ -293,7 +333,7 @@ final class TerminalController {
         }
     }
 
-    private func openFailed(_ error: any Error, target: String?) {
+    private func openFailed(_ error: any Error, target: String?, woke: Bool) {
         if error is CancellationError { return }
         guard let api = error as? APIError else {
             state.phase = .stopped(message: "The terminal did not open.", retry: true)
@@ -301,7 +341,7 @@ final class TerminalController {
         }
         if api.isNetwork || api.code == .clientNotConnected {
             state.phase = .connecting
-            if connected { Task { try? await Task.sleep(for: .seconds(1)); if case .connecting = self.state.phase { self.attachSelected() } } }
+            if connected { Task { try? await Task.sleep(for: .seconds(1)); if case .connecting = self.state.phase { self.attachSelected(wake: woke) } } }
             return
         }
         switch api.code {
@@ -320,6 +360,9 @@ final class TerminalController {
             state.phase = .stopped(
                 message: "Too many terminals are open. Close one by typing exit in it, or switch to one that is open.",
                 retry: false)
+        case .threadNotActive where !woke && thread?.state != .failed && thread?.archived != true:
+            // Refused for being asleep (it paused before its state came).
+            state.phase = wakeAsked ? .opening(wakes: true) : .asleep
         case .threadNotActive:
             state.phase = .stopped(message: "This thread cannot run (it failed or is archived).", retry: false)
         case .unavailable:

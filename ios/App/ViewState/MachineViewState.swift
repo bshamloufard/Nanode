@@ -105,6 +105,9 @@ struct MachineActions {
     var handBack: @MainActor () -> Void
     /// Ask for the page again (after an error).
     var retry: @MainActor () -> Void
+    /// Start the machine (`POST …/wake`): only from a tap on the asleep
+    /// screen. Showing the panel never starts it.
+    var wake: @MainActor () -> Void = {}
 
     static let none = MachineActions(panelVisible: { _ in }, takeControl: {}, handBack: {}, retry: {})
 }

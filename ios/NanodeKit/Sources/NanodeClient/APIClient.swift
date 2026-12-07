@@ -124,6 +124,13 @@ public final class APIClient: Sendable {
         _ = try await call("POST", "/v1/threads/\(id)/pause")
     }
 
+    /// `POST /v1/threads/{id}/wake`: start a paused or shut-down thread's
+    /// machine without a message (a pausing one once its pause ends). 202;
+    /// nothing to do for one that runs or is starting.
+    public func wake(_ id: UUIDString) async throws {
+        _ = try await call("POST", "/v1/threads/\(id)/wake")
+    }
+
     /// `POST /v1/threads/{id}/approvals/{approval_id}`.
     public func decide(_ id: UUIDString, approvalID: UUIDString, decision: ApprovalDecision) async throws {
         _ = try await call(

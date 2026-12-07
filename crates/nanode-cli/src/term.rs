@@ -205,6 +205,7 @@ impl Term {
                 cols,
                 rows,
                 req_id: req_id.clone(),
+                no_wake: false,
             }),
         )
         .await;

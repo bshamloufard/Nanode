@@ -156,7 +156,7 @@ struct TerminalPane: View {
         case .live: Tone.done.color
         // Grey while it connects, as the connection pill is: blue is the agent working.
         case .opening, .connecting: Palette.textSecondary
-        case .stopped: Palette.textFaint
+        case .stopped, .asleep: Palette.textFaint
         case .idle: Palette.textFaint
         }
     }
@@ -167,7 +167,15 @@ struct TerminalPane: View {
     private var phaseOverlay: some View {
         switch state.phase {
         case .opening(let wakes):
-            message(wakes ? "Opening a terminal wakes the thread…" : "Opening the terminal…", progress: true)
+            message(wakes ? "Waking the machine…" : "Opening the terminal…", progress: true)
+        case .asleep:
+            card {
+                VStack(spacing: Spacing.s) {
+                    line("The machine isn't running.", progress: false)
+                    Button("Start the machine", action: actions.wake)
+                        .buttonStyle(.action(.secondary, size: .small))
+                }
+            }
         case .connecting:
             message("Waiting for the connection…", progress: true)
         case .stopped(let text, let retry):
@@ -184,6 +192,10 @@ struct TerminalPane: View {
     }
 
     private func message(_ text: String, progress: Bool) -> some View {
+        card { line(text, progress: progress) }
+    }
+
+    private func line(_ text: String, progress: Bool) -> some View {
         HStack(spacing: Spacing.s) {
             if progress { Spinner() }
             Text(text)
@@ -192,11 +204,15 @@ struct TerminalPane: View {
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, Layout.cardPadding)
-        .padding(.vertical, Spacing.m)
-        // Opaque enough to read over whatever the terminal last drew.
-        .background(Palette.card, in: .rounded(Radius.row))
-        .padding(.horizontal, Layout.edge)
+    }
+
+    private func card(@ViewBuilder _ content: () -> some View) -> some View {
+        content()
+            .padding(.horizontal, Layout.cardPadding)
+            .padding(.vertical, Spacing.m)
+            // Opaque enough to read over whatever the terminal last drew.
+            .background(Palette.card, in: .rounded(Radius.row))
+            .padding(.horizontal, Layout.edge)
     }
 
     // MARK: Key row (full height)

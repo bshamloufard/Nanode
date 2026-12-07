@@ -147,7 +147,11 @@ final class LiveAppModel: AppModel {
         )
     }
 
-    var terminalActions: TerminalActions { terminals.actions }
+    var terminalActions: TerminalActions {
+        var actions = terminals.actions
+        actions.wake = { [weak self] in self?.wakeMachine() }
+        return actions
+    }
     var terminalPipe: TerminalPipe { terminals.pipe }
 
     var settingsActions: SettingsActions {
@@ -198,7 +202,8 @@ final class LiveAppModel: AppModel {
             panelVisible: { [weak self] visible in self?.machine.setVisible(visible) },
             takeControl: { [weak self] in self?.machine.takeControl() },
             handBack: { [weak self] in self?.machine.handBack() },
-            retry: { [weak self] in self?.machine.retry() }
+            retry: { [weak self] in self?.machine.retry() },
+            wake: { [weak self] in self?.wakeMachine() }
         )
     }
 
@@ -359,7 +364,7 @@ final class LiveAppModel: AppModel {
     private func tearDown() {
         machine.attach(api: nil)
         terminals.attach(engine: nil)
-        terminals.update(threadID: nil, terminals: nil, active: false)
+        terminals.update(threadID: nil, terminals: nil, thread: nil)
         waitingPush = nil
         artifacts.close()
         ArtifactOpener.wipeCache()
@@ -415,7 +420,7 @@ final class LiveAppModel: AppModel {
             current.outbox = snapshot.outbox
             current.desktop = snapshot.desktop.map(Self.desktop)
             terminals.update(threadID: snapshot.threadID, terminals: snapshot.terminals,
-                             active: threads.first { $0.id == snapshot.threadID }?.state == .active)
+                             thread: threads.first { $0.id == snapshot.threadID })
             current.hasOlder = snapshot.hasOlder
             current.isLoadingOlder = false
             current.loaded = true
@@ -457,7 +462,7 @@ final class LiveAppModel: AppModel {
         case .live(let threadID, let list, let desktop):
             guard open?.id == threadID else { return }
             terminals.update(threadID: threadID, terminals: list,
-                             active: threads.first { $0.id == threadID }?.state == .active)
+                             thread: threads.first { $0.id == threadID })
             open?.desktop = desktop.map(Self.desktop)
             redrawThread()
 
@@ -589,6 +594,25 @@ final class LiveAppModel: AppModel {
         }
     }
 
+    /// `POST …/wake`, only from the user's tap on the asleep screen or
+    /// terminal: both say the machine is starting at once, and the thread's
+    /// states follow. A refusal is said in a toast.
+    private func wakeMachine() {
+        guard let current = open, let engine = signedIn?.engine else { return }
+        machine.setWakeAsked(true)
+        terminals.setWakeAsked(true)
+        Task {
+            do {
+                try await engine.wake(current.id)
+            } catch {
+                guard self.open?.id == current.id else { return }
+                self.machine.setWakeAsked(false)
+                self.terminals.setWakeAsked(false)
+                self.show(Self.message(error))
+            }
+        }
+    }
+
     /// Only ever called from a tap on the approval's own card or sheet.
     private func decide(_ approvalID: String, approve: Bool) {
         guard let current = open, let approval = UUIDString(approvalID), let engine = signedIn?.engine else { return }
@@ -635,11 +659,11 @@ final class LiveAppModel: AppModel {
         guard let current = open else {
             thread = nil
             machine.update(threadID: nil, thread: nil, desktop: nil, connection: connection, lastToolLine: nil)
-            terminals.update(threadID: nil, terminals: nil, active: false)
+            terminals.update(threadID: nil, terminals: nil, thread: nil)
             return
         }
         terminals.update(threadID: current.id, terminals: nil,
-                         active: threads.first { $0.id == current.id }?.state == .active)
+                         thread: threads.first { $0.id == current.id })
         let pending = current.outbox.compactMap { row -> PendingSend? in
             guard let text = row.text else { return nil }
             var steer = false

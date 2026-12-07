@@ -347,6 +347,11 @@ whether the provider or the service's own limit made the thread wait.
   pending) moves into `pausing` with reason `user_pause`, and the pause
   goes on as an idle one does, capsule first. An open turn is never
   interrupted for it: the client aborts the turn first.
+- **The user may wake a thread without a message** (`POST …/wake`): a
+  `warm` or `cold` thread moves into `waking` with reason `user_wake`; a
+  `pausing` one does once its pause ends. No input is made. Nothing else a
+  client does just by showing the machine wakes it: its terminal attaches
+  with `no_wake` and its live view needs an `active` thread.
 - **Daemon tokens are accepted only while** the thread is `waking`,
   `active` or `pausing` (daemon-protocol.md, Tokens). A revoked session
   token presented again bumps `generation` and re-drives the thread.

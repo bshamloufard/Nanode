@@ -1480,6 +1480,12 @@ public actor SyncEngine {
         try await api.pause(tid)
     }
 
+    /// Start a paused or shut-down thread's machine without a message
+    /// (`POST …/wake`); `thread.patch` follows with `waking`, then `active`.
+    public func wake(_ tid: UUIDString) async throws {
+        try await api.wake(tid)
+    }
+
     /// Approve or deny an approval (`POST …/approvals/{id}`);
     /// `approval.resolved` follows in the log.
     public func decide(threadID tid: UUIDString, approvalID: UUIDString, decision: ApprovalDecision) async throws {

@@ -135,6 +135,7 @@ pub fn router() -> Router<Core> {
         .route("/v1/threads/{id}/messages", post(send_message))
         .route("/v1/threads/{id}/abort", post(abort))
         .route("/v1/threads/{id}/pause", post(pause))
+        .route("/v1/threads/{id}/wake", post(wake))
         .route("/v1/threads/{id}/approvals/{approval_id}", post(decide))
         .route("/v1/me", get(me).delete(crate::account::delete_me))
         .route("/v1/me/settings", axum::routing::patch(patch_settings))
@@ -531,6 +532,11 @@ async fn abort(State(core): State<Core>, User(user): User, P(id): P<Uuid>) -> Ap
 
 async fn pause(State(core): State<Core>, User(user): User, P(id): P<Uuid>) -> ApiResult<StatusCode> {
     ops::pause(&core, user, id).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn wake(State(core): State<Core>, User(user): User, P(id): P<Uuid>) -> ApiResult<StatusCode> {
+    ops::wake(&core, user, id).await?;
     Ok(StatusCode::ACCEPTED)
 }
 

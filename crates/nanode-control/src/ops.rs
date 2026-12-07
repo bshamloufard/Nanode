@@ -119,6 +119,48 @@ pub async fn pause(core: &Core, user_id: Uuid, thread_id: Uuid) -> ApiResult<()>
     Ok(())
 }
 
+/// Start the thread's paused machine now, as a message would but without
+/// one: the user asked to see it. Answers at once; the thread's states
+/// follow on its events. A pausing thread is woken once the pause ends.
+/// Nothing to do for a thread whose machine runs or is starting; a
+/// `failed` thread is tried again by its next message, not by this.
+pub async fn wake(core: &Core, user_id: Uuid, thread_id: Uuid) -> ApiResult<()> {
+    let thread = writable_thread(core, user_id, thread_id).await?;
+    match thread.state() {
+        ThreadState::Cold | ThreadState::Warm => core.wake_soon(thread_id, ThreadStateReason::UserWake),
+        // Woken once the pause it is in has ended.
+        ThreadState::Pausing => {
+            let core = core.clone();
+            tokio::spawn(async move { wake_after_pause(&core, thread_id).await });
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// How long a wake asked during a pause waits for it to end.
+const WAKE_AFTER_PAUSE_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
+
+async fn wake_after_pause(core: &Core, thread_id: Uuid) {
+    let deadline = tokio::time::Instant::now() + WAKE_AFTER_PAUSE_WAIT;
+    while tokio::time::Instant::now() < deadline {
+        tokio::select! {
+            () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+            () = core.shutdown.cancelled() => return,
+        }
+        match core.store.thread(thread_id).await {
+            Ok(Some(t)) if t.state() == ThreadState::Pausing => {}
+            Ok(Some(t)) if matches!(t.state(), ThreadState::Cold | ThreadState::Warm) => {
+                return core.wake_soon(thread_id, ThreadStateReason::UserWake);
+            }
+            Ok(_) => return,
+            Err(e) => {
+                tracing::warn!(%thread_id, error = %e, "a wake after a pause could not read the thread")
+            }
+        }
+    }
+}
+
 /// Whether the user's pause moves `thread`: `false` when no machine of it
 /// runs to pause (`pausing` already, asleep, or `failed`, whose machine is
 /// destroyed or kept paused).

@@ -158,6 +158,10 @@ pub struct TermOpen {
     pub rows: u16,
     /// Echoed in `term.attached` or `error`.
     pub req_id: String,
+    /// Leave a sleeping thread asleep: refused with `thread_not_active`
+    /// unless it is active or already waking. Absent: it wakes the thread.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_wake: bool,
 }
 
 /// `term.resize`.

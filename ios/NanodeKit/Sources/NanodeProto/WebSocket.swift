@@ -213,13 +213,19 @@ public struct TermOpen: Codable, Hashable, Sendable {
     public var rows: Int
     /// Echoed in `term.attached` or `error`.
     public var reqID: String
+    /// Leave a sleeping thread asleep: refused with `thread_not_active`
+    /// unless it is active or already waking. Sent only when true.
+    public var noWake: Bool
 
-    public init(threadID: UUIDString, terminalID: String? = nil, cols: Int, rows: Int, reqID: String) {
+    public init(
+        threadID: UUIDString, terminalID: String? = nil, cols: Int, rows: Int, reqID: String, noWake: Bool = false
+    ) {
         self.threadID = threadID
         self.terminalID = terminalID
         self.cols = cols
         self.rows = rows
         self.reqID = reqID
+        self.noWake = noWake
     }
 
     enum CodingKeys: String, CodingKey {
@@ -227,6 +233,27 @@ public struct TermOpen: Codable, Hashable, Sendable {
         case terminalID = "terminal_id"
         case cols, rows
         case reqID = "req_id"
+        case noWake = "no_wake"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        threadID = try c.decode(UUIDString.self, forKey: .threadID)
+        terminalID = try c.decodeIfPresent(String.self, forKey: .terminalID)
+        cols = try c.decode(Int.self, forKey: .cols)
+        rows = try c.decode(Int.self, forKey: .rows)
+        reqID = try c.decode(String.self, forKey: .reqID)
+        noWake = try c.decodeIfPresent(Bool.self, forKey: .noWake) ?? false
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(threadID, forKey: .threadID)
+        try c.encodeIfPresent(terminalID, forKey: .terminalID)
+        try c.encode(cols, forKey: .cols)
+        try c.encode(rows, forKey: .rows)
+        try c.encode(reqID, forKey: .reqID)
+        if noWake { try c.encode(true, forKey: .noWake) }
     }
 }
 

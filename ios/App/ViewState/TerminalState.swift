@@ -39,8 +39,12 @@ nonisolated struct TerminalTabState: Identifiable, Sendable, Equatable {
 nonisolated enum TerminalPhase: Sendable, Equatable {
     /// Not on screen: nothing attached.
     case idle
-    /// Attaching. `wakes`: the thread is asleep and opening wakes it.
+    /// Attaching. `wakes`: the machine is starting, and the attach waits
+    /// for it.
     case opening(wakes: Bool)
+    /// The machine is not running. Nothing attaches, and nothing starts it,
+    /// until the user does (``TerminalActions/wake``) or a message does.
+    case asleep
     /// Waiting for the connection to come back.
     case connecting
     /// Attached: output arrives, typing goes in.
@@ -62,6 +66,8 @@ struct TerminalActions {
     var send: @MainActor (Data) -> Void
     /// The emulator's grid changed size.
     var resize: @MainActor (_ cols: Int, _ rows: Int) -> Void
+    /// Start the machine (`POST …/wake`): the user's tap, never by itself.
+    var wake: @MainActor () -> Void = {}
 
     static let none = TerminalActions(
         visible: { _ in }, select: { _ in }, newTerminal: {}, retry: {}, send: { _ in }, resize: { _, _ in })

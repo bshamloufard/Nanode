@@ -61,7 +61,8 @@ extension DemoAppModel {
             },
             retry: { [weak self] in self?.replayTerminal() },
             send: { [weak self] data in self?.echo(data) },
-            resize: { _, _ in }
+            resize: { _, _ in },
+            wake: { [weak self] in self?.demoWake() }
         )
     }
 

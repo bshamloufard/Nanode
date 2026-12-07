@@ -55,6 +55,9 @@ final class MachineController {
     private var controlChain: Task<Void, Never>?
     /// The thread whose hand-back is being retried.
     private var handingBack: UUIDString?
+    /// The user tapped to start the machine and its `waking` has not come
+    /// yet: the screen says it is waking rather than asleep meanwhile.
+    private var wakeAsked = false
 
     /// "This device took control of thread X": the thread id only, kept
     /// until the hand-back is confirmed, so a kill or a lost request is
@@ -82,6 +85,7 @@ final class MachineController {
             _ = leave()
             self.threadID = threadID
             visible = false
+            wakeAsked = false
             state.lastToolLine = nil
         }
         let wasActive = self.thread?.state == .active
@@ -104,6 +108,7 @@ final class MachineController {
         }
         state = next
         if thread?.state == .active, !wasActive { parked = false }
+        if let state = thread?.state, ![.pausing, .warm, .archiving, .cold].contains(state) { wakeAsked = false }
         evaluate()
     }
 
@@ -165,6 +170,13 @@ final class MachineController {
         state.takenHere = false
         state.controlPending = state.control == .user
         handBackUntilConfirmed(threadID)
+    }
+
+    /// The user's tap on the asleep screen (or the terminal's): the
+    /// screen says it is waking at once; the thread's states follow.
+    func setWakeAsked(_ value: Bool) {
+        wakeAsked = value
+        evaluate()
     }
 
     func retry() {
@@ -283,7 +295,7 @@ final class MachineController {
         if thread.state == .failed { return dropPage(.failed) }
         if thread.waitingForSlot { return dropPage(.waitingForMachine) }
         if thread.state == .waking || thread.state == .pendingCreate { return dropPage(.waking) }
-        if thread.state != .active { return dropPage(.asleep) }
+        if thread.state != .active { return dropPage(wakeAsked ? .waking : .asleep) }
         // Active.
         if case .showing = state.phase { return }
         if parked || requestTask != nil { return }

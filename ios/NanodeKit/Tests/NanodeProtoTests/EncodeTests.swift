@@ -40,6 +40,10 @@ struct EncodeTests {
             as: "\(dir)/term.open__attach_agent.json")
         try expectEncodes(
             ClientMessage.termOpen(TermOpen(threadID: threadID, cols: 80, rows: 24, reqID: "r2")), as: "\(dir)/term.open__new.json")
+        try expectEncodes(
+            ClientMessage.termOpen(
+                TermOpen(threadID: threadID, terminalID: agentTerminalID, cols: 80, rows: 24, reqID: "r3", noWake: true)),
+            as: "\(dir)/term.open__no_wake.json")
         try expectEncodes(ClientMessage.termResize(TermResize(channel: 1, cols: 100, rows: 40)), as: "\(dir)/term.resize.json")
         try expectEncodes(ClientMessage.unsubscribe(ThreadRef(threadID: thread2)), as: "\(dir)/unsubscribe.json")
         try expectEncodes(

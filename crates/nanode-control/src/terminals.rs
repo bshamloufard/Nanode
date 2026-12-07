@@ -667,7 +667,7 @@ async fn open_inner(core: &Core, sink: &ClientSink, user_id: Uuid, op: client::T
     let mut touched = false;
     loop {
         let Some(cmd) = (tokio::select! {
-            r = wait_for_daemon(core, user_id, thread_id, deadline) => r?,
+            r = wait_for_daemon(core, user_id, thread_id, !op.no_wake, deadline) => r?,
             () = sink.closed() => return Ok(()),
         }) else {
             return Err(ApiError::new(
@@ -731,13 +731,15 @@ async fn open_inner(core: &Core, sink: &ClientSink, user_id: Uuid, op: client::T
 }
 
 /// Wait until the thread is `active` with its daemon connected at its
-/// generation, waking it while it sleeps. `None` at the deadline. Looks at
+/// generation, waking it while it sleeps if `wake`; without, a thread that
+/// is not active or waking is refused. `None` at the deadline. Looks at
 /// the thread when a daemon connects or a thread changes (the relay's
 /// notice), and every [`REWAKE_EVERY`] in case a notice was missed.
 async fn wait_for_daemon(
     core: &Core,
     user_id: Uuid,
     thread_id: Uuid,
+    wake: bool,
     deadline: tokio::time::Instant,
 ) -> ApiResult<Option<mpsc::UnboundedSender<DaemonCmd>>> {
     let changed = core.terminals.changed.clone();
@@ -762,6 +764,13 @@ async fn wait_for_daemon(
                 {
                     return Ok(Some(cmd));
                 }
+            }
+            ThreadState::Waking => {}
+            _ if !wake => {
+                return Err(ApiError::new(
+                    ErrorCode::ThreadNotActive,
+                    "The thread's machine is not running.",
+                ));
             }
             ThreadState::Cold | ThreadState::Warm if woken.is_none_or(|t| t.elapsed() >= REWAKE_EVERY) => {
                 core.wake_soon(thread_id, ThreadStateReason::from("terminal"));

@@ -836,6 +836,65 @@ async fn the_user_pauses_an_idle_thread_the_way_idleness_does() {
     assert_eq!(app.states(thread).await.last().map(String::as_str), Some("warm"));
 }
 
+/// Opening the machine's screen wakes nothing; the user's tap does
+/// (`POST …/wake`): the paused machine is resumed without a message.
+#[tokio::test]
+async fn the_user_wakes_a_paused_thread_without_a_message() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+    let path = format!("/v1/threads/{thread}/wake");
+
+    // Running: nothing to do.
+    let (status, body) = app.post(&token, &path, json!({})).await;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(app.state(thread).await, "active");
+
+    // Warm: resumed, with the user's reason, and no input is made.
+    pause(&app, &mut d, thread, true, mark).await;
+    app.intervals(&token, 3600, 3600).await;
+    let (status, body) = app.post(&token, &path, json!({})).await;
+    assert_eq!(status, 202, "{body}");
+    eventually("the machine is resumed", || async {
+        app.provider.with(|s| s.resumed.clone()) == ["m-1"]
+    })
+    .await;
+    assert_eq!(reason_of(&app, thread, "waking").await, "user_wake");
+    assert_eq!(row(&app, thread).await.last_input_seq, mark);
+
+    // Someone else's thread is not found.
+    let (_, other) = app.user();
+    let (status, _) = app.post(&other, &path, json!({})).await;
+    assert_eq!(status, 404);
+}
+
+/// A wake asked while the machine pauses: the pause ends, then the machine
+/// is resumed.
+#[tokio::test]
+async fn a_wake_during_a_pause_resumes_once_it_has_paused() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = app.user();
+    app.intervals(&token, 0, 3600).await;
+    let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
+    app.core.tick().await.unwrap();
+    app.wait_state(thread, "pausing").await;
+    let (status, body) = app
+        .post(&token, &format!("/v1/threads/{thread}/wake"), json!({}))
+        .await;
+    assert_eq!(status, 202, "{body}");
+    app.intervals(&token, 3600, 3600).await;
+    d.write_capsule(thread, true, mark).await;
+    assert_eq!(d.closed().await, GOING_AWAY);
+    eventually("the machine is resumed", || async {
+        app.provider.with(|s| s.resumed.clone()) == ["m-1"]
+    })
+    .await;
+    assert_eq!(reason_of(&app, thread, "waking").await, "user_wake");
+}
+
 #[tokio::test]
 async fn a_pause_is_refused_while_a_turn_runs_or_the_machine_starts() {
     let db = need_db!();

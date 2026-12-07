@@ -68,12 +68,14 @@ public struct ThreadStateReason: OpenEnum {
     public static let capsuleIncomplete: Self = "capsule_incomplete"
     /// The user paused it (`POST …/pause`).
     public static let userPause: Self = "user_pause"
+    /// The user started it to watch it (`POST …/wake`).
+    public static let userWake: Self = "user_wake"
     public static let deleted: Self = "deleted"
     public static let error: Self = "error"
 
     public static let known: [Self] = [
         .userMessage, .pendingInput, .idle, .aged, .trigger, .capacity, .capsuleStale, .capsuleIncomplete,
-        .userPause, .deleted, .error,
+        .userPause, .userWake, .deleted, .error,
     ]
 }
 

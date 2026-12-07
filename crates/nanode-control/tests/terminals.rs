@@ -66,6 +66,20 @@ async fn term_open_sized(
         cols,
         rows,
         req_id: req_id.to_owned(),
+        no_wake: false,
+    }))
+    .await;
+}
+
+/// `term.open` that leaves a sleeping thread asleep.
+async fn term_open_no_wake(c: &mut ClientConn, thread: Uuid, req_id: &str) {
+    c.send(&ClientOp::TermOpen(TermOpen {
+        thread_id: thread,
+        terminal_id: Some("agent".to_owned()),
+        cols: 80,
+        rows: 24,
+        req_id: req_id.to_owned(),
+        no_wake: true,
     }))
     .await;
 }
@@ -437,6 +451,42 @@ async fn open_on_a_cold_thread_wakes_it_and_counts_as_use() {
             .await
             .unwrap();
     assert!(recent);
+}
+
+/// An app attaches by itself only without waking: a sleeping thread is
+/// refused at once and stays asleep. One that is already waking is waited
+/// for.
+#[tokio::test]
+async fn an_open_without_waking_leaves_a_sleeping_thread_asleep() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let before = app.state(thread).await;
+    let mut c = ClientConn::open(&app, &token).await;
+    let started = std::time::Instant::now();
+    term_open_no_wake(&mut c, thread, "r-1").await;
+    let e = error(&mut c).await;
+    assert_eq!(e.code.as_str(), "thread_not_active");
+    assert_eq!(e.reference.as_deref(), Some("r-1"));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(app.state(thread).await, before, "not woken");
+    assert_eq!(app.provider.total_creates(), 0);
+
+    // Woken by something else, it is waited for.
+    term_open(&mut c, thread, Some("agent"), "r-2").await;
+    let boot = app.provider.boot(1).await;
+    term_open_no_wake(&mut c, thread, "r-3").await;
+    let mut d = DaemonConn::connect(&app, Some(&boot.boot_token)).await.unwrap();
+    d.hello(hello(Uuid::new_v4(), 0, 1, None)).await;
+    d.send(&DaemonToControl::Status(status(None, 0))).await;
+    for number in 1..=2 {
+        let (id, _) = open_req(&mut d).await;
+        answer_open(&mut d, id, "agent", number).await;
+    }
+    let mut channels = vec![attached(&mut c).await.req_id, attached(&mut c).await.req_id];
+    channels.sort();
+    assert_eq!(channels, ["r-2", "r-3"]);
 }
 
 #[tokio::test]

@@ -419,20 +419,29 @@ private struct TakeControlWarning: View {
 
 // MARK: - The screen area's states
 
-/// What the screen area shows for each phase but the live page.
+/// What the screen area shows for each phase but the live page. Asleep, a
+/// tap on the frame (or its button) starts the machine: looking at the
+/// panel never does.
 struct MachineScreenMessage: View {
     let phase: LiveViewPhase
     let retry: () -> Void
     var allowsRetry = true
+    var wake: () -> Void = {}
 
     var body: some View {
         EmptyState(mark: mark, title: title, detail: detail) {
             if canRetry {
                 Button("Try again", action: retry)
                     .buttonStyle(.action(.secondary, size: .small))
+            } else if phase == .asleep {
+                Button("Start the machine", action: wake)
+                    .buttonStyle(.action(.secondary, size: .small))
             }
         }
         .background(Palette.card)
+        // Asleep, a tap anywhere on the frame starts it too.
+        .contentShape(.rect)
+        .onTapGesture { if phase == .asleep { wake() } }
     }
 
     private var mark: EmptyMark {
@@ -469,7 +478,7 @@ struct MachineScreenMessage: View {
     private var detail: String? {
         switch phase {
         case .waitingForMachine: "It starts by itself when one is free."
-        case .asleep: "Send a message to wake it, then come back to watch."
+        case .asleep: "Tap to start it. A message starts it too."
         case .unavailable: "The machine has no screen to show at the moment."
         case .failed: "Its next message tries again on a new machine."
         default: nil

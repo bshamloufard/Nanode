@@ -9,7 +9,9 @@ import Observation
 /// machine-control | artifact-video | artifact-image | artifact-text |
 /// artifact-diff | artifact-pdf | artifact-file | settings | github | secrets |
 /// delete-account | files | diff | terminal | idle | working | paused |
-/// shutdown | <thread id>`. The machine's states: `idle` (running after a
+/// shutdown | machine-asleep | <thread id>`. `machine-asleep` opens a
+/// paused machine's panel, whose screen and terminal start it on a tap.
+/// The machine's states: `idle` (running after a
 /// turn, counting down to its pause), `working`, `paused`, `shutdown`.
 /// `-demoSheet machine` opens the machine sheet over the scene.
 @Observable
@@ -73,6 +75,10 @@ final class DemoAppModel: AppModel {
         case "machine-control":
             select("node22")
             demoStartsInControl = true
+        case "machine-asleep":
+            select("ratelimit")
+            demoMachineAsleep = true
+            terminal.phase = .asleep
         case let name where name.hasPrefix("artifact-"):
             select("ratelimit")
             let ids = ["artifact-video": "art-video", "artifact-image": "art-shot", "artifact-text": "art-file",
@@ -85,6 +91,8 @@ final class DemoAppModel: AppModel {
 
     @ObservationIgnored private var demoServer: ServerConfig = .empty
     @ObservationIgnored private var demoStartsInControl = false
+    /// `-demoScene machine-asleep`: the machine waits for the user's tap.
+    @ObservationIgnored private var demoMachineAsleep = false
 
     // MARK: The machine panel (a drawn sample screen; no network)
 
@@ -94,7 +102,7 @@ final class DemoAppModel: AppModel {
                 guard let self else { return }
                 if visible {
                     self.machineView = MachineViewState(
-                        phase: .sample, control: self.demoStartsInControl ? .user : .agent, controlPending: false,
+                        phase: self.demoMachineAsleep ? .asleep : .sample, control: self.demoStartsInControl ? .user : .agent, controlPending: false,
                         offline: false, lastToolLine: self.thread?.machine.detail,
                         takenHere: self.demoStartsInControl)
                     self.demoStartsInControl = false
@@ -104,8 +112,23 @@ final class DemoAppModel: AppModel {
             },
             takeControl: { [weak self] in self?.changeControl(to: .user) },
             handBack: { [weak self] in self?.changeControl(to: .agent) },
-            retry: {}
+            retry: {},
+            wake: { [weak self] in self?.demoWake() }
         )
+    }
+
+    /// The asleep machine's tap: waking for a moment, then the sample screen.
+    func demoWake() {
+        guard demoMachineAsleep else { return }
+        demoMachineAsleep = false
+        machineView.phase = .waking
+        terminal.phase = .opening(wakes: true)
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            if machineView.phase == .waking { machineView.phase = .sample }
+            terminal.phase = .live
+            replayTerminal()
+        }
     }
 
     private func changeControl(to holder: ControlState) {

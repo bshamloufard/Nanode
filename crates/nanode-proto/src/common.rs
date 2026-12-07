@@ -98,6 +98,8 @@ string_enum! {
         CapsuleStale => "capsule_stale",
         /// The user paused it (`POST …/pause`).
         UserPause => "user_pause",
+        /// The user started it to watch it (`POST …/wake`).
+        UserWake => "user_wake",
         /// Deleted by the user.
         Deleted => "deleted",
         /// A failure.

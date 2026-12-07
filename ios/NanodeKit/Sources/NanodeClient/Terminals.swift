@@ -182,8 +182,9 @@ extension SyncEngine {
     /// Attach a terminal of `threadID`: with `terminalID` to that one
     /// (`agent` is the agent's), without it to a new user terminal. Sends
     /// `term.open` once and waits for `term.attached`, up to
-    /// ``EngineOptions/terminalOpenTimeout`` (opening wakes a sleeping
-    /// thread).
+    /// ``EngineOptions/terminalOpenTimeout``. Opening wakes a sleeping
+    /// thread; with `wake` false a thread that is not active or waking is
+    /// refused at once with `thread_not_active` and left asleep.
     ///
     /// Throws ``APIError`` with the contract's code (`terminal_not_found`,
     /// `terminal_limit`, `invalid_request`, `thread_not_active`,
@@ -192,9 +193,9 @@ extension SyncEngine {
     /// `client.network` when it closes first. Never sent again by the engine:
     /// a `term.open` without `terminalID` makes a terminal each time, so after
     /// a lost answer attach to the one `terminal.opened` announced.
-    public func openTerminal(threadID: UUIDString, terminalID: String?, cols: Int, rows: Int) async throws
-        -> TerminalHandle
-    {
+    public func openTerminal(
+        threadID: UUIDString, terminalID: String?, cols: Int, rows: Int, wake: Bool = true
+    ) async throws -> TerminalHandle {
         try Self.checkSize(cols: cols, rows: rows)
         try Task.checkCancellation()
         guard readySeen, conn != nil else {
@@ -202,7 +203,8 @@ extension SyncEngine {
         }
         let reqID = newLowercasedUUID()
         let connection = connID
-        let open = TermOpen(threadID: threadID, terminalID: terminalID, cols: cols, rows: rows, reqID: reqID)
+        let open = TermOpen(
+            threadID: threadID, terminalID: terminalID, cols: cols, rows: rows, reqID: reqID, noWake: !wake)
         let timeout = options.terminalOpenTimeout
         let clock = clock
         let (attached, token, buffer) = try await withTaskCancellationHandler {

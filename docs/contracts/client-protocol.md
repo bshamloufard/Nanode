@@ -95,6 +95,7 @@ running copy of the service and start again when it restarts.
 | `POST /v1/threads/{id}/messages` | `client_msg_id`, `text`, `mode?` (`queue` or `steer`, default `queue`) | `{seq}`, 202 | Same `client_msg_id` from the same user: 202 with the original `seq`; nothing is appended |
 | `POST /v1/threads/{id}/abort` | | 202. Aborts the open turn, if any; the turn ends with `status: aborted`, `aborted_by: user`. | Aborting with no open turn does nothing and still answers 202 |
 | `POST /v1/threads/{id}/pause` | | 202. Pauses an `active` thread's machine now, as being idle would (see Pausing now below) | 202 while `pausing`, `warm`, `archiving`, `cold` or `failed`: nothing to do |
+| `POST /v1/threads/{id}/wake` | | 202. Starts a `warm` or `cold` thread's machine as a message would, without one (see Waking without a message below) | 202 while it runs or starts: nothing to do |
 | `POST /v1/threads/{id}/approvals/{approval_id}` | `decision` (`approved`, `denied`) | 204 | The same decision again: 204. A different decision, or any decision on an approval resolved otherwise: 409 `approval_already_resolved`. |
 | `GET /v1/threads/{id}/artifacts/{artifact_id}/url` | | `{url, expires_at}`; the URL is signed and good for five minutes. It answers with the artifact's media type and as an attachment (see Artifacts below) | Each call signs a new URL |
 | `GET /v1/threads/{id}/usage` | | `Usage` | Safe |
@@ -128,6 +129,13 @@ nothing is done: abort the turn first (`POST …/abort`), then pause. A
 thread whose machine is still starting (`waking`, or `active` before its
 restore is done) is 409 `thread_not_active`; one with no machine running
 answers 202 and nothing changes.
+
+**Waking without a message.** `POST …/wake` moves a `warm` or `cold`
+thread into `waking` (`thread.state` reason `user_wake`) and answers at
+once; no input is made, so no turn starts. A `pausing` thread is woken once
+its pause has ended. For an app that shows the machine: looking at it
+never starts it, the user's tap does. A `failed` thread is retried by its
+next message, not by this.
 
 **Live view.** `POST …/desktop/live-view` starts the desktop if it is not
 running, then returns a URL signed by the sandbox provider, scoped to the
@@ -481,7 +489,7 @@ gets `error` with `thread_not_found`.
 | `send` | `thread_id`, `client_msg_id`, `text`, `mode?` (`queue`, `steer`; default `queue`) | `ack` with the message's `seq`, or `error` | Same as `POST …/messages`: the original `seq` |
 | `abort` | `thread_id` | none; the turn ends with `status: aborted` | Same as `POST …/abort` |
 | `approve` | `thread_id`, `approval_id`, `decision` | none; `approval.resolved` follows, or `error` | Same as `POST …/approvals/{approval_id}` |
-| `term.open` | `thread_id`, `terminal_id?`, `cols`, `rows`, `req_id` | `term.attached`, or `error` | With `terminal_id`: attaches again on a new channel. Without: creates another terminal each time. |
+| `term.open` | `thread_id`, `terminal_id?`, `cols`, `rows`, `req_id`, `no_wake?` | `term.attached`, or `error` | With `terminal_id`: attaches again on a new channel. Without: creates another terminal each time. |
 | `term.resize` | `channel`, `cols`, `rows` | none | Sets the size |
 | `term.detach` | `channel` | none | No effect on a channel already detached |
 | `auth` | `token` | `auth.ok`, or close 4401; close 4403 when the user may not use the service or the account is being deleted | Sent whenever the client refreshes its session |
@@ -502,7 +510,10 @@ sent while a thread wakes are delivered in the order they were accepted.
 
 `term.open` without `terminal_id` creates a new user terminal. With one, it
 attaches to that terminal; `agent` is the terminal the agent's shell commands
-run in. Opening a terminal wakes the thread like a message does. Each attach
+run in. Opening a terminal wakes the thread like a message does, unless it
+says `no_wake: true`: then a thread that is not `active` or `waking` is
+refused at once with `thread_not_active` and stays asleep, which is how an
+app attaches by itself without starting a machine nobody asked for. Each attach
 gets a new channel number; channel numbers start at 1 and are never reused on
 a socket. `term.attached` is sent before any output frame for its channel.
 
