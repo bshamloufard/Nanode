@@ -507,7 +507,9 @@ async fn the_desktop_starts_once_on_loopback_as_the_agent_and_stops_clean() {
     let pids: Vec<i32> = first.iter().map(|m| m.0).collect();
     let ports = listening(&pids);
     assert!(ports.iter().any(|(_, p)| *p == started.web_port), "{ports:?}");
-    assert!(ports.iter().all(|(addr, _)| addr == "0100007F"), "{ports:?}");
+    // 127.0.0.1, or ::1 as /proc/net/tcp6 writes it.
+    let loopback = |addr: &str| addr == "0100007F" || addr == "00000000000000000000000001000000";
+    assert!(ports.iter().all(|(addr, _)| loopback(addr)), "{ports:?}");
     let vnc_port = ports
         .iter()
         .map(|(_, p)| *p)
