@@ -178,6 +178,11 @@ const GIT_USERNAME: &str = "x-nanode";
 /// The title Nanode's extension gives its approval dialogs.
 const APPROVAL_TITLE: &str = "nanode-approval";
 
+/// How long `desktop.start` waits for the browser a bare screen gets
+/// before it answers; well inside the control plane's request timeout,
+/// with the desktop's own start before it.
+const SHOW_WAIT: Duration = Duration::from_secs(15);
+
 /// Why no terminal is made when the agent's processes may not run.
 const UNSAFE_TO_RUN: &str = "the agent's processes cannot run safely on this machine; see the notice";
 
@@ -972,6 +977,14 @@ impl Core {
                         Err(why) => Response::failure(id, ErrorInfo::new(codes::INVALID_REQUEST, why)),
                         Ok(size) => match desktop.start(size).await {
                             Ok(started) => {
+                                // A bare screen gets the browser before the
+                                // answer, so that a window opened once the
+                                // viewer is told (by the agent, say) is not
+                                // covered by it a moment later. A slow start
+                                // goes on after the answer.
+                                let tools = tools.clone();
+                                let mut show = tokio::spawn(async move { tools.show_screen().await });
+                                let _ = tokio::time::timeout(SHOW_WAIT, &mut show).await;
                                 let result = DesktopStartResult {
                                     display: started.screen.display,
                                     web_port: started.web_port,

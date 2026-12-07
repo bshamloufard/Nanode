@@ -470,6 +470,20 @@ As built in phase 5 ([phase-5 report](reports/phase-5.md); decision
   pause ends all of it before the capsule is written, and nothing starts
   it again until the machine runs again. A daemon that starts ends what
   an earlier one left.
+- **Never a bare screen to a viewer.** A desktop with no window on it is
+  the bare X root: black but for the pointer, which looks broken and
+  leaves a user in control nothing to drive. So when a live view's
+  `desktop.start` finds no window (openbox's `_NET_CLIENT_LIST` is
+  empty), the browser opens before the answer (at most 15 s), on the
+  page it showed when the daemon last put it away (a pause, a desktop
+  stop, a daemon exit; kept in root's `run/browser.page`), else on a
+  blank page. A page the agent closed with `browser_close` is not shown
+  again, nor an address `browser_open` would refuse. A screen with any
+  window on it is left alone. The agent's own tools start no browser
+  this way. The `nanode` skill tells the agent to finish with what it
+  built open on the screen, served and opened with `browser_open`; a
+  page served from the machine shows the browser's error after a pause,
+  because the pause ended its server too.
 - **Tools.** `browser_*` drives one visible Chromium over the DevTools
   protocol by element reference; `screen_*` is the pixel fallback;
   `record_screen` records H.264 MP4 with the daemon's own ffmpeg (capped

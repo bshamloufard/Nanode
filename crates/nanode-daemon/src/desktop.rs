@@ -491,8 +491,36 @@ impl Desktop {
         }
     }
 
+    /// Whether the running desktop shows no window at all: the window
+    /// manager lists none (`_NET_CLIENT_LIST` on the root window). Such a
+    /// screen is the bare X root, black but for the pointer. `false` when
+    /// no desktop runs or the list cannot be read.
+    pub async fn is_bare(&self) -> bool {
+        let Some(screen) = self.screen() else {
+            return false;
+        };
+        let program = match &self.inner.setup {
+            Ok(setup) => setup.xprop.clone(),
+            Err(_) => PathBuf::from("xprop"),
+        };
+        // From `/`, as the desktop's own parts run: the workspace may be
+        // gone, and a check that cannot start says nothing.
+        let mut cmd = self.inner.runner.command(&program, Path::new("/"));
+        cmd.env("DISPLAY", &screen.display)
+            .env("PATH", setup::CHILD_PATH)
+            .args(["-root", "_NET_CLIENT_LIST"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        match tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() => lists_no_window(&String::from_utf8_lossy(&out.stdout)),
+            _ => false,
+        }
+    }
+
     /// The running desktop's screen, if any.
-    fn screen(&self) -> Option<Screen> {
+    pub fn screen(&self) -> Option<Screen> {
         current_screen(&self.state())
     }
 
@@ -569,6 +597,13 @@ fn current_screen(state: &State) -> Option<Screen> {
         .as_ref()
         .map(Session::screen)
         .or_else(|| state.attached.clone())
+}
+
+/// Whether `xprop -root _NET_CLIENT_LIST`'s output names no window. A
+/// window manager that manages none sets the property empty (no `0x`
+/// window id) or not at all.
+fn lists_no_window(xprop: &str) -> bool {
+    !xprop.contains("0x")
 }
 
 /// Writes the agent's environment file at `path`: `DISPLAY` for

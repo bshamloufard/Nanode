@@ -64,6 +64,10 @@ const MAX_SHOTS: usize = 2;
 /// How long a screenshot waits for its turn before it is refused.
 const SHOT_WAIT: Duration = Duration::from_secs(20);
 
+/// How long [`Tools::show_screen`] waits for the browser's window to be
+/// mapped once the browser answers.
+const WINDOW_WAIT: Duration = Duration::from_secs(5);
+
 /// Whether `method` is one of the screen tools'.
 pub fn serves(method: &str) -> bool {
     method.starts_with("browser.") || method.starts_with("screen.") || method.starts_with("record.")
@@ -360,13 +364,38 @@ impl Tools {
         self.inner.recorder.run_ended().await;
     }
 
-    /// The harness stopped or the daemon is exiting: the browser and any
-    /// recording end.
+    /// The harness stopped, the desktop is stopping or the daemon is
+    /// exiting: the browser (its page remembered) and any recording end.
     pub async fn stop(&self) {
         let inner = &self.inner;
-        tokio::join!(inner.recorder.run_ended(), async {
-            let _ = inner.browser.close().await;
-        });
+        tokio::join!(inner.recorder.run_ended(), inner.browser.put_away());
+    }
+
+    /// Someone opened the screen (a live view). A desktop with no window
+    /// on it is the bare X root, black but for the pointer, which reads as
+    /// a broken screen and leaves the user nothing to drive; so when the
+    /// screen is bare the browser opens, on the page it showed before a
+    /// pause ended it, or on a blank page. A screen with any window on it
+    /// (the agent's own, say) is left as it is.
+    pub async fn show_screen(&self) {
+        let inner = &self.inner;
+        let Some(screen) = inner.desktop.screen() else {
+            return;
+        };
+        if inner.browser.is_open().await || !inner.desktop.is_bare().await {
+            return;
+        }
+        if let Err(e) = inner.browser.show(&screen).await {
+            tracing::warn!(error = %e, "the browser could not be opened for the screen's viewer");
+            return;
+        }
+        // The browser answers before its window is mapped; a window opened
+        // in between (by the agent, say) would lose the focus to it. So
+        // this returns once the window is on the screen.
+        let deadline = tokio::time::Instant::now() + WINDOW_WAIT;
+        while inner.desktop.is_bare().await && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// For tests: the browser's process group and the recorder's process.

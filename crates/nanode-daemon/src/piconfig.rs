@@ -123,6 +123,11 @@ description: How to work inside a Nanode sandbox - which tools to prefer, where 
      `screen_key` in that screenshot's coordinates), only for what has no
      element to act on: a canvas, a native window, unlabeled UI.
   The screen starts when one of these tools first needs it.
+- The user can open the screen from their phone at any time. When you make
+  something a person looks at or plays (a web page, a game, an app with a
+  UI), finish with it open on the screen: serve it (a web server started in
+  the background, such as `python3 -m http.server 8000 &`) and open it with
+  `browser_open`. Checking it with `curl` alone leaves nothing to see.
 - To show the user that something works, record it: `record_screen` with
   action `start`, do it, then action `stop` with a title. The video reaches
   the user's phone. A recording is capped at 5 minutes (and in size): at
