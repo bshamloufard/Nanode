@@ -42,13 +42,15 @@ struct TimelineList: View, Equatable {
                 ForEach(entries) { entry in
                     TimelineRow(entry: entry, handlers: handlers)
                         .equatable()
+                        // A row spans the scroll view and keeps its margin
+                        // inside: the scroll position holds on to a row (so
+                        // older entries load in without a jump) by scrolling
+                        // to its frame, which lines up its leading edge too.
+                        .padding(.horizontal, Layout.edge)
                         .transition(.rise)
                 }
             }
             .scrollTargetLayout()
-            // The column's margins are its own, not the scroll view's: a
-            // vertical scroll view has no sideways offset to get wrong.
-            .padding(.horizontal, Layout.edge)
             .padding(.top, Spacing.s)
             .padding(.bottom, Spacing.xxl)
             .animation(Motion.rise(reduced: reduceMotion), value: entries.count)
