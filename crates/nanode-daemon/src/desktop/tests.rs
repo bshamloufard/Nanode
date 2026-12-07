@@ -204,6 +204,23 @@ fn sizes_are_checked() {
     assert!(check_size(Some(1024), Some(100_000)).is_err());
 }
 
+/// What `xprop -root _NET_CLIENT_LIST` printed under openbox 3.6 on the
+/// sandbox image's Xvfb: with no window, with Chromium open, and with no
+/// window manager at all.
+#[test]
+fn a_screen_is_bare_when_the_window_manager_lists_no_window() {
+    assert!(lists_no_window("_NET_CLIENT_LIST(WINDOW): window id # \n"));
+    assert!(lists_no_window(
+        "_NET_CLIENT_LIST:  no such atom on any window.\n"
+    ));
+    assert!(!lists_no_window(
+        "_NET_CLIENT_LIST(WINDOW): window id # 0x400002\n"
+    ));
+    assert!(!lists_no_window(
+        "_NET_CLIENT_LIST(WINDOW): window id # 0x400002, 0x600004\n"
+    ));
+}
+
 #[test]
 fn the_environment_file_exports_the_display() {
     assert_eq!(env_text(":3"), "export DISPLAY=:3\n");

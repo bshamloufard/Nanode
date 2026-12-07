@@ -138,6 +138,18 @@ const MAX_NOTES: usize = 10;
 /// How long a starting browser has to answer its first command.
 const START_WAIT: Duration = Duration::from_secs(20);
 
+/// The page the browser last showed, kept beside `browser.pid` in root's
+/// `run/`: a pause ends the browser with the desktop, and the next person
+/// to open the screen sees that page again rather than a bare desktop.
+const PAGE_FILE: &str = "browser.page";
+
+/// The longest address remembered; a longer one (a large `data:` URL) is
+/// not.
+const MAX_REMEMBERED: usize = 8 * 1024;
+
+/// How long the page's address is asked for before the daemon's own stop.
+const LOCATION_WAIT: Duration = Duration::from_secs(1);
+
 /// Where and as whom the browser runs.
 #[derive(Clone, Debug)]
 pub struct BrowserConfig {
@@ -339,6 +351,7 @@ impl Browser {
         }
         close_new_tabs(running).await;
         let (now, title) = page_location(running).await;
+        self.remember(if now.is_empty() { &url } else { &now });
         text.push_str(&format!(
             "Opened {} (title {}). Take a browser_snapshot to see its elements.",
             outline::quoted(&now),
@@ -623,8 +636,10 @@ impl Browser {
         Ok((png, w, h, running.take_notes()))
     }
 
-    /// `browser_close`, and the daemon's own stop: ends the browser.
+    /// `browser_close`: ends the browser, and the page it showed is not
+    /// shown again.
     pub async fn close(&self) -> Reply {
+        self.forget();
         let mut state = self.state.lock().await;
         let Some(running) = state.running.take() else {
             return Ok(answer("No browser was open.".to_owned(), Vec::new()));
@@ -633,6 +648,101 @@ impl Browser {
         drop(state);
         running.stop().await;
         Ok(answer("Closed the browser.".to_owned(), Vec::new()))
+    }
+
+    /// The daemon's own stop (a pause, the desktop's stop, the daemon's
+    /// exit): ends the browser, remembering the page it shows for
+    /// [`Browser::show`].
+    pub async fn put_away(&self) {
+        let mut state = self.state.lock().await;
+        let Some(mut running) = state.running.take() else {
+            return;
+        };
+        state.forget_references();
+        drop(state);
+        if matches!(running.child.try_wait(), Ok(None)) {
+            let history = running
+                .cdp
+                .call_within(
+                    Some(&running.session),
+                    "Page.getNavigationHistory",
+                    json!({}),
+                    LOCATION_WAIT,
+                )
+                .await;
+            if let Ok(history) = history {
+                let index = history["currentIndex"].as_u64().unwrap_or(0) as usize;
+                if let Some(url) = history["entries"][index]["url"].as_str() {
+                    self.remember(url);
+                }
+            }
+        }
+        running.stop().await;
+    }
+
+    /// For someone opening the screen: starts the browser on `screen`, on
+    /// the page it last showed before the daemon put it away, else on a
+    /// blank page. Does nothing when the browser runs. Does not wait for
+    /// the page to load.
+    pub async fn show(&self, screen: &Screen) -> Result<(), String> {
+        let mut state = self.state.lock().await;
+        if state.live().is_some() {
+            return Ok(());
+        }
+        let running = self.start(screen).await?;
+        let page = self.remembered();
+        if let Some(url) = &page
+            && let Err(e) = running
+                .cdp
+                .call(Some(&running.session), "Page.navigate", json!({ "url": url }))
+                .await
+        {
+            tracing::warn!(error = %e, "the browser could not show its last page again");
+        }
+        state.running = Some(running);
+        tracing::info!(
+            restored = page.is_some(),
+            "the browser was opened for the screen's viewer"
+        );
+        Ok(())
+    }
+
+    /// Whether the browser runs.
+    pub async fn is_open(&self) -> bool {
+        self.state.lock().await.live().is_some()
+    }
+
+    fn page_file(&self) -> PathBuf {
+        self.config.pid_file.with_file_name(PAGE_FILE)
+    }
+
+    /// Keeps `url` as the page to show again: one that `browser_open`
+    /// would open, and not a blank page (which forgets the last one).
+    fn remember(&self, url: &str) {
+        if url == "about:blank" {
+            self.forget();
+            return;
+        }
+        if url.len() > MAX_REMEMBERED || allowed_url(url).is_err() {
+            return;
+        }
+        if let Err(e) = crate::files::write_atomic(&self.page_file(), url.as_bytes(), 0o600) {
+            tracing::warn!(error = %e, "cannot remember the browser's page");
+        }
+    }
+
+    fn forget(&self) {
+        let _ = std::fs::remove_file(self.page_file());
+    }
+
+    /// The page to show again, if one is kept and would still be opened.
+    fn remembered(&self) -> Option<String> {
+        let text = std::fs::read_to_string(self.page_file()).ok()?;
+        let url = text.trim();
+        (url.len() <= MAX_REMEMBERED)
+            .then(|| allowed_url(url).ok())
+            .flatten()
+            .filter(|url| url != "about:blank")
     }
 
     async fn start(&self, screen: &Screen) -> Result<Running, String> {

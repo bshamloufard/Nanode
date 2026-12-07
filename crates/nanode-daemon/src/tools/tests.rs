@@ -939,6 +939,90 @@ async fn a_stop_dropped_part_way_still_ends_the_browser() {
     .await;
 }
 
+/// The page the browser shows now, waited for until it is `want` (or 20 s).
+async fn page_becomes(rig: &Rig, want: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let href = match rig
+            .tools
+            .call("browser.eval", &json!({ "expression": "location.href" }))
+            .await
+        {
+            Ok(v) => v["text"].as_str().unwrap_or("").to_owned(),
+            Err(e) => e.message,
+        };
+        if href.ends_with(&format!("\"{want}\"")) || Instant::now() > deadline {
+            return href;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A bare screen (no window on it, the X root: black) is what a live view
+/// showed after a pause had ended the browser with the desktop. A viewer
+/// now finds the browser, on the page it showed when the daemon put it
+/// away, else a blank page; never on a page the agent closed, and never on
+/// an address `browser_open` would refuse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bare_screen_shows_the_browser_on_the_page_a_pause_ended() {
+    let bin = need_programs!();
+    let display = display(1024, 700).await;
+    let rig = rig(bin, &display, None, crate::record::MAX_DURATION).await;
+    let site = web_server().await;
+    let page_file = rig.run_dir.join("browser.page");
+
+    // Nothing was ever shown: a blank page, not a bare screen.
+    rig.tools.show_screen().await;
+    assert!(
+        rig.tools.processes().await.0.is_some(),
+        "the browser should be open"
+    );
+    let href = page_becomes(&rig, "about:blank").await;
+    assert!(href.ends_with("\"about:blank\""), "{href}");
+    // Showing it again changes nothing.
+    let pgid = rig.tools.processes().await.0;
+    rig.tools.show_screen().await;
+    assert_eq!(rig.tools.processes().await.0, pgid);
+
+    // The agent opens a page and the page moves on by itself; a pause puts
+    // the browser away with the address it shows then.
+    let first = format!("http://{site}/");
+    rig.ok("browser.open", json!({ "url": first })).await;
+    assert_eq!(std::fs::read_to_string(&page_file).expect("remembered"), first);
+    rig.ok(
+        "browser.eval",
+        json!({ "expression": "history.pushState({}, '', '/second')" }),
+    )
+    .await;
+    rig.tools.stop().await;
+    assert!(
+        rig.tools.processes().await.0.is_none(),
+        "the browser should be gone"
+    );
+    let second = format!("http://{site}/second");
+    assert_eq!(std::fs::read_to_string(&page_file).expect("remembered"), second);
+
+    // The next viewer finds that page again.
+    rig.tools.show_screen().await;
+    let href = page_becomes(&rig, &second).await;
+    assert!(href.ends_with(&format!("\"{second}\"")), "{href}");
+
+    // A page the agent closed is not shown again.
+    rig.ok("browser.close", json!({})).await;
+    assert!(!page_file.exists(), "a closed page is forgotten");
+    rig.tools.show_screen().await;
+    let href = page_becomes(&rig, "about:blank").await;
+    assert!(href.ends_with("\"about:blank\""), "{href}");
+    rig.tools.stop().await;
+
+    // Nor is an address the agent could not have opened.
+    std::fs::write(&page_file, "file:///etc/passwd").expect("write");
+    rig.tools.show_screen().await;
+    let href = page_becomes(&rig, "about:blank").await;
+    assert!(href.ends_with("\"about:blank\""), "{href}");
+    rig.tools.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_home_too_long_for_a_socket_still_starts_and_leaves_nothing_in_tmp() {
     let bin = need_programs!();

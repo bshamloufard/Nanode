@@ -94,6 +94,15 @@ fn agent_uid() -> Option<u32> {
 /// A control plane and a daemon with no harness: only the desktop is used.
 async fn start() -> (Cp, Sandbox, Daemon) {
     let mut sb = Sandbox::new(PathBuf::from("/nonexistent/pi"));
+    // The browser a bare screen gets runs in the workspace with its profile
+    // in the agent's home, as on a machine, where the image makes both.
+    let agent_home = sb.home.join("agent-home");
+    for dir in [&sb.workspace, &agent_home] {
+        std::fs::create_dir_all(dir).expect("a directory of the agent's");
+        if let Some(uid) = agent_uid() {
+            std::os::unix::fs::chown(dir, Some(uid), None).expect("chown");
+        }
+    }
     let cp = Cp::start(&sb.git_root).await;
     sb.write_boot(&cp, "tok-boot-1");
     let env: Vec<(&str, &str)> = if agent_uid().is_some() {
@@ -460,6 +469,18 @@ async fn the_desktop_starts_once_on_loopback_as_the_agent_and_stops_clean() {
         .expect("xdpyinfo");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).contains("1024x768 pixels"));
+    // A viewer never gets the bare X root (black but for the pointer): the
+    // start found no window and opened the browser before it answered.
+    let windows = as_agent("xprop", &started.display)
+        .args(["-root", "_NET_CLIENT_LIST"])
+        .output()
+        .await
+        .expect("xprop");
+    assert!(
+        String::from_utf8_lossy(&windows.stdout).contains("0x"),
+        "the screen is bare: {}",
+        String::from_utf8_lossy(&windows.stdout)
+    );
     // The window manager is up by the time start answers: before it is,
     // xdotool cannot move the pointer.
     let moved = as_agent("xdotool", &started.display)
@@ -599,6 +620,23 @@ async fn a_viewer_types_only_while_the_user_holds_control() {
         }
     });
     let has = |keysym: &str| seen.lock().unwrap().contains(keysym);
+    // The start put the browser on the screen, and it has the focus. A key
+    // pressed there before xev's window maps counts with openbox as the
+    // user working in another window, and openbox then keeps the focus
+    // from the new window; so the window is activated, as a click would.
+    let activated = as_agent("xdotool", &started.display)
+        .args([
+            "search",
+            "--sync",
+            "--name",
+            "Event Tester",
+            "windowactivate",
+            "--sync",
+        ])
+        .status()
+        .await
+        .expect("xdotool");
+    assert!(activated.success(), "xev's window could not be activated");
     // The window has focus once xdotool's key reaches it.
     until("xev's window to take keys", || {
         let display = started.display.clone();
