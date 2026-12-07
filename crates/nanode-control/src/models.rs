@@ -62,7 +62,11 @@ const CATALOG: &[Entry] = &[
 
 /// The models a deployment offers when `ANTHROPIC_ALLOWED_MODELS` is unset.
 pub fn default_allowed() -> Vec<String> {
-    CATALOG.iter().filter(|e| e.featured).map(|e| e.id.to_owned()).collect()
+    CATALOG
+        .iter()
+        .filter(|e| e.featured)
+        .map(|e| e.id.to_owned())
+        .collect()
 }
 
 /// What `GET /v1/models` says about one allowed model.

@@ -129,7 +129,10 @@ pub(super) fn check(body: Bytes, rules: &Rules<'_>) -> Result<Checked, Refused> 
         if config.get("effort").and_then(|v| v.as_str()) != Some(effort) {
             config.insert("effort".to_owned(), serde_json::Value::from(effort));
             // A map of JSON values always serialises.
-            changes.push(("output_config", Some(serde_json::Value::Object(config).to_string())));
+            changes.push((
+                "output_config",
+                Some(serde_json::Value::Object(config).to_string()),
+            ));
         }
     }
 
@@ -172,8 +175,14 @@ impl TopLevel {
     /// end), one without drops it.
     fn write_with(&self, changes: &[(&str, Option<String>)]) -> Bytes {
         let mut out = Vec::with_capacity(
-            self.0.iter().map(|(k, v)| k.len() + v.get().len() + 4).sum::<usize>()
-                + changes.iter().map(|(k, v)| k.len() + v.as_ref().map_or(0, String::len) + 4).sum::<usize>(),
+            self.0
+                .iter()
+                .map(|(k, v)| k.len() + v.get().len() + 4)
+                .sum::<usize>()
+                + changes
+                    .iter()
+                    .map(|(k, v)| k.len() + v.as_ref().map_or(0, String::len) + 4)
+                    .sum::<usize>(),
         );
         let mut first = true;
         let mut member = |out: &mut Vec<u8>, key: &str, value: &str| {
@@ -263,7 +272,12 @@ mod tests {
     #[test]
     fn the_threads_effort_is_set_on_every_call() {
         // Added at the end when the body has no output_config.
-        let out = run_at(r#"{"model":"claude-opus-5-5","max_tokens":10}"#, false, Some("high")).unwrap();
+        let out = run_at(
+            r#"{"model":"claude-opus-5-5","max_tokens":10}"#,
+            false,
+            Some("high"),
+        )
+        .unwrap();
         assert!(out.rewritten);
         assert_eq!(
             out.body,
@@ -301,7 +315,14 @@ mod tests {
         );
 
         // An output_config that is not an object is refused.
-        assert!(run_at(r#"{"model":"claude-opus-5-5","output_config":"high"}"#, false, Some("high")).is_err());
+        assert!(
+            run_at(
+                r#"{"model":"claude-opus-5-5","output_config":"high"}"#,
+                false,
+                Some("high")
+            )
+            .is_err()
+        );
         // No thread effort: output_config is the caller's.
         let body = r#"{"model":"claude-opus-5-5","output_config":"anything"}"#;
         assert_eq!(run(body, false).unwrap().body, body.as_bytes());
