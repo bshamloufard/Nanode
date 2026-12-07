@@ -202,7 +202,7 @@ final class MachineController {
         shownPage = false
         askedForUser = false
         parked = false
-        state.phase = .idle
+        state.phase = restingPhase
         state.controlPending = false
         state.takenHere = false
         visible = false
@@ -283,19 +283,28 @@ final class MachineController {
 
     private var wanted: Bool { visible && foreground && api != nil && threadID != nil }
 
+    /// What the screen area says when there is no page: what the thread's
+    /// state says, whether or not the panel is on screen, so it is drawn
+    /// the same before, during and after a swipe. Only asking for the page
+    /// waits for the panel to settle; an active thread's screen says it is
+    /// opening until then.
+    private var restingPhase: LiveViewPhase {
+        guard threadID != nil else { return .idle }
+        guard let thread else { return .waking }
+        if thread.state == .failed { return .failed }
+        if thread.waitingForSlot { return .waitingForMachine }
+        if thread.state == .waking || thread.state == .pendingCreate { return .waking }
+        if thread.state != .active { return wakeAsked ? .waking : .asleep }
+        return .loading
+    }
+
     private func evaluate() {
+        let resting = restingPhase
         guard wanted else {
-            if state.phase != .idle, !visible { state.phase = .idle }
+            if case .showing = state.phase {} else { state.phase = resting }
             return
         }
-        guard let thread else {
-            dropPage(.waking)
-            return
-        }
-        if thread.state == .failed { return dropPage(.failed) }
-        if thread.waitingForSlot { return dropPage(.waitingForMachine) }
-        if thread.state == .waking || thread.state == .pendingCreate { return dropPage(.waking) }
-        if thread.state != .active { return dropPage(wakeAsked ? .waking : .asleep) }
+        if resting != .loading { return dropPage(resting) }
         // Active.
         if case .showing = state.phase { return }
         if parked || requestTask != nil { return }

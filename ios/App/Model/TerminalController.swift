@@ -35,6 +35,20 @@ final class TerminalController {
     }
     /// The user asked for the machine; its `waking` has not come yet.
     private var wakeAsked = false
+
+    /// What the terminal area says while nothing is attached: what the
+    /// thread's state says, on screen or not, so the panel is drawn the
+    /// same before, during and after a swipe. Only attaching waits for the
+    /// panel to settle.
+    private var restingPhase: TerminalPhase {
+        guard threadID != nil, let thread, !thread.archived else { return .idle }
+        if threadAsleep { return wakeAsked ? .opening(wakes: true) : .asleep }
+        switch thread.state {
+        case .active: return .opening(wakes: false)
+        case .failed, .deleting: return .idle
+        default: return .opening(wakes: true)
+        }
+    }
     private var areaVisible = false
     private var foreground = true
 
@@ -108,6 +122,8 @@ final class TerminalController {
             adoptNewTerminal()
         }
         if case .opening = state.phase { state.phase = .opening(wakes: !threadActive) }
+        // Off screen it says what the thread's state says.
+        if handle == nil, opening == nil, !wanted { state.phase = restingPhase }
         // Started (by the user's tap or a message): attach now.
         if wasAsleep, !threadAsleep, handle == nil, opening == nil, wanted {
             switch state.phase {
@@ -123,10 +139,10 @@ final class TerminalController {
     /// says it is starting until the thread's states follow.
     func setWakeAsked(_ value: Bool) {
         wakeAsked = value
-        if value, case .asleep = state.phase {
-            state.phase = .opening(wakes: true)
-        } else if !value, case .opening = state.phase, opening == nil, threadAsleep {
-            state.phase = .asleep
+        guard handle == nil, opening == nil else { return }
+        switch state.phase {
+        case .asleep, .opening, .idle: state.phase = restingPhase
+        default: break
         }
     }
 
@@ -205,7 +221,7 @@ final class TerminalController {
             return
         }
         if !wake, threadAsleep {
-            state.phase = wakeAsked ? .opening(wakes: true) : .asleep
+            state.phase = restingPhase
             return
         }
         generation += 1
@@ -399,7 +415,7 @@ final class TerminalController {
             Task { await engine.detachTerminal(channel: channel) }
         }
         handle = nil
-        if !keepPhase { state.phase = .idle }
+        if !keepPhase { state.phase = restingPhase }
     }
 
     // MARK: Small things

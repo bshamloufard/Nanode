@@ -18,6 +18,11 @@ struct PanelNavigator: View {
     @State private var sidebar: CGFloat = 0
     /// 0 closed … 1 open.
     @State private var machine: CGFloat = 0
+    /// The machine panel is on screen: from when it settles open until it
+    /// has gone, close animation included. Only then do its live view and
+    /// terminal attach. What it says never waits for this: that comes from
+    /// the thread's state, so it is the same while it is dragged in and out.
+    @State private var machineShown = false
     @State private var drag: DragSession?
     @State private var decisionSheetUp = false
     /// The settings sheet, and the page it opens on.
@@ -73,7 +78,7 @@ struct PanelNavigator: View {
                 mainPanel(size: size, insets: insets, sidebarWidth: sidebarWidth, keyboardUp: keyboardUp)
 
                 if hasThread {
-                    MachineHost(model: model, visible: machine == 1, close: { settle(machine: 0) })
+                    MachineHost(model: model, visible: machineShown, close: { settle(machine: 0) })
                         .safeAreaPadding(insets)
                         .frame(width: width)
                         .clipShape(Stage.panelShape(Radius.display, keyboardUp: keyboardUp))
@@ -91,20 +96,19 @@ struct PanelNavigator: View {
                 )
             )
             .onChange(of: hasThread) { _, has in
-                if !has { machine = 0 }
+                if !has { closeMachineAtOnce() }
             }
             // Another thread (from the list or a push): the machine panel
             // belongs to the old one and closes.
             .onChange(of: model.sidebar.selectedID) { _, _ in
-                if machine > 0 { machine = 0 }
+                if machine > 0 { closeMachineAtOnce() }
             }
-            // The panel settled on screen, or left it: the live view is
-            // asked for only while it is there, and leaving hands back.
-            .onChange(of: machine == 1) { _, settled in
-                if settled { model.machineActions.panelVisible(true) }
-            }
-            .onChange(of: machine == 0) { _, gone in
-                if gone { model.machineActions.panelVisible(false) }
+            // The live view is asked for only while the panel is shown, and
+            // leaving hands back. Not animated: nothing it changes moves.
+            .onChange(of: machineShown) { _, shown in
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) { model.machineActions.panelVisible(shown) }
             }
         }
         .fullScreenCover(item: Binding(
@@ -236,8 +240,20 @@ struct PanelNavigator: View {
 
     private func settle(machine target: CGFloat, velocity: CGFloat = 0, span: CGFloat = 400) {
         if target > 0 { dismissKeyboard() }
+        // Opening, it attaches as the panel arrives; closing, it stays
+        // attached until the panel is out of sight.
+        if target == 1 { machineShown = true }
         let animation = settleAnimation(from: machine, to: target, velocity: velocity, span: span)
-        withAnimation(animation) { machine = target }
+        withAnimation(animation) {
+            machine = target
+        } completion: {
+            if machine == 0 { machineShown = false }
+        }
+    }
+
+    private func closeMachineAtOnce() {
+        machine = 0
+        machineShown = false
     }
 
     private func settleAnimation(from: CGFloat, to: CGFloat, velocity: CGFloat, span: CGFloat) -> Animation {

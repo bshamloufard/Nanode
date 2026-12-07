@@ -87,6 +87,8 @@ final class DemoAppModel: AppModel {
         default: if store[scene] != nil { select(scene) }
         }
         self.demoServer = demoServer
+        // Drawn before the panel is first shown, as the live app's is.
+        machineView.phase = demoMachineAsleep ? .asleep : .sample
     }
 
     @ObservationIgnored private var demoServer: ServerConfig = .empty
@@ -107,7 +109,10 @@ final class DemoAppModel: AppModel {
                         takenHere: self.demoStartsInControl)
                     self.demoStartsInControl = false
                 } else {
-                    self.machineView = .idle
+                    // What it says stays: only control goes back.
+                    self.machineView.control = .agent
+                    self.machineView.takenHere = false
+                    self.machineView.controlPending = false
                 }
             },
             takeControl: { [weak self] in self?.changeControl(to: .user) },
