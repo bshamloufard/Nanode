@@ -8,7 +8,8 @@ import SwiftUI
 ///   slightly: they are arriving, not navigating.
 /// - Every press scales to .88–.96 with a springy release.
 /// - Streamed and landing rows rise 14 pt.
-/// - The ambient glow drifts on 15–23 s loops and fades between hues over 1.4 s.
+/// - Nothing drifts or loops for decoration: what repeats (a pulsing dot,
+///   a ringing dot, the thinking shimmer) says something is happening.
 enum Motion {
     /// The navigation curve's control points.
     static let navCurve = (x1: 0.32, y1: 0.72, x2: 0.0, y2: 1.0)
@@ -54,12 +55,9 @@ enum Motion {
     /// A row opening or closing in place (an inline editor, a disclosure).
     static let disclose: Animation = .snappy(duration: 0.3)
 
-    /// A change of state colour on a control or a ring (the glow has its
-    /// own, slower `hueFade`).
+    /// A change of state: a mark's colour, the focus ring, a card that
+    /// resolves.
     static let tone: Animation = .easeInOut(duration: 0.6)
-
-    /// The ambient glow's hue change.
-    static let hueFade: Animation = .easeInOut(duration: 1.4)
 
     /// The distance a landing row rises.
     static let riseDistance: CGFloat = 14

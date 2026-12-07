@@ -4,11 +4,16 @@ import SwiftUI
 /// (the live view), the status line, the terminal area (compact, or at full
 /// height in place of the screen) and the bottom bar.
 ///
-/// Watching: "Take control" (amber ring) and "Back to thread". The first
-/// "Take control" of a visit shows the warning handoff 8.1 requires; only
-/// its own "Take control" asks the backend. In control (as the backend says,
-/// not as asked): the amber ring, "You're in control", and the control bar
-/// arriving with an overshoot, with "Hand back" as the one primary button.
+/// Watching: "Take control" and "Back to thread". The first "Take control"
+/// of a visit shows the warning handoff 8.1 requires; only its own "Take
+/// control" asks the backend. In control (as the backend says, not as
+/// asked): the focus ring around the screen, "You're in control", and the
+/// control bar arriving with an overshoot, with "Hand back" as the one
+/// primary button.
+///
+/// The panel itself is grey whatever the machine is doing. Its state is the
+/// status line's dot and words; the one hue on a surface is the focus ring,
+/// there only while the user's input goes to the screen.
 struct MachinePanel<Screen: View, Terminal: View>: View {
     let state: MachineState
     let view: MachineViewState
@@ -49,12 +54,6 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
     var body: some View {
         ZStack {
             Palette.backdrop.ignoresSafeArea()
-            RadialGradient(colors: [tone.color, .clear], center: UnitPoint(x: 0.5, y: 0.3),
-                           startRadius: 0, endRadius: 420)
-                .opacity(0.22)
-                .ignoresSafeArea()
-                .animation(Motion.hueFade, value: tone)
-                .allowsHitTesting(false)
 
             VStack(spacing: 0) {
                 header
@@ -63,8 +62,7 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .aspectRatio(16 / 10, contentMode: .fit)
                     .clipShape(.rounded(Radius.card))
-                    .outline(ringColor, in: .rounded(Radius.card), lineWidth: inControl ? 2 : 1)
-                    .shadow(color: inControl ? Palette.outline(of: Palette.amber) : .clear, radius: 20)
+                    .outlined(in: .rounded(Radius.card), focused: inControl)
                     .opacity(view.offline ? 0.5 : 1)
                     .padding(.horizontal, Layout.edge)
                     .padding(.top, Spacing.s)
@@ -164,16 +162,6 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
 
     // MARK: Header and status
 
-    private var ringColor: Color {
-        if inControl { return Palette.amber }
-        switch state.status {
-        case .agentDriving, .waking, .waitingForMachine: return Palette.outline(of: Palette.blue)
-        case .userInControl: return Palette.outline(of: Palette.amber)
-        case .paused, .shutDown: return Palette.hairline
-        case .failed: return Palette.outline(of: Palette.red)
-        }
-    }
-
     private var header: some View {
         ScreenHeader(title: state.title, subtitle: state.subtitle) {
             IconButton("chevron.left", label: "Back to thread", action: close)
@@ -186,7 +174,7 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
                 StatusDot(color: tone.color, pulsing: userHolds || state.pulsing)
                 Text(userHolds ? (view.takenHere ? "You're in control" : "In control from elsewhere") : statusText)
                     .type(.button)
-                    .foregroundStyle(state.status.isOff && !userHolds ? Palette.textSecondary : tone.color)
+                    .foregroundStyle(state.status.isOff && !userHolds ? Palette.textSecondary : Palette.text)
                 if view.offline {
                     Text("· Offline").type(.button).foregroundStyle(Palette.textTertiary)
                 }
@@ -242,7 +230,7 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
                 } label: {
                     BusyLabel("Take control", busy: view.controlPending)
                 }
-                .buttonStyle(.action(.attention, fullWidth: true))
+                .buttonStyle(.action(.primary, fullWidth: true))
                 .disabled(!canTakeControl)
 
                 Button("Back to thread", action: close)
@@ -266,7 +254,7 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
                 Button("Continue") {
                     withAnimation(Motion.arrive(reduced: reduceMotion)) { warningUp = true }
                 }
-                .buttonStyle(.action(.attention, fullWidth: true))
+                .buttonStyle(.action(.secondary, fullWidth: true))
                 .disabled(!screenConnected || view.controlPending)
             }
             handBackButton(fullWidth: view.takenHere)
@@ -334,7 +322,7 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
         .padding(Spacing.s)
         // The bar keeps its rows; the screen above gives way instead.
         .fixedSize(horizontal: false, vertical: true)
-        .floatingBar(ring: Palette.outline(of: Palette.amber))
+        .floatingBar()
     }
 
     private static var keyRow: [(key: LiveViewRemote.Key, label: String, spoken: String)] { machineKeyRow }
@@ -393,7 +381,7 @@ private struct TakeControlWarning: View {
     let cancel: () -> Void
 
     var body: some View {
-        SheetHeading(status: StatusLabel("Before you take control", color: Palette.amber, mark: .ringing)) {
+        SheetHeading(status: StatusLabel("Before you take control", tone: .user, mark: .ringing)) {
             Text("The agent still sees this machine")
                 .type(.sheetTitle)
                 .foregroundStyle(Palette.text)
@@ -419,7 +407,7 @@ private struct TakeControlWarning: View {
 
     private func point(_ symbol: String, _ text: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: Spacing.m) {
-            Glyph(symbol, size: .small, color: Palette.amber)
+            Glyph(symbol, size: .small, color: Palette.textSecondary)
                 .frame(width: 20)
             Text(text)
                 .type(.callout, weight: .regular)
@@ -444,7 +432,7 @@ struct MachineScreenMessage: View {
                     .buttonStyle(.action(.secondary, size: .small))
             }
         }
-        .background(Palette.well)
+        .background(Palette.card)
     }
 
     private var mark: EmptyMark {

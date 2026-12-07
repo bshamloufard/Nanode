@@ -27,7 +27,7 @@ struct DeleteAccountPage: View {
                     .padding(.horizontal, Layout.cardPadding)
                     .accessibilityAddTraits(.isHeader)
 
-                list("Deleted", symbol: "xmark.circle.fill", color: Palette.red, items: [
+                list("Deleted", symbol: "xmark.circle.fill", color: Tone.failed.color, items: [
                     "Every thread, its machine and its saved work",
                     "Your secrets",
                     "The link to your GitHub account",

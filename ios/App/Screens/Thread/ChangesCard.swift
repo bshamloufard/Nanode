@@ -28,8 +28,12 @@ struct ChangesCard: View {
                                 .truncationMode(.head)
                             Spacer(minLength: Spacing.s)
                             HStack(spacing: Spacing.s) {
-                                Text("+\(file.added)").foregroundStyle(Palette.green)
-                                Text("−\(file.removed)").foregroundStyle(Palette.red)
+                                // A count is a sign, so it takes the hue;
+                                // a count of nothing has nothing to say.
+                                Text("+\(file.added)")
+                                    .foregroundStyle(file.added > 0 ? Tone.done.color : Palette.textFaint)
+                                Text("−\(file.removed)")
+                                    .foregroundStyle(file.removed > 0 ? Tone.failed.color : Palette.textFaint)
                             }
                         }
                         .type(.mono)

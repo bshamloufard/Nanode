@@ -4,7 +4,7 @@ import Foundation
 nonisolated struct ThreadScreenState: Identifiable, Sendable, Equatable {
     var id: String
     var title: String
-    /// The ambient glow's hue.
+    /// Whose turn the thread is at, taken as a whole.
     var tone: Tone
     /// The thread's machine: the header's machine button and the machine panel.
     var machine: MachineState

@@ -287,13 +287,13 @@ struct ConnectionPill: View {
         HStack(spacing: Spacing.s) {
             switch connection {
             case .live:
-                StatusDot(color: Palette.green, pulsing: true, period: 2.4)
+                StatusDot(color: Tone.done.color, pulsing: true, period: 2.4)
                 Text("Connected")
             case .connecting:
                 StatusDot(color: Palette.textSecondary, pulsing: true)
                 Text("Connecting…")
             case .offline:
-                StatusDot(color: Palette.red)
+                StatusDot(color: Tone.failed.color)
                 Text("Offline")
             }
         }

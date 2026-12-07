@@ -19,7 +19,7 @@ struct BottomSheet<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.l) {
             Capsule()
-                .fill(Palette.textFaint)
+                .fill(Palette.fillStrong)
                 .frame(width: 38, height: 5)
                 .frame(maxWidth: .infinity)
                 .accessibilityHidden(true)
@@ -28,7 +28,8 @@ struct BottomSheet<Content: View>: View {
         .padding(.horizontal, Layout.cardPadding)
         .padding(.top, Spacing.m)
         .padding(.bottom, Spacing.xxl)
-        // Darker than plain glass: a sheet carries reading, not just controls.
+        // Darker than plain glass: a sheet carries reading, not just
+        // controls. The tint is a grey; a sheet takes no state's hue.
         .navGlass(in: .rounded(Radius.sheet), tint: Palette.sheetTint)
         .elevation(.sheet)
         .offset(y: max(0, dragY))
@@ -47,8 +48,8 @@ struct BottomSheet<Content: View>: View {
     }
 }
 
-/// A bottom sheet's opening lines: what is being asked, in the asking
-/// state's colour, then the title.
+/// A bottom sheet's opening lines: what is being asked (a mark in the
+/// asking state's colour, and its words), then the title.
 struct SheetHeading<Title: View>: View {
     let status: StatusLabel
     @ViewBuilder var title: Title

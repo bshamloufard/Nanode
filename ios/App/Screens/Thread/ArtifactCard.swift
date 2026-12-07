@@ -20,7 +20,7 @@ struct ArtifactCard: View {
                 VStack(alignment: .leading, spacing: Spacing.xs) {
                     Text(state.title)
                         .type(.rowTitle)
-                        .foregroundStyle(state.expired ? Palette.textSecondary : Palette.text)
+                        .foregroundStyle(state.expired ? Palette.textTertiary : Palette.text)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                     HStack(spacing: Spacing.xs) {
@@ -47,7 +47,9 @@ struct ArtifactCard: View {
             // inside the card's.
             .card(padding: Spacing.m)
         }
-        .buttonStyle(.press(.row))
+        // Expired, it is still a record of what was made: the greys above
+        // say it cannot be opened, and nothing fades.
+        .buttonStyle(.press(.row, dimsWhenDisabled: false))
         .disabled(state.expired)
         .accessibilityLabel("\(kindName): \(state.title)\(state.expired ? ", expired" : state.detail.map { ", \($0)" } ?? "")")
         .accessibilityHint(state.link != nil ? "Shows the link before opening it" : "Opens it")

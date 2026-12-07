@@ -18,15 +18,16 @@ struct ApprovalCard: View {
             Button(action: review) {
                 VStack(alignment: .leading, spacing: Spacing.s) {
                     ResolutionLabel(resolution: state.resolution)
-                    ApprovalTitle(state: state, style: .headline)
+                    ApprovalTitle(state: state, style: .headline, settled: !pending)
                     if !state.details.isEmpty {
-                        DetailRows(details: state.details, compact: true)
+                        DetailRows(details: state.details, compact: true, settled: !pending)
                     }
                     TrustNote(state: state)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .buttonStyle(.press(.row))
+            // Settled, it is a record: quieter greys, and nothing fades.
+            .buttonStyle(.press(.row, dimsWhenDisabled: false))
             .disabled(!pending)
             .accessibilityHint(pending ? "Opens the decision" : "")
 
@@ -35,13 +36,13 @@ struct ApprovalCard: View {
                     Button("Deny") { decide(false) }
                         .buttonStyle(.action(.secondary, fullWidth: true))
                     Button("Approve") { decide(true) }
-                        .buttonStyle(.action(.attention, fullWidth: true))
+                        .buttonStyle(.action(.primary, fullWidth: true))
                 }
             }
         }
+        // A card like any other: that it waits for the user is said by its
+        // label's ringing mark and by its being the one with buttons.
         .card(padding: Layout.cardPadding)
-        .outline(pending ? Palette.outline(of: Palette.amber) : .clear, in: .rounded(Radius.card))
-        .opacity(pending ? 1 : 0.85)
         .animation(Motion.tone, value: state.resolution)
     }
 }
@@ -76,7 +77,7 @@ struct DecisionSheet: View {
                     Button("Deny") { decide(false) }
                         .buttonStyle(.action(.secondary))
                     Button("Take over the machine", action: takeOver)
-                        .buttonStyle(.action(.attention, fullWidth: true))
+                        .buttonStyle(.action(.secondary, fullWidth: true))
                         .minimumScaleFactor(0.85)
                 }
                 Button("Reply instead", action: replyInstead)
@@ -97,11 +98,11 @@ private struct ResolutionLabel: View {
 
     var label: StatusLabel {
         switch resolution {
-        case .pending: StatusLabel("Needs your decision", color: Palette.amber, mark: .ringing)
-        case .approved: StatusLabel("Approved", color: Palette.green, mark: .symbol("checkmark.circle.fill"))
-        case .denied: StatusLabel("Denied", color: Palette.red, mark: .symbol("xmark.circle.fill"))
+        case .pending: StatusLabel("Needs your decision", tone: .user, mark: .ringing)
+        case .approved: StatusLabel("Approved", tone: .done, mark: .symbol("checkmark.circle.fill"))
+        case .denied: StatusLabel("Denied", tone: .failed, mark: .symbol("xmark.circle.fill"))
         case .cancelled(let by):
-            StatusLabel("Cancelled · \(by)", color: Palette.textSecondary, mark: .symbol("minus.circle"))
+            StatusLabel("Cancelled · \(by)", tone: .idle, mark: .symbol("minus.circle"))
         }
     }
 
@@ -114,21 +115,23 @@ private struct ApprovalTitle: View {
     let state: ApprovalState
     /// `.headline` on the card, `.sheetTitle` on the sheet.
     let style: TypeStyle
+    /// Decided already, in the timeline: a record, one step quieter.
+    var settled = false
 
     var body: some View {
         if state.enforced {
             Text(state.summary)
                 .type(style, weight: .bold)
-                .foregroundStyle(Palette.text)
+                .foregroundStyle(settled ? Palette.textSecondary : Palette.text)
                 .fixedSize(horizontal: false, vertical: true)
         } else {
             VStack(alignment: .leading, spacing: Spacing.xs) {
                 Text("The agent asks:")
                     .type(.callout, weight: .regular)
-                    .foregroundStyle(Palette.textSecondary)
+                    .foregroundStyle(settled ? Palette.textTertiary : Palette.textSecondary)
                 Text("“\(state.summary)”")
                     .type(style, weight: .semibold)
-                    .foregroundStyle(Palette.text)
+                    .foregroundStyle(settled ? Palette.textSecondary : Palette.text)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .accessibilityElement(children: .combine)
@@ -141,6 +144,8 @@ private struct ApprovalTitle: View {
 private struct DetailRows: View {
     let details: [ApprovalDetail]
     let compact: Bool
+    /// One step quieter, with its title (`ApprovalTitle.settled`).
+    var settled = false
 
     var body: some View {
         let rows = VStack(alignment: .leading, spacing: 0) {
@@ -149,11 +154,11 @@ private struct DetailRows: View {
                 HStack(alignment: .firstTextBaseline, spacing: Spacing.m) {
                     Text(d.label)
                         .type(.subtitle)
-                        .foregroundStyle(Palette.textSecondary)
+                        .foregroundStyle(settled ? Palette.textTertiary : Palette.textSecondary)
                         .frame(minWidth: 80, alignment: .leading)
                     Text(d.value)
                         .type(d.mono ? .mono : .callout, weight: .regular)
-                        .foregroundStyle(Palette.textStrong)
+                        .foregroundStyle(settled ? Palette.textSecondary : Palette.textStrong)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .textSelection(.enabled)
                 }

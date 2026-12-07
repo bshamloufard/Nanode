@@ -17,7 +17,8 @@ struct StepsCard: View {
         VStack(alignment: .leading, spacing: 0) {
             CardHeader("Steps") {
                 if failures > 0 {
-                    Text(failures == 1 ? "1 failed" : "\(failures) failed").foregroundStyle(Palette.red)
+                    // The failed rows carry the mark; the count is words.
+                    Text(failures == 1 ? "1 failed" : "\(failures) failed").foregroundStyle(Palette.textSecondary)
                 } else if !running {
                     Text(state.steps.count == 1 ? "1 step" : "\(state.steps.count) steps")
                 }
@@ -107,11 +108,11 @@ private struct StepRow: View {
     private var statusText: some View {
         switch step.status {
         case .running:
-            Text("Running").foregroundStyle(Palette.blue)
+            Text("Running").foregroundStyle(Palette.textSecondary)
         case .ok:
             if let d = step.durationText { Text(d).foregroundStyle(Palette.textFaint) }
         case .error:
-            Text(step.exitCode.map { "Exit \($0)" } ?? "Failed").foregroundStyle(Palette.red)
+            Text(step.exitCode.map { "Exit \($0)" } ?? "Failed").foregroundStyle(Palette.textSecondary)
         case .interrupted:
             Text("Interrupted").foregroundStyle(Palette.textFaint)
         }
@@ -157,8 +158,9 @@ private struct StepRow: View {
     }
 }
 
-/// Blue pulsing while running, a check when done, red when it failed, a
-/// dim dash when interrupted.
+/// A step's mark, and the only colour in its row: the agent's colour
+/// pulsing while it runs, a grey check when done, the failed colour when it
+/// failed, a dim dash when interrupted.
 private struct StepDot: View {
     static let size: CGFloat = 18
     let status: StepStatus
@@ -167,18 +169,18 @@ private struct StepDot: View {
         ZStack {
             switch status {
             case .running:
-                Circle().strokeBorder(Palette.blue, lineWidth: 1.5)
-                StatusDot(color: Palette.blue, size: 6, pulsing: true)
+                Circle().strokeBorder(Tone.agent.color, lineWidth: 1.5)
+                StatusDot(color: Tone.agent.color, size: 6, pulsing: true)
             case .ok:
                 Circle().fill(Palette.fill)
                 Image(systemName: "checkmark")
                     .icon(.micro, weight: .bold)
                     .foregroundStyle(Palette.textStrong)
             case .error:
-                Circle().fill(Palette.wash(of: Palette.red, pressed: true))
+                Circle().fill(Tone.failed.color)
                 Image(systemName: "xmark")
                     .icon(.micro, weight: .bold)
-                    .foregroundStyle(Palette.red)
+                    .foregroundStyle(Palette.onPrimary)
             case .interrupted:
                 Circle().strokeBorder(Palette.textFaint, lineWidth: 1.5)
                 Capsule().fill(Palette.textFaint).frame(width: 6, height: 1.5)

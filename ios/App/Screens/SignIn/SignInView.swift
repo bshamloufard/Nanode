@@ -22,66 +22,64 @@ struct SignInView: View {
     }
 
     var body: some View {
-        ZStack {
-            AmbientGlow(tone: .idle)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    VStack(alignment: .leading, spacing: Spacing.s) {
-                        Text("Sign in to Nanode")
-                            .type(.display)
-                            .foregroundStyle(Palette.text)
-                            .accessibilityAddTraits(.isHeader)
-                        Text("Your agent and its computer, from your phone.")
-                            .type(.callout, weight: .regular)
-                            .foregroundStyle(Palette.textSecondary)
-                    }
-                    .padding(.top, 72)
-                    .padding(.horizontal, Layout.rowInset)
-
-                    VStack(spacing: Spacing.s) {
-                        InputField(placeholder: "Email", text: $email)
-                            .textContentType(.username)
-                            .keyboardType(.emailAddress)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .submitLabel(.next)
-                            .focused($field, equals: .email)
-                            .onSubmit { field = .password }
-                        InputField(placeholder: "Password", text: $password, secure: true)
-                            .textContentType(.password)
-                            .submitLabel(.go)
-                            .focused($field, equals: .password)
-                            .onSubmit(submit)
-                    }
-                    .padding(.top, Spacing.xxl)
-
-                    if let error {
-                        Label(error, systemImage: "exclamationmark.circle.fill")
-                            .labelStyle(.titleAndIcon)
-                            .type(.subtitle)
-                            .foregroundStyle(Palette.red)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.horizontal, Layout.rowInset)
-                            .padding(.top, Spacing.m)
-                            .transition(.rise)
-                    }
-
-                    Button(action: submit) {
-                        BusyLabel("Sign in", busy: busy)
-                    }
-                    .buttonStyle(.action(.primary, size: .large))
-                    .disabled(!canSubmit)
-                    .padding(.top, Spacing.xl)
-
-                    serverDisclosure
-                        .padding(.top, Spacing.xxl)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: Spacing.s) {
+                    Text("Sign in to Nanode")
+                        .type(.display)
+                        .foregroundStyle(Palette.text)
+                        .accessibilityAddTraits(.isHeader)
+                    Text("Your agent and its computer, from your phone.")
+                        .type(.callout, weight: .regular)
+                        .foregroundStyle(Palette.textSecondary)
                 }
-                .padding(.horizontal, Layout.edge)
-                .padding(.bottom, Spacing.xxl)
+                .padding(.top, 72)
+                .padding(.horizontal, Layout.rowInset)
+
+                VStack(spacing: Spacing.s) {
+                    InputField(placeholder: "Email", text: $email)
+                        .textContentType(.username)
+                        .keyboardType(.emailAddress)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.next)
+                        .focused($field, equals: .email)
+                        .onSubmit { field = .password }
+                    InputField(placeholder: "Password", text: $password, secure: true)
+                        .textContentType(.password)
+                        .submitLabel(.go)
+                        .focused($field, equals: .password)
+                        .onSubmit(submit)
+                }
+                .padding(.top, Spacing.xxl)
+
+                if let error {
+                    Text(error)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .flagged(.failed)
+                        .type(.subtitle)
+                        .foregroundStyle(Palette.textStrong)
+                        .accessibilityElement(children: .combine)
+                        .padding(.horizontal, Layout.rowInset)
+                        .padding(.top, Spacing.m)
+                        .transition(.rise)
+                }
+
+                Button(action: submit) {
+                    BusyLabel("Sign in", busy: busy)
+                }
+                .buttonStyle(.action(.primary, size: .large))
+                .disabled(!canSubmit)
+                .padding(.top, Spacing.xl)
+
+                serverDisclosure
+                    .padding(.top, Spacing.xxl)
             }
-            .scrollDismissesKeyboard(.interactively)
-            .scrollIndicators(.hidden)
+            .padding(.horizontal, Layout.edge)
+            .padding(.bottom, Spacing.xxl)
         }
+        .scrollDismissesKeyboard(.interactively)
+        .scrollIndicators(.hidden)
         .onAppear {
             if server == .empty { server = state.server }
             if email.isEmpty, let last = state.lastEmail { email = last }
@@ -197,33 +195,30 @@ struct NotAllowedView: View {
     let signOut: () -> Void
 
     var body: some View {
-        ZStack {
-            AmbientGlow(tone: .failed, intensity: 0.6)
-            VStack(alignment: .leading, spacing: 0) {
-                Spacer()
-                VStack(alignment: .leading, spacing: Spacing.m) {
-                    StatusLabel("Not allowed", color: Palette.red)
-                    Text("This account can't use this server")
-                        .type(.display)
-                        .foregroundStyle(Palette.text)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityAddTraits(.isHeader)
-                    Text("The server's operator hasn't added \(email). Ask them to, or sign in with another account.")
-                        .type(.callout, weight: .regular)
-                        .foregroundStyle(Palette.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(server)
-                        .type(.mono)
-                        .foregroundStyle(Palette.textTertiary)
-                        .padding(.top, Spacing.xs)
-                }
-                .padding(.horizontal, Layout.rowInset)
-                Spacer()
-                Button("Sign out", action: signOut)
-                    .buttonStyle(.action(.secondary, size: .large))
-                    .padding(.bottom, Spacing.m)
+        VStack(alignment: .leading, spacing: 0) {
+            Spacer()
+            VStack(alignment: .leading, spacing: Spacing.m) {
+                StatusLabel("Not allowed", tone: .failed)
+                Text("This account can't use this server")
+                    .type(.display)
+                    .foregroundStyle(Palette.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                Text("The server's operator hasn't added \(email). Ask them to, or sign in with another account.")
+                    .type(.callout, weight: .regular)
+                    .foregroundStyle(Palette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(server)
+                    .type(.mono)
+                    .foregroundStyle(Palette.textTertiary)
+                    .padding(.top, Spacing.xs)
             }
-            .padding(.horizontal, Layout.edge)
+            .padding(.horizontal, Layout.rowInset)
+            Spacer()
+            Button("Sign out", action: signOut)
+                .buttonStyle(.action(.secondary, size: .large))
+                .padding(.bottom, Spacing.m)
         }
+        .padding(.horizontal, Layout.edge)
     }
 }

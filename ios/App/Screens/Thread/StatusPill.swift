@@ -1,7 +1,11 @@
 import SwiftUI
 
-/// The pill above the composer: what the thread is doing, in its colour, and
-/// the one action that fits (Stop while working, Review when it needs you).
+/// The pill above the composer: what the thread is doing, and the one action
+/// that fits (Stop while working, Review when it needs you).
+///
+/// The dot carries the turn's colour and nothing else does: the bar stays
+/// clear glass, the words stay grey, and the action is a secondary button,
+/// so the pill never competes with the decision it points at.
 struct StatusPill: View {
     let status: StatusPillState
     let action: (StatusAction) -> Void
@@ -20,7 +24,7 @@ struct StatusPill: View {
         }
         .padding(.leading, Spacing.xl)
         .padding(.trailing, status.action == nil ? Spacing.xl : Spacing.s)
-        .floatingBar(ring: ringColor)
+        .floatingBar()
         .animation(Motion.tone, value: status.tone)
         .accessibilityElement(children: .contain)
     }
@@ -46,13 +50,6 @@ struct StatusPill: View {
         }
     }
 
-    private var ringColor: Color {
-        switch status.tone {
-        case .user, .done, .failed: Palette.outline(of: status.tone.color)
-        case .agent, .idle: .clear
-        }
-    }
-
     @ViewBuilder
     private func button(for a: StatusAction) -> some View {
         switch a {
@@ -62,7 +59,7 @@ struct StatusPill: View {
                 .accessibilityHint("Stops the agent's turn")
         case .review:
             Button("Review") { action(.review) }
-                .buttonStyle(.action(.attention, size: .small))
+                .buttonStyle(.action(.secondary, size: .small))
                 .accessibilityHint("Opens the decision")
         }
     }

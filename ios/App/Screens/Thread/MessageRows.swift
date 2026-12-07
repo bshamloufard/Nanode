@@ -20,7 +20,7 @@ struct UserBubble: View {
                     Label("Steer", systemImage: "arrow.turn.down.right")
                         .labelStyle(.titleAndIcon)
                         .type(.caption, weight: .medium)
-                        .foregroundStyle(Palette.blue)
+                        .foregroundStyle(Palette.textTertiary)
                         .accessibilityLabel("Sent as a steer")
                 }
                 Text(state.text)
@@ -209,9 +209,9 @@ struct NoticeRow: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         Group {
-            // A note is a quiet line; a warning or an error is a panel in
-            // its colour.
-            if state.level == .info { line } else { line.panel(tint: color) }
+            // A note is a quiet line; a warning or an error is a panel,
+            // grey like any other, with its mark in the level's colour.
+            if state.level == .info { line } else { line.panel() }
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(levelName): \(state.text)")
@@ -228,8 +228,8 @@ struct NoticeRow: View {
     private var color: Color {
         switch state.level {
         case .info: Palette.textTertiary
-        case .warning: Palette.amber
-        case .error: Palette.red
+        case .warning: Tone.user.color
+        case .error: Tone.failed.color
         }
     }
 
@@ -269,12 +269,12 @@ struct TurnEndRow: View {
     var body: some View {
         switch state.outcome {
         case .completed:
-            StatusLabel("Done", color: Palette.green, mark: .symbol("checkmark.circle.fill"), detail: state.detail)
+            StatusLabel("Done", tone: .done, mark: .symbol("checkmark.circle.fill"), detail: state.detail)
         case .stopped(let reason):
-            StatusLabel(reason, color: Palette.textSecondary, mark: .symbol("stop.circle"), detail: state.detail)
+            StatusLabel(reason, tone: .idle, mark: .symbol("stop.circle"), detail: state.detail)
         case .failed(let message):
             VStack(alignment: .leading, spacing: Spacing.xs) {
-                StatusLabel("Failed", color: Palette.red, mark: .symbol("exclamationmark.circle.fill"),
+                StatusLabel("Failed", tone: .failed, mark: .symbol("exclamationmark.circle.fill"),
                             detail: state.detail)
                 Text(message)
                     .type(.subtitle)
@@ -283,7 +283,7 @@ struct TurnEndRow: View {
                     .textSelection(.enabled)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .panel(tint: Palette.red)
+            .panel()
         }
     }
 }

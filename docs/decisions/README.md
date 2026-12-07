@@ -28,3 +28,4 @@ decision always overrides. Newest last.
 | [0020](0020-who-may-use-it-and-what-is-enforced.md) | Who may use the service (an allowlist), and which promises are enforced rather than asked of the model | Provisional |
 | [0021](0021-daytona-container-sandboxes.md) | Daytona container sandboxes are allowed by a setting; what is given up against a VM | Decided by the owner; details provisional |
 | [0022](0022-ios-app-architecture.md) | The iOS app: a Swift package (wire types, the log, the engine) under SwiftUI screens that take values; how the design meets the backend | Provisional |
+| [0023](0023-ios-colour-language.md) | The iOS app's colour: grey is the material, hue is a signal on a mark, nothing glows ([`ios-colour.md`](../ios-colour.md)) | Provisional |

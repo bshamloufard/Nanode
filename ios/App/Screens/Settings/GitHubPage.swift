@@ -24,7 +24,7 @@ struct GitHubPage: View {
                 if !linking.unavailable { buttons }
                 if let message = linking.message {
                     Text(message)
-                        .cardCaption(linking.messageIsError ? Palette.red : Palette.textSecondary)
+                        .cardCaption(Palette.textSecondary, flag: linking.messageIsError ? .failed : nil)
                         .accessibilityLabel(linking.messageIsError ? "Error: \(message)" : message)
                 }
                 repositories
@@ -54,7 +54,7 @@ struct GitHubPage: View {
     private var statusCard: some View {
         HStack(spacing: Spacing.m) {
             Glyph(state.login == nil ? "link" : "checkmark",
-                  color: state.login == nil ? Palette.textSecondary : Palette.green)
+                  color: state.login == nil ? Palette.textSecondary : Tone.done.color)
                 .frame(width: Layout.fieldHeight, height: Layout.fieldHeight)
                 .background(Palette.raised, in: .circle)
             VStack(alignment: .leading, spacing: Spacing.xs) {
@@ -184,7 +184,7 @@ struct GitHubPage: View {
     private var repositories: some View {
         if state.showingCached {
             Text("GitHub did not answer; this is the last list read.")
-                .cardCaption(Palette.amber)
+                .cardCaption(flag: .user)
         }
         ForEach(state.installations) { installation in
             SettingsSection(title: installation.account) {

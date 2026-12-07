@@ -73,16 +73,19 @@ struct SettingsLinkRow<Value: Hashable>: View {
     let label: String
     var detail: String?
     var systemImage: String?
-    var tint: Color = Palette.text
+    /// It leads to something that cannot be undone: its name and glyph are
+    /// in the failed colour, as the platform writes a destructive action.
+    var destructive = false
     let value: Value
 
     var body: some View {
+        let color = destructive ? Tone.failed.color : Palette.text
         NavigationLink(value: value) {
             HStack(spacing: Spacing.m) {
                 if let systemImage {
-                    Glyph(systemImage, color: tint).frame(width: 22)
+                    Glyph(systemImage, color: color).frame(width: 22)
                 }
-                RowLabel(label, color: tint)
+                RowLabel(label, color: color)
                 Spacer(minLength: Spacing.m)
                 if let detail {
                     Text(detail)
@@ -117,7 +120,8 @@ struct SettingsToggleRow: View {
                 }
             }
         }
-        .tint(Palette.green)
+        // On is the done colour, as the platform's switch is green.
+        .tint(Tone.done.color)
         .disabled(!enabled)
         .listRow()
     }
@@ -130,7 +134,7 @@ struct SettingsMessage: View {
 
     var body: some View {
         Text(text)
-            .cardCaption(isError ? Palette.red : Palette.textTertiary)
+            .cardCaption(flag: isError ? .failed : nil)
             .padding(.bottom, Spacing.m)
             .accessibilityLabel(isError ? "Error: \(text)" : text)
     }
@@ -316,9 +320,10 @@ private struct EditorActions: View {
     var body: some View {
         HStack(spacing: Spacing.s) {
             Text(hint)
-                .type(.caption)
-                .foregroundStyle(hintIsError ? Palette.red : Palette.textTertiary)
                 .contentTransition(.numericText())
+                .flagged(hintIsError ? .failed : nil)
+                .type(.caption)
+                .foregroundStyle(hintIsError ? Palette.textSecondary : Palette.textTertiary)
                 .accessibilityAddTraits(.updatesFrequently)
             Spacer(minLength: 0)
             Button("Cancel", action: close)

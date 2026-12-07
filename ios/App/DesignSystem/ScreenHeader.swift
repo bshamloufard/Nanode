@@ -7,7 +7,9 @@ import SwiftUI
 struct ScreenHeader<Leading: View, Trailing: View>: View {
     var title: String?
     var subtitle: String?
-    var subtitleColor: Color = Palette.textTertiary
+    /// A state the subtitle reports ("Offline"): a dot in its colour goes
+    /// before the words, which stay grey.
+    var subtitleTone: Tone?
     /// A state under the title that opens more about it; wins over `subtitle`.
     var status: HeaderStatus?
     /// Fades scrolled content out under the header.
@@ -50,10 +52,15 @@ struct ScreenHeader<Leading: View, Trailing: View>: View {
             if let status {
                 HeaderStatusLine(status: status)
             } else if let subtitle {
-                Text(subtitle)
-                    .type(.monoSmall)
-                    .foregroundStyle(subtitleColor)
-                    .lineLimit(1)
+                HStack(spacing: Spacing.xs + Spacing.xxs) {
+                    if let subtitleTone {
+                        StatusDot(color: subtitleTone.color, size: StatusDot.small)
+                    }
+                    Text(subtitle)
+                        .type(.monoSmall)
+                        .foregroundStyle(subtitleTone == nil ? Palette.textTertiary : Palette.textSecondary)
+                        .lineLimit(1)
+                }
             }
         }
         .frame(maxWidth: .infinity)
@@ -65,7 +72,8 @@ struct ScreenHeader<Leading: View, Trailing: View>: View {
 /// A header's subtitle as a control, like a title menu: a state dot, a few
 /// words, and a chevron that says a tap opens more.
 struct HeaderStatus {
-    var dot: Color
+    /// The state's tone: the dot's colour.
+    var tone: Tone
     var pulsing = false
     /// The words at a moment. Asked again every second while `ticks`.
     var text: (Date) -> String
@@ -81,8 +89,8 @@ private struct HeaderStatusLine: View {
 
     var body: some View {
         HStack(spacing: Spacing.xs + Spacing.xxs) {
-            StatusDot(color: status.dot, size: StatusDot.small, pulsing: status.pulsing)
-                .animation(Motion.tone, value: status.dot)
+            StatusDot(color: status.tone.color, size: StatusDot.small, pulsing: status.pulsing)
+                .animation(Motion.tone, value: status.tone)
             Group {
                 if status.ticks {
                     TimelineView(.periodic(from: .now, by: 1)) { context in line(context.date) }
@@ -115,10 +123,10 @@ struct HeaderSpacer: View {
 
 extension ScreenHeader where Trailing == HeaderSpacer {
     init(
-        title: String? = nil, subtitle: String? = nil, subtitleColor: Color = Palette.textTertiary,
+        title: String? = nil, subtitle: String? = nil, subtitleTone: Tone? = nil,
         fades: Bool = false, @ViewBuilder leading: () -> Leading
     ) {
-        self.init(title: title, subtitle: subtitle, subtitleColor: subtitleColor, fades: fades,
+        self.init(title: title, subtitle: subtitle, subtitleTone: subtitleTone, fades: fades,
                   leading: leading, trailing: { HeaderSpacer() })
     }
 }

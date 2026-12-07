@@ -150,7 +150,7 @@ struct ThreadView: View {
     private var header: some View {
         ScreenHeader(
             title: state.title, subtitle: connectionText,
-            subtitleColor: state.connection == .offline ? Palette.red : Palette.textTertiary,
+            subtitleTone: state.connection == .offline ? .failed : nil,
             status: state.connection == .live ? machineStatus : nil,
             fades: true
         ) {
@@ -172,7 +172,7 @@ struct ThreadView: View {
     private var machineStatus: HeaderStatus {
         let power = state.power
         return HeaderStatus(
-            dot: power.tone.color, pulsing: power.pulsing, text: power.headline(now:), ticks: power.counts,
+            tone: power.tone, pulsing: power.pulsing, text: power.headline(now:), ticks: power.counts,
             hint: "Shows whether the machine is running and what it costs", action: presentMachineSheet)
     }
 

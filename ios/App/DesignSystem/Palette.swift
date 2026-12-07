@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// Converts OKLCH (the prototype's colour space) to a Display P3 `Color`.
+/// Converts OKLCH (the space every colour here is written in) to a Display
+/// P3 `Color`.
 ///
 /// OKLCH → OKLab → LMS (cubed) → linear sRGB (Björn Ottosson's matrices) →
 /// linear Display P3 → gamma encoded with the sRGB transfer function, which
@@ -29,7 +30,7 @@ nonisolated enum OKLCH {
         let mm = m_ * m_ * m_
         let ss = s_ * s_ * s_
 
-        // Linear sRGB (may be outside 0...1 for out-of-gamut colours).
+        // Linear sRGB (may be outside 0...1 for colours outside its gamut).
         let r = 4.0767416621 * ll - 3.3077115913 * mm + 0.2309699292 * ss
         let g = -1.2684380046 * ll + 2.6097574011 * mm - 0.3413193965 * ss
         let bl = -0.0041960863 * ll - 0.7034186147 * mm + 1.7076147010 * ss
@@ -50,13 +51,19 @@ nonisolated enum OKLCH {
 }
 
 extension Color {
-    /// A colour given in OKLCH, as the prototype writes them: `oklch(0.78 0.12 245)`.
+    /// A colour given in OKLCH: `oklch(0.72 0.15 250)`.
     nonisolated init(oklch l: Double, _ c: Double, _ h: Double, opacity: Double = 1) {
         let p = OKLCH.displayP3(l: l, c: c, h: h)
         self.init(.displayP3, red: p.red, green: p.green, blue: p.blue, opacity: opacity)
     }
 
-    /// A colour from a 0xRRGGBB literal in sRGB.
+    /// A neutral: an OKLCH lightness and no chroma at all.
+    nonisolated init(grey l: Double, opacity: Double = 1) {
+        self.init(oklch: l, 0, 0, opacity: opacity)
+    }
+
+    /// A colour from a 0xRRGGBB literal in sRGB. For sample content only:
+    /// the app's own colours are written in OKLCH, below.
     nonisolated init(hex: UInt32, opacity: Double = 1) {
         self.init(
             .sRGB,
@@ -68,95 +75,149 @@ extension Color {
     }
 }
 
-/// Every colour the app uses. The brand is monochrome (silver on
-/// graphite, as on the app icon), so every neutral is a true grey. Colour
-/// means whose turn it is: only the hue moves between the four state
-/// colours; lightness and chroma stay put.
+/// Every colour the app uses, and the only file a colour is written in.
+/// The rules are in `docs/ios-colour.md`. In short:
 ///
-/// Screens name a role (`textSecondary`, `fill`, `wash(of:)`), never an
-/// opacity of their own.
+/// - Grey is the material. Places and text are solid neutrals with no
+///   chroma, written as an OKLCH lightness. Nearer is lighter.
+/// - Hue is a signal. It says whose turn it is or how something ended
+///   (`Tone.color`), and it goes on a mark (a dot, a glyph, a sign): never
+///   on a surface, an outline or a sentence.
+/// - Nothing glows, and a gradient only ever hides something.
+///
+/// Screens name a role (`textSecondary`, `fill`, `tone.color`), never a hue
+/// and never an opacity of their own.
 nonisolated enum Palette {
-    // State hues.
-    static let blue = Color(oklch: 0.78, 0.12, 245)    // the agent is working or driving
-    static let amber = Color(oklch: 0.80, 0.12, 75)    // the user's turn
-    static let green = Color(oklch: 0.78, 0.12, 155)   // done
-    static let red = Color(oklch: 0.72, 0.12, 25)      // failed or destructive
+    // MARK: Places
+    //
+    // Four solid greys, back to front. A place is told from the one behind
+    // it by its lightness alone: no border, no shadow, no tint.
 
-    // The app icon's silver, at its darker end: the idle glow.
-    static let silverDark = Color(hex: 0x8C8C8C)
+    /// What panels slide over. The thread list, the machine panel and the
+    /// terminal sit directly on it.
+    static let backdrop = Color(grey: 0.115)
+    /// A panel or a system sheet; and a well, which shows it through a card.
+    static let background = Color(grey: 0.145)
+    /// A card on a panel.
+    static let card = Color(grey: 0.20)
+    /// One step nearer than a card: a text field, the user's own words, a
+    /// thumbnail's plate.
+    static let raised = Color(grey: 0.25)
 
-    // Layers, back to front (see `Tokens.swift`).
-    /// What panels slide over; the thread list sits on it.
-    static let backdrop = Color(hex: 0x050505)
-    /// A panel or a sheet.
-    static let background = Color(hex: 0x0A0A0A)
-    /// A card on a surface.
-    static let card = Color(hex: 0x141414)
-    /// A recess: the machine's screen before it shows, a code block.
-    static let well = Color(hex: 0x111111)
-    /// A text field, and the selected row.
-    static let field = Color(hex: 0x1C1C1C)
-    /// The user's own words, and a thumbnail's plate.
-    static let raised = Color(hex: 0x202020)
-    /// The tint that darkens a glass sheet enough to read on.
-    static let sheetTint = Color(hex: 0x1C1C1C, opacity: 0.7)
+    // MARK: Text
+    //
+    // Five solid greys and no others. Each keeps a contrast floor (APCA Lc,
+    // in the comment) on `raised`, the lightest place text sits on, so it
+    // holds on every place behind that.
 
-    // Text: five levels and no others.
-    static let text = Color(hex: 0xF2F2F2)
-    /// Long reading text and values: just under full strength.
-    static let textStrong = text.opacity(0.8)
-    /// Supporting lines: subtitles, details.
-    static let textSecondary = text.opacity(0.6)
-    /// Labels, captions, placeholders.
-    static let textTertiary = text.opacity(0.45)
-    /// Chevrons, disabled marks, hints.
-    static let textFaint = text.opacity(0.3)
-    /// Text and glyphs on the white primary fill.
-    static let onPrimary = Color(hex: 0x0A0A0A)
+    /// Lc 97. Titles, and what is being read.
+    static let text = Color(grey: 0.96)
+    /// Lc 76. Long reading text and values: just under full strength.
+    static let textStrong = Color(grey: 0.86)
+    /// Lc 61. Supporting lines: subtitles, details.
+    static let textSecondary = Color(grey: 0.78)
+    /// Lc 46. Labels, captions, placeholders.
+    static let textTertiary = Color(grey: 0.69)
+    /// Lc 31. Chevrons, disabled marks, hints.
+    static let textFaint = Color(grey: 0.59)
+    /// Text and glyphs on the light fill of a primary action.
+    static let onPrimary = Color(grey: 0.145)
 
-    // Neutral fills on a surface or on glass.
-    /// A pressed row, a panel inside a card or a sheet.
+    // MARK: Overlays
+    //
+    // The only translucent colours: white or black laid over whatever is
+    // there. For controls and lines that must work on every place and on
+    // glass, where a solid grey would be wrong on all but one of them.
+
+    /// A pressed or selected row, a panel inside a card or a sheet.
     static let fillQuiet = Color.white.opacity(0.06)
     /// Chips, keys, secondary buttons.
     static let fill = Color.white.opacity(0.10)
     /// The pressed or switched-on state of `fill`.
     static let fillStrong = Color.white.opacity(0.18)
-    /// Dividers and neutral outlines.
+    /// Dividers, and the edge of imagery. Drawn one pixel wide.
     static let hairline = Color.white.opacity(0.10)
     /// What dims the screen behind a sheet or an opened panel.
     static let scrim = Color.black.opacity(0.5)
+    /// The neutral that darkens a glass sheet enough to read on.
+    static let sheetTint = Color(grey: 0.225, opacity: 0.7)
 
-    /// A state colour as a soft background (a notice, a tinted button).
-    static func wash(of color: Color, pressed: Bool = false) -> Color {
-        color.opacity(pressed ? 0.24 : 0.12)
-    }
+    // MARK: A diff's rows
+    //
+    // The only surfaces with a hue. A run of added or removed lines sits on
+    // a solid dark tint of the done or failed hue: here the tint is the data.
 
-    /// A state colour as a one-point outline.
-    static func outline(of color: Color) -> Color { color.opacity(0.45) }
+    static let rowAdded = Color(oklch: 0.23, 0.035, Signal.greenHue)
+    static let rowRemoved = Color(oklch: 0.22, 0.04, Signal.redHue)
 }
 
-/// A colour family per turn. `idle` is neutral.
+/// The four signal hues, one colour each. Private on purpose: a screen
+/// reaches a hue only through the tone it stands for (`Tone.color`).
+///
+/// Each sits near its hue's own natural lightness, so red stays red and
+/// amber stays amber; all four clear Lc 45 on `raised` as a glyph.
+private nonisolated enum Signal {
+    static let blueHue: Double = 250
+    static let amberHue: Double = 72
+    static let greenHue: Double = 152
+    static let redHue: Double = 23
+
+    static let blue = Color(oklch: 0.72, 0.15, blueHue)
+    static let amber = Color(oklch: 0.80, 0.15, amberHue)
+    static let green = Color(oklch: 0.73, 0.15, greenHue)
+    static let red = Color(oklch: 0.70, 0.19, redHue)
+}
+
+/// The terminal's colours.
+///
+/// A terminal is content: programs colour their own output, so its table
+/// holds hues the app's own surfaces never use (magenta, cyan). They are cut
+/// from the same cloth all the same, in place of an emulator's stock neon:
+/// the four signals where the hue is shared, their lightness and chroma
+/// where it is not, and the app's greys for the rest.
+nonisolated enum TerminalPalette {
+    /// The place the terminal sits on, so it has no edge of its own.
+    static let background = Palette.backdrop
+    /// Output is long reading text.
+    static let foreground = Palette.textStrong
+    static let caret = Palette.textStrong
+    static let selection = Palette.raised
+
+    /// The sixteen ANSI colours, in order: black, red, green, yellow, blue,
+    /// magenta, cyan, white, then the same eight again, bright. A bright
+    /// colour is lighter and a little calmer. Every one is inside sRGB,
+    /// which is all the emulator's table holds.
+    static let ansi: [Color] = [
+        Palette.card,
+        Signal.red,
+        Signal.green,
+        Signal.amber,
+        Signal.blue,
+        Color(oklch: 0.74, 0.14, 330),
+        Color(oklch: 0.78, 0.11, 205),
+        Palette.textStrong,
+
+        Palette.textFaint,
+        Color(oklch: 0.77, 0.13, Signal.redHue),
+        Color(oklch: 0.80, 0.13, Signal.greenHue),
+        Color(oklch: 0.87, 0.10, Signal.amberHue),
+        Color(oklch: 0.79, 0.11, Signal.blueHue),
+        Color(oklch: 0.81, 0.12, 330),
+        Color(oklch: 0.85, 0.09, 205),
+        Palette.text,
+    ]
+}
+
 extension Tone {
+    /// The tone's signal, for a mark: a dot, a glyph, a sign. Never a
+    /// surface, an outline or a sentence. `idle` has no hue.
     var color: Color {
         switch self {
-        case .agent: Palette.blue
-        case .user: Palette.amber
-        case .done: Palette.green
-        case .failed: Palette.red
+        case .agent: Signal.blue
+        case .user: Signal.amber
+        case .done: Signal.green
+        case .failed: Signal.red
         case .idle: Palette.textFaint
-        }
-    }
-
-    /// The two hues of the ambient glow for this state (the prototype's
-    /// `stateHue` and `stateHue2`).
-    var glowColors: (Color, Color) {
-        switch self {
-        case .agent: (Palette.blue, Color(oklch: 0.68, 0.12, 270))
-        case .user: (Palette.amber, Color(oklch: 0.70, 0.12, 50))
-        case .done: (Palette.green, Color(oklch: 0.72, 0.10, 185))
-        case .failed: (Palette.red, Color(oklch: 0.62, 0.12, 5))
-        // Nobody's turn: the brand's own silver, no hue.
-        case .idle: (Palette.silverDark, Color(hex: 0x5A5A5A))
         }
     }
 }

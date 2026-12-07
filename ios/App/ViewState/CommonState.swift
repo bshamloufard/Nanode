@@ -4,15 +4,16 @@ import Foundation
 // Nothing here knows about the network, the cache or the protocol. All types
 // are `nonisolated` and `Sendable` so a model can build them anywhere.
 
-/// Whose turn it is. Every colour in the app comes from this.
+/// Whose turn it is. Every hue in the app comes from this, and only as a
+/// mark (a dot, a glyph, a sign); everything else is grey.
 nonisolated enum Tone: Sendable, Hashable {
     /// Blue: the agent is working or driving the machine.
     case agent
-    /// Amber: the user's turn (a decision, or the user driving).
+    /// Amber: the user's (a decision, the user driving, or a warning to read).
     case user
-    /// Green: done.
+    /// Green: done, connected, added.
     case done
-    /// Red: failed or destructive.
+    /// Red: failed, offline, removed, destructive.
     case failed
     /// Neutral: asleep, nothing happening.
     case idle

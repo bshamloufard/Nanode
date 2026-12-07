@@ -14,7 +14,7 @@ struct MachineSheet: View {
     @State private var pausing = false
 
     var body: some View {
-        SheetHeading(status: StatusLabel(power.word, color: labelColor)) {
+        SheetHeading(status: StatusLabel(power.word, tone: power.tone)) {
             VStack(alignment: .leading, spacing: Spacing.s) {
                 Text(power.title)
                     .type(.sheetTitle)
@@ -34,10 +34,6 @@ struct MachineSheet: View {
 
         actions
             .onChange(of: power.phase) { _, _ in pausing = false }
-    }
-
-    private var labelColor: Color {
-        power.tone == .idle ? Palette.textSecondary : power.tone.color
     }
 
     @ViewBuilder

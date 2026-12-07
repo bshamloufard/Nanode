@@ -107,7 +107,7 @@ struct SampleMachineScreen: View {
                     .frame(width: w * 0.4 - 30, height: h - 34)
                     .offset(x: w * 0.6 + 20, y: 24)
 
-                SampleCursor(label: inControl ? "You" : "Agent", color: inControl ? Palette.amber : Palette.blue)
+                SampleCursor(label: inControl ? "You" : "Agent", color: inControl ? Tone.user.color : Tone.agent.color)
                     .offset(x: cursor.x * w, y: cursor.y * h)
             }
             .clipped()
@@ -169,9 +169,9 @@ struct SampleMachineScreen: View {
             Spacer(minLength: 0)
             Group {
                 Text("$ pnpm test:e2e --project=webkit").foregroundStyle(Palette.text)
-                Text("  ✓ cart.spec.ts:12 adds item").foregroundStyle(Palette.green)
-                Text("  ✓ cart.spec.ts:31 promo total").foregroundStyle(Palette.green)
-                Text("  20 passed (39s)").foregroundStyle(Palette.green)
+                Text("  ✓ cart.spec.ts:12 adds item").foregroundStyle(Tone.done.color)
+                Text("  ✓ cart.spec.ts:31 promo total").foregroundStyle(Tone.done.color)
+                Text("  20 passed (39s)").foregroundStyle(Tone.done.color)
             }
             .font(.system(size: 6.5, design: .monospaced))
             .lineLimit(1)

@@ -86,7 +86,7 @@ struct Composer: View {
             ChipLabel(
                 text: mode == .steer ? "Steer" : "Queue",
                 systemImage: mode == .steer ? "arrow.turn.down.right" : "text.append",
-                tint: mode == .steer ? Palette.blue : nil)
+                isOn: mode == .steer)
         }
         .accessibilityLabel("Send mode: \(mode == .steer ? "Steer" : "Queue")")
     }

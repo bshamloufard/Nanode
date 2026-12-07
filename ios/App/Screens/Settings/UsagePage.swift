@@ -58,7 +58,7 @@ struct UsagePage: View {
             Text(state.failed
                  ? "Showing the last figures read; the latest could not be read."
                  : "The total includes deleted threads, so it can be more than the threads below add up to.")
-                .cardCaption(state.failed ? Palette.amber : Palette.textTertiary)
+                .cardCaption(flag: state.failed ? .user : nil)
         }
     }
 

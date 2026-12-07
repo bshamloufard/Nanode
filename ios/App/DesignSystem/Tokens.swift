@@ -4,14 +4,16 @@ import SwiftUI
 // radius, an edge margin, a control height or a shadow of its own: it names
 // one of these. Changing a value here changes it everywhere.
 //
-// The layers, back to front:
+// The layers, back to front. Nearer is lighter; that is the whole of depth
+// until something floats (see `Elevation`).
 //
 // 1. Backdrop (`Palette.backdrop`): what panels slide over. The thread list
 //    sits directly on it.
 // 2. Surface (`Palette.background`): a panel or a system sheet.
 // 3. Content: cards, panels, wells and fields (`Surfaces.swift`). Never glass.
 // 4. Navigation: Liquid Glass. Header controls, floating bars, bottom
-//    sheets and the toast, and nothing else.
+//    sheets and the toast, and nothing else. Glass stays clear: it takes no
+//    hue and no coloured ring.
 
 /// Corner radii. Every rounded rectangle is continuous (`.rounded(_:)`).
 nonisolated enum Radius {
@@ -81,21 +83,26 @@ nonisolated enum Layout {
 }
 
 /// The two shadows: under a floating bar, and under a sheet or a panel.
+///
+/// Only what floats over content casts one. Light comes from above, so a
+/// shadow falls straight down, and it is two layers: a tight one that pins
+/// the edge to what is under it, and a wide one that says how far up the
+/// thing floats. Black only: a shadow never takes a hue and nothing glows.
 enum Elevation {
     case bar
     case sheet
 
-    fileprivate var opacity: Double {
+    fileprivate var contact: Double {
         switch self {
-        case .bar: 0.4
-        case .sheet: 0.5
+        case .bar: 0.35
+        case .sheet: 0.45
         }
     }
 
-    fileprivate var radius: CGFloat {
+    fileprivate var ambient: (opacity: Double, radius: CGFloat, y: CGFloat) {
         switch self {
-        case .bar: 14
-        case .sheet: 24
+        case .bar: (0.32, 12, 6)
+        case .sheet: (0.45, 28, 12)
         }
     }
 }
@@ -103,7 +110,9 @@ enum Elevation {
 extension View {
     /// The shadow of something that floats over content.
     func elevation(_ elevation: Elevation, visible: Bool = true) -> some View {
-        shadow(color: .black.opacity(visible ? elevation.opacity : 0), radius: elevation.radius, y: 8)
+        let ambient = elevation.ambient
+        return shadow(color: .black.opacity(visible ? elevation.contact : 0), radius: 1, y: 1)
+            .shadow(color: .black.opacity(visible ? ambient.opacity : 0), radius: ambient.radius, y: ambient.y)
     }
 }
 

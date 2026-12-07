@@ -164,7 +164,7 @@ private struct ArtifactText: View {
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
         CodeScroll { width in
             if truncated {
-                CodeNote("Only the first megabyte is shown.", color: Palette.amber)
+                CodeNote("Only the first megabyte is shown.", flag: .user)
             }
             ForEach(lines.indices, id: \.self) { i in
                 CodeLine(text: String(lines[i]), tone: diff ? CodeTone(diffLine: lines[i]) : .plain, minWidth: width)

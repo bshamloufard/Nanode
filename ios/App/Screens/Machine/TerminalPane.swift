@@ -59,7 +59,7 @@ struct TerminalPane: View {
             }
         }
         .background(Palette.backdrop, in: .rounded(Radius.card))
-        .outline(Palette.hairline, in: .rounded(Radius.card))
+        .outlined(in: .rounded(Radius.card))
         .onAppear { actions.visible(onScreen) }
         .onDisappear { actions.visible(false) }
         .onChange(of: onScreen) { _, now in actions.visible(now) }
@@ -153,8 +153,9 @@ struct TerminalPane: View {
 
     private var dotColor: Color {
         switch state.phase {
-        case .live: Palette.green
-        case .opening, .connecting: Palette.blue
+        case .live: Tone.done.color
+        // Grey while it connects, as the connection pill is: blue is the agent working.
+        case .opening, .connecting: Palette.textSecondary
         case .stopped: Palette.textFaint
         case .idle: Palette.textFaint
         }

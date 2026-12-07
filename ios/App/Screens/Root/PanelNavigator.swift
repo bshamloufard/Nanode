@@ -140,7 +140,7 @@ struct PanelNavigator: View {
         let headerRow = insets.top + Layout.edgeVertical + Layout.tapTarget / 2
         let anchor = UnitPoint(x: machine > 0 ? 0.5 : 0, y: size.height > 0 ? headerRow / size.height : 0)
         return ZStack {
-            MainBackground(model: model)
+            Palette.background
             MainPanel(
                 model: model,
                 openSidebar: { settle(sidebar: 1) },
@@ -286,7 +286,7 @@ struct SettingsPresentation: Identifiable {
     let id = UUID()
 }
 
-/// The main panel's content: the glow, then a thread or the new-thread screen.
+/// The main panel's content: a thread or the new-thread screen.
 /// Reads `model.thread` itself so streaming does not re-render the navigator.
 private struct MainPanel: View {
     let model: any AppModel
@@ -338,20 +338,6 @@ private struct MainPanel: View {
     }
 }
 
-/// The main panel's surface: the background and the ambient glow in the
-/// open thread's hue.
-private struct MainBackground: View {
-    let model: any AppModel
-
-    var body: some View {
-        let tone = model.thread?.tone
-        ZStack {
-            Palette.background
-            AmbientGlow(tone: tone ?? .idle, intensity: tone == nil ? 1 : 0.75)
-        }
-    }
-}
-
 /// The machine panel for the open thread.
 private struct MachineHost: View {
     let model: any AppModel
@@ -400,7 +386,7 @@ private struct MachineScreen: View {
         switch view.phase {
         case .showing(let page):
             ZStack {
-                Palette.well
+                Palette.card
                 LiveViewScreen(page: page, interactive: view.userInControl && pageState == .ready, remote: remote,
                                onState: { state in pageState = state })
                     .id(page.id)

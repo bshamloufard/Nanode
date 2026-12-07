@@ -32,10 +32,15 @@ enum PressDepth {
 
 /// The press response every control shares: it compresses, releases with a
 /// spring, and fades while disabled.
+///
+/// The fade is for a control that cannot be used right now (a chip, an icon
+/// button). It is the one opacity laid over finished colours, so it is off
+/// wherever those colours already say it: a control that draws its own
+/// disabled look, and content that is still read though it cannot be
+/// pressed (a step, a settled approval, an expired artifact).
 struct PressEffect: ViewModifier {
     let isPressed: Bool
     var depth: PressDepth = .control
-    /// Off for controls that draw their own disabled look (the send button).
     var dimsWhenDisabled = true
     @Environment(\.isEnabled) private var isEnabled
 
@@ -69,21 +74,21 @@ extension ButtonStyle where Self == PressStyle {
 
 /// A capsule with a title. What it means picks the kind; how much room
 /// there is picks the size.
+///
+/// Every kind is grey. Emphasis is lightness: the primary action is the
+/// lightest thing in its place, and there is one of it. No button takes a
+/// state's colour as its fill or its outline.
 struct ActionButtonStyle: ButtonStyle {
     enum Kind {
-        /// The one primary action on a screen or a sheet: filled white.
+        /// The one primary action of a place: the light fill.
         case primary
         /// Everything else that is a real choice: a quiet fill.
         case secondary
-        /// An action in a state's colour: a soft fill and an outline.
-        case tinted(Color)
+        /// Removes something. A secondary button whose label is the
+        /// failed red, as the system's own destructive actions are.
+        case destructive
         /// A way out that should not compete: text only.
         case plain
-
-        /// Hands the turn to the user (take control, approve, review).
-        static var attention: Kind { .tinted(Palette.amber) }
-        /// Removes something.
-        static var destructive: Kind { .tinted(Palette.red) }
     }
 
     enum Size {
@@ -125,47 +130,58 @@ struct ActionButtonStyle: ButtonStyle {
     var fullWidth: Bool?
 
     func makeBody(configuration: Configuration) -> some View {
+        ActionButtonBody(style: self, configuration: configuration)
+    }
+}
+
+/// Reads whether the button is enabled, which a style cannot.
+private struct ActionButtonBody: View {
+    let style: ActionButtonStyle
+    let configuration: ButtonStyleConfiguration
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
         let pressed = configuration.isPressed
         configuration.label
-            .type(size.typeStyle, weight: weight)
+            .type(style.size.typeStyle, weight: weight)
             .lineLimit(1)
             .foregroundStyle(foreground)
             // A spinner in the label takes the title's colour.
             .tint(foreground)
-            .padding(.horizontal, size.padding)
-            .frame(maxWidth: fullWidth ?? (size == .large) ? .infinity : nil, minHeight: size.height)
+            .padding(.horizontal, style.size.padding)
+            .frame(maxWidth: style.fullWidth ?? (style.size == .large) ? .infinity : nil, minHeight: style.size.height)
             .background(background(pressed: pressed), in: .capsule)
-            .overlay {
-                if case .tinted(let color) = kind {
-                    Capsule().strokeBorder(Palette.outline(of: color), lineWidth: 1)
-                }
-            }
             .frame(minHeight: Layout.tapTarget)
             .contentShape(.rect)
-            .modifier(PressEffect(isPressed: pressed))
+            // Disabled is drawn here, as a colour.
+            .modifier(PressEffect(isPressed: pressed, dimsWhenDisabled: false))
+            .animation(Motion.pressDown, value: isEnabled)
     }
 
     private var weight: Font.Weight {
-        switch kind {
-        case .primary, .tinted: .semibold
-        case .secondary, .plain: .medium
+        switch style.kind {
+        case .primary: .semibold
+        case .secondary, .destructive, .plain: .medium
         }
     }
 
+    /// Disabled, every kind drops to the faint grey: it recedes, rather
+    /// than staying the lightest thing in its place at half strength.
     private var foreground: Color {
-        switch kind {
+        guard isEnabled else { return Palette.textFaint }
+        return switch style.kind {
         case .primary: Palette.onPrimary
         case .secondary: Palette.text
-        case .tinted(let color): color
+        case .destructive: Tone.failed.color
         case .plain: Palette.textSecondary
         }
     }
 
     private func background(pressed: Bool) -> Color {
-        switch kind {
-        case .primary: Palette.text
-        case .secondary: pressed ? Palette.fillStrong : Palette.fill
-        case .tinted(let color): Palette.wash(of: color, pressed: pressed)
+        guard isEnabled else { return style.kind == .plain ? .clear : Palette.fillQuiet }
+        return switch style.kind {
+        case .primary: pressed ? Palette.textStrong : Palette.text
+        case .secondary, .destructive: pressed ? Palette.fillStrong : Palette.fill
         case .plain: pressed ? Palette.fillQuiet : .clear
         }
     }
@@ -203,19 +219,25 @@ struct BusyLabel: View {
 // MARK: - Rows
 
 /// A wide target (a thread, a step, a suggestion): it highlights while
-/// pressed, and holds a fill while selected. The label brings its own
-/// padding (`Layout.rowPadding`).
+/// pressed, and holds that highlight while selected. The label brings its
+/// own padding (`Layout.rowPadding`).
+///
+/// The fills are overlays, because a row sits on any place: the backdrop,
+/// a card, a sheet. A press is one step lighter than the row already is.
+/// A row that cannot be pressed is still read, so it never fades.
 struct RowButtonStyle: ButtonStyle {
     var selected = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .contentShape(.rect)
-            .background(
-                configuration.isPressed ? Palette.fillQuiet : (selected ? Palette.field : .clear),
-                in: .rounded(Radius.row)
-            )
-            .modifier(PressEffect(isPressed: configuration.isPressed, depth: .row))
+            .background(fill(pressed: configuration.isPressed), in: .rounded(Radius.row))
+            .modifier(PressEffect(isPressed: configuration.isPressed, depth: .row, dimsWhenDisabled: false))
+    }
+
+    private func fill(pressed: Bool) -> Color {
+        if selected { return pressed ? Palette.fill : Palette.fillQuiet }
+        return pressed ? Palette.fillQuiet : .clear
     }
 }
 

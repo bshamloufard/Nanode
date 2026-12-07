@@ -120,14 +120,14 @@ private struct SecretEditor: Identifiable {
 struct SecretsNotice: View {
     var body: some View {
         HStack(alignment: .top, spacing: Spacing.m) {
-            Glyph("eye", color: Palette.amber)
+            Glyph("eye", color: Tone.user.color)
                 .padding(.top, Spacing.xxs)
             Text("Secrets are given to the agent in every one of your threads, as environment variables. The agent, and any program it runs, can read them. If the agent prints a secret, it is sent to the model provider with the rest of the conversation. Nanode hides secret values in the thread's history, but not in terminals.")
                 .type(.subtitle)
                 .foregroundStyle(Palette.textStrong)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .panel(tint: Palette.amber, outlined: true)
+        .panel()
     }
 }
 

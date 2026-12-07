@@ -2,6 +2,11 @@ import SwiftUI
 
 // Monospaced reading: a file, a diff, an artifact's text. One line height,
 // one inset, one set of colours for what a diff's line says.
+//
+// A diff is the one place a surface takes a hue: a run of added or removed
+// lines sits on a solid dark tint, because there the tint is the data. The
+// code on it stays grey, so it reads as code; the sign before it is the
+// mark.
 
 /// What a line says, which picks its colours.
 enum CodeTone: Equatable {
@@ -30,19 +35,27 @@ enum CodeTone: Equatable {
 
     var foreground: Color {
         switch self {
-        case .plain, .header: Palette.textStrong
-        case .added: Palette.green
-        case .removed: Palette.red
-        case .hunk: Palette.blue
+        case .plain, .added, .removed: Palette.textStrong
+        case .header: Palette.text
+        case .hunk: Palette.textTertiary
+        }
+    }
+
+    /// The colour of the line's sign ("+", "-"), where it has one.
+    fileprivate var sign: Color? {
+        switch self {
+        case .added: Tone.done.color
+        case .removed: Tone.failed.color
+        case .plain, .hunk, .header: nil
         }
     }
 
     var background: Color {
         switch self {
         case .plain, .header: .clear
-        case .added: Palette.wash(of: Palette.green)
-        case .removed: Palette.wash(of: Palette.red)
-        case .hunk: Palette.wash(of: Palette.blue)
+        case .added: Palette.rowAdded
+        case .removed: Palette.rowRemoved
+        case .hunk: Palette.card
         }
     }
 }
@@ -66,14 +79,23 @@ struct CodeLine: View, Equatable {
                     .foregroundStyle(Palette.textFaint)
                     .frame(minWidth: 28, alignment: .trailing)
             }
-            Text(text.isEmpty ? " " : DisplayText.line(text))
-                .foregroundStyle(tone.foreground)
-                .fixedSize()
+            line.fixedSize()
         }
         .type(.monoSmall, weight: tone == .header ? .semibold : .regular)
         .padding(.horizontal, Layout.pageMargin)
         .frame(minWidth: minWidth, minHeight: Self.height, alignment: .leading)
         .background(tone.background)
+    }
+
+    /// The line, with its sign in the tone's colour and the rest in grey.
+    private var line: Text {
+        let shown = text.isEmpty ? " " : DisplayText.line(text)
+        guard let sign = tone.sign, let first = shown.first else {
+            return Text(shown).foregroundStyle(tone.foreground)
+        }
+        let mark = Text(String(first)).foregroundStyle(sign)
+        let rest = Text(String(shown.dropFirst())).foregroundStyle(tone.foreground)
+        return Text("\(mark)\(rest)")
     }
 }
 
@@ -96,20 +118,22 @@ struct CodeScroll<Content: View>: View {
     }
 }
 
-/// A note over lines of code: a size, "cut at 1 MB".
+/// A note over lines of code: a size, "cut at 1 MB". A `flag` marks it as
+/// a warning (`flagged`).
 struct CodeNote: View {
     let text: String
-    var color: Color = Palette.textTertiary
+    var flag: Tone?
 
-    init(_ text: String, color: Color = Palette.textTertiary) {
+    init(_ text: String, flag: Tone? = nil) {
         self.text = text
-        self.color = color
+        self.flag = flag
     }
 
     var body: some View {
         Text(text)
+            .flagged(flag)
             .type(.caption)
-            .foregroundStyle(color)
+            .foregroundStyle(flag == nil ? Palette.textTertiary : Palette.textSecondary)
             .padding(.horizontal, Layout.pageMargin)
             .padding(.bottom, Spacing.s)
     }

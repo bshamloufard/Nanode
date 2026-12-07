@@ -57,7 +57,7 @@ struct SettingsSheet: View {
                     Button("Sign out") { confirmSignOut = true }
                         .buttonStyle(.action(.secondary, size: .large))
                     SettingsSection(title: "Danger zone") {
-                        SettingsLinkRow(label: "Delete account", systemImage: "trash", tint: Palette.red,
+                        SettingsLinkRow(label: "Delete account", systemImage: "trash", destructive: true,
                                         value: SettingsPage.deleteAccount)
                     }
                     BrandFooter(version: state.version)

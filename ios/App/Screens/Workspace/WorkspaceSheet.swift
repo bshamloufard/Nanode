@@ -140,7 +140,7 @@ private struct WorkspacePage: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Spacing.s) {
                 if let notice {
-                    Text(notice).cardCaption(Palette.amber)
+                    Text(notice).cardCaption(flag: .user)
                 }
                 // Lazy: a directory lists up to 2,000 entries.
                 LazyVStack(spacing: 0) {
@@ -169,7 +169,8 @@ private struct WorkspacePage: View {
     private func entryRow(_ entry: WorkspaceEntry) -> some View {
         let child = route.path.isEmpty ? entry.name : "\(route.path)/\(entry.name)"
         let label = HStack(spacing: Spacing.m) {
-            Glyph(symbol(entry.kind), color: entry.kind == .directory ? Palette.blue : Palette.textSecondary)
+            // A directory opens, so its glyph is at full strength; no hue.
+            Glyph(symbol(entry.kind), color: entry.kind == .directory ? Palette.text : Palette.textSecondary)
                 .frame(width: 22)
             Text(DisplayText.name(entry.name))
                 .type(.mono)
@@ -214,7 +215,7 @@ private struct WorkspacePage: View {
             let lines = body.split(separator: "\n", omittingEmptySubsequences: false)
             CodeScroll { _ in
                 CodeNote(truncated ? "\(size) · Showing the first 256 KB" : size,
-                         color: truncated ? Palette.amber : Palette.textTertiary)
+                         flag: truncated ? .user : nil)
                 ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
                     CodeLine(text: String(line), number: index + 1)
                 }
@@ -326,7 +327,7 @@ private struct DiffList: View {
                 .padding(.top, Spacing.s)
                 .padding(.bottom, Spacing.s)
                 if repo.truncated {
-                    CodeNote("This diff was cut at 1 MB.", color: Palette.amber)
+                    CodeNote("This diff was cut at 1 MB.", flag: .user)
                 }
                 ForEach(repo.lines) { line in
                     CodeLine(text: line.text, tone: CodeTone(line.kind), minWidth: width)

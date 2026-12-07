@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// A state dot. Pulsing (the prototype's tern-pulse: opacity 1 → .35, scale
+/// A state dot: the smallest mark, and where most of the app's colour
+/// lives. Pulsing (the prototype's tern-pulse: opacity 1 → .35, scale
 /// 1 → .8) means something is happening right now.
 struct StatusDot: View {
     /// Beside small text: a header's status line.
@@ -32,10 +33,10 @@ struct StatusDot: View {
     }
 }
 
-/// An amber dot with a ring that expands and fades (the prototype's
-/// tern-ring): the user is being asked for something.
+/// A dot in the user's colour with a ring that expands and fades (the
+/// prototype's tern-ring): the user is being asked for something.
 struct RingingDot: View {
-    var color: Color = Palette.amber
+    var color: Color = Tone.user.color
     var size: CGFloat = 8
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -71,6 +72,10 @@ struct RingingDot: View {
 }
 
 /// "Thinking": a highlight sweeps across dim text.
+///
+/// The second of the app's two gradients, and like the edge fade it is a
+/// mask: a band of the text grey, clear at both ends along an eased ramp,
+/// seen only through the letters. It moves no hue.
 struct ShimmerText: View {
     let text: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -85,28 +90,32 @@ struct ShimmerText: View {
                 .overlay {
                     GeometryReader { geo in
                         let w = geo.size.width
-                        LinearGradient(
-                            stops: [
-                                .init(color: Palette.text.opacity(0), location: 0),
-                                .init(color: Palette.text, location: 0.5),
-                                .init(color: Palette.text.opacity(0), location: 1),
-                            ],
-                            startPoint: .leading, endPoint: .trailing
-                        )
-                        .frame(width: w * 0.6)
-                        .keyframeAnimator(initialValue: -w * 0.6, repeating: true) { band, x in
-                            band.offset(x: x)
-                        } keyframes: { _ in
-                            KeyframeTrack {
-                                LinearKeyframe(-w * 0.6, duration: 0)
-                                LinearKeyframe(w * 1.2, duration: 1.6)
+                        LinearGradient(stops: Self.band, startPoint: .leading, endPoint: .trailing)
+                            .frame(width: w * 0.6)
+                            .keyframeAnimator(initialValue: -w * 0.6, repeating: true) { band, x in
+                                band.offset(x: x)
+                            } keyframes: { _ in
+                                KeyframeTrack {
+                                    LinearKeyframe(-w * 0.6, duration: 0)
+                                    LinearKeyframe(w * 1.2, duration: 1.6)
+                                }
                             }
-                        }
                     }
                     .mask(label)
                 }
         }
     }
+
+    /// Clear, up to the text grey at the middle, and back, along a
+    /// smoothstep: the band has no edge to see.
+    private static let band: [Gradient.Stop] = {
+        let samples = 12
+        return (0...samples).map { i in
+            let t = Double(i) / Double(samples)
+            let rise = 1 - abs(2 * t - 1)
+            return Gradient.Stop(color: Palette.text.opacity(rise * rise * (3 - 2 * rise)), location: t)
+        }
+    }()
 }
 
 /// A blinking block caret (the prototype's tern-caret).
@@ -178,9 +187,12 @@ struct Spinner: View {
     }
 }
 
-/// A state said in its colour: a mark, then a few words ("Needs your
-/// decision", "Approved", "Done"). The line over a sheet's or a card's
-/// title, and a turn's last word.
+/// A state, said: a mark in the tone's colour, then a few words in grey
+/// ("Needs your decision", "Approved", "Done"). The line over a sheet's or
+/// a card's title, and a turn's last word.
+///
+/// The colour is the mark's alone. The words never take it: a sentence in
+/// a hue is harder to read and says nothing the mark has not said.
 struct StatusLabel: View {
     enum Mark {
         /// Asking for the user: a dot with an expanding ring.
@@ -190,14 +202,14 @@ struct StatusLabel: View {
     }
 
     let text: String
-    let color: Color
+    let tone: Tone
     var mark: Mark = .dot
     /// A quieter second half ("1m 58s · $0.34").
     var detail: String?
 
-    init(_ text: String, color: Color, mark: Mark = .dot, detail: String? = nil) {
+    init(_ text: String, tone: Tone, mark: Mark = .dot, detail: String? = nil) {
         self.text = text
-        self.color = color
+        self.tone = tone
         self.mark = mark
         self.detail = detail
     }
@@ -205,17 +217,18 @@ struct StatusLabel: View {
     var body: some View {
         HStack(spacing: Spacing.s) {
             switch mark {
-            case .ringing: RingingDot(color: color)
-            case .dot: StatusDot(color: color)
+            case .ringing: RingingDot(color: tone.color)
+            case .dot: StatusDot(color: tone.color)
             case .symbol(let name):
                 Image(systemName: name)
                     .icon(.small)
-                    .foregroundStyle(color)
+                    .foregroundStyle(tone.color)
                     .accessibilityHidden(true)
             }
             Text(text)
                 .type(.label, weight: .semibold)
-                .foregroundStyle(color)
+                // Nothing happening is said more quietly.
+                .foregroundStyle(tone == .idle ? Palette.textSecondary : Palette.text)
             if let detail {
                 Text(detail)
                     .type(.label, weight: .regular)
@@ -223,6 +236,33 @@ struct StatusLabel: View {
             }
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+extension View {
+    /// Marks a line as a warning (`.user`) or an error (`.failed`): the
+    /// tone's glyph goes before it, in the tone's colour, and the words
+    /// keep their own grey. Nil marks nothing.
+    func flagged(_ tone: Tone?) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: Spacing.xs + Spacing.xxs) {
+            if let tone {
+                Image(systemName: tone.flagSymbol)
+                    .imageScale(.small)
+                    .foregroundStyle(tone.color)
+                    .accessibilityLabel(tone == .failed ? "Error" : "Warning")
+            }
+            self
+        }
+    }
+}
+
+private extension Tone {
+    var flagSymbol: String {
+        switch self {
+        case .failed: "exclamationmark.circle.fill"
+        case .done: "checkmark.circle.fill"
+        case .agent, .user, .idle: "exclamationmark.triangle.fill"
+        }
     }
 }
 

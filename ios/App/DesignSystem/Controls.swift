@@ -136,18 +136,19 @@ struct MenuGlyph: View {
     }
 }
 
-/// The round send button, the composer's primary action: dim until there is
-/// something to send, then white and slightly larger.
+/// The round send button, the composer's primary action: a quiet fill and
+/// a faint arrow until there is something to send, then the light fill,
+/// slightly larger.
 struct SendButton: View {
     let enabled: Bool
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            Glyph("arrow.up", color: Palette.onPrimary)
+            Glyph("arrow.up", color: enabled ? Palette.onPrimary : Palette.textFaint)
                 .fontWeight(.bold)
                 .frame(width: 36, height: 36)
-                .background(enabled ? Palette.text : Palette.textFaint, in: .circle)
+                .background(enabled ? Palette.text : Palette.fill, in: .circle)
                 .scaleEffect(enabled ? 1.08 : 1)
                 .animation(Motion.pressRelease, value: enabled)
                 .frame(width: Layout.tapTarget, height: Layout.tapTarget)
@@ -162,12 +163,13 @@ struct SendButton: View {
 
 extension View {
     /// A chip: a 36 pt capsule with a 44 pt target. It opens a menu or
-    /// makes a small choice. Tinted, it says the choice is not the default.
-    func chip(tint: Color? = nil) -> some View {
-        foregroundStyle(tint ?? Palette.textStrong)
+    /// makes a small choice. On, it says the choice is not the default:
+    /// the stronger fill and full-strength text, never a hue.
+    func chip(isOn: Bool = false) -> some View {
+        foregroundStyle(isOn ? Palette.text : Palette.textStrong)
             .padding(.horizontal, Spacing.m)
             .frame(height: 36)
-            .background(tint.map { Palette.wash(of: $0) } ?? Palette.fill, in: .capsule)
+            .background(isOn ? Palette.fillStrong : Palette.fill, in: .capsule)
             .frame(minHeight: Layout.tapTarget)
             .contentShape(.rect)
     }
@@ -197,7 +199,8 @@ struct ChipLabel: View {
     var systemImage: String?
     var mono = false
     var chevron: Chevron?
-    var tint: Color?
+    /// The choice is not the default.
+    var isOn = false
     /// False inside a chip composed from more than this label.
     fileprivate var drawsChip = true
 
@@ -210,7 +213,7 @@ struct ChipLabel: View {
     }
 
     var body: some View {
-        if drawsChip { content.chip(tint: tint) } else { content }
+        if drawsChip { content.chip(isOn: isOn) } else { content }
     }
 
     private var content: some View {
@@ -224,7 +227,7 @@ struct ChipLabel: View {
             if let chevron {
                 Image(systemName: chevron.rawValue)
                     .icon(.micro)
-                    .foregroundStyle(tint ?? Palette.textTertiary)
+                    .foregroundStyle(Palette.textTertiary)
             }
         }
     }
@@ -233,7 +236,8 @@ struct ChipLabel: View {
 // MARK: - Keys
 
 /// A key on a key row (the machine's and the terminal's). A latched
-/// modifier is filled in the user's colour.
+/// modifier takes the light fill, as a latched shift does on the system
+/// keyboard.
 struct KeyCap: View {
     private enum Face {
         case text(String)
@@ -271,7 +275,7 @@ struct KeyCap: View {
             .frame(minWidth: 34)
             .padding(.horizontal, Spacing.s)
             .frame(height: 36)
-            .background(latched ? Palette.amber : Palette.fill, in: .rounded(Radius.inset))
+            .background(latched ? Palette.text : Palette.fill, in: .rounded(Radius.inset))
             .frame(minHeight: Layout.tapTarget)
         }
         .buttonStyle(.press(.icon))
@@ -302,6 +306,7 @@ struct DisclosureButton: View {
     let title: String
     let expanded: Bool
     let action: () -> Void
+    @Environment(\.isEnabled) private var isEnabled
 
     init(_ title: String, expanded: Bool, action: @escaping () -> Void) {
         self.title = title
@@ -313,14 +318,18 @@ struct DisclosureButton: View {
         Button(action: action) {
             HStack(spacing: Spacing.xs) {
                 Text(title)
-                Image(systemName: "chevron.right")
-                    .icon(.micro)
-                    .rotationEffect(.degrees(expanded ? 90 : 0))
+                // With nothing to disclose it is a label: no chevron, and
+                // it stays as readable as it was.
+                if isEnabled {
+                    Image(systemName: "chevron.right")
+                        .icon(.micro)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                }
             }
             .type(.label)
             .foregroundStyle(Palette.textTertiary)
             .frame(minHeight: Layout.tapTarget)
         }
-        .buttonStyle(.press())
+        .buttonStyle(.press(dimsWhenDisabled: false))
     }
 }

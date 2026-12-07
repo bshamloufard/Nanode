@@ -60,6 +60,29 @@ final class GuardedTerminalView: TerminalView {
     }
 }
 
+private extension SwiftUI.Color {
+    /// The colour's sRGB components, clipped to the gamut: the emulator
+    /// keeps its colours as plain red, green and blue.
+    var sRGB: (red: Double, green: Double, blue: Double) {
+        let resolved = resolve(in: EnvironmentValues())
+        func clip(_ value: Float) -> Double { Double(min(max(value, 0), 1)) }
+        return (clip(resolved.red), clip(resolved.green), clip(resolved.blue))
+    }
+
+    /// For the emulator's colour table.
+    var terminalColor: SwiftTerm.Color {
+        let c = sRGB
+        func wide(_ value: Double) -> UInt16 { UInt16((value * 65535).rounded()) }
+        return SwiftTerm.Color(red: wide(c.red), green: wide(c.green), blue: wide(c.blue))
+    }
+
+    /// In plain sRGB, which the emulator reads its components back from.
+    var terminalUIColor: UIColor {
+        let c = sRGB
+        return UIColor(red: c.red, green: c.green, blue: c.blue, alpha: 1)
+    }
+}
+
 /// The emulator on screen, fed through the model's `TerminalPipe`.
 struct TerminalSurfaceView: UIViewRepresentable {
     let pipe: TerminalPipe
@@ -82,10 +105,15 @@ struct TerminalSurfaceView: UIViewRepresentable {
         options.enableOsc8Hyperlinks = true
         let view = GuardedTerminalView(frame: .zero, font: Self.font, options: options)
         view.terminalDelegate = context.coordinator
-        view.nativeBackgroundColor = UIColor(Palette.backdrop)
-        view.nativeForegroundColor = UIColor(Palette.text)
-        view.caretColor = UIColor(Palette.textStrong)
-        view.backgroundColor = UIColor(Palette.backdrop)
+        // The app's own greys and signals, not the emulator's stock table.
+        view.installColors(TerminalPalette.ansi.map(\.terminalColor))
+        view.nativeBackgroundColor = TerminalPalette.background.terminalUIColor
+        view.nativeForegroundColor = TerminalPalette.foreground.terminalUIColor
+        view.caretColor = TerminalPalette.caret.terminalUIColor
+        view.selectedTextBackgroundColor = TerminalPalette.selection.terminalUIColor
+        // Not `backgroundColor`: the emulator paints its background with its
+        // layer and clears before it draws, so a view background (which
+        // UIKit draws itself, into an opaque bitmap) leaves it on black.
         view.keyboardAppearance = .dark
         view.optionAsMetaKey = true
         // Touch has no hover: OSC 8 links are underlined and a tap hands

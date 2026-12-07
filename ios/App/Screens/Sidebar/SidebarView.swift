@@ -146,7 +146,7 @@ struct SidebarView: View {
         }
         .overlay(alignment: .topTrailing) {
             if alert {
-                StatusDot(color: Palette.red)
+                StatusDot(color: Tone.failed.color)
                     .padding(Spacing.xxs)
                     .background(Palette.backdrop, in: .circle)
                     .offset(x: Spacing.xxs, y: -Spacing.xxs)
@@ -207,7 +207,8 @@ struct SidebarView: View {
             if group != .earlier { Text("\(count)") }
         }
         .type(.label, weight: .semibold)
-        .foregroundStyle(group == .needsYou ? Palette.amber : Palette.textTertiary)
+        // Every group's label is the same grey: the rows' dots say whose turn it is.
+        .foregroundStyle(Palette.textTertiary)
         .padding(.horizontal, Layout.rowPadding)
         .padding(.bottom, Spacing.s)
         .accessibilityElement(children: .combine)
@@ -221,7 +222,7 @@ struct SidebarView: View {
             select(row.id)
         } label: {
             HStack(alignment: .top, spacing: Spacing.m) {
-                StatusDot(color: row.dotColor, pulsing: row.pulsing)
+                StatusDot(color: row.tone.color, pulsing: row.pulsing)
                     .padding(.top, 6)
                 VStack(alignment: .leading, spacing: Spacing.xxs) {
                     Text(row.title)
@@ -230,7 +231,7 @@ struct SidebarView: View {
                         .lineLimit(2)
                     Text(row.subtitle)
                         .type(.subtitle)
-                        .foregroundStyle(row.tone == .failed ? Palette.red : Palette.textSecondary)
+                        .foregroundStyle(Palette.textSecondary)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
@@ -271,13 +272,6 @@ private extension ThreadGroup {
 }
 
 private extension ThreadRowState {
-    var dotColor: Color {
-        switch tone {
-        case .idle: Palette.textFaint
-        default: tone.color
-        }
-    }
-
     var accessibilityText: String {
         var parts = [title, subtitle]
         if unread { parts.append("unread") }

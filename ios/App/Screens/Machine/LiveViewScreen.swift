@@ -41,8 +41,8 @@ struct LiveViewScreen: UIViewRepresentable {
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.isOpaque = false
-        webView.backgroundColor = UIColor(Palette.well)
-        webView.scrollView.backgroundColor = UIColor(Palette.well)
+        webView.backgroundColor = UIColor(Palette.card)
+        webView.scrollView.backgroundColor = UIColor(Palette.card)
         webView.scrollView.isScrollEnabled = false
         webView.scrollView.bounces = false
         webView.scrollView.contentInsetAdjustmentBehavior = .never
