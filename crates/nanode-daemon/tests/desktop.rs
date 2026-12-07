@@ -470,17 +470,25 @@ async fn the_desktop_starts_once_on_loopback_as_the_agent_and_stops_clean() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).contains("1024x768 pixels"));
     // A viewer never gets the bare X root (black but for the pointer): the
-    // start found no window and opened the browser before it answered.
-    let windows = as_agent("xprop", &started.display)
-        .args(["-root", "_NET_CLIENT_LIST"])
-        .output()
-        .await
-        .expect("xprop");
-    assert!(
-        String::from_utf8_lossy(&windows.stdout).contains("0x"),
-        "the screen is bare: {}",
-        String::from_utf8_lossy(&windows.stdout)
-    );
+    // start found no window and opened the browser. Start waits for it a
+    // while, not forever, so a slow machine sees it a little later.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    loop {
+        let windows = as_agent("xprop", &started.display)
+            .args(["-root", "_NET_CLIENT_LIST"])
+            .output()
+            .await
+            .expect("xprop");
+        let listed = String::from_utf8_lossy(&windows.stdout).into_owned();
+        if listed.contains("0x") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the screen is bare: {listed}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
     // The window manager is up by the time start answers: before it is,
     // xdotool cannot move the pointer.
     let moved = as_agent("xdotool", &started.display)

@@ -170,6 +170,9 @@ pub struct BrowserConfig {
 pub struct Browser {
     config: BrowserConfig,
     state: tokio::sync::Mutex<State>,
+    /// The kernel refused Chromium's sandbox once: later starts go without
+    /// it, not through the seconds a refused start takes.
+    unsandboxed: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -232,6 +235,7 @@ impl Browser {
                 first_ref: 1,
                 ..State::default()
             }),
+            unsandboxed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -750,11 +754,14 @@ impl Browser {
         // Chromium will not run as root with its sandbox; as the agent user
         // it uses it when the kernel allows, and is retried without it when
         // not (the sandbox VM is the boundary either way).
+        use std::sync::atomic::Ordering::Relaxed;
         let as_root = self.config.runner.user().is_none() && crate::users::is_root();
-        match self.spawn(&bin, screen, as_root).await {
+        let without = as_root || self.unsandboxed.load(Relaxed);
+        match self.spawn(&bin, screen, without).await {
             Ok(running) => Ok(running),
-            Err((message, stderr)) if !as_root && stderr.contains("sandbox") => {
+            Err((message, stderr)) if !without && stderr.contains("sandbox") => {
                 tracing::warn!(%message, "the browser's sandbox is unavailable; starting it without");
+                self.unsandboxed.store(true, Relaxed);
                 self.spawn(&bin, screen, true).await.map_err(|(m, _)| m)
             }
             Err((message, _)) => Err(message),
