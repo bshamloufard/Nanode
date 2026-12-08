@@ -4,7 +4,7 @@
 //! daemon's socket is (Pi's environment holds no `NANODE_*` variable).
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde_json::json;
 
@@ -20,15 +20,16 @@ pub const PROVIDER: &str = "nanode";
 pub const EXTENSION_CONFIG: &str = "nanode.json";
 
 /// Everything the files depend on.
-pub struct PiFiles<'a> {
-    pub agent_dir: &'a Path,
+pub struct PiFiles {
+    pub agent_dir: PathBuf,
     pub forwarder: SocketAddr,
-    pub model: &'a str,
-    pub socket: &'a Path,
-    pub notes: &'a Path,
+    /// The only model the files declare, and Pi's default.
+    pub model: String,
+    pub socket: PathBuf,
+    pub notes: PathBuf,
 }
 
-impl PiFiles<'_> {
+impl PiFiles {
     /// The files, for [`crate::agentfs::write_as_agent`]: the agent owns
     /// the agent directory, so the agent writes them.
     pub fn files(&self) -> WriteFiles {
@@ -181,11 +182,11 @@ mod tests {
     fn the_files_name_the_forwarder_and_only_the_dummy_key() {
         let dir = tempfile::tempdir().expect("tmp");
         let files = PiFiles {
-            agent_dir: dir.path(),
+            agent_dir: dir.path().to_path_buf(),
             forwarder: "127.0.0.1:4321".parse().unwrap(),
-            model: "nanode-test-model",
-            socket: Path::new("/var/lib/nanode/run/daemon.sock"),
-            notes: Path::new("/var/lib/nanode/notes.md"),
+            model: "nanode-test-model".to_owned(),
+            socket: PathBuf::from("/var/lib/nanode/run/daemon.sock"),
+            notes: PathBuf::from("/var/lib/nanode/notes.md"),
         };
         crate::agentfs::write_here(&files.files()).expect("write");
         let models: serde_json::Value =

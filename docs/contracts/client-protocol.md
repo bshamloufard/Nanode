@@ -88,7 +88,7 @@ running copy of the service and start again when it restarts.
 | `POST /v1/threads` | `id` (a UUID the client chooses), `title?` (when absent the server takes the start of the first message, else `New thread`), `repo?` (`{provider: "github", owner, name, base_branch?}`; when `base_branch` is absent the control plane fills in the repository's default branch), `model?`, `effort?` (one of the model's `efforts` from `GET /v1/models`, else 400 `invalid_request`; absent leaves the model's default), `message?` (`{client_msg_id, text, mode?}`) | `Thread`, 201 when created | Same `id` from the same user: 200 with the existing `Thread`; the body is ignored and the message is not sent again. An `id` another user holds: 409 `thread_id_taken`. A `message.client_msg_id` the user already used in another thread: 400 `invalid_request`, and nothing is created. |
 | `GET /v1/threads` | query `include_archived?` (default false) | `{threads: [Thread]}`, by `last_activity_at`, newest first | Safe |
 | `GET /v1/threads/{id}` | | `Thread` | Safe |
-| `PATCH /v1/threads/{id}` | `title?`, `archived?` | `Thread` | Sets values; repeating has no further effect |
+| `PATCH /v1/threads/{id}` | `title?`, `archived?`, `model?` (an `id` from `GET /v1/models`, else 400 `unknown_model`), `effort?` (one of that model's `efforts`, else 400 `invalid_request`) | `Thread` | Sets values; repeating has no further effect |
 | `DELETE /v1/threads/{id}` | | 202. The thread enters `deleting`; its sandboxes, capsules, artifacts and events are removed in the background, then the thread itself. | 202 while `deleting`; 404 once it is gone |
 | `PUT /v1/threads/{id}/read` | `seq` | 204. Sets `last_read_seq` to the larger of its current value and `seq`, capped at `last_seq`. | Never moves backwards, so repeats are harmless |
 | `GET /v1/threads/{id}/events` | query `after_seq` or `before_seq` (not both; default `after_seq=0`), `limit` (default 500; a value outside 1 to 2000 is clamped into that range, not refused) | `{events: [Event], last_seq}` | Safe |
@@ -104,6 +104,24 @@ running copy of the service and start again when it restarts.
 | `POST /v1/threads/{id}/desktop/live-view` | | `{url, kind, expires_at}`; needs an `active` thread | Each call signs a new URL, and counts against the limits below |
 | `POST /v1/threads/{id}/desktop/control` | `holder` (`user`, `agent`) | 204. `user` needs an open live view of this thread (409 `desktop_unavailable` otherwise) | Sets the holder; repeating has no further effect |
 | `POST /v1/threads/{id}/desktop/keepalive` | | 204. The user still drives the desktop: the idle clock starts again. Needs an `active` thread (409 `thread_not_active`), an open live view of it and the user holding control (409 `desktop_unavailable` otherwise) | Each call moves the clock, and counts against the limit below |
+
+**Changing the model.** `PATCH …` with `model` or `effort` sets what the
+thread runs on from its next turn; a turn never changes model or effort
+part way. The two are set together: `model` without `effort` runs at that
+model's default, and `effort` without `model` keeps the thread's model
+(and must be one it takes). The `Thread` answered, and the `thread.patch`
+every client of the user receives, show the new values at once.
+
+They take effect when the thread is next idle: no turn open and no
+message waiting for one. That is at once for an idle thread, or one with
+no machine running; otherwise when the open turn ends, and a message
+queued or steered into that turn runs in it, on the model it started
+with. A message sent after the change, once the thread is idle, starts a
+turn on the new model. Changing it again before then replaces the
+change. A new model or effort starts a new prompt cache: the first call
+of that turn reads none of the thread's earlier cache. A model call is
+allowed only the model the thread runs on at that moment, as before; the
+change never lets a thread call a model `GET /v1/models` does not list.
 
 `GET /v1/threads/{id}/events` returns events in ascending `seq` order in
 both directions. With `after_seq=s` it returns the first `limit` events with
@@ -213,10 +231,12 @@ route answers `artifact_not_found`.
 }
 ```
 
-- `effort` is present only when the thread was created with one. The model
-  proxy sets it as `output_config.effort` on every model call the thread
-  makes, so it is fixed for the thread's life and never breaks the prompt
-  cache. Absent, each call runs at the model's own default.
+- `model` and `effort` are what the thread's next turn runs on: the ones
+  it was created with, or the last ones `PATCH` set (see Changing the
+  model below). `effort` is absent when the model's own default applies.
+  The model proxy sets it as `output_config.effort` on every model call
+  the thread makes, so it is the same on every call of a turn and never
+  breaks the prompt cache inside one.
 - `state` is one of the lifecycle states in [data-model.md](data-model.md).
   A client that wants only the plan's three states maps `waking`, `active`
   and `pausing` to active, `warm` and `archiving` to warm, and `cold` and

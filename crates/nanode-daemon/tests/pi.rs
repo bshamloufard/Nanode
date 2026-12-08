@@ -505,6 +505,63 @@ async fn killing_pi_fails_the_turn_restarts_it_and_three_crashes_stop_the_restar
     );
 }
 
+/// Daemon-protocol.md, Model changes: `config` takes effect at the next
+/// run. Pi is started again between runs, on the same session, with its
+/// files naming only the new model; that is not a harness death.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_model_runs_from_the_next_turn_on_the_same_session() {
+    let pi = pi_or_skip!("a_new_model_runs_from_the_next_turn_on_the_same_session");
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
+    let first_pi = wait_pi(s.daemon.pid, &[]).await;
+    s.cp.input(1, MessageMode::Queue, "BASH:sleep 2; echo on the first model");
+    let turn =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    s.cp.wait_event("item.started", |e| item(e)["kind"] == "tool_call")
+        .await;
+
+    // Told during the run: the run keeps its model to the end.
+    const OTHER: &str = "nanode-other-model";
+    s.cp.config(OTHER);
+    completed(&s.cp, turn).await;
+    assert!(
+        s.cp.model_requests()
+            .iter()
+            .all(|r| r.body["model"] == common::MODEL),
+        "the open run changed model"
+    );
+
+    // The next input runs on the new model, in the same session.
+    s.cp.input(2, MessageMode::Queue, "now on the other model");
+    let second = s.cp.wait_nth("turn.started", 1).await;
+    let done = completed(&s.cp, second.turn_id.expect("turn")).await;
+    assert_eq!(done.data["status"], "completed");
+    let last = s.cp.model_requests().last().cloned().expect("a model call");
+    assert_eq!(last.body["model"], OTHER);
+    let history = last.body["messages"].to_string();
+    assert!(history.contains("on the first model"), "{history}");
+
+    // Pi was started again, quietly; its files name only the new model.
+    assert!(!common::pi_pids(s.daemon.pid).contains(&first_pi));
+    assert!(
+        !unique(s.cp.events())
+            .iter()
+            .any(|e| e.event_type == "notice" && e.data["code"] == "harness_restarted"),
+        "a model change is not a crash"
+    );
+    let models: Value = serde_json::from_str(
+        &std::fs::read_to_string(s.sb.home.join("pi-agent/models.json")).expect("models.json"),
+    )
+    .expect("json");
+    assert_eq!(models["providers"]["nanode"]["models"][0]["id"], OTHER);
+    assert_eq!(
+        models["providers"]["nanode"]["models"].as_array().map(Vec::len),
+        Some(1)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_repository_is_cloned_through_the_git_proxy_with_the_credential_helper() {
     let pi = pi_or_skip!("the_repository_is_cloned_through_the_git_proxy_with_the_credential_helper");

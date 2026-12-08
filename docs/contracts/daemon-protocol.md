@@ -349,6 +349,7 @@ connection at a time; a second waits for the first to be answered.
 |---|---|---|
 | `welcome` | above | Reply to `hello` |
 | `event.ack` | `n`, `seq` | Everything up to `n` is taken; `seq` is what `n` became, omitted when the event was dropped |
+| `config` | `model` | The thread's model is now `model`, in place of `welcome.config.model` (see Model changes below) |
 | `input` | `seq`, `kind` (`message`, `trigger`), `mode` (`queue`, `steer`; required, and always `queue` for a trigger), `text`, `source?` | Deliver to the harness |
 | `abort` | `reason` (`user`, `max_turn`, `no_events`), `through_input_seq` | Stop the open turn. `through_input_seq` is the thread's newest input when the abort was asked for. |
 | `approval.resolved` | `approval_id`, `decision` (`approved`, `denied`, `cancelled`) | Answer to an earlier `approval.request` |
@@ -559,6 +560,23 @@ fails with `unavailable`.
   the harness resuming its session, posts a `notice` (`harness_restarted`),
   and hands the restarted harness the inputs it was still holding, in `seq`
   order.
+
+### Model changes
+
+A thread's model changes only while it is idle (data-model.md, Model
+changes). Before it sends an input, the control plane compares the
+thread's model with the last one this connection gave the daemon (in
+`welcome` or `config`) and, when they differ, sends `config` first. So
+the daemon always knows the model before the input that should run on it,
+and a daemon that is told nothing keeps the model it has.
+
+The daemon takes the model from `welcome.config.model` and from `config`,
+whichever came last, also in the `welcome` of a daemon resumed after a
+pause. When its harness is not running that model, it changes it before
+it hands the harness its next input, and only while no run is open and
+the harness holds no input; inputs wait meanwhile. How the harness
+changes model is [harness-pi.md](harness-pi.md)'s. Effort is the model
+proxy's alone: the daemon is not told it.
 
 ### Turn limits
 

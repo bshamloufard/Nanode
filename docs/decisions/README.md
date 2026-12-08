@@ -30,3 +30,4 @@ decision always overrides. Newest last.
 | [0022](0022-ios-app-architecture.md) | The iOS app: a Swift package (wire types, the log, the engine) under SwiftUI screens that take values; how the design meets the backend | Provisional |
 | [0023](0023-ios-colour-language.md) | The iOS app's colour: grey is the material, hue is a signal on a mark, nothing glows ([`ios-colour.md`](../ios-colour.md)) | Provisional |
 | [0024](0024-ios-machine-deck.md) | The iOS machine panel: one screen frame that never moves, seen through a camera; the app owns every touch and sends the machine a pointer, buttons and keys ([spec](../specs/ios-machine-deck.md)) | Provisional; run against a real machine on the local stack, not on a phone |
+| [0025](0025-changing-a-threads-model.md) | A thread's model and effort can change; the change waits for the thread to be idle, so the proxy still allows one model at a time | Provisional |

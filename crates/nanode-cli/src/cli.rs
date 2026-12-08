@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use clap::{Parser, Subcommand};
-use nanode_proto::client::{CreateThread, EventsQuery, FileKind, FilesResult, NewMessage};
+use nanode_proto::client::{CreateThread, EventsQuery, FileKind, FilesResult, NewMessage, PatchThread};
 use nanode_proto::common::{
     ApprovalDecision, ControlHolder, MessageMode, RepoProvider, RepoRef, ThreadState, TurnStatus,
 };
@@ -100,6 +100,17 @@ pub enum Command {
     Delete {
         /// The thread.
         thread: Uuid,
+    },
+    /// Change the model (and its effort) the thread runs on, from its next
+    /// turn; a running turn keeps its own.
+    Model {
+        /// The thread.
+        thread: Uuid,
+        /// The model (default: the thread's own, to change only `--effort`).
+        model: Option<String>,
+        /// The effort, one the model takes (default: the model's own).
+        #[arg(long)]
+        effort: Option<String>,
     },
     /// Abort the thread's running turn.
     Abort {
@@ -436,6 +447,32 @@ async fn dispatch(args: Args) -> anyhow::Result<ExitCode> {
             ctx.api.delete_thread(thread).await?;
             ctx.print(&json!({ "thread_id": thread, "deleting": true }), |v| {
                 format!("Deleting thread {}.", v["thread_id"].as_str().unwrap_or(""))
+            });
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Model {
+            thread,
+            model,
+            effort,
+        } => {
+            if model.is_none() && effort.is_none() {
+                anyhow::bail!("name a model, an --effort, or both");
+            }
+            let patch = PatchThread {
+                model,
+                effort,
+                ..PatchThread::default()
+            };
+            let t = ctx.api.patch_thread(thread, &patch).await?;
+            ctx.print(&serde_json::to_value(&t)?, |t| {
+                let effort = t["effort"]
+                    .as_str()
+                    .map(|e| format!(" at {e}"))
+                    .unwrap_or_default();
+                format!(
+                    "From the next turn: {}{effort}.",
+                    t["model"].as_str().unwrap_or("")
+                )
             });
             Ok(ExitCode::SUCCESS)
         }

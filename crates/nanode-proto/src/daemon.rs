@@ -72,6 +72,8 @@ tagged_union! {
         "welcome" => Welcome(Welcome),
         /// Events up to `n` are taken.
         "event.ack" => EventAck(EventAck),
+        /// The thread's model changed; it holds from the next run.
+        "config" => Config(ConfigChange),
         /// An input to deliver to the harness.
         "input" => Input(Input),
         /// Stop the open turn.
@@ -402,6 +404,14 @@ pub struct EventAck {
     /// What `n` became; omitted when the event was dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<i64>,
+}
+
+/// `config`: what of `welcome.config` changed since. Sent before the
+/// first input that should run on it (daemon-protocol.md, Model changes).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigChange {
+    /// The thread's model, in place of `welcome.config.model`.
+    pub model: String,
 }
 
 /// `input`.

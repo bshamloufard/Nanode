@@ -614,6 +614,13 @@ impl Cp {
         }));
     }
 
+    /// Sends `config`: the thread's model changed.
+    pub fn config(&self, model: &str) {
+        self.send(ControlToDaemon::Config(nanode_proto::daemon::ConfigChange {
+            model: model.into(),
+        }));
+    }
+
     pub fn abort(&self, through: i64) {
         self.send(ControlToDaemon::Abort(nanode_proto::daemon::Abort {
             reason: nanode_proto::AbortReason::User,

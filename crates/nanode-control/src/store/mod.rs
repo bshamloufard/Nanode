@@ -171,7 +171,7 @@ impl Store {
 }
 
 /// The columns of `threads` that [`ThreadRow`] reads.
-pub(crate) const THREAD_COLS: &str = "id, user_id, title, repo, model, effort, state, state_since, state_deadline, rev, \
+pub(crate) const THREAD_COLS: &str = "id, user_id, title, repo, model, effort, next_model, next_effort, state, state_since, state_deadline, rev, \
      generation, waiting_for_slot_at, last_seq, last_read_seq, last_input_seq, delivered_input_seq, \
      last_activity_at, last_used_at, open_turn_id, turn_started_at, last_daemon_output_at, pending_abort, \
      abort_requested_at, recovery_turn_id, daemon_boot_id, acked_event_n, wake_attempts, archived_at, \
@@ -192,10 +192,15 @@ pub struct ThreadRow {
     pub title: String,
     /// Repository, as the client protocol's `repo` object.
     pub repo: Option<Value>,
-    /// Model.
+    /// The model it runs on now: the only one the model proxy allows.
     pub model: String,
-    /// Effort; `None` for the model's default.
+    /// Its effort; `None` for the model's default.
     pub effort: Option<String>,
+    /// A model the user chose that waits for the thread to be idle
+    /// (data-model.md, Model changes).
+    pub next_model: Option<String>,
+    /// That choice's effort; `None` for the model's default.
+    pub next_effort: Option<String>,
     /// Lifecycle state.
     pub state: String,
     /// When it entered the state.
@@ -295,6 +300,20 @@ impl ThreadRow {
         self.repo.clone().and_then(|v| serde_json::from_value(v).ok())
     }
 
+    /// The model the thread's next turn runs on: a change waiting for the
+    /// thread to be idle, else the one it runs on now.
+    pub fn chosen_model(&self) -> &str {
+        self.next_model.as_deref().unwrap_or(&self.model)
+    }
+
+    /// The effort that goes with [`Self::chosen_model`].
+    pub fn chosen_effort(&self) -> Option<&str> {
+        match &self.next_model {
+            Some(_) => self.next_effort.as_deref(),
+            None => self.effort.as_deref(),
+        }
+    }
+
     /// Whether inputs wait above the daemon's mark.
     pub fn has_pending_inputs(&self) -> bool {
         self.last_input_seq > self.delivered_input_seq
@@ -346,8 +365,8 @@ impl ThreadRow {
             id: self.id,
             title: self.title.clone(),
             repo: self.repo(),
-            model: self.model.clone(),
-            effort: self.effort.clone(),
+            model: self.chosen_model().to_owned(),
+            effort: self.chosen_effort().map(str::to_owned),
             state: self.state(),
             rev: self.rev,
             last_seq: self.last_seq,

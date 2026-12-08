@@ -27,6 +27,7 @@ $NANODE_WORKSPACE/                 default /workspace; one directory per reposit
 cd $NANODE_WORKSPACE/<repo or .>
 PI_CODING_AGENT_DIR=$NANODE_HOME/pi-agent PI_OFFLINE=1 \
   pi --mode rpc --session-dir $NANODE_HOME/pi-sessions --session-id <thread_id> \
+     --provider nanode --model <model> \
      --no-approve --no-extensions -e <extensions dir>/index.ts
 ```
 
@@ -35,6 +36,10 @@ PI_CODING_AGENT_DIR=$NANODE_HOME/pi-agent PI_OFFLINE=1 \
   (no `/v1`) and the literal dummy key `nanode-dummy-key`. The model entry
   sets `"reasoning": true` and `"compat": {"forceAdaptiveThinking": true}`
   and declares no `promptCache`, so Pi's cache warming stays off.
+- `models.json` declares only the thread's current model, and
+  `--provider`/`--model` name it, so Pi runs it also when the session it
+  resumes was last on another model (without them Pi would restore the
+  session's model).
 - `settings.json` sets the default provider and model,
   `"defaultProjectTrust": "never"` and `"cacheWarming": "off"`. Steering and
   follow-up modes stay at Pi's default, `one-at-a-time`.
@@ -63,6 +68,15 @@ PI_CODING_AGENT_DIR=$NANODE_HOME/pi-agent PI_OFFLINE=1 \
 When a session is restored into a directory that differs from the one in the
 session header, the daemon rewrites the header's `cwd` before starting Pi.
 Pi refuses to start otherwise.
+
+**Changing model.** Pi learns its models when it starts. When the
+thread's model changes (daemon-protocol.md, Model changes), the daemon
+waits until Pi is idle (no run open, no command in flight, no input
+handed to it), stops it, writes `models.json` and `settings.json` for the
+new model, and starts it again on the same session with the new
+`--model`. The inputs that waited go to the new Pi. This is not a harness
+death: no notice is posted and it does not count toward the restart
+limit.
 
 ## Inputs
 
