@@ -20,7 +20,7 @@ struct ArtifactViewer: View {
             Palette.background.ignoresSafeArea()
             content
         }
-        .safeAreaInset(edge: .top, spacing: 0) { header }
+        .safeAreaBar(edge: .top, spacing: 0) { header }
         // The app switcher's snapshot shows no artifact.
         .overlay {
             if scenePhase != .active {

@@ -1,0 +1,184 @@
+import SwiftUI
+
+/// The bar a message is written in: the new-thread page's task and a
+/// thread's composer. There is one, so both read and move alike.
+///
+/// At rest it is one thin line, the prompt and send, and the page above it
+/// keeps the room. While the user writes (the field has the keyboard) it
+/// opens into two rows: the words, and under them what goes with them
+/// (`accessories`: the branch, the model, how to deliver) beside send. The
+/// choices show only while there is a message to apply them to; with none
+/// (a thread between turns) the bar stays one line.
+///
+/// Where the bar sits is its page's: while the user writes the keyboard
+/// holds the bottom, and the page places it with
+/// `floatingBarInset(onKeyboard: writing)`.
+///
+/// `writing` is the page's state, and it is the field's editing, both
+/// ways: the field sets it when it takes or gives up the keyboard, and the
+/// page sets it to open or close the bar. The field is UIKit's, not a
+/// `TextField` with a `FocusState`: the bar is placed with `safeAreaBar`
+/// (for the scroll edge effect), and in a `safeAreaBar` `FocusState` never
+/// changes, read or written (Apple's known issue 158720838).
+struct ComposerBar<Accessories: View>: View {
+    let prompt: String
+    @Binding var writing: Bool
+    /// The words, trimmed and never empty. The bar empties itself after.
+    let send: (String) -> Void
+    @ViewBuilder var accessories: Accessories
+
+    /// What is being written belongs to the bar, beside its field.
+    @State private var draft = ""
+    @Namespace private var bar
+
+    private var open: Bool { writing }
+    private var text: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        Group(subviews: accessories) { choices in
+            // With nothing to choose it stays one line while open too.
+            let rows = open && !choices.isEmpty
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .bottom, spacing: 0) {
+                    field
+                    if !rows { sendButton }
+                }
+                if rows {
+                    HStack(spacing: 0) {
+                        ForEach(choices) { $0 }
+                        Spacer(minLength: 0)
+                        sendButton
+                    }
+                    .transition(.opacity)
+                }
+            }
+        }
+        .padding(Layout.barInset)
+        .floatingBar()
+        .animation(Motion.pop(), value: open)
+    }
+
+    private var field: some View {
+        ComposerField(prompt: prompt, text: $draft, editing: $writing)
+            // On a chip's label, so the words and the choices under them
+            // start on one line.
+            .padding(.horizontal, Layout.barText)
+            .padding(.vertical, Spacing.s)
+            .frame(maxWidth: .infinity, minHeight: Layout.tapTarget, alignment: .leading)
+            .contentShape(.rect)
+            .onTapGesture { writing = true }
+    }
+
+    /// Send moves from the end of the line to the end of the choices: one
+    /// button, so it travels there rather than fading out and in.
+    private var sendButton: some View {
+        SendButton(enabled: !text.isEmpty, action: submit)
+            .matchedGeometryEffect(id: "send", in: bar)
+    }
+
+    private func submit() {
+        guard !text.isEmpty else { return }
+        send(text)
+        draft = ""
+    }
+}
+
+/// The bar's field: a text view in the body style that grows to six lines
+/// and then scrolls. It reports when it takes and gives up the keyboard
+/// (`editing`), and takes or gives it up when told to.
+private struct ComposerField: UIViewRepresentable {
+    let prompt: String
+    @Binding var text: String
+    @Binding var editing: Bool
+
+    private static let lines: CGFloat = 6
+
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        let font = UIFontMetrics(forTextStyle: .body)
+            .scaledFont(for: .systemFont(ofSize: TypeStyle.body.size, weight: .regular))
+        view.font = font
+        view.adjustsFontForContentSizeCategory = true
+        view.textColor = UIColor(Palette.text)
+        view.tintColor = UIColor(Palette.text)
+        view.backgroundColor = .clear
+        view.textContainerInset = .zero
+        view.textContainer.lineFragmentPadding = 0
+        view.isScrollEnabled = false
+        view.accessibilityLabel = prompt
+        view.delegate = context.coordinator
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let placeholder = UILabel()
+        placeholder.text = prompt
+        placeholder.font = font
+        placeholder.adjustsFontForContentSizeCategory = true
+        placeholder.textColor = UIColor(Palette.textTertiary)
+        placeholder.isAccessibilityElement = false
+        placeholder.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(placeholder)
+        NSLayoutConstraint.activate([
+            placeholder.leadingAnchor.constraint(equalTo: view.frameLayoutGuide.leadingAnchor),
+            placeholder.trailingAnchor.constraint(lessThanOrEqualTo: view.frameLayoutGuide.trailingAnchor),
+            placeholder.topAnchor.constraint(equalTo: view.frameLayoutGuide.topAnchor),
+        ])
+        context.coordinator.placeholder = placeholder
+        return view
+    }
+
+    func updateUIView(_ view: UITextView, context: Context) {
+        context.coordinator.field = self
+        context.coordinator.placeholder?.text = prompt
+        view.accessibilityLabel = prompt
+        if view.text != text {
+            view.text = text
+            context.coordinator.textChanged(view)
+        }
+        // Asked, not done in the update: the responder chain may not be
+        // changed while SwiftUI is updating views.
+        if editing != view.isFirstResponder {
+            Task { @MainActor in
+                if editing, !view.isFirstResponder { view.becomeFirstResponder() }
+                if !editing, view.isFirstResponder { view.resignFirstResponder() }
+            }
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView view: UITextView, context: Context) -> CGSize? {
+        guard let width = proposal.width, let font = view.font else { return nil }
+        let content = view.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        return CGSize(width: width, height: min(content, ceil(font.lineHeight * Self.lines)))
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(field: self) }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var field: ComposerField
+        weak var placeholder: UILabel?
+
+        init(field: ComposerField) { self.field = field }
+
+        func textViewDidBeginEditing(_ view: UITextView) {
+            if !field.editing { field.editing = true }
+        }
+
+        func textViewDidEndEditing(_ view: UITextView) {
+            if field.editing { field.editing = false }
+        }
+
+        func textViewDidChange(_ view: UITextView) {
+            field.text = view.text
+            textChanged(view)
+        }
+
+        /// Past six lines the words scroll inside the field.
+        func textChanged(_ view: UITextView) {
+            placeholder?.isHidden = !view.text.isEmpty
+            if let font = view.font {
+                let content = view.sizeThatFits(CGSize(width: view.bounds.width, height: .greatestFiniteMagnitude)).height
+                view.isScrollEnabled = content > ceil(font.lineHeight * ComposerField.lines)
+            }
+            view.invalidateIntrinsicContentSize()
+        }
+    }
+}

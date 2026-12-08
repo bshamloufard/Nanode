@@ -6,7 +6,7 @@ import SwiftUI
 ///
 /// Everything sits on one column (`Layout.edge`); the top row is level with
 /// the main panel's header, and both rows are glass over the list, which
-/// fades out under them.
+/// blurs out under them (the scroll edge effect).
 struct SidebarView: View {
     let state: SidebarState
     /// 0 closed … 1 open; rows fade and slide in with it.
@@ -33,26 +33,18 @@ struct SidebarView: View {
         }
         .scrollIndicators(.hidden)
         .scrollDismissesKeyboard(.immediately)
-        .safeAreaInset(edge: .top, spacing: 0) {
+        .safeAreaBar(edge: .top, spacing: 0) {
             topRow
                 .padding(.horizontal, Layout.edge)
                 .padding(.top, Layout.edgeVertical)
-                .background(alignment: .top) {
-                    EdgeFade(edge: .top, height: 96, color: Palette.backdrop, solid: 0.55)
-                        .ignoresSafeArea(edges: .top)
-                }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        .safeAreaBar(edge: .bottom, spacing: 0) {
             // Typing a search, the keyboard has the bottom: the row would
             // only ride up over the results.
             if !searchFocused {
                 bottomRow
                     .padding(.horizontal, Layout.edge)
                     .padding(.bottom, Layout.edgeVertical)
-                    .background(alignment: .bottom) {
-                        EdgeFade(edge: .bottom, height: 96, color: Palette.backdrop, solid: 0.35)
-                            .ignoresSafeArea(edges: .bottom)
-                    }
                     .transition(.opacity)
             }
         }
