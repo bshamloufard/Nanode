@@ -223,6 +223,12 @@ pub struct Welcome {
 pub struct DaemonConfig {
     /// The thread's model.
     pub model: String,
+    /// Every model the thread may change to (`GET /v1/models`), `model`
+    /// among them: the harness is told of them all when it starts, so a
+    /// change is the harness's own switch (daemon-protocol.md, Model
+    /// changes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
     /// The thread's repository; omitted for a thread without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<RepoRef>,

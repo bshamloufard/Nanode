@@ -36,10 +36,13 @@ PI_CODING_AGENT_DIR=$NANODE_HOME/pi-agent PI_OFFLINE=1 \
   (no `/v1`) and the literal dummy key `nanode-dummy-key`. The model entry
   sets `"reasoning": true` and `"compat": {"forceAdaptiveThinking": true}`
   and declares no `promptCache`, so Pi's cache warming stays off.
-- `models.json` declares only the thread's current model, and
-  `--provider`/`--model` name it, so Pi runs it also when the session it
-  resumes was last on another model (without them Pi would restore the
-  session's model).
+- `models.json` declares the thread's model and every other model in
+  `welcome.config.models`, the ones the thread may be changed to: Pi's
+  `set_model` takes only a model it loaded at start. `settings.json`'s
+  default and `--provider`/`--model` name the model Pi should run, so Pi
+  runs it also when the session it resumes was last on another one
+  (without them Pi would restore the session's model). Declaring a model
+  lets nothing call it: the model proxy allows only the thread's model.
 - `settings.json` sets the default provider and model,
   `"defaultProjectTrust": "never"` and `"cacheWarming": "off"`. Steering and
   follow-up modes stay at Pi's default, `one-at-a-time`.
@@ -69,14 +72,21 @@ When a session is restored into a directory that differs from the one in the
 session header, the daemon rewrites the header's `cwd` before starting Pi.
 Pi refuses to start otherwise.
 
-**Changing model.** Pi learns its models when it starts. When the
-thread's model changes (daemon-protocol.md, Model changes), the daemon
-waits until Pi is idle (no run open, no command in flight, no input
-handed to it), stops it, writes `models.json` and `settings.json` for the
-new model, and starts it again on the same session with the new
-`--model`. The inputs that waited go to the new Pi. This is not a harness
-death: no notice is posted and it does not count toward the restart
-limit.
+**Changing model.** When the thread's model changes (daemon-protocol.md,
+Model changes), the daemon sends Pi's own RPC command before the next
+input's `prompt`, once Pi is idle (no run open, no command in flight, no
+input handed to it):
+
+```json
+{ "type": "set_model", "id": "c7", "provider": "nanode", "modelId": "claude-sonnet-5-5" }
+```
+
+Pi switches the running session and records a `model_change` entry in
+it; the same process and the same session go on. The `prompt` follows
+once Pi answers. When Pi answers `"success": false` (a model it did not
+load), the daemon posts `model_unchanged` and Pi keeps the model it had.
+A Pi restarted after it died is started on the model it last ran, and is
+then changed the same way.
 
 ## Inputs
 

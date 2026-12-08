@@ -28,11 +28,13 @@ you change the model between messages.
    first input after the change, on the connection that carries the
    inputs. Sending it there, not when the change happens, keeps it in
    order with the inputs without a second channel to order against.
-6. Pi reads its models once, at start, and resumes a session on the
-   session's last model. So the daemon restarts Pi while it is idle, with
-   `models.json` naming only the new model and `--model` naming it, on
-   the same session. A restart costs about half a second and happens only
-   at a change.
+6. The daemon changes Pi's model with Pi's own RPC `set_model`, sent
+   between runs, before the next `prompt`. Pi keeps its process and its
+   session, and records the change in the session as it does for a
+   change made in Pi's own interface. `set_model` takes only a model Pi
+   loaded at start, so `welcome.config` lists the server's models and
+   `models.json` declares them all. This does not widen what a thread
+   may call: the proxy still allows the thread's one model.
 
 **Considered and not done.**
 
@@ -41,8 +43,9 @@ you change the model between messages.
   would no longer know the one model a thread may call.
 - Allowing the old and the new model for a while after a change: widens
   what a thread may call, and the window would be a guess.
-- Pi's `set_model` without a restart: Pi only switches to a model it
-  loaded at start, and loading every allowed model into each sandbox
-  would let the agent pick one the proxy then refuses.
+- Restarting Pi between runs with `models.json` naming only the new
+  model and `--model` naming it: it works, but it stops and starts the
+  harness to do what Pi does in place, and a restart would have to be
+  told apart from a harness death.
 - Refusing the change while a turn runs (409 `turn_open`, as pause does):
   the user picks the model while writing, often while the agent works.

@@ -222,7 +222,9 @@ seconds to 10 seconds, with jitter, forever.
     "closed_turn_id": "…",
     "resolved_approvals": [ { "approval_id": "…", "decision": "approved" } ],
     "abort": { "reason": "user", "through_input_seq": 41 },
-    "config": { "model": "claude-opus-5-5", "repo": { }, "limits": { },
+    "config": { "model": "claude-opus-5-5",
+                "models": [ "claude-opus-5-5", "claude-sonnet-5-5" ],
+                "repo": { }, "limits": { },
                 "git_user": { "name": "…", "email": "…" },
                 "git_proxy_url": "https://cp.example/v1/git/github/" },
     "restore": { "manifest": { }, "blobs": { "sha256:…": "<signed GET URL>" } } }
@@ -264,6 +266,11 @@ seconds to 10 seconds, with jitter, forever.
   fields of the `abort` message.
 - `restore`, when present, is a capsule to restore: the daemon must restore
   it before it accepts input, and report the result with `restore.done`.
+- `config.model` is the thread's model. `config.models` lists every model
+  the thread may be changed to (the server's list, `GET /v1/models`), so
+  the harness can be set up for them when it starts; it may be omitted,
+  and then only `config.model` is set up. The model proxy, not this list,
+  decides which model a call may use.
 - `config.repo` has the shape of the client protocol's `repo` and is
   omitted for a thread without one. `config.git_user` is required.
   `config.limits` is an object of byte counts, each optional with the
@@ -574,8 +581,10 @@ The daemon takes the model from `welcome.config.model` and from `config`,
 whichever came last, also in the `welcome` of a daemon resumed after a
 pause. When its harness is not running that model, it changes it before
 it hands the harness its next input, and only while no run is open and
-the harness holds no input; inputs wait meanwhile. How the harness
-changes model is [harness-pi.md](harness-pi.md)'s. Effort is the model
+the harness holds no input. How the harness changes model is
+[harness-pi.md](harness-pi.md)'s. When the harness refuses the model, the
+daemon posts a `notice` (`model_unchanged`), does not ask again for that
+model, and the harness goes on with the model it had. Effort is the model
 proxy's alone: the daemon is not told it.
 
 ### Turn limits

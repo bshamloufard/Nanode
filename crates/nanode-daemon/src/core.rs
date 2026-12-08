@@ -80,12 +80,6 @@ enum Internal {
         /// What became of `welcome.restore`, when set-up restored one.
         restored: Option<Box<RestoreOutcome>>,
     },
-    /// Pi's files were written for `model` while it was stopped; it starts
-    /// again on it, or on the model it had when they could not be.
-    ModelFilesWritten {
-        model: String,
-        result: Result<(), String>,
-    },
     /// A capsule write ended.
     CapsuleWritten {
         result: Result<capsule::Written, String>,
@@ -352,7 +346,6 @@ pub fn start(
         pi_generation: 0,
         pi_ready: false,
         pi_model: None,
-        changing_model: false,
         model_failed: None,
         restart_at: None,
         crashes: VecDeque::new(),
@@ -463,6 +456,8 @@ enum StartedFate {
 #[derive(Debug)]
 enum Cmd {
     GetState,
+    /// Pi's `set_model`, to the thread's model (harness-pi.md, Changing model).
+    SetModel(String),
     Prompt(Waiting),
     ClearQueue(CancelReason),
     Abort,
@@ -605,13 +600,11 @@ struct Core {
     pi_generation: u64,
     /// `get_state` was answered.
     pi_ready: bool,
-    /// The model Pi's files name and Pi is started on. The thread's model
-    /// (`config.model`) can move away from it; Pi is then started again on
-    /// that one between runs (harness-pi.md, Changing model).
+    /// The model Pi runs on, and is started on. The thread's model
+    /// (`config.model`) can move away from it; Pi is then given that one
+    /// with `set_model` between runs (harness-pi.md, Changing model).
     pi_model: Option<String>,
-    /// Pi is stopped while its files are written for another model.
-    changing_model: bool,
-    /// A model whose files could not be written: not tried again.
+    /// A model Pi refused: not asked for again.
     model_failed: Option<String>,
     restart_at: Option<Instant>,
     crashes: VecDeque<Instant>,
@@ -1359,8 +1352,6 @@ impl Core {
         let Some(config) = self.config.clone() else {
             return;
         };
-        // Set-up writes Pi's files for this model.
-        self.pi_model = Some(config.model.clone());
         let settings = self.settings.clone();
         let runner = self.runner.clone();
         let forwarder = self.forwarder;
@@ -1459,7 +1450,8 @@ impl Core {
                 self.settings.pi_sessions_dir().to_string_lossy().into_owned(),
                 "--session-id".into(),
                 thread,
-                // Pi would otherwise resume the session on its last model.
+                // Pi would otherwise resume the session on the model it
+                // last ran, which a refused change may have left it off.
                 "--provider".into(),
                 crate::piconfig::PROVIDER.into(),
                 "--model".into(),
@@ -1479,8 +1471,7 @@ impl Core {
 
     fn start_pi(&mut self) {
         self.restart_at = None;
-        // Started when its files for the new model are written.
-        if self.stopping || self.harness_blocked || self.changing_model {
+        if self.stopping || self.harness_blocked {
             return;
         }
         if !self.harness_installed() {
@@ -1497,6 +1488,10 @@ impl Core {
                 self.settings.extension_entry().display()
             );
             self.notice(NoticeLevel::Error, codes::EXTENSION_ERROR, &message);
+        }
+        // A harness restarted after it died goes on with the model it ran.
+        if self.pi_model.is_none() {
+            self.pi_model = self.config.as_ref().map(|c| c.model.clone());
         }
         self.pi_generation += 1;
         match Pi::spawn(
@@ -1540,73 +1535,18 @@ impl Core {
         false
     }
 
-    /// Whether Pi should be started again on the thread's model before it
-    /// is given the next input: it runs another, and it is idle, holding
-    /// no run, no command and no input, so nothing is cut short.
-    fn model_change_due(&self) -> bool {
-        let Some(wanted) = self.config.as_ref().map(|c| &c.model) else {
-            return false;
-        };
-        self.pi_model.as_ref() != Some(wanted)
+    /// The model Pi should be given with `set_model` before the next
+    /// input: the thread's, when Pi runs another and is idle, holding no
+    /// run and no input, so nothing already sent changes model.
+    fn model_due(&self) -> Option<String> {
+        let wanted = &self.config.as_ref()?.model;
+        let due = self.pi_model.as_ref() != Some(wanted)
             && self.model_failed.as_ref() != Some(wanted)
-            && self.pi.is_some()
-            && self.pi_ready
-            && self.in_flight.is_none()
-            && self.cmd_queue.is_empty()
             && self.direct.is_empty()
             && self.turn.is_none()
             && self.pending_starts.is_empty()
-            && self.handed.is_empty()
-    }
-
-    /// Stops Pi, writes its files for the thread's model and starts it
-    /// again on the same session (harness-pi.md, Changing model). Not a
-    /// harness death: its exit is not seen, and no notice is posted. The
-    /// inputs wait meanwhile.
-    fn change_model(&mut self) {
-        let (Some(pi), Some(model)) = (self.pi.take(), self.config.as_ref().map(|c| c.model.clone())) else {
-            return;
-        };
-        tracing::info!(from = ?self.pi_model, to = %model, "starting the harness again on the thread's new model");
-        // Its records and its exit are of a generation no longer read.
-        self.pi_generation += 1;
-        self.pi_ready = false;
-        self.changing_model = true;
-        let files = self.pi_files(&model);
-        let (runner, exe) = (self.runner.clone(), self.settings.exe.clone());
-        let internal = self.internal_tx.clone();
-        tokio::spawn(async move {
-            pi.stop(Duration::from_secs(5)).await;
-            let result = agentfs::write_as_agent(&runner, &exe, files.files())
-                .await
-                .map_err(|e| format!("{e:#}"));
-            let _ = internal.send(Internal::ModelFilesWritten { model, result });
-        });
-    }
-
-    fn on_model_files(&mut self, model: String, result: Result<(), String>) {
-        self.changing_model = false;
-        match result {
-            Ok(()) => self.pi_model = Some(model),
-            Err(e) => {
-                let message =
-                    format!("Pi could not be set up for {model} ({e}); it runs on the model it had");
-                self.notice(NoticeLevel::Error, codes::HARNESS_UNAVAILABLE, &message);
-                self.model_failed = Some(model);
-            }
-        }
-        self.start_pi();
-    }
-
-    /// Pi's files for `model` (harness-pi.md, Launch).
-    fn pi_files(&self, model: &str) -> PiFiles {
-        PiFiles {
-            agent_dir: self.settings.pi_agent_dir(),
-            forwarder: self.forwarder,
-            model: model.to_owned(),
-            socket: socket::path(&self.settings.home),
-            notes: self.settings.notes(),
-        }
+            && self.handed.is_empty();
+        due.then(|| wanted.clone())
     }
 
     /// Sends Pi its next command: queued commands first, then the lowest
@@ -1627,17 +1567,15 @@ impl Core {
                 {
                     return;
                 }
-                if self.waiting.is_empty() {
-                    return;
+                match self.model_due() {
+                    Some(model) if !self.waiting.is_empty() => Cmd::SetModel(model),
+                    _ => {
+                        let Some((_, input)) = self.waiting.pop_first() else {
+                            return;
+                        };
+                        Cmd::Prompt(input)
+                    }
                 }
-                if self.model_change_due() {
-                    self.change_model();
-                    return;
-                }
-                let Some((_, input)) = self.waiting.pop_first() else {
-                    return;
-                };
-                Cmd::Prompt(input)
             }
         };
         if matches!(cmd, Cmd::Prompt(_)) && self.turn.is_none() {
@@ -1662,6 +1600,12 @@ impl Core {
         let id = format!("c{}", self.next_cmd);
         let body = match cmd {
             Cmd::GetState => json!({"type": "get_state", "id": id}),
+            Cmd::SetModel(model) => json!({
+                "type": "set_model",
+                "id": id,
+                "provider": crate::piconfig::PROVIDER,
+                "modelId": model,
+            }),
             Cmd::ClearQueue(_) => json!({"type": "clear_queue", "id": id}),
             Cmd::Abort => json!({"type": "abort", "id": id}),
             Cmd::Prompt(input) => json!({
@@ -1806,6 +1750,22 @@ impl Core {
                     tracing::info!("the harness is running");
                 } else {
                     tracing::warn!("get_state failed");
+                }
+            }
+            Cmd::SetModel(model) => {
+                if success {
+                    tracing::info!(from = ?self.pi_model, to = %model, "the harness runs on the thread's new model");
+                    self.pi_model = Some(model);
+                } else {
+                    let error = r
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("no reason given");
+                    let message =
+                        format!("Pi could not switch to {model} ({error}); it runs on the model it had");
+                    tracing::error!(%message);
+                    self.notice(NoticeLevel::Error, codes::MODEL_UNCHANGED, &message);
+                    self.model_failed = Some(model);
                 }
             }
             Cmd::Prompt(input) => self.on_prompt_response(input, r, success),
@@ -2612,7 +2572,6 @@ impl Core {
                 self.maybe_write();
             }
             Internal::CapsuleWritten { result, last } => self.on_capsule_written(result, last),
-            Internal::ModelFilesWritten { model, result } => self.on_model_files(model, result),
             Internal::SetupProblem(message) => {
                 self.notice(NoticeLevel::Error, codes::SETUP_STEP_FAILED, &message);
             }
@@ -3339,12 +3298,14 @@ async fn setup(
     {
         report(format!("writing the git configuration: {e:#}"));
     }
+    let socket_path = socket::path(&settings.home);
     let files = PiFiles {
-        agent_dir: settings.pi_agent_dir(),
+        agent_dir: &settings.pi_agent_dir(),
         forwarder,
-        model: config.model.clone(),
-        socket: socket::path(&settings.home),
-        notes: settings.notes(),
+        model: &config.model,
+        models: &config.models,
+        socket: &socket_path,
+        notes: &settings.notes(),
     };
     if let Err(e) = agentfs::write_as_agent(runner, &settings.exe, files.files()).await {
         report(format!("writing Pi's configuration: {e:#}"));

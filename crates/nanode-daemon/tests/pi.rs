@@ -506,13 +506,26 @@ async fn killing_pi_fails_the_turn_restarts_it_and_three_crashes_stop_the_restar
 }
 
 /// Daemon-protocol.md, Model changes: `config` takes effect at the next
-/// run. Pi is started again between runs, on the same session, with its
-/// files naming only the new model; that is not a harness death.
+/// run. Pi is told with its own `set_model` between runs: the same process
+/// and session go on, and the session records the change.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_model_runs_from_the_next_turn_on_the_same_session() {
     let pi = pi_or_skip!("a_new_model_runs_from_the_next_turn_on_the_same_session");
     let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     let first_pi = wait_pi(s.daemon.pid, &[]).await;
+    // Pi's files declare every model the thread may move to.
+    let models: Value = serde_json::from_str(
+        &std::fs::read_to_string(s.sb.home.join("pi-agent/models.json")).expect("models.json"),
+    )
+    .expect("json");
+    let ids: Vec<&str> = models["providers"]["nanode"]["models"]
+        .as_array()
+        .expect("models")
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert_eq!(ids, [common::MODEL, common::OTHER_MODEL]);
+
     s.cp.input(1, MessageMode::Queue, "BASH:sleep 2; echo on the first model");
     let turn =
         s.cp.wait_event("turn.started", |_| true)
@@ -523,8 +536,7 @@ async fn a_new_model_runs_from_the_next_turn_on_the_same_session() {
         .await;
 
     // Told during the run: the run keeps its model to the end.
-    const OTHER: &str = "nanode-other-model";
-    s.cp.config(OTHER);
+    s.cp.config(common::OTHER_MODEL);
     completed(&s.cp, turn).await;
     assert!(
         s.cp.model_requests()
@@ -539,27 +551,65 @@ async fn a_new_model_runs_from_the_next_turn_on_the_same_session() {
     let done = completed(&s.cp, second.turn_id.expect("turn")).await;
     assert_eq!(done.data["status"], "completed");
     let last = s.cp.model_requests().last().cloned().expect("a model call");
-    assert_eq!(last.body["model"], OTHER);
+    assert_eq!(last.body["model"], common::OTHER_MODEL);
     let history = last.body["messages"].to_string();
     assert!(history.contains("on the first model"), "{history}");
 
-    // Pi was started again, quietly; its files name only the new model.
-    assert!(!common::pi_pids(s.daemon.pid).contains(&first_pi));
+    // The same Pi, told by `set_model`: no restart, and its session
+    // records the change.
+    assert!(common::pi_pids(s.daemon.pid).contains(&first_pi));
     assert!(
         !unique(s.cp.events())
             .iter()
             .any(|e| e.event_type == "notice" && e.data["code"] == "harness_restarted"),
         "a model change is not a crash"
     );
-    let models: Value = serde_json::from_str(
-        &std::fs::read_to_string(s.sb.home.join("pi-agent/models.json")).expect("models.json"),
-    )
-    .expect("json");
-    assert_eq!(models["providers"]["nanode"]["models"][0]["id"], OTHER);
-    assert_eq!(
-        models["providers"]["nanode"]["models"].as_array().map(Vec::len),
-        Some(1)
+    assert!(
+        session_text(&s.sb.home).contains("\"model_change\""),
+        "the session has no model_change entry"
     );
+}
+
+/// A model Pi does not have is refused: the thread is told, and the next
+/// run goes on with the model Pi had.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_pi_refuses_leaves_the_one_it_had() {
+    let pi = pi_or_skip!("a_model_pi_refuses_leaves_the_one_it_had");
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
+    wait_pi(s.daemon.pid, &[]).await;
+    s.cp.config("nanode-undeclared-model");
+    s.cp.input(1, MessageMode::Queue, "hello");
+    let turn =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    let done = completed(&s.cp, turn).await;
+    assert_eq!(done.data["status"], "completed");
+    s.cp.wait_event("notice", |e| e.data["code"] == "model_unchanged")
+        .await;
+    assert!(
+        s.cp.model_requests()
+            .iter()
+            .all(|r| r.body["model"] == common::MODEL)
+    );
+}
+
+/// Everything Pi's session files hold, as text.
+fn session_text(home: &std::path::Path) -> String {
+    let mut text = String::new();
+    let mut dirs = vec![home.join("pi-sessions")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                text.push_str(&std::fs::read_to_string(&path).unwrap_or_default());
+            }
+        }
+    }
+    text
 }
 
 #[tokio::test(flavor = "multi_thread")]

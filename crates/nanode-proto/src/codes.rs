@@ -88,6 +88,8 @@ pub const INPUT_HANDLED: &str = "input_handled";
 pub const INPUT_REFUSED: &str = "input_refused";
 /// Notice. The harness was restarted after it died.
 pub const HARNESS_RESTARTED: &str = "harness_restarted";
+/// Notice. The harness could not switch to the thread's new model; it runs on the one it had.
+pub const MODEL_UNCHANGED: &str = "model_unchanged";
 /// Notice. The harness died three times in five minutes and is not restarted.
 /// Also `res` from the daemon.
 pub const HARNESS_UNAVAILABLE: &str = "harness_unavailable";
@@ -173,6 +175,7 @@ pub const ALL: &[&str] = &[
     INPUT_HANDLED,
     INPUT_REFUSED,
     HARNESS_RESTARTED,
+    MODEL_UNCHANGED,
     HARNESS_UNAVAILABLE,
     SETUP_STEP_FAILED,
     FILES_NOT_RESTORED,
@@ -278,6 +281,8 @@ string_enum! {
         InputRefused => "input_refused",
         /// See [`HARNESS_RESTARTED`].
         HarnessRestarted => "harness_restarted",
+        /// See [`MODEL_UNCHANGED`].
+        ModelUnchanged => "model_unchanged",
         /// See [`HARNESS_UNAVAILABLE`].
         HarnessUnavailable => "harness_unavailable",
         /// See [`SETUP_STEP_FAILED`].

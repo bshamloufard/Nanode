@@ -44,6 +44,8 @@ pub const DEADLINE: Duration = Duration::from_secs(60);
 
 /// The model id the control plane configures.
 pub const MODEL: &str = "nanode-test-model";
+/// A second model the thread may change to.
+pub const OTHER_MODEL: &str = "nanode-other-model";
 
 /// Lets a daemon that runs as root with no agent user run Pi as root, as
 /// the local development provider does. Tests that run Pi as the test
@@ -963,6 +965,7 @@ async fn serve(cp: Cp, socket: WebSocket, bearer: String) {
             abort: next.abort,
             config: DaemonConfig {
                 model: MODEL.into(),
+                models: vec![MODEL.into(), OTHER_MODEL.into()],
                 repo: inner.repo.clone(),
                 limits: inner.limits.clone(),
                 git_user: GitUser {

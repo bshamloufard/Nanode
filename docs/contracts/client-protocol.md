@@ -722,6 +722,7 @@ the op failed for that reason), `turn` for `turn.completed.error.code`, and
 | `input_handled` | notice | The harness handled an input without starting a turn |
 | `input_refused` | notice | The harness refused an input (`input.cancelled`, reason `refused`) |
 | `harness_restarted` | notice | The harness was restarted after it died |
+| `model_unchanged` | notice | The harness could not switch to the thread's new model; it runs on the one it had |
 | `harness_unavailable` | notice | The agent is not running in this thread's machine: it died three times in five minutes and is not restarted, or the machine could not be made safe to run it in. The message says which |
 | `setup_step_failed` | notice | A step of the environment recipe failed after a restore |
 | `files_not_restored` | notice | Files a restore deliberately did not bring back (such as `.env` files), named in `message` |

@@ -563,6 +563,7 @@ impl Session {
             abort,
             config: DaemonConfig {
                 model: self.told_model.insert(thread.model.clone()).clone(),
+                models: core.config.anthropic.allowed_models.clone(),
                 repo: thread.repo(),
                 limits: self.limits(),
                 git_user: core.tunables.git_user.clone(),
