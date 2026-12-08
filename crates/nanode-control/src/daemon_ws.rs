@@ -19,9 +19,10 @@ use nanode_proto::common::{
     ApprovalKind, ArtifactKind, DesktopInfo, ErrorInfo, ThreadState, is_valid_opaque_id,
 };
 use nanode_proto::daemon::{
-    Abort, ApprovalRequestResult, ApprovalResolution, ArtifactLinkResult, ControlRequest, ControlToDaemon,
-    DaemonCall, DaemonConfig, DaemonEvent, DaemonRequest, DaemonToControl, EventAck, HarnessStatus, Hello,
-    Input, InputKind, PrOpenResult, Response, RestoreDone, Status, Tokens, Welcome, close,
+    Abort, ApprovalRequestResult, ApprovalResolution, ArtifactLinkResult, ConfigChange, ControlRequest,
+    ControlToDaemon, DaemonCall, DaemonConfig, DaemonEvent, DaemonRequest, DaemonToControl, EventAck,
+    HarnessStatus, Hello, Input, InputKind, PrOpenResult, Response, RestoreDone, Status, Tokens, Welcome,
+    close,
 };
 use nanode_proto::daemon::{ControlCall, DaemonFrame, TermDetach, TermOpenResult};
 use nanode_proto::events::{DaemonEventVerdict, check_daemon_event};
@@ -235,6 +236,7 @@ async fn run(core: Core, mut socket: WebSocket, token: Option<Secret>) {
         boot_id: hello.boot_id,
         acked: 0,
         last_input_sent: hello.last_input_seq,
+        told_model: None,
         unconfirmed_session: None,
         welcome_abort: false,
         events: Bucket::new(core.tunables.event_rate, core.tunables.rate_window),
@@ -311,6 +313,9 @@ struct Session {
     acked: i64,
     /// The highest input `seq` sent on this connection.
     last_input_sent: i64,
+    /// The model this connection last gave the daemon, in `welcome` or
+    /// `config` (daemon-protocol.md, Model changes).
+    told_model: Option<String>,
     /// The session token issued in `welcome`, until a `status` confirms it.
     unconfirmed_session: Option<Uuid>,
     /// `welcome` carried the pending abort.
@@ -557,7 +562,8 @@ impl Session {
             resolved_approvals,
             abort,
             config: DaemonConfig {
-                model: thread.model.clone(),
+                model: self.told_model.insert(thread.model.clone()).clone(),
+                models: core.config.anthropic.allowed_models.clone(),
                 repo: thread.repo(),
                 limits: self.limits(),
                 git_user: core.tunables.git_user.clone(),
@@ -760,8 +766,25 @@ impl Session {
             },
             _ => return Ok(()),
         };
+        self.tell_model(sink).await?;
         self.last_input_sent = event.seq;
         send(sink, &ControlToDaemon::Input(input)).await
+    }
+
+    /// Before an input: `config` when the thread's model is not the one
+    /// this connection last gave the daemon. The model changes only while
+    /// the thread is idle, so a change made before this input was accepted
+    /// is read here, and none can be made while it is owed a turn.
+    async fn tell_model(&mut self, sink: &mut Sink) -> Result<(), Close> {
+        let Some(model) = self.core.store.thread_model(self.thread_id).await? else {
+            return Ok(());
+        };
+        if self.told_model.as_ref() == Some(&model) {
+            return Ok(());
+        }
+        tracing::info!(thread_id = %self.thread_id, %model, "the thread's model changed; telling the daemon");
+        self.told_model = Some(model.clone());
+        send(sink, &ControlToDaemon::Config(ConfigChange { model })).await
     }
 
     async fn on_cmd(&mut self, sink: &mut Sink, cmd: DaemonCmd) -> Result<(), Close> {

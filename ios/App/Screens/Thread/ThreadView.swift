@@ -15,7 +15,8 @@ struct ThreadView: View {
     @State private var machineSheetUp = false
     /// A tapped link, shown before it opens outside the app.
     @State private var pendingLink: String?
-    @State private var focusComposer = false
+    /// The user is writing a message: the composer is open on the keyboard.
+    @State private var writing = false
     @State private var workspaceMode: WorkspaceMode?
     @Environment(\.openURL) private var systemOpenURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -58,8 +59,8 @@ struct ThreadView: View {
                 pendingLink = url.absoluteString
                 return .handled
             })
-            .safeAreaInset(edge: .top, spacing: 0) { header }
-            .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }
+            .safeAreaBar(edge: .top, spacing: 0) { header }
+            .safeAreaBar(edge: .bottom, spacing: 0) { bottomBar }
 
             if state.machine.status == .agentDriving && !sheetUp {
                 EdgeHint()
@@ -83,7 +84,7 @@ struct ThreadView: View {
                     },
                     replyInstead: {
                         dismissSheet()
-                        focusComposer = true
+                        writing = true
                     },
                     dismiss: dismissSheet
                 )
@@ -151,8 +152,7 @@ struct ThreadView: View {
         ScreenHeader(
             title: state.title, subtitle: connectionText,
             subtitleTone: state.connection == .offline ? .failed : nil,
-            status: state.connection == .live ? machineStatus : nil,
-            fades: true
+            status: state.connection == .live ? machineStatus : nil
         ) {
             IconButton(label: "Threads", action: openSidebar) { MenuGlyph() }
         } trailing: {
@@ -191,12 +191,15 @@ struct ThreadView: View {
             }
             Composer(
                 turnOpen: state.turnOpen,
-                focusRequest: $focusComposer,
-                send: { text, mode in actions.send(text, mode) }
+                model: state.model,
+                writing: $writing,
+                send: { text, mode in actions.send(text, mode) },
+                changeModel: { id, effort in actions.changeModel(id, effort) }
             )
         }
-        .floatingBarInset()
+        .floatingBarInset(onKeyboard: writing)
         .animation(Motion.arrive(reduced: reduceMotion), value: state.status)
+        .animation(Motion.pop(), value: writing)
     }
 }
 

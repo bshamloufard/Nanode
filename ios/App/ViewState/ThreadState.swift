@@ -23,6 +23,17 @@ nonisolated struct ThreadScreenState: Identifiable, Sendable, Equatable {
     var isLoadingOlder: Bool
     /// Older events exist before `entries.first`.
     var hasOlder: Bool
+    /// The composer's model chip; nil hides it (no models known yet).
+    var model: ThreadModelState? = nil
+}
+
+/// What the thread's next turn runs on, and what it may change to.
+nonisolated struct ThreadModelState: Sendable, Equatable {
+    /// The models the server offers, in the picker's order.
+    var models: [ModelChoice]
+    var current: ModelChoice
+    /// Nil runs `current` at its default.
+    var effort: String?
 }
 
 /// The machine a thread owns.

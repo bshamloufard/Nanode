@@ -46,7 +46,7 @@ append) and so locked the user's row.
 | Table | One row per | Key columns |
 |---|---|---|
 | `user_settings` | user | `user_id`, `idle_to_warm_secs` (300), `warm_to_cold_secs` (259200), `max_active_threads` (5), `max_turn_secs` (7200), `thread_budget_usd_micros` (0), `monthly_budget_usd_micros` (0), `default_model`, `notify` |
-| `threads` | thread | `id` (chosen by the client), `user_id`, `title`, `repo` (json), `model`, `effort` (null for the model's default), `state`, `state_since`, `state_deadline`, `rev`, `generation`, `waiting_for_slot_at`, `capsule_stale`, `capsule_failures`, `capsule_retry_at`, `capsule_incomplete_n`, `resume_failures`, `resume_retry_at`, `capacity_failures`, `capacity_retry_at`, `capacity_since`, `busy_noticed`, `budget_notice`, `budget_notice_month`, `last_seq`, `last_read_seq`, `delivered_input_seq`, `last_activity_at`, `last_used_at`, `open_turn_id`, `open_turn_for_input`, `turn_started_at`, `last_daemon_output_at`, `pending_abort`, `daemon_boot_id`, `acked_event_n`, `sandbox_id`, `capsule_n`, `archived_at`, `created_at`, usage totals (the `Usage` fields of client-protocol.md) |
+| `threads` | thread | `id` (chosen by the client), `user_id`, `title`, `repo` (json), `model`, `effort` (null for the model's default), `next_model`, `next_effort` (a change of model asked while the thread was busy; see Model changes), `state`, `state_since`, `state_deadline`, `rev`, `generation`, `waiting_for_slot_at`, `capsule_stale`, `capsule_failures`, `capsule_retry_at`, `capsule_incomplete_n`, `resume_failures`, `resume_retry_at`, `capacity_failures`, `capacity_retry_at`, `capacity_since`, `busy_noticed`, `budget_notice`, `budget_notice_month`, `last_seq`, `last_read_seq`, `delivered_input_seq`, `last_activity_at`, `last_used_at`, `open_turn_id`, `open_turn_for_input`, `turn_started_at`, `last_daemon_output_at`, `pending_abort`, `daemon_boot_id`, `acked_event_n`, `sandbox_id`, `capsule_n`, `archived_at`, `created_at`, usage totals (the `Usage` fields of client-protocol.md) |
 | `events` | durable event | `(thread_id, seq)` primary key, `user_id`, `ts`, `type`, `turn_id`, `data` (json), `boot_id`, `boot_n`; unique `(thread_id, boot_id, boot_n)` when `boot_id` is set |
 | `client_messages` | accepted client message | `(user_id, client_msg_id)` primary key, `thread_id`, `seq`. Makes resends idempotent. |
 | `daemon_requests` | daemon request answered | `(thread_id, key)` primary key, `method`, `result` (json), `created_at`. Makes daemon requests idempotent; rows older than 24 hours are deleted by the sweep. |
@@ -165,6 +165,23 @@ contracts README).
 Inputs are not a table. An input is a `message.user` or `trigger.received`
 event. A thread **has pending inputs** when an input event has a `seq` above
 `delivered_input_seq`; they are what "queued while a thread wakes" means.
+
+### Model changes
+
+`model` and `effort` are what the thread runs on now: the model proxy
+allows only `model` and sets `effort` (client-protocol.md, Changing the
+model), and `welcome.config.model` is `model`. A change the user asks for
+is written to `next_model` and `next_effort`, and a trigger on `threads`
+moves them into `model` and `effort` (clearing them) on the first write of
+the row that finds the thread **idle**: no `open_turn_id` and no pending
+inputs, or a state with no machine running (`warm`, `archiving`, `cold`,
+`failed`). A thread idle when the change is asked takes it in that same
+write. Every write that can end a turn or settle an input writes the row,
+so the change is never later than the thread's first idle moment. Since
+no turn is open and no input is owed, no model call can be under way
+when `model` changes; the daemon learns the new model before the next
+input (daemon-protocol.md, `config`). The client sees `next_model` and
+`next_effort` while they are set, else `model` and `effort`.
 
 ## Thread lifecycle
 

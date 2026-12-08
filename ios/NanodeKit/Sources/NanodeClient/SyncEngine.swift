@@ -1536,6 +1536,15 @@ public actor SyncEngine {
         if applyServerThread(thread, raw: nil) { emitThreads() }
     }
 
+    /// Change what the thread runs on from its next turn. No `effort` runs
+    /// the model at its default. Returns the server's answer.
+    @discardableResult
+    public func changeModel(_ tid: UUIDString, model: String, effort: String?) async throws -> NanodeThread {
+        let thread = try await api.patchThread(tid, PatchThreadRequest(model: model, effort: effort))
+        if applyServerThread(thread, raw: nil) { emitThreads() }
+        return thread
+    }
+
     /// Delete a thread (`DELETE`); it leaves the list and the store at once.
     public func delete(_ tid: UUIDString) async throws {
         try await api.deleteThread(tid)

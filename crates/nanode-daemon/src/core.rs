@@ -345,6 +345,8 @@ pub fn start(
         pi: None,
         pi_generation: 0,
         pi_ready: false,
+        pi_model: None,
+        model_failed: None,
         restart_at: None,
         crashes: VecDeque::new(),
         cmd_queue: VecDeque::new(),
@@ -454,6 +456,8 @@ enum StartedFate {
 #[derive(Debug)]
 enum Cmd {
     GetState,
+    /// Pi's `set_model`, to the thread's model (harness-pi.md, Changing model).
+    SetModel(String),
     Prompt(Waiting),
     ClearQueue(CancelReason),
     Abort,
@@ -596,6 +600,12 @@ struct Core {
     pi_generation: u64,
     /// `get_state` was answered.
     pi_ready: bool,
+    /// The model Pi runs on, and is started on. The thread's model
+    /// (`config.model`) can move away from it; Pi is then given that one
+    /// with `set_model` between runs (harness-pi.md, Changing model).
+    pi_model: Option<String>,
+    /// A model Pi refused: not asked for again.
+    model_failed: Option<String>,
     restart_at: Option<Instant>,
     crashes: VecDeque<Instant>,
     cmd_queue: VecDeque<Cmd>,
@@ -795,8 +805,11 @@ impl Core {
             self.abort_run(None, CancelReason::TurnClosed);
         }
 
-        if self.config.is_none() {
-            self.config = Some(welcome.config.clone());
+        match self.config.as_mut() {
+            None => self.config = Some(welcome.config.clone()),
+            // A daemon resumed after a pause: the model may have changed
+            // while it slept (daemon-protocol.md, Model changes).
+            Some(config) => config.model.clone_from(&welcome.config.model),
         }
         for resolution in &welcome.resolved_approvals {
             self.on_resolved(resolution);
@@ -867,6 +880,14 @@ impl Core {
                     mode: input.mode,
                     text: input.text,
                 });
+            }
+            ControlToDaemon::Config(change) => {
+                if let Some(config) = self.config.as_mut()
+                    && config.model != change.model
+                {
+                    tracing::info!(model = %change.model, "the thread's model changed");
+                    config.model = change.model;
+                }
             }
             ControlToDaemon::Abort(abort) => self.on_abort(&abort),
             ControlToDaemon::ApprovalResolved(resolution) => self.on_resolved(&resolution),
@@ -1429,6 +1450,12 @@ impl Core {
                 self.settings.pi_sessions_dir().to_string_lossy().into_owned(),
                 "--session-id".into(),
                 thread,
+                // Pi would otherwise resume the session on the model it
+                // last ran, which a refused change may have left it off.
+                "--provider".into(),
+                crate::piconfig::PROVIDER.into(),
+                "--model".into(),
+                self.pi_model.clone().unwrap_or_default(),
                 "--no-approve".into(),
                 "--no-extensions".into(),
                 "-e".into(),
@@ -1461,6 +1488,10 @@ impl Core {
                 self.settings.extension_entry().display()
             );
             self.notice(NoticeLevel::Error, codes::EXTENSION_ERROR, &message);
+        }
+        // A harness restarted after it died goes on with the model it ran.
+        if self.pi_model.is_none() {
+            self.pi_model = self.config.as_ref().map(|c| c.model.clone());
         }
         self.pi_generation += 1;
         match Pi::spawn(
@@ -1504,6 +1535,20 @@ impl Core {
         false
     }
 
+    /// The model Pi should be given with `set_model` before the next
+    /// input: the thread's, when Pi runs another and is idle, holding no
+    /// run and no input, so nothing already sent changes model.
+    fn model_due(&self) -> Option<String> {
+        let wanted = &self.config.as_ref()?.model;
+        let due = self.pi_model.as_ref() != Some(wanted)
+            && self.model_failed.as_ref() != Some(wanted)
+            && self.direct.is_empty()
+            && self.turn.is_none()
+            && self.pending_starts.is_empty()
+            && self.handed.is_empty();
+        due.then(|| wanted.clone())
+    }
+
     /// Sends Pi its next command: queued commands first, then the lowest
     /// waiting input as a `prompt`. One command at a time.
     fn pump(&mut self) {
@@ -1522,10 +1567,15 @@ impl Core {
                 {
                     return;
                 }
-                let Some((_, input)) = self.waiting.pop_first() else {
-                    return;
-                };
-                Cmd::Prompt(input)
+                match self.model_due() {
+                    Some(model) if !self.waiting.is_empty() => Cmd::SetModel(model),
+                    _ => {
+                        let Some((_, input)) = self.waiting.pop_first() else {
+                            return;
+                        };
+                        Cmd::Prompt(input)
+                    }
+                }
             }
         };
         if matches!(cmd, Cmd::Prompt(_)) && self.turn.is_none() {
@@ -1550,6 +1600,12 @@ impl Core {
         let id = format!("c{}", self.next_cmd);
         let body = match cmd {
             Cmd::GetState => json!({"type": "get_state", "id": id}),
+            Cmd::SetModel(model) => json!({
+                "type": "set_model",
+                "id": id,
+                "provider": crate::piconfig::PROVIDER,
+                "modelId": model,
+            }),
             Cmd::ClearQueue(_) => json!({"type": "clear_queue", "id": id}),
             Cmd::Abort => json!({"type": "abort", "id": id}),
             Cmd::Prompt(input) => json!({
@@ -1694,6 +1750,22 @@ impl Core {
                     tracing::info!("the harness is running");
                 } else {
                     tracing::warn!("get_state failed");
+                }
+            }
+            Cmd::SetModel(model) => {
+                if success {
+                    tracing::info!(from = ?self.pi_model, to = %model, "the harness runs on the thread's new model");
+                    self.pi_model = Some(model);
+                } else {
+                    let error = r
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("no reason given");
+                    let message =
+                        format!("Pi could not switch to {model} ({error}); it runs on the model it had");
+                    tracing::error!(%message);
+                    self.notice(NoticeLevel::Error, codes::MODEL_UNCHANGED, &message);
+                    self.model_failed = Some(model);
                 }
             }
             Cmd::Prompt(input) => self.on_prompt_response(input, r, success),
@@ -3231,6 +3303,7 @@ async fn setup(
         agent_dir: &settings.pi_agent_dir(),
         forwarder,
         model: &config.model,
+        models: &config.models,
         socket: &socket_path,
         notes: &settings.notes(),
     };

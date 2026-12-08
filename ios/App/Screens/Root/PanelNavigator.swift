@@ -39,6 +39,13 @@ struct PanelNavigator: View {
         FullScreenStage { size, insets, keyboard in
             let width = size.width
             let keyboardUp = keyboard > 1
+            // A panel that ends where the stage does ends on the keyboard
+            // while it is up: the home indicator's inset is under the
+            // keyboard, and kept, it would hold the panel's bottom bars a
+            // home indicator's height above the keys.
+            let panelInsets = EdgeInsets(
+                top: insets.top, leading: insets.leading,
+                bottom: keyboardUp ? 0 : insets.bottom, trailing: insets.trailing)
             let sidebarWidth = (width * Stage.sidebarFraction).rounded()
             // Not `model.thread`: reading it here would re-render the
             // navigator (and the sidebar) on every streamed character.
@@ -68,7 +75,7 @@ struct PanelNavigator: View {
                         settingsSheet = SettingsPresentation(startPage: nil)
                     }
                 )
-                .safeAreaPadding(insets)
+                .safeAreaPadding(panelInsets)
                 .frame(width: sidebarWidth)
                 .offset(x: (sidebar - 1) * sidebarWidth * Stage.sidebarParallax)
                 // Closed, it is not drawn: the main panel's rounded corners
@@ -76,7 +83,7 @@ struct PanelNavigator: View {
                 .opacity(sidebar > 0 ? 1 : 0)
                 .accessibilityHidden(sidebar < 0.5)
 
-                mainPanel(size: size, insets: insets, sidebarWidth: sidebarWidth, keyboardUp: keyboardUp)
+                mainPanel(size: size, insets: panelInsets, sidebarWidth: sidebarWidth, keyboardUp: keyboardUp)
 
                 if hasThread {
                     // The machine panel keeps its whole height under the

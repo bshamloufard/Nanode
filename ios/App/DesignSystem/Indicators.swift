@@ -73,9 +73,9 @@ struct RingingDot: View {
 
 /// "Thinking": a highlight sweeps across dim text.
 ///
-/// The second of the app's two gradients, and like the edge fade it is a
-/// mask: a band of the text grey, clear at both ends along an eased ramp,
-/// seen only through the letters. It moves no hue.
+/// The app's one gradient, and a mask: a band of the text grey, clear at
+/// both ends along an eased ramp, seen only through the letters. It moves
+/// no hue.
 struct ShimmerText: View {
     let text: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

@@ -9,6 +9,7 @@
   "resolved_approvals": [],
   "config": {
     "model": "claude-opus-5-5",
+    "models": ["claude-opus-5-5", "claude-sonnet-5-5"],
     "limits": {},
     "git_user": { "name": "Nanode", "email": "nanode-bot@users.noreply.example" },
     "git_proxy_url": "https://cp.example/v1/git/github/"

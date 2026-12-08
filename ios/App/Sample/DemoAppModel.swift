@@ -48,7 +48,8 @@ final class DemoAppModel: AppModel {
                                    recent: [], connection: .live, githubLinked: true, isLoadingRepos: false)
         settings = SampleSettings.state(email: SampleData.account, server: SampleData.server, version: Self.version)
 
-        for t in SampleData.threads() {
+        for var t in SampleData.threads() {
+            t.model = SampleData.model()
             store[t.id] = t
             rows[t.id] = SampleData.row(for: t, unread: SampleData.unreadIDs.contains(t.id))
             order.append(t.id)
@@ -179,8 +180,9 @@ final class DemoAppModel: AppModel {
         AppActions(
             selectThread: { [weak self] id in self?.select(id) },
             newThread: { [weak self] in self?.showNewThread() },
-            createThread: { [weak self] repo, branch, _, _, text in
-                self?.startDemo(text: text, repo: repo, branch: branch, jumpTo: .sent)
+            createThread: { [weak self] repo, branch, modelID, effort, text in
+                self?.startDemo(text: text, repo: repo, branch: branch, model: SampleData.model(modelID, effort: effort),
+                                jumpTo: .sent)
             },
             archive: { [weak self] id in self?.remove(id, toast: "Archived") },
             delete: { [weak self] id in self?.remove(id, toast: "Deleted") },
@@ -229,6 +231,10 @@ final class DemoAppModel: AppModel {
             openTerminal: { [weak self] id in
                 self?.terminal.selectedID = id
                 self?.terminal.expandRequest += 1
+            },
+            changeModel: { [weak self] modelID, effort in
+                guard let self, let id = self.thread?.id else { return }
+                self.mutate(id) { t in t.model = SampleData.model(modelID, effort: effort) }
             }
         )
     }
@@ -304,7 +310,8 @@ final class DemoAppModel: AppModel {
 
     // MARK: The scripted demo
 
-    private func startDemo(text: String, repo: RepoChoice?, branch: String? = nil, jumpTo phase: DemoScript.Phase) {
+    private func startDemo(text: String, repo: RepoChoice?, branch: String? = nil,
+                           model: ThreadModelState = SampleData.model(), jumpTo phase: DemoScript.Phase) {
         counter += 1
         let id = "demo-\(counter)"
         let repoName = repo?.fullName ?? "northwind/checkout-web"
@@ -315,7 +322,7 @@ final class DemoAppModel: AppModel {
             machine: MachineState(title: "webkit-runner", subtitle: "Ubuntu 24.04 · 4 vCPU · 1280×800", status: .waking, detail: nil),
             power: MachinePowerState(phase: .starting, cost: "$0.02", repo: repoName),
             entries: [], status: nil, pendingApproval: nil, turnOpen: true,
-            connection: .live, isLoadingOlder: false, hasOlder: false
+            connection: .live, isLoadingOlder: false, hasOlder: false, model: model
         )
         commitOpenThread()
         store[id] = t

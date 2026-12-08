@@ -20,6 +20,11 @@ struct RootView: View {
             }
         }
         .animation(Motion.navigation(), value: sessionKey)
+        // Content scrolling under a header or a bottom bar blurs and dims
+        // into it, the way it does under the system's own bars. Soft: a
+        // blur that deepens towards the edge, no line where it ends. Bars
+        // join it by being placed with `safeAreaBar`.
+        .scrollEdgeEffectStyle(.soft, for: .all)
         .toastHost(model.toast)
     }
 

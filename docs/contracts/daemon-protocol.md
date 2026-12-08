@@ -222,7 +222,9 @@ seconds to 10 seconds, with jitter, forever.
     "closed_turn_id": "…",
     "resolved_approvals": [ { "approval_id": "…", "decision": "approved" } ],
     "abort": { "reason": "user", "through_input_seq": 41 },
-    "config": { "model": "claude-opus-5-5", "repo": { }, "limits": { },
+    "config": { "model": "claude-opus-5-5",
+                "models": [ "claude-opus-5-5", "claude-sonnet-5-5" ],
+                "repo": { }, "limits": { },
                 "git_user": { "name": "…", "email": "…" },
                 "git_proxy_url": "https://cp.example/v1/git/github/" },
     "restore": { "manifest": { }, "blobs": { "sha256:…": "<signed GET URL>" } } }
@@ -264,6 +266,11 @@ seconds to 10 seconds, with jitter, forever.
   fields of the `abort` message.
 - `restore`, when present, is a capsule to restore: the daemon must restore
   it before it accepts input, and report the result with `restore.done`.
+- `config.model` is the thread's model. `config.models` lists every model
+  the thread may be changed to (the server's list, `GET /v1/models`), so
+  the harness can be set up for them when it starts; it may be omitted,
+  and then only `config.model` is set up. The model proxy, not this list,
+  decides which model a call may use.
 - `config.repo` has the shape of the client protocol's `repo` and is
   omitted for a thread without one. `config.git_user` is required.
   `config.limits` is an object of byte counts, each optional with the
@@ -349,6 +356,7 @@ connection at a time; a second waits for the first to be answered.
 |---|---|---|
 | `welcome` | above | Reply to `hello` |
 | `event.ack` | `n`, `seq` | Everything up to `n` is taken; `seq` is what `n` became, omitted when the event was dropped |
+| `config` | `model` | The thread's model is now `model`, in place of `welcome.config.model` (see Model changes below) |
 | `input` | `seq`, `kind` (`message`, `trigger`), `mode` (`queue`, `steer`; required, and always `queue` for a trigger), `text`, `source?` | Deliver to the harness |
 | `abort` | `reason` (`user`, `max_turn`, `no_events`), `through_input_seq` | Stop the open turn. `through_input_seq` is the thread's newest input when the abort was asked for. |
 | `approval.resolved` | `approval_id`, `decision` (`approved`, `denied`, `cancelled`) | Answer to an earlier `approval.request` |
@@ -559,6 +567,25 @@ fails with `unavailable`.
   the harness resuming its session, posts a `notice` (`harness_restarted`),
   and hands the restarted harness the inputs it was still holding, in `seq`
   order.
+
+### Model changes
+
+A thread's model changes only while it is idle (data-model.md, Model
+changes). Before it sends an input, the control plane compares the
+thread's model with the last one this connection gave the daemon (in
+`welcome` or `config`) and, when they differ, sends `config` first. So
+the daemon always knows the model before the input that should run on it,
+and a daemon that is told nothing keeps the model it has.
+
+The daemon takes the model from `welcome.config.model` and from `config`,
+whichever came last, also in the `welcome` of a daemon resumed after a
+pause. When its harness is not running that model, it changes it before
+it hands the harness its next input, and only while no run is open and
+the harness holds no input. How the harness changes model is
+[harness-pi.md](harness-pi.md)'s. When the harness refuses the model, the
+daemon posts a `notice` (`model_unchanged`), does not ask again for that
+model, and the harness goes on with the model it had. Effort is the model
+proxy's alone: the daemon is not told it.
 
 ### Turn limits
 

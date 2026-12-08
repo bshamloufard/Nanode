@@ -228,24 +228,26 @@ alone. `Color(hex:)` exists for sample content only.
 
 ## 6. Gradients
 
-There are two, and both are masks: they change how much of something
-shows, never its hue.
+There is one, and it is a mask: it changes how much of something shows,
+never its hue.
 
-1. **The edge fade** (`EdgeFade`). A place's own colour, solid for the
-   first 45% and then down to clear, laid under a floating header or over
-   a bottom row so scrolled content dissolves before it reaches the glass
-   controls.
-2. **The shimmer** (`ShimmerText`). A band of the text grey, clear at
-   both ends, sweeping across "Thinking" and seen only through its
-   letters. With Reduce Motion it is a still grey.
+- **The shimmer** (`ShimmerText`). A band of the text grey, clear at
+  both ends, sweeping across "Thinking" and seen only through its
+  letters. With Reduce Motion it is a still grey.
 
-Both ramps are eased (a smoothstep over thirteen stops), not linear: a
+Its ramp is eased (a smoothstep over thirteen stops), not linear: a
 straight ramp shows a line where it starts and where it ends.
 
+Where content scrolls under a header or a bottom bar it is not faded by a
+gradient of ours: it blurs out in the system's scroll edge effect, soft
+style (`scrollEdgeEffectStyle(.soft, for: .all)` at the root). A bar
+joins it by being placed with `safeAreaBar`, not `safeAreaInset`, and
+the effect is the material, not a colour: it takes no hue and no tint.
+
 Nothing else is a gradient: no gradient fill, no gradient text, no radial
-light behind a thing, no mesh, no sheen across a card. A third would have
-to pass the same test as these two: one colour going to clear, eased,
-hiding or revealing content.
+light behind a thing, no mesh, no sheen across a card. A second would
+have to pass the same test as the shimmer: one colour going to clear,
+eased, hiding or revealing content.
 
 ## 7. Glass
 
@@ -371,7 +373,7 @@ For the record, and so the old habits are recognised if they come back.
 | Coloured sentences: errors in red, warnings in amber, "N failed" in red, state words in the state's hue. | Grey words beside a coloured mark. |
 | Signals: four pastels at one chroma (0.12) and nearly one lightness (0.72 to 0.80). | Each near its hue's natural lightness, chroma 0.15 to 0.19, inside sRGB. |
 | Shadows: one soft layer (black 40%, radius 14; black 50%, radius 24). | Two layers, contact and ambient. |
-| The edge fade: three stops, linear. | Thirteen stops, eased. |
+| The edge fade (`EdgeFade`): the place's colour under each bar, going to clear, first in three linear stops and then in thirteen eased. | Deleted. Content blurs out under the bars in the system's soft scroll edge effect. |
 | The terminal: the emulator's stock colours in a black box. | The app's table, on the backdrop. |
 | Opacity as state: a settled approval and an expired artifact faded to 40% or less on top of their own greys (their titles measured Lc 26 and 15 at best). | Greys (Lc 63 and 47). Nothing fades but a small control that cannot be used. |
 

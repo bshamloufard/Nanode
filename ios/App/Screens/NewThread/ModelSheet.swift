@@ -1,11 +1,30 @@
 import SwiftUI
 
-/// The model a new thread runs with, and how hard it works: the featured
+/// The composer's model chip, "Opus 5.5 · High": the new-thread page's and
+/// a thread's. It opens the model sheet.
+struct ModelChip: View {
+    let model: ModelChoice
+    /// What was picked; nil runs the model's default.
+    let effort: String?
+    let action: () -> Void
+
+    var body: some View {
+        let summary = model.summary(effort: effort)
+        Button(action: action) {
+            ChipLabel(text: summary, chevron: .down)
+        }
+        .buttonStyle(.press())
+        .inBar()
+        .accessibilityLabel("Model: \(summary)")
+    }
+}
+
+/// The model a thread runs with, and how hard it works: the featured
 /// models in one card, the effort under them, and every other model the
 /// server offers under "More models" (other providers' land there too).
 ///
-/// Picking changes the composer's chip at once; the sheet stays up so the
-/// effort can be set next, and closes with its button or a drag.
+/// Picking changes the binding at once; the sheet stays up so the effort
+/// can be set next, and closes with its button or a drag.
 struct ModelSheet: View {
     let models: [ModelChoice]
     @Binding var modelID: String?
@@ -127,7 +146,7 @@ private struct EffortPage: View {
 
     var body: some View {
         ScrollView {
-            SettingsSection(footer: "Set once per thread. More effort thinks longer and costs more.") {
+            SettingsSection(footer: "More effort thinks longer and costs more.") {
                 ForEach(model.efforts, id: \.self) { level in
                     row(level)
                 }

@@ -23,7 +23,11 @@ pub const EXTENSION_CONFIG: &str = "nanode.json";
 pub struct PiFiles<'a> {
     pub agent_dir: &'a Path,
     pub forwarder: SocketAddr,
+    /// Pi's default model: the thread's.
     pub model: &'a str,
+    /// The other models the user may switch the thread to. Pi's `set_model`
+    /// takes only a model these files declared when it started.
+    pub models: &'a [String],
     pub socket: &'a Path,
     pub notes: &'a Path,
 }
@@ -57,9 +61,9 @@ impl PiFiles<'_> {
                     "baseUrl": format!("http://{}", self.forwarder),
                     "api": "anthropic-messages",
                     "apiKey": DUMMY_KEY,
-                    "models": [{
-                        "id": self.model,
-                        "name": self.model,
+                    "models": self.declared().map(|id| json!({
+                        "id": id,
+                        "name": id,
                         "reasoning": true,
                         "compat": { "forceAdaptiveThinking": true },
                         "input": ["text", "image"],
@@ -67,10 +71,20 @@ impl PiFiles<'_> {
                         "maxTokens": 32000,
                         // No `promptCache`: Pi's cache warming stays off.
                         "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
-                    }]
+                    })).collect::<Vec<_>>()
                 }
             }
         })
+    }
+
+    /// The thread's model first, then each other one once.
+    fn declared(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.model).chain(
+            self.models
+                .iter()
+                .map(String::as_str)
+                .filter(|m| *m != self.model),
+        )
     }
 
     fn settings(&self) -> serde_json::Value {
@@ -184,6 +198,7 @@ mod tests {
             agent_dir: dir.path(),
             forwarder: "127.0.0.1:4321".parse().unwrap(),
             model: "nanode-test-model",
+            models: &["nanode-other-model".to_owned(), "nanode-test-model".to_owned()],
             socket: Path::new("/var/lib/nanode/run/daemon.sock"),
             notes: Path::new("/var/lib/nanode/notes.md"),
         };
@@ -193,6 +208,13 @@ mod tests {
         let provider = &models["providers"]["nanode"];
         assert_eq!(provider["baseUrl"], "http://127.0.0.1:4321");
         assert_eq!(provider["apiKey"], DUMMY_KEY);
+        let ids: Vec<&str> = provider["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["nanode-test-model", "nanode-other-model"]);
         assert_eq!(provider["models"][0]["compat"]["forceAdaptiveThinking"], true);
         assert!(provider["models"][0].get("promptCache").is_none());
         let settings: serde_json::Value =

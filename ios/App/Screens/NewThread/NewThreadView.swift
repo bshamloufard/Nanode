@@ -10,7 +10,6 @@ struct NewThreadView: View {
     /// Opens Settings on the GitHub page.
     let linkGitHub: () -> Void
 
-    @State private var draft = ""
     @State private var repoID: String?
     @State private var repoChosen = false
     @State private var branch: String?
@@ -21,7 +20,8 @@ struct NewThreadView: View {
     @State private var editingBranch = false
     @State private var branchDraft = ""
     @State private var pickingRepo = false
-    @FocusState private var composerFocused: Bool
+    /// The user is writing the task: the composer is open on the keyboard.
+    @State private var writing = false
     @Environment(\.mainPanelDisplaced) private var displaced
 
     private var repo: RepoChoice? {
@@ -35,8 +35,6 @@ struct NewThreadView: View {
         let id = modelID ?? state.defaultModelID
         return state.models.first { $0.id == id } ?? state.models.first
     }
-
-    private var canSend: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
         ScrollView {
@@ -64,15 +62,22 @@ struct NewThreadView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .scrollIndicators(.hidden)
-        .safeAreaInset(edge: .top, spacing: 0) { header }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            composer.floatingBarInset()
+        .safeAreaBar(edge: .top, spacing: 0) { header }
+        .safeAreaBar(edge: .bottom, spacing: 0) {
+            composer
+                .floatingBarInset(onKeyboard: writing)
+                .animation(Motion.pop(), value: writing)
         }
         .onAppear(perform: chooseDefaultRepo)
         .onChange(of: displaced) { _, away in
-            if away { composerFocused = false }
+            if away { writing = false }
         }
         .onChange(of: state.repos) { _, _ in chooseDefaultRepo() }
+        // The branch and model are picked while writing the task: once
+        // their alert or sheet closes, the user is writing again.
+        .onChange(of: pickingModel || editingBranch) { _, picking in
+            if !picking { writing = true }
+        }
         .sheet(isPresented: $pickingRepo) {
             RepoPickerSheet(repos: state.repos, selectedID: repoID) { id in
                 repoID = id
@@ -108,7 +113,7 @@ struct NewThreadView: View {
     // MARK: Header
 
     private var header: some View {
-        ScreenHeader(fades: true) {
+        ScreenHeader {
             IconButton(label: "Threads", action: openSidebar) { MenuGlyph() }
         } trailing: {
             ConnectionPill(connection: state.connection)
@@ -208,73 +213,32 @@ struct NewThreadView: View {
 
     // MARK: Composer
 
+    /// The task. Its branch and model show while the user writes it.
     private var composer: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            TextField(
-                "",
-                text: $draft,
-                prompt: Text("Describe a task").foregroundStyle(Palette.textTertiary),
-                axis: .vertical
-            )
-            .type(.headline)
-            .foregroundStyle(Palette.text)
-            .lineLimit(1...6)
-            .focused($composerFocused)
-            // On the chips' labels below it.
-            .padding(.horizontal, Layout.barText)
-            .padding(.top, Spacing.xs)
-            .frame(minHeight: Layout.tapTarget, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .onTapGesture { composerFocused = true }
-            .accessibilityLabel("Task")
-
-            HStack(spacing: 0) {
-                if repo != nil {
-                    Button {
-                        branchDraft = effectiveBranch ?? ""
-                        editingBranch = true
-                    } label: {
-                        ChipLabel(text: effectiveBranch ?? "main", mono: true, chevron: .down)
-                    }
-                    .buttonStyle(.press())
-                    .inBar()
-                    .accessibilityLabel("Base branch: \(effectiveBranch ?? "default")")
+        ComposerBar(prompt: "Describe a task", writing: $writing, send: send) {
+            if repo != nil {
+                Button {
+                    branchDraft = effectiveBranch ?? ""
+                    editingBranch = true
+                } label: {
+                    ChipLabel(text: effectiveBranch ?? "main", mono: true, chevron: .down)
                 }
-                if !state.models.isEmpty {
-                    Button {
-                        composerFocused = false
-                        pickingModel = true
-                    } label: {
-                        ChipLabel(text: modelSummary, chevron: .down)
-                    }
-                    .buttonStyle(.press())
-                    .inBar()
-                    .accessibilityLabel("Model: \(modelSummary)")
+                .buttonStyle(.press())
+                .inBar()
+                .accessibilityLabel("Base branch: \(effectiveBranch ?? "default")")
+            }
+            if let model {
+                ModelChip(model: model, effort: effort) {
+                    writing = false
+                    pickingModel = true
                 }
-                Spacer(minLength: 0)
-                SendButton(enabled: canSend, action: send)
             }
         }
-        .padding(Layout.barInset)
-        .floatingBar()
     }
 
-    /// "Opus 5.5 · High": the model, and its effort when it takes one.
-    private var modelSummary: String {
-        guard let model else { return "Model" }
-        guard let level = model.effort(effort) else { return model.name }
-        return "\(model.name) · \(EffortLabel.name(level))"
-    }
-
-    private func send() {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        // Only an effort the model takes, and none for its default.
-        let chosen = effort.flatMap { e in model?.efforts.contains(e) == true ? e : nil }
-        create(repo, repo == nil ? nil : effectiveBranch, model?.id, chosen, text)
-        draft = ""
-        composerFocused = false
+    private func send(_ text: String) {
+        create(repo, repo == nil ? nil : effectiveBranch, model?.id, model?.requestEffort(effort), text)
+        writing = false
     }
 }
 

@@ -163,6 +163,14 @@ pub struct PatchThread {
     /// Archive or unarchive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
+    /// The model the thread runs on from its next turn; at its default
+    /// effort unless `effort` is given too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The effort from the next turn, one the model takes; without
+    /// `model` the thread keeps its model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// `PUT /v1/threads/{id}/read`.

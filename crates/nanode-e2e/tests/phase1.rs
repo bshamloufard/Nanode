@@ -710,6 +710,100 @@ async fn steer_and_queue() {
     sys.stop().await;
 }
 
+/// Client-protocol.md, Changing the model: a thread made on one model is
+/// switched while a turn runs; that turn ends on its own model, and the
+/// next runs on the new one at the chosen effort, through the real proxy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_changes_model_from_its_next_turn() {
+    let sys = system_or_skip!("a_thread_changes_model_from_its_next_turn");
+    let prompt = format!(
+        "Wait for the go-ahead.\n\n{}",
+        script(&[
+            &format!("say: Waiting.\n{}", gate("switch")),
+            "say: Done on the first model."
+        ])
+    );
+    let mut run = sys.spawn_nanode(
+        &sys.device,
+        &[
+            "run",
+            "--repo",
+            REPO,
+            "--model",
+            "claude-opus-5-5",
+            "--json",
+            &prompt,
+        ],
+    );
+    let thread = wait_for_bash(&mut run).await;
+    let tid = thread.to_string();
+
+    // Changed while the turn waits at the gate.
+    let changed = sys
+        .run_nanode(
+            &sys.device,
+            &["model", &tid, "claude-sonnet-5-5", "--effort", "low", "--json"],
+            STEP_LIMIT,
+        )
+        .await;
+    assert_eq!(changed.code(), 0, "nanode model: {}", changed.stderr);
+    let shown = changed.records().0.first().cloned().expect("the thread");
+    assert_eq!(
+        (shown["model"].as_str(), shown["effort"].as_str()),
+        (Some("claude-sonnet-5-5"), Some("low"))
+    );
+    open_gate(&sys, "switch");
+    let out = run.finish(TURN_LIMIT).await;
+    assert_eq!(
+        out.code(),
+        0,
+        "nanode run: {}\nstdout:\n{}",
+        out.stderr,
+        out.stdout()
+    );
+    let first_turn = sys.anthropic.message_calls();
+    assert!(!first_turn.is_empty());
+    for call in &first_turn {
+        assert_eq!(
+            call.body["model"], "claude-opus-5-5",
+            "the running turn kept its model"
+        );
+        // Pi's own effort: the thread set none.
+        assert_ne!(call.body["output_config"]["effort"], "low");
+    }
+
+    // The next message runs on the new model, in the same conversation.
+    let second = format!("And now?\n\n{}", script(&["say: Done on the second model."]));
+    let sent = sys
+        .run_nanode(&sys.device, &["send", &tid, &second, "--json"], STEP_LIMIT)
+        .await;
+    let seq = sent_seq(&sent);
+    let started = sys
+        .wait_stored_event(thread, TURN_LIMIT, "the second turn", |e| {
+            e.event_type == "turn.started" && e.data["input_seqs"] == serde_json::json!([seq])
+        })
+        .await;
+    let done = sys
+        .wait_stored_event(thread, TURN_LIMIT, "the second turn's end", |e| {
+            e.event_type == "turn.completed" && e.turn_id == started.turn_id
+        })
+        .await;
+    assert_eq!(done.data["status"], "completed", "{}", done.data);
+    let calls = sys.anthropic.message_calls();
+    let later = &calls[first_turn.len()..];
+    assert!(!later.is_empty(), "the second turn called the model");
+    for call in later {
+        assert_eq!(call.body["model"], "claude-sonnet-5-5");
+        assert_eq!(call.body["output_config"]["effort"], "low");
+        assert!(
+            call.body["messages"]
+                .to_string()
+                .contains("Done on the first model.")
+        );
+    }
+    sys.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn abort_stops_turn() {
     let sys = system_or_skip!("abort_stops_turn");

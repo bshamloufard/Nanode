@@ -268,14 +268,25 @@ impl Store {
         id: Uuid,
         title: Option<&str>,
         archived: Option<bool>,
+        settings: Option<(&str, Option<&str>)>,
     ) -> StoreResult<Option<ThreadRow>> {
+        // A new model and effort wait in `next_*`; the row's trigger moves
+        // them into `model` and `effort` in this same write when the thread
+        // is idle (data-model.md, Model changes).
+        let (model, effort) = settings.map_or((None, None), |(m, e)| (Some(m), e));
         let sql = format!(
             "UPDATE threads SET
                title = COALESCE($3, title),
                archived_at = CASE WHEN $4::boolean IS NULL THEN archived_at
                                   WHEN $4 THEN COALESCE(archived_at, now()) ELSE NULL END,
+               next_model = COALESCE($5, next_model),
+               next_effort = CASE WHEN $5::text IS NULL THEN next_effort ELSE $6 END,
                rev = rev + CASE WHEN ($3::text IS NOT NULL AND $3 <> title)
                                   OR ($4::boolean IS NOT NULL AND $4 <> (archived_at IS NOT NULL))
+                                  OR ($5::text IS NOT NULL
+                                      AND ($5, $6::text) IS DISTINCT FROM
+                                          (COALESCE(next_model, model),
+                                           CASE WHEN next_model IS NULL THEN effort ELSE next_effort END))
                                 THEN 1 ELSE 0 END
              WHERE id = $1 AND user_id = $2
              RETURNING {THREAD_COLS}"
@@ -285,6 +296,17 @@ impl Store {
             .bind(user_id)
             .bind(title)
             .bind(archived)
+            .bind(model)
+            .bind(effort)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    /// The model a thread runs on now (`threads.model`), for telling its
+    /// daemon before an input (daemon-protocol.md, Model changes).
+    pub async fn thread_model(&self, id: Uuid) -> StoreResult<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT model FROM threads WHERE id = $1")
+            .bind(id)
             .fetch_optional(&self.pool)
             .await?)
     }

@@ -183,6 +183,27 @@ fn title_for(create: &CreateThread) -> String {
     "New thread".to_owned()
 }
 
+/// `model` when `GET /v1/models` lists it: a thread may run on no other.
+fn listed_model(core: &Core, model: &str) -> ApiResult<String> {
+    if core.config.anthropic.allowed_models.iter().any(|m| m == model) {
+        Ok(model.to_owned())
+    } else {
+        Err(ApiError::new(ErrorCode::UnknownModel, "No such model."))
+    }
+}
+
+/// `effort` when `model` takes it; none leaves the model's default.
+fn model_effort(model: &str, effort: Option<&str>) -> ApiResult<Option<String>> {
+    match effort {
+        None => Ok(None),
+        Some(e) if crate::models::accepts_effort(model, e) => Ok(Some(e.to_owned())),
+        Some(_) => Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            format!("{model} does not take that effort."),
+        )),
+    }
+}
+
 async fn user_default_model(core: &Core, user: Uuid) -> ApiResult<String> {
     let settings = core.store.settings(user).await?;
     Ok(settings
@@ -228,20 +249,10 @@ async fn create_thread(
         ops::check_message(&m.client_msg_id, &m.text)?;
     }
     let model = match &create.model {
-        Some(m) if core.config.anthropic.allowed_models.contains(m) => m.clone(),
-        Some(_) => return Err(ApiError::new(ErrorCode::UnknownModel, "No such model.")),
+        Some(m) => listed_model(&core, m)?,
         None => user_default_model(&core, user).await?,
     };
-    let effort = match &create.effort {
-        None => None,
-        Some(e) if crate::models::accepts_effort(&model, e) => Some(e.clone()),
-        Some(_) => {
-            return Err(ApiError::new(
-                ErrorCode::InvalidRequest,
-                format!("{model} does not take that effort."),
-            ));
-        }
-    };
+    let effort = model_effort(&model, create.effort.as_deref())?;
     let repo = match create.repo.clone() {
         None => None,
         Some(mut repo) => {
@@ -416,15 +427,35 @@ async fn patch_thread(
     P(id): P<Uuid>,
     Body(patch): Body<PatchThread>,
 ) -> ApiResult<Json<Thread>> {
-    ops::writable_thread(&core, user, id).await?;
+    let current = ops::writable_thread(&core, user, id).await?;
     let title = patch.title.as_deref().map(str::trim);
     if title.is_some_and(str::is_empty) {
         return Err(ApiError::invalid("title must not be empty."));
     }
+    // Model and effort are set together, from the thread's next turn: a
+    // model alone runs at its default effort, an effort alone keeps the
+    // model (client-protocol.md, Changing the model).
+    let settings = match (&patch.model, &patch.effort) {
+        (None, None) => None,
+        (model, effort) => {
+            let model = match model {
+                Some(m) => listed_model(&core, m)?,
+                None => current.chosen_model().to_owned(),
+            };
+            let effort = model_effort(&model, effort.as_deref())?;
+            Some((model, effort))
+        }
+    };
     // Seat (phase 3): archiving also lets the reaper archive the sandbox.
     let thread = core
         .store
-        .patch_thread(user, id, title, patch.archived)
+        .patch_thread(
+            user,
+            id,
+            title,
+            patch.archived,
+            settings.as_ref().map(|(m, e)| (m.as_str(), e.as_deref())),
+        )
         .await?
         .ok_or_else(ApiError::thread_not_found)?;
     core.hub.thread_patch(&thread.to_api(), user);

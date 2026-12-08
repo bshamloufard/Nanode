@@ -7,8 +7,8 @@ use std::time::Duration;
 use nanode_proto::Secret;
 use nanode_proto::client::{
     CreateThread, DecideApproval, DesktopControl, DiffResult, EventsPage, EventsQuery, FilesResult,
-    GithubLink, GithubRepos, InstallUrl, LiveView, MessageAccepted, NewMessage, PutSecret, SecretList,
-    SignedUrl, Thread, ThreadList,
+    GithubLink, GithubRepos, InstallUrl, LiveView, MessageAccepted, NewMessage, PatchThread, PutSecret,
+    SecretList, SignedUrl, Thread, ThreadList,
 };
 use nanode_proto::common::{ApprovalDecision, ControlHolder, MessageMode};
 use reqwest::{Method, StatusCode};
@@ -193,6 +193,12 @@ impl Api {
     /// `GET /v1/threads/{id}`.
     pub async fn thread(&self, id: Uuid) -> Result<Thread, ApiError> {
         self.typed::<_, Value>(Method::GET, &format!("/v1/threads/{id}"), &[], None)
+            .await
+    }
+
+    /// `PATCH /v1/threads/{id}`.
+    pub async fn patch_thread(&self, id: Uuid, patch: &PatchThread) -> Result<Thread, ApiError> {
+        self.typed(Method::PATCH, &format!("/v1/threads/{id}"), &[], Some(patch))
             .await
     }
 

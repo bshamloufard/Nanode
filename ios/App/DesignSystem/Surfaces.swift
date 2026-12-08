@@ -169,47 +169,11 @@ extension View {
     }
 
     /// Places floating bars at the bottom of a panel, on the navigation
-    /// layer's edge.
-    func floatingBarInset() -> some View {
-        padding(.horizontal, Layout.edge)
-            .padding(.bottom, Layout.edgeVertical)
-    }
-}
-
-/// One of the app's two gradients, and like the other it is a mask: it
-/// changes how much of something shows, never its hue.
-///
-/// A place's own colour, opaque at `edge` and clear at the other end, laid
-/// under a floating header (or over a bottom row) so scrolled content
-/// dissolves before it reaches the glass controls. The ramp is eased, not
-/// linear: a straight ramp shows a line where it starts and where it ends.
-struct EdgeFade: View {
-    /// The edge the fade is solid at.
-    var edge: VerticalEdge = .top
-    var height: CGFloat = 120
-    /// The colour of the place it sits on.
-    var color: Color = Palette.background
-    /// How far in from `edge` the fade stays opaque, as a fraction of its height.
-    var solid: CGFloat = 0.45
-
-    var body: some View {
-        LinearGradient(
-            stops: Self.stops(of: color, solid: solid),
-            startPoint: edge == .top ? .top : .bottom, endPoint: edge == .top ? .bottom : .top
-        )
-        .frame(height: height)
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-
-    /// Opaque up to `solid`, then down to clear along a smoothstep sampled
-    /// often enough that no segment shows.
-    private static func stops(of color: Color, solid: CGFloat) -> [Gradient.Stop] {
-        let samples = 12
-        return [Gradient.Stop(color: color, location: 0)] + (0...samples).map { i in
-            let t = CGFloat(i) / CGFloat(samples)
-            let eased = t * t * (3 - 2 * t)
-            return Gradient.Stop(color: color.opacity(1 - eased), location: solid + (1 - solid) * t)
-        }
+    /// layer's edge. `onKeyboard`, while the user writes in them: the
+    /// keyboard holds the bottom and the bars ride on it, as close to it
+    /// and to the screen's sides as a sheet is (`Layout.sheetInset`).
+    func floatingBarInset(onKeyboard: Bool = false) -> some View {
+        padding(.horizontal, onKeyboard ? Layout.sheetInset : Layout.edge)
+            .padding(.bottom, onKeyboard ? Layout.sheetInset : Layout.edgeVertical)
     }
 }

@@ -20,8 +20,6 @@ struct ScreenHeader<Leading: View, Trailing: View>: View {
     var detail: String?
     /// A state under the title that opens more about it; wins over both.
     var status: HeaderStatus?
-    /// Fades scrolled content out under the header.
-    var fades = false
     @ViewBuilder var leading: Leading
     @ViewBuilder var trailing: Trailing
 
@@ -42,11 +40,6 @@ struct ScreenHeader<Leading: View, Trailing: View>: View {
         .padding(.horizontal, Layout.edge)
         .padding(.top, Layout.edgeVertical)
         .padding(.bottom, Spacing.s)
-        .background(alignment: .bottom) {
-            // Opaque behind the title, so text scrolling under it cannot
-            // be read through it.
-            if fades { EdgeFade(height: 190, solid: 0.7).offset(y: 44) }
-        }
     }
 
     private var titles: some View {
@@ -149,10 +142,10 @@ extension ScreenHeader where Trailing == HeaderSpacer {
     init(
         title: String? = nil, titleTone: Tone? = nil, titlePulsing: Bool = false,
         subtitle: String? = nil, subtitleTone: Tone? = nil, detail: String? = nil,
-        fades: Bool = false, @ViewBuilder leading: () -> Leading
+        @ViewBuilder leading: () -> Leading
     ) {
         self.init(title: title, titleTone: titleTone, titlePulsing: titlePulsing, subtitle: subtitle,
-                  subtitleTone: subtitleTone, detail: detail, fades: fades,
+                  subtitleTone: subtitleTone, detail: detail,
                   leading: leading, trailing: { HeaderSpacer() })
     }
 }
