@@ -13,6 +13,16 @@ nonisolated struct PendingSend: Sendable, Hashable {
     var failure: String?
 }
 
+/// A model and effort the user picked here, shown over the thread's own
+/// until the thread holds the server's answer to it.
+nonisolated struct ModelChange: Sendable, Hashable {
+    var model: String
+    /// Nil runs the model at its default.
+    var effort: String?
+    /// The answer's `rev`, once it came.
+    var answeredRev: Int64?
+}
+
 /// Everything the thread screen is drawn from, gathered by the live model.
 nonisolated struct ThreadInputs: Sendable {
     var threadID: String
@@ -32,6 +42,9 @@ nonisolated struct ThreadInputs: Sendable {
     var expiredArtifacts: Set<String> = []
     /// The user's "Shut down when paused for", when the account is known.
     var shutsDownAfterSecs: Int64?
+    /// What `GET /v1/models` lists, in the picker's order.
+    var models: [ModelChoice] = []
+    var modelChange: ModelChange?
 }
 
 /// Pure functions from what the backend sent to what the screens show.
@@ -175,7 +188,20 @@ nonisolated enum ThreadMapper {
             turnOpen: working,
             connection: input.connection,
             isLoadingOlder: input.isLoadingOlder,
-            hasOlder: input.hasOlder)
+            hasOlder: input.hasOlder,
+            model: model(thread: thread, models: input.models, change: input.modelChange))
+    }
+
+    /// What the next turn runs on: a change picked here until the thread
+    /// holds its answer, else the thread's. A model the list lacks shows
+    /// its id.
+    static func model(thread: NanodeThread?, models: [ModelChoice], change: ModelChange?) -> ThreadModelState? {
+        var change = change
+        if let answered = change?.answeredRev, let thread, thread.rev >= answered { change = nil }
+        guard !models.isEmpty, let id = change?.model ?? thread?.model else { return nil }
+        let current = models.first { $0.id == id } ?? ModelChoice(id: id, name: id)
+        let effort = if let change { change.effort } else { thread?.effort }
+        return ThreadModelState(models: models, current: current, effort: effort)
     }
 
     // MARK: Rows of the thread list

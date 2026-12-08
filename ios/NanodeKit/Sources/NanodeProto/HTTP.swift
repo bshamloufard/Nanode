@@ -176,10 +176,17 @@ public struct ThreadList: Codable, Hashable, Sendable {
 public struct PatchThreadRequest: Codable, Hashable, Sendable {
     public var title: String?
     public var archived: Bool?
+    /// What the thread runs on from its next turn. Without `effort` it
+    /// runs at the model's default.
+    public var model: String?
+    /// One of the model's `efforts`; without `model` the thread keeps its model.
+    public var effort: String?
 
-    public init(title: String? = nil, archived: Bool? = nil) {
+    public init(title: String? = nil, archived: Bool? = nil, model: String? = nil, effort: String? = nil) {
         self.title = title
         self.archived = archived
+        self.model = model
+        self.effort = effort
     }
 }
 

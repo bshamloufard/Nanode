@@ -191,8 +191,10 @@ struct ThreadView: View {
             }
             Composer(
                 turnOpen: state.turnOpen,
+                model: state.model,
                 writing: $writing,
-                send: { text, mode in actions.send(text, mode) }
+                send: { text, mode in actions.send(text, mode) },
+                changeModel: { id, effort in actions.changeModel(id, effort) }
             )
         }
         .floatingBarInset(onKeyboard: writing)

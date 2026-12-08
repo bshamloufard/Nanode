@@ -6,9 +6,8 @@ import SwiftUI
 /// At rest it is one thin line, the prompt and send, and the page above it
 /// keeps the room. While the user writes (the field has the keyboard) it
 /// opens into two rows: the words, and under them what goes with them
-/// (`accessories`: the branch, the model, how to deliver) beside send. The
-/// choices show only while there is a message to apply them to; with none
-/// (a thread between turns) the bar stays one line.
+/// (`accessories`: the branch, the model, how to deliver) beside send.
+/// With nothing to choose the bar stays one line while open too.
 ///
 /// Where the bar sits is its page's: while the user writes the keyboard
 /// holds the bottom, and the page places it with

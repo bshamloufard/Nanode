@@ -55,6 +55,12 @@ final class LiveAppModel: AppModel {
     @ObservationIgnored private var waitingPush: String?
     /// The token last sent with `PUT /v1/devices/{id}` in this session.
     @ObservationIgnored private var registeredToken: String?
+    /// What `GET /v1/models` lists: the new-thread page's and the thread
+    /// composer's model chips.
+    @ObservationIgnored private var models: [ModelChoice] = []
+    /// Model changes go out one at a time, in the order they were picked.
+    @ObservationIgnored private var modelTask: Task<Void, Never>?
+    @ObservationIgnored private var modelRequests = 0
 
     private struct OpenThread {
         var id: UUIDString
@@ -69,6 +75,9 @@ final class LiveAppModel: AppModel {
         var expiredArtifacts: Set<String> = []
         /// The "Changes" card's files per turn end (nil: read, nothing to show).
         var changes: [String: [FileChangeState]?] = [:]
+        /// The model last picked here, and which request carries it.
+        var modelChange: ModelChange?
+        var modelRequest = 0
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -143,7 +152,8 @@ final class LiveAppModel: AppModel {
             openMachine: {},
             markRead: { [weak self] in self?.markRead() },
             loadChanges: { [weak self] id in self?.loadChanges(after: id) },
-            openTerminal: { [weak self] id in self?.terminals.show(id) }
+            openTerminal: { [weak self] id in self?.terminals.show(id) },
+            changeModel: { [weak self] id, effort in self?.changeModel(id, effort: effort) }
         )
     }
 
@@ -632,6 +642,37 @@ final class LiveAppModel: AppModel {
         }
     }
 
+    /// `PATCH …` with the model and effort. The pick shows at once, until
+    /// the thread holds the answer; a refusal is said in a toast and the
+    /// thread's own value shows again.
+    private func changeModel(_ modelID: String, effort: String?) {
+        guard let current = open, let engine = signedIn?.engine else { return }
+        modelRequests += 1
+        let request = modelRequests
+        open?.modelChange = ModelChange(model: modelID, effort: effort)
+        open?.modelRequest = request
+        redrawThread()
+        let previous = modelTask
+        modelTask = Task {
+            await previous?.value
+            let answered: NanodeThread?
+            do {
+                answered = try await engine.changeModel(current.id, model: modelID, effort: effort)
+            } catch {
+                answered = nil
+                self.show(Self.message(error))
+            }
+            // A later pick is still on its way: it shows until its own answer.
+            guard self.open?.id == current.id, self.open?.modelRequest == request else { return }
+            if let answered {
+                self.open?.modelChange?.answeredRev = answered.rev
+            } else {
+                self.open?.modelChange = nil
+            }
+            self.redrawThread()
+        }
+    }
+
     private func loadOlder() {
         guard let current = open, current.hasOlder, !current.isLoadingOlder, let engine = signedIn?.engine else { return }
         open?.isLoadingOlder = true
@@ -684,7 +725,9 @@ final class LiveAppModel: AppModel {
             hasOlder: current.hasOlder,
             answeredApprovals: current.answered,
             expiredArtifacts: current.expiredArtifacts,
-            shutsDownAfterSecs: settings.values?.warmToColdSecs))
+            shutsDownAfterSecs: settings.values?.warmToColdSecs,
+            models: models,
+            modelChange: current.modelChange))
         next.entries = withChanges(next.entries, current: current, turnOpen: next.turnOpen)
         if thread != next { thread = next }
         machine.update(
@@ -790,8 +833,14 @@ final class LiveAppModel: AppModel {
         let choices = (repos?.installations ?? []).flatMap { $0.repos }.map {
             RepoChoice(owner: $0.owner, name: $0.name, defaultBranch: $0.defaultBranch)
         }
+        let models = account.models.map(ModelChoice.init)
+        if models != self.models {
+            self.models = models
+            // The open thread's composer offers them too.
+            if open != nil { redrawThread() }
+        }
         let form = NewThreadState(
-            repos: choices, models: account.models.map(ModelChoice.init),
+            repos: choices, models: models,
             defaultModelID: account.me?.settings.defaultModel, recent: Array(rows.prefix(3)),
             connection: connection, githubLinked: repos?.githubLogin != nil, isLoadingRepos: account.loadingRepos)
         if newThread != form { newThread = form }

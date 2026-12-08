@@ -104,8 +104,9 @@ targets:
         SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
   # Logic tests of the app's pure types (no host app): the money parser,
   # the terminal's output and answer filters, what links and file names
-  # show, the image check, what the header says about the machine. They
-  # compile those files directly and feed SwiftTerm itself. Run:
+  # show, the image check, what the header says about the machine, how a
+  # model and its effort read. They compile those files directly and feed
+  # SwiftTerm itself. Run:
   #   xcodebuild test -project Nanode.xcodeproj -scheme NanodeAppTests \
   #     -destination 'platform=iOS Simulator,name=iPhone 17 Pro' -skipPackagePluginValidation
   NanodeAppTests:
@@ -119,9 +120,12 @@ targets:
       - path: App/Model/ImageCheck.swift
       - path: App/ViewState/CommonState.swift
       - path: App/ViewState/MachinePowerState.swift
+      - path: App/ViewState/ModelChoice.swift
       - path: App/Screens/Machine/TerminalResponseFilter.swift
       - path: App/Screens/Machine/ScreenCamera.swift
     dependencies:
+      - package: NanodeKit
+        product: NanodeProto
       - package: SwiftTerm
         product: SwiftTerm
     settings:
