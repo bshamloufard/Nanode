@@ -245,6 +245,20 @@ pub enum Command {
         /// The thread.
         thread: Uuid,
     },
+    /// The background tasks of the thread's machine: running ones and the
+    /// ended ones it still remembers. The thread must be active.
+    Tasks {
+        /// The thread.
+        thread: Uuid,
+    },
+    /// One background task: `task output <thread> <task>` prints its
+    /// output, `task stop <thread> <task>` stops it. The thread must be
+    /// active.
+    Task {
+        /// `output` or `stop`.
+        #[command(subcommand)]
+        action: TaskAction,
+    },
     /// The account: `account delete` deletes it, after asking.
     Account {
         /// `delete`.
@@ -263,6 +277,34 @@ pub enum AccountAction {
         /// Do not ask.
         #[arg(long)]
         yes: bool,
+    },
+}
+
+/// What `nanode task` does.
+#[derive(Debug, Subcommand)]
+pub enum TaskAction {
+    /// Print a task's output as it is, to standard output. Without
+    /// `--offset`, the last `--limit` bytes; says on standard error where
+    /// the next read starts when more is there.
+    Output {
+        /// The thread.
+        thread: Uuid,
+        /// The task (`nanode tasks` lists them).
+        task: String,
+        /// Where to start, in bytes of the task's log.
+        #[arg(long)]
+        offset: Option<u64>,
+        /// The most bytes to print (the server's default is 64 KiB, its
+        /// largest 256 KiB).
+        #[arg(long)]
+        limit: Option<u64>,
+    },
+    /// Stop a running task. Stopping an ended one changes nothing.
+    Stop {
+        /// The thread.
+        thread: Uuid,
+        /// The task.
+        task: String,
     },
 }
 
@@ -318,6 +360,10 @@ pub struct NewArgs {
     /// The title (default: the start of the message).
     #[arg(long)]
     title: Option<String>,
+    /// Record the thread as started from this one, which must be one of
+    /// yours that was not itself started from another.
+    #[arg(long)]
+    parent: Option<Uuid>,
     /// Send the message as `steer` (it starts the turn either way).
     #[arg(long)]
     steer: bool,
@@ -590,6 +636,8 @@ async fn dispatch(args: Args) -> anyhow::Result<ExitCode> {
         Command::Github { action } => github_command(&ctx, action).await,
         Command::Files { thread, path } => files(&ctx, thread, path.as_deref()).await,
         Command::Diff { thread } => diff(&ctx, thread).await,
+        Command::Tasks { thread } => tasks(&ctx, thread).await,
+        Command::Task { action } => task_command(&ctx, action).await,
     }
 }
 
@@ -832,6 +880,68 @@ async fn diff(ctx: &Ctx, thread: Uuid) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+async fn tasks(ctx: &Ctx, thread: Uuid) -> anyhow::Result<ExitCode> {
+    let list = ctx.api.tasks(thread).await?;
+    if ctx.json {
+        json_line(&serde_json::to_value(&list)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if list.tasks.is_empty() {
+        line("No background task.");
+    }
+    let now = chrono::Utc::now();
+    for task in &list.tasks {
+        line(&output::task_row(task, now));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn task_command(ctx: &Ctx, action: TaskAction) -> anyhow::Result<ExitCode> {
+    match action {
+        TaskAction::Output {
+            thread,
+            task,
+            offset,
+            limit,
+        } => {
+            check_task_id(&task)?;
+            let out = ctx.api.task_output(thread, &task, offset, limit).await?;
+            if ctx.json {
+                json_line(&serde_json::to_value(&out)?);
+                return Ok(ExitCode::SUCCESS);
+            }
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(out.text.as_bytes())?;
+            stdout.flush()?;
+            if out.next_offset < out.total_bytes {
+                eprintln!(
+                    "(more: {} of {} bytes read; --offset {} reads on)",
+                    out.next_offset, out.total_bytes, out.next_offset
+                );
+            }
+        }
+        TaskAction::Stop { thread, task } => {
+            check_task_id(&task)?;
+            let stopped = ctx.api.task_stop(thread, &task).await?;
+            if ctx.json {
+                json_line(&serde_json::to_value(&stopped)?);
+            } else {
+                line(&output::task_row(&stopped.task, chrono::Utc::now()));
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The server checks task ids too; checking here gives a plain message for
+/// one that cannot be a task's.
+fn check_task_id(task: &str) -> anyhow::Result<()> {
+    if !nanode_proto::common::is_valid_opaque_id(task) || task.chars().any(|c| c.is_ascii_control()) {
+        bail!("{task:?} is not a task id: `nanode tasks <thread>` lists them");
+    }
+    Ok(())
+}
+
 fn parse_holder(raw: &str) -> Result<ControlHolder, String> {
     match raw {
         "user" => Ok(ControlHolder::User),
@@ -1045,8 +1155,12 @@ async fn threads(ctx: &Ctx, all: bool) -> anyhow::Result<ExitCode> {
             .as_ref()
             .map(|r| format!(" {}/{}", r.owner, r.name))
             .unwrap_or_default();
+        let parent = t
+            .parent_thread_id
+            .map(|p| format!(" (from {p})"))
+            .unwrap_or_default();
         line(&format!(
-            "{unread} {} {:<8} {}{repo}",
+            "{unread} {} {:<8} {}{repo}{parent}",
             t.id,
             output::state_label(t),
             t.title
@@ -1100,7 +1214,7 @@ async fn create(ctx: &Ctx, a: &NewArgs) -> anyhow::Result<Created> {
             model: a.model.clone(),
             effort: None,
             message,
-            parent_thread_id: None,
+            parent_thread_id: a.parent,
         })
         .await?;
     Ok(Created(thread, client_msg_id))
@@ -1316,6 +1430,46 @@ mod tests {
         assert!(link_code("two words").is_err());
         assert!(link_code("<code id=\"link-code\">").is_err());
         assert!(link_code("https://example.test/no-code").is_err());
+    }
+
+    #[test]
+    fn tasks_take_a_thread_and_a_task() {
+        let thread = "0193a3c2-1f6e-7a4b-9c1d-2e3f4a5b6c7d";
+        let args = Args::try_parse_from(["nanode", "tasks", thread]).expect("parses");
+        assert!(matches!(args.command, Command::Tasks { .. }));
+        let args = Args::try_parse_from([
+            "nanode", "--json", "task", "output", thread, "t-abc", "--offset", "10", "--limit", "20",
+        ])
+        .expect("parses");
+        assert!(args.json);
+        assert!(matches!(
+            args.command,
+            Command::Task {
+                action: TaskAction::Output { task, offset: Some(10), limit: Some(20), .. }
+            } if task == "t-abc"
+        ));
+        let args = Args::try_parse_from(["nanode", "task", "stop", thread, "t-abc"]).expect("parses");
+        assert!(matches!(
+            args.command,
+            Command::Task { action: TaskAction::Stop { task, .. } } if task == "t-abc"
+        ));
+        assert!(Args::try_parse_from(["nanode", "task", "stop", "not-a-thread", "t-abc"]).is_err());
+        assert!(check_task_id("t-abc").is_ok());
+        assert!(check_task_id("").is_err());
+        assert!(check_task_id(&"x".repeat(65)).is_err());
+        assert!(check_task_id("t\nabc").is_err());
+        assert!(check_task_id("t-é").is_err());
+    }
+
+    #[test]
+    fn new_takes_a_parent() {
+        let parent = "0193a3c2-1f6e-7a4b-9c1d-2e3f4a5b6c7d";
+        let args = Args::try_parse_from(["nanode", "new", "--parent", parent, "hello"]).expect("parses");
+        let Command::New(a) = args.command else {
+            panic!("not new");
+        };
+        assert_eq!(a.parent, Some(parent.parse().unwrap()));
+        assert!(Args::try_parse_from(["nanode", "new", "--parent", "nope"]).is_err());
     }
 
     fn run_watch() -> RunWatch {

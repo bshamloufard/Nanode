@@ -183,6 +183,38 @@ fn title_for(create: &CreateThread) -> String {
     "New thread".to_owned()
 }
 
+/// The longest branch name taken, in bytes.
+const MAX_BRANCH_BYTES: usize = 255;
+
+/// Whether `name` can be a branch to start from: git's rules for a ref
+/// name (`git check-ref-format`), and never one git could read as an
+/// option. A client's `repo.base_branch` and the agent's
+/// `thread.start.base_branch` are both checked with it.
+pub(crate) fn branch_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_BRANCH_BYTES
+        && !name.starts_with(['-', '/', '.'])
+        && !name.ends_with(['/', '.'])
+        && !name.ends_with(".lock")
+        && name != "@"
+        && !name.contains("..")
+        && !name.contains("//")
+        && !name.contains("@{")
+        && !name.contains("/.")
+        && !name
+            .chars()
+            .any(|c| c.is_ascii_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
+}
+
+/// 400 `invalid_request` unless [`branch_name_ok`].
+fn check_branch(name: &str) -> ApiResult<()> {
+    if branch_name_ok(name) {
+        Ok(())
+    } else {
+        Err(ApiError::invalid("repo.base_branch is not a branch name."))
+    }
+}
+
 /// `model` when `GET /v1/models` lists it: a thread may run on no other.
 fn listed_model(core: &Core, model: &str) -> ApiResult<String> {
     if core.config.anthropic.allowed_models.iter().any(|m| m == model) {
@@ -253,9 +285,24 @@ async fn create_thread(
         None => user_default_model(&core, user).await?,
     };
     let effort = model_effort(&model, create.effort.as_deref())?;
+    // A parent is one of the user's threads that has none itself
+    // (daemon-protocol.md, Starting a thread: depth 1).
+    if let Some(parent) = create.parent_thread_id
+        && visible_thread(&core, user, parent)
+            .await?
+            .parent_thread_id
+            .is_some()
+    {
+        return Err(ApiError::invalid(
+            "parent_thread_id names a thread that has a parent itself.",
+        ));
+    }
     let repo = match create.repo.clone() {
         None => None,
         Some(mut repo) => {
+            if let Some(branch) = &repo.base_branch {
+                check_branch(branch)?;
+            }
             let name = RepoName {
                 owner: repo.owner.clone(),
                 name: repo.name.clone(),
@@ -291,6 +338,7 @@ async fn create_thread(
             .message
             .as_ref()
             .map(|m: &NewMessage| (m.client_msg_id.clone(), m.text.clone(), m.mode_or_default())),
+        parent_thread_id: create.parent_thread_id,
     };
     let has_message = new.message.is_some();
     let thread_id = new.id;

@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use nanode_proto::Event;
 use nanode_proto::client::{Baseline, CaughtUp, EventMsg, ServerMsg, Thread, ThreadPatch};
-use nanode_proto::common::{ControlHolder, DeltaKind, DesktopInfo, TerminalInfo};
+use nanode_proto::common::{ControlHolder, DeltaKind, DesktopInfo, TaskInfo, TerminalInfo};
 use nanode_proto::daemon::{Abort, ApprovalResolution, ControlCall, Response, Tokens};
 use nanode_proto::events::{Delta, OpenItem, is_input_type};
 use nanode_proto::text::{STREAM_WINDOW_BYTES, char_len, cut_to_chars, tail_bytes};
@@ -407,6 +407,8 @@ struct ThreadHub {
     /// Items that hold text.
     holding: usize,
     terminals: Vec<TerminalInfo>,
+    /// The background tasks the daemon last reported.
+    tasks: Vec<TaskInfo>,
     desktop: DesktopInfo,
     /// Some item has a pending delta.
     dirty: bool,
@@ -420,6 +422,7 @@ impl Default for ThreadHub {
             items: HashMap::new(),
             holding: 0,
             terminals: Vec::new(),
+            tasks: Vec::new(),
             desktop: DesktopInfo {
                 running: false,
                 control: ControlHolder::Agent,
@@ -450,7 +453,7 @@ impl ThreadHub {
             seq,
             open_items,
             terminals: self.terminals.clone(),
-            tasks: Vec::new(),
+            tasks: self.tasks.clone(),
             desktop: self.desktop.clone(),
         })
     }
@@ -874,17 +877,19 @@ impl Hub {
             .retain(|id, t| !t.subscribers.is_empty() || !t.items.is_empty() || daemons.contains(id));
     }
 
-    /// The terminals and desktop the daemon reported, for `caught_up`.
-    /// Returns the desktop as it was before.
+    /// The terminals, background tasks and desktop the daemon reported,
+    /// for `caught_up`. Returns the desktop as it was before.
     pub fn set_machine(
         &self,
         thread_id: Uuid,
         terminals: Vec<TerminalInfo>,
+        tasks: Vec<TaskInfo>,
         desktop: DesktopInfo,
     ) -> DesktopInfo {
         let mut inner = self.lock();
         let thread = inner.threads.entry(thread_id).or_default();
         thread.terminals = terminals;
+        thread.tasks = tasks;
         std::mem::replace(&mut thread.desktop, desktop)
     }
 
@@ -907,7 +912,9 @@ impl Hub {
     /// Forget the thread's daemon connection if it is still `conn`. With no
     /// daemon to report it, the desktop is not known to run: `caught_up`
     /// says it is not, with the agent holding it, until a daemon reports
-    /// again.
+    /// again. Nor are its background tasks known: `caught_up` lists none
+    /// until a daemon reports them (a machine that sleeps stops them, and
+    /// a replaced one has lost them).
     pub fn unregister_daemon(&self, thread_id: Uuid, conn: ConnId) {
         let mut inner = self.lock();
         if inner.daemons.get(&thread_id).is_some_and(|l| l.conn == conn) {
@@ -917,6 +924,7 @@ impl Hub {
                     running: false,
                     control: ControlHolder::Agent,
                 };
+                thread.tasks.clear();
             }
         }
     }

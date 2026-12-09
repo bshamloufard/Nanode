@@ -85,7 +85,7 @@ running copy of the service and start again when it restarts.
 
 | Method and path | Body or query | Returns | Repeat |
 |---|---|---|---|
-| `POST /v1/threads` | `id` (a UUID the client chooses), `title?` (when absent the server takes the start of the first message, else `New thread`), `repo?` (`{provider: "github", owner, name, base_branch?}`; when `base_branch` is absent the control plane fills in the repository's default branch), `model?`, `effort?` (one of the model's `efforts` from `GET /v1/models`, else 400 `invalid_request`; absent leaves the model's default), `message?` (`{client_msg_id, text, mode?}`), `parent_thread_id?` (the thread this one is started from: one of the user's threads, else 404 `thread_not_found`, that has no parent itself, else 400 `invalid_request`) | `Thread`, 201 when created | Same `id` from the same user: 200 with the existing `Thread`; the body is ignored and the message is not sent again. An `id` another user holds: 409 `thread_id_taken`. A `message.client_msg_id` the user already used in another thread: 400 `invalid_request`, and nothing is created. |
+| `POST /v1/threads` | `id` (a UUID the client chooses), `title?` (when absent the server takes the start of the first message, else `New thread`), `repo?` (`{provider: "github", owner, name, base_branch?}`; `base_branch` must be a branch name by git's rules, else 400 `invalid_request`; when it is absent the control plane fills in the repository's default branch), `model?`, `effort?` (one of the model's `efforts` from `GET /v1/models`, else 400 `invalid_request`; absent leaves the model's default), `message?` (`{client_msg_id, text, mode?}`), `parent_thread_id?` (the thread this one is started from: one of the user's threads, else 404 `thread_not_found`, that has no parent itself, else 400 `invalid_request`) | `Thread`, 201 when created | Same `id` from the same user: 200 with the existing `Thread`; the body is ignored and the message is not sent again. An `id` another user holds: 409 `thread_id_taken`. A `message.client_msg_id` the user already used in another thread: 400 `invalid_request`, and nothing is created. |
 | `GET /v1/threads` | query `include_archived?` (default false) | `{threads: [Thread]}`, by `last_activity_at`, newest first | Safe |
 | `GET /v1/threads/{id}` | | `Thread` | Safe |
 | `PATCH /v1/threads/{id}` | `title?`, `archived?`, `model?` (an `id` from `GET /v1/models`, else 400 `unknown_model`), `effort?` (one of that model's `efforts`, else 400 `invalid_request`) | `Thread` | Sets values; repeating has no further effect |
@@ -101,8 +101,8 @@ running copy of the service and start again when it restarts.
 | `GET /v1/threads/{id}/usage` | | `Usage` | Safe |
 | `GET /v1/threads/{id}/files` | query `path` (missing: the workspace itself) | `{entries: [{name, kind, bytes?}], truncated?}` or `{path, bytes, text?, truncated}` (see Files below); needs an `active` thread | Safe |
 | `GET /v1/threads/{id}/tasks` | | `{tasks: [TaskInfo]}` (see Background tasks below); needs an `active` thread | Safe |
-| `GET /v1/threads/{id}/tasks/{task_id}/output` | query `offset?`, `limit?` (bytes; default 64 KiB, at most 256 KiB) | `{task_id, text, offset, next_offset, total_bytes, state, exit_code?}`; needs an `active` thread. 404 `not_found` for a task the machine does not know | Safe |
-| `POST /v1/threads/{id}/tasks/{task_id}/stop` | | `{task: TaskInfo}`, the task after the stop; needs an `active` thread. 404 `not_found` for a task the machine does not know | Stopping a task that has ended does nothing and answers the task as it is |
+| `GET /v1/threads/{id}/tasks/{task_id}/output` | query `offset?`, `limit?` (bytes; default 64 KiB, at most 256 KiB) | `{task_id, text, offset, next_offset, total_bytes, state, exit_code?}`; needs an `active` thread. 404 `not_found` for a task the machine does not know, or a `task_id` that cannot be one (not 1 to 64 printable ASCII characters) | Safe |
+| `POST /v1/threads/{id}/tasks/{task_id}/stop` | | `{task: TaskInfo}`, the task after the stop; needs an `active` thread. 404 `not_found` for a task the machine does not know, or a `task_id` that cannot be one | Stopping a task that has ended does nothing and answers the task as it is |
 | `GET /v1/threads/{id}/diff` | | `{repos: [{path, base, diff, truncated}]}`, `base` being the base commit id (git's empty-tree id for a repository with no commit); needs an `active` thread; may take up to 65 seconds | Safe |
 | `POST /v1/threads/{id}/desktop/live-view` | | `{url, kind, expires_at}`; needs an `active` thread | Each call signs a new URL, and counts against the limits below |
 | `POST /v1/threads/{id}/desktop/control` | `holder` (`user`, `agent`) | 204. `user` needs an open live view of this thread (409 `desktop_unavailable` otherwise) | Sets the holder; repeating has no further effect |
@@ -156,6 +156,9 @@ character replaced, and secrets replaced as in events. To follow a running
 task, read again from `next_offset`. Stopping a task ends its process and
 everything it started; it ends `stopped`, by `user`. A task does not keep a
 machine awake once no turn is open; a machine that sleeps stops its tasks.
+Like files and diffs, these requests are not use of the thread: they do
+not move the idle clock. The machine answers within 20 seconds, else 503
+`unavailable`.
 
 **Pausing now.** `POST …/pause` moves an `active` thread into `pausing`
 (`thread.state` reason `user_pause`) and answers once it has: its

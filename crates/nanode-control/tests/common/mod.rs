@@ -1067,7 +1067,16 @@ impl TestApp {
         configure: impl FnOnce(&mut Config),
         pool: Option<PgPool>,
     ) -> Self {
-        Self::start_inner(db, tune, configure, pool, true, None).await
+        Self::start_inner(db, tune, configure, pool, true, None, None).await
+    }
+
+    /// Like [`TestApp::start_with`], with `push` as the push sender.
+    pub async fn start_with_push(
+        db: TestDb,
+        tune: impl FnOnce(&mut Tunables),
+        push: Arc<dyn nanode_control::push::Pusher>,
+    ) -> Self {
+        Self::start_inner(db, tune, |_| {}, None, true, None, Some(push)).await
     }
 
     /// Like [`TestApp::start_full`], with the control plane's bucket the one
@@ -1079,7 +1088,7 @@ impl TestApp {
         configure: impl FnOnce(&mut Config),
         wrap: impl FnOnce(Arc<MemoryStore>) -> Arc<dyn ObjectStore>,
     ) -> Self {
-        Self::start_inner(db, tune, configure, None, true, Some(Box::new(wrap))).await
+        Self::start_inner(db, tune, configure, None, true, Some(Box::new(wrap)), None).await
     }
 
     /// With the real GitHub client, which `configure` points at a fake
@@ -1090,7 +1099,7 @@ impl TestApp {
         tune: impl FnOnce(&mut Tunables),
         configure: impl FnOnce(&mut Config),
     ) -> Self {
-        Self::start_inner(db, tune, configure, None, false, None).await
+        Self::start_inner(db, tune, configure, None, false, None, None).await
     }
 
     async fn start_inner(
@@ -1100,6 +1109,7 @@ impl TestApp {
         pool: Option<PgPool>,
         mem_github: bool,
         wrap: Option<WrapObjects<'_>>,
+        push: Option<Arc<dyn nanode_control::push::Pusher>>,
     ) -> Self {
         let jwks = Jwks::start().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -1141,6 +1151,7 @@ impl TestApp {
                     Some(wrap) => wrap(objects.clone()),
                     None => objects.clone(),
                 }),
+                push,
                 ..Deps::default()
             },
         )
@@ -1416,6 +1427,29 @@ impl TestApp {
         d.send(&DaemonToControl::Status(status(None, 0))).await;
         self.wait_state(thread, "active").await;
         (d, welcome)
+    }
+}
+
+/// A push sender that sends nothing and records, for each committed event
+/// that calls for a push ([`nanode_control::push::kind_of`]), its thread,
+/// type and push kind.
+#[derive(Debug, Default)]
+pub struct PushLog(Mutex<Vec<(Uuid, String, &'static str)>>);
+
+impl PushLog {
+    pub fn pushes(&self) -> Vec<(Uuid, String, &'static str)> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl nanode_control::push::Pusher for PushLog {
+    fn committed(&self, _core: &Core, _user_id: Uuid, events: &[nanode_proto::Event]) {
+        let mut log = self.0.lock().unwrap();
+        for e in events {
+            if let Some(kind) = nanode_control::push::kind_of(e) {
+                log.push((e.thread_id, e.event_type.clone(), kind.as_str()));
+            }
+        }
     }
 }
 

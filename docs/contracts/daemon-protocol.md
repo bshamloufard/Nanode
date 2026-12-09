@@ -530,18 +530,39 @@ session**, started by the agent's `start_thread` tool.
 
 - It is idempotent on its `key`, like every daemon request.
 - The new thread has the same user, repository, model and effort as this
-  one, and `parent_thread_id` set to this thread. `base_branch` is the
+  one, and `parent_thread_id` set to this thread. (When this thread's model,
+  or its effort, is no longer one the user may choose, the new thread gets
+  the user's default model at its default effort.) `base_branch` is the
   branch it starts from; absent, the base branch of this thread's
-  repository. Its first input is a `trigger.received` with source `thread`,
-  `text` set to `prompt`, and `ref` `{parent_thread_id}`. It is started like
-  any thread with an input waiting, so it may wait for a slot.
-- The control plane appends `thread.spawned` to this thread's log. This
-  thread is not told when the new one finishes.
-- **Refusals.** `invalid_request` when no turn is open, or when this thread
-  itself has a parent (a spawned thread cannot spawn); `quota_exceeded` past
-  4 threads started since this thread's last user message
-  ([Quotas](#quotas)); `repo_not_accessible` when the user can no longer use
-  the repository; `thread_not_running` as for other requests.
+  repository. A thread without a repository starts one without a
+  repository. `title` is cut to one line of at most 200 characters; blank,
+  the first line of `prompt` (80 characters) stands for it.
+- Its first input is a `trigger.received` with source `thread`, `trigger_id`
+  `thread:<this thread's id>:<key>`, `summary` `Started by "<this thread's
+  title>"`, `ref` `{parent_thread_id}`, and `text` Nanode's own words, then
+  a blank line, then `prompt`:
+
+  ```text
+  This thread was started by the agent working in the thread "<this thread's title>", for the same user. The user reads your results here. You cannot reply to that thread and it will not hear from you. Your task:
+
+  <prompt>
+  ```
+
+  It is started like any thread a trigger wakes (`thread.state` reason
+  `trigger`), so it may wait for a slot.
+- The control plane appends `thread.spawned` to this thread's log, with
+  the open turn's `turn_id`. This thread is not told when the new one
+  finishes. The new thread, its first events, the count and
+  `thread.spawned` are written in one transaction with the stored answer.
+- **Refusals.** `invalid_request` when no turn is open, when this thread
+  itself has a parent (a spawned thread cannot spawn), for a `prompt` that
+  is blank or over 32 KiB, an `item_id` that is not an opaque id, a
+  `base_branch` that is not a branch name (git's rules) or that is given
+  for a thread without a repository; `quota_exceeded` past 4 threads
+  started since this thread's last user message ([Quotas](#quotas));
+  `repo_not_accessible` when the user can no longer use the repository,
+  `github_error` when GitHub could not say; `thread_not_running` as for
+  other requests.
 
 ### Files and diffs
 

@@ -61,7 +61,8 @@ pub(super) async fn finish(
     Ok((stored, Committed::none()))
 }
 
-async fn insert(
+/// Insert the result row; `false` when one is stored for the key already.
+pub(super) async fn insert(
     conn: &mut PgConnection,
     thread_id: Uuid,
     key: &str,

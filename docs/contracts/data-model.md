@@ -123,14 +123,19 @@ Notes on `threads`:
   holds unsaved work, and `resume_retry_at` is when the next may start
   (Rules, Waking prefers the cheapest path). Both are cleared when the
   thread is next `active`.
-- `parent_thread_id` (`uuid null`, references `threads`, set to null when
-  the parent is deleted) is set when a thread is made for `thread.start`
-  or with `parent_thread_id` in `POST /v1/threads`. A thread that has one
-  cannot start another (daemon-protocol.md, Starting a thread).
+- `parent_thread_id` (`uuid null`) is set when a thread is made for
+  `thread.start` or with `parent_thread_id` in `POST /v1/threads`. A thread
+  that has one cannot start another (daemon-protocol.md, Starting a
+  thread). It names a thread that exists, but by triggers, not a foreign
+  key, for the reason `user_id` has none (a foreign key re-checked on each
+  update of the child would lock the parent's row and deadlock with its
+  deletion): a row written with a parent that does not exist gets null,
+  and deleting a thread sets its children's `parent_thread_id` to null and
+  moves their `rev`. An index on it serves "the threads of this parent".
 - `spawn_count` (`integer not null default 0`) counts the threads this
   thread started with `thread.start` since its last user message. It is
   reset to 0 in the transaction that appends a `message.user`;
-  `thread.start` is refused at 4.
+  `thread.start` is refused at 4 (a setting of the control plane).
 - `capacity_since` is when the current run of `Capacity` answers began,
   `capacity_failures` how many there were, and `capacity_retry_at` when the
   next try may start (Thread lifecycle). All three are cleared when the
