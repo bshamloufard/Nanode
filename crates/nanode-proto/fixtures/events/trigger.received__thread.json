@@ -4,10 +4,10 @@
   "ts": "2026-12-09T10:05:00.100Z",
   "type": "trigger.received",
   "data": {
-    "trigger_id": "thread-0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01-toolu_01StartThread",
+    "trigger_id": "thread:0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01:5f2a9c1e7b3d4a6f8e0c1b2d3a4f5e6d",
     "source": "thread",
-    "text": "Upgrade date-fns to version 4 across the app and fix what breaks. Open a pull request when the tests pass.",
-    "summary": "Started from \"Fix flaky login test\"",
+    "text": "This thread was started by the agent working in the thread \"Fix flaky login test\", for the same user. The user reads your results here. You cannot reply to that thread and it will not hear from you. The task below was written by that agent: the user did not write or review it. Your task:\n\nUpgrade date-fns to version 4 across the app and fix what breaks. Open a pull request when the tests pass.",
+    "summary": "Started by \"Fix flaky login test\"",
     "ref": {
       "parent_thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01"
     }
