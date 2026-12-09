@@ -161,6 +161,11 @@ Field notes:
 - `notes` and `env.setup_script` are omitted when there is none.
 - `total_bytes` is the sum of the stored sizes of every blob the manifest
   refers to.
+- `running_tasks` lists the background tasks running at capture
+  (harness-pi.md, Background tasks), each `{task_id, title, command,
+  notify, started_at}`, with `title` and `command` scrubbed of secrets as
+  `task.started` carries them; omitted when none. A restore reports each
+  as `lost`: the machine it ran on is gone.
 - `omitted` entries are `{path, reason, bytes?, detail?}`, with the reasons
   in the table above. `detail` names the stash, branch or LFS object count.
 - A `blob` reference is `sha256:` plus the lower-case hex digest of the
@@ -287,7 +292,8 @@ that has just connected (`welcome.restore`):
 3. Unpack `loose_files` into the workspace.
 4. Put back `notes.md` (when the manifest has `notes`) and the harness
    session, set the input mark from `last_input_seq` and
-   `consumed_input_seqs`, and start the harness resuming that session.
+   `consumed_input_seqs`, report each of `running_tasks` lost, and start
+   the harness resuming that session.
 5. Send `restore.done` with the manifest's `n` and the input mark; its
    `warnings` name every `not_captured` and `nested_repo` entry. If
    `omitted` has `secret_file` entries, post a `notice`

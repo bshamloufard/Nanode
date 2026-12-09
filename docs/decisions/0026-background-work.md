@@ -28,9 +28,12 @@ agent). The contracts (`events.md`, `daemon-protocol.md`,
    *Why:* the daemon may not open a turn without an input (decision 0017,
    rule 4), and wake-ups sent after the fact get lost in races in every
    other product that tried them.
-3. **Tasks do not keep the machine awake once no turn is open.** A sleeping
-   machine stops them, and a daemon that starts reports the ones it can no
-   longer find as `lost`.
+3. **Tasks do not keep the machine awake once no turn is open.** A paused
+   machine freezes them and its wake resumes them; a machine that is
+   replaced loses them. A daemon that starts reports as `lost` the ones it
+   can no longer find: those its own machine ran, and those a restored
+   capsule lists as running on a machine that is gone. The agent is told
+   at its next run.
    *Why:* only inputs keep a machine running (decision 0017, rule 4).
 4. **A subagent is a second Pi process owned by the daemon**: one-shot, on
    the thread's model, living inside the tool call that started it

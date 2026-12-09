@@ -377,7 +377,7 @@ mod tests {
             title: "Dev server".to_owned(),
             command: "npm run dev".to_owned(),
             notify: false,
-            started_at: chrono::Utc::now(),
+            started_at: chrono::DateTime::from_timestamp_millis(1_765_000_000_123).expect("time"),
         };
         m.restore(7, 20, &[22, 3], &["make".to_owned()], std::slice::from_ref(&task))
             .expect("save");

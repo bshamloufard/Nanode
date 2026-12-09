@@ -13,7 +13,7 @@ use common::{ROOT_AGENT, Reply, Setup, local_call, unique};
 use nanode_proto::ErrorInfo;
 use nanode_proto::MessageMode;
 use nanode_proto::daemon::{DaemonCall, DaemonEvent};
-use nix::sys::signal::{Signal, killpg};
+use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tokio::time::Instant;
@@ -270,6 +270,19 @@ async fn a_subagent_runs_its_own_shell_and_its_final_message_is_the_result() {
     );
     assert_eq!(messages(&child[0]).len(), 1);
     assert_eq!(child[0]["model"], main[0]["model"]);
+    // Its `bash` says how its shell behaves: a new one for each command.
+    let description = |body: &Value| {
+        body["tools"]
+            .as_array()
+            .and_then(|t| t.iter().find(|t| t["name"] == "bash"))
+            .and_then(|t| t["description"].as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let theirs = description(&child[0]);
+    assert!(theirs.contains("Each command runs in a new shell"), "{theirs}");
+    assert!(!theirs.contains("user may be watching"), "{theirs}");
+    assert!(description(&main[0]).contains("The shell is kept between commands"));
 
     // The items: the call on the `agent` channel, titled; the child's
     // `bash` in the same turn, with `agent_id` and no terminal.
@@ -494,7 +507,11 @@ async fn an_abort_ends_the_subagent_and_its_processes_promptly() {
     let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.set_script(|body| {
         if is_fresh(body) {
-            return tool("bash", json!({"command": "setsid sleep 4170031 & sleep 4170032"}));
+            return if results(body) == 0 {
+                tool("bash", json!({"command": "echo warm-up"}))
+            } else {
+                tool("bash", json!({"command": "setsid sleep 4172031 & sleep 4172032"}))
+            };
         }
         match results(body) {
             0 => tool("run_subagent", json!({"title": "Slow", "prompt": "be slow"})),
@@ -504,7 +521,7 @@ async fn an_abort_ends_the_subagent_and_its_processes_promptly() {
     s.cp.input(1, MessageMode::Queue, "go");
     let turn = turn_of(&s, &[]).await;
     s.cp.wait("the child's sleeps", |_| {
-        (!running("sleep 4170031").is_empty() && !running("sleep 4170032").is_empty()).then_some(())
+        (!running("sleep 4172031").is_empty() && !running("sleep 4172032").is_empty()).then_some(())
     })
     .await;
     assert!(!common::agent_groups(s.daemon.pid).is_empty());
@@ -514,21 +531,42 @@ async fn an_abort_ends_the_subagent_and_its_processes_promptly() {
     assert_eq!(done.data["status"], "aborted");
     assert!(asked.elapsed() < Duration::from_secs(15), "{:?}", asked.elapsed());
     until_gone(&s, "the child's processes", || {
-        running("sleep 417003").is_empty() && common::agent_groups(s.daemon.pid).is_empty()
+        running("sleep 417203").is_empty() && common::agent_groups(s.daemon.pid).is_empty()
     })
     .await;
-    // The child's open item was closed, inside the turn.
+    // The child's open item was closed, inside the turn, before its
+    // `run_subagent` call's item.
     let child = items(&s, "item.started")
         .into_iter()
-        .find(|e| e.data["item"]["agent_id"].is_string())
+        .rfind(|e| e.data["item"]["agent_id"].is_string())
         .expect("the child's item");
     let id = child.data["item"]["id"].as_str().expect("id").to_owned();
-    let end = items(&s, "item.completed")
-        .into_iter()
-        .find(|e| e.data["item"]["id"] == id.as_str())
-        .expect("closed");
+    let agent_id = child.data["item"]["agent_id"].as_str().expect("agent").to_owned();
+    let events = unique(s.cp.events());
+    let at = |id: &str| {
+        events
+            .iter()
+            .position(|e| e.event_type == "item.completed" && e.data["item"]["id"] == id)
+            .unwrap_or_else(|| panic!("{id} completed"))
+    };
+    let end = &events[at(&id)];
     assert_eq!(end.turn_id, Some(turn));
     assert_eq!(end.data["item"]["status"], "error");
+    assert!(
+        at(&id) < at(&agent_id),
+        "the child's item closes before its call's"
+    );
+    // Nothing of the child's after its call ended.
+    assert!(
+        events[at(&agent_id)..]
+            .iter()
+            .all(|e| e.data["item"]["agent_id"] != agent_id.as_str()),
+        "{events:#?}"
+    );
+    // What the child used before the abort counts in the turn: the main
+    // agent's one model call, and the child's two.
+    assert_eq!(s.cp.model_requests().len(), 3);
+    assert_eq!(done.data["harness_usage"]["model_calls"], 3, "{}", done.data);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -569,7 +607,7 @@ async fn a_child_past_its_time_limit_is_ended_and_reported() {
     let s = Setup::start(pi, false, &[ROOT_AGENT, ("NANODE_TEST_AGENT_TIMEOUT_MS", "4000")]).await;
     s.cp.set_script(|body| {
         if is_fresh(body) {
-            return tool("bash", json!({"command": "sleep 4170041"}));
+            return tool("bash", json!({"command": "sleep 4172049"}));
         }
         match results(body) {
             0 => tool(
@@ -590,7 +628,7 @@ async fn a_child_past_its_time_limit_is_ended_and_reported() {
         "The subagent ended without a final message: timed out after 4 seconds."
     );
     until_gone(&s, "the child's processes", || {
-        running("sleep 4170041").is_empty() && common::agent_groups(s.daemon.pid).is_empty()
+        running("sleep 4172049").is_empty() && common::agent_groups(s.daemon.pid).is_empty()
     })
     .await;
 }
@@ -601,7 +639,7 @@ async fn a_main_pi_that_dies_takes_its_subagents_with_it() {
     let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     s.cp.set_script(|body| {
         if is_fresh(body) {
-            return tool("bash", json!({"command": "sleep 4170051"}));
+            return tool("bash", json!({"command": "sleep 4172051"}));
         }
         match results(body) {
             0 => tool("run_subagent", json!({"title": "Orphan", "prompt": "wait"})),
@@ -610,7 +648,7 @@ async fn a_main_pi_that_dies_takes_its_subagents_with_it() {
     });
     s.cp.input(1, MessageMode::Queue, "go");
     let turn = turn_of(&s, &[]).await;
-    s.cp.wait("the child's sleep", |_| running("sleep 4170051").first().copied())
+    s.cp.wait("the child's sleep", |_| running("sleep 4172051").first().copied())
         .await;
     let main_pi = common::pi_pids(s.daemon.pid);
     assert_eq!(main_pi.len(), 1, "the main Pi alone: {main_pi:?}");
@@ -618,7 +656,7 @@ async fn a_main_pi_that_dies_takes_its_subagents_with_it() {
     let done = completed(&s, turn).await;
     assert_eq!(done.data["status"], "failed");
     until_gone(&s, "the child's processes", || {
-        running("sleep 4170051").is_empty() && common::agent_groups(s.daemon.pid).is_empty()
+        running("sleep 4172051").is_empty() && common::agent_groups(s.daemon.pid).is_empty()
     })
     .await;
 }
@@ -709,4 +747,288 @@ async fn start_thread_asks_the_control_plane_and_tells_the_model() {
             .filter(|r| matches!(r.call, DaemonCall::ThreadStart(_)))
             .count();
     assert_eq!(asked, 2, "the raw requests never reached the control plane");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn start_thread_can_be_aborted_and_a_late_answer_is_not_asked_again() {
+    let pi = pi_or_skip!("start_thread_can_be_aborted_and_a_late_answer_is_not_asked_again");
+    let s = Setup::start(
+        pi,
+        false,
+        &[ROOT_AGENT, ("NANODE_TEST_REQUEST_TIMEOUT_MS", "8000")],
+    )
+    .await;
+    s.cp.set_thread_hold(true);
+    s.cp.set_script(|body| {
+        if last_results(body).is_empty() {
+            return tool(
+                "start_thread",
+                json!({"title": "Docs", "prompt": "Write the docs."}),
+            );
+        }
+        say("Noted.")
+    });
+    // Aborted while the control plane has not answered: the turn ends at
+    // once, not at the request's deadline.
+    s.cp.input(1, MessageMode::Queue, "start a thread");
+    let turn = turn_of(&s, &[]).await;
+    s.cp.wait_request("thread.start", 0).await;
+    let asked = Instant::now();
+    s.cp.abort(1);
+    let done = completed(&s, turn).await;
+    assert_eq!(done.data["status"], "aborted");
+    assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
+
+    // No answer by the deadline: the model is told the thread may exist,
+    // and not to start it again.
+    s.cp.input(2, MessageMode::Queue, "start it again");
+    let turn2 = turn_of(&s, &[turn]).await;
+    let done = completed(&s, turn2).await;
+    assert_eq!(done.data["status"], "completed");
+    let main = main_requests(&s);
+    let result = last_results(main.last().expect("last"));
+    assert!(result[0].1, "{result:?}");
+    assert!(
+        result[0].0.contains("may or may not have been started")
+            && result[0].0.contains("Do not start it again in this turn"),
+        "{result:?}"
+    );
+    let asked =
+        s.cp.requests()
+            .into_iter()
+            .filter(|r| matches!(r.call, DaemonCall::ThreadStart(_)))
+            .count();
+    assert_eq!(asked, 2, "one request for each call");
+}
+
+/// The agent user's settings when the tests run as root: `nobody`.
+fn as_nobody() -> Option<Vec<(&'static str, &'static str)>> {
+    if !nix::unistd::Uid::effective().is_root() {
+        return None;
+    }
+    match nix::unistd::User::from_name("nobody") {
+        Ok(Some(_)) => Some(vec![("NANODE_AGENT_USER", "nobody")]),
+        _ => None,
+    }
+}
+
+/// Asks each method on the daemon's socket, as any process of the agent
+/// user could, and prints `method=ok`, `method=<code>` (`:not-main` when it
+/// was refused for not being the main agent's harness).
+const PROBE: &str = r#"
+const net = require("net");
+const fs = require("fs");
+const sock = JSON.parse(fs.readFileSync(process.env.PI_CODING_AGENT_DIR + "/nanode.json", "utf8")).socket;
+const calls = [
+  ["notes.take", { at: "tool", record: false }],
+  ["notes.settle", { hold: false }],
+  ["bash.run", { command: "echo leaked" }],
+  ["task.stop", { task_id: "nothing" }],
+  ["agent.run", { item_id: process.env.NANODE_AGENT_ID, title: "x", prompt: "p" }],
+  ["bash.check", { command: "ls" }],
+  ["git.credential", { protocol: "https", host: "example.com" }],
+];
+function one([method, params]) {
+  return new Promise((resolve) => {
+    const s = net.createConnection(sock);
+    let buf = "";
+    const t = setTimeout(() => { s.destroy(); resolve(method + "=timeout"); }, 10000);
+    s.on("connect", () => s.write(JSON.stringify({ method, params }) + "\n"));
+    s.on("data", (d) => {
+      buf += d;
+      const nl = buf.indexOf("\n");
+      if (nl < 0) return;
+      clearTimeout(t);
+      s.destroy();
+      const r = JSON.parse(buf.slice(0, nl));
+      const why = r.error ? r.error.code + (r.error.message.includes("main agent's alone") ? ":not-main" : "") : "other";
+      resolve(method + "=" + (r.ok ? "ok" : why));
+    });
+    s.on("error", () => { clearTimeout(t); resolve(method + "=error"); });
+  });
+}
+(async () => {
+  const out = [];
+  for (const c of calls) out.push(await one(c));
+  console.log(out.join(" "));
+})();
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_main_agents_harness_may_use_its_socket_methods() {
+    use std::os::unix::fs::PermissionsExt;
+    let test = "only_the_main_agents_harness_may_use_its_socket_methods";
+    let pi = pi_or_skip!(test);
+    let Some(env) = as_nobody() else {
+        eprintln!("SKIPPED {test}: needs root and a user nobody (the check needs an agent user of its own)");
+        return;
+    };
+    let mut sb = common::Sandbox::new(pi);
+    let cp = common::Cp::start(&sb.git_root).await;
+    sb.write_boot(&cp, "tok-boot-1");
+    std::fs::create_dir_all(&sb.workspace).expect("workspace");
+    std::fs::set_permissions(&sb.workspace, std::fs::Permissions::from_mode(0o777)).expect("mode");
+    let probe_dir = tempfile::tempdir().expect("tmp");
+    std::fs::set_permissions(probe_dir.path(), std::fs::Permissions::from_mode(0o755)).expect("mode");
+    let probe = probe_dir.path().join("probe.js");
+    std::fs::write(&probe, PROBE).expect("probe");
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o644)).expect("mode");
+    let daemon = sb.spawn(&env);
+    cp.wait_status(|s| s.harness == nanode_proto::daemon::HarnessStatus::Running)
+        .await;
+    let s = Setup { cp, sb, daemon };
+    let helper = format!(
+        "printf 'protocol=http\\nhost={}\\n\\n' | {} git-credential --socket {} get | grep -c '^password='",
+        s.cp.addr,
+        env!("CARGO_BIN_EXE_nanoded"),
+        s.sb.socket().display()
+    );
+    let probe = probe.display().to_string();
+    s.cp.set_script(move |body| {
+        if is_fresh(body) {
+            return match results(body) {
+                0 => tool("bash", json!({"command": format!("node {probe}")})),
+                1 => tool("bash", json!({"command": helper.clone()})),
+                _ => {
+                    let said: Vec<String> = messages(body)
+                        .iter()
+                        .filter(|m| m["role"] == "user")
+                        .skip(1)
+                        .map(|m| flatten(&m["content"]).trim().replace('\n', " "))
+                        .collect();
+                    say(&format!("CHILD-ANSWER {}", said.join(" | ")))
+                }
+            };
+        }
+        let last = last_text(body);
+        match results(body) {
+            // The main agent's own: its shell, a subagent, a task it stops.
+            0 => tool("bash", json!({"command": "echo main-shell-$((6*7))"})),
+            1 => tool(
+                "run_subagent",
+                json!({"title": "Probe", "prompt": "probe the socket"}),
+            ),
+            2 => tool("task_start", json!({"command": "sleep 4172061", "notify": false})),
+            3 => {
+                let id = last
+                    .split("Started background task ")
+                    .nth(1)
+                    .and_then(|r| r.split_whitespace().next())
+                    .unwrap_or("none")
+                    .to_owned();
+                tool("task_stop", json!({"task_id": id}))
+            }
+            _ => say("Main done."),
+        }
+    });
+    s.cp.input(1, MessageMode::Queue, "probe");
+    let turn = turn_of(&s, &[]).await;
+    let done = completed(&s, turn).await;
+    assert_eq!(done.data["status"], "completed", "{:?}", done.data);
+    let main = main_requests(&s);
+    assert_eq!(main.len(), 5, "{main:#?}");
+    // The main agent's harness: its shell ran, its subagent ran, its task
+    // started and stopped.
+    assert!(
+        last_text(&main[1]).contains("main-shell-42"),
+        "{}",
+        last_text(&main[1])
+    );
+    let answer = last_results(&main[2]);
+    assert!(!answer[0].1, "{answer:?}");
+    let answer = &answer[0].0;
+    // A subagent's own process: refused all but the open methods.
+    for refused in ["notes.take", "notes.settle", "bash.run", "task.stop", "agent.run"] {
+        assert!(
+            answer.contains(&format!("{refused}=invalid_request:not-main")),
+            "{refused}: {answer}"
+        );
+    }
+    assert!(answer.contains("bash.check=ok"), "{answer}");
+    assert!(answer.contains("git.credential=ok"), "{answer}");
+    // Git's credential helper, run by the subagent's shell, still gets the
+    // git proxy's credentials.
+    assert!(answer.ends_with("| 1"), "{answer}");
+    assert!(!last_results(&main[3])[0].1, "the task started");
+    let stopped = last_results(&main[4]);
+    assert!(!stopped[0].1, "the main agent stops its task: {stopped:?}");
+    assert!(running("sleep 4172061").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_daemon_ends_what_an_earlier_ones_subagents_left() {
+    let pi = pi_or_skip!("a_new_daemon_ends_what_an_earlier_ones_subagents_left");
+    let mut sb = common::Sandbox::new(pi);
+    let cp = common::Cp::start(&sb.git_root).await;
+    sb.write_boot(&cp, "tok-boot-1");
+    let mut daemon = sb.spawn(&[ROOT_AGENT]);
+    cp.wait_status(|s| s.harness == nanode_proto::daemon::HarnessStatus::Running)
+        .await;
+    cp.set_script(|body| {
+        if is_fresh(body) {
+            return tool("bash", json!({"command": "setsid sleep 4172071 & sleep 4172072"}));
+        }
+        match results(body) {
+            0 => tool("run_subagent", json!({"title": "Left", "prompt": "wait"})),
+            _ => say("Main done."),
+        }
+    });
+    cp.input(1, MessageMode::Queue, "go");
+    cp.wait("the child's sleeps", |_| {
+        (!running("sleep 4172071").is_empty() && !running("sleep 4172072").is_empty()).then_some(())
+    })
+    .await;
+    // Another process asks for a subagent with the running call's id: the
+    // call made its one request already.
+    let call = cp
+        .wait_event("item.started", |e| e.data["item"]["tool"] == "run_subagent")
+        .await;
+    let answer = local_call(
+        &sb.socket(),
+        "agent.run",
+        json!({"item_id": call.data["item"]["id"], "title": "x", "prompt": "y"}),
+    )
+    .await;
+    assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
+    assert!(
+        answer["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("already made this request")),
+        "{answer}"
+    );
+
+    let agents_dir = sb.home.join("pi-agents");
+    std::fs::write(agents_dir.join("stray.jsonl"), "{}\n").expect("stray");
+    // Killed outright: what its subagent started outlives it.
+    kill(Pid::from_raw(daemon.pid), Signal::SIGKILL).expect("kill");
+    let _ = daemon.child.wait().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!running("sleep 4172071").is_empty(), "left running");
+    let before = cp.connections();
+    daemon = sb.spawn(&[ROOT_AGENT]);
+    cp.wait("the second daemon", |cp| {
+        (cp.connections() > before).then_some(())
+    })
+    .await;
+    let agent_dir = format!("PI_CODING_AGENT_DIR={}", sb.home.join("pi-agent").display());
+    let children = || {
+        common::processes()
+            .into_iter()
+            .filter(|(pid, ..)| {
+                let env = common::environ(*pid);
+                env.iter().any(|v| v.starts_with("NANODE_AGENT_ID=")) && env.contains(&agent_dir)
+            })
+            .count()
+    };
+    cp.wait("the leftovers to be ended", |_| {
+        (running("sleep 417207").is_empty() && children() == 0).then_some(())
+    })
+    .await;
+    let left: Vec<_> = std::fs::read_dir(&agents_dir)
+        .expect("pi-agents")
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    drop(daemon);
 }

@@ -107,7 +107,10 @@ fn a_child_without_a_usable_final_message_fails_and_says_why() {
 #[test]
 fn an_answer_given_before_the_time_limit_is_kept() {
     // It settled with its answer, and its time ran out while it exited.
-    let r = read(&[assistant("All checked: 3 failures in src/b.rs.", "stop", None), settled()]);
+    let r = read(&[
+        assistant("All checked: 3 failures in src/b.rs.", "stop", None),
+        settled(),
+    ]);
     let limits = Limits::default();
     for why in [Why::Timeout, Why::Stopped("the machine is stopping".to_owned())] {
         let (text, failed) = answer(&r, Some(&why), Some("signal: 15"), &limits);
@@ -119,7 +122,10 @@ fn an_answer_given_before_the_time_limit_is_kept() {
 #[test]
 fn a_final_message_cut_at_the_output_limit_says_so() {
     let limits = Limits::default();
-    let r = read(&[assistant("The findings so far: a, b, and", "length", None), settled()]);
+    let r = read(&[
+        assistant("The findings so far: a, b, and", "length", None),
+        settled(),
+    ]);
     let (text, failed) = answer(&r, None, None, &limits);
     assert!(!failed, "the text is kept");
     assert_eq!(
@@ -130,13 +136,20 @@ fn a_final_message_cut_at_the_output_limit_says_so() {
     let r = read(&[assistant("odd", "pause_turn", None), settled()]);
     let (text, failed) = answer(&r, None, None, &limits);
     assert!(!failed);
-    assert!(text.starts_with("odd\n\n[Nanode:") && text.contains("`pause_turn`"), "{text}");
+    assert!(
+        text.starts_with("odd\n\n[Nanode:") && text.contains("`pause_turn`"),
+        "{text}"
+    );
     // Long and cut: the note still fits under the cap.
     let long = "x".repeat(30 * 1024);
     let r = read(&[assistant(&long, "length", None), settled()]);
     let (text, _) = answer(&r, None, None, &limits);
     assert!(text.len() <= RESULT_CAP, "{}", text.len());
-    assert!(text.ends_with("may be incomplete]"), "{}", &text[text.len() - 80..]);
+    assert!(
+        text.ends_with("may be incomplete]"),
+        "{}",
+        &text[text.len() - 80..]
+    );
     assert!(text.contains("at most 24 KiB is kept]"));
 }
 
@@ -577,4 +590,121 @@ async fn shutdown_ends_every_child() {
     assert!(answer.failed && answer.text.contains("stopping"), "{answer:?}");
     let (run, _gone) = start(&agents, "e1");
     assert!(run.await.expect("join").is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_ends_the_waits_and_starts_nothing() {
+    let Some(place) = Place::new("a_refusal_ends_the_waits_and_starts_nothing") else {
+        return;
+    };
+    let limits = Limits {
+        max_running: 1,
+        grace: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let (agents, _) = place.agents(limits, &[]);
+    let (first, _first_gone) = start(&agents, "f0");
+    until("the first child", || place.started("f0")).await;
+    let (second, _second_gone) = start(&agents, "f1");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // As the core does when the firewall goes away: refused, then ended.
+    agents.refuse("unsafe to run".to_owned());
+    agents.end_all("the machine's firewall went away");
+    let e = tokio::time::timeout(PATIENCE, second)
+        .await
+        .expect("prompt")
+        .expect("join")
+        .expect_err("refused while it waited");
+    assert!(e.message.contains("unsafe to run"), "{e:?}");
+    let answer = first.await.expect("join").expect("answer");
+    assert!(answer.failed && answer.text.contains("firewall"), "{answer:?}");
+    // The place the first child freed started nothing.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!place.started("f1"));
+    assert_eq!(agents.running(), 0);
+    let (third, _gone) = start(&agents, "f2");
+    assert!(third.await.expect("join").is_err());
+    assert!(!place.started("f2"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_children_use_is_counted_for_their_turn_once() {
+    let Some(place) = Place::new("what_children_use_is_counted_for_their_turn_once") else {
+        return;
+    };
+    let (agents, reports) = place.agents(Limits::default(), &[("FAKE_NO_WAIT", "1")]);
+    for id in ["g0", "g1"] {
+        let (run, _gone) = start(&agents, id);
+        assert!(!run.await.expect("join").expect("answer").failed);
+    }
+    let turn = lock(&reports)
+        .iter()
+        .find_map(|r| match r {
+            Report::Ended { turn, .. } => Some(*turn),
+            _ => None,
+        })
+        .expect("ended");
+    assert_eq!(
+        agents.take_usage(Uuid::now_v7()),
+        HarnessUsage::default(),
+        "another turn's"
+    );
+    let used = agents.take_usage(turn);
+    assert_eq!(used.model_calls, 2);
+    assert_eq!(used.input_tokens, 6);
+    assert_eq!(used.output_tokens, 8);
+    assert_eq!(agents.take_usage(turn), HarnessUsage::default(), "taken once");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_given_up_before_it_runs_uses_nothing() {
+    let Some(place) = Place::new("a_call_given_up_before_it_runs_uses_nothing") else {
+        return;
+    };
+    let limits = Limits {
+        max_per_turn: 1,
+        ..Limits::default()
+    };
+    let (agents, _) = place.agents(limits, &[("FAKE_NO_WAIT", "1")]);
+    let (gone_tx, gone) = watch::channel(true);
+    let e = agents.run(params("h0"), gone).await.expect_err("given up");
+    assert!(e.message.contains("aborted before"), "{e:?}");
+    drop(gone_tx);
+    // The turn's one start is still there.
+    let (run, _gone) = start(&agents, "h1");
+    assert!(!run.await.expect("join").expect("answer").failed);
+    assert!(!place.started("h0"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_abort_while_the_call_is_awaited_ends_the_wait() {
+    let Some(place) = Place::new("an_abort_while_the_call_is_awaited_ends_the_wait") else {
+        return;
+    };
+    let limits = Limits {
+        max_per_turn: 1,
+        ..Limits::default()
+    };
+    let (agents, _) = place.agents(limits, &[("FAKE_NO_WAIT", "1")]);
+    let calls = Calls::default();
+    // The call is not seen running (yet): the request waits for it, until
+    // its connection closes.
+    let (client, server) = tokio::io::duplex(1024);
+    let (read, write) = tokio::io::split(server);
+    let (a, c) = (agents.clone(), calls.clone());
+    let served = tokio::spawn(async move {
+        serve_run(&a, &c, json!({"item_id": "toolu_x", "prompt": "p"}), read, write).await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let asked = Instant::now();
+    drop(client);
+    tokio::time::timeout(Duration::from_secs(2), served)
+        .await
+        .expect("ended with the connection, not after the wait")
+        .expect("join")
+        .expect("served");
+    assert!(asked.elapsed() < SEEN_WAIT);
+    // It started nothing and used none of the turn's starts.
+    let (run, _gone) = start(&agents, "i0");
+    assert!(!run.await.expect("join").expect("answer").failed);
 }

@@ -1134,3 +1134,107 @@ async fn a_shutdown_returns_with_every_end_reported() {
         );
     }
 }
+
+fn recorded(task_id: &str, command: &str) -> nanode_proto::capsule::RunningTask {
+    nanode_proto::capsule::RunningTask {
+        task_id: task_id.to_owned(),
+        title: "Dev server".to_owned(),
+        command: command.to_owned(),
+        notify: false,
+        started_at: Utc::now() - chrono::Duration::minutes(5),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_that_ran_on_a_machine_that_is_gone_is_lost_once() {
+    let Some(place) = Place::new("a_task_that_ran_on_a_machine_that_is_gone_is_lost_once") else {
+        return;
+    };
+    let (tasks, reports) = place.tasks(Limits::default());
+    let known = tasks.start(params("echo hi")).await.expect("starts");
+    ended(&tasks, &known.task_id).await;
+    assert!(tasks.take_notes(false).contains(&known.task_id));
+    lock(&reports).clear();
+    let gone = "t-gone22";
+    // The registry wins for a task it knows; an id that is not one is
+    // left out.
+    tasks.adopt_gone(&[
+        recorded(&known.task_id, "echo hi"),
+        recorded(gone, "npm run dev"),
+        recorded("../escape", "x"),
+    ]);
+    let reports_now = lock(&reports).clone();
+    assert!(
+        matches!(&reports_now[..], [Report::Ended(e)]
+            if e.task_id == gone && e.status == TaskEndStatus::Lost && e.exit_code.is_none()
+            && e.stopped_by.is_none() && e.duration_ms >= 5 * 60 * 1000),
+        "{reports_now:?}"
+    );
+    let info = tasks
+        .list()
+        .into_iter()
+        .find(|t| t.task_id == gone)
+        .expect("listed");
+    assert_eq!(
+        (info.state, info.notify, info.output_bytes),
+        (TaskState::Lost, false, 0)
+    );
+    assert_eq!(tasks.list().len(), 2);
+    // Twice: nothing more.
+    tasks.adopt_gone(&[recorded(gone, "npm run dev")]);
+    assert_eq!(lock(&reports).len(), 1);
+
+    let notice = tasks.take_notes(true);
+    assert!(notice.starts_with(NOTICE_HEADER), "{notice}");
+    assert!(
+        notice.contains(&format!(
+            "Background task {gone} (`npm run dev`) is no longer running: the machine it ran on was replaced \
+             while this thread slept. Its output is gone. Start it again if it is still needed."
+        )),
+        "{notice}"
+    );
+    assert!(!notice.contains("Full log"), "{notice}");
+    let reply = tasks
+        .call("task.output", &json!({"task_id": gone}))
+        .await
+        .expect("output");
+    let text = reply["text"].as_str().unwrap_or_default();
+    assert!(
+        text.contains("was replaced while this thread slept") && text.contains("Its output is gone"),
+        "{text}"
+    );
+    assert!(!text.contains("Log:"), "{text}");
+    let read = tasks
+        .read(
+            &TaskRead {
+                task_id: gone.to_owned(),
+                offset: None,
+                limit: None,
+            },
+            &Redactor::default(),
+        )
+        .await
+        .expect("an empty read, not an error");
+    assert_eq!(
+        (read.text.as_str(), read.total_bytes, read.state),
+        ("", 0, TaskState::Lost)
+    );
+
+    // A later daemon remembers it, as it is, and reports nothing.
+    drop(tasks);
+    let (again, reports) = place.tasks(Limits::default());
+    again.adopt_gone(&[recorded(gone, "npm run dev")]);
+    assert!(lock(&reports).is_empty());
+    assert_eq!(again.take_notes(false), "");
+    let reply = again
+        .call("task.output", &json!({"task_id": gone}))
+        .await
+        .expect("output");
+    assert!(
+        reply["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Its output is gone"),
+        "{reply}"
+    );
+}

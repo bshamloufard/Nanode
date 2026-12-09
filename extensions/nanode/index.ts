@@ -3,7 +3,8 @@
 // and forwards; the logic lives in the daemon.
 
 import { randomUUID } from "node:crypto";
-import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, unlinkSync } from "node:fs";
+import { open, readFile } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 
@@ -26,6 +27,11 @@ const APPROVAL_TITLE = "nanode-approval";
 // the main agent's `run_subagent` call that started it. The extension then
 // runs in "child mode".
 const CHILD = (process.env.NANODE_AGENT_ID ?? "") !== "";
+
+// A fresh subagent (not a fork): its tool list is its own (`--tools`), so its
+// `bash` says how its shell behaves. A fork keeps the main agent's tool text
+// byte for byte (the prompt cache), and its message says how it differs.
+const FRESH_CHILD = CHILD && process.env.NANODE_AGENT_CONTEXT !== "fork";
 
 // What a subagent gets from the tools that are the main agent's alone.
 const NOT_FOR_CHILD = "Not available to a subagent: report back to the main agent.";
@@ -224,28 +230,39 @@ const terminalBash: BashOperations = {
     }),
 };
 
+// The main agent's `bash`, which a fork keeps too.
+const MAIN_BASH =
+  "Execute a bash command in your shell. The shell is kept between commands: a cd or an export lasts " +
+  "into the next command, and the first command starts in the repository. The user may be watching " +
+  "this shell and typing into it. Returns the output (stdout and stderr together, as a terminal shows " +
+  `them) and the exit status. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ` +
+  `${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp ` +
+  "file. Optionally provide a timeout in seconds. A command that asks for input waits for the user to " +
+  "type it, or for the timeout: avoid ones that wait for input (editors, pagers, prompts). Background " +
+  "jobs a command starts, those of a command that timed out among them, keep running in the shell " +
+  "until they end or are killed.";
+
+// A fresh subagent's `bash`: Pi's own, a new shell for each command, with
+// no input.
+const FRESH_CHILD_BASH =
+  "Execute a bash command. Each command runs in a new shell that starts in the repository: a cd or an " +
+  "export does not last into the next command, so chain commands with && when one needs another's. A " +
+  "command gets no input: avoid ones that wait for it (editors, pagers, prompts). Returns the output " +
+  `(stdout and stderr) and the exit status. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ` +
+  `${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp ` +
+  "file. Optionally provide a timeout in seconds.";
+
 function registerBash(pi: ExtensionAPI) {
   // A subagent's commands run each in a private shell of their own (Pi's
   // own), not in the shared `agent` terminal: that shell is the user's to
-  // see and one command at a time. The tool's name, description and schema
-  // stay the same, so that a fork's tool list is the main agent's.
+  // see and one command at a time. A fork's tool keeps the main agent's
+  // name, description and schema, so that its tool list is the main
+  // agent's; a fresh subagent's says what its shell does.
   const bash = createBashToolDefinition(process.cwd(), {
     operations: CHILD ? createLocalBashOperations() : terminalBash,
     exposeSessionEnvironment: false,
   });
-  pi.registerTool({
-    ...bash,
-    description:
-      "Execute a bash command in your shell. The shell is kept between commands: a cd or an export lasts " +
-      "into the next command, and the first command starts in the repository. The user may be watching " +
-      "this shell and typing into it. Returns the output (stdout and stderr together, as a terminal shows " +
-      `them) and the exit status. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ` +
-      `${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp ` +
-      "file. Optionally provide a timeout in seconds. A command that asks for input waits for the user to " +
-      "type it, or for the timeout: avoid ones that wait for input (editors, pagers, prompts). Background " +
-      "jobs a command starts, those of a command that timed out among them, keep running in the shell " +
-      "until they end or are killed.",
-  });
+  pi.registerTool({ ...bash, description: FRESH_CHILD ? FRESH_CHILD_BASH : MAIN_BASH });
 }
 
 // `notes.settle` (docs/contracts/harness-pi.md, Background tasks): one
@@ -377,20 +394,26 @@ function invalidPrompt(prompt: string, what: string): string | undefined {
 // session holding every entry before the assistant message that makes this
 // tool call (so no call is left without its result), under a new header, in
 // the subagents' directory. Pi has written that message by now: it is the
-// session file's last entry. The entries are copied as they are, byte for
-// byte.
-function writeForkCopy(ctx: ExtensionContext, toolCallId: string): string {
+// session file's last entry, so it is looked for from the end, and only a
+// line that holds the call's id is parsed. The entries before it are copied
+// as they are, byte for byte, from the one copy of the file read (without
+// blocking Pi's event loop on the disk).
+async function writeForkCopy(ctx: ExtensionContext, toolCallId: string): Promise<string> {
   const file = ctx.sessionManager.getSessionFile();
   if (file === undefined || file === "") {
     throw new Error("this session has no file to fork from");
   }
-  const lines = readFileSync(file, "utf8")
-    .split("\n")
-    .filter((line) => line.trim() !== "");
-  const header = JSON.parse(lines[0] ?? "{}") as Record<string, unknown>;
+  const data = await readFile(file);
+  const NL = 0x0a;
+  const firstNl = data.indexOf(NL);
+  if (firstNl < 0) {
+    throw new Error("the session file does not start with its header");
+  }
+  const header = JSON.parse(data.toString("utf8", 0, firstNl)) as Record<string, unknown>;
   if (header.type !== "session") {
     throw new Error("the session file does not start with its header");
   }
+  const needle = Buffer.from(JSON.stringify(toolCallId), "utf8");
   const calls = (line: string): boolean => {
     try {
       const entry = JSON.parse(line) as {
@@ -408,17 +431,39 @@ function writeForkCopy(ctx: ExtensionContext, toolCallId: string): string {
       return false;
     }
   };
-  const at = lines.findIndex((line, i) => i > 0 && calls(line));
+  const bodyStart = firstNl + 1;
+  let end = data.length;
+  let at = -1;
+  while (end > bodyStart) {
+    let lineEnd = end;
+    while (lineEnd > bodyStart && data[lineEnd - 1] === NL) {
+      lineEnd--;
+    }
+    if (lineEnd <= bodyStart) {
+      break;
+    }
+    // The header's newline is found at worst.
+    const lineStart = data.lastIndexOf(NL, lineEnd - 1) + 1;
+    const line = data.subarray(lineStart, lineEnd);
+    if (line.indexOf(needle) >= 0 && calls(line.toString("utf8"))) {
+      at = lineStart;
+      break;
+    }
+    end = lineStart;
+  }
   if (at < 0) {
     throw new Error("the message that makes this call is not in the session yet");
   }
   const id = randomUUID();
   const copy = join(agentsDir(), `fork_${id}.jsonl`);
   const newHeader = { ...header, id, timestamp: new Date().toISOString(), parentSession: file };
-  writeFileSync(copy, [JSON.stringify(newHeader), ...lines.slice(1, at)].join("\n") + "\n", {
-    mode: 0o600,
-    flag: "wx",
-  });
+  const out = await open(copy, "wx", 0o600);
+  try {
+    await out.write(JSON.stringify(newHeader) + "\n");
+    await out.write(data.subarray(bodyStart, at));
+  } finally {
+    await out.close();
+  }
   return copy;
 }
 
@@ -462,7 +507,7 @@ function registerAgentTools(pi: ExtensionAPI) {
         throw new Error(invalid);
       }
       const context = params.context ?? "fresh";
-      const sessionFile = context === "fork" ? writeForkCopy(ctx, toolCallId) : undefined;
+      const sessionFile = context === "fork" ? await writeForkCopy(ctx, toolCallId) : undefined;
       try {
         const result = await heldCall(
           "agent.run",
@@ -510,7 +555,7 @@ function registerAgentTools(pi: ExtensionAPI) {
         Type.String({ description: "The branch it starts from; default: this thread's base branch" }),
       ),
     }),
-    async execute(toolCallId, params) {
+    async execute(toolCallId, params, signal) {
       if (CHILD) {
         throw new Error(NOT_FOR_CHILD);
       }
@@ -519,12 +564,18 @@ function registerAgentTools(pi: ExtensionAPI) {
         throw new Error(invalid);
       }
       const base = params.base_branch?.trim() ?? "";
-      const result = await call("thread.start", {
-        title: params.title,
-        prompt: params.prompt,
-        ...(base === "" ? {} : { base_branch: base }),
-        item_id: toolCallId,
-      });
+      // Held, so that an abort returns at once (Pi's abort waits for every
+      // tool); the daemon's request to the control plane goes on.
+      const result = await heldCall(
+        "thread.start",
+        {
+          title: params.title,
+          prompt: params.prompt,
+          ...(base === "" ? {} : { base_branch: base }),
+          item_id: toolCallId,
+        },
+        signal,
+      );
       const from = base === "" ? "this thread's base branch" : `branch ${base}`;
       return text(
         `Started thread ${String(result.thread_id)} ("${params.title.trim()}"). It is a separate agent on a ` +
@@ -555,8 +606,8 @@ function registerTaskTools(pi: ExtensionAPI) {
       "it in the foreground as a task with notify false. " +
       "You never need to poll: you are told when a task ends. Do not sleep or loop to " +
       "wait for one; keep working, and read its log file with your normal tools when you need detail. " +
-      "Optionally give timeout_secs: the task is stopped when it passes. Tasks stop when the sandbox " +
-      "sleeps.",
+      "Optionally give timeout_secs: the task is stopped when it passes. A paused sandbox pauses its " +
+      "tasks; tasks do not survive the machine being replaced, and you are told at your next turn.",
     promptSnippet: "Run a slow or long-running command in the background",
     parameters: Type.Object({
       command: Type.String({ description: "The bash command to run" }),

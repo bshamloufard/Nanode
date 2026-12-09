@@ -366,6 +366,8 @@ struct Inner {
     thread_refusal: Option<ErrorInfo>,
     /// The threads `thread.start` started, in order.
     started_threads: Vec<Uuid>,
+    /// `thread.start` gets no answer.
+    hold_threads: bool,
 }
 
 /// The in-test control plane.
@@ -428,6 +430,7 @@ impl Cp {
                 frames: Vec::new(),
                 thread_refusal: None,
                 started_threads: Vec::new(),
+                hold_threads: false,
             })),
             reading: Arc::new(tokio::sync::watch::channel(true).0),
         };
@@ -611,6 +614,11 @@ impl Cp {
     /// a thread).
     pub fn set_thread_refusal(&self, refusal: Option<ErrorInfo>) {
         lock(&self.inner).thread_refusal = refusal;
+    }
+
+    /// Leaves `thread.start` unanswered (`true`), or answers it.
+    pub fn set_thread_hold(&self, hold: bool) {
+        lock(&self.inner).hold_threads = hold;
     }
 
     /// The threads `thread.start` started, in order.
@@ -1167,6 +1175,8 @@ async fn serve(cp: Cp, socket: WebSocket, bearer: String) {
                         .expect("json"),
                         None => Res::failure(req.id, ErrorInfo::new("internal", "the store is away")),
                     },
+                    // Never sent (below).
+                    DaemonCall::ThreadStart(_) if inner.hold_threads => Res::done(req.id),
                     DaemonCall::ThreadStart(_) => match inner.thread_refusal.clone() {
                         Some(e) => Res::failure(req.id, e),
                         None => {
@@ -1179,7 +1189,11 @@ async fn serve(cp: Cp, socket: WebSocket, bearer: String) {
                     _ => Res::done(req.id),
                 };
                 let held = matches!(req.call, DaemonCall::SecretsList(_)) && inner.held_secrets.is_some();
+                let unanswered = matches!(req.call, DaemonCall::ThreadStart(_)) && inner.hold_threads;
                 inner.requests.push(req);
+                if unanswered {
+                    continue;
+                }
                 match inner.held_secrets.as_mut().filter(|_| held) {
                     Some(kept) => kept.push(answer),
                     None => {

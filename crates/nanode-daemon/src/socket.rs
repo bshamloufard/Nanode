@@ -18,9 +18,23 @@
 //! `agent.run` is answered by the subagents (`agents.rs`), once the child
 //! has ended; closing the connection before that aborts it.
 //!
-//! `agent.run`, `thread.start` and `task.start` are the main agent's alone:
-//! their `item_id` must name a running tool call of the main Pi of the
-//! right tool, not named before (`calls.rs`); anything else is refused.
+//! Every method but [`OPEN_TO_ANY`] is taken only from the main Pi's own
+//! process (its extension), by the connection's peer credentials: any
+//! process of the agent user can connect (a subagent, a command the agent
+//! runs), and none of them may use the user's shared terminal, take the
+//! main agent's notices, stop its tasks, ask approvals or the screen. A
+//! caller that is not the agent user (root's tools) is outside the agent's
+//! reach and is taken; when the agent runs as the daemon's own user
+//! (allowed in development only) nothing tells the callers apart, and every
+//! one is taken.
+//!
+//! `agent.run`, `thread.start` and `task.start` are the main agent's alone
+//! besides: their `item_id` must name a running tool call of the main Pi of
+//! the right tool, not named before (`calls.rs`); anything else is refused.
+//!
+//! `thread.start` is held like `agent.run`: closing the connection before
+//! the answer gives up the wait (an abort); the request to the control
+//! plane goes on to its deadline, under its key.
 //!
 //! Methods (answered by the daemon's core):
 //!
@@ -53,6 +67,12 @@ use crate::users::Runner;
 
 /// The longest request line accepted.
 const MAX_REQUEST: u64 = 1024 * 1024;
+
+/// The methods any process may ask, not only the main Pi's: git's
+/// credential helper (any git the agent runs, a subagent's included, asks
+/// it), and the push pre-check, which a subagent's extension asks too and
+/// which only says whether a command would be refused.
+pub const OPEN_TO_ANY: &[&str] = &["git.credential", "bash.check"];
 
 /// A request read from the socket.
 #[derive(Debug, Deserialize, Serialize)]
@@ -96,6 +116,10 @@ pub fn serve(
     let listener = UnixListener::bind(&path)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     runner.give(&path)?;
+    let agent_uid = runner.user().map(|u| u.uid);
+    if agent_uid.is_none() {
+        tracing::warn!("the agent runs as the daemon's own user: the socket cannot tell its callers apart");
+    }
     tokio::spawn(async move {
         loop {
             match listener.accept().await {
@@ -106,7 +130,9 @@ pub fn serve(
                     let agents = agents.clone();
                     let calls = calls.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = serve_one(stream, to_core, terms, tasks, agents, calls).await {
+                        if let Err(e) =
+                            serve_one(stream, agent_uid, to_core, terms, tasks, agents, calls).await
+                        {
                             tracing::debug!(error = %e, "a local socket connection failed");
                         }
                     });
@@ -123,17 +149,41 @@ pub fn serve(
 
 async fn serve_one(
     stream: UnixStream,
+    agent_uid: Option<u32>,
     to_core: mpsc::UnboundedSender<Incoming>,
     terms: Terminals,
     tasks: Tasks,
     agents: Agents,
     calls: Calls,
 ) -> std::io::Result<()> {
+    let peer = stream.peer_cred().ok().map(|c| (c.uid(), c.pid()));
     let (read, mut write) = stream.into_split();
     let mut line = String::new();
     let mut read = BufReader::new(read.take(MAX_REQUEST));
     read.read_line(&mut line).await?;
-    let reply = match serde_json::from_str::<LocalRequest>(line.trim()) {
+    let request = serde_json::from_str::<LocalRequest>(line.trim())
+        .map_err(|e| ErrorInfo::new("invalid_request", format!("not a request: {e}")))
+        .and_then(|request| {
+            if may_ask(&request.method, peer, agent_uid, &calls) {
+                Ok(request)
+            } else {
+                tracing::warn!(
+                    method = %request.method,
+                    uid = ?peer.map(|p| p.0),
+                    pid = ?peer.and_then(|p| p.1),
+                    "refused a socket request that is not from the main agent's harness"
+                );
+                Err(ErrorInfo::new(
+                    "invalid_request",
+                    format!(
+                        "`{}` is the main agent's alone: this connection is not from its harness (a subagent or \
+                         another program cannot ask it)",
+                        request.method
+                    ),
+                ))
+            }
+        });
+    let reply = match request {
         Ok(request) if request.method == term::BASH_RUN => {
             return term::serve_bash_run(&terms, request.params, read, write).await;
         }
@@ -152,17 +202,31 @@ async fn serve_one(
         },
         Ok(request) => match main_agents_only(&calls, &request).await {
             Ok(()) => {
+                let held = request.method == "thread.start";
                 let (tx, rx) = oneshot::channel();
                 if to_core.send(Incoming { request, reply: tx }).is_err() {
                     Err(ErrorInfo::new("internal", "the daemon is stopping"))
                 } else {
-                    rx.await
-                        .unwrap_or_else(|_| Err(ErrorInfo::new("internal", "the daemon dropped the request")))
+                    let answer = async {
+                        rx.await.unwrap_or_else(|_| {
+                            Err(ErrorInfo::new("internal", "the daemon dropped the request"))
+                        })
+                    };
+                    if held {
+                        // Closed first: the tool call was aborted. The
+                        // waiter goes; the request goes on.
+                        tokio::select! {
+                            answer = answer => answer,
+                            () = closed(&mut read) => return Ok(()),
+                        }
+                    } else {
+                        answer.await
+                    }
                 }
             }
             Err(e) => Err(e),
         },
-        Err(e) => Err(ErrorInfo::new("invalid_request", format!("not a request: {e}"))),
+        Err(e) => Err(e),
     };
     let body = match reply {
         Ok(result) => serde_json::json!({"ok": true, "result": result}),
@@ -170,6 +234,35 @@ async fn serve_one(
     };
     write.write_all(format!("{body}\n").as_bytes()).await?;
     write.shutdown().await
+}
+
+/// Whether the connection's peer (`uid`, `pid`) may ask `method`: one of
+/// [`OPEN_TO_ANY`], or the running main Pi, or a caller that is not the
+/// agent user. With no agent user of its own (`agent_uid` `None`: the agent
+/// runs as the daemon's user, in development) every caller may.
+fn may_ask(method: &str, peer: Option<(u32, Option<i32>)>, agent_uid: Option<u32>, calls: &Calls) -> bool {
+    if OPEN_TO_ANY.contains(&method) {
+        return true;
+    }
+    let Some(agent_uid) = agent_uid else {
+        return true;
+    };
+    match peer {
+        Some((uid, _)) if uid != agent_uid => true,
+        Some((_, pid)) => calls.is_main(pid),
+        None => false,
+    }
+}
+
+/// Resolves when the other side closes its end (or the connection fails);
+/// what it sends meanwhile is dropped.
+async fn closed<R: tokio::io::AsyncRead + Unpin>(read: &mut R) {
+    let mut buf = [0u8; 256];
+    while let Ok(n) = read.read(&mut buf).await {
+        if n == 0 {
+            return;
+        }
+    }
 }
 
 /// The tool call a method that only the main agent may ask must name.
@@ -243,4 +336,60 @@ pub async fn git_credential(socket: &Path, action: &str) -> std::process::ExitCo
         let _ = stdout.flush().await;
     }
     std::process::ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_main_pi_asks_the_agents_methods() {
+        let calls = Calls::default();
+        calls.set_main_pid(Some(100));
+        let agent = Some(1000);
+        // The main Pi: anything.
+        for method in [
+            "bash.run",
+            "notes.take",
+            "task.stop",
+            "agent.run",
+            "pr.open",
+            "browser.open",
+        ] {
+            assert!(
+                may_ask(method, Some((1000, Some(100))), agent, &calls),
+                "{method}"
+            );
+        }
+        // Another process of the agent user (a subagent, a command): only
+        // the open methods.
+        for method in [
+            "bash.run",
+            "notes.take",
+            "notes.settle",
+            "task.stop",
+            "agent.run",
+            "record.start",
+        ] {
+            assert!(
+                !may_ask(method, Some((1000, Some(101))), agent, &calls),
+                "{method}"
+            );
+            assert!(!may_ask(method, Some((1000, None)), agent, &calls), "{method}");
+            assert!(!may_ask(method, None, agent, &calls), "{method}");
+        }
+        for method in OPEN_TO_ANY {
+            assert!(
+                may_ask(method, Some((1000, Some(101))), agent, &calls),
+                "{method}"
+            );
+        }
+        // Root's own tools, outside the agent's reach.
+        assert!(may_ask("notes.take", Some((0, Some(5))), agent, &calls));
+        // No Pi runs: nobody of the agent user is the main agent.
+        calls.set_main_pid(None);
+        assert!(!may_ask("notes.take", Some((1000, Some(100))), agent, &calls));
+        // The agent runs as the daemon's own user: nothing tells callers apart.
+        assert!(may_ask("notes.take", Some((1000, Some(101))), None, &calls));
+    }
 }

@@ -34,6 +34,9 @@ pub struct Printer {
     /// Items whose text or output was streamed, so `item.completed` does
     /// not print it again.
     streamed: std::collections::HashSet<String>,
+    /// Tasks seen to end: a later `task.ended` for one (`lost`, from a
+    /// daemon on a replaced machine) is not printed (events.md).
+    ended_tasks: std::collections::HashSet<String>,
 }
 
 /// Writes one line to stdout and flushes it, so a reader sees it at once.
@@ -283,6 +286,7 @@ impl Printer {
                     _ => None,
                 }
             }
+            Ok(EventData::TaskEnded(t)) if !self.ended_tasks.insert(t.task_id.clone()) => return,
             _ => {
                 self.end_stream();
                 Some(describe(event, parsed.as_ref().ok()))
@@ -578,6 +582,24 @@ mod tests {
             ),
             "task t-c timed out after 2h03m"
         );
+    }
+
+    #[test]
+    fn a_task_s_second_end_is_not_printed() {
+        let ended = |seq: i64, status: &str| -> Event {
+            serde_json::from_value(json!({
+                "thread_id": "0193a3c2-1f6e-7a4b-9c1d-2e3f4a5b6c7d", "seq": seq,
+                "ts": "2026-12-03T01:02:03.123Z", "type": "task.ended",
+                "data": {"task_id": "t-1", "status": status, "duration_ms": 1}
+            }))
+            .unwrap()
+        };
+        let mut p = Printer::new(false);
+        p.event(&ended(1, "exited"));
+        assert!(p.ended_tasks.contains("t-1"));
+        // The second end returns before printing; it leaves the set as it was.
+        p.event(&ended(2, "lost"));
+        assert_eq!(p.ended_tasks.len(), 1);
     }
 
     #[test]

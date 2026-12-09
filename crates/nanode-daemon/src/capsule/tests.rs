@@ -247,7 +247,13 @@ impl World {
             last_input_seq: 12,
             consumed_input_seqs: vec![14],
             steps: vec!["echo step".into()],
-            running_tasks: Vec::new(),
+            running_tasks: vec![nanode_proto::capsule::RunningTask {
+                task_id: "t-abcdef".into(),
+                title: "Dev server".into(),
+                command: "npm run dev".into(),
+                notify: false,
+                started_at: chrono::DateTime::UNIX_EPOCH,
+            }],
         };
         write(
             &self.ctx,
@@ -432,6 +438,8 @@ async fn a_workspace_round_trips_exactly() {
 
     // The manifest.
     assert_eq!(manifest.last_input_seq, 12);
+    assert_eq!(manifest.running_tasks.len(), 1, "the running tasks travel");
+    assert_eq!(manifest.running_tasks[0].task_id, "t-abcdef");
     assert_eq!(manifest.consumed_input_seqs, [14]);
     assert_eq!(manifest.at_seq, 40);
     assert_eq!(manifest.env.installed.steps, ["echo step"]);

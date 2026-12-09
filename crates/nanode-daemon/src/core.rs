@@ -251,6 +251,9 @@ pub fn start(
     if let Some(ms) = settings.test.offline_abort_ms {
         timing.offline_abort = Duration::from_millis(ms);
     }
+    if let Some(ms) = settings.test.request_timeout_ms {
+        timing.request_timeout = Duration::from_millis(ms);
+    }
     // ---- Phase 6: terminals -------------------------------------------
     // The user's secrets, read afresh each time a terminal is made, so a
     // deleted secret is in no shell opened afterwards.
@@ -2126,11 +2129,18 @@ impl Core {
             return;
         };
         let usage = &message["usage"];
-        turn.usage.input_tokens += usage["input"].as_u64().unwrap_or(0);
-        turn.usage.output_tokens += usage["output"].as_u64().unwrap_or(0);
-        turn.usage.cache_read_tokens += usage["cacheRead"].as_u64().unwrap_or(0);
-        turn.usage.cache_write_tokens += usage["cacheWrite"].as_u64().unwrap_or(0);
-        turn.usage.model_calls += 1;
+        let used = HarnessUsage {
+            input_tokens: usage["input"].as_u64().unwrap_or(0),
+            output_tokens: usage["output"].as_u64().unwrap_or(0),
+            cache_read_tokens: usage["cacheRead"].as_u64().unwrap_or(0),
+            cache_write_tokens: usage["cacheWrite"].as_u64().unwrap_or(0),
+            model_calls: 0,
+        };
+        turn.usage.input_tokens += used.input_tokens;
+        turn.usage.output_tokens += used.output_tokens;
+        turn.usage.cache_read_tokens += used.cache_read_tokens;
+        turn.usage.cache_write_tokens += used.cache_write_tokens;
+        turn.usage.model_calls += u64::from(crate::items::is_model_call(message, &used));
         turn.last_error = (message["stopReason"].as_str() == Some("error")).then(|| {
             message["errorMessage"]
                 .as_str()

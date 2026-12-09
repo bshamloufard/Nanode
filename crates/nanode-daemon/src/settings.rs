@@ -63,6 +63,9 @@ pub struct TestLimits {
     pub task_hold_ms: Option<u64>,
     /// How long a subagent may run (30 minutes otherwise).
     pub agent_timeout_ms: Option<u64>,
+    /// How long a request to the control plane waits for its answer (60
+    /// seconds otherwise).
+    pub request_timeout_ms: Option<u64>,
 }
 
 impl Settings {

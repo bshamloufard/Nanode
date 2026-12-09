@@ -8,7 +8,6 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use nanode_proto::DeltaKind;
 use nanode_proto::daemon::DaemonDelta;
 use nanode_proto::events::{
     EventData, Item, ItemDetail, ItemEvent, TextItem, ToolCall, ToolChannel, ToolOutput, ToolStatus,
@@ -16,6 +15,7 @@ use nanode_proto::events::{
 use nanode_proto::text::{
     STREAM_WINDOW_BYTES, TOOL_OUTPUT_HEAD_BYTES, TOOL_OUTPUT_TAIL_BYTES, char_len, cut_to_bytes, tail_bytes,
 };
+use nanode_proto::{DeltaKind, HarnessUsage};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -422,6 +422,19 @@ impl Items {
             }
         }
     }
+}
+
+/// Whether an assistant message (`message_end`) was a model call, for the
+/// usage's `model_calls`. Pi also ends a run that failed or was aborted
+/// outside a model call (an abort while a tool runs) with an assistant
+/// message of its own: stop reason `aborted` and no usage, which no call
+/// made.
+pub fn is_model_call(message: &Value, used: &HarnessUsage) -> bool {
+    let empty = used.input_tokens == 0
+        && used.output_tokens == 0
+        && used.cache_read_tokens == 0
+        && used.cache_write_tokens == 0;
+    !(empty && message["stopReason"].as_str() == Some("aborted"))
 }
 
 /// `raw` when it is a valid item id (1 to 64 ASCII characters), else a
@@ -1129,5 +1142,20 @@ mod tests {
         let (_, closed) = item_of(&child.close_all(&r));
         assert_eq!(closed.status, ToolStatus::Error);
         assert_eq!(closed.agent_id.as_deref(), Some(agent.as_str()));
+    }
+
+    #[test]
+    fn an_abort_pi_records_itself_is_not_a_model_call() {
+        let none = HarnessUsage::default();
+        let some = HarnessUsage {
+            input_tokens: 12,
+            ..HarnessUsage::default()
+        };
+        // Pi's own message for a run aborted while a tool ran.
+        assert!(!is_model_call(&json!({"stopReason": "aborted"}), &none));
+        // A call aborted while it streamed, a failed call, a normal one.
+        assert!(is_model_call(&json!({"stopReason": "aborted"}), &some));
+        assert!(is_model_call(&json!({"stopReason": "error"}), &none));
+        assert!(is_model_call(&json!({"stopReason": "stop"}), &some));
     }
 }

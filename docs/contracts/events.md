@@ -164,9 +164,14 @@ short-lived signed URL. The storage path is never in an event.
 
 A background task is a process the daemon runs beside the agent (a test
 run, a build, a dev server). Its output goes to a log in the machine, read
-through the client API, never into events. A `task.started` with no
-`task.ended` whose id is not in the current task list (`caught_up.tasks`) is
-over: its end was not seen (the machine was replaced).
+through the client API, never into events. A task running when the thread
+went cold is reported `lost` by the daemon on the machine that restores it
+(its `task.ended` carries no turn). A `task.started` with no `task.ended`
+whose id is not in the current task list (`caught_up.tasks`) is still over:
+its end was not seen (the machine was lost with no capsule). A task can
+have two `task.ended`: one that ended after the last capsule was written,
+on a machine lost without a final capsule, is also reported `lost` by the
+next one. A reader ignores a `task.ended` for a task it already saw end.
 
 ### What the daemon may write
 

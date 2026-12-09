@@ -510,7 +510,10 @@ impl Agents {
         let mut env = launch.env.clone();
         env.retain(|(n, _)| n != ID_VAR && n != CONTEXT_VAR && n != procs::MARK_VAR);
         env.push((ID_VAR.to_owned(), agent_id.clone()));
-        env.push((CONTEXT_VAR.to_owned(), if fork { "fork" } else { "fresh" }.to_owned()));
+        env.push((
+            CONTEXT_VAR.to_owned(),
+            if fork { "fork" } else { "fresh" }.to_owned(),
+        ));
         env.push((procs::MARK_VAR.to_owned(), mark.clone()));
         let (stop_tx, stop) = watch::channel(None);
         let spawned = {
@@ -793,13 +796,14 @@ impl Reading {
             "message_end" if r.pointer("/message/role").and_then(Value::as_str) == Some("assistant") => {
                 let m = &r["message"];
                 let usage = &m["usage"];
-                let used = HarnessUsage {
+                let mut used = HarnessUsage {
                     input_tokens: usage["input"].as_u64().unwrap_or(0),
                     output_tokens: usage["output"].as_u64().unwrap_or(0),
                     cache_read_tokens: usage["cacheRead"].as_u64().unwrap_or(0),
                     cache_write_tokens: usage["cacheWrite"].as_u64().unwrap_or(0),
-                    model_calls: 1,
+                    model_calls: 0,
                 };
+                used.model_calls = u64::from(crate::items::is_model_call(m, &used));
                 add(&mut self.usage, &used);
                 let text = m["content"]
                     .as_array()
@@ -905,7 +909,7 @@ fn answer(reading: &Reading, why: Option<&Why>, exit: Option<&str>, limits: &Lim
 fn final_text(last: &Last, max: usize) -> String {
     let text = last.text.trim();
     let note = match last.stop_reason.as_str() {
-        "stop" | "" => return cap(text, max),
+        "stop" | "" => return cap(text, max, ""),
         "length" => "[Nanode: the subagent's final message was cut off at the output limit and may be \
                      incomplete]"
             .to_owned(),
@@ -914,22 +918,22 @@ fn final_text(last: &Last, max: usize) -> String {
             nanode_proto::text::cut_to_chars(other, 40)
         ),
     };
-    let note = format!("\n\n{note}");
-    format!("{}{note}", cap(text, max.saturating_sub(note.len())))
+    cap(text, max, &format!("\n\n{note}"))
 }
 
-/// `text` within `max` bytes: its start, and a line that says it was cut.
-fn cap(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_owned();
+/// `text` and then `tail` within `max` bytes: when it is too long, the
+/// start of `text`, a line that says it was cut, and `tail`.
+fn cap(text: &str, max: usize, tail: &str) -> String {
+    if text.len() + tail.len() <= max {
+        return format!("{text}{tail}");
     }
     let note = format!(
         "\n\n[Nanode: the subagent's final message was cut here: it was {} bytes, and at most {} KiB is kept]",
         text.len(),
         max / 1024
     );
-    let kept = nanode_proto::text::cut_to_bytes(text, max.saturating_sub(note.len()));
-    format!("{kept}{note}")
+    let kept = nanode_proto::text::cut_to_bytes(text, max.saturating_sub(note.len() + tail.len()));
+    format!("{kept}{note}{tail}")
 }
 
 /// Where a child's session is.

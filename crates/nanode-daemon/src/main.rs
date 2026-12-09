@@ -99,6 +99,8 @@ struct Args {
     test_task_hold_ms: Option<u64>,
     #[arg(long, hide = true)]
     test_agent_timeout_ms: Option<u64>,
+    #[arg(long, hide = true)]
+    test_request_timeout_ms: Option<u64>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -214,6 +216,9 @@ fn main() -> ExitCode {
             agent_timeout_ms: args
                 .test_agent_timeout_ms
                 .or_else(|| number_setting("NANODE_TEST_AGENT_TIMEOUT_MS")),
+            request_timeout_ms: args
+                .test_request_timeout_ms
+                .or_else(|| number_setting("NANODE_TEST_REQUEST_TIMEOUT_MS")),
         },
     };
     init_tracing();
@@ -388,6 +393,9 @@ fn scrub_environment(boot_file: &Path, settings: &Settings) -> Option<String> {
     }
     if let Some(ms) = settings.test.agent_timeout_ms {
         command.arg("--test-agent-timeout-ms").arg(ms.to_string());
+    }
+    if let Some(ms) = settings.test.request_timeout_ms {
+        command.arg("--test-request-timeout-ms").arg(ms.to_string());
     }
     let error = command.env_clear().envs(kept).exec();
     Some(error.to_string())

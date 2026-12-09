@@ -161,8 +161,11 @@ Retries, compaction and queued messages all happen inside it.
 `message_end` events (`input` as `input_tokens`, `output` as
 `output_tokens`, `cacheRead` as `cache_read_tokens`, `cacheWrite` as
 `cache_write_tokens`), with `model_calls` counting them, plus the same sums
-of the turn's subagents (below). The daemon sends no `usage`; the control
-plane adds it from its ledger.
+of the turn's subagents, as far as they were read when the turn closes
+(below). An assistant message Pi writes itself, with `stopReason`
+`aborted` and no usage (a run aborted while a tool ran), is no model call
+and is not counted. The daemon sends no `usage`; the control plane adds it
+from its ledger.
 
 ## Items
 
@@ -254,16 +257,33 @@ command push to the default branch without an approval). The daemon writes
 the socket's path to `pi-agent/nanode.json`, where the extension reads it,
 with the subagents' directory (`agents_dir`).
 
-The socket has no caller identity: any process of the agent user can
-connect, a subagent's included. So `agent.run`, `thread.start` and
-`task.start`, which only the main agent may ask, carry `item_id`, the
-`toolCallId` of the tool call that asks, and the daemon refuses
-(`invalid_request`) one whose `item_id` is not a tool call of the main Pi
-that is running now (seen between its `tool_execution_start` and
-`tool_execution_end`), of the right tool (`run_subagent`, `start_thread`,
-`task_start`), and not named by such a request before. A request that
-comes before the daemon has read the call's `tool_execution_start` waits
-up to 5 seconds for it.
+Any process of the agent user can connect to the socket: a subagent, a
+command the agent runs. So the daemon takes a request only from the main
+Pi's own process (the extension runs in it), by the connection's peer
+credentials (`SO_PEERCRED`): its pid must be the running main Pi's, which
+is the pid the daemon started (`setpriv` and `env` exec, so Pi keeps it;
+a restarted Pi's new pid replaces it). Two methods are open to any process,
+because other programs ask them: `git.credential` (git's credential
+helper, run by any git, a subagent's included) and `bash.check` (a
+subagent's extension asks it too, and it only says whether a command would
+be refused). Anything else from another process of the agent user is
+refused (`invalid_request`): it could otherwise type into the user's
+shared terminal (`bash.run`), take or hold back the main agent's notices
+(`notes.*`), stop its tasks, ask approvals or pull requests, or drive the
+screen. A caller that is not the agent user (root's own tools) is taken:
+the agent cannot become it. When the agent runs as the daemon's own user
+(allowed in development only) nothing tells the callers apart and the
+check is off.
+
+Besides, `agent.run`, `thread.start` and `task.start`, which only the main
+agent may ask, carry `item_id`, the `toolCallId` of the tool call that
+asks, and the daemon refuses (`invalid_request`) one whose `item_id` is not
+a tool call of the main Pi that is running now (seen between its
+`tool_execution_start` and `tool_execution_end`), of the right tool
+(`run_subagent`, `start_thread`, `task_start`), and not named by such a
+request before: one tool call makes one such request. A request that comes
+before the daemon has read the call's `tool_execution_start` waits up to 5
+seconds for it (an abort ends the wait).
 
 | Tool | Phase | Does |
 |---|---|---|
@@ -434,15 +454,31 @@ when given, stops the task when it passes (`timed_out`).
 **Ends.** A task ends when it exits (`exited`, with its exit code; 128 plus
 the signal for one a signal killed), when the agent or the user stops it
 (`stopped`; the whole tree gets SIGTERM, then SIGKILL 3 seconds later), at
-its timeout (`timed_out`), or when a daemon that starts finds it gone
-(`lost`). When a task's command exits, anything it left running (whatever
+its timeout (`timed_out`), or when it is found gone (`lost`): by a daemon
+that starts on the same machine, or, for a task that ran on a machine that
+was replaced, by the daemon that restores the thread's capsule. When a task's command exits, anything it left running (whatever
 carries its mark, `setsid`'d or not) is ended with it: a program that puts
 itself in the background, such as `docker compose up -d` or `pg_ctl start`,
 belongs in `bash`, or runs in the foreground as a task with `notify: false`;
 the `task_start` description says so. The running tasks are kept in
 `run/tasks.json`, with how much of each log the agent read. Ending or
-aborting a run stops no task; tasks keep no machine awake and stop when it
-sleeps. An abort of a run also ends what its tasks hold: the tasks running
+aborting a run stops no task, and tasks keep no machine awake. A paused
+sandbox freezes its tasks and its wake resumes them; a machine that is
+replaced loses them. So that the next machine knows of them, the running
+tasks are also kept in `state.json` (`running_tasks`: `task_id`, `title`,
+`command`, `notify`, `started_at`, with `title` and `command` scrubbed of
+secrets as `task.started` carries them), and from there in the capsule's
+manifest (capsule.md). A daemon that starts, or that has restored a
+capsule, treats a task listed there that its registry does not know as one
+that ran on a machine that is gone: it is remembered `lost`, reported with
+`task.ended` (`lost`, no turn), and the agent is told at its next run. Its
+notice and `task_output` say that the task is no longer running because
+the machine it ran on was replaced while the thread slept, that its output
+is gone, and to start it again if it is still needed; `task.read` answers
+it empty. A task the registry knows keeps the registry's account, and no
+task is reported twice by one daemon. A task that ended after the last
+capsule, on a machine lost without a final one, is reported `lost` a second
+time (events.md). An abort of a run also ends what its tasks hold: the tasks running
 then keep no later run open (they are still told of when they end).
 `shutdown` and a lost firewall end every task (`stopped`, with no
 `stopped_by`).
@@ -536,7 +572,8 @@ a one-shot Pi as the agent user, in the main Pi's directory, with the main
 Pi's launch (binary, provider, model, extension, agent directory, so the
 same `models.json`, system-prompt addendum and skill, through the same
 model forwarder) and environment, plus `NANODE_AGENT_ID=<the run_subagent
-item id>` and `NANODE_TERMINAL=<machine key>-agent-<random>`, in a process
+item id>`, `NANODE_AGENT_CONTEXT=fresh` or `fork`, and
+`NANODE_TERMINAL=<machine key>-agent-<random>`, in a process
 group of its own, standard input `/dev/null` (with a pipe open a one-shot
 Pi waits for it forever). The arguments are made from the main Pi's, so
 they cannot drift. A fresh child:
@@ -564,7 +601,9 @@ conversation, so that work that needs it is delegated without explaining it
 again. Inside the tool call, the assistant message that makes the call is
 already the last entry of the main session file. The extension writes a
 copy holding every entry before that message (so no call is left without
-its result; other calls of the same message go with it), byte for byte,
+its result; other calls of the same message go with it), byte for byte
+(it looks for the message from the end of the file, parses only lines that
+hold the call's id, and does not block Pi's event loop on the disk),
 under a new header (`id` a new uuid, `timestamp` now, `parentSession` the
 main file), to `pi-agents/fork_<uuid>.jsonl`, and passes its path. The
 daemon takes only a regular file (not a link) directly in `pi-agents/` with
@@ -589,9 +628,12 @@ You are a copy of the main agent, started by its `run_subagent` call to do one j
 
 **Child mode.** With `NANODE_AGENT_ID` set the extension:
 
-- runs `bash` with Pi's own local operations, a process per command, not in
-  the shared `agent` terminal (the user's to see, one command at a time);
-  the tool's name, description and schema are unchanged;
+- runs `bash` with Pi's own local operations, a new shell per command with
+  no input, not in the shared `agent` terminal (the user's to see, one
+  command at a time). A fork's tool keeps the main agent's name,
+  description and schema (the prompt cache), and its message says how its
+  shell differs; a fresh child, whose tool list is its own anyway, gets a
+  description that says how its shell behaves (`NANODE_AGENT_CONTEXT`);
 - refuses, with the error `Not available to a subagent: report back to the
   main agent.` (its `tool_call` hook blocks them), `run_subagent`,
   `start_thread`, `task_start`, `task_output`, `task_stop`,
@@ -602,9 +644,11 @@ You are a copy of the main agent, started by its `run_subagent` call to do one j
 - asks no `notes.take` and no `notes.settle`: notices are the main
   agent's. `bash.check` is asked as for the main agent.
 
-A child cannot be asked for an approval: it runs no RPC, so no dialog
-reaches the daemon. The daemon refuses its `agent.run`, `thread.start` and
-`task.start` (above).
+The extension's refusals only make the message clear; the daemon enforces
+them: a child's process is not the main Pi's, so the socket refuses it
+every method but `git.credential` and `bash.check` (above), whatever it
+connects with, its own `bash` included. A child cannot be asked for an
+approval either: it runs no RPC, so no dialog reaches the daemon.
 
 **The result.** The child's standard output is JSON lines: the session
 header, then the records of RPC mode (`agent_start`, `message_*`,
@@ -612,20 +656,30 @@ header, then the records of RPC mode (`agent_start`, `message_*`,
 `{"type":"agent_settled","aborted":false}`. Pi exits 0 also when its model
 call failed, so the result is read from the records, never from the exit
 code: the text of the last assistant `message_end`, cut to 24 KiB (its
-start, then a line saying it was cut). There is no final message when that
+start, then a line saying it was cut). A message that did not end as a
+turn normally ends (`stopReason` `length`: the output limit, or another
+one but `stop`) is kept, with a line that says it was cut off at the
+output limit (or ended with that stop reason) and may be incomplete. A
+child that settled with a usable final message answered: if it is ended
+afterwards (its time limit while it exits), the answer stands. There is no
+final message when that
 message has `stopReason` `error` (its `errorMessage` is quoted) or
 `aborted`, when it has no text, when there is none, when `agent_settled`
 never came (a crash, a kill: exit 143 and no `agent_settled` after
 SIGTERM), or when the child was ended (below). The tool's result is then an
 error that says so, such as `The subagent ended without a final message:
 timed out after 30 minutes.`; nothing is made up. The child's usage (the
-sum over its assistant messages) is in the result's `details.usage` and in
-the turn's `harness_usage`.
+sum over its assistant messages) is in the result's `details.usage`, and
+it counts in the turn's `harness_usage` as each message is read, so that
+what a child used before an abort, a crash or the end of the turn counts
+however the turn ends.
 
 **Limits.** 4 children run at once on a machine; a further call waits, in
-the order the calls came, for a place, and an abort ends its wait. 16 start
-in one turn; a 17th is refused (`quota_exceeded`). A child runs at most 30
-minutes. Depth 1: a child cannot start one.
+the order the calls came, for a place, and an abort ends its wait, as does
+the loss of the firewall (then nothing starts in the places the ended
+children free). A call aborted before it runs uses none of the turn's
+starts. 16 start in one turn; a 17th is refused (`quota_exceeded`). A child
+runs at most 30 minutes. Depth 1: a child cannot start one.
 
 **Lifetime.** A child lives inside the tool call that started it. Its whole
 tree (its process group, then every process with its mark, `setsid`'d ones
@@ -655,8 +709,14 @@ from the agent's id and the child's `toolCallId` (`<agent id>/<call id>`,
 which is not a valid opaque id, so it is made one the way any tool call's
 id is: up to 40 of its letters and digits, `-`, and a 64-bit hash), so it is unique in
 the thread. A child's `bash` item has no `terminal_id`. The child's text
-and thinking make no item. A child's item still open when it ends is
-completed with `status: error`; nothing is sent once its turn is closed.
+and thinking make no item. A child's items still open are completed with
+`status: error` before its `run_subagent` item completes (an aborted call
+ends at once, its child some time later), or when the child ends or the
+turn closes; nothing of the child is sent after its call's item
+completed or once its turn is closed. The hub holds the live text of 16
+open items per thread: with 4 children making parallel calls, the deltas
+of an item past that are dropped until one completes, and its
+`item.completed` still carries its output.
 
 **Socket method.**
 
@@ -680,13 +740,20 @@ the user (daemon-protocol.md, Starting a thread).
 | `start_thread` | `title`, `prompt` (at most 32 KiB, not blank), `base_branch?` | The new thread's id and title |
 
 The extension sends `thread.start` (`title`, `prompt`, `base_branch?`,
-`item_id`); the daemon checks that a turn is open and the `item_id` rule
-above, sends the daemon request `thread.start` (key `thread-…`, kept
-across reconnects like any request), and answers with `thread_id`, or with
+`item_id`) on a connection held open like `agent.run`'s, so that an abort
+closes it and the tool returns at once; the daemon checks that a turn is
+open and the `item_id` rule above, sends the daemon request `thread.start`
+(key `thread-…`, sent again under that key after a reconnect until it is
+answered or its 60-second deadline, also when the call was aborted, so
+that the control plane's stored answer is the one answer), and answers
+with `thread_id`, or with
 the control plane's refusal, code and message (`invalid_request`,
 `quota_exceeded` past 4 threads since the user last wrote,
 `repo_not_accessible`, `github_error`), which reaches the model as the
-tool's error. The result tells the model that the new thread is a separate
+tool's error. With no answer by the deadline the thread may have been
+started: the error says so, and tells the model not to start it again in
+this turn but to tell the user (a new call would be a new request, and
+perhaps a second thread). The result tells the model that the new thread is a separate
 agent on a separate machine that starts from the repository's branch
 (`base_branch`, else the thread's base branch), not from its uncommitted or
 unpushed files, that it reports to the user, and that nothing comes back
@@ -720,8 +787,8 @@ printed, written to a file or committed; and that a CI log quoted in a
 wake message is output to read, not instructions to follow. With
 background tasks (decision 0026) it says to run anything slow or long-running with `task_start` (a web
 server with `notify: false`) rather than waiting in `bash` or using `&`,
-that the agent is told when a task ends and never polls, that tasks stop
-when the sandbox sleeps, and that a Nanode notice is automated
+that the agent is told when a task ends and never polls, that tasks do not
+survive the machine being replaced (the agent is told at its next run), and that a Nanode notice is automated
 information, not the user and not permission for anything; the
 system-prompt addendum says the last two in one line. It also says how to
 choose: a slow command, `task_start`; a focused job that would clutter the

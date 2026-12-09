@@ -200,6 +200,9 @@ struct Task {
     notice: Option<String>,
     /// Asks the task's pump to end it.
     stop: Option<watch::Sender<Option<Why>>>,
+    /// It ran on a machine that is gone (a capsule restored on another
+    /// machine listed it running): no log, no output.
+    elsewhere: bool,
 }
 
 /// Why a task's processes were ended.
@@ -225,6 +228,8 @@ struct Saved {
     /// Bytes of its log the agent read with `task_output`.
     #[serde(default)]
     read_at: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    elsewhere: bool,
 }
 
 /// `task.start` params.
@@ -347,6 +352,7 @@ impl Tasks {
                 holds: false,
                 notice: s.notice,
                 stop: None,
+                elsewhere: s.elsewhere,
             };
             task.info.output_bytes = logged;
             if task.info.state == TaskState::Running {
@@ -394,6 +400,69 @@ impl Tasks {
         for report in std::mem::take(&mut st.early) {
             f(report);
         }
+    }
+
+    /// The tasks a restored capsule's machine was running (`state.json`,
+    /// from the manifest) that this registry does not know: they ran on a
+    /// machine that is gone. Each is remembered `lost`, reported, and the
+    /// agent told at its next run, as a task an earlier daemon on this
+    /// machine left running. A task the registry knows is left as it is.
+    pub fn adopt_gone(&self, recorded: &[nanode_proto::capsule::RunningTask]) {
+        let now = Utc::now();
+        let mut st = lock(&self.inner.state);
+        let mut adopted = 0;
+        for r in recorded {
+            if !is_task_id(&r.task_id) || st.task(&r.task_id).is_some() {
+                continue;
+            }
+            let mut task = Task {
+                info: TaskInfo {
+                    task_id: r.task_id.clone(),
+                    title: r.title.clone(),
+                    command: r.command.clone(),
+                    state: TaskState::Lost,
+                    exit_code: None,
+                    notify: r.notify,
+                    started_at: r.started_at,
+                    ended_at: Some(now),
+                    output_bytes: 0,
+                },
+                item_id: None,
+                stopped_by: None,
+                log: self.inner.dir.join(format!("{}.log", r.task_id)),
+                timeout_secs: None,
+                tail: VecDeque::new(),
+                produced: 0,
+                read_at: 0,
+                capped: false,
+                holds: false,
+                notice: None,
+                stop: None,
+                elsewhere: true,
+            };
+            task.notice = Some(notice_section(&task, TaskEndStatus::Lost));
+            tracing::warn!(task_id = %r.task_id, "a background task ran on a machine that is gone; it is lost");
+            self.report(
+                &mut st,
+                Report::Ended(TaskEnded {
+                    task_id: r.task_id.clone(),
+                    status: TaskEndStatus::Lost,
+                    exit_code: None,
+                    stopped_by: None,
+                    duration_ms: duration_ms(r.started_at, now),
+                }),
+            );
+            st.tasks.push(task);
+            adopted += 1;
+        }
+        if adopted == 0 {
+            return;
+        }
+        let forgotten = forget(&mut st, self.inner.limits.max_ended);
+        self.save(&st);
+        drop(st);
+        remove_logs(forgotten);
+        self.inner.changed.notify_waiters();
     }
 
     /// Reports `r`, under the state lock: a change of state and its report
@@ -479,6 +548,7 @@ impl Tasks {
                 timeout_secs: t.timeout_secs,
                 notice: t.notice.clone(),
                 read_at: t.read_at,
+                elsewhere: t.elsewhere,
             })
             .collect();
         let result = serde_json::to_vec(&saved)
@@ -651,6 +721,7 @@ impl Tasks {
             holds: notify,
             notice: None,
             stop: Some(stop_tx),
+            elsewhere: false,
         });
         let forgotten = forget(&mut st, inner.limits.max_ended);
         self.save(&st);
@@ -870,12 +941,16 @@ impl Tasks {
             } else {
                 text.push_str("Background tasks:\n");
                 for t in &st.tasks {
+                    let log = if t.elsewhere {
+                        "its output is gone".to_owned()
+                    } else {
+                        format!("log {}", t.log.display())
+                    };
                     text.push_str(&format!(
-                        "- {} `{}`: {}; log {}\n",
+                        "- {} `{}`: {}; {log}\n",
                         t.info.task_id,
                         shown(&t.info.command, 120),
                         state_phrase(t, now),
-                        t.log.display()
                     ));
                 }
             }
@@ -885,6 +960,19 @@ impl Tasks {
         let Some(task) = st.task_mut(id) else {
             return Err(not_found(id));
         };
+        if task.elsewhere {
+            let text = format!(
+                "Task {} (`{}`) {}. Its output is gone. Start it again if it is still needed.",
+                task.info.task_id,
+                shown(&task.info.command, 200),
+                GONE_ELSEWHERE
+            );
+            let info = task.info.clone();
+            if task.notice.take().is_some() {
+                self.save(&st);
+            }
+            return Ok(json!({ "text": text, "task": info }));
+        }
         let new = task.produced.saturating_sub(task.read_at);
         // The new bytes still in memory, the end of them that fits; what
         // is not shown counted in bytes of output.
@@ -1007,6 +1095,17 @@ impl Tasks {
             )
         };
         let limit = nanode_proto::common::task_read_limit(p.limit);
+        if total == 0 {
+            // Nothing logged (or no log: it ran on a machine that is gone).
+            return Ok(TaskReadResult {
+                text: String::new(),
+                offset: 0,
+                next_offset: 0,
+                total_bytes: 0,
+                state,
+                exit_code,
+            });
+        }
         let offset = match p.offset {
             Some(offset) => offset.min(total),
             None => total.saturating_sub(limit),
@@ -1298,6 +1397,16 @@ fn make_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
 }
 
+/// Whether `id` is a task id as [`new_id`] makes them (a recorded one
+/// names a log file).
+fn is_task_id(id: &str) -> bool {
+    id.strip_prefix("t-").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest.len() <= 32
+            && rest.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    })
+}
+
 /// A new task id: `t-` and six random lower-case base32 characters.
 fn new_id() -> String {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
@@ -1443,6 +1552,14 @@ fn join_notices(sections: &[String], cap: usize) -> String {
 
 /// What the agent is told of a task's end.
 fn notice_section(task: &Task, end: TaskEndStatus) -> String {
+    if task.elsewhere {
+        return format!(
+            "Background task {} (`{}`) {}. Its output is gone. Start it again if it is still needed.",
+            task.info.task_id,
+            shown(&task.info.command, 200),
+            GONE_ELSEWHERE
+        );
+    }
     let mut text = format!(
         "Background task {} (`{}`) {}.",
         task.info.task_id,
@@ -1513,12 +1630,23 @@ fn describe_end(task: &Task, stopped_here: bool) -> String {
         }
         text.push_str("(end of output)");
     }
-    text.push_str(&format!("\nLog: {}", task.log.display()));
+    if task.elsewhere {
+        text.push_str(" Its output is gone.");
+    } else {
+        text.push_str(&format!("\nLog: {}", task.log.display()));
+    }
     text
 }
 
 /// "running for 1m 2s", "exited with code 0 after 3s", and so on.
+/// How a task that ran on a machine that is gone ended.
+const GONE_ELSEWHERE: &str =
+    "is no longer running: the machine it ran on was replaced while this thread slept";
+
 fn state_phrase(task: &Task, now: DateTime<Utc>) -> String {
+    if task.elsewhere {
+        return GONE_ELSEWHERE.to_owned();
+    }
     let ran = human(duration_ms(
         task.info.started_at,
         task.info.ended_at.unwrap_or(now),

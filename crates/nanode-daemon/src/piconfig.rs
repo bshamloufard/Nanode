@@ -179,7 +179,8 @@ description: How to work inside a Nanode sandbox - which tools to prefer, where 
   `task_stop`. You never need to poll or sleep: keep working, and read its
   log file with normal tools when you need detail. Tasks are not
   interactive, what a task's command leaves running is ended when it
-  exits, and tasks stop when the sandbox sleeps.
+  exits, and tasks do not survive the machine being replaced (you are
+  told at your next turn).
 - Choosing how to get work done:
   - a slow command: `task_start`;
   - a focused job whose reading would clutter your context (searching a

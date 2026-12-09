@@ -900,3 +900,74 @@ async fn a_closed_turns_task_events_come_again_without_the_turn() {
         "its start comes again, without the turn: {after:#?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_from_a_machine_that_is_gone_is_reported_lost_and_told() {
+    let pi = pi_or_skip!("a_task_from_a_machine_that_is_gone_is_reported_lost_and_told");
+    let mut sb = Sandbox::new(pi);
+    // A capsule's `running_tasks`, as a restore leaves them in
+    // `state.json`; no registry: this machine never ran it.
+    let state = json!({
+        "last_input_seq": 0,
+        "running_tasks": [{
+            "task_id": "t-gone22",
+            "title": "Dev server",
+            "command": "npm run dev",
+            "notify": false,
+            "started_at": "2026-12-01T10:00:00.000Z",
+        }],
+    });
+    std::fs::create_dir_all(&sb.home).expect("home");
+    std::fs::write(sb.home.join("state.json"), state.to_string()).expect("state");
+    let cp = Cp::start(&sb.git_root).await;
+    sb.write_boot(&cp, "tok-boot-1");
+    let daemon = sb.spawn(&[ROOT_AGENT]);
+    cp.wait_status(|s| s.harness == nanode_proto::daemon::HarnessStatus::Running)
+        .await;
+    let s = Setup { cp, sb, daemon };
+    let ended = s.cp.wait("its end", |cp| task_ended(cp, "t-gone22")).await;
+    assert_eq!(ended.data["status"], "lost");
+    assert_eq!(ended.turn_id, None);
+    let list =
+        s.cp.wait_response(s.cp.request(ControlCall::TaskList(Default::default())))
+            .await;
+    let tasks = &list.result.as_ref().expect("list")["tasks"];
+    assert_eq!(tasks[0]["task_id"], "t-gone22");
+    assert_eq!(tasks[0]["state"], "lost");
+    assert_eq!(tasks[0]["title"], "Dev server");
+    // Not listed as running any more.
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(s.sb.home.join("state.json")).expect("state")).expect("json");
+    assert!(saved.get("running_tasks").is_none(), "{saved}");
+
+    // The agent is told at its next run, and task_output says the same.
+    s.cp.push_replies([
+        tool("task_output", json!({"task_id": "t-gone22"})),
+        say("It is gone; I will start it again if needed."),
+    ]);
+    s.cp.input(1, MessageMode::Queue, "how is the server?");
+    let turn =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    completed(&s.cp, turn).await;
+    let texts = request_texts(&s.cp);
+    assert!(
+        texts[0].contains(NOTICE)
+            && texts[0].contains("t-gone22")
+            && texts[0].contains("the machine it ran on was replaced while this thread slept"),
+        "{}",
+        texts[0]
+    );
+    let answer = last_text(&s.cp.model_requests()[1].body);
+    assert!(answer.contains("Its output is gone"), "{answer}");
+    assert_eq!(
+        unique(s.cp.events())
+            .iter()
+            .filter(|e| e.event_type == "task.ended")
+            .count(),
+        1,
+        "reported once"
+    );
+}
