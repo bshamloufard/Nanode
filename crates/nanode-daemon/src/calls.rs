@@ -1,13 +1,16 @@
-//! The main agent's tool calls that are running now, as the core reads them
-//! from Pi (`tool_execution_start` to `tool_execution_end`).
+//! The main agent: its Pi's pid, and its tool calls that are running now,
+//! as the core reads them from Pi (`tool_execution_start` to
+//! `tool_execution_end`).
 //!
-//! The local socket has no caller identity: any process of the agent user
-//! can connect, a subagent included. So a request that only the main agent
-//! may make (`agent.run`, `thread.start`, `task.start`) must name, as its
-//! id, a tool call of the main Pi of the right tool that is running now and
-//! has not been named by such a request before ([`Calls::claim`]). A
-//! subagent's own tool calls are never here: the core records the main Pi's
-//! alone.
+//! Any process of the agent user can connect to the local socket, a
+//! subagent included. The socket takes most methods only from the main Pi's
+//! own process, by the connection's peer credentials ([`Calls::is_main`],
+//! `socket.rs`). On top of that a request that only the main agent may make
+//! (`agent.run`, `thread.start`, `task.start`) must name, as its id, a tool
+//! call of the main Pi of the right tool that is running now and has not
+//! been named by such a request before ([`Calls::claim`]), so that one tool
+//! call makes one such request. A subagent's own tool calls are never here:
+//! the core records the main Pi's alone.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -33,6 +36,8 @@ pub struct Calls {
 struct Inner {
     running: Mutex<HashMap<String, Running>>,
     changed: Notify,
+    /// The running main Pi's pid; `None` while none runs.
+    main_pid: Mutex<Option<i32>>,
 }
 
 struct Running {
@@ -54,6 +59,18 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Calls {
+    /// The main Pi started (with this pid), or exited (`None`).
+    pub fn set_main_pid(&self, pid: Option<i32>) {
+        *lock(&self.inner.main_pid) = pid;
+    }
+
+    /// Whether `pid` is the running main Pi's: its extension's
+    /// connections come from it (Pi is started through `setpriv` and
+    /// `env`, which exec, so it keeps the pid the daemon started).
+    pub fn is_main(&self, pid: Option<i32>) -> bool {
+        pid.is_some() && *lock(&self.inner.main_pid) == pid
+    }
+
     /// The main Pi started tool call `id` of `tool`.
     pub fn started(&self, id: &str, tool: &str) {
         lock(&self.inner.running).insert(
@@ -184,6 +201,21 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn only_the_running_main_pi_is_the_main_agent() {
+        let calls = Calls::default();
+        assert!(!calls.is_main(Some(10)), "no Pi runs");
+        calls.set_main_pid(Some(10));
+        assert!(calls.is_main(Some(10)));
+        assert!(!calls.is_main(Some(11)));
+        assert!(!calls.is_main(None));
+        // Restarted: the new pid, not the old one.
+        calls.set_main_pid(None);
+        assert!(!calls.is_main(Some(10)));
+        calls.set_main_pid(Some(12));
+        assert!(calls.is_main(Some(12)) && !calls.is_main(Some(10)));
     }
 
     #[tokio::test]

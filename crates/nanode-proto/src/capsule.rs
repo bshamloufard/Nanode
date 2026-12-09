@@ -226,6 +226,27 @@ pub struct Manifest {
     pub omitted: Vec<Omitted>,
     /// Total stored bytes of every blob.
     pub total_bytes: u64,
+    /// The background tasks running at capture; omitted when none. A
+    /// restore reports each lost: the machine it ran on is gone.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_default"
+    )]
+    pub running_tasks: Vec<RunningTask>,
+}
+
+/// A background task running when a capsule was captured (capsule.md,
+/// Manifest). `title` and `command` are as `task.started` carried them:
+/// scrubbed of secrets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningTask {
+    pub task_id: String,
+    pub title: String,
+    pub command: String,
+    pub notify: bool,
+    #[serde(with = "crate::time::ts")]
+    pub started_at: DateTime<Utc>,
 }
 
 impl Manifest {
@@ -415,5 +436,7 @@ mod tests {
         m.schema = MANIFEST_SCHEMA + 1;
         assert!(!m.schema_is_known());
         assert!(m.blob_refs().len() >= 5);
+        assert_eq!(m.running_tasks.len(), 1);
+        assert_eq!(m.running_tasks[0].task_id, "t-k3x9qa");
     }
 }

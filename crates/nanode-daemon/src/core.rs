@@ -7,7 +7,7 @@
 //! driven and what its events become), `docs/contracts/daemon-protocol.md`
 //! (inputs, aborts, requests, liveness) and `docs/contracts/events.md`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -135,6 +135,8 @@ struct RestoreOutcome {
     last_input_seq: i64,
     consumed_input_seqs: Vec<i64>,
     env: EnvPart,
+    /// The background tasks the capsule's machine was running.
+    running_tasks: Vec<nanode_proto::capsule::RunningTask>,
     result: Result<capsule::restore::Restored, String>,
 }
 
@@ -191,6 +193,13 @@ const SHOW_WAIT: Duration = Duration::from_secs(15);
 
 /// Why no terminal is made when the agent's processes may not run.
 const UNSAFE_TO_RUN: &str = "the agent's processes cannot run safely on this machine; see the notice";
+
+/// A `thread.start` the control plane did not answer before its deadline:
+/// it may have started the thread. Worded so that the model tells the user
+/// rather than asks again (a new call is a new request: a second thread).
+pub const THREAD_START_UNKNOWN: &str = "the control plane did not answer in time: the thread may or may not have \
+                                        been started. Do not start it again in this turn; tell the user that it \
+                                        may not have started";
 
 /// Starts the core. Returns where the connection sends its messages, and
 /// the terminals, whose requests and frames the connection hands them
@@ -338,6 +347,7 @@ pub fn start(
         agents,
         calls: crate::calls::Calls::default(),
         child_items: BTreeMap::new(),
+        ended_children: BTreeSet::new(),
         aborting: false,
         hold_aborted: false,
         settings,
@@ -405,6 +415,9 @@ pub fn start(
     // Fates an earlier daemon saved and the control plane did not take go
     // out first, without a turn (that daemon's turn is closed by now).
     core.resend_fates(&[]);
+    // Tasks `state.json` lists as running that the registry does not know
+    // ran on a machine that is gone.
+    core.adopt_gone_tasks();
     // A Pi the previous daemon left running (it was killed with SIGKILL)
     // would run beside the one this daemon starts.
     harness::end_leftover(&core.settings.home);
@@ -607,6 +620,9 @@ struct Core {
     /// The open turn's subagents' tool calls, by agent id (the item id of
     /// the `run_subagent` call).
     child_items: BTreeMap<String, Items>,
+    /// The open turn's subagents whose `run_subagent` call ended: their
+    /// items were closed with it, and what they report now is dropped.
+    ended_children: BTreeSet<String>,
     /// An abort of the current run was sent to Pi (or is about to be):
     /// no wait at the end of the run holds it.
     aborting: bool,
@@ -1684,6 +1700,9 @@ impl Core {
                 if let Some(pgid) = pi.pgid() {
                     harness::record(&self.settings.home, pgid);
                 }
+                // Its pid is its group's: the socket's methods are its alone
+                // (`socket.rs`). Set before its extension can connect.
+                self.calls.set_main_pid(pi.pgid());
                 self.pi = Some(pi);
                 self.pi_ready = false;
                 self.cmd_queue.push_front(Cmd::GetState);
@@ -1857,6 +1876,12 @@ impl Core {
             "tool_execution_end" => {
                 if let Some(id) = r.get("toolCallId").and_then(Value::as_str) {
                     self.calls.ended(id);
+                    // A subagent's items close before its call does, as
+                    // they would have had it ended first: an aborted call
+                    // ends at once, its child some time later.
+                    if r.get("toolName").and_then(Value::as_str) == Some("run_subagent") {
+                        self.end_child(&crate::items::item_id(id));
+                    }
                 }
                 let outs = self.items.tool_end(r, &self.redactor);
                 self.emit_outs(outs);
@@ -2056,6 +2081,7 @@ impl Core {
         });
         self.items = Items::for_turn(id);
         self.child_items.clear();
+        self.ended_children.clear();
         // Its subagents start as the main Pi did, on its model.
         self.agents.turn_started(id, self.launch());
         self.publish_turn();
@@ -2156,7 +2182,10 @@ impl Core {
         self.emit_outs(outs);
         let by = self.run_abort.take();
         let fate = self.started_fate();
-        let turn = self.turn.take();
+        let mut turn = self.turn.take();
+        if let Some(turn) = turn.as_mut() {
+            self.add_children_usage(turn);
+        }
         self.publish_turn();
         // A recording the run did not stop is discarded with it, however the
         // run ended. After the turn is published as closed, so that no
@@ -2202,6 +2231,7 @@ impl Core {
     fn on_pi_exit(&mut self, how: &str) {
         tracing::warn!(%how, "the harness exited");
         self.pi = None;
+        self.calls.set_main_pid(None);
         self.aborting = false;
         self.hold_aborted = false;
         // A wait the extension made ends with it, and gives nothing.
@@ -2225,7 +2255,8 @@ impl Core {
         let outs = self.items.close_all(&self.redactor);
         self.emit_outs(outs);
         let fate = self.started_fate();
-        if let Some(turn) = self.turn.take() {
+        if let Some(mut turn) = self.turn.take() {
+            self.add_children_usage(&mut turn);
             let data = EventData::TurnCompleted(TurnCompleted {
                 status: TurnStatus::Failed,
                 error: Some(ErrorInfo::new(
@@ -2812,6 +2843,39 @@ impl Core {
         };
         let turn = self.visible_turn();
         self.emit(turn, data);
+        self.record_running_tasks();
+    }
+
+    /// Keeps the running background tasks in `state.json`, and so in the
+    /// capsule, as `task.started` carried them (scrubbed of secrets).
+    fn record_running_tasks(&mut self) {
+        let running: Vec<nanode_proto::capsule::RunningTask> = self
+            .tasks
+            .list()
+            .into_iter()
+            .filter(|t| t.state == nanode_proto::TaskState::Running)
+            .map(|t| nanode_proto::capsule::RunningTask {
+                title: self.redactor.text(&t.title),
+                command: self.redactor.text(&t.command),
+                task_id: t.task_id,
+                notify: t.notify,
+                started_at: t.started_at,
+            })
+            .collect();
+        if let Err(e) = self.mark.set_running_tasks(running) {
+            tracing::error!(error = %e, "cannot write state.json");
+        }
+    }
+
+    /// The tasks `state.json` lists as running that the registry does not
+    /// know (it came with a restored capsule, from another machine) are
+    /// reported lost, as a task an earlier daemon left running is.
+    fn adopt_gone_tasks(&mut self) {
+        let recorded = self.mark.running_tasks().to_vec();
+        if !recorded.is_empty() {
+            self.tasks.adopt_gone(&recorded);
+        }
+        self.record_running_tasks();
     }
 
     /// A subagent's report: its tool calls as items of the open turn with
@@ -2826,7 +2890,7 @@ impl Core {
                 turn,
                 agent_id,
                 record,
-            } if Some(turn) == open => {
+            } if Some(turn) == open && !self.ended_children.contains(&agent_id) => {
                 let items = self
                     .child_items
                     .entry(agent_id.clone())
@@ -2839,25 +2903,31 @@ impl Core {
                 };
                 self.emit_outs(outs);
             }
-            Report::Ended {
-                turn,
-                agent_id,
-                usage,
-            } if Some(turn) == open => {
-                if let Some(mut items) = self.child_items.remove(&agent_id) {
-                    let outs = items.close_all(&self.redactor);
-                    self.emit_outs(outs);
-                }
-                if let Some(turn) = self.turn.as_mut() {
-                    turn.usage.input_tokens += usage.input_tokens;
-                    turn.usage.output_tokens += usage.output_tokens;
-                    turn.usage.cache_read_tokens += usage.cache_read_tokens;
-                    turn.usage.cache_write_tokens += usage.cache_write_tokens;
-                    turn.usage.model_calls += usage.model_calls;
-                }
-            }
+            Report::Ended { turn, agent_id } if Some(turn) == open => self.end_child(&agent_id),
             Report::Tool { .. } | Report::Ended { .. } => {}
         }
+    }
+
+    /// A subagent's call ended, or the child did: its items still open are
+    /// closed, and nothing more of it is shown.
+    fn end_child(&mut self, agent_id: &str) {
+        self.ended_children.insert(agent_id.to_owned());
+        if let Some(mut items) = self.child_items.remove(agent_id) {
+            let outs = items.close_all(&self.redactor);
+            self.emit_outs(outs);
+        }
+    }
+
+    /// What the turn's subagents used, read so far, counted in its usage
+    /// as it closes (not when each child's end is reported, which can come
+    /// after an aborted turn closed).
+    fn add_children_usage(&self, turn: &mut Turn) {
+        let used = self.agents.take_usage(turn.id);
+        turn.usage.input_tokens += used.input_tokens;
+        turn.usage.output_tokens += used.output_tokens;
+        turn.usage.cache_read_tokens += used.cache_read_tokens;
+        turn.usage.cache_write_tokens += used.cache_write_tokens;
+        turn.usage.model_calls += used.model_calls;
     }
 
     /// The run is over (it ended, or its harness exited): no tool call of
@@ -3079,6 +3149,7 @@ impl Core {
             last_input_seq: self.mark.mark(),
             consumed_input_seqs: self.mark.consumed_above(),
             steps: self.mark.setup_steps().to_vec(),
+            running_tasks: self.mark.running_tasks().to_vec(),
         };
         self.write_from = self.changes;
         self.last_capsule_at = Instant::now();
@@ -3159,9 +3230,12 @@ impl Core {
                     outcome.last_input_seq,
                     &outcome.consumed_input_seqs,
                     &outcome.env.installed.steps,
+                    &outcome.running_tasks,
                 ) {
                     tracing::error!(error = %e, "cannot write state.json");
                 }
+                // What the capsule's machine ran is gone with it.
+                self.adopt_gone_tasks();
                 self.capsule_last = Some(capsule::Last {
                     n: Some(outcome.n),
                     ..capsule::Last::default()
@@ -3339,13 +3413,14 @@ impl Core {
                 // control plane carried it out is not known.
                 continue;
             }
-            self.finish_request(
-                request,
-                Err(ErrorInfo::new(
-                    codes::INTERNAL,
-                    "the control plane did not answer in time",
-                )),
-            );
+            let message = if matches!(request.purpose, Purpose::ThreadStart(_)) {
+                // Sent, perhaps carried out: a new call would be a new
+                // request, and perhaps a second thread.
+                THREAD_START_UNKNOWN
+            } else {
+                "the control plane did not answer in time"
+            };
+            self.finish_request(request, Err(ErrorInfo::new(codes::INTERNAL, message)));
         }
     }
 
@@ -3744,6 +3819,7 @@ async fn setup(
             last_input_seq: manifest.last_input_seq,
             consumed_input_seqs: manifest.consumed_input_seqs.clone(),
             env: manifest.env.clone(),
+            running_tasks: manifest.running_tasks.clone(),
             result,
         };
         return (pi_cwd(), Some(outcome));

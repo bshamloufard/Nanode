@@ -13,11 +13,16 @@
 //! written in the same atomic write that moves the mark, and stays in the
 //! file until the event that carries it is acknowledged. A daemon that
 //! starts sends the fates it finds there again (without a turn).
+//!
+//! It also lists the background tasks running, as the capsule carries them
+//! (`tasks.rs`): a daemon that finds one there that its registry does not
+//! know reports it lost.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use nanode_proto::CancelReason;
+use nanode_proto::capsule::RunningTask;
 use serde::{Deserialize, Serialize};
 
 /// The most set-up steps kept, and their most bytes in all.
@@ -48,6 +53,10 @@ pub struct Persisted {
     /// clears what that restore left before restoring again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restoring_n: Option<i64>,
+    /// The background tasks running, scrubbed of secrets, for the capsule
+    /// and for a daemon on another machine after a restore.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub running_tasks: Vec<RunningTask>,
 }
 
 /// An input's fate, as the event that carries it says.
@@ -84,6 +93,7 @@ pub struct InputMark {
     setup_steps: Vec<String>,
     restored_n: Option<i64>,
     restoring_n: Option<i64>,
+    running_tasks: Vec<RunningTask>,
 }
 
 impl InputMark {
@@ -115,7 +125,22 @@ impl InputMark {
             setup_steps: persisted.setup_steps,
             restored_n: persisted.restored_n,
             restoring_n: persisted.restoring_n,
+            running_tasks: persisted.running_tasks,
         }
+    }
+
+    /// The background tasks running, as last recorded.
+    pub fn running_tasks(&self) -> &[RunningTask] {
+        &self.running_tasks
+    }
+
+    /// Records the background tasks running (written only on a change).
+    pub fn set_running_tasks(&mut self, tasks: Vec<RunningTask>) -> std::io::Result<()> {
+        if tasks == self.running_tasks {
+            return Ok(());
+        }
+        self.running_tasks = tasks;
+        self.save()
     }
 
     /// Settled inputs above the mark.
@@ -161,15 +186,23 @@ impl InputMark {
         self.save()
     }
 
-    /// Takes the marks and steps of a restored capsule (capsule.md,
-    /// Restoring step 4): inputs at or below `mark` and those in
-    /// `consumed` are settled. The restore is over.
-    pub fn restore(&mut self, n: i64, mark: i64, consumed: &[i64], steps: &[String]) -> std::io::Result<()> {
+    /// Takes the marks, steps and running tasks of a restored capsule
+    /// (capsule.md, Restoring step 4): inputs at or below `mark` and those
+    /// in `consumed` are settled. The restore is over.
+    pub fn restore(
+        &mut self,
+        n: i64,
+        mark: i64,
+        consumed: &[i64],
+        steps: &[String],
+        running_tasks: &[RunningTask],
+    ) -> std::io::Result<()> {
         self.mark = mark;
         self.settled_above = consumed.iter().copied().filter(|s| *s > mark).collect();
         self.open.clear();
         self.outcomes.clear();
         self.setup_steps = steps.to_vec();
+        self.running_tasks = running_tasks.to_vec();
         self.restored_n = Some(n);
         self.restoring_n = None;
         self.save()
@@ -261,6 +294,7 @@ impl InputMark {
             setup_steps: self.setup_steps.clone(),
             restored_n: self.restored_n,
             restoring_n: self.restoring_n,
+            running_tasks: self.running_tasks.clone(),
         };
         let bytes = serde_json::to_vec(&persisted).map_err(std::io::Error::other)?;
         crate::files::write_atomic(&self.path, &bytes, 0o600)
@@ -338,7 +372,15 @@ mod tests {
         assert_eq!(m.record_step("npm i -g pnpm").expect("save"), Some(false));
         m.begin_restore(7).expect("save");
         assert_eq!(InputMark::load(home.path()).restoring_n(), Some(7));
-        m.restore(7, 20, &[22, 3], &["make".to_owned()]).expect("save");
+        let task = RunningTask {
+            task_id: "t-aaaaaa".to_owned(),
+            title: "Dev server".to_owned(),
+            command: "npm run dev".to_owned(),
+            notify: false,
+            started_at: chrono::Utc::now(),
+        };
+        m.restore(7, 20, &[22, 3], &["make".to_owned()], std::slice::from_ref(&task))
+            .expect("save");
         let again = InputMark::load(home.path());
         assert_eq!(again.mark(), 20);
         assert_eq!(again.consumed_above(), [22]);
@@ -346,6 +388,17 @@ mod tests {
         assert_eq!(again.setup_steps(), ["make"]);
         assert_eq!(again.restored_n(), Some(7));
         assert_eq!(again.restoring_n(), None, "the restore is over");
+        assert_eq!(again.running_tasks(), [task]);
+        m.set_running_tasks(Vec::new()).expect("save");
+        assert!(InputMark::load(home.path()).running_tasks().is_empty());
+    }
+
+    #[test]
+    fn a_state_from_before_running_tasks_reads_as_none() {
+        let text = r#"{"last_input_seq":4,"consumed_input_seqs":[],"outcomes":[]}"#;
+        let p: Persisted = serde_json::from_str(text).expect("parse");
+        assert!(p.running_tasks.is_empty());
+        assert!(!serde_json::to_string(&p).expect("json").contains("running_tasks"));
     }
 
     #[test]

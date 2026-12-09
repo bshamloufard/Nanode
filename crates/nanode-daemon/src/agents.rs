@@ -78,6 +78,11 @@ pub const CORE_TOOLS: &str = "read,bash,edit,write,grep,find,ls";
 /// The variable that tells the extension it runs in a child: the item id of
 /// the `run_subagent` call that started it.
 pub const ID_VAR: &str = "NANODE_AGENT_ID";
+/// The variable that tells the extension which child it runs in: `fresh` or
+/// `fork`. A fresh child's `bash` says how its shell behaves; a fork keeps
+/// the main agent's tool text byte for byte (the prompt cache) and its
+/// message says how its shell differs.
+pub const CONTEXT_VAR: &str = "NANODE_AGENT_CONTEXT";
 
 /// The start of a fresh child's message; the job follows after a blank
 /// line.
@@ -138,13 +143,9 @@ pub enum Report {
         agent_id: String,
         record: Value,
     },
-    /// A child ended: its items still open are closed, and what it used
-    /// counts in the turn's usage.
-    Ended {
-        turn: Uuid,
-        agent_id: String,
-        usage: HarnessUsage,
-    },
+    /// A child ended: its items still open are closed. (What it used is
+    /// counted as it is read: [`Agents::take_usage`].)
+    Ended { turn: Uuid, agent_id: String },
     /// A child is working: activity.
     Activity,
 }
@@ -214,6 +215,9 @@ struct Inner {
     report: Mutex<Option<ReportFn>>,
     /// A child ended.
     changed: Notify,
+    /// Raised when children are refused ([`Agents::refuse`]): a wait for a
+    /// place ends.
+    refused: watch::Sender<bool>,
 }
 
 struct State {
@@ -222,6 +226,9 @@ struct State {
     children: Vec<(String, watch::Sender<Option<Why>>)>,
     stopped: bool,
     refusal: Option<String>,
+    /// What the open turn's children used, as their records are read, so
+    /// that it counts in the turn's usage however the turn ends.
+    usage: Option<(Uuid, HarnessUsage)>,
 }
 
 /// The open turn, as children start in it.
@@ -278,9 +285,11 @@ impl Agents {
                     children: Vec::new(),
                     stopped: false,
                     refusal: None,
+                    usage: None,
                 }),
                 report: Mutex::new(None),
                 changed: Notify::new(),
+                refused: watch::channel(false).0,
             }),
         }
     }
@@ -305,19 +314,26 @@ impl Agents {
 
     /// No child is started from now on, for this reason: the agent's
     /// processes cannot run safely.
+    /// Calls waiting for a place end with that reason; running children are
+    /// ended by [`Agents::end_all`].
     pub fn refuse(&self, why: String) {
         lock(&self.inner.state).refusal = Some(why);
+        self.inner.refused.send_replace(true);
     }
 
     /// Turn `id` opened; its children start from `launch`, the main Pi's.
     pub fn turn_started(&self, id: Uuid, launch: Launch) {
         let (cancel, _) = watch::channel(false);
-        let old = lock(&self.inner.state).turn.replace(TurnSlot {
-            id,
-            launch,
-            started: 0,
-            cancel,
-        });
+        let old = {
+            let mut st = lock(&self.inner.state);
+            st.usage = Some((id, HarnessUsage::default()));
+            st.turn.replace(TurnSlot {
+                id,
+                launch,
+                started: 0,
+                cancel,
+            })
+        };
         if let Some(old) = old {
             old.cancel.send_replace(true);
         }
@@ -345,6 +361,24 @@ impl Agents {
                     false
                 }
             });
+        }
+    }
+
+    /// What turn `turn`'s children used so far, taken (counted once): the
+    /// core adds it to the turn's usage when the turn closes, so that what
+    /// was read before an abort, a crash or the end of the turn counts.
+    pub fn take_usage(&self, turn: Uuid) -> HarnessUsage {
+        match lock(&self.inner.state).usage.as_mut() {
+            Some((id, usage)) if *id == turn => std::mem::take(usage),
+            _ => HarnessUsage::default(),
+        }
+    }
+
+    fn add_usage(&self, turn: Uuid, used: &HarnessUsage) {
+        if let Some((id, usage)) = lock(&self.inner.state).usage.as_mut()
+            && *id == turn
+        {
+            add(usage, used);
         }
     }
 
@@ -389,6 +423,10 @@ impl Agents {
     /// call is the main agent's ([`Calls::claim`]).
     pub async fn run(&self, p: RunParams, mut gone: watch::Receiver<bool>) -> Result<Answer, ErrorInfo> {
         let invalid = |m: String| ErrorInfo::new(codes::INVALID_REQUEST, m);
+        // Given up already: nothing is counted or started.
+        if *gone.borrow() {
+            return Err(aborted_early());
+        }
         let fork = match p.context.as_deref().unwrap_or("fresh") {
             "fresh" => false,
             "fork" => true,
@@ -444,12 +482,15 @@ impl Agents {
             t.started += 1;
             (t.id, t.launch.clone(), t.cancel.subscribe())
         };
-        // A place, in the order the calls came; an abort or the end of the
-        // turn ends the wait.
+        // A place, in the order the calls came; an abort, the end of the
+        // turn or a refusal (the firewall went away) ends the wait.
+        let mut refused = self.inner.refused.subscribe();
         let permit = tokio::select! {
             biased;
-            () = raised(&mut gone) => {
-                return Err(ErrorInfo::new(codes::INVALID_REQUEST, "the tool call was aborted before the subagent started"));
+            () = raised(&mut gone) => return Err(aborted_early()),
+            () = raised(&mut refused) => {
+                let why = lock(&self.inner.state).refusal.clone().unwrap_or_default();
+                return Err(ErrorInfo::new(codes::INTERNAL, why));
             }
             () = raised(&mut cancel) => {
                 return Err(ErrorInfo::new(codes::INVALID_REQUEST, "the turn ended before the subagent started"));
@@ -467,14 +508,20 @@ impl Agents {
         let args = child_args(&launch.args, &self.inner.dir, &session, &message);
         let mark = format!("{}-agent-{}", self.inner.key, short_id());
         let mut env = launch.env.clone();
-        env.retain(|(n, _)| n != ID_VAR && n != procs::MARK_VAR);
+        env.retain(|(n, _)| n != ID_VAR && n != CONTEXT_VAR && n != procs::MARK_VAR);
         env.push((ID_VAR.to_owned(), agent_id.clone()));
+        env.push((CONTEXT_VAR.to_owned(), if fork { "fork" } else { "fresh" }.to_owned()));
         env.push((procs::MARK_VAR.to_owned(), mark.clone()));
         let (stop_tx, stop) = watch::channel(None);
         let spawned = {
-            let mut st = lock(&self.inner.state);
+            let st = &mut *lock(&self.inner.state);
             if st.stopped {
                 return Err(ErrorInfo::new(codes::INTERNAL, "the machine is stopping"));
+            }
+            // Refused while it waited: the places the ended children freed
+            // start nothing.
+            if let Some(why) = &st.refusal {
+                return Err(ErrorInfo::new(codes::INTERNAL, why.clone()));
             }
             let spawned = spawn(&self.inner.runner, &launch, &args, &env)
                 .map_err(|e| ErrorInfo::new(codes::INTERNAL, format!("cannot start the subagent: {e:#}")))?;
@@ -498,7 +545,6 @@ impl Agents {
         self.report(Report::Ended {
             turn,
             agent_id: agent_id.clone(),
-            usage: usage.clone(),
         });
         let (text, failed) = answer(&reading, why.as_ref(), status.as_deref(), &self.inner.limits);
         tracing::info!(
@@ -644,12 +690,14 @@ impl Agents {
                 return;
             }
         };
-        if reading.record(&record) {
-            self.report(Report::Tool {
+        match reading.record(&record) {
+            Seen::Tool => self.report(Report::Tool {
                 turn,
                 agent_id: agent_id.to_owned(),
                 record,
-            });
+            }),
+            Seen::Usage(used) => self.add_usage(turn, &used),
+            Seen::Other => {}
         }
         if last_activity.is_none_or(|at| at.elapsed() >= ACTIVITY_EVERY) {
             *last_activity = Some(Instant::now());
@@ -676,7 +724,13 @@ where
     let work = async move {
         let p: RunParams = serde_json::from_value(params)
             .map_err(|e| ErrorInfo::new(codes::INVALID_REQUEST, format!("bad agent.run params: {e}")))?;
-        calls.claim(&p.item_id, "run_subagent", SEEN_WAIT).await?;
+        // An abort during the wait for the call to be seen ends it there.
+        let mut given_up = gone.clone();
+        tokio::select! {
+            biased;
+            () = raised(&mut given_up) => return Err(aborted_early()),
+            claimed = calls.claim(&p.item_id, "run_subagent", SEEN_WAIT) => claimed?,
+        }
         agents.run(p, gone).await
     };
     tokio::pin!(work);
@@ -722,19 +776,31 @@ struct Last {
     error: Option<String>,
 }
 
+/// What a record was, for the core.
+#[derive(Debug, PartialEq, Eq)]
+enum Seen {
+    /// A tool-call record: an item of the open turn.
+    Tool,
+    /// An assistant message: what its model call used.
+    Usage(HarnessUsage),
+    Other,
+}
+
 impl Reading {
-    /// Takes in one record; returns whether it is a tool-call record for
-    /// the core.
-    fn record(&mut self, r: &Value) -> bool {
+    /// Takes in one record.
+    fn record(&mut self, r: &Value) -> Seen {
         match r.get("type").and_then(Value::as_str).unwrap_or("") {
             "message_end" if r.pointer("/message/role").and_then(Value::as_str) == Some("assistant") => {
                 let m = &r["message"];
                 let usage = &m["usage"];
-                self.usage.input_tokens += usage["input"].as_u64().unwrap_or(0);
-                self.usage.output_tokens += usage["output"].as_u64().unwrap_or(0);
-                self.usage.cache_read_tokens += usage["cacheRead"].as_u64().unwrap_or(0);
-                self.usage.cache_write_tokens += usage["cacheWrite"].as_u64().unwrap_or(0);
-                self.usage.model_calls += 1;
+                let used = HarnessUsage {
+                    input_tokens: usage["input"].as_u64().unwrap_or(0),
+                    output_tokens: usage["output"].as_u64().unwrap_or(0),
+                    cache_read_tokens: usage["cacheRead"].as_u64().unwrap_or(0),
+                    cache_write_tokens: usage["cacheWrite"].as_u64().unwrap_or(0),
+                    model_calls: 1,
+                };
+                add(&mut self.usage, &used);
                 let text = m["content"]
                     .as_array()
                     .map(|parts| {
@@ -752,16 +818,33 @@ impl Reading {
                     stop_reason: m["stopReason"].as_str().unwrap_or("").to_owned(),
                     error: m["errorMessage"].as_str().map(str::to_owned),
                 });
-                false
+                Seen::Usage(used)
             }
             "agent_settled" => {
                 self.settled = true;
-                false
+                Seen::Other
             }
-            "tool_execution_start" | "tool_execution_update" | "tool_execution_end" => true,
-            _ => false,
+            "tool_execution_start" | "tool_execution_update" | "tool_execution_end" => Seen::Tool,
+            _ => Seen::Other,
         }
     }
+}
+
+/// Adds `b` to `a`.
+fn add(a: &mut HarnessUsage, b: &HarnessUsage) {
+    a.input_tokens += b.input_tokens;
+    a.output_tokens += b.output_tokens;
+    a.cache_read_tokens += b.cache_read_tokens;
+    a.cache_write_tokens += b.cache_write_tokens;
+    a.model_calls += b.model_calls;
+}
+
+/// The answer to a call given up before its child started.
+fn aborted_early() -> ErrorInfo {
+    ErrorInfo::new(
+        codes::INVALID_REQUEST,
+        "the tool call was aborted before the subagent started",
+    )
 }
 
 /// The main agent's result: the child's final message, cut to the cap, or
@@ -773,6 +856,17 @@ fn answer(reading: &Reading, why: Option<&Why>, exit: Option<&str>, limits: &Lim
             true,
         )
     };
+    // A child that settled with a final message answered: what ended it
+    // afterwards (its time limit while it was exiting) takes nothing away.
+    let usable = reading
+        .last
+        .as_ref()
+        .filter(|l| !matches!(l.stop_reason.as_str(), "error" | "aborted") && !l.text.trim().is_empty());
+    if reading.settled
+        && let Some(last) = usable
+    {
+        return (final_text(last, limits.result_cap), false);
+    }
     match why {
         Some(Why::Timeout) => return fail(format!("timed out after {}", human(limits.timeout))),
         Some(Why::Gone) => return fail("it was stopped because its tool call was aborted".to_owned()),
@@ -799,14 +893,29 @@ fn answer(reading: &Reading, why: Option<&Why>, exit: Option<&str>, limits: &Lim
             exit.unwrap_or("it was not seen to exit")
         ));
     }
-    let Some(last) = &reading.last else {
-        return fail("it gave no answer".to_owned());
-    };
-    let text = last.text.trim();
-    if text.is_empty() {
-        return fail("its last message had no text".to_owned());
+    match &reading.last {
+        None => fail("it gave no answer".to_owned()),
+        Some(_) => fail("its last message had no text".to_owned()),
     }
-    (cap(text, limits.result_cap), false)
+}
+
+/// A usable final message, cut to `max` bytes; one that did not end as a
+/// turn normally ends (`length`: the output limit) says it may be
+/// incomplete.
+fn final_text(last: &Last, max: usize) -> String {
+    let text = last.text.trim();
+    let note = match last.stop_reason.as_str() {
+        "stop" | "" => return cap(text, max),
+        "length" => "[Nanode: the subagent's final message was cut off at the output limit and may be \
+                     incomplete]"
+            .to_owned(),
+        other => format!(
+            "[Nanode: the subagent's final message ended with stop reason `{}` and may be incomplete]",
+            nanode_proto::text::cut_to_chars(other, 40)
+        ),
+    };
+    let note = format!("\n\n{note}");
+    format!("{}{note}", cap(text, max.saturating_sub(note.len())))
 }
 
 /// `text` within `max` bytes: its start, and a line that says it was cut.

@@ -93,7 +93,7 @@ fn a_child_without_a_usable_final_message_fails_and_says_why() {
     let (text, failed) = answer(&r, None, Some("exit status: 143"), &limits);
     assert!(failed && text.contains("exit status: 143"), "{text}");
 
-    let r = read(&[assistant("fine", "stop", None), settled()]);
+    let r = read(&[assistant("working on it", "toolUse", None)]);
     let (text, failed) = answer(&r, Some(&Why::Timeout), None, &limits);
     assert!(failed);
     assert_eq!(
@@ -102,6 +102,42 @@ fn a_child_without_a_usable_final_message_fails_and_says_why() {
     );
     let (text, _) = answer(&r, Some(&Why::Gone), None, &limits);
     assert!(text.contains("aborted"), "{text}");
+}
+
+#[test]
+fn an_answer_given_before_the_time_limit_is_kept() {
+    // It settled with its answer, and its time ran out while it exited.
+    let r = read(&[assistant("All checked: 3 failures in src/b.rs.", "stop", None), settled()]);
+    let limits = Limits::default();
+    for why in [Why::Timeout, Why::Stopped("the machine is stopping".to_owned())] {
+        let (text, failed) = answer(&r, Some(&why), Some("signal: 15"), &limits);
+        assert!(!failed, "{why:?}: {text}");
+        assert_eq!(text, "All checked: 3 failures in src/b.rs.");
+    }
+}
+
+#[test]
+fn a_final_message_cut_at_the_output_limit_says_so() {
+    let limits = Limits::default();
+    let r = read(&[assistant("The findings so far: a, b, and", "length", None), settled()]);
+    let (text, failed) = answer(&r, None, None, &limits);
+    assert!(!failed, "the text is kept");
+    assert_eq!(
+        text,
+        "The findings so far: a, b, and\n\n[Nanode: the subagent's final message was cut off at the output limit \
+         and may be incomplete]"
+    );
+    let r = read(&[assistant("odd", "pause_turn", None), settled()]);
+    let (text, failed) = answer(&r, None, None, &limits);
+    assert!(!failed);
+    assert!(text.starts_with("odd\n\n[Nanode:") && text.contains("`pause_turn`"), "{text}");
+    // Long and cut: the note still fits under the cap.
+    let long = "x".repeat(30 * 1024);
+    let r = read(&[assistant(&long, "length", None), settled()]);
+    let (text, _) = answer(&r, None, None, &limits);
+    assert!(text.len() <= RESULT_CAP, "{}", text.len());
+    assert!(text.ends_with("may be incomplete]"), "{}", &text[text.len() - 80..]);
+    assert!(text.contains("at most 24 KiB is kept]"));
 }
 
 #[test]
@@ -128,10 +164,10 @@ fn tool_records_go_to_the_core_and_nothing_else_does() {
         "tool_execution_update",
         "tool_execution_end",
     ] {
-        assert!(r.record(&json!({"type": kind, "toolCallId": "c1"})));
+        assert_eq!(r.record(&json!({"type": kind, "toolCallId": "c1"})), Seen::Tool);
     }
     for kind in ["message_update", "turn_start", "agent_start", "message_start"] {
-        assert!(!r.record(&json!({"type": kind})));
+        assert_eq!(r.record(&json!({"type": kind})), Seen::Other);
     }
 }
 

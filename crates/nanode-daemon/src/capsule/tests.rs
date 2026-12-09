@@ -247,6 +247,7 @@ impl World {
             last_input_seq: 12,
             consumed_input_seqs: vec![14],
             steps: vec!["echo step".into()],
+            running_tasks: Vec::new(),
         };
         write(
             &self.ctx,
