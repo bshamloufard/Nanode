@@ -364,6 +364,12 @@ fn occurrences(haystack: &str, needle: &str) -> usize {
 
 // ---- Processes ---------------------------------------------------------
 
+/// A number of six digits, new each time, that makes a test's commands
+/// unique on the machine (other runs of these tests may be running).
+fn nonce() -> u32 {
+    100_000 + (Uuid::new_v4().as_u128() % 900_000) as u32
+}
+
 /// Every process whose command line holds `needle`, as `pid: command`.
 fn processes_with(needle: &str) -> Vec<String> {
     let me = std::process::id();
@@ -400,10 +406,14 @@ async fn wait_gone(needle: &str, what: &str) {
     }
 }
 
-/// Waits until a process's command line holds `needle`.
-async fn wait_running(needle: &str, what: &str) {
+/// Waits until a process runs `command` (its command line ends with it:
+/// the command itself, or a shell running it), not merely names it.
+async fn wait_running(command: &str, what: &str) {
     let deadline = Instant::now() + STEP_LIMIT;
-    while processes_with(needle).is_empty() {
+    while !processes_with(command)
+        .iter()
+        .any(|p| p.trim_end().ends_with(command))
+    {
         assert!(Instant::now() < deadline, "{what} never ran");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -427,10 +437,7 @@ async fn wait_no_children(dir: &Path) {
         if left.is_empty() {
             return;
         }
-        assert!(
-            Instant::now() < deadline,
-            "subagent sessions are left: {left:?}"
-        );
+        assert!(Instant::now() < deadline, "subagent sessions are left: {left:?}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -493,7 +500,11 @@ async fn a_notify_task_holds_the_turn_and_the_agent_is_told() {
         done.seq
     );
     let took = done.data["duration_ms"].as_u64().expect("the turn's duration_ms");
-    assert!(took >= ran, "the turn ({took} ms) covers the task's run ({ran} ms)");
+    assert!(
+        took >= ran,
+        "the turn ({took} ms) covers the task's run ({ran} ms)"
+    );
+    eprintln!("held turn: {took} ms for a task of {ran} ms");
 
     // Three model calls: the third answers the notice, its last message.
     let calls = sys.anthropic.message_calls();
@@ -503,10 +514,18 @@ async fn a_notify_task_holds_the_turn_and_the_agent_is_told() {
         "one call per step"
     );
     for call in &calls[..2] {
-        assert!(!messages_of(call).contains(NOTICE), "no notice before the task ended");
+        assert!(
+            !messages_of(call).contains(NOTICE),
+            "no notice before the task ended"
+        );
     }
     let notice = last_message(&calls[2]);
-    for needle in [NOTICE, "exited with code 3", "MARK-4321", started.data["task_id"].as_str().unwrap_or("?")] {
+    for needle in [
+        NOTICE,
+        "exited with code 3",
+        "MARK-4321",
+        started.data["task_id"].as_str().unwrap_or("?"),
+    ] {
         assert!(notice.contains(needle), "the notice holds {needle:?}: {notice}");
     }
     sys.stop().await;
@@ -518,7 +537,8 @@ async fn a_notify_task_holds_the_turn_and_the_agent_is_told() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_without_notify_does_not_hold_and_the_client_lists_reads_and_stops_it() {
     let sys = system_or_skip!("a_task_without_notify_does_not_hold_and_the_client_lists_reads_and_stops_it");
-    let command = "for i in $(seq 1 987001); do echo line-$i; sleep 0.05; done";
+    let printer = format!("seq 1 9{}", nonce());
+    let command = format!("for i in $({printer}); do echo line-$i; sleep 0.05; done");
     let prompt = job(
         "Start the line printer.",
         &[
@@ -537,13 +557,14 @@ async fn a_task_without_notify_does_not_hold_and_the_client_lists_reads_and_stop
     let started = only(&events, "task.started");
     assert_eq!(started.data["notify"], false);
     assert_eq!(started.data["item_id"], item["id"]);
-    assert_eq!(started.data["command"], command);
+    assert_eq!(started.turn_id, done.turn_id, "started in the open turn");
+    assert_eq!(started.data["command"], command.as_str());
     assert!(
         all_of(&events, "task.ended").is_empty(),
         "the turn completed while the task runs"
     );
     let task_id = started.data["task_id"].as_str().expect("task_id").to_owned();
-    assert!(!processes_with("seq 1 987001").is_empty(), "the task runs");
+    assert!(!processes_with(&printer).is_empty(), "the task runs");
 
     // The list.
     let list = tasks_list(&sys, thread).await;
@@ -551,7 +572,7 @@ async fn a_task_without_notify_does_not_hold_and_the_client_lists_reads_and_stop
     assert_eq!(info["state"], "running", "{info}");
     assert_eq!(info["notify"], false);
     assert_eq!(info["title"], "Line printer");
-    assert_eq!(info["command"], command);
+    assert_eq!(info["command"], command.as_str());
     assert!(info["started_at"].is_string(), "{info}");
 
     // Its output, by pages: bytes count, and each page starts where the
@@ -586,7 +607,10 @@ async fn a_task_without_notify_does_not_hold_and_the_client_lists_reads_and_stop
     );
     assert_eq!(next - offset, 14, "{tail}");
     assert_eq!(tail["text"].as_str().map(str::len), Some(14), "{tail}");
-    assert!(next <= tail["total_bytes"].as_u64().expect("total_bytes"), "{tail}");
+    assert!(
+        next <= tail["total_bytes"].as_u64().expect("total_bytes"),
+        "{tail}"
+    );
     assert!(offset >= 50, "the end of a growing log: {tail}");
 
     // A subscriber's caught_up holds it.
@@ -607,7 +631,7 @@ async fn a_task_without_notify_does_not_hold_and_the_client_lists_reads_and_stop
     assert_eq!(ended.data["status"], "stopped", "{}", ended.data);
     assert_eq!(ended.data["stopped_by"], "user");
     assert_eq!(ended.turn_id, None, "no turn was open");
-    wait_gone("seq 1 987001", "the stopped task").await;
+    wait_gone(&printer, "the stopped task").await;
     let list = tasks_list(&sys, thread).await;
     assert_eq!(
         task_in(&list, &task_id).map(|t| t["state"].clone()),
@@ -645,10 +669,7 @@ async fn a_task_without_notify_does_not_hold_and_the_client_lists_reads_and_stop
         TURN_LIMIT,
     )
     .await;
-    assert_eq!(
-        agent_texts(&turn),
-        ["recall \"was stopped by the user\": yes"]
-    );
+    assert_eq!(agent_texts(&turn), ["recall \"was stopped by the user\": yes"]);
     sys.stop().await;
 }
 
@@ -677,10 +698,8 @@ async fn a_notice_comes_with_the_next_tool_result_once() {
     let ended = only(&events, "task.ended");
     assert_eq!(ended.data["status"], "exited", "{}", ended.data);
     assert_eq!(ended.data["exit_code"], 0);
-    assert_eq!(
-        agent_texts(&events),
-        ["recall \"QUICK-42\": yes", "All done."]
-    );
+    assert_eq!(ended.turn_id, done.turn_id, "it ended in the turn");
+    assert_eq!(agent_texts(&events), ["recall \"QUICK-42\": yes", "All done."]);
 
     let calls = sys.anthropic.message_calls();
     assert_eq!(calls.len(), 4, "one call per step, none after the settle");
@@ -731,7 +750,9 @@ async fn a_task_that_ends_between_turns_is_told_at_the_next_run() {
     let done = only(&sys.stored_events(thread).await, "turn.completed").clone();
     assert_eq!(done.data["status"], "completed", "{}", done.data);
     let ended = sys
-        .wait_stored_event(thread, STATE_LIMIT, "task.ended", |e| e.event_type == "task.ended")
+        .wait_stored_event(thread, STATE_LIMIT, "task.ended", |e| {
+            e.event_type == "task.ended"
+        })
         .await;
     assert!(ended.seq > done.seq, "it ended after the turn");
     assert_eq!(ended.turn_id, None, "with no turn open");
@@ -762,11 +783,11 @@ async fn a_task_that_ends_between_turns_is_told_at_the_next_run() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_abort_ends_a_held_turn_and_the_task_holds_no_later_turn() {
     let sys = system_or_skip!("an_abort_ends_a_held_turn_and_the_task_holds_no_later_turn");
-    const LONG: &str = "sleep 300.5";
+    let long = format!("sleep 300.{}", nonce());
     let prompt = job(
         "Start the long task.",
         &[
-            &tool("task_start", json!({"command": LONG, "title": "Long"})),
+            &tool("task_start", json!({"command": long, "title": "Long"})),
             "say: Waiting for the long task.",
         ],
     );
@@ -791,6 +812,7 @@ async fn an_abort_ends_a_held_turn_and_the_task_holds_no_later_turn() {
     assert_eq!(abort.code(), 0, "nanode abort: {}", abort.stderr);
     let out = run.finish(STEP_LIMIT).await;
     let took = asked.elapsed();
+    eprintln!("abort to the end of the run: {took:?}");
     assert_eq!(out.code(), 3, "run exits 3 for an aborted turn: {}", out.stderr);
     assert!(took < Duration::from_secs(15), "the abort took {took:?}");
     let events = sys.stored_events(thread).await;
@@ -803,14 +825,17 @@ async fn an_abort_ends_a_held_turn_and_the_task_holds_no_later_turn() {
         .as_str()
         .expect("task_id")
         .to_owned();
-    assert!(all_of(&events, "task.ended").is_empty(), "the abort stopped no task");
+    assert!(
+        all_of(&events, "task.ended").is_empty(),
+        "the abort stopped no task"
+    );
     let list = tasks_list(&sys, thread).await;
     assert_eq!(
         task_in(&list, &task_id).map(|t| t["state"].clone()),
         Some(json!("running")),
         "{list:?}"
     );
-    assert!(!processes_with(LONG).is_empty(), "the task's process runs");
+    assert!(!processes_with(&long).is_empty(), "the task's process runs");
 
     // The next turn ends at its own end, the task still running.
     let turn = send_turn(&sys, thread, &job("Hello.", &["say: Hello."]), STATE_LIMIT).await;
@@ -824,7 +849,7 @@ async fn an_abort_ends_a_held_turn_and_the_task_holds_no_later_turn() {
 
     let stopped = nanode_ok(&sys, &["task", "stop", &thread.to_string(), &task_id]).await;
     assert_eq!(stopped["task"]["state"], "stopped", "{stopped}");
-    wait_gone(LONG, "the stopped task").await;
+    wait_gone(&long, "the stopped task").await;
     sys.stop().await;
 }
 
@@ -834,7 +859,7 @@ async fn an_abort_ends_a_held_turn_and_the_task_holds_no_later_turn() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_secret_in_a_tasks_command_is_not_shown_to_clients() {
     const NAME: &str = "DEMO_TASK_TOKEN";
-    const SLEEP: &str = "sleep 300.6";
+    let sleep = format!("sleep 300.{}", nonce());
     let sys = system_or_skip!("a_secret_in_a_tasks_command_is_not_shown_to_clients");
     let value = format!("nanode-dummy-secret-{}", Uuid::new_v4().simple());
     let redacted = format!("[redacted:{NAME}]");
@@ -848,7 +873,7 @@ async fn a_secret_in_a_tasks_command_is_not_shown_to_clients() {
         .await;
     assert_eq!(set.code(), 0, "nanode secrets set: {}", set.stderr);
 
-    let command = format!("echo \"literal={value}\"; echo \"env=${NAME}\"; {SLEEP}");
+    let command = format!("echo \"literal={value}\"; echo \"env=${NAME}\"; {sleep}");
     let prompt = job(
         "Start the token check.",
         &[
@@ -887,20 +912,42 @@ async fn a_secret_in_a_tasks_command_is_not_shown_to_clients() {
     let outputs = [
         (
             "nanode task output --json",
-            vec!["task", "output", thread_arg.as_str(), task_id.as_str(), "--offset", "0", "--json"],
+            vec![
+                "task",
+                "output",
+                thread_arg.as_str(),
+                task_id.as_str(),
+                "--offset",
+                "0",
+                "--json",
+            ],
         ),
         (
             "nanode task output",
-            vec!["task", "output", thread_arg.as_str(), task_id.as_str(), "--offset", "0"],
+            vec![
+                "task",
+                "output",
+                thread_arg.as_str(),
+                task_id.as_str(),
+                "--offset",
+                "0",
+            ],
         ),
-        ("nanode tasks --json", vec!["tasks", thread_arg.as_str(), "--json"]),
+        (
+            "nanode tasks --json",
+            vec!["tasks", thread_arg.as_str(), "--json"],
+        ),
     ];
     for (what, args) in &outputs {
         let out = sys.run_nanode(&sys.device, args, STEP_LIMIT).await;
         assert_eq!(out.code(), 0, "{what}: {}", out.stderr);
         shown(what, &out.stdout());
         shown(what, &out.stderr);
-        assert!(out.stdout().contains(&redacted), "{what} shows it redacted: {}", out.stdout());
+        assert!(
+            out.stdout().contains(&redacted),
+            "{what} shows it redacted: {}",
+            out.stdout()
+        );
     }
     let read = task_output(&sys, thread, &task_id, Some(0), None).await;
     let text = read["text"].as_str().unwrap_or("");
@@ -919,7 +966,7 @@ async fn a_secret_in_a_tasks_command_is_not_shown_to_clients() {
         .await;
     assert_eq!(stop.code(), 0, "nanode task stop: {}", stop.stderr);
     shown("nanode task stop --json", &stop.stdout());
-    wait_gone(SLEEP, "the stopped task").await;
+    wait_gone(&sleep, "the stopped task").await;
     sys.stop().await;
 }
 
@@ -934,13 +981,13 @@ async fn a_secret_in_a_tasks_command_is_not_shown_to_clients() {
 /// the task is absent from the task list.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_does_not_keep_the_machine_awake_and_is_gone_after_sleep() {
-    const TICKER: &str = "seq 1 876543";
+    let ticker = format!("seq 1 8{}", nonce());
     let sys = system_or_skip!(
         "a_task_does_not_keep_the_machine_awake_and_is_gone_after_sleep",
         nanode_e2e::Options::sleepy()
     );
     sys.set_sleep_intervals(AWAKE.0, AWAKE.1).await;
-    let command = format!("for i in $({TICKER}); do echo tick-$i; sleep 0.2; done");
+    let command = format!("for i in $({ticker}); do echo tick-$i; sleep 0.2; done");
     let prompt = job(
         "Start the ticker.",
         &[
@@ -962,7 +1009,7 @@ async fn a_task_does_not_keep_the_machine_awake_and_is_gone_after_sleep() {
     sys.set_sleep_intervals(1, 1).await;
     sys.wait_state(thread, "cold", STATE_LIMIT).await;
     assert!(sys.machines_of(thread).await.is_empty(), "the machine is gone");
-    wait_gone(TICKER, "the task of a machine that is gone").await;
+    wait_gone(&ticker, "the task of a machine that is gone").await;
     sys.set_sleep_intervals(AWAKE.0, AWAKE.1).await;
 
     // Woken on a new machine: the task is not there.
@@ -999,7 +1046,7 @@ async fn a_task_does_not_keep_the_machine_awake_and_is_gone_after_sleep() {
         task_in(&tasks, &task_id).is_none_or(|t| t["state"] != "running"),
         "caught_up does not show it running: {snapshot}"
     );
-    assert!(processes_with(TICKER).is_empty(), "nothing runs it");
+    assert!(processes_with(&ticker).is_empty(), "nothing runs it");
     // The agent is not told it is still running.
     let first = last_message(main_calls(&sys).last().expect("a call"));
     assert!(
@@ -1055,7 +1102,10 @@ async fn a_fresh_subagent_runs_and_returns_its_final_message() {
     assert_eq!(children[0].turn_id, turn);
     assert_eq!(bash["tool"], "bash", "{bash}");
     assert_eq!(bash["status"], "ok", "{bash}");
-    assert!(bash.get("terminal_id").is_none_or(Value::is_null), "no terminal: {bash}");
+    assert!(
+        bash.get("terminal_id").is_none_or(Value::is_null),
+        "no terminal: {bash}"
+    );
     assert!(output_of(bash).contains("child-marker-2"), "{bash}");
     assert!(
         events.iter().any(|e| e.event_type == "item.started"
@@ -1167,6 +1217,7 @@ async fn two_subagents_in_one_message_run_in_parallel() {
     let (b_start, b_end) = span_of(&b, "sleep 3.02");
     let overlap = (a_end.min(b_end) - a_start.max(b_start)).num_milliseconds();
     let span = (a_end.max(b_end) - a_start.min(b_start)).num_milliseconds();
+    eprintln!("two 3 s child commands: overlap {overlap} ms, span {span} ms");
     assert!(
         overlap >= 1000,
         "the two 3 s commands ran side by side: overlap {overlap} ms (A {a_start}..{a_end}, B {b_start}..{b_end})"
@@ -1300,11 +1351,11 @@ async fn a_subagent_that_fails_says_so() {
 /// child's items and leaves no process of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_abort_while_a_subagent_runs_ends_it() {
-    const SLEEP: &str = "sleep 60.4321";
     let sys = system_or_skip!("an_abort_while_a_subagent_runs_ends_it");
+    let sleep = format!("sleep 60.{}", nonce());
     let child = job(
         "Take your time.",
-        &[&format!("bash: {SLEEP}"), "say: Never said."],
+        &[&format!("bash: {sleep}"), "say: Never said."],
     );
     let prompt = job(
         "Delegate a slow job.",
@@ -1318,7 +1369,7 @@ async fn an_abort_while_a_subagent_runs_ends_it() {
         e.event_type == "item.started" && e.data["item"]["agent_id"].is_string()
     })
     .await;
-    wait_running(SLEEP, "the child's command").await;
+    wait_running(&sleep, "the child's command").await;
     let pi_agents = pi_agents_dir(&sys, thread).await;
 
     let asked = Instant::now();
@@ -1328,6 +1379,7 @@ async fn an_abort_while_a_subagent_runs_ends_it() {
     assert_eq!(abort.code(), 0, "nanode abort: {}", abort.stderr);
     let out = run.finish(STEP_LIMIT).await;
     let took = asked.elapsed();
+    eprintln!("abort to the end of the run: {took:?}");
     assert_eq!(out.code(), 3, "run exits 3 for an aborted turn: {}", out.stderr);
     assert!(took < Duration::from_secs(15), "the abort took {took:?}");
 
@@ -1349,7 +1401,7 @@ async fn an_abort_while_a_subagent_runs_ends_it() {
     assert_eq!(child.len(), 1, "{child:#?}");
     assert_eq!(child[0]["status"], "error", "{}", child[0]);
     assert!(agent_texts(&events).is_empty(), "{:?}", agent_texts(&events));
-    wait_gone(SLEEP, "the child's command").await;
+    wait_gone(&sleep, "the child's command").await;
     wait_no_children(&pi_agents).await;
     sys.stop().await;
 }
@@ -1394,7 +1446,12 @@ async fn the_agent_starts_a_thread() {
 
     // The parent's log.
     let spawned = only(&events, "thread.spawned");
-    assert_eq!(spawned.data["thread_id"], child.to_string().as_str(), "{}", spawned.data);
+    assert_eq!(
+        spawned.data["thread_id"],
+        child.to_string().as_str(),
+        "{}",
+        spawned.data
+    );
     assert_eq!(spawned.data["title"], "Side job");
     assert_eq!(spawned.data["item_id"], item["id"]);
     assert_eq!(spawned.turn_id, done.turn_id, "the open turn's");
@@ -1402,7 +1459,11 @@ async fn the_agent_starts_a_thread() {
     // The new thread, as clients list it.
     let parent_row = listed_thread(&sys, parent).await;
     let child_row = listed_thread(&sys, child).await;
-    assert_eq!(child_row["parent_thread_id"], parent.to_string().as_str(), "{child_row}");
+    assert_eq!(
+        child_row["parent_thread_id"],
+        parent.to_string().as_str(),
+        "{child_row}"
+    );
     assert_eq!(child_row["repo"], parent_row["repo"], "{child_row}");
     assert_eq!(child_row["model"], parent_row["model"], "{child_row}");
     assert_eq!(child_row["title"], "Side job");
@@ -1420,7 +1481,10 @@ async fn the_agent_starts_a_thread() {
     assert_eq!(log[0].data["parent_thread_id"], parent.to_string().as_str());
     let trigger = only(&log, "trigger.received");
     assert_eq!(trigger.data["source"], "thread", "{}", trigger.data);
-    assert_eq!(trigger.data["ref"]["parent_thread_id"], parent.to_string().as_str());
+    assert_eq!(
+        trigger.data["ref"]["parent_thread_id"],
+        parent.to_string().as_str()
+    );
     let parent_title = parent_row["title"].as_str().expect("title");
     assert_eq!(
         trigger.data["summary"],
@@ -1433,7 +1497,10 @@ async fn the_agent_starts_a_thread() {
         )),
         "{text}"
     );
-    assert!(text.contains("Do the side job.") && text.contains("say: SIDE-DONE"), "{text}");
+    assert!(
+        text.contains("Do the side job.") && text.contains("say: SIDE-DONE"),
+        "{text}"
+    );
     assert!(
         log.iter()
             .take_while(|e| e.event_type != "turn.started")
@@ -1449,9 +1516,9 @@ async fn the_agent_starts_a_thread() {
     loop {
         let pushed = sys.apns.delivered().iter().any(|p| {
             p.device_token == token
-                && p.payload.as_ref().is_some_and(|v| {
-                    v["kind"] == "turn_done" && v["thread_id"] == child.to_string().as_str()
-                })
+                && p.payload
+                    .as_ref()
+                    .is_some_and(|v| v["kind"] == "turn_done" && v["thread_id"] == child.to_string().as_str())
         });
         if pushed {
             break;
@@ -1472,7 +1539,9 @@ async fn the_agent_starts_a_thread() {
         .filter(|e| e.seq > done.seq)
         .collect();
     assert!(
-        later.iter().all(|e| !e.data.to_string().contains(&child.to_string())),
+        later
+            .iter()
+            .all(|e| !e.data.to_string().contains(&child.to_string())),
         "the parent's log after its turn: {later:#?}"
     );
     // A thread an agent started cannot be named as a parent either.
@@ -1499,7 +1568,10 @@ async fn spawned_threads_are_limited() {
     let grandchild = job(
         "Try to start another.",
         &[
-            &tool("start_thread", json!({"title": "Grandchild", "prompt": "Never runs."})),
+            &tool(
+                "start_thread",
+                json!({"title": "Grandchild", "prompt": "Never runs."}),
+            ),
             "echo-result",
         ],
     );
@@ -1510,7 +1582,10 @@ async fn spawned_threads_are_limited() {
             } else {
                 format!("Side job {n}.")
             };
-            tool("start_thread", json!({"title": format!("Side {n}"), "prompt": prompt}))
+            tool(
+                "start_thread",
+                json!({"title": format!("Side {n}"), "prompt": prompt}),
+            )
         })
         .collect();
     let mut steps: Vec<&str> = starts.iter().map(String::as_str).collect();
@@ -1532,7 +1607,12 @@ async fn spawned_threads_are_limited() {
     assert_eq!(spawned.len(), 4, "{spawned:#?}");
     let children: Vec<Uuid> = spawned
         .iter()
-        .map(|e| e.data["thread_id"].as_str().and_then(|t| Uuid::parse_str(t).ok()).expect("thread_id"))
+        .map(|e| {
+            e.data["thread_id"]
+                .as_str()
+                .and_then(|t| Uuid::parse_str(t).ok())
+                .expect("thread_id")
+        })
         .collect();
 
     // The first one tried to start a thread and was refused.
@@ -1557,7 +1637,10 @@ async fn spawned_threads_are_limited() {
         &job(
             "One more, please.",
             &[
-                &tool("start_thread", json!({"title": "Side 6", "prompt": "Side job 6."})),
+                &tool(
+                    "start_thread",
+                    json!({"title": "Side 6", "prompt": "Side job 6."}),
+                ),
                 "say: Started one more.",
             ],
         ),
