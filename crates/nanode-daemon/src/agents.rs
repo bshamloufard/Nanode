@@ -38,7 +38,7 @@
 //!
 //! | `method` | `params` | `result` |
 //! |---|---|---|
-//! | `agent.run` | `item_id`, `title`, `prompt`, `context?` (`fresh`, `fork`), `session_file?` (a fork's copy) | `text`, `failed`, `usage` |
+//! | `agent.run` | `item_id`, `prompt`, `context?` (`fresh`, `fork`), `session_file?` (a fork's copy), `title` (not used here: the item shows it) | `text`, `failed`, `usage` |
 
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -158,8 +158,6 @@ pub struct RunParams {
     #[serde(default)]
     pub item_id: String,
     #[serde(default)]
-    pub title: String,
-    #[serde(default)]
     pub prompt: String,
     /// `fresh` (the default) or `fork`.
     #[serde(default)]
@@ -244,6 +242,7 @@ impl Agents {
     /// Ends what an earlier daemon's children left, and empties (makes)
     /// the children's directory. Blocks briefly; called once, at start.
     pub fn new(runner: Runner, home: &Path, limits: Limits) -> Self {
+        // `Settings::pi_agents_dir`.
         let run = crate::files::run_dir(home);
         let key = procs::machine_key(&run);
         if procs::end_now(&Target {
@@ -287,6 +286,7 @@ impl Agents {
     }
 
     /// The children's directory, where a fork's copy must be.
+    #[cfg(test)]
     pub fn dir(&self) -> &Path {
         &self.inner.dir
     }
@@ -359,9 +359,9 @@ impl Agents {
         {
             let mut st = lock(&self.inner.state);
             st.stopped = true;
-            if let Some(old) = st.turn.take() {
-                old.cancel.send_replace(true);
-            }
+            // Dropped, not raised: the children are told why below, and a
+            // wait for a place ends when the places close.
+            st.turn = None;
         }
         self.inner.slots.close();
         self.end_all("the machine is stopping");
@@ -888,9 +888,11 @@ pub fn check_fork_file(dir: &Path, given: &str) -> Result<PathBuf, ErrorInfo> {
     if !path.is_absolute() {
         return Err(refuse("is not an absolute path"));
     }
-    if path
-        .components()
-        .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
+    // `components` hides a `.`; the text does not.
+    if given.split('/').any(|part| part == "." || part == "..")
+        || path
+            .components()
+            .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
     {
         return Err(refuse("is not a plain path"));
     }

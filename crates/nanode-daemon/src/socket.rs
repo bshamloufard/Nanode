@@ -15,6 +15,13 @@
 //! background tasks (`tasks.rs`), and so is `notes.settle`, which may wait
 //! long before it answers; closing the connection gives up that wait.
 //!
+//! `agent.run` is answered by the subagents (`agents.rs`), once the child
+//! has ended; closing the connection before that aborts it.
+//!
+//! `agent.run`, `thread.start` and `task.start` are the main agent's alone:
+//! their `item_id` must name a running tool call of the main Pi of the
+//! right tool, not named before (`calls.rs`); anything else is refused.
+//!
 //! Methods (answered by the daemon's core):
 //!
 //! | `method` | `params` | `result` |
@@ -25,6 +32,7 @@
 //! | `bash.check` | `command` | `block` and, when it blocks, `reason` |
 //! | `record_setup_step` | `command` | `recorded`, and `new`: false when it was recorded before |
 //! | `notes.take` | `at` (`tool` or `start`), `record?` (default true) | `text`: a recording's note and the background tasks' notices, empty for none |
+//! | `thread.start` | `title`, `prompt`, `base_branch?`, `item_id` | `thread_id`, `text` |
 //! | `browser.*`, `screen.*`, `record.*` | see `tools.rs` | `text`, and `image` for a screenshot |
 
 use std::os::unix::fs::PermissionsExt;
@@ -37,6 +45,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::agents::{self, Agents};
+use crate::calls::{Calls, SEEN_WAIT};
 use crate::tasks::{self, Tasks};
 use crate::term::{self, Terminals};
 use crate::users::Runner;
@@ -74,6 +84,8 @@ pub fn serve(
     to_core: mpsc::UnboundedSender<Incoming>,
     terms: Terminals,
     tasks: Tasks,
+    agents: Agents,
+    calls: Calls,
 ) -> anyhow::Result<()> {
     let path = path(home);
     match std::fs::remove_file(&path) {
@@ -91,8 +103,10 @@ pub fn serve(
                     let to_core = to_core.clone();
                     let terms = terms.clone();
                     let tasks = tasks.clone();
+                    let agents = agents.clone();
+                    let calls = calls.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = serve_one(stream, to_core, terms, tasks).await {
+                        if let Err(e) = serve_one(stream, to_core, terms, tasks, agents, calls).await {
                             tracing::debug!(error = %e, "a local socket connection failed");
                         }
                     });
@@ -112,6 +126,8 @@ async fn serve_one(
     to_core: mpsc::UnboundedSender<Incoming>,
     terms: Terminals,
     tasks: Tasks,
+    agents: Agents,
+    calls: Calls,
 ) -> std::io::Result<()> {
     let (read, mut write) = stream.into_split();
     let mut line = String::new();
@@ -124,19 +140,30 @@ async fn serve_one(
         Ok(request) if request.method == tasks::SETTLE => {
             return tasks::serve_settle(&tasks, request.params, read, write).await;
         }
-        // Started from this worker thread: a task's process dies with the
-        // thread that started it (`setpriv --pdeathsig`), and runtime
-        // workers live as long as the daemon.
-        Ok(request) if tasks::serves(&request.method) => tasks.call(&request.method, &request.params).await,
-        Ok(request) => {
-            let (tx, rx) = oneshot::channel();
-            if to_core.send(Incoming { request, reply: tx }).is_err() {
-                Err(ErrorInfo::new("internal", "the daemon is stopping"))
-            } else {
-                rx.await
-                    .unwrap_or_else(|_| Err(ErrorInfo::new("internal", "the daemon dropped the request")))
+        // Started from this worker thread: a child dies with the thread
+        // that started it (`setpriv --pdeathsig`), and runtime workers live
+        // as long as the daemon.
+        Ok(request) if request.method == agents::RUN => {
+            return agents::serve_run(&agents, &calls, request.params, read, write).await;
+        }
+        Ok(request) if tasks::serves(&request.method) => {
+            match main_agents_only(&calls, &request).await {
+                Ok(()) => tasks.call(&request.method, &request.params).await,
+                Err(e) => Err(e),
             }
         }
+        Ok(request) => match main_agents_only(&calls, &request).await {
+            Ok(()) => {
+                let (tx, rx) = oneshot::channel();
+                if to_core.send(Incoming { request, reply: tx }).is_err() {
+                    Err(ErrorInfo::new("internal", "the daemon is stopping"))
+                } else {
+                    rx.await
+                        .unwrap_or_else(|_| Err(ErrorInfo::new("internal", "the daemon dropped the request")))
+                }
+            }
+            Err(e) => Err(e),
+        },
         Err(e) => Err(ErrorInfo::new("invalid_request", format!("not a request: {e}"))),
     };
     let body = match reply {
@@ -145,6 +172,31 @@ async fn serve_one(
     };
     write.write_all(format!("{body}\n").as_bytes()).await?;
     write.shutdown().await
+}
+
+/// The tool call a method that only the main agent may ask must name.
+fn owning_tool(method: &str) -> Option<&'static str> {
+    match method {
+        "task.start" => Some("task_start"),
+        "thread.start" => Some("start_thread"),
+        _ => None,
+    }
+}
+
+/// Refuses `task.start` and `thread.start` unless their `item_id` names a
+/// running tool call of the main agent's, of the method's tool, that no
+/// such request named before (`calls.rs`): a subagent, or any process of
+/// the agent user, cannot ask them.
+async fn main_agents_only(calls: &Calls, request: &LocalRequest) -> Result<(), ErrorInfo> {
+    let Some(tool) = owning_tool(&request.method) else {
+        return Ok(());
+    };
+    let id = request
+        .params
+        .get("item_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    calls.claim(id, tool, SEEN_WAIT).await
 }
 
 /// Asks the daemon over its socket.

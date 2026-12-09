@@ -453,20 +453,28 @@ async fn a_message_during_the_wait_runs_in_the_same_turn() {
 async fn the_control_plane_lists_reads_and_stops_tasks() {
     let pi = pi_or_skip!("the_control_plane_lists_reads_and_stops_tasks");
     let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
-    // As the extension starts one.
-    let answer = local_call(
-        &s.sb.socket(),
-        "task.start",
-        json!({"command": "seq 1 100; echo nanode-dummy-secret-shown; sleep 300", "title": "Counter", "notify": false}),
-    )
-    .await;
-    assert_eq!(answer["ok"], true, "{answer}");
-    let task_id = answer["result"]["task_id"].as_str().expect("id").to_owned();
-    let log_path = answer["result"]["log_path"].as_str().expect("log").to_owned();
-    assert!(log_path.ends_with(&format!("tasks/{task_id}.log")), "{log_path}");
+    // The agent starts one; only the main agent's running `task_start`
+    // call may.
+    s.cp.push_replies([
+        tool(
+            "task_start",
+            json!({"command": "seq 1 100; echo nanode-dummy-secret-shown; sleep 300", "title": "Counter", "notify": false}),
+        ),
+        say("Started the counter."),
+    ]);
+    s.cp.input(1, MessageMode::Queue, "start the counter");
+    let turn =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
     let started = s.cp.wait_event("task.started", |_| true).await;
-    assert_eq!(started.turn_id, None);
+    assert_eq!(started.turn_id, Some(turn));
     assert_eq!(started.data["title"], "Counter");
+    let task_id = started.data["task_id"].as_str().expect("id").to_owned();
+    completed(&s.cp, turn).await;
+    let answer = last_text(&s.cp.model_requests()[1].body);
+    assert!(answer.contains(&format!("tasks/{task_id}.log")), "{answer}");
     let status =
         s.cp.wait_status(|st| st.tasks.iter().any(|t| t.task_id == task_id))
             .await;
@@ -554,17 +562,24 @@ async fn the_control_plane_lists_reads_and_stops_tasks() {
 async fn a_task_the_agent_stops_gives_no_notice() {
     let pi = pi_or_skip!("a_task_the_agent_stops_gives_no_notice");
     let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
-    let answer = local_call(
-        &s.sb.socket(),
-        "task.start",
-        json!({"command": "echo stop-me; sleep 300"}),
-    )
-    .await;
-    let task_id = answer["result"]["task_id"].as_str().expect("id").to_owned();
-    s.cp.push_replies([tool("task_stop", json!({"task_id": task_id})), say("Stopped it.")]);
-    s.cp.input(1, MessageMode::Queue, "stop it");
-    let turn =
+    // A first run starts it, without keeping the run open.
+    s.cp.push_replies([
+        tool("task_start", json!({"command": "echo stop-me; sleep 300", "notify": false})),
+        say("Started it."),
+    ]);
+    s.cp.input(1, MessageMode::Queue, "start it");
+    let turn0 =
         s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    let started = s.cp.wait_event("task.started", |_| true).await;
+    let task_id = started.data["task_id"].as_str().expect("id").to_owned();
+    completed(&s.cp, turn0).await;
+    s.cp.push_replies([tool("task_stop", json!({"task_id": task_id})), say("Stopped it.")]);
+    s.cp.input(2, MessageMode::Queue, "stop it");
+    let turn =
+        s.cp.wait_event("turn.started", |e| e.turn_id != Some(turn0))
             .await
             .turn_id
             .expect("turn");
@@ -573,8 +588,8 @@ async fn a_task_the_agent_stops_gives_no_notice() {
     let ended = s.cp.wait("its end", |cp| task_ended(cp, &task_id)).await;
     assert_eq!(ended.data["stopped_by"], "agent");
     let requests = s.cp.model_requests();
-    assert_eq!(requests.len(), 2, "no wait, no notice");
-    let answer = last_text(&requests[1].body);
+    assert_eq!(requests.len(), 4, "no wait, no notice");
+    let answer = last_text(&requests[3].body);
     assert!(
         answer.contains("was stopped by you") && answer.contains("stop-me"),
         "{answer}"
@@ -583,26 +598,26 @@ async fn a_task_the_agent_stops_gives_no_notice() {
     // told by the tool's answer alone.
     let texts = request_texts(&s.cp);
     assert!(
-        texts[0].contains(NOTICE) && texts[0].contains(&format!("- {task_id} ")),
+        texts[2].contains(NOTICE) && texts[2].contains(&format!("- {task_id} ")),
         "{texts:#?}"
     );
     let end = format!("Background task {task_id} (");
     assert!(!texts.iter().any(|t| t.contains(&end)), "{texts:#?}");
     // Nor at the start of the next run.
-    s.cp.input(2, MessageMode::Queue, "anything else?");
+    s.cp.input(3, MessageMode::Queue, "anything else?");
     let turn2 =
-        s.cp.wait_event("turn.started", |e| e.turn_id != Some(turn))
+        s.cp.wait_event("turn.started", |e| e.turn_id != Some(turn) && e.turn_id != Some(turn0))
             .await
             .turn_id
             .expect("turn");
     completed(&s.cp, turn2).await;
     let requests = s.cp.model_requests();
-    assert_eq!(requests.len(), 3);
-    let last = last_text(&requests[2].body);
+    assert_eq!(requests.len(), 5);
+    let last = last_text(&requests[4].body);
     assert_eq!(last, "anything else?", "nothing to tell, nothing running");
 }
 
-// ---- As the agent user, without Pi ------------------------------------------
+// ---- As the agent user --------------------------------------------------------
 
 /// The agent user's settings: `nobody` when the tests run as root, nothing
 /// otherwise. `None` when the tests run as root and there is no `nobody`.
@@ -642,26 +657,32 @@ fn uid_of(pid: i32) -> Option<u32> {
 async fn tasks_run_as_the_agent_outlive_idle_threads_and_a_new_daemon_reports_them_lost() {
     use std::os::unix::fs::PermissionsExt;
     let test = "tasks_run_as_the_agent_outlive_idle_threads_and_a_new_daemon_reports_them_lost";
+    let pi = pi_or_skip!(test);
     let Some(env) = agent_user() else {
         eprintln!("SKIPPED {test}: the tests run as root and there is no user nobody");
         return;
     };
-    let mut sb = common::Sandbox::new(std::path::PathBuf::from("/nonexistent/pi"));
+    let mut sb = common::Sandbox::new(pi);
     let cp = Cp::start(&sb.git_root).await;
     sb.write_boot(&cp, "tok-boot-1");
     std::fs::create_dir_all(&sb.workspace).expect("workspace");
     std::fs::set_permissions(&sb.workspace, std::fs::Permissions::from_mode(0o777)).expect("mode");
     let mut daemon = sb.spawn(&env);
-    cp.wait_status(|s| s.harness == nanode_proto::daemon::HarnessStatus::Unavailable)
+    cp.wait_status(|s| s.harness == nanode_proto::daemon::HarnessStatus::Running)
         .await;
-    let answer = local_call(
-        &sb.socket(),
-        "task.start",
-        json!({"command": "sleep 4170021 & echo up; wait", "notify": true}),
-    )
-    .await;
-    assert_eq!(answer["ok"], true, "{answer}");
-    let task_id = answer["result"]["task_id"].as_str().expect("id").to_owned();
+    // Only the main agent's running `task_start` call may start one.
+    cp.push_replies([
+        tool(
+            "task_start",
+            json!({"command": "sleep 4170021 & echo up; wait", "notify": false}),
+        ),
+        say("Started it."),
+    ]);
+    cp.input(1, MessageMode::Queue, "start it");
+    let started = cp.wait_event("task.started", |_| true).await;
+    let task_id = started.data["task_id"].as_str().expect("id").to_owned();
+    let turn = started.turn_id.expect("in the turn");
+    completed(&cp, turn).await;
     let sleep = cp
         .wait("the task's sleep", |_| running("sleep 4170021").first().copied())
         .await;
@@ -720,8 +741,11 @@ async fn tasks_run_as_the_agent_outlive_idle_threads_and_a_new_daemon_reports_th
     );
 
     // A shutdown ends what runs.
-    let answer = local_call(&sb.socket(), "task.start", json!({"command": "sleep 4170022"})).await;
-    assert_eq!(answer["ok"], true, "{answer}");
+    cp.push_replies([
+        tool("task_start", json!({"command": "sleep 4170022", "notify": false})),
+        say("Started it."),
+    ]);
+    cp.input(2, MessageMode::Queue, "start another");
     cp.wait("the second sleep", |_| running("sleep 4170022").first().copied())
         .await;
     cp.request(ControlCall::Shutdown(nanode_proto::daemon::Shutdown {

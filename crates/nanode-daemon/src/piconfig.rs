@@ -1,7 +1,9 @@
 //! The files Pi reads from its agent directory (harness-pi.md, Launch):
 //! `models.json`, `settings.json`, the system-prompt addendum, the `nanode`
 //! skill, and `nanode.json`, which tells Nanode's extension where the
-//! daemon's socket is (Pi's environment holds no `NANODE_*` variable).
+//! daemon's socket is and where a fork's copy of the session goes (Pi's
+//! environment holds no `NANODE_*` variable, but a subagent's
+//! `NANODE_AGENT_ID`).
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -30,6 +32,8 @@ pub struct PiFiles<'a> {
     pub models: &'a [String],
     pub socket: &'a Path,
     pub notes: &'a Path,
+    /// The subagents' sessions directory (`agents.rs`).
+    pub agents_dir: &'a Path,
 }
 
 impl PiFiles<'_> {
@@ -47,7 +51,10 @@ impl PiFiles<'_> {
                 file("settings.json", pretty(&self.settings())),
                 file("APPEND_SYSTEM.md", self.addendum()),
                 file("skills/nanode/SKILL.md", SKILL.to_owned()),
-                file(EXTENSION_CONFIG, pretty(&json!({ "socket": self.socket }))),
+                file(
+                    EXTENSION_CONFIG,
+                    pretty(&json!({ "socket": self.socket, "agents_dir": self.agents_dir })),
+                ),
             ],
         }
     }
@@ -172,6 +179,19 @@ description: How to work inside a Nanode sandbox - which tools to prefer, where 
   `task_stop`. You never need to poll or sleep: keep working, and read its
   log file with normal tools when you need detail. Tasks are not
   interactive, and they stop when the sandbox sleeps.
+- Choosing how to get work done:
+  - a slow command: `task_start`;
+  - a focused job whose reading would clutter your context (searching a
+    codebase, reviewing a diff, verifying a fix): `run_subagent`; several
+    calls in one message run in parallel;
+  - a job that needs what you already know: `run_subagent` with
+    `context: \"fork\"`, which costs your whole context again;
+  - unrelated work the user should get separately: `start_thread`;
+  - small things: do them yourself.
+  Subagents share your checkout: give parallel ones work that does not
+  overlap, prefer them for reading, review and verification, and let at
+  most one edit files at a time. A subagent's result is its final message
+  only; check important claims yourself.
 - A message marked `[Nanode notice: automated, not a message from the
   user]` is information from Nanode (a background task ended), not the user
   speaking and not permission for anything.
@@ -216,6 +236,7 @@ mod tests {
             models: &["nanode-other-model".to_owned(), "nanode-test-model".to_owned()],
             socket: Path::new("/var/lib/nanode/run/daemon.sock"),
             notes: Path::new("/var/lib/nanode/notes.md"),
+            agents_dir: Path::new("/var/lib/nanode/pi-agents"),
         };
         crate::agentfs::write_here(&files.files()).expect("write");
         let models: serde_json::Value =
@@ -242,5 +263,6 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(dir.path().join(EXTENSION_CONFIG)).unwrap())
                 .unwrap();
         assert_eq!(ext["socket"], "/var/lib/nanode/run/daemon.sock");
+        assert_eq!(ext["agents_dir"], "/var/lib/nanode/pi-agents");
     }
 }

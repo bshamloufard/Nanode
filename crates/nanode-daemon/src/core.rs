@@ -110,6 +110,8 @@ enum Internal {
     Terminal(crate::term::Report),
     /// A background task started or ended (`tasks.rs`).
     Task(crate::tasks::Report),
+    /// A subagent's tool call, its end, its activity (`agents.rs`).
+    Agent(crate::agents::Report),
     /// The firewall's rules went away and could not be put back: the
     /// owner's notice.
     FirewallLost(String),
@@ -272,10 +274,18 @@ pub fn start(
     tasks.report_to(move |report| {
         let _ = reports.send(Internal::Task(report));
     });
+    // Subagents: what an earlier daemon's left goes, and their directory
+    // is emptied.
+    let agents = crate::agents::Agents::new(runner.clone(), &settings.home, agent_limits(&settings));
+    let reports = internal_tx.clone();
+    agents.report_to(move |report| {
+        let _ = reports.send(Internal::Agent(report));
+    });
     if fatal {
         // A shell would run as root, or past a firewall that is missing.
         terms.refuse(UNSAFE_TO_RUN.to_owned());
         tasks.refuse(UNSAFE_TO_RUN.to_owned());
+        agents.refuse(UNSAFE_TO_RUN.to_owned());
     }
     // The rules are read again on a timer: a root process that reloads the
     // machine's firewall removes them, and the agent must then stop.
@@ -325,6 +335,9 @@ pub fn start(
         desktop,
         terms: terms.clone(),
         tasks,
+        agents,
+        calls: crate::calls::Calls::default(),
+        child_items: BTreeMap::new(),
         aborting: false,
         hold_aborted: false,
         settings,
@@ -420,6 +433,8 @@ pub fn start(
         core.local_tx.clone(),
         core.terms.clone(),
         core.tasks.clone(),
+        core.agents.clone(),
+        core.calls.clone(),
     ) {
         tracing::error!(error = format!("{e:#}"), "cannot serve the local socket");
     }
@@ -556,6 +571,8 @@ enum Purpose {
     Tool(oneshot::Sender<Result<Value, ErrorInfo>>),
     /// `secrets.list`.
     Secrets,
+    /// `thread.start` for the agent's `start_thread` call.
+    ThreadStart(oneshot::Sender<LocalReply>),
 }
 
 /// A request the capsule writer makes of the control plane.
@@ -582,6 +599,14 @@ struct Core {
     terms: crate::term::Terminals,
     /// The background tasks (`tasks.rs`).
     tasks: crate::tasks::Tasks,
+    /// The subagents (`agents.rs`).
+    agents: crate::agents::Agents,
+    /// The main agent's running tool calls, which the requests only it may
+    /// make must name (`calls.rs`).
+    calls: crate::calls::Calls,
+    /// The open turn's subagents' tool calls, by agent id (the item id of
+    /// the `run_subagent` call).
+    child_items: BTreeMap<String, Items>,
     /// An abort of the current run was sent to Pi (or is about to be):
     /// no wait at the end of the run holds it.
     aborting: bool,
@@ -886,7 +911,13 @@ impl Core {
             self.send_request(i);
         }
         if self.visible_turn().is_some() {
-            for delta in self.items.repair() {
+            let deltas: Vec<_> = self
+                .items
+                .repair()
+                .into_iter()
+                .chain(self.child_items.values().flat_map(Items::repair))
+                .collect();
+            for delta in deltas {
                 self.send(DaemonToControl::Delta(delta));
             }
         }
@@ -1436,6 +1467,8 @@ impl Core {
         }
         self.end_hold_for_abort();
         self.cancel_approvals();
+        // Its subagents end now; their tool calls then end with an error.
+        self.agents.turn_ended();
         self.cmd_queue.push_back(Cmd::ClearQueue(reason));
         self.cmd_queue.push_back(Cmd::Abort);
     }
@@ -1778,6 +1811,12 @@ impl Core {
                 _ => {}
             },
             "tool_execution_start" => {
+                if let (Some(id), Some(tool)) = (
+                    r.get("toolCallId").and_then(Value::as_str),
+                    r.get("toolName").and_then(Value::as_str),
+                ) {
+                    self.calls.started(id, tool);
+                }
                 let outs = self.items.tool_start(r, &self.redactor);
                 self.emit_outs(outs);
             }
@@ -1786,6 +1825,9 @@ impl Core {
                 self.emit_outs(outs);
             }
             "tool_execution_end" => {
+                if let Some(id) = r.get("toolCallId").and_then(Value::as_str) {
+                    self.calls.ended(id);
+                }
                 let outs = self.items.tool_end(r, &self.redactor);
                 self.emit_outs(outs);
             }
@@ -1983,6 +2025,9 @@ impl Core {
             started_dropped: false,
         });
         self.items = Items::for_turn(id);
+        self.child_items.clear();
+        // Its subagents start as the main Pi did, on its model.
+        self.agents.turn_started(id, self.launch());
         self.publish_turn();
         // Staged, then the inputs Pi already wrote to its session settled
         // (below), then sent. The usual input is not written yet (Pi emits
@@ -2076,6 +2121,7 @@ impl Core {
         let aborted = aborted || std::mem::take(&mut self.hold_aborted);
         self.aborting = false;
         self.cancel_approvals();
+        self.end_children("the turn ended");
         let outs = self.items.close_all(&self.redactor);
         self.emit_outs(outs);
         let by = self.run_abort.take();
@@ -2140,9 +2186,12 @@ impl Core {
         self.cmd_queue.clear();
         self.direct.clear();
         self.cancel_approvals();
+        // Its subagents go with it.
+        self.agents.end_all("the main agent's harness exited");
         if self.stopping {
             return;
         }
+        self.end_children("the harness exited");
         let outs = self.items.close_all(&self.redactor);
         self.emit_outs(outs);
         let fate = self.started_fate();
@@ -2458,6 +2507,16 @@ impl Core {
                 let _ = reply.send(outcome);
             }
             Purpose::Secrets => self.on_secrets(outcome),
+            Purpose::ThreadStart(reply) => {
+                let result = outcome.and_then(|v| {
+                    serde_json::from_value::<nanode_proto::daemon::ThreadStartResult>(v)
+                        .map(|r| r.thread_id)
+                        .map_err(|e| {
+                            ErrorInfo::new(codes::INTERNAL, format!("a malformed thread.start result: {e}"))
+                        })
+                });
+                let _ = reply.send(result.map(|id| json!({"thread_id": id})));
+            }
         }
     }
 
@@ -2539,6 +2598,9 @@ impl Core {
                 let _ = reply.send(self.record_setup_step(&request.params));
             }
             "notes.take" => self.take_notes(&request.params, reply),
+            // The socket checked it names the main agent's running
+            // `start_thread` call.
+            "thread.start" => self.start_thread(&request.params, reply),
             method if crate::tools::serves(method) => {
                 // A browser step or a recording takes seconds: off the loop.
                 let tools = self.tools.clone();
@@ -2722,6 +2784,111 @@ impl Core {
         self.emit(turn, data);
     }
 
+    /// A subagent's report: its tool calls as items of the open turn with
+    /// `agent_id`, its end, its activity. Reports of a turn that is no
+    /// longer open are dropped (its items were closed with it).
+    fn on_agent_report(&mut self, report: crate::agents::Report) {
+        use crate::agents::Report;
+        let open = self.turn.as_ref().map(|t| t.id);
+        match report {
+            Report::Activity => self.last_activity = Utc::now(),
+            Report::Tool {
+                turn,
+                agent_id,
+                record,
+            } if Some(turn) == open => {
+                let items = self
+                    .child_items
+                    .entry(agent_id.clone())
+                    .or_insert_with(|| Items::for_agent(&agent_id));
+                let outs = match record.get("type").and_then(Value::as_str) {
+                    Some("tool_execution_start") => items.tool_start(&record, &self.redactor),
+                    Some("tool_execution_update") => items.tool_update(&record, &self.redactor),
+                    Some("tool_execution_end") => items.tool_end(&record, &self.redactor),
+                    _ => Vec::new(),
+                };
+                self.emit_outs(outs);
+            }
+            Report::Ended {
+                turn,
+                agent_id,
+                usage,
+            } if Some(turn) == open => {
+                if let Some(mut items) = self.child_items.remove(&agent_id) {
+                    let outs = items.close_all(&self.redactor);
+                    self.emit_outs(outs);
+                }
+                if let Some(turn) = self.turn.as_mut() {
+                    turn.usage.input_tokens += usage.input_tokens;
+                    turn.usage.output_tokens += usage.output_tokens;
+                    turn.usage.cache_read_tokens += usage.cache_read_tokens;
+                    turn.usage.cache_write_tokens += usage.cache_write_tokens;
+                    turn.usage.model_calls += usage.model_calls;
+                }
+            }
+            Report::Tool { .. } | Report::Ended { .. } => {}
+        }
+    }
+
+    /// The run is over (it ended, or its harness exited): no tool call of
+    /// the main agent runs, its subagents are ended, and their items still
+    /// open are closed.
+    fn end_children(&mut self, why: &str) {
+        self.calls.clear();
+        self.agents.turn_ended();
+        if !self.child_items.is_empty() {
+            tracing::info!(why, children = self.child_items.len(), "closing subagents' open items");
+        }
+        for (_, mut items) in std::mem::take(&mut self.child_items) {
+            let outs = items.close_all(&self.redactor);
+            self.emit_outs(outs);
+        }
+    }
+
+    /// `thread.start` (`title`, `prompt`, `base_branch?`, `item_id`): asks
+    /// the control plane for a new thread (daemon-protocol.md, Starting a
+    /// thread) and answers with its id, or with the control plane's
+    /// refusal, so that the agent sees why.
+    fn start_thread(&mut self, params: &Value, reply: oneshot::Sender<LocalReply>) {
+        let invalid = |m: String| Err(ErrorInfo::new(codes::INVALID_REQUEST, m));
+        let text = |name: &str| params.get(name).and_then(Value::as_str).map(str::to_owned);
+        let title = text("title").unwrap_or_default();
+        let prompt = text("prompt").unwrap_or_default();
+        let base_branch = text("base_branch").filter(|b| !b.trim().is_empty());
+        let item_id = text("item_id").unwrap_or_default();
+        let answer = if self.turn.is_none() {
+            invalid("no turn is open".to_owned())
+        } else if title.trim().is_empty() {
+            invalid("title is empty".to_owned())
+        } else if prompt.trim().is_empty() {
+            invalid("prompt is empty: say what the new thread is to do".to_owned())
+        } else if prompt.len() > crate::agents::MAX_PROMPT {
+            invalid(format!(
+                "prompt is {} bytes, more than the {} KiB a thread's first message takes",
+                prompt.len(),
+                crate::agents::MAX_PROMPT / 1024
+            ))
+        } else {
+            Ok(())
+        };
+        if let Err(e) = answer {
+            let _ = reply.send(Err(e));
+            return;
+        }
+        tracing::info!(item_id = %item_id, "the agent starts a thread");
+        let key = self.new_key("thread");
+        self.add_request(
+            key,
+            DaemonCall::ThreadStart(nanode_proto::daemon::ThreadStart {
+                title: nanode_proto::text::cut_to_chars(title.trim(), 200).to_owned(),
+                prompt,
+                base_branch,
+                item_id: Some(crate::items::item_id(&item_id)),
+            }),
+            Purpose::ThreadStart(reply),
+        );
+    }
+
     fn on_internal(&mut self, internal: Internal) {
         match internal {
             Internal::SetupDone { cwd, restored } => {
@@ -2772,6 +2939,7 @@ impl Core {
                 self.emit(None, data);
             }
             Internal::Task(report) => self.on_task_report(report),
+            Internal::Agent(report) => self.on_agent_report(report),
             Internal::Desktop(state) => {
                 tracing::info!(running = state.running, control = %state.control, reason = %state.reason, "desktop");
                 // `status` follows from the run loop, which sees the change.
@@ -3100,6 +3268,7 @@ impl Core {
         }
         self.end_hold_for_abort();
         self.cancel_approvals();
+        self.agents.turn_ended();
         // Written now, beside whatever command is in flight: its response
         // is not read until the outbox has room.
         for cmd in [Cmd::ClearQueue(CancelReason::Offline), Cmd::Abort] {
@@ -3162,6 +3331,8 @@ impl Core {
         self.tasks.refuse(UNSAFE_TO_RUN.to_owned());
         let tasks = self.tasks.clone();
         tokio::spawn(async move { tasks.end_all().await });
+        self.agents.refuse(UNSAFE_TO_RUN.to_owned());
+        self.agents.end_all("the machine's firewall went away");
         // Its exit is handled as any other, and it is not restarted.
         if let Some(pi) = self.pi.take() {
             tokio::spawn(pi.stop(Duration::from_secs(1)));
@@ -3175,6 +3346,8 @@ impl Core {
         // A run waiting for its tasks lets the harness stop.
         self.tasks.set_hold_allowed(false);
         self.cancel_approvals();
+        // Before the harness: its `run_subagent` calls then end at once.
+        self.agents.shutdown().await;
         if let Some(pi) = self.pi.take() {
             pi.stop(Duration::from_secs(5)).await;
         }
@@ -3204,6 +3377,15 @@ impl Core {
             }
         }
     }
+}
+
+/// The subagents' limits; tests may shorten a child's time.
+fn agent_limits(settings: &Settings) -> crate::agents::Limits {
+    let mut limits = crate::agents::Limits::default();
+    if let Some(ms) = settings.test.agent_timeout_ms {
+        limits.timeout = Duration::from_millis(ms);
+    }
+    limits
 }
 
 /// The background tasks' limits; tests may shorten the wait at the end of
@@ -3501,6 +3683,7 @@ async fn setup(
         models: &config.models,
         socket: &socket_path,
         notes: &settings.notes(),
+        agents_dir: &settings.pi_agents_dir(),
     };
     if let Err(e) = agentfs::write_as_agent(runner, &settings.exe, files.files()).await {
         report(format!("writing Pi's configuration: {e:#}"));

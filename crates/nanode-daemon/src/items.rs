@@ -1064,4 +1064,58 @@ mod tests {
             assert_eq!((c.as_str(), t.as_str()), ("shell", title), "{tool}");
         }
     }
+
+    #[test]
+    fn a_subagent_and_a_new_thread_have_their_channels() {
+        let (c, t) = channel_and_title("run_subagent", &json!({"title": "Find the parser", "prompt": "…"}));
+        assert_eq!((c, t.as_str()), (ToolChannel::Agent, "Find the parser"));
+        let (c, t) = channel_and_title("start_thread", &json!({"title": "Docs site"}));
+        assert_eq!((c, t.as_str()), (ToolChannel::Nanode, "Start thread: Docs site"));
+    }
+
+    fn item_of(out: &[Out]) -> (String, ToolCall) {
+        match out.last() {
+            Some(Out::Event(EventData::ItemStarted(e) | EventData::ItemCompleted(e))) => match &e.item.detail {
+                ItemDetail::ToolCall(call) => (e.item.id.clone(), call.clone()),
+                other => panic!("not a tool call: {other:?}"),
+            },
+            other => panic!("not an item event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_subagents_tool_calls_carry_its_id_and_ids_of_their_own() {
+        let r = Redactor::default();
+        let start = |id: &str| json!({"toolCallId": id, "toolName": "bash", "args": {"command": "ls"}});
+        let mut main = Items::for_turn(Uuid::now_v7());
+        let (main_id, main_call) = item_of(&main.tool_start(&start("toolu_01AbC"), &r));
+        assert_eq!(main_id, "toolu_01AbC");
+        assert_eq!(main_call.agent_id, None);
+        assert_eq!(main_call.terminal_id.as_deref(), Some(nanode_proto::AGENT_TERMINAL_ID));
+
+        let agent = item_id("toolu_01SubagentCallId");
+        let mut child = Items::for_agent(&agent);
+        // A child's Pi may give the same call ids as the main one does.
+        let out = child.tool_start(&start("toolu_01AbC"), &r);
+        let (id, call) = item_of(&out);
+        assert_ne!(id, main_id);
+        assert!(nanode_proto::is_valid_opaque_id(&id), "{id}");
+        assert_eq!(id, item_id("toolu_01SubagentCallId/toolu_01AbC"));
+        assert_eq!(call.agent_id.as_deref(), Some(agent.as_str()));
+        assert_eq!(call.terminal_id, None, "a subagent's shell is not the agent terminal");
+        assert_eq!(call.channel, ToolChannel::Shell);
+        // A long pair still makes a valid id, the same each time.
+        let long = Items::for_agent(&"a".repeat(64)).tool_item_id(&"b".repeat(64));
+        assert!(nanode_proto::is_valid_opaque_id(&long), "{long}");
+        assert_eq!(long, Items::for_agent(&"a".repeat(64)).tool_item_id(&"b".repeat(64)));
+        // Its end and close carry them too.
+        let end = json!({"toolCallId": "toolu_01AbC", "toolName": "bash", "result": {"content": [{"type": "text", "text": "x"}]}});
+        let (end_id, end_call) = item_of(&child.tool_end(&end, &r));
+        assert_eq!(end_id, id);
+        assert_eq!(end_call.agent_id.as_deref(), Some(agent.as_str()));
+        child.tool_start(&start("toolu_02"), &r);
+        let (_, closed) = item_of(&child.close_all(&r));
+        assert_eq!(closed.status, ToolStatus::Error);
+        assert_eq!(closed.agent_id.as_deref(), Some(agent.as_str()));
+    }
 }
