@@ -1268,8 +1268,12 @@ impl Core {
     fn stage(&mut self, mut turn_id: Option<Uuid>, data: EventData) -> Option<(DaemonEvent, u64)> {
         if turn_id.is_some() && turn_id == self.closed_turn {
             // The control plane closed this turn: its events are not sent,
-            // but an input's fate still is, without the turn.
-            if !matches!(data, EventData::InputConsumed(_)) {
+            // but an input's fate and a background task's start or end
+            // still are, without the turn.
+            if !matches!(
+                data,
+                EventData::InputConsumed(_) | EventData::TaskStarted(_) | EventData::TaskEnded(_)
+            ) {
                 return None;
             }
             turn_id = None;

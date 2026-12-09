@@ -58,6 +58,13 @@ fn is_fate(event: &DaemonEvent) -> bool {
     matches!(event.event_type.as_str(), "input.consumed" | "input.cancelled")
 }
 
+/// An event that is not the turn's work alone and stands without it: a
+/// background task's start and end (events.md: `task.*` may carry no turn).
+/// A closed turn's copy is kept, without the turn.
+fn outlives_its_turn(event: &DaemonEvent) -> bool {
+    is_fate(event) || matches!(event.event_type.as_str(), "task.started" | "task.ended")
+}
+
 impl Outbox {
     /// An empty outbox that is full at `max_events` events or `max_bytes`
     /// bytes.
@@ -117,8 +124,9 @@ impl Outbox {
     }
 
     /// What `welcome` asks for: forget everything up to `acked`, drop every
-    /// event of `closed_turn` but the inputs' fates (kept without the
-    /// turn), and number what is left from `acked + 1`.
+    /// event of `closed_turn` but the inputs' fates and the background
+    /// tasks' starts and ends (kept without the turn), and number what is
+    /// left from `acked + 1`.
     pub fn rebase(&mut self, acked: i64, closed_turn: Option<Uuid>) -> Rebased {
         let mut done = Rebased {
             acked: self.ack(acked),
@@ -129,7 +137,7 @@ impl Outbox {
                 if e.event.turn_id != Some(turn) {
                     return true;
                 }
-                if is_fate(&e.event) {
+                if outlives_its_turn(&e.event) {
                     e.event.turn_id = None;
                     return true;
                 }
@@ -247,6 +255,27 @@ mod tests {
         assert_eq!(
             (left[0].event_type.as_str(), left[0].turn_id, left[0].n),
             ("input.consumed", None, 1)
+        );
+    }
+
+    #[test]
+    fn a_closed_turn_keeps_its_tasks_starts_and_ends_without_the_turn() {
+        let mut o = Outbox::default();
+        let t = Uuid::new_v4();
+        o.push(typed("item.started", Some(t)));
+        o.push(typed("task.started", Some(t)));
+        o.push(typed("task.ended", Some(t)));
+        o.push(typed("turn.completed", Some(t)));
+        let done = o.rebase(0, Some(t));
+        assert_eq!(done.dropped.len(), 2);
+        let left: Vec<(String, Option<Uuid>, i64)> = o
+            .held()
+            .into_iter()
+            .map(|e| (e.event_type, e.turn_id, e.n))
+            .collect();
+        assert_eq!(
+            left,
+            vec![("task.started".to_owned(), None, 1), ("task.ended".to_owned(), None, 2)]
         );
     }
 }
