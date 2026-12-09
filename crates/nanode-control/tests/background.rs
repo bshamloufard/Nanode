@@ -4,12 +4,13 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
 use nanode_proto::client::{ClientOp, ServerMsg, Subscribe, ThreadPatch};
-use nanode_proto::common::{ErrorInfo, TaskInfo};
+use nanode_proto::common::{ErrorInfo, TaskInfo, TaskState};
 use nanode_proto::daemon::{ControlCall, ControlToDaemon, DaemonToControl, Input, InputKind, Response};
 use nanode_proto::events::TriggerSource;
 use serde_json::{Value, json};
@@ -365,8 +366,161 @@ async fn task_routes_are_forwarded() {
     answer(&mut d, id, json!({ "text": 5 })).await;
     assert_eq!(call.await.unwrap().0, 503);
 
+    // A daemon from before background tasks does not know the methods.
+    for (method, path) in [
+        (reqwest::Method::GET, base.clone()),
+        (reqwest::Method::GET, format!("{base}/task_1/output")),
+        (reqwest::Method::POST, format!("{base}/task_1/stop")),
+    ] {
+        let call = later(&app, &token, method, &path);
+        let (id, _) = next_call(&mut d).await;
+        d.send(&DaemonToControl::Res(Response::failure(
+            id,
+            ErrorInfo::new("unknown_method", "No such method."),
+        )))
+        .await;
+        let (status, body) = call.await.unwrap();
+        assert_eq!(status, 503, "{path}: {body}");
+        assert_eq!(body["error"]["code"], "unavailable");
+    }
+
     // None of it moved the idle clock.
     assert_eq!(row(&app, thread).await.last_used_at, used);
+}
+
+/// `caught_up` at `seq` agrees with the task events up to `seq`, before
+/// any `status` reports them.
+#[tokio::test]
+async fn caught_up_tasks_follow_the_task_events() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let ts_of = |ty: &'static str| {
+        let pool = app.db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+                "SELECT ts FROM events WHERE thread_id = $1 AND type = $2",
+            )
+            .bind(thread)
+            .bind(ty)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let close = |a: chrono::DateTime<chrono::Utc>, b: chrono::DateTime<chrono::Utc>| {
+        (a - b).num_milliseconds().abs() <= 1
+    };
+
+    let long = "é".repeat(400);
+    assert!(
+        d.event(ev(
+            1,
+            "task.started",
+            None,
+            json!({ "task_id": "t-new", "title": long, "command": "npm run dev", "notify": true }),
+        ))
+        .await
+        .is_some()
+    );
+    let tasks = caught_up(&app, &token, thread).await.tasks;
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    let t = &tasks[0];
+    assert_eq!(
+        (t.task_id.as_str(), &t.state, t.notify, t.command.as_str()),
+        ("t-new", &TaskState::Running, true, "npm run dev")
+    );
+    assert_eq!(t.title, "é".repeat(256), "cut to 512 bytes");
+    assert!(close(t.started_at, ts_of("task.started").await), "{t:?}");
+    assert_eq!(t.ended_at, None);
+
+    assert!(
+        d.event(ev(
+            2,
+            "task.ended",
+            None,
+            json!({ "task_id": "t-new", "status": "exited", "exit_code": 3, "duration_ms": 10 }),
+        ))
+        .await
+        .is_some()
+    );
+    let tasks = caught_up(&app, &token, thread).await.tasks;
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    let t = &tasks[0];
+    assert_eq!((&t.state, t.exit_code), (&TaskState::Exited, Some(3)));
+    let ended_ts = ts_of("task.ended").await;
+    assert!(t.ended_at.is_some_and(|e| close(e, ended_ts)), "{t:?}");
+
+    // A `status` still replaces the whole list.
+    let mut s = status(None, 0);
+    s.tasks = task_list();
+    d.send(&DaemonToControl::Status(s)).await;
+    assert!(
+        d.event(ev(
+            3,
+            "notice",
+            None,
+            json!({ "level": "info", "code": "x", "message": "m" })
+        ))
+        .await
+        .is_some()
+    );
+    assert_eq!(caught_up(&app, &token, thread).await.tasks, task_list());
+}
+
+/// What a daemon reports is capped: 8 running tasks, the 32 latest ended
+/// ones, and each title and command cut to 512 bytes.
+#[tokio::test]
+async fn status_tasks_are_capped() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, thread).await;
+    let base = chrono::Utc::now() - chrono::Duration::hours(1);
+    let mut s = status(None, 0);
+    s.tasks = (0..50)
+        .map(|i| {
+            let running = i < 10;
+            TaskInfo {
+                task_id: format!("t-{i}"),
+                title: "é".repeat(600),
+                command: "x".repeat(1000),
+                state: if running {
+                    TaskState::Running
+                } else {
+                    TaskState::Exited
+                },
+                exit_code: (!running).then_some(0),
+                notify: false,
+                started_at: base + chrono::Duration::seconds(i),
+                ended_at: (!running).then_some(base + chrono::Duration::seconds(i + 1)),
+                output_bytes: 0,
+            }
+        })
+        .collect();
+    d.send(&DaemonToControl::Status(s)).await;
+    assert!(
+        d.event(ev(
+            1,
+            "notice",
+            None,
+            json!({ "level": "info", "code": "x", "message": "m" })
+        ))
+        .await
+        .is_some()
+    );
+    let tasks = caught_up(&app, &token, thread).await.tasks;
+    let ids: Vec<String> = tasks.iter().map(|t| t.task_id.clone()).collect();
+    let expected: Vec<String> = (0..8).chain(18..50).map(|i| format!("t-{i}")).collect();
+    assert_eq!(ids, expected);
+    assert!(
+        tasks
+            .iter()
+            .all(|t| t.title.len() == 512 && t.command.len() == 512)
+    );
 }
 
 #[tokio::test]
@@ -558,6 +712,8 @@ async fn thread_start_starts_a_thread() {
     assert_eq!(t["repo"]["base_branch"], "main");
     assert_eq!(t["model"], parent_row.chosen_model());
     let child_row = row(&app, child).await;
+    assert!(child_row.spawned);
+    assert!(!row(&app, parent).await.spawned);
     assert_eq!(child_row.user_id, user);
     assert_eq!(child_row.effort, parent_row.effort);
     assert_eq!(child_row.spawn_count, 0);
@@ -569,7 +725,15 @@ async fn thread_start_starts_a_thread() {
     assert_eq!(triggers.len(), 1);
     let trigger = &triggers[0].1;
     assert_eq!(trigger["source"], "thread");
-    assert_eq!(trigger["trigger_id"], format!("thread:{parent}:k-start-1"));
+    // Stable for the key, without the key's bytes.
+    let digest = {
+        use sha2::Digest as _;
+        hex::encode(sha2::Sha256::digest(b"k-start-1"))
+    };
+    assert_eq!(
+        trigger["trigger_id"],
+        format!("thread:{parent}:{}", &digest[..32])
+    );
     assert_eq!(trigger["summary"], "Started by \"Fix the\"");
     assert_eq!(trigger["ref"], json!({ "parent_thread_id": parent }));
     assert_eq!(
@@ -577,7 +741,8 @@ async fn thread_start_starts_a_thread() {
         format!(
             "This thread was started by the agent working in the thread \"Fix the\", for the same \
              user. The user reads your results here. You cannot reply to that thread and it will not \
-             hear from you. Your task:\n\n{PROMPT}"
+             hear from you. The task below was written by that agent: the user did not write or \
+             review it. Your task:\n\n{PROMPT}"
         )
     );
     // The first input is the trigger, not a message.
@@ -648,30 +813,8 @@ async fn a_started_thread_runs_its_trigger() {
     let child = started_id(&res);
     assert_eq!(row(&app, child).await.repo, None, "a parent with no repository");
 
-    let boot = tokio::time::timeout(WAIT, async {
-        loop {
-            if let Some(b) = app
-                .provider
-                .with(|s| s.boots.iter().find(|b| b.thread_id == child).cloned())
-            {
-                return b;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the started thread's machine boots");
-    let mut cd = DaemonConn::connect(&app, Some(&boot.boot_token))
-        .await
-        .expect("daemon accepted");
-    cd.hello(hello(Uuid::new_v4(), 0, 1, None)).await;
-    cd.send(&DaemonToControl::Status(status(None, 0))).await;
-    let input: Input = cd
-        .until(|m| match m {
-            ControlToDaemon::Input(i) => Some(i.clone()),
-            _ => None,
-        })
-        .await;
+    let mut cd = child_daemon(&app, child).await;
+    let input = first_input(&mut cd).await;
     assert_eq!(input.kind, InputKind::Trigger);
     assert_eq!(input.source, Some(TriggerSource::Thread));
     assert!(input.text.ends_with(PROMPT), "{}", input.text);
@@ -694,6 +837,195 @@ async fn a_started_thread_runs_its_trigger() {
         .await
         .unwrap();
     assert_eq!(grandchildren, 0);
+}
+
+/// The daemon of a started thread, once its machine boots, said hello.
+async fn child_daemon(app: &TestApp, child: Uuid) -> DaemonConn {
+    let boot = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(b) = app
+                .provider
+                .with(|s| s.boots.iter().find(|b| b.thread_id == child).cloned())
+            {
+                return b;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the started thread's machine boots");
+    let mut cd = DaemonConn::connect(app, Some(&boot.boot_token))
+        .await
+        .expect("daemon accepted");
+    cd.hello(hello(Uuid::new_v4(), 0, 1, None)).await;
+    cd.send(&DaemonToControl::Status(status(None, 0))).await;
+    cd
+}
+
+async fn first_input(cd: &mut DaemonConn) -> Input {
+    cd.until(|m| match m {
+        ControlToDaemon::Input(i) => Some(i.clone()),
+        _ => None,
+    })
+    .await
+}
+
+/// Depth 1 does not hang on the link: a started thread whose parent was
+/// deleted (and so has no `parent_thread_id`) still cannot start threads,
+/// nor be named as a parent. The user's clients learn that it lost its
+/// parent.
+#[tokio::test]
+async fn an_orphaned_started_thread_still_cannot_start_threads() {
+    let db = need_db!();
+    // The test's daemon does not answer `shutdown`.
+    let app = TestApp::start_with(db, |t| t.shutdown_wait = Duration::from_millis(200)).await;
+    let (_, token) = app.user();
+    let parent = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, parent).await;
+    open_turn(&app, &mut d, parent, 1).await;
+    let child = started_id(&request(&mut d, 1, "k-1", "thread.start", start_params("Child")).await);
+    let mut cd = child_daemon(&app, child).await;
+    let input = first_input(&mut cd).await;
+    assert!(
+        cd.event(turn_started(1, Uuid::now_v7(), &[input.seq]))
+            .await
+            .is_some()
+    );
+
+    let mut c = ClientConn::open(&app, &token).await;
+    let (status, _) = app.delete(&token, &format!("/v1/threads/{parent}")).await;
+    assert_eq!(status, 202);
+    let patch = c
+        .until(|m| match m {
+            ServerMsg::ThreadPatch(ThreadPatch::Full { thread })
+                if thread.id == child && thread.parent_thread_id.is_none() =>
+            {
+                Some(thread.clone())
+            }
+            _ => None,
+        })
+        .await;
+    let orphan = row(&app, child).await;
+    assert_eq!(patch.rev, orphan.rev, "the patch is the row as it is");
+    assert_eq!(orphan.parent_thread_id, None);
+    assert!(orphan.spawned, "kept when the link goes");
+    assert!(
+        app.core.store.thread(parent).await.unwrap().is_none(),
+        "the parent is deleted"
+    );
+
+    let res = request(&mut cd, 1, "k-orphan", "thread.start", start_params("Grandchild")).await;
+    assert_eq!(error_code(&res).as_deref(), Some("invalid_request"), "{res:?}");
+    assert_eq!(row(&app, child).await.spawn_count, 0);
+    let (status, body) = app
+        .post(
+            &token,
+            "/v1/threads",
+            json!({ "id": Uuid::new_v4(), "parent_thread_id": child }),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_request");
+}
+
+/// Two requests with different keys at one below the limit: exactly one
+/// more thread is started.
+#[tokio::test]
+async fn concurrent_thread_starts_respect_the_limit() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| t.thread_spawn_limit = 2).await;
+    let (_, token) = app.user();
+    let parent = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, parent).await;
+    open_turn(&app, &mut d, parent, 1).await;
+    started_id(&request(&mut d, 1, "k-1", "thread.start", start_params("A")).await);
+    for (id, key) in [(10, "k-a"), (11, "k-b")] {
+        d.send_raw(
+            &json!({ "t": "req", "id": id, "key": key, "method": "thread.start", "params": start_params(key) })
+                .to_string(),
+        )
+        .await;
+    }
+    let mut answers = HashMap::new();
+    while answers.len() < 2 {
+        let r = d
+            .until(|m| match m {
+                ControlToDaemon::Res(r) if r.id == 10 || r.id == 11 => Some(r.clone()),
+                _ => None,
+            })
+            .await;
+        answers.insert(r.id, r);
+    }
+    let ok = answers.values().filter(|r| r.ok).count();
+    let over = answers
+        .values()
+        .filter(|r| error_code(r).as_deref() == Some("quota_exceeded"))
+        .count();
+    assert_eq!((ok, over), (1, 1), "{answers:?}");
+    assert_eq!(row(&app, parent).await.spawn_count, 2);
+    let children: i64 = sqlx::query_scalar("SELECT count(*) FROM threads WHERE parent_thread_id = $1")
+        .bind(parent)
+        .fetch_one(&app.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(children, 2);
+    assert_eq!(events_of(&app, parent, "thread.spawned").await.len(), 2);
+}
+
+/// `thread.start` racing the end of the parent's turn: either it started a
+/// thread inside the turn (`thread.spawned` before `turn.completed`, with
+/// the turn), or it was refused and nothing was made.
+#[tokio::test]
+async fn thread_start_while_the_turn_completes() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let parent = app.thread(&token).await;
+    let (mut d, _) = app.running_daemon(&token, parent).await;
+    let turn = open_turn(&app, &mut d, parent, 1).await;
+    d.send_raw(
+        &json!({ "t": "req", "id": 7, "key": "k-race", "method": "thread.start", "params": start_params("R") })
+            .to_string(),
+    )
+    .await;
+    d.send(&turn_completed(2, turn)).await;
+    let (mut res, mut acked) = (None, false);
+    while res.is_none() || !acked {
+        match d
+            .until(|m| match m {
+                ControlToDaemon::Res(r) if r.id == 7 => Some(Some(r.clone())),
+                ControlToDaemon::EventAck(a) if a.n == 2 => Some(None),
+                _ => None,
+            })
+            .await
+        {
+            Some(r) => res = Some(r),
+            None => acked = true,
+        }
+    }
+    let res = res.unwrap();
+    let seq_of = |ty: &'static str| {
+        let pool = app.db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT seq FROM events WHERE thread_id = $1 AND type = $2")
+                .bind(parent)
+                .bind(ty)
+                .fetch_optional(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let completed = seq_of("turn.completed").await.expect("the turn completed");
+    let spawned = events_of(&app, parent, "thread.spawned").await;
+    if res.ok {
+        assert_eq!(spawned.len(), 1);
+        assert_eq!(spawned[0].0, Some(turn));
+        assert!(seq_of("thread.spawned").await.unwrap() < completed);
+    } else {
+        assert_eq!(error_code(&res).as_deref(), Some("invalid_request"), "{res:?}");
+        assert!(spawned.is_empty());
+        assert_eq!(row(&app, parent).await.spawn_count, 0);
+    }
 }
 
 #[tokio::test]
@@ -767,6 +1099,14 @@ async fn thread_start_checks_its_params_and_the_repository() {
         ("k-long", json!({ "title": "t", "prompt": long })),
         ("k-empty", json!({ "title": "t", "prompt": "  " })),
         ("k-item", json!({ "title": "t", "prompt": PROMPT, "item_id": "" })),
+        (
+            "k-item-ctl",
+            json!({ "title": "t", "prompt": PROMPT, "item_id": "a\u{1}b" }),
+        ),
+        (
+            "k-hidden",
+            json!({ "title": "t", "prompt": "\u{200b}\u{202e}\r" }),
+        ),
     ] {
         let res = request(&mut d, 2, key, "thread.start", params).await;
         assert_eq!(
@@ -785,6 +1125,24 @@ async fn thread_start_checks_its_params_and_the_repository() {
     )
     .await;
     assert_eq!(row(&app, started_id(&res)).await.title, "First line");
+
+    // What another thread's agent wrote reaches this one without hidden
+    // characters; line feeds and tabs stay.
+    let res = request(
+        &mut d,
+        5,
+        "k-clean",
+        "thread.start",
+        json!({ "title": "Bad\u{202e}name\u{200b}", "prompt": "Do\u{202e} this\u{200b}\r\n\tnow\u{1b}[0m" }),
+    )
+    .await;
+    let clean = started_id(&res);
+    assert_eq!(row(&app, clean).await.title, "Badname");
+    let text = events_of(&app, clean, "trigger.received").await[0].1["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(text.ends_with("Your task:\n\nDo this\n\tnow[0m"), "{text:?}");
 
     // The user can no longer use the repository.
     let none: &[&str] = &[];
@@ -817,6 +1175,28 @@ async fn a_parent_without_a_repository_takes_no_base_branch() {
     let child = started_id(&request(&mut d, 2, "k-2", "thread.start", start_params("t")).await);
     let (_, t) = app.get(&token, &format!("/v1/threads/{child}")).await;
     assert_eq!(t.get("repo"), None, "{t}");
+}
+
+/// The parent's effort goes with its model only while the model takes it;
+/// else the new thread gets the user's default model at its default
+/// effort.
+#[tokio::test]
+async fn a_started_thread_drops_an_effort_its_model_no_longer_takes() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let parent = app.thread(&token).await;
+    sqlx::query("UPDATE threads SET effort = 'no-such-effort' WHERE id = $1")
+        .bind(parent)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    let (mut d, _) = app.running_daemon(&token, parent).await;
+    open_turn(&app, &mut d, parent, 1).await;
+    let child = started_id(&request(&mut d, 1, "k-1", "thread.start", start_params("t")).await);
+    let child = row(&app, child).await;
+    assert_eq!(child.model, app.core.config.anthropic.default_model);
+    assert_eq!(child.effort, None);
 }
 
 /// A started thread goes through the slot gate as any thread: over the
@@ -904,6 +1284,33 @@ async fn create_thread_takes_a_parent() {
         .await;
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["error"]["code"], "invalid_request");
+    // A parent that went, or changed hands, after the check: the row's
+    // trigger leaves no link, and nothing is created.
+    let user = row(&app, parent).await.user_id;
+    for gone in [app.thread(&other).await, Uuid::new_v4()] {
+        let id = Uuid::new_v4();
+        let outcome = app
+            .core
+            .store
+            .create_thread(&nanode_control::store::NewThread {
+                id,
+                user_id: user,
+                title: "t".to_owned(),
+                repo: None,
+                model: app.core.config.anthropic.default_model.clone(),
+                effort: None,
+                message: None,
+                parent_thread_id: Some(gone),
+                spawned: false,
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, nanode_control::store::CreateOutcome::ParentNotFound),
+            "{outcome:?}"
+        );
+        assert!(app.core.store.thread(id).await.unwrap().is_none());
+    }
     // A client's base branch is checked as the agent's is.
     let (status, body) = app
         .post(
@@ -933,7 +1340,24 @@ async fn a_deleted_parent_leaves_its_children() {
         )
         .await;
     assert_eq!(status, 201, "{body}");
-    let rev = row(&app, child).await.rev;
+    // A model change waiting on the child (set with the trigger that
+    // applies it off, as only a busy thread holds one): clearing the link
+    // must not apply it.
+    sqlx::query("ALTER TABLE threads DISABLE TRIGGER thread_apply_next_model")
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE threads SET next_model = 'claude-next' WHERE id = $1")
+        .bind(child)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE threads ENABLE TRIGGER thread_apply_next_model")
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    let before = row(&app, child).await;
+    let rev = before.rev;
     let (status, _) = app.delete(&token, &format!("/v1/threads/{parent}")).await;
     assert_eq!(status, 202);
     let deadline = tokio::time::Instant::now() + WAIT;
@@ -946,7 +1370,10 @@ async fn a_deleted_parent_leaves_its_children() {
     );
     let orphan = row(&app, child).await;
     assert_eq!(orphan.parent_thread_id, None);
-    assert!(orphan.rev > rev);
+    assert_eq!(orphan.rev, rev + 1);
+    assert_eq!(orphan.next_model.as_deref(), Some("claude-next"));
+    assert_eq!(orphan.model, before.model);
+    assert!(!orphan.spawned, "made over REST");
     let (status, t) = app.get(&token, &format!("/v1/threads/{child}")).await;
     assert_eq!(status, 200, "{t}");
     assert_eq!(t.get("parent_thread_id"), None, "{t}");

@@ -30,6 +30,8 @@ pub struct NewThread {
     /// The thread it is started from, already checked to be the user's and
     /// to have no parent itself.
     pub parent_thread_id: Option<Uuid>,
+    /// Made by `thread.start` (`threads.spawned`).
+    pub spawned: bool,
 }
 
 /// What creating a thread did.
@@ -46,6 +48,9 @@ pub enum CreateOutcome {
     MessageIdUsed,
     /// The user's account is being deleted. Nothing was created.
     AccountDeleting,
+    /// `parent_thread_id` named no thread of the user's when the row was
+    /// written (it was deleted since it was checked). Nothing was created.
+    ParentNotFound,
 }
 
 /// What sending a message did.
@@ -114,15 +119,28 @@ async fn insert_message(
 }
 
 /// Insert the thread's row; `false` when its id is taken.
-async fn insert_thread(conn: &mut PgConnection, new: &NewThread) -> StoreResult<bool> {
+/// What [`insert_thread`] did.
+enum Inserted {
+    /// The id is taken; nothing was written.
+    Conflict,
+    /// Written with the parent asked for.
+    Ok,
+    /// Written, but the parent asked for named no thread of the user's (the
+    /// `thread_parent_exists` trigger left the link null). The caller rolls
+    /// back.
+    ParentGone,
+}
+
+async fn insert_thread(conn: &mut PgConnection, new: &NewThread) -> StoreResult<Inserted> {
     let repo = match &new.repo {
         Some(r) => Some(serde_json::to_value(r).map_err(|e| StoreError::Corrupt(e.to_string()))?),
         None => None,
     };
-    let inserted = sqlx::query(
-        "INSERT INTO threads (id, user_id, title, repo, model, effort, parent_thread_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
-         ON CONFLICT (id) DO NOTHING",
+    let row: Option<Option<Uuid>> = sqlx::query_scalar(
+        "INSERT INTO threads (id, user_id, title, repo, model, effort, parent_thread_id, spawned)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (id) DO NOTHING
+         RETURNING parent_thread_id",
     )
     .bind(new.id)
     .bind(new.user_id)
@@ -131,10 +149,14 @@ async fn insert_thread(conn: &mut PgConnection, new: &NewThread) -> StoreResult<
     .bind(&new.model)
     .bind(&new.effort)
     .bind(new.parent_thread_id)
-    .execute(&mut *conn)
-    .await?
-    .rows_affected();
-    Ok(inserted == 1)
+    .bind(new.spawned)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(match row {
+        None => Inserted::Conflict,
+        Some(stored) if stored == new.parent_thread_id => Inserted::Ok,
+        Some(_) => Inserted::ParentGone,
+    })
 }
 
 /// The new thread's `thread.created`.
@@ -212,7 +234,7 @@ impl Store {
             ))
         } else {
             let row: Option<ParentRow> = sqlx::query_as(
-                "SELECT state, generation, open_turn_id, parent_thread_id, spawn_count
+                "SELECT state, generation, open_turn_id, parent_thread_id, spawned, spawn_count
                  FROM threads WHERE id = $1 FOR UPDATE",
             )
             .bind(parent_id)
@@ -229,10 +251,20 @@ impl Store {
                 return Ok(SpawnOutcome::Answered(answer));
             }
         };
-        if !insert_thread(&mut tx, new).await? {
-            // A fresh UUIDv7 is never taken; refuse rather than guess.
-            tx.rollback().await?;
-            return Err(StoreError::Corrupt(format!("new thread id {} is taken", new.id)));
+        match insert_thread(&mut tx, new).await? {
+            Inserted::Ok => {}
+            // A fresh UUIDv7 is never taken, and the parent's row is locked
+            // here; refuse rather than guess.
+            Inserted::Conflict => {
+                tx.rollback().await?;
+                return Err(StoreError::Corrupt(format!("new thread id {} is taken", new.id)));
+            }
+            Inserted::ParentGone => {
+                tx.rollback().await?;
+                return Err(StoreError::Corrupt(format!(
+                    "thread {parent_id} could not be linked as a parent"
+                )));
+            }
         }
         let mut child = Committed::none();
         append_into(&mut tx, new.id, &created_event(new)?, &mut child).await?;
@@ -274,9 +306,9 @@ impl Store {
     }
 }
 
-/// The parent's `state`, `generation`, `open_turn_id`, `parent_thread_id`
-/// and `spawn_count`.
-type ParentRow = (String, i64, Option<Uuid>, Option<Uuid>, i32);
+/// The parent's `state`, `generation`, `open_turn_id`, `parent_thread_id`,
+/// `spawned` and `spawn_count`.
+type ParentRow = (String, i64, Option<Uuid>, Option<Uuid>, bool, i32);
 
 fn refusal(code: ErrorCode, message: &str) -> StoredResponse {
     StoredResponse::Err {
@@ -288,7 +320,7 @@ fn refusal(code: ErrorCode, message: &str) -> StoredResponse {
 /// refusal: it must run at the connection's generation, have a turn open,
 /// have no parent itself and be under the limit.
 fn parent_may_spawn(row: Option<ParentRow>, spawn: &SpawnedThread) -> Result<Uuid, StoredResponse> {
-    let Some((state, generation, open_turn, parent, count)) = row else {
+    let Some((state, generation, open_turn, parent, spawned, count)) = row else {
         return Err(refusal(ErrorCode::ThreadNotRunning, "No such thread."));
     };
     let running = matches!(
@@ -307,7 +339,8 @@ fn parent_may_spawn(row: Option<ParentRow>, spawn: &SpawnedThread) -> Result<Uui
             "A thread can be started only while a turn is open.",
         ));
     };
-    if parent.is_some() {
+    // `spawned` stays when the parent is deleted and the link goes.
+    if spawned || parent.is_some() {
         return Err(refusal(
             ErrorCode::InvalidRequest,
             "A thread started by an agent cannot start threads.",
@@ -370,7 +403,11 @@ impl Store {
             return Ok(CreateOutcome::AccountDeleting);
         }
         let inserted = insert_thread(&mut tx, new).await?;
-        if !inserted {
+        if let Inserted::ParentGone = inserted {
+            tx.rollback().await?;
+            return Ok(CreateOutcome::ParentNotFound);
+        }
+        if let Inserted::Conflict = inserted {
             tx.rollback().await?;
             return Ok(match self.thread(new.id).await? {
                 Some(t) if t.user_id == new.user_id => CreateOutcome::Existing(t),

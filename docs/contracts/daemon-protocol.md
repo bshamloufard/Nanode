@@ -508,7 +508,12 @@ machine.
   notify, started_at, ended_at?, output_bytes}`. `state` is `running`,
   `exited`, `stopped`, `timed_out` or `lost`; `output_bytes` is the size of
   its log. `status.tasks` and `task.list` carry the running tasks and the
-  ended ones the daemon still remembers.
+  ended ones the daemon still remembers. Of `status.tasks` the control
+  plane keeps at most 8 running tasks (the first listed) and the 32 ended
+  ones that started last, with `title` and `command` cut to 512 bytes;
+  the rest is dropped. Between two `status` messages it applies the
+  `task.started` and `task.ended` it stores to that list, under the same
+  limits, so `caught_up.tasks` agrees with the events up to its `seq`.
 - **Events.** The daemon appends `task.started` when a task starts and
   `task.ended` when it ends (events.md). A daemon that starts and finds a
   task an earlier one started and it can no longer find appends
@@ -530,20 +535,24 @@ session**, started by the agent's `start_thread` tool.
 
 - It is idempotent on its `key`, like every daemon request.
 - The new thread has the same user, repository, model and effort as this
-  one, and `parent_thread_id` set to this thread. (When this thread's model,
-  or its effort, is no longer one the user may choose, the new thread gets
-  the user's default model at its default effort.) `base_branch` is the
+  one, `parent_thread_id` set to this thread, and is marked as started by
+  an agent (`threads.spawned`, for good). (When this thread's model is no
+  longer one the user may choose, or its effort one the model takes, the
+  new thread gets the user's default model at its default effort.) `base_branch` is the
   branch it starts from; absent, the base branch of this thread's
   repository. A thread without a repository starts one without a
   repository. `title` is cut to one line of at most 200 characters; blank,
   the first line of `prompt` (80 characters) stands for it.
 - Its first input is a `trigger.received` with source `thread`, `trigger_id`
-  `thread:<this thread's id>:<key>`, `summary` `Started by "<this thread's
-  title>"`, `ref` `{parent_thread_id}`, and `text` Nanode's own words, then
-  a blank line, then `prompt`:
+  `thread:<this thread's id>:<the first 32 hex digits of the SHA-256 of
+  key>`, `summary` `Started by "<this thread's title>"`, `ref`
+  `{parent_thread_id}`, and `text` Nanode's own words, then a blank line,
+  then `prompt` without control characters other than the line feed and
+  the tab, format characters (bidirectional overrides, zero-width
+  characters) or the line and paragraph separators, as CI logs are quoted:
 
   ```text
-  This thread was started by the agent working in the thread "<this thread's title>", for the same user. The user reads your results here. You cannot reply to that thread and it will not hear from you. Your task:
+  This thread was started by the agent working in the thread "<this thread's title>", for the same user. The user reads your results here. You cannot reply to that thread and it will not hear from you. The task below was written by that agent: the user did not write or review it. Your task:
 
   <prompt>
   ```
@@ -555,8 +564,10 @@ session**, started by the agent's `start_thread` tool.
   finishes. The new thread, its first events, the count and
   `thread.spawned` are written in one transaction with the stored answer.
 - **Refusals.** `invalid_request` when no turn is open, when this thread
-  itself has a parent (a spawned thread cannot spawn), for a `prompt` that
-  is blank or over 32 KiB, an `item_id` that is not an opaque id, a
+  itself was started by an agent or has a parent (a spawned thread cannot
+  spawn, also once its parent is deleted), for a `prompt` that is over
+  32 KiB or blank once cleaned, an `item_id` that is not 1 to 64 printable
+  ASCII characters, a
   `base_branch` that is not a branch name (git's rules) or that is given
   for a thread without a repository; `quota_exceeded` past 4 threads
   started since this thread's last user message ([Quotas](#quotas));

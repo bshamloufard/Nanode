@@ -934,9 +934,14 @@ async fn task_command(ctx: &Ctx, action: TaskAction) -> anyhow::Result<ExitCode>
 }
 
 /// The server checks task ids too; checking here gives a plain message for
-/// one that cannot be a task's.
+/// one that cannot be a task's. `.` and `..` would be taken as steps of the
+/// URL's path, not as a segment, and change the route.
 fn check_task_id(task: &str) -> anyhow::Result<()> {
-    if !nanode_proto::common::is_valid_opaque_id(task) || task.chars().any(|c| c.is_ascii_control()) {
+    if !nanode_proto::common::is_valid_opaque_id(task)
+        || task.chars().any(|c| c.is_ascii_control())
+        || task == "."
+        || task == ".."
+    {
         bail!("{task:?} is not a task id: `nanode tasks <thread>` lists them");
     }
     Ok(())
@@ -1459,6 +1464,9 @@ mod tests {
         assert!(check_task_id(&"x".repeat(65)).is_err());
         assert!(check_task_id("t\nabc").is_err());
         assert!(check_task_id("t-é").is_err());
+        assert!(check_task_id(".").is_err());
+        assert!(check_task_id("..").is_err());
+        assert!(check_task_id("...").is_ok());
     }
 
     #[test]

@@ -47,8 +47,8 @@ pub use installations::{
     FoundInstallation, FoundLink, FoundRepo, GitHubLink, LinkedInstallation, LinkedRepo,
 };
 pub use lifecycle::{
-    ANY_STATE, CapacityTimes, CapacityWait, DueThreads, Move, PauseAsk, PauseRule, RestoreFailed,
-    ResumeRetry, WaitWhy, Waiter, WakeBegin, WakeStep, WakeWay,
+    ANY_STATE, CapacityTimes, CapacityWait, DeletedThread, DueThreads, Move, PauseAsk, PauseRule,
+    RestoreFailed, ResumeRetry, WaitWhy, Waiter, WakeBegin, WakeStep, WakeWay,
 };
 pub use requests::{LinkedArtifact, StoredResponse};
 pub use sandboxes::{SandboxRow, SessionCheck};
@@ -179,7 +179,7 @@ pub(crate) const THREAD_COLS: &str = "id, user_id, title, repo, model, effort, n
      abort_requested_at, recovery_turn_id, daemon_boot_id, acked_event_n, wake_attempts, archived_at, \
      created_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, model_calls, \
      model_cost_usd_micros, sandbox_secs, sandbox_cost_usd_micros, stored_bytes, capsule_stale, capsule_n, \
-     woken_for, restore_n, restore_fallback_n, capsule_incomplete_n, parent_thread_id, spawn_count, \
+     woken_for, restore_n, restore_fallback_n, capsule_incomplete_n, parent_thread_id, spawned, spawn_count, \
      public.user_idle_to_warm_secs(user_id) AS idle_to_warm_secs, \
      public.user_warm_to_cold_secs(user_id) AS warm_to_cold_secs";
 
@@ -284,6 +284,9 @@ pub struct ThreadRow {
     /// The thread whose agent started this one (`thread.start`), or the
     /// one named at `POST /v1/threads`.
     pub parent_thread_id: Option<Uuid>,
+    /// Made by `thread.start`; never cleared, also when the parent goes
+    /// (a thread an agent started cannot start threads).
+    pub spawned: bool,
     /// Threads this one started with `thread.start` since its user's last
     /// message.
     pub spawn_count: i32,

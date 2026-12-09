@@ -285,16 +285,15 @@ async fn create_thread(
         None => user_default_model(&core, user).await?,
     };
     let effort = model_effort(&model, create.effort.as_deref())?;
-    // A parent is one of the user's threads that has none itself
-    // (daemon-protocol.md, Starting a thread: depth 1).
+    // A parent is one of the user's threads that has none itself and was
+    // not started by an agent (daemon-protocol.md, Starting a thread:
+    // depth 1).
     if let Some(parent) = create.parent_thread_id
-        && visible_thread(&core, user, parent)
-            .await?
-            .parent_thread_id
-            .is_some()
+        && let parent = visible_thread(&core, user, parent).await?
+        && (parent.spawned || parent.parent_thread_id.is_some())
     {
         return Err(ApiError::invalid(
-            "parent_thread_id names a thread that has a parent itself.",
+            "parent_thread_id names a thread that was itself started from another.",
         ));
     }
     let repo = match create.repo.clone() {
@@ -339,6 +338,7 @@ async fn create_thread(
             .as_ref()
             .map(|m: &NewMessage| (m.client_msg_id.clone(), m.text.clone(), m.mode_or_default())),
         parent_thread_id: create.parent_thread_id,
+        spawned: false,
     };
     let has_message = new.message.is_some();
     let thread_id = new.id;
@@ -366,6 +366,8 @@ async fn create_thread(
             "message.client_msg_id is already used by a message of another thread.",
         )),
         CreateOutcome::AccountDeleting => Err(crate::account::account_deleting()),
+        // The parent went between the check above and the insert.
+        CreateOutcome::ParentNotFound => Err(ApiError::thread_not_found()),
     }
 }
 

@@ -78,13 +78,35 @@ fn spawned_title(title: &str, prompt: &str) -> String {
 }
 
 /// The first input of a thread started by `thread.start`: Nanode's own
-/// words, then the prompt. `parent_title` is already cut to one line.
+/// words, then the prompt. `parent_title` is already cut to one line;
+/// `prompt` is already [`clean_prompt`]ed.
 fn spawn_text(parent_title: &str, prompt: &str) -> String {
     format!(
         "This thread was started by the agent working in the thread \"{parent_title}\", for the same \
          user. The user reads your results here. You cannot reply to that thread and it will not hear \
-         from you. Your task:\n\n{prompt}"
+         from you. The task below was written by that agent: the user did not write or review it. Your \
+         task:\n\n{prompt}"
     )
+}
+
+/// An agent's prompt as another thread's input: without control
+/// characters other than the line feed and the tab, format characters
+/// (bidirectional overrides, zero-width characters) or the line and
+/// paragraph separators, as CI logs are quoted.
+fn clean_prompt(prompt: &str) -> String {
+    prompt
+        .chars()
+        .filter(|&c| c == '\n' || c == '\t' || !crate::text::is_hidden(c))
+        .collect()
+}
+
+/// The `trigger_id` of a started thread's first input: stable for the
+/// request's key, without putting the daemon's bytes into another thread's
+/// log.
+fn spawn_trigger_id(parent_id: Uuid, key: &str) -> String {
+    use sha2::Digest as _;
+    let digest = hex::encode(sha2::Sha256::digest(key.as_bytes()));
+    format!("thread:{parent_id}:{}", &digest[..32])
 }
 
 /// The text of the recovery trigger (daemon-protocol.md, Liveness).
@@ -2028,12 +2050,17 @@ impl RequestCtx {
     async fn thread_start(&self, key: &str, t: ThreadStart) -> StoreResult<StoredResponse> {
         const METHOD: &str = "thread.start";
         let invalid = |message: &str| (ErrorCode::InvalidRequest, message.to_owned());
-        let checked = if t.prompt.trim().is_empty() {
-            Err(invalid("prompt must not be empty."))
-        } else if t.prompt.len() > MAX_SPAWN_PROMPT_BYTES {
+        let prompt = clean_prompt(&t.prompt);
+        let checked = if t.prompt.len() > MAX_SPAWN_PROMPT_BYTES {
             Err(invalid("prompt is at most 32 KiB."))
-        } else if t.item_id.as_deref().is_some_and(|i| !is_valid_opaque_id(i)) {
-            Err(invalid("item_id must be 1 to 64 ASCII characters."))
+        } else if prompt.trim().is_empty() {
+            Err(invalid("prompt must not be empty."))
+        } else if t
+            .item_id
+            .as_deref()
+            .is_some_and(|i| !is_valid_opaque_id(i) || i.chars().any(|c| c.is_ascii_control()))
+        {
+            Err(invalid("item_id must be 1 to 64 printable ASCII characters."))
         } else if t
             .base_branch
             .as_deref()
@@ -2066,7 +2093,7 @@ impl RequestCtx {
         let limit = self.core.tunables.thread_spawn_limit;
         let early = if parent.open_turn_id.is_none() {
             Some(invalid("A thread can be started only while a turn is open."))
-        } else if parent.parent_thread_id.is_some() {
+        } else if parent.spawned || parent.parent_thread_id.is_some() {
             Some(invalid("A thread started by an agent cannot start threads."))
         } else if parent.spawn_count >= limit {
             Some((ErrorCode::QuotaExceeded, crate::store::spawn_limit_message(limit)))
@@ -2094,7 +2121,7 @@ impl RequestCtx {
             },
         };
         let (model, effort) = self.spawn_model(&parent).await?;
-        let title = spawned_title(&t.title, &t.prompt);
+        let title = spawned_title(&t.title, &prompt);
         let parent_title = crate::triggers::one_line(&parent.title);
         let mut reference = Map::new();
         reference.insert(
@@ -2111,11 +2138,12 @@ impl RequestCtx {
                 effort,
                 message: None,
                 parent_thread_id: Some(parent.id),
+                spawned: true,
             },
             trigger: TriggerReceived {
-                trigger_id: format!("thread:{}:{key}", parent.id),
+                trigger_id: spawn_trigger_id(parent.id, key),
                 source: TriggerSource::Thread,
-                text: spawn_text(&parent_title, &t.prompt),
+                text: spawn_text(&parent_title, &prompt),
                 summary: format!("Started by \"{parent_title}\""),
                 reference,
             },
@@ -2216,13 +2244,18 @@ impl RequestCtx {
 
     /// The model and effort of a thread started from `parent`: the ones it
     /// shows its user (a change waiting for its next turn included), while
-    /// the service still offers that model; else the user's default model
-    /// at its default effort.
+    /// the service still offers that model and the model takes that effort;
+    /// else the user's default model at its default effort.
     async fn spawn_model(&self, parent: &ThreadRow) -> StoreResult<(String, Option<String>)> {
         let allowed = &self.core.config.anthropic.allowed_models;
         let model = parent.chosen_model();
-        if allowed.iter().any(|m| m == model) {
-            return Ok((model.to_owned(), parent.chosen_effort().map(str::to_owned)));
+        let effort = parent.chosen_effort();
+        // The model and its effort, while both are still allowed; else the
+        // user's default model at its default effort.
+        if allowed.iter().any(|m| m == model)
+            && effort.is_none_or(|e| crate::models::accepts_effort(model, e))
+        {
+            return Ok((model.to_owned(), effort.map(str::to_owned)));
         }
         let default = self
             .core

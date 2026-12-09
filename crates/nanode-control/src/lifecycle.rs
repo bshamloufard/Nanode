@@ -1455,9 +1455,14 @@ impl Core {
             return Ok(());
         }
         // 3, 4. Rows, then the patch.
-        if let Some((rev, user_id)) = self.store.delete_thread_row(thread_id).await? {
-            tracing::info!(%thread_id, "thread deleted");
-            self.hub.thread_deleted(thread_id, user_id, rev);
+        if let Some(deleted) = self.store.delete_thread_row(thread_id).await? {
+            let user_id = deleted.user_id;
+            tracing::info!(%thread_id, children = deleted.children.len(), "thread deleted");
+            self.hub.thread_deleted(thread_id, user_id, deleted.rev);
+            // The threads started from it lost their `parent_thread_id`.
+            for child in &deleted.children {
+                self.hub.thread_patch(&child.to_api(), child.user_id);
+            }
             // The account's deletion goes on once its last thread is gone,
             // without waiting for the reaper.
             if self.store.account_deleting(user_id).await? {

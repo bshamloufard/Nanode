@@ -85,7 +85,7 @@ running copy of the service and start again when it restarts.
 
 | Method and path | Body or query | Returns | Repeat |
 |---|---|---|---|
-| `POST /v1/threads` | `id` (a UUID the client chooses), `title?` (when absent the server takes the start of the first message, else `New thread`), `repo?` (`{provider: "github", owner, name, base_branch?}`; `base_branch` must be a branch name by git's rules, else 400 `invalid_request`; when it is absent the control plane fills in the repository's default branch), `model?`, `effort?` (one of the model's `efforts` from `GET /v1/models`, else 400 `invalid_request`; absent leaves the model's default), `message?` (`{client_msg_id, text, mode?}`), `parent_thread_id?` (the thread this one is started from: one of the user's threads, else 404 `thread_not_found`, that has no parent itself, else 400 `invalid_request`) | `Thread`, 201 when created | Same `id` from the same user: 200 with the existing `Thread`; the body is ignored and the message is not sent again. An `id` another user holds: 409 `thread_id_taken`. A `message.client_msg_id` the user already used in another thread: 400 `invalid_request`, and nothing is created. |
+| `POST /v1/threads` | `id` (a UUID the client chooses), `title?` (when absent the server takes the start of the first message, else `New thread`), `repo?` (`{provider: "github", owner, name, base_branch?}`; `base_branch` must be a branch name by git's rules, else 400 `invalid_request`; when it is absent the control plane fills in the repository's default branch), `model?`, `effort?` (one of the model's `efforts` from `GET /v1/models`, else 400 `invalid_request`; absent leaves the model's default), `message?` (`{client_msg_id, text, mode?}`), `parent_thread_id?` (the thread this one is started from: one of the user's threads, else 404 `thread_not_found`, that has no parent itself and was not started by an agent, else 400 `invalid_request`) | `Thread`, 201 when created | Same `id` from the same user: 200 with the existing `Thread`; the body is ignored and the message is not sent again. An `id` another user holds: 409 `thread_id_taken`. A `message.client_msg_id` the user already used in another thread: 400 `invalid_request`, and nothing is created. |
 | `GET /v1/threads` | query `include_archived?` (default false) | `{threads: [Thread]}`, by `last_activity_at`, newest first | Safe |
 | `GET /v1/threads/{id}` | | `Thread` | Safe |
 | `PATCH /v1/threads/{id}` | `title?`, `archived?`, `model?` (an `id` from `GET /v1/models`, else 400 `unknown_model`), `effort?` (one of that model's `efforts`, else 400 `invalid_request`) | `Thread` | Sets values; repeating has no further effect |
@@ -298,7 +298,8 @@ route answers `artifact_not_found`.
 - `parent_thread_id` is set on a thread another thread's agent started
   (a background session, daemon-protocol.md, Starting a thread), and
   omitted otherwise. Such a thread runs on its own, like any other; its
-  first input is a `trigger.received` with source `thread`.
+  first input is a `trigger.received` with source `thread`. When the
+  parent is deleted the field goes, with a `thread.patch`.
 - `repo` is omitted for a thread without a repository. Its `base_branch` is
   optional wherever the shape appears, but a stored thread's `repo` always
   has it: the control plane fills it in at creation.
@@ -512,8 +513,11 @@ for it (the last 256 KiB, for `tool_output` only the last 32 KiB, with
 `text_offset` counting what was cut). The client sets its held text for each to the snapshot and
 applies deltas from there ([events.md](events.md), guarantee 10).
 `terminals` are the open terminals, `tasks` the background tasks as the
-machine last reported them (omitted when there are none; absent reads as
-empty) and `desktop` the desktop's state.
+machine last reported them with the `task.started` and `task.ended` events
+up to `seq` applied, so the list agrees with those events (omitted when
+there are none; absent reads as empty; at most 8 running and 32 ended
+tasks, each `title` and `command` at most 512 bytes) and `desktop` the
+desktop's state.
 
 **From the latest event.** A `subscribe` without `after_seq` replays
 nothing: the server sends `baseline`, then `caught_up` at the thread's
