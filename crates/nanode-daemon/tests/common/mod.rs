@@ -1503,6 +1503,9 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
+        for group in task_groups(self.pid) {
+            let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
+        }
         let terminals = terminal_sessions(self.pid);
         for pi in pi_pids(self.pid) {
             let _ = killpg(Pid::from_raw(pi), Signal::SIGKILL);
@@ -1587,12 +1590,29 @@ pub fn pi_pids(daemon: i32) -> Vec<i32> {
         let sid = fields.get(3).and_then(|p| p.parse::<i32>().ok());
         // Pi renames itself (`pi`), so it is found as the daemon's child that
         // leads a process group of its own. A terminal's shell leads a
-        // session too.
-        if ppid == Some(daemon) && pgid == Some(pid) && sid != Some(pid) {
+        // session too, and a background task's carries the terminals' mark.
+        if ppid == Some(daemon) && pgid == Some(pid) && sid != Some(pid) && !is_task(pid) {
             out.push(pid);
         }
     }
     out
+}
+
+/// Whether `pid` is one of a background task's processes (it carries the
+/// mark of one).
+pub fn is_task(pid: i32) -> bool {
+    environ(pid)
+        .iter()
+        .any(|v| v.starts_with("NANODE_TERMINAL=") && v.contains("-task-"))
+}
+
+/// The process groups of the daemon's background tasks.
+pub fn task_groups(daemon: i32) -> Vec<i32> {
+    processes()
+        .into_iter()
+        .filter(|(pid, ppid, pgid, _)| *ppid == daemon && pgid == pid && is_task(*pid))
+        .map(|(pid, ..)| pid)
+        .collect()
 }
 
 /// Waits for Pi under `daemon` and returns its pid.
