@@ -166,11 +166,18 @@ struct State {
     tasks: Vec<Task>,
     stopped: bool,
     refusal: Option<String>,
-    /// The core lets a run wait (a run is open, not being aborted, with no
-    /// input queued in the harness).
+    /// The core lets the end of a run be told what it waits for (the
+    /// harness runs, no abort is under way, the daemon is not stopping).
+    /// When it does not, a wait ends at once, empty, and takes nothing.
+    deliver: bool,
+    /// The core lets a run wait (as `deliver`, and no input is queued in
+    /// the harness).
     hold_allowed: bool,
     /// Waits at the end of a run going on now.
     holding: usize,
+    /// Ended tasks forgotten before the agent was told of them; said in the
+    /// next notice.
+    dropped: usize,
     /// Reports made before [`Tasks::report_to`].
     early: Vec<Report>,
 }
@@ -215,6 +222,9 @@ struct Saved {
     timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     notice: Option<String>,
+    /// Bytes of its log the agent read with `task_output`.
+    #[serde(default)]
+    read_at: u64,
 }
 
 /// `task.start` params.
@@ -285,8 +295,10 @@ impl Tasks {
                     tasks: Vec::new(),
                     stopped: false,
                     refusal: None,
+                    deliver: false,
                     hold_allowed: false,
                     holding: 0,
+                    dropped: 0,
                     early: Vec::new(),
                 }),
                 report: Mutex::new(None),
@@ -318,25 +330,29 @@ impl Tasks {
         let now = Utc::now();
         let mut st = lock(&inner.state);
         for s in saved {
+            // What it printed is in its log: its end, for `task_output` and
+            // a notice, and how much of it the agent read.
+            let tail = read_tail(&s.log, inner.limits.tail);
+            let logged = std::fs::metadata(&s.log).map_or(0, |m| m.len());
             let mut task = Task {
                 info: s.info,
                 item_id: s.item_id,
                 stopped_by: s.stopped_by,
                 log: s.log,
                 timeout_secs: s.timeout_secs,
-                tail: VecDeque::new(),
-                produced: 0,
-                read_at: 0,
+                tail,
+                produced: logged,
+                read_at: s.read_at.min(logged),
                 capped: false,
                 holds: false,
                 notice: s.notice,
                 stop: None,
             };
+            task.info.output_bytes = logged;
             if task.info.state == TaskState::Running {
                 task.info.state = TaskState::Lost;
                 task.info.ended_at = Some(now);
                 task.info.exit_code = None;
-                task.tail = read_tail(&task.log, NOTICE_BYTES);
                 task.notice = Some(notice_section(&task, TaskEndStatus::Lost));
                 let duration_ms = duration_ms(task.info.started_at, now);
                 tracing::warn!(task_id = %task.info.task_id, "a background task an earlier daemon ran is lost");
@@ -371,18 +387,24 @@ impl Tasks {
     /// found lost at start) are made now.
     pub fn report_to(&self, f: impl Fn(Report) + Send + Sync + 'static) {
         let f: ReportFn = Arc::new(f);
+        // Under the state lock (taken first, as in `report`): the reports
+        // kept so far go before any new one.
+        let mut st = lock(&self.inner.state);
         *lock(&self.inner.report) = Some(f.clone());
-        let early = std::mem::take(&mut lock(&self.inner.state).early);
-        for report in early {
+        for report in std::mem::take(&mut st.early) {
             f(report);
         }
     }
 
-    fn report(&self, r: Report) {
+    /// Reports `r`, under the state lock: a change of state and its report
+    /// are seen together, so that whoever saw a task end (a stop, the end
+    /// of a shutdown) finds its report already sent, and reports keep the
+    /// order of the changes.
+    fn report(&self, st: &mut State, r: Report) {
         let f = lock(&self.inner.report).clone();
         match f {
             Some(f) => f(r),
-            None => lock(&self.inner.state).early.push(r),
+            None => st.early.push(r),
         }
     }
 
@@ -399,12 +421,29 @@ impl Tasks {
         lock(&self.inner.state).refusal = Some(why);
     }
 
-    /// Whether a run may wait for its tasks now. When it may not, every
-    /// wait ends at once, empty.
-    pub fn set_hold_allowed(&self, allowed: bool) {
-        let was = std::mem::replace(&mut lock(&self.inner.state).hold_allowed, allowed);
-        if was && !allowed {
+    /// What the end of a run may do now ([`Tasks::settle`]): be told
+    /// (`deliver`) and wait (`hold`). A wait that may no longer wait ends at
+    /// once, empty; one that may no longer be told (an abort, the harness
+    /// gone, the daemon stopping) takes nothing, so its notices stay for
+    /// the next run.
+    pub fn set_gate(&self, deliver: bool, hold: bool) {
+        let hold = hold && deliver;
+        let mut st = lock(&self.inner.state);
+        let closed = (st.deliver && !deliver) || (st.hold_allowed && !hold);
+        st.deliver = deliver;
+        st.hold_allowed = hold;
+        drop(st);
+        if closed {
             self.inner.changed.notify_waiters();
+        }
+    }
+
+    /// The running tasks no longer keep any run open (the user aborted the
+    /// run that waited for them, or may have); they are still told of.
+    pub fn stop_holding(&self) {
+        let mut st = lock(&self.inner.state);
+        for t in st.tasks.iter_mut().filter(|t| t.info.state == TaskState::Running) {
+            t.holds = false;
         }
     }
 
@@ -439,6 +478,7 @@ impl Tasks {
                 log: t.log.clone(),
                 timeout_secs: t.timeout_secs,
                 notice: t.notice.clone(),
+                read_at: t.read_at,
             })
             .collect();
         let result = serde_json::to_vec(&saved)
@@ -526,6 +566,12 @@ impl Tasks {
             }
         };
         let notify = p.notify.unwrap_or(true);
+        // The id of the tool call's item, as its events name it.
+        let item_id = p
+            .item_id
+            .as_deref()
+            .filter(|i| !i.is_empty())
+            .map(crate::items::item_id);
         let title = p
             .title
             .as_deref()
@@ -594,7 +640,7 @@ impl Tasks {
                 ended_at: None,
                 output_bytes: 0,
             },
-            item_id: p.item_id.clone(),
+            item_id: item_id.clone(),
             stopped_by: None,
             log: log_path.clone(),
             timeout_secs: timeout.map(|t| t.as_secs().max(1)),
@@ -608,17 +654,21 @@ impl Tasks {
         });
         let forgotten = forget(&mut st, inner.limits.max_ended);
         self.save(&st);
+        // Before its pump can report its end.
+        self.report(
+            &mut st,
+            Report::Started(TaskStarted {
+                task_id: id.clone(),
+                title,
+                command,
+                notify,
+                item_id,
+            }),
+        );
         drop(st);
         remove_logs(forgotten);
         tracing::info!(task_id = %id, pid = ?spawned.pid, notify, "background task started");
         tokio::spawn(self.clone().pump(id.clone(), spawned, stop_rx, timeout));
-        self.report(Report::Started(TaskStarted {
-            task_id: id.clone(),
-            title,
-            command,
-            notify,
-            item_id: p.item_id,
-        }));
         Ok(Started {
             task_id: id,
             log_path,
@@ -735,15 +785,28 @@ impl Tasks {
             if marker {
                 task.capped = true;
             }
-            task.info.output_bytes += (take + if marker { CAP_MARKER.len() } else { 0 }) as u64;
             (take, marker)
         };
         let Some(file) = log.as_mut() else {
             return;
         };
+        // Only what is in the file counts: `task.read` offsets are offsets
+        // into it.
+        let mut logged = 0;
         let mut written = file.write_all(&bytes[..take]).await;
-        if marker && written.is_ok() {
-            written = file.write_all(CAP_MARKER.as_bytes()).await;
+        if written.is_ok() {
+            logged += take;
+            if marker {
+                written = file.write_all(CAP_MARKER.as_bytes()).await;
+                if written.is_ok() {
+                    logged += CAP_MARKER.len();
+                }
+            }
+        }
+        if logged > 0
+            && let Some(task) = lock(&self.inner.state).task_mut(id)
+        {
+            task.info.output_bytes += logged as u64;
         }
         if let Err(e) = written {
             tracing::warn!(task_id = %id, error = %e, "cannot write a background task's log; its output goes on in memory only");
@@ -764,7 +827,7 @@ impl Tasks {
             ),
         };
         let now = Utc::now();
-        let (report, forgotten) = {
+        let forgotten = {
             let mut st = lock(&self.inner.state);
             let Some(task) = st.task_mut(id) else {
                 return;
@@ -787,11 +850,11 @@ impl Tasks {
             };
             let forgotten = forget(&mut st, self.inner.limits.max_ended);
             self.save(&st);
-            (report, forgotten)
+            tracing::info!(task_id = %id, status = %report.status, exit_code = ?report.exit_code, "background task ended");
+            self.report(&mut st, Report::Ended(report));
+            forgotten
         };
         remove_logs(forgotten);
-        tracing::info!(task_id = %id, status = %report.status, exit_code = ?report.exit_code, "background task ended");
-        self.report(Report::Ended(report));
         self.inner.changed.notify_waiters();
     }
 
@@ -823,13 +886,13 @@ impl Tasks {
             return Err(not_found(id));
         };
         let new = task.produced.saturating_sub(task.read_at);
-        let held = (task.tail.len() as u64).min(new);
-        let start = task.tail.len() - usize::try_from(held).unwrap_or(task.tail.len());
-        let bytes: Vec<u8> = task.tail.range(start..).copied().collect();
+        // The new bytes still in memory, the end of them that fits; what
+        // is not shown counted in bytes of output.
+        let held = usize::try_from(new).unwrap_or(usize::MAX).min(task.tail.len());
+        let bytes: Vec<u8> = task.tail.range(task.tail.len() - held..).copied().collect();
+        let (shown_output, used) = lossy_tail(&bytes, cap.saturating_sub(1024));
+        let not_shown = new.saturating_sub(used as u64);
         task.read_at = task.produced;
-        let output = String::from_utf8_lossy(&bytes);
-        let shown_output = cut_tail(&output, cap.saturating_sub(1024));
-        let not_shown = new - shown_output.len() as u64;
         let mut text = format!(
             "Task {} (`{}`) {}.\n",
             task.info.task_id,
@@ -854,9 +917,11 @@ impl Tasks {
         let ended = task.info.state != TaskState::Running;
         let info = task.info.clone();
         // An end this answer shows is not given again as a notice.
-        if ended && task.notice.take().is_some() {
-            self.save(&st);
+        if ended {
+            task.notice = None;
         }
+        // How much was read is kept, for a daemon that starts after this one.
+        self.save(&st);
         Ok(json!({ "text": text, "task": info }))
     }
 
@@ -921,6 +986,7 @@ impl Tasks {
         {
             let mut st = lock(&self.inner.state);
             st.stopped = true;
+            st.deliver = false;
             st.hold_allowed = false;
         }
         self.inner.changed.notify_waiters();
@@ -946,14 +1012,25 @@ impl Tasks {
             None => total.saturating_sub(limit),
         };
         let want = limit.min(total - offset);
-        let bytes = tokio::task::spawn_blocking(move || read_at(&log, offset, want))
+        // Read with the longest secret's length more on each side, so that
+        // a secret only partly in the range is found whole and replaced.
+        let margin = redactor.longest() as u64;
+        let from = offset.saturating_sub(margin);
+        let window_len = (offset - from) + want + margin;
+        let window = tokio::task::spawn_blocking(move || read_at(&log, from, window_len))
             .await
             .map_err(|e| ErrorInfo::new(codes::INTERNAL, format!("reading the log: {e}")))?
             .map_err(|e| ErrorInfo::new(codes::INTERNAL, format!("reading the log: {e}")))?;
+        let lead = usize::try_from(offset - from)
+            .unwrap_or(usize::MAX)
+            .min(window.len());
+        let got = usize::try_from(want)
+            .unwrap_or(usize::MAX)
+            .min(window.len() - lead);
         Ok(TaskReadResult {
-            text: redactor.text(&String::from_utf8_lossy(&bytes)),
+            text: redactor.bytes_in(&window, lead..lead + got),
             offset,
-            next_offset: offset + bytes.len() as u64,
+            next_offset: offset + got as u64,
             total_bytes: total,
             state,
             exit_code,
@@ -965,10 +1042,11 @@ impl Tasks {
     /// so that the agent knows of them whatever it remembers.
     pub fn take_notes(&self, at_start: bool) -> String {
         let mut st = lock(&self.inner.state);
-        let mut sections = take_notices(&mut st);
-        if !sections.is_empty() {
+        let taken = take_notices(&mut st);
+        if !taken.is_empty() {
             self.save(&st);
         }
+        let mut sections = taken.sections();
         if at_start {
             let now = Utc::now();
             let running: Vec<String> = st
@@ -1005,10 +1083,19 @@ impl Tasks {
     /// task started with `notify` runs, waits until one of: a task ends
     /// (its notice), [`Limits::hold`] passes (a notice naming the tasks
     /// still running, which from then on keep no run open), or the core no
-    /// longer lets the run wait ([`Tasks::set_hold_allowed`]: an input
-    /// for the harness, an abort, the harness gone, the daemon stopping;
-    /// empty). Empty when there is nothing to say and nothing to wait for.
+    /// longer lets the run wait ([`Tasks::set_gate`]: an input for the
+    /// harness, an abort, the harness gone, the daemon stopping; empty).
+    /// Empty when there is nothing to say and nothing to wait for. While
+    /// the core lets nothing be told (an abort, the harness gone, the
+    /// daemon stopping), empty, and the notices stay.
+    #[cfg(test)]
     pub async fn settle(&self, hold: bool) -> String {
+        self.settle_taking(hold).await.0
+    }
+
+    /// [`Tasks::settle`], with what it took, to be given back
+    /// ([`Tasks::give_back`]) if the answer cannot be given.
+    async fn settle_taking(&self, hold: bool) -> (String, Taken) {
         let deadline = Instant::now() + self.inner.limits.hold;
         let mut guard: Option<HoldGuard<'_>> = None;
         loop {
@@ -1017,19 +1104,23 @@ impl Tasks {
             changed.as_mut().enable();
             {
                 let mut st = lock(&self.inner.state);
-                let sections = take_notices(&mut st);
-                if !sections.is_empty() {
+                if st.stopped || !st.deliver {
+                    return (String::new(), Taken::default());
+                }
+                let taken = take_notices(&mut st);
+                if !taken.is_empty() {
                     self.save(&st);
                     drop(st);
-                    return join_notices(&sections, self.inner.limits.result_cap);
+                    let text = join_notices(&taken.sections(), self.inner.limits.result_cap);
+                    return (text, taken);
                 }
                 let waits = st
                     .tasks
                     .iter()
                     .filter(|t| t.holds && t.info.state == TaskState::Running)
                     .count();
-                if !hold || st.stopped || !st.hold_allowed || waits == 0 {
-                    return String::new();
+                if !hold || !st.hold_allowed || waits == 0 {
+                    return (String::new(), Taken::default());
                 }
                 if guard.is_none() {
                     st.holding += 1;
@@ -1038,9 +1129,29 @@ impl Tasks {
                 }
             }
             if tokio::time::timeout_at(deadline, changed.as_mut()).await.is_err() {
-                return self.hold_ended();
+                return (self.hold_ended(), Taken::default());
             }
         }
+    }
+
+    /// Notices taken for an answer that could not be given: they wait
+    /// again, for the next delivery. A task forgotten meanwhile is counted
+    /// as one more dropped.
+    fn give_back(&self, taken: Taken) {
+        if taken.is_empty() {
+            return;
+        }
+        let mut st = lock(&self.inner.state);
+        st.dropped += taken.dropped;
+        for (id, notice) in taken.notices {
+            match st.task_mut(&id) {
+                Some(task) if task.notice.is_none() => task.notice = Some(notice),
+                Some(_) => {}
+                None => st.dropped += 1,
+            }
+        }
+        self.save(&st);
+        tracing::info!("background task notices kept for a later delivery");
     }
 
     /// A wait reached [`Limits::hold`]: the tasks that held it no longer
@@ -1106,15 +1217,22 @@ where
     W: AsyncWrite + Unpin,
 {
     let hold = params.get("hold").and_then(Value::as_bool).unwrap_or(true);
-    let settle = tasks.settle(hold);
+    let settle = tasks.settle_taking(hold);
     tokio::pin!(settle);
     let mut buf = [0u8; 256];
     loop {
         tokio::select! {
-            text = &mut settle => {
+            (text, taken) = &mut settle => {
                 let body = json!({"ok": true, "result": {"text": text}});
-                write.write_all(format!("{body}\n").as_bytes()).await?;
-                return write.shutdown().await;
+                let sent = match write.write_all(format!("{body}\n").as_bytes()).await {
+                    Ok(()) => write.shutdown().await,
+                    Err(e) => Err(e),
+                };
+                if sent.is_err() {
+                    // The run did not get them: the next delivery does.
+                    tasks.give_back(taken);
+                }
+                return sent;
             }
             n = read.read(&mut buf) => {
                 if matches!(n, Ok(0) | Err(_)) {
@@ -1190,15 +1308,19 @@ fn new_id() -> String {
     id
 }
 
-/// Forgets the oldest ended tasks beyond `keep`; returns their logs.
+/// Forgets the oldest ended tasks beyond `keep`; returns their logs. A
+/// task whose notice the agent has not had is kept, up to `keep` more of
+/// them; beyond that the oldest are forgotten and counted in
+/// `State::dropped`, so that the next notice says so.
 fn forget(st: &mut State, keep: usize) -> Vec<PathBuf> {
-    let mut ended: Vec<(DateTime<Utc>, String)> = st
+    let mut ended: Vec<(DateTime<Utc>, bool, String)> = st
         .tasks
         .iter()
         .filter(|t| t.info.state != TaskState::Running)
         .map(|t| {
             (
                 t.info.ended_at.unwrap_or(t.info.started_at),
+                t.notice.is_some(),
                 t.info.task_id.clone(),
             )
         })
@@ -1206,11 +1328,26 @@ fn forget(st: &mut State, keep: usize) -> Vec<PathBuf> {
     if ended.len() <= keep {
         return Vec::new();
     }
-    ended.sort();
-    let gone: Vec<String> = ended[..ended.len() - keep]
-        .iter()
-        .map(|(_, id)| id.clone())
-        .collect();
+    ended.sort_by_key(|(at, _, _)| *at);
+    let mut remaining = ended.len();
+    let mut gone: Vec<String> = Vec::new();
+    // Those the agent was told of first, oldest first.
+    for (_, _, id) in ended.iter().filter(|(_, pending, _)| !pending) {
+        if remaining <= keep {
+            break;
+        }
+        gone.push(id.clone());
+        remaining -= 1;
+    }
+    // Those it was not, only beyond twice as many.
+    for (_, _, id) in ended.iter().filter(|(_, pending, _)| *pending) {
+        if remaining <= 2 * keep {
+            break;
+        }
+        gone.push(id.clone());
+        st.dropped += 1;
+        remaining -= 1;
+    }
     let mut logs = Vec::new();
     st.tasks.retain(|t| {
         if gone.contains(&t.info.task_id) {
@@ -1234,18 +1371,50 @@ fn remove_logs(logs: Vec<PathBuf>) {
     });
 }
 
+/// Notices taken from the tasks, for one delivery.
+#[derive(Default)]
+struct Taken {
+    /// Task id and notice, oldest end first.
+    notices: Vec<(String, String)>,
+    /// Ended tasks forgotten before their notice was given.
+    dropped: usize,
+}
+
+impl Taken {
+    fn is_empty(&self) -> bool {
+        self.notices.is_empty() && self.dropped == 0
+    }
+
+    /// What the agent is told, one section each.
+    fn sections(&self) -> Vec<String> {
+        let mut sections = Vec::new();
+        if self.dropped > 0 {
+            sections.push(format!(
+                "{} earlier background tasks ended and are no longer remembered; task_output with no id lists \
+                 the tasks still known.",
+                self.dropped
+            ));
+        }
+        sections.extend(self.notices.iter().map(|(_, n)| n.clone()));
+        sections
+    }
+}
+
 /// The notices waiting, oldest end first, each taken.
-fn take_notices(st: &mut State) -> Vec<String> {
-    let mut waiting: Vec<(DateTime<Utc>, String)> = st
+fn take_notices(st: &mut State) -> Taken {
+    let mut waiting: Vec<(DateTime<Utc>, String, String)> = st
         .tasks
         .iter_mut()
         .filter_map(|t| {
             let at = t.info.ended_at.unwrap_or(t.info.started_at);
-            t.notice.take().map(|n| (at, n))
+            t.notice.take().map(|n| (at, t.info.task_id.clone(), n))
         })
         .collect();
-    waiting.sort_by_key(|(at, _)| *at);
-    waiting.into_iter().map(|(_, n)| n).collect()
+    waiting.sort_by_key(|(at, _, _)| *at);
+    Taken {
+        notices: waiting.into_iter().map(|(_, id, n)| (id, n)).collect(),
+        dropped: std::mem::take(&mut st.dropped),
+    }
 }
 
 /// Notices as the agent gets them: the header, then each, within `cap`
@@ -1417,6 +1586,44 @@ fn cut_tail(text: &str, cap: usize) -> String {
         start += 1;
     }
     text[start..].to_owned()
+}
+
+/// The end of `bytes` as text (invalid UTF-8 replaced, as
+/// `String::from_utf8_lossy` does) within `cap` bytes of text, and how
+/// many of `bytes` it shows.
+fn lossy_tail(bytes: &[u8], cap: usize) -> (String, usize) {
+    const REPLACEMENT: &str = "\u{FFFD}";
+    let chunks: Vec<_> = bytes.utf8_chunks().collect();
+    let mut parts: Vec<&str> = Vec::new();
+    let mut len = 0;
+    let mut used = 0;
+    for chunk in chunks.iter().rev() {
+        if !chunk.invalid().is_empty() {
+            if len + REPLACEMENT.len() > cap {
+                break;
+            }
+            parts.push(REPLACEMENT);
+            len += REPLACEMENT.len();
+            used += chunk.invalid().len();
+        }
+        let valid = chunk.valid();
+        let room = cap - len;
+        if valid.len() <= room {
+            parts.push(valid);
+            len += valid.len();
+            used += valid.len();
+        } else {
+            let mut start = valid.len() - room;
+            while !valid.is_char_boundary(start) {
+                start += 1;
+            }
+            parts.push(&valid[start..]);
+            used += valid.len() - start;
+            break;
+        }
+    }
+    parts.reverse();
+    (parts.concat(), used)
 }
 
 /// A command as the agent's texts show it: its first line, cut.

@@ -10,7 +10,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Cp, ROOT_AGENT, Reply, Setup, local_call, unique};
+use common::{Cp, NextWelcome, ROOT_AGENT, Reply, Sandbox, Setup, local_call, unique};
 use nanode_proto::daemon::{ControlCall, DaemonEvent, TaskRead, TaskStop};
 use nanode_proto::{MessageMode, TaskState};
 use nix::sys::signal::{Signal, kill};
@@ -372,6 +372,29 @@ async fn an_abort_during_the_wait_ends_the_turn_and_leaves_the_task_running() {
     assert_eq!(done.data["status"], "aborted");
     // The task runs on.
     assert!(task_ended(&s.cp, &task_id).is_none());
+    // The next turn is told it runs, and does not wait for it: the abort
+    // ended what it held.
+    s.cp.push_replies([say("Hello again.")]);
+    s.cp.input(2, MessageMode::Queue, "something else");
+    let next =
+        s.cp.wait_event("turn.started", |e| e.data["input_seqs"] == json!([2]))
+            .await
+            .turn_id
+            .expect("turn");
+    let asked = Instant::now();
+    let done = completed(&s.cp, next).await;
+    assert_eq!(done.data["status"], "completed");
+    assert!(
+        asked.elapsed() < Duration::from_secs(20),
+        "no wait: {:?}",
+        asked.elapsed()
+    );
+    assert_eq!(s.sb.log(1).matches(HOLDING).count(), 1, "one wait only");
+    let last = request_texts(&s.cp).pop().unwrap_or_default();
+    assert!(
+        last.contains("Background tasks still running") && last.contains(&task_id),
+        "{last}"
+    );
     let listed =
         s.cp.wait_response(s.cp.request(ControlCall::TaskList(Default::default())))
             .await;
@@ -758,4 +781,122 @@ async fn tasks_run_as_the_agent_outlive_idle_threads_and_a_new_daemon_reports_th
     }));
     let _ = tokio::time::timeout(common::DEADLINE, daemon.child.wait()).await;
     assert!(running("sleep 4170022").is_empty(), "ended by the shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_in_a_tasks_command_does_not_leave_the_machine() {
+    const VALUE: &str = "nanode-dummy-task-secret-value";
+    let pi = pi_or_skip!("a_secret_in_a_tasks_command_does_not_leave_the_machine");
+    let mut sb = Sandbox::new(pi);
+    let cp = Cp::start(&sb.git_root).await;
+    cp.set_secrets(Some(&[("TASK_TOKEN", VALUE)]));
+    sb.write_boot(&cp, "tok-boot-1");
+    let daemon = sb.spawn(&[ROOT_AGENT]);
+    cp.wait_status(|s| s.harness == nanode_proto::daemon::HarnessStatus::Running)
+        .await;
+    let s = Setup { cp, sb, daemon };
+    s.cp.push_replies([
+        tool(
+            "task_start",
+            json!({
+                "command": format!("echo {VALUE}; sleep 300"),
+                "title": format!("uses {VALUE}"),
+                "notify": false,
+            }),
+        ),
+        say("Started."),
+    ]);
+    s.cp.input(1, MessageMode::Queue, "start it");
+    let started = s.cp.wait_event("task.started", |_| true).await;
+    let task_id = started.data["task_id"].as_str().expect("id").to_owned();
+    let redacted = "[redacted:TASK_TOKEN]";
+    assert_eq!(started.data["command"], format!("echo {redacted}; sleep 300"));
+    assert_eq!(started.data["title"], format!("uses {redacted}"));
+    let status =
+        s.cp.wait_status(|st| st.tasks.iter().any(|t| t.task_id == task_id))
+            .await;
+    let task = status.tasks.iter().find(|t| t.task_id == task_id).expect("task");
+    assert_eq!(task.command, format!("echo {redacted}; sleep 300"));
+    assert_eq!(task.title, format!("uses {redacted}"));
+    let list =
+        s.cp.wait_response(s.cp.request(ControlCall::TaskList(Default::default())))
+            .await;
+    let list = serde_json::to_string(&list.result).expect("json");
+    assert!(list.contains(redacted) && !list.contains(VALUE), "{list}");
+    let stopped =
+        s.cp.wait_response(s.cp.request(ControlCall::TaskStop(TaskStop {
+            task_id: task_id.clone(),
+        })))
+        .await;
+    assert!(stopped.ok, "{stopped:?}");
+    let stopped = serde_json::to_string(&stopped.result).expect("json");
+    assert!(
+        stopped.contains(redacted) && !stopped.contains(VALUE),
+        "{stopped}"
+    );
+    s.cp.wait("its end", |cp| task_ended(cp, &task_id)).await;
+    for status in s.cp.statuses() {
+        let text = serde_json::to_string(&status.tasks).expect("json");
+        assert!(!text.contains(VALUE), "{text}");
+    }
+    for event in s.cp.events() {
+        assert!(!event.data.to_string().contains(VALUE), "{event:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_turns_task_events_come_again_without_the_turn() {
+    let pi = pi_or_skip!("a_closed_turns_task_events_come_again_without_the_turn");
+    let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
+    s.cp.push_replies([
+        tool("task_start", json!({"command": "sleep 300"})),
+        say("Waiting for it."),
+    ]);
+    // Nothing of the turn is taken before the control plane closes it.
+    s.cp.set_auto_ack(false);
+    s.cp.input(1, MessageMode::Queue, "start it");
+    let open =
+        s.cp.wait_event("turn.started", |_| true)
+            .await
+            .turn_id
+            .expect("turn");
+    let started = s.cp.wait_event("task.started", |_| true).await;
+    assert_eq!(started.turn_id, Some(open));
+    let task_id = started.data["task_id"].as_str().expect("id").to_owned();
+    wait_log(&s, HOLDING, 1).await;
+    s.cp.set_next_welcome(NextWelcome {
+        closed_turn_id: Some(open),
+        ..NextWelcome::default()
+    });
+    s.cp.close(1001);
+    s.cp.wait("a second connection", |cp| (cp.connections() == 2).then_some(()))
+        .await;
+    s.cp.set_auto_ack(true);
+    s.cp.wait_status(|st| st.turn_id.is_none()).await;
+    // The user stops the task: its end comes, with no turn.
+    let res =
+        s.cp.wait_response(s.cp.request(ControlCall::TaskStop(TaskStop {
+            task_id: task_id.clone(),
+        })))
+        .await;
+    assert!(res.ok, "{res:?}");
+    let after =
+        s.cp.wait("the task's events again", |cp| {
+            let after = cp.events_on(2);
+            after
+                .iter()
+                .any(|e| e.event_type == "task.ended" && e.data["task_id"] == task_id.as_str())
+                .then_some(after)
+        })
+        .await;
+    assert!(
+        after.iter().all(|e| e.turn_id != Some(open)),
+        "no event of the closed turn: {after:#?}"
+    );
+    assert!(
+        after.iter().any(|e| e.event_type == "task.started"
+            && e.data["task_id"] == task_id.as_str()
+            && e.turn_id.is_none()),
+        "its start comes again, without the turn: {after:#?}"
+    );
 }

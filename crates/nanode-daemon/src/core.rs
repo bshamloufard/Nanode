@@ -770,7 +770,8 @@ impl Core {
             // Whatever the message changed, the forwarder ends up with the
             // turn as it is now: no change of `turn_expected` is missed.
             self.publish_turn();
-            self.tasks.set_hold_allowed(self.hold_allowed());
+            self.end_abort_if_idle();
+            self.tasks.set_gate(self.deliver_allowed(), self.hold_allowed());
         }
     }
 
@@ -1155,10 +1156,26 @@ impl Core {
                     ),
                 ),
             };
+            // Commands and titles are the agent's, as the log is.
+            let res = secrets::scrub_message(&redactor, DaemonToControl::Res(res));
             if let Some(link) = link {
-                let _ = link.send(DaemonToControl::Res(res));
+                let _ = link.send(res);
             }
         });
+    }
+
+    /// Whether the end of a run may be given the notices of ended
+    /// background tasks (`notes.settle`): not while the run is being
+    /// aborted, the harness is gone or the daemon stops; the notices then
+    /// wait for the next run.
+    fn deliver_allowed(&self) -> bool {
+        self.pi.is_some()
+            && !self.stopping
+            && !self.shutdown_requested
+            && !self.harness_blocked
+            && !self.aborting
+            && !self.offline_aborted
+            && !self.full_aborted
     }
 
     /// Whether a run may wait at its end for the background tasks it
@@ -1167,25 +1184,34 @@ impl Core {
     /// same run once the wait ends; an abort, a harness that is gone or a
     /// daemon that stops end the run.
     fn hold_allowed(&self) -> bool {
-        self.pi.is_some()
-            && !self.stopping
-            && !self.shutdown_requested
-            && !self.harness_blocked
-            && !self.aborting
-            && !self.offline_aborted
-            && !self.full_aborted
-            && !self.handed.iter().any(|h| !h.started)
+        self.deliver_allowed() && !self.handed.iter().any(|h| !h.started)
     }
 
     /// Before an abort reaches Pi: a wait at the end of the run ends first
     /// (Pi's abort waits for it), and the run that ends next is reported
-    /// aborted when it was such a wait.
+    /// aborted when it was such a wait. The tasks running then keep no
+    /// later run open: the user stopped the run that waited for them.
     fn end_hold_for_abort(&mut self) {
         self.aborting = true;
         if self.tasks.holding() {
             self.hold_aborted = true;
         }
-        self.tasks.set_hold_allowed(false);
+        self.tasks.stop_holding();
+        self.tasks.set_gate(false, false);
+    }
+
+    /// An abort for a run that is over, or never started (its prompt was
+    /// refused or handled without a run), is forgotten once nothing runs
+    /// and no abort is left to write: the next run may be told and wait.
+    fn end_abort_if_idle(&mut self) {
+        if !self.aborting && !self.hold_aborted {
+            return;
+        }
+        let running = self.turn.is_some() || !self.pending_starts.is_empty();
+        if abort_over(running, &self.in_flight, &self.cmd_queue, &self.direct) {
+            self.aborting = false;
+            self.hold_aborted = false;
+        }
     }
 
     /// Sends on the connection, when there is one. What the agent wrote
@@ -2178,8 +2204,8 @@ impl Core {
         self.pi = None;
         self.aborting = false;
         self.hold_aborted = false;
-        // A wait the extension made ends with it.
-        self.tasks.set_hold_allowed(false);
+        // A wait the extension made ends with it, and gives nothing.
+        self.tasks.set_gate(false, false);
         // The browser and a recording do not outlive the harness.
         let tools = self.tools.clone();
         tokio::spawn(async move { tools.stop().await });
@@ -3349,8 +3375,9 @@ impl Core {
 
     async fn shut_down(&mut self) {
         self.stopping = true;
-        // A run waiting for its tasks lets the harness stop.
-        self.tasks.set_hold_allowed(false);
+        // A run waiting for its tasks lets the harness stop; their notices
+        // stay in the registry.
+        self.tasks.set_gate(false, false);
         self.cancel_approvals();
         // Before the harness: its `run_subagent` calls then end at once.
         self.agents.shutdown().await;
@@ -3748,9 +3775,50 @@ async fn setup(
     (cwd, None)
 }
 
+/// Whether an abort is over: no run is open or about to open (`running`:
+/// a turn, or a prompt answered `started`), no prompt is in flight, and no
+/// `abort` is left to write or to be answered.
+fn abort_over(
+    running: bool,
+    in_flight: &Option<(String, Cmd)>,
+    queue: &VecDeque<Cmd>,
+    direct: &[(String, Cmd)],
+) -> bool {
+    let busy = matches!(in_flight, Some((_, Cmd::Prompt(_) | Cmd::Abort)));
+    let abort_left =
+        queue.iter().any(|c| matches!(c, Cmd::Abort)) || direct.iter().any(|(_, c)| matches!(c, Cmd::Abort));
+    !running && !busy && !abort_left
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_abort_is_over_once_nothing_runs_and_no_abort_is_left() {
+        let none: Option<(String, Cmd)> = None;
+        let queue = VecDeque::new();
+        // A prompt handled or refused without a run, its abort answered.
+        assert!(abort_over(false, &none, &queue, &[]));
+        assert!(abort_over(
+            false,
+            &Some(("1".to_owned(), Cmd::GetState)),
+            &queue,
+            &[]
+        ));
+        // A run open or about to open.
+        assert!(!abort_over(true, &none, &queue, &[]));
+        // The abort still to write, or unanswered.
+        let queued: VecDeque<Cmd> = [Cmd::ClearQueue(CancelReason::User), Cmd::Abort].into();
+        assert!(!abort_over(false, &none, &queued, &[]));
+        assert!(!abort_over(
+            false,
+            &Some(("2".to_owned(), Cmd::Abort)),
+            &queue,
+            &[]
+        ));
+        assert!(!abort_over(false, &none, &queue, &[("3".to_owned(), Cmd::Abort)]));
+    }
 
     #[test]
     fn model_errors_map_by_status() {

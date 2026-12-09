@@ -550,7 +550,10 @@ function registerTaskTools(pi: ExtensionAPI) {
       "tests or a build: you are told when it ends, with its exit code and last output, and your turn " +
       "stays open until then. notify false is for something that runs until stopped, such as a server or " +
       "a watcher: it does not keep your turn open, and runs until you call task_stop (you are told if it " +
-      "exits by itself). You never need to poll: you are told when a task ends. Do not sleep or loop to " +
+      "exits by itself). Anything the command leaves running when it exits is ended; a program that puts " +
+      "itself in the background, such as `docker compose up -d` or `pg_ctl start`, belongs in bash, or run " +
+      "it in the foreground as a task with notify false. " +
+      "You never need to poll: you are told when a task ends. Do not sleep or loop to " +
       "wait for one; keep working, and read its log file with your normal tools when you need detail. " +
       "Optionally give timeout_secs: the task is stopped when it passes. Tasks stop when the sandbox " +
       "sleeps.",

@@ -275,7 +275,10 @@ mod tests {
             .collect();
         assert_eq!(
             left,
-            vec![("task.started".to_owned(), None, 1), ("task.ended".to_owned(), None, 2)]
+            vec![
+                ("task.started".to_owned(), None, 1),
+                ("task.ended".to_owned(), None, 2)
+            ]
         );
     }
 }

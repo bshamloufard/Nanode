@@ -426,15 +426,24 @@ ids are `t-` and six random lower-case base32 characters.
 
 **Limits.** 8 running tasks on a machine (a 9th `task_start` is refused
 with `quota_exceeded`); the daemon remembers the 32 most recent ended ones
-and deletes the log of one it forgets; `timeout_secs`, when given, stops the
-task when it passes (`timed_out`).
+and deletes the log of one it forgets. An ended task whose notice the agent
+has not had is kept beyond the 32, up to 32 more; past that the oldest are
+forgotten and the next notice says how many ended unseen. `timeout_secs`,
+when given, stops the task when it passes (`timed_out`).
 
 **Ends.** A task ends when it exits (`exited`, with its exit code; 128 plus
 the signal for one a signal killed), when the agent or the user stops it
 (`stopped`; the whole tree gets SIGTERM, then SIGKILL 3 seconds later), at
 its timeout (`timed_out`), or when a daemon that starts finds it gone
-(`lost`). The running tasks are kept in `run/tasks.json`. Ending or aborting
-a run stops no task; tasks keep no machine awake and stop when it sleeps.
+(`lost`). When a task's command exits, anything it left running (whatever
+carries its mark, `setsid`'d or not) is ended with it: a program that puts
+itself in the background, such as `docker compose up -d` or `pg_ctl start`,
+belongs in `bash`, or runs in the foreground as a task with `notify: false`;
+the `task_start` description says so. The running tasks are kept in
+`run/tasks.json`, with how much of each log the agent read. Ending or
+aborting a run stops no task; tasks keep no machine awake and stop when it
+sleeps. An abort of a run also ends what its tasks hold: the tasks running
+then keep no later run open (they are still told of when they end).
 `shutdown` and a lost firewall end every task (`stopped`, with no
 `stopped_by`).
 
@@ -464,6 +473,12 @@ three points:
      `abort` are sent, as Pi's `abort` waits for the hook): nothing;
    - Pi exits or the daemon stops: nothing;
    - the extension closes the connection.
+
+   While a run is being aborted, Pi is gone or the daemon stops, the
+   answer is nothing even when notices wait, and they are not taken: the
+   next run gets them. Notices whose answer could not be written (the
+   connection is gone) wait again too.
+
    With nothing waiting and no such task running it answers nothing, at
    once. The extension passes `hold: false` when Pi will go on by itself
    (its event says `continue`, or messages are pending): the notices
@@ -489,7 +504,7 @@ turn's id when a turn is open, none otherwise.
 
 | `method` | `params` | `result` |
 |---|---|---|
-| `task.start` | `command`, `title?`, `notify?`, `timeout_secs?`, `item_id` (the tool call's id) | `task_id`, `log_path`, `text` |
+| `task.start` | `command`, `title?`, `notify?`, `timeout_secs?`, `item_id` (the tool call's id; `task.started` names it as its item's id) | `task_id`, `log_path`, `text` |
 | `task.output` | `task_id?` | `text`, and `task` (`TaskInfo`) with an id |
 | `task.stop` | `task_id` | `text`, `task` (as it is after the stop) |
 | `notes.take` | `at` (`tool` or `start`), `record?` (default true; `tool` only) | `text`, empty for nothing |

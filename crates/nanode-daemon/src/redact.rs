@@ -380,6 +380,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_range_of_bytes_is_scrubbed_of_values_it_only_partly_holds() {
+        let r = Redactor::default();
+        assert_eq!(r.longest(), 0);
+        assert_eq!(r.bytes_in(b"plain \xff", 0..7), "plain \u{FFFD}");
+        r.add_secrets([("A", "dummy-secret"), ("B", "dummy")]);
+        assert_eq!(r.longest(), "dummy-secret".len());
+        let window = b"ab dummy-secret cd";
+        // Whole, cut at its start, cut at its end, a byte of it.
+        assert_eq!(r.bytes_in(window, 0..window.len()), "ab [redacted:A] cd");
+        assert_eq!(r.bytes_in(window, 0..5), "ab [redacted:A]");
+        assert_eq!(r.bytes_in(window, 10..18), "[redacted:A] cd");
+        assert_eq!(r.bytes_in(window, 9..10), "[redacted:A]");
+        assert_eq!(r.bytes_in(window, 0..3), "ab ");
+        assert_eq!(r.bytes_in(window, 15..40), " cd");
+        assert_eq!(r.bytes_in(window, 40..50), "");
+    }
+
+    #[test]
     fn a_stream_is_held_from_an_end_that_could_start_a_value() {
         let r = Redactor::default();
         assert_eq!(r.hold_from("nothing known"), 13);

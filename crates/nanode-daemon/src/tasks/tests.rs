@@ -592,6 +592,35 @@ async fn a_new_daemon_ends_what_an_earlier_one_ran_and_reports_it_lost() {
     assert_eq!(again.list().len(), 2);
     assert!(lock(&reports).is_empty());
     assert_eq!(again.take_notes(false), "");
+    // What an ended task printed is read from its log, and what the agent
+    // read of it is remembered across daemons.
+    let done = again
+        .list()
+        .into_iter()
+        .find(|t| t.task_id == ended_one)
+        .expect("remembered");
+    assert_eq!(done.output_bytes, "done\n".len() as u64);
+    let reply = again
+        .call("task.output", &json!({"task_id": ended_one}))
+        .await
+        .expect("output");
+    assert!(
+        reply["text"].as_str().unwrap_or_default().contains("done\n"),
+        "{reply}"
+    );
+    drop(again);
+    let (third, _) = place.tasks(Limits::default());
+    let reply = third
+        .call("task.output", &json!({"task_id": ended_one}))
+        .await
+        .expect("output");
+    assert!(
+        reply["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("No new output"),
+        "{reply}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -607,6 +636,8 @@ async fn ended_tasks_beyond_the_limit_are_forgotten_with_their_logs() {
     for _ in 0..3 {
         let t = tasks.start(params("echo hi")).await.expect("starts");
         ended(&tasks, &t.task_id).await;
+        // The agent was told of it.
+        assert!(tasks.take_notes(false).contains(&t.task_id));
         logs.push((t.task_id, t.log_path));
     }
     let deadline = Instant::now() + PATIENCE;
@@ -617,6 +648,34 @@ async fn ended_tasks_beyond_the_limit_are_forgotten_with_their_logs() {
     let ids: Vec<String> = tasks.list().into_iter().map(|t| t.task_id).collect();
     assert_eq!(ids, vec![logs[1].0.clone(), logs[2].0.clone()]);
     assert!(logs[1].1.exists() && logs[2].1.exists());
+
+    // Ones the agent was not told of are kept, up to as many more; then
+    // the oldest go, and the next notice says how many.
+    let mut untold = Vec::new();
+    for _ in 0..5 {
+        let t = tasks.start(params("echo hi")).await.expect("starts");
+        ended(&tasks, &t.task_id).await;
+        untold.push(t.task_id);
+    }
+    let ids: Vec<String> = tasks.list().into_iter().map(|t| t.task_id).collect();
+    assert_eq!(
+        ids,
+        untold[1..].to_vec(),
+        "the told ones go first, then the oldest untold"
+    );
+    let notice = tasks.take_notes(false);
+    assert!(
+        notice.contains("1 earlier background tasks ended and are no longer remembered"),
+        "{notice}"
+    );
+    for id in &untold[1..] {
+        assert!(notice.contains(id.as_str()), "{notice}");
+    }
+    assert!(!notice.contains(untold[0].as_str()), "{notice}");
+    // Told now: back to the limit at the next end.
+    let t = tasks.start(params("echo hi")).await.expect("starts");
+    ended(&tasks, &t.task_id).await;
+    assert_eq!(tasks.list().len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -629,7 +688,7 @@ async fn a_wait_ends_with_a_notice_a_refusal_or_its_limit() {
         ..Limits::default()
     });
     // Nothing runs: nothing to wait for, even when allowed.
-    tasks.set_hold_allowed(true);
+    tasks.set_gate(true, true);
     assert_eq!(tasks.settle(true).await, "");
     // A server does not hold.
     let server = tasks
@@ -643,7 +702,7 @@ async fn a_wait_ends_with_a_notice_a_refusal_or_its_limit() {
     assert_eq!(tasks.settle(true).await, "");
 
     // A task with notify holds until it ends.
-    tasks.set_hold_allowed(true);
+    tasks.set_gate(true, true);
     let short = tasks
         .start(params("sleep 0.3; echo finished"))
         .await
@@ -669,7 +728,7 @@ async fn a_wait_ends_with_a_notice_a_refusal_or_its_limit() {
     assert!(!tasks.holding());
 
     // Not holding (`hold: false`) gives what is there, without waiting.
-    let long = tasks.start(params("sleep 300")).await.expect("starts");
+    let older = tasks.start(params("sleep 300")).await.expect("starts");
     assert_eq!(tasks.settle(false).await, "");
 
     // The core ends a wait (an input, an abort): empty.
@@ -682,7 +741,7 @@ async fn a_wait_ends_with_a_notice_a_refusal_or_its_limit() {
         assert!(Instant::now() < deadline, "no wait");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    tasks.set_hold_allowed(false);
+    tasks.set_gate(true, false);
     assert_eq!(
         tokio::time::timeout(PATIENCE, wait)
             .await
@@ -692,9 +751,60 @@ async fn a_wait_ends_with_a_notice_a_refusal_or_its_limit() {
     );
     assert_eq!(tasks.settle(true).await, "", "not allowed: no wait");
 
+    // Released (an abort, the harness gone, the daemon stopping) while a
+    // notice waits: nothing, and the notice stays for the next run.
+    tasks.set_gate(true, true);
+    let quick = tasks.start(params("echo quick")).await.expect("starts");
+    let wait = tokio::spawn({
+        let tasks = tasks.clone();
+        async move { tasks.settle(true).await }
+    });
+    // That wait gets `quick`'s notice; the next one waits for `long`.
+    let notice = tokio::time::timeout(PATIENCE, wait)
+        .await
+        .expect("ends")
+        .expect("task");
+    assert!(notice.contains(&quick.task_id), "{notice}");
+    let wait = tokio::spawn({
+        let tasks = tasks.clone();
+        async move { tasks.settle(true).await }
+    });
+    let deadline = Instant::now() + PATIENCE;
+    while !tasks.holding() {
+        assert!(Instant::now() < deadline, "no wait");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tasks.set_gate(false, false);
+    assert_eq!(
+        tokio::time::timeout(PATIENCE, wait)
+            .await
+            .expect("ends")
+            .expect("task"),
+        "",
+        "an abort ends a wait"
+    );
+    let pending = tasks.start(params("echo pending")).await.expect("starts");
+    ended(&tasks, &pending.task_id).await;
+    assert_eq!(tasks.settle(true).await, "", "a notice waits, and is not given");
+    tasks.set_gate(true, true);
+    let notice = tasks.take_notes(true);
+    assert!(
+        notice.contains(&pending.task_id),
+        "kept for the next run: {notice}"
+    );
+
+    // An abort ends what the running tasks hold.
+    tasks.stop_holding();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_millis(300), tasks.settle(true)).await,
+        Ok(String::new()),
+        "after an abort, a task holds no run"
+    );
+    let long = tasks.start(params("sleep 300")).await.expect("starts");
+
     // At its limit, a wait ends with a notice naming what still runs, and
     // those tasks hold no run from then on.
-    tasks.set_hold_allowed(true);
+    tasks.set_gate(true, true);
     let notice = tokio::time::timeout(PATIENCE, tasks.settle(true))
         .await
         .expect("ends");
@@ -703,6 +813,10 @@ async fn a_wait_ends_with_a_notice_a_refusal_or_its_limit() {
         "{notice}"
     );
     assert!(!notice.contains(&server.task_id), "{notice}");
+    assert!(
+        !notice.contains(&older.task_id),
+        "the abort ended what it held: {notice}"
+    );
     assert_eq!(
         tokio::time::timeout(Duration::from_millis(300), tasks.settle(true)).await,
         Ok(String::new())
@@ -794,4 +908,229 @@ fn notices_fit_their_cap() {
     assert_eq!(human(133_000), "2m 13s");
     assert_eq!(human(3_840_000), "1h 4m");
     assert_eq!(cut_tail("héllo", 4), "llo");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_is_reported_before_its_end_with_the_items_id() {
+    let Some(place) = Place::new("a_start_is_reported_before_its_end_with_the_items_id") else {
+        return;
+    };
+    let (tasks, reports) = place.tasks(Limits::default());
+    let raw = "call with a non-ASCII id é";
+    let mut ids = Vec::new();
+    for _ in 0..20 {
+        let t = tasks
+            .start(StartParams {
+                command: "true".to_owned(),
+                item_id: Some(raw.to_owned()),
+                ..StartParams::default()
+            })
+            .await
+            .expect("starts");
+        ids.push(t.task_id);
+    }
+    for id in &ids {
+        ended(&tasks, id).await;
+    }
+    let reports = lock(&reports).clone();
+    for id in &ids {
+        let started = reports
+            .iter()
+            .position(|r| matches!(r, Report::Started(s) if &s.task_id == id))
+            .expect("started");
+        let ended = reports
+            .iter()
+            .position(|r| matches!(r, Report::Ended(e) if &e.task_id == id))
+            .expect("ended");
+        assert!(started < ended, "{reports:?}");
+    }
+    let item = crate::items::item_id(raw);
+    assert!(nanode_proto::is_valid_opaque_id(&item));
+    assert!(
+        reports
+            .iter()
+            .all(|r| !matches!(r, Report::Started(s) if s.item_id.as_deref() != Some(item.as_str()))),
+        "{reports:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn task_output_counts_bytes_whatever_the_encoding() {
+    let Some(place) = Place::new("task_output_counts_bytes_whatever_the_encoding") else {
+        return;
+    };
+    let (tasks, _) = place.tasks(Limits {
+        result_cap: 2048,
+        ..Limits::default()
+    });
+    // Invalid bytes, and a character cut at the end: each shown as U+FFFD,
+    // longer than the bytes it stands for.
+    let odd = tasks
+        .start(params("printf 'ok\\377\\376\\375a\\342\\202'"))
+        .await
+        .expect("starts");
+    ended(&tasks, &odd.task_id).await;
+    let reply = tasks
+        .call("task.output", &json!({"task_id": odd.task_id}))
+        .await
+        .expect("output");
+    let text = reply["text"].as_str().unwrap_or_default();
+    assert!(text.contains("ok\u{FFFD}\u{FFFD}\u{FFFD}a\u{FFFD}"), "{text}");
+    assert!(!text.contains("earlier bytes"), "{text}");
+    // More of them than fit: what is left out is counted in bytes.
+    let many = tasks
+        .start(params("head -c 3000 /dev/zero | tr '\\0' '\\377'"))
+        .await
+        .expect("starts");
+    ended(&tasks, &many.task_id).await;
+    let reply = tasks
+        .call("task.output", &json!({"task_id": many.task_id}))
+        .await
+        .expect("output");
+    let text = reply["text"].as_str().unwrap_or_default();
+    assert!(text.len() <= 2048, "{}", text.len());
+    let shown = text.matches('\u{FFFD}').count();
+    assert_eq!(shown, 1024 / 3);
+    assert!(
+        text.contains(&format!("[{} earlier bytes of new output", 3000 - shown)),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_lossy_tail_counts_the_bytes_it_shows() {
+    assert_eq!(lossy_tail(b"ab\xe2\x82\xac", 3), ("\u{20ac}".to_owned(), 3));
+    assert_eq!(lossy_tail(b"ab\xe2\x82\xac", 4), ("b\u{20ac}".to_owned(), 4));
+    assert_eq!(lossy_tail(b"\xff\xff", 4), ("\u{FFFD}".to_owned(), 1));
+    assert_eq!(lossy_tail(b"a\xe2\x82", 10), ("a\u{FFFD}".to_owned(), 3));
+    assert_eq!(lossy_tail(b"\xe2\x82\xacz", 2), ("z".to_owned(), 1));
+    assert_eq!(lossy_tail(b"", 10), (String::new(), 0));
+    for (bytes, cap) in [(&b"x\xffy\xc3\xa9\xf0\x9f"[..], 5), (&b"\xc3\xa9\xc3\xa9"[..], 3)] {
+        let (text, used) = lossy_tail(bytes, cap);
+        assert!(text.len() <= cap);
+        assert_eq!(text, String::from_utf8_lossy(&bytes[bytes.len() - used..]));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_scrubs_a_secret_its_range_only_partly_holds() {
+    let Some(place) = Place::new("a_read_scrubs_a_secret_its_range_only_partly_holds") else {
+        return;
+    };
+    let (tasks, _) = place.tasks(Limits::default());
+    let redactor = Redactor::default();
+    redactor.add_secrets([("NANODE_DUMMY_SECRET", "nanode-dummy-value")]);
+    let t = tasks
+        .start(params("printf 'xx %s yy' \"$NANODE_DUMMY_SECRET\""))
+        .await
+        .expect("starts");
+    ended(&tasks, &t.task_id).await;
+    let read = |offset: u64, limit: u64| {
+        let tasks = tasks.clone();
+        let redactor = redactor.clone();
+        let task_id = t.task_id.clone();
+        async move {
+            tasks
+                .read(
+                    &TaskRead {
+                        task_id,
+                        offset: Some(offset),
+                        limit: Some(limit),
+                    },
+                    &redactor,
+                )
+                .await
+                .expect("reads")
+        }
+    };
+    let redacted = "[redacted:NANODE_DUMMY_SECRET]";
+    // Across the start of the secret, and across its end.
+    let head = read(0, 8).await;
+    assert_eq!(
+        (head.text.as_str(), head.next_offset),
+        ("xx [redacted:NANODE_DUMMY_SECRET]", 8)
+    );
+    let rest = read(8, 100).await;
+    assert_eq!(rest.text, format!("{redacted} yy"));
+    assert_eq!(rest.next_offset, "xx nanode-dummy-value yy".len() as u64);
+    // A byte at a time: no piece of it.
+    let whole = "xx nanode-dummy-value yy";
+    for offset in 0..whole.len() as u64 {
+        let one = read(offset, 1).await;
+        assert_eq!(one.next_offset, offset + 1);
+        let i = usize::try_from(offset).expect("small");
+        if (3..21).contains(&i) {
+            assert_eq!(one.text, redacted, "at {offset}");
+        } else {
+            assert_eq!(one.text, &whole[i..=i], "at {offset}");
+        }
+    }
+}
+
+/// A connection whose writes fail.
+struct Broken;
+
+impl tokio::io::AsyncWrite for Broken {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_notice_whose_answer_cannot_be_written_waits_again() {
+    let Some(place) = Place::new("a_notice_whose_answer_cannot_be_written_waits_again") else {
+        return;
+    };
+    let (tasks, _) = place.tasks(Limits::default());
+    tasks.set_gate(true, true);
+    let t = tasks.start(params("echo hi")).await.expect("starts");
+    ended(&tasks, &t.task_id).await;
+    let (read, _peer) = tokio::io::duplex(64);
+    let sent = tokio::time::timeout(PATIENCE, serve_settle(&tasks, json!({}), read, Broken))
+        .await
+        .expect("answers");
+    assert!(sent.is_err());
+    let notice = tasks.take_notes(false);
+    assert!(notice.contains(&t.task_id), "{notice}");
+    assert_eq!(tasks.take_notes(false), "", "once");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_returns_with_every_end_reported() {
+    let Some(place) = Place::new("a_shutdown_returns_with_every_end_reported") else {
+        return;
+    };
+    let (tasks, reports) = place.tasks(Limits::default());
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        ids.push(tasks.start(params("sleep 300")).await.expect("starts").task_id);
+    }
+    tasks.shutdown().await;
+    let reports = lock(&reports).clone();
+    for id in &ids {
+        assert!(
+            reports.iter().any(
+                |r| matches!(r, Report::Ended(e) if &e.task_id == id && e.status == TaskEndStatus::Stopped)
+            ),
+            "{id}: {reports:?}"
+        );
+    }
 }

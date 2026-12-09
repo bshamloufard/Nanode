@@ -106,7 +106,8 @@ pub fn read_answer(outcome: Result<Value, ErrorInfo>) -> Answer {
 /// Scrubs what the agent can write into a message that is not an event or
 /// a delta (those are scrubbed where they are made): a request's params
 /// (an approval's text, a pull request's title and body, an artifact's
-/// name), an answer's result and error, a restore's error and warnings.
+/// name), an answer's result and error, a restore's error and warnings,
+/// the background tasks' commands and titles in a status.
 pub fn scrub_message(redactor: &Redactor, msg: DaemonToControl) -> DaemonToControl {
     match msg {
         DaemonToControl::Req(req) => {
@@ -133,6 +134,14 @@ pub fn scrub_message(redactor: &Redactor, msg: DaemonToControl) -> DaemonToContr
                 e.message = redactor.text(&e.message);
             }
             DaemonToControl::Res(res)
+        }
+        // The background tasks' commands and titles are the agent's.
+        DaemonToControl::Status(mut status) => {
+            for task in &mut status.tasks {
+                task.command = redactor.text(&task.command);
+                task.title = redactor.text(&task.title);
+            }
+            DaemonToControl::Status(status)
         }
         DaemonToControl::RestoreDone(mut done) => {
             if let Some(e) = &mut done.error {
