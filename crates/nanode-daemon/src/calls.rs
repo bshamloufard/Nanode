@@ -137,7 +137,12 @@ mod tests {
     async fn a_running_call_of_the_right_tool_is_claimed_once() {
         let calls = Calls::default();
         calls.started("toolu_1", "run_subagent");
-        assert!(calls.claim("toolu_1", "run_subagent", Duration::ZERO).await.is_ok());
+        assert!(
+            calls
+                .claim("toolu_1", "run_subagent", Duration::ZERO)
+                .await
+                .is_ok()
+        );
         let again = calls
             .claim("toolu_1", "run_subagent", Duration::ZERO)
             .await
@@ -153,17 +158,32 @@ mod tests {
         assert!(wrong.message.contains("`bash` call"), "{wrong:?}");
         // A wrong guess does not use the call up for its own tool.
         calls.started("toolu_3", "task_start");
-        assert!(calls.claim("toolu_3", "start_thread", Duration::ZERO).await.is_err());
+        assert!(
+            calls
+                .claim("toolu_3", "start_thread", Duration::ZERO)
+                .await
+                .is_err()
+        );
         assert!(calls.claim("toolu_3", "task_start", Duration::ZERO).await.is_ok());
 
         // Ended, or never there: refused after the wait.
         calls.started("toolu_4", "start_thread");
         calls.ended("toolu_4");
-        assert!(calls.claim("toolu_4", "start_thread", Duration::from_millis(50)).await.is_err());
+        assert!(
+            calls
+                .claim("toolu_4", "start_thread", Duration::from_millis(50))
+                .await
+                .is_err()
+        );
         assert!(calls.claim("", "start_thread", Duration::ZERO).await.is_err());
         calls.started("toolu_5", "run_subagent");
         calls.clear();
-        assert!(calls.claim("toolu_5", "run_subagent", Duration::ZERO).await.is_err());
+        assert!(
+            calls
+                .claim("toolu_5", "run_subagent", Duration::ZERO)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

@@ -514,9 +514,6 @@ function registerAgentTools(pi: ExtensionAPI) {
       if (CHILD) {
         throw new Error(NOT_FOR_CHILD);
       }
-      if (params.title.trim() === "") {
-        throw new Error("title is empty");
-      }
       const invalid = invalidPrompt(params.prompt, "thread");
       if (invalid !== undefined) {
         throw new Error(invalid);

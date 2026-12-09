@@ -2837,7 +2837,11 @@ impl Core {
         self.calls.clear();
         self.agents.turn_ended();
         if !self.child_items.is_empty() {
-            tracing::info!(why, children = self.child_items.len(), "closing subagents' open items");
+            tracing::info!(
+                why,
+                children = self.child_items.len(),
+                "closing subagents' open items"
+            );
         }
         for (_, mut items) in std::mem::take(&mut self.child_items) {
             let outs = items.close_all(&self.redactor);
@@ -2858,8 +2862,6 @@ impl Core {
         let item_id = text("item_id").unwrap_or_default();
         let answer = if self.turn.is_none() {
             invalid("no turn is open".to_owned())
-        } else if title.trim().is_empty() {
-            invalid("title is empty".to_owned())
         } else if prompt.trim().is_empty() {
             invalid("prompt is empty: say what the new thread is to do".to_owned())
         } else if prompt.len() > crate::agents::MAX_PROMPT {

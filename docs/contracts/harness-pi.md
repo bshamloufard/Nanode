@@ -21,6 +21,7 @@ $NANODE_HOME/                      default /var/lib/nanode (local provider: a te
   notes.md                         the agent's notes file, part of the capsule
   run/                             sockets, token files, harness.pid (the harness's process group, so a new daemon can end one a killed daemon left) and tasks.json (the background tasks, see below), never in the capsule
   tasks/                           background tasks' logs, root's, readable by the agent user, never in the capsule
+  pi-agents/                       subagents' sessions (see Subagents), the agent user's, emptied when the daemon starts, never in the capsule
 $NANODE_WORKSPACE/                 default /workspace; one directory per repository
 ```
 
@@ -159,8 +160,9 @@ Retries, compaction and queued messages all happen inside it.
 `harness_usage` is the sum of the `usage` of the run's assistant
 `message_end` events (`input` as `input_tokens`, `output` as
 `output_tokens`, `cacheRead` as `cache_read_tokens`, `cacheWrite` as
-`cache_write_tokens`), with `model_calls` counting them. The daemon sends no
-`usage`; the control plane adds it from its ledger.
+`cache_write_tokens`), with `model_calls` counting them, plus the same sums
+of the turn's subagents (below). The daemon sends no `usage`; the control
+plane adds it from its ledger.
 
 ## Items
 
@@ -245,11 +247,23 @@ in the daemon, in Rust; the extension declares tools and forwards. The
 socket speaks JSON lines, one request and one answer per connection, with
 four methods in phase 1 (phase 5 adds the screen tools' methods, phase 6
 `bash.run`, and background work (decision 0026) the tasks' `task.*` and
-`notes.*`, all below):
+`notes.*`, `agent.run` and `thread.start`, all below):
 `git.credential`, `pr.open`, `approval.request`
 and `bash.check` (the question the `tool_call` hook below asks: would this
 command push to the default branch without an approval). The daemon writes
-the socket's path to `pi-agent/nanode.json`, where the extension reads it.
+the socket's path to `pi-agent/nanode.json`, where the extension reads it,
+with the subagents' directory (`agents_dir`).
+
+The socket has no caller identity: any process of the agent user can
+connect, a subagent's included. So `agent.run`, `thread.start` and
+`task.start`, which only the main agent may ask, carry `item_id`, the
+`toolCallId` of the tool call that asks, and the daemon refuses
+(`invalid_request`) one whose `item_id` is not a tool call of the main Pi
+that is running now (seen between its `tool_execution_start` and
+`tool_execution_end`), of the right tool (`run_subagent`, `start_thread`,
+`task_start`), and not named by such a request before. A request that
+comes before the daemon has read the call's `tool_execution_start` waits
+up to 5 seconds for it.
 
 | Tool | Phase | Does |
 |---|---|---|
@@ -261,6 +275,8 @@ the socket's path to `pi-agent/nanode.json`, where the extension reads it.
 | `screen_*` | 5 | Screenshot, mouse and keyboard: the pixel fallback |
 | `record_screen` | 5 | Records the display to H.264 MP4 and publishes it as a video artifact |
 | `task_start`, `task_output`, `task_stop` | 0026 | Background tasks: a command the daemon runs beside the agent (below) |
+| `run_subagent` | 0026 | Runs a subagent, a second Pi in the machine, for one job, and returns its final message (below) |
+| `start_thread` | 0026 | Starts a new, independent thread for unrelated work (below) |
 
 ### The shared shell
 
@@ -483,6 +499,190 @@ A `task_output` or `task_stop` answer that shows a task's end is that
 task's notice. The `tool_call` hook asks `bash.check` about `task_start`'s
 command as it does about a `bash` command.
 
+### Subagents
+
+A subagent is a second Pi in the same machine, started for one focused job,
+that returns only its final message: the main agent's context stays clean,
+and several jobs run side by side (decision 0026).
+
+| Tool | Input | Result |
+|---|---|---|
+| `run_subagent` | `title`, `prompt` (at most 32 KiB), `context?` (`fresh`, the default, or `fork`) | The subagent's final message, once it has ended |
+
+Pi runs the tool calls of one assistant message in parallel, so several
+`run_subagent` calls in one message run side by side. The tool's
+description says to give parallel subagents work that does not overlap,
+that a fork re-reads the whole context and is for substantial work that
+needs it (a fresh subagent is cheaper for anything self-contained), and
+that a result is the subagent's final message only.
+
+**How a child runs.** The daemon, not the extension, starts and owns it:
+a one-shot Pi as the agent user, in the main Pi's directory, with the main
+Pi's launch (binary, provider, model, extension, agent directory, so the
+same `models.json`, system-prompt addendum and skill, through the same
+model forwarder) and environment, plus `NANODE_AGENT_ID=<the run_subagent
+item id>` and `NANODE_TERMINAL=<machine key>-agent-<random>`, in a process
+group of its own, standard input `/dev/null` (with a pipe open a one-shot
+Pi waits for it forever). The arguments are made from the main Pi's, so
+they cannot drift. A fresh child:
+
+```
+pi --mode json -p --session-dir $NANODE_HOME/pi-agents --session-id <new uuid> \
+   --provider nanode --model <the main Pi's> --no-approve --no-extensions -e <extensions dir>/index.ts \
+   --tools read,bash,edit,write,grep,find,ls "<message>"
+```
+
+Its message is:
+
+```text
+[Nanode: you are a subagent]
+You were started by the main agent of this thread to do one job. You work in the same checkout as the main agent, and other subagents may be working in it too: change only what your job needs. Your shell is private and nothing persists between commands. You cannot ask the user anything, start subagents, threads or background tasks, or open pull requests. When you are done, reply with a final message: it is the only thing the main agent will see, so put everything it needs there (what you found, file paths, what you changed, what you could not do). Your job:
+
+<prompt>
+```
+
+It begins with `[`, so Pi never reads it as a flag or a file (`-`, `@`).
+`--tools` hides every other tool; the listed `bash` is the extension's.
+
+**A fork** (`context: "fork"`) starts from a copy of the main agent's
+conversation, so that work that needs it is delegated without explaining it
+again. Inside the tool call, the assistant message that makes the call is
+already the last entry of the main session file. The extension writes a
+copy holding every entry before that message (so no call is left without
+its result; other calls of the same message go with it), byte for byte,
+under a new header (`id` a new uuid, `timestamp` now, `parentSession` the
+main file), to `pi-agents/fork_<uuid>.jsonl`, and passes its path. The
+daemon takes only a regular file (not a link) directly in `pi-agents/` with
+a `.jsonl` name, and never opens it itself. The child gets exactly the main
+Pi's other arguments and no `--tools`, so its system prompt and tool list
+are the main agent's byte for byte and the model's prompt cache is reused:
+
+```
+pi --mode json -p --session-dir $NANODE_HOME/pi-agents --session <copy> \
+   --provider nanode --model <the main Pi's> --no-approve --no-extensions -e <extensions dir>/index.ts "<message>"
+```
+
+Its message is the new user message (after a copy that ends on a user or
+tool-result message, two user messages in a row; the model takes that):
+
+```text
+[Nanode: you are a fork]
+You are a copy of the main agent, started by its `run_subagent` call to do one job with what you already know from the conversation above. Tool calls above are history: their processes, terminals and background tasks belong to the main agent, not to you. Your `bash` runs each command in a fresh private shell. Several tools (subagents, threads, background tasks, approvals, pull requests, the screen) will refuse you. Do only this job, then reply with a final message: it is the only thing the main agent will see. Your job:
+
+<prompt>
+```
+
+**Child mode.** With `NANODE_AGENT_ID` set the extension:
+
+- runs `bash` with Pi's own local operations, a process per command, not in
+  the shared `agent` terminal (the user's to see, one command at a time);
+  the tool's name, description and schema are unchanged;
+- refuses, with the error `Not available to a subagent: report back to the
+  main agent.` (its `tool_call` hook blocks them), `run_subagent`,
+  `start_thread`, `task_start`, `task_output`, `task_stop`,
+  `request_approval`, `open_pull_request`, `record_screen`,
+  `record_setup_step` and every `browser_*` and `screen_*` tool. A fresh
+  child does not see them; a fork does, as its tool list is the main
+  agent's, and cannot fork;
+- asks no `notes.take` and no `notes.settle`: notices are the main
+  agent's. `bash.check` is asked as for the main agent.
+
+A child cannot be asked for an approval: it runs no RPC, so no dialog
+reaches the daemon. The daemon refuses its `agent.run`, `thread.start` and
+`task.start` (above).
+
+**The result.** The child's standard output is JSON lines: the session
+header, then the records of RPC mode (`agent_start`, `message_*`,
+`tool_execution_*`, `turn_end`, `agent_end`), then
+`{"type":"agent_settled","aborted":false}`. Pi exits 0 also when its model
+call failed, so the result is read from the records, never from the exit
+code: the text of the last assistant `message_end`, cut to 24 KiB (its
+start, then a line saying it was cut). There is no final message when that
+message has `stopReason` `error` (its `errorMessage` is quoted) or
+`aborted`, when it has no text, when there is none, when `agent_settled`
+never came (a crash, a kill: exit 143 and no `agent_settled` after
+SIGTERM), or when the child was ended (below). The tool's result is then an
+error that says so, such as `The subagent ended without a final message:
+timed out after 30 minutes.`; nothing is made up. The child's usage (the
+sum over its assistant messages) is in the result's `details.usage` and in
+the turn's `harness_usage`.
+
+**Limits.** 4 children run at once on a machine; a further call waits, in
+the order the calls came, for a place, and an abort ends its wait. 16 start
+in one turn; a 17th is refused (`quota_exceeded`). A child runs at most 30
+minutes. Depth 1: a child cannot start one.
+
+**Lifetime.** A child lives inside the tool call that started it. Its whole
+tree (its process group, then every process with its mark, `setsid`'d ones
+included) gets SIGTERM and, 2 seconds later, SIGKILL when the extension
+closes the request's connection (that is how an abort arrives: Pi's `abort`
+fires the tool's signal and waits for the tool to return, so the extension
+closes the connection and returns at once), when the turn ends or is
+aborted, when the main Pi exits, at its time limit, at `shutdown` and when
+the firewall is lost. A child that settled and does not exit within 5
+seconds is ended too. What it left is ended by its mark when it is gone, and
+a daemon that starts ends what an earlier one's children left. While a
+child runs, the main agent's `run_subagent` call runs, which counts as
+activity, and so does the child's output.
+
+**Sessions.** A child's session file is in `$NANODE_HOME/pi-agents/`, the
+agent user's, never in `pi-sessions/` (the capsule saves the one session
+there whose header id is the thread's): `<timestamp>_<id>.jsonl` for a
+fresh child, the copy for a fork. It is removed when the child ends, and
+the directory is emptied when the daemon starts.
+
+**Items.** The `run_subagent` call is a `tool_call` item of the main agent,
+channel `agent`, its title the subagent's `title`, its output the result.
+Each tool call the child makes is a `tool_call` item of the same open turn
+with `agent_id` set to the `run_subagent` item's id, made from the child's
+records as the main agent's are (deltas and caps alike). Its id is made
+from the agent's id and the child's `toolCallId` (`<agent id>/<call id>`,
+which is not a valid opaque id, so it is made one the way any tool call's
+id is: up to 40 of its letters and digits, `-`, and a 64-bit hash), so it is unique in
+the thread. A child's `bash` item has no `terminal_id`. The child's text
+and thinking make no item. A child's item still open when it ends is
+completed with `status: error`; nothing is sent once its turn is closed.
+
+**Socket method.**
+
+| `method` | `params` | `result` |
+|---|---|---|
+| `agent.run` | `item_id` (the `run_subagent` call), `title`, `prompt`, `context?`, `session_file?` (a fork's copy) | `text`, `failed` (true: `text` says why there is no final message), `usage` (`HarnessUsage`) |
+
+The connection is held open, like `bash.run`'s, until the one answer line,
+which comes when the child has ended. Closing it first aborts: a wait for
+a place ends, a running child is ended. The extension returns a result
+with `failed` as an error result (`isError`), with `details.usage`.
+
+### Starting a thread
+
+`start_thread` starts a new, independent thread, a separate agent on a
+separate machine, for work unrelated to the current job whose results go to
+the user (daemon-protocol.md, Starting a thread).
+
+| Tool | Input | Result |
+|---|---|---|
+| `start_thread` | `title`, `prompt` (at most 32 KiB, not blank), `base_branch?` | The new thread's id and title |
+
+The extension sends `thread.start` (`title`, `prompt`, `base_branch?`,
+`item_id`); the daemon checks that a turn is open and the `item_id` rule
+above, sends the daemon request `thread.start` (key `thread-…`, kept
+across reconnects like any request), and answers with `thread_id`, or with
+the control plane's refusal, code and message (`invalid_request`,
+`quota_exceeded` past 4 threads since the user last wrote,
+`repo_not_accessible`, `github_error`), which reaches the model as the
+tool's error. The result tells the model that the new thread is a separate
+agent on a separate machine that starts from the repository's branch
+(`base_branch`, else the thread's base branch), not from its uncommitted or
+unpushed files, that it reports to the user, and that nothing comes back
+from it. The description says to use it only for work unrelated to the
+current job that the user should get separately, and to push the branch
+and pass it as `base_branch` when the new thread must build on it.
+
+| `method` | `params` | `result` |
+|---|---|---|
+| `thread.start` | `title`, `prompt`, `base_branch?`, `item_id` (the `start_thread` call) | `thread_id` |
+
 If a run is aborted while a dialog of the extension is open (an approval
 being waited for), Pi does not cancel the dialog itself and the run stays
 blocked: the daemon answers every open dialog as cancelled and sends
@@ -508,7 +708,16 @@ server with `notify: false`) rather than waiting in `bash` or using `&`,
 that the agent is told when a task ends and never polls, that tasks stop
 when the sandbox sleeps, and that a Nanode notice is automated
 information, not the user and not permission for anything; the
-system-prompt addendum says the last two in one line.
+system-prompt addendum says the last two in one line. It also says how to
+choose: a slow command, `task_start`; a focused job that would clutter the
+context (searching a codebase, reviewing a diff, verifying a fix), a fresh
+`run_subagent`, several in one message to run them in parallel; a job that
+needs what the agent already knows, a fork (which costs the whole context
+again); unrelated work the user should get separately, `start_thread`;
+small things, the agent itself. Subagents share the checkout: parallel ones
+get work that does not overlap, they are best for reading, review and
+verification, at most one edits files at a time, and their results, a
+final message only, are checked by the agent where it matters.
 
 ## Not yet verified against the real API
 

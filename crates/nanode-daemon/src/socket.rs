@@ -32,7 +32,7 @@
 //! | `bash.check` | `command` | `block` and, when it blocks, `reason` |
 //! | `record_setup_step` | `command` | `recorded`, and `new`: false when it was recorded before |
 //! | `notes.take` | `at` (`tool` or `start`), `record?` (default true) | `text`: a recording's note and the background tasks' notices, empty for none |
-//! | `thread.start` | `title`, `prompt`, `base_branch?`, `item_id` | `thread_id`, `text` |
+//! | `thread.start` | `title`, `prompt`, `base_branch?`, `item_id` | `thread_id` |
 //! | `browser.*`, `screen.*`, `record.*` | see `tools.rs` | `text`, and `image` for a screenshot |
 
 use std::os::unix::fs::PermissionsExt;
@@ -146,12 +146,10 @@ async fn serve_one(
         Ok(request) if request.method == agents::RUN => {
             return agents::serve_run(&agents, &calls, request.params, read, write).await;
         }
-        Ok(request) if tasks::serves(&request.method) => {
-            match main_agents_only(&calls, &request).await {
-                Ok(()) => tasks.call(&request.method, &request.params).await,
-                Err(e) => Err(e),
-            }
-        }
+        Ok(request) if tasks::serves(&request.method) => match main_agents_only(&calls, &request).await {
+            Ok(()) => tasks.call(&request.method, &request.params).await,
+            Err(e) => Err(e),
+        },
         Ok(request) => match main_agents_only(&calls, &request).await {
             Ok(()) => {
                 let (tx, rx) = oneshot::channel();

@@ -396,7 +396,9 @@ impl Agents {
         };
         let prompt = p.prompt.trim();
         if prompt.is_empty() {
-            return Err(invalid("prompt is empty: say what the subagent is to do".to_owned()));
+            return Err(invalid(
+                "prompt is empty: say what the subagent is to do".to_owned(),
+            ));
         }
         if p.prompt.len() > MAX_PROMPT {
             return Err(invalid(format!(
@@ -765,7 +767,12 @@ impl Reading {
 /// The main agent's result: the child's final message, cut to the cap, or
 /// (failed) why there is none. Never made up.
 fn answer(reading: &Reading, why: Option<&Why>, exit: Option<&str>, limits: &Limits) -> (String, bool) {
-    let fail = |why: String| (format!("The subagent ended without a final message: {why}."), true);
+    let fail = |why: String| {
+        (
+            format!("The subagent ended without a final message: {why}."),
+            true,
+        )
+    };
     match why {
         Some(Why::Timeout) => return fail(format!("timed out after {}", human(limits.timeout))),
         Some(Why::Gone) => return fail("it was stopped because its tool call was aborted".to_owned()),
@@ -881,7 +888,10 @@ pub fn check_fork_file(dir: &Path, given: &str) -> Result<PathBuf, ErrorInfo> {
     let refuse = |why: &str| {
         ErrorInfo::new(
             codes::INVALID_REQUEST,
-            format!("session_file {why}: a fork's copy must be a file directly in {}", dir.display()),
+            format!(
+                "session_file {why}: a fork's copy must be a file directly in {}",
+                dir.display()
+            ),
         )
     };
     let path = PathBuf::from(given);
@@ -946,7 +956,12 @@ struct Spawned {
 /// Starts a child as the agent user, in a process group of its own, with
 /// standard input `/dev/null`. Its standard error goes to the log, as the
 /// main Pi's does.
-fn spawn(runner: &Runner, launch: &Launch, args: &[String], env: &[(String, String)]) -> anyhow::Result<Spawned> {
+fn spawn(
+    runner: &Runner,
+    launch: &Launch,
+    args: &[String],
+    env: &[(String, String)],
+) -> anyhow::Result<Spawned> {
     let mut cmd = runner.command(&launch.program, &launch.cwd);
     cmd.args(args)
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
@@ -998,7 +1013,7 @@ fn human(d: Duration) -> String {
     let s = d.as_secs();
     if d.as_millis() < 1000 {
         format!("{} ms", d.as_millis())
-    } else if s < 60 || s % 60 != 0 {
+    } else if s < 60 || !s.is_multiple_of(60) {
         format!("{s} seconds")
     } else if s == 60 {
         "1 minute".to_owned()

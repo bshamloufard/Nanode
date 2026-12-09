@@ -564,7 +564,10 @@ async fn a_task_the_agent_stops_gives_no_notice() {
     let s = Setup::start(pi, false, &[ROOT_AGENT]).await;
     // A first run starts it, without keeping the run open.
     s.cp.push_replies([
-        tool("task_start", json!({"command": "echo stop-me; sleep 300", "notify": false})),
+        tool(
+            "task_start",
+            json!({"command": "echo stop-me; sleep 300", "notify": false}),
+        ),
         say("Started it."),
     ]);
     s.cp.input(1, MessageMode::Queue, "start it");
@@ -606,10 +609,12 @@ async fn a_task_the_agent_stops_gives_no_notice() {
     // Nor at the start of the next run.
     s.cp.input(3, MessageMode::Queue, "anything else?");
     let turn2 =
-        s.cp.wait_event("turn.started", |e| e.turn_id != Some(turn) && e.turn_id != Some(turn0))
-            .await
-            .turn_id
-            .expect("turn");
+        s.cp.wait_event("turn.started", |e| {
+            e.turn_id != Some(turn) && e.turn_id != Some(turn0)
+        })
+        .await
+        .turn_id
+        .expect("turn");
     completed(&s.cp, turn2).await;
     let requests = s.cp.model_requests();
     assert_eq!(requests.len(), 5);

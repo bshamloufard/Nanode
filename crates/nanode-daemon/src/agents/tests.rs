@@ -64,10 +64,16 @@ fn the_final_message_is_the_answer_and_usage_is_summed() {
 fn a_child_without_a_usable_final_message_fails_and_says_why() {
     let limits = Limits::default();
     // The model call failed: Pi exits 0 all the same.
-    let r = read(&[assistant("", "error", Some("400 bad request: too long")), settled()]);
+    let r = read(&[
+        assistant("", "error", Some("400 bad request: too long")),
+        settled(),
+    ]);
     let (text, failed) = answer(&r, None, Some("exit status: 0"), &limits);
     assert!(failed);
-    assert!(text.starts_with("The subagent ended without a final message"), "{text}");
+    assert!(
+        text.starts_with("The subagent ended without a final message"),
+        "{text}"
+    );
     assert!(text.contains("400 bad request: too long"), "{text}");
 
     let r = read(&[assistant("partial", "aborted", None), settled()]);
@@ -106,14 +112,22 @@ fn a_long_final_message_keeps_its_start_and_says_it_was_cut() {
     assert!(!failed);
     assert!(text.len() <= RESULT_CAP, "{}", text.len());
     assert!(text.starts_with("éé"));
-    assert!(text.ends_with("at most 24 KiB is kept]"), "{}", &text[text.len() - 120..]);
+    assert!(
+        text.ends_with("at most 24 KiB is kept]"),
+        "{}",
+        &text[text.len() - 120..]
+    );
     assert!(text.contains(&format!("it was {} bytes", long.len())));
 }
 
 #[test]
 fn tool_records_go_to_the_core_and_nothing_else_does() {
     let mut r = Reading::default();
-    for kind in ["tool_execution_start", "tool_execution_update", "tool_execution_end"] {
+    for kind in [
+        "tool_execution_start",
+        "tool_execution_update",
+        "tool_execution_end",
+    ] {
         assert!(r.record(&json!({"type": kind, "toolCallId": "c1"})));
     }
     for kind in ["message_update", "turn_start", "agent_start", "message_start"] {
@@ -359,13 +373,19 @@ async fn four_run_at_once_and_the_rest_wait_in_order() {
         // Each one asks for its place before the next.
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    until("four children", || (0..4).all(|i| place.started(&format!("a{i}")))).await;
+    until("four children", || {
+        (0..4).all(|i| place.started(&format!("a{i}")))
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!place.started("a4") && !place.started("a5"));
     place.release("a2");
     until("the fifth child", || place.started("a4")).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!place.started("a5"), "the sixth started before the fifth's place came");
+    assert!(
+        !place.started("a5"),
+        "the sixth started before the fifth's place came"
+    );
     for i in [0, 1, 3, 4, 5] {
         place.release(&format!("a{i}"));
     }
@@ -382,7 +402,10 @@ async fn four_run_at_once_and_the_rest_wait_in_order() {
         .filter(|r| matches!(r, Report::Tool { agent_id, .. } if agent_id == "a0"))
         .count();
     assert_eq!(tools, 2, "a0's tool start and end");
-    let ended = reports.iter().filter(|r| matches!(r, Report::Ended { .. })).count();
+    let ended = reports
+        .iter()
+        .filter(|r| matches!(r, Report::Ended { .. }))
+        .count();
     assert_eq!(ended, 6);
     // Their session files are gone.
     assert_eq!(std::fs::read_dir(agents.dir()).expect("dir").count(), 0);
@@ -510,7 +533,9 @@ async fn shutdown_ends_every_child() {
     let (run, _gone) = start(&agents, "e0");
     until("the child", || place.started("e0")).await;
     let pid = place.pid("e0");
-    tokio::time::timeout(PATIENCE, agents.shutdown()).await.expect("shutdown");
+    tokio::time::timeout(PATIENCE, agents.shutdown())
+        .await
+        .expect("shutdown");
     assert!(!alive(pid));
     let answer = run.await.expect("join").expect("answer");
     assert!(answer.failed && answer.text.contains("stopping"), "{answer:?}");
