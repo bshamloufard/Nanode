@@ -1,0 +1,8 @@
+{
+  "t": "req",
+  "id": 42,
+  "method": "task.read",
+  "params": {
+    "task_id": "task_2"
+  }
+}

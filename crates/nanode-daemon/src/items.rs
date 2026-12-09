@@ -8,7 +8,6 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use nanode_proto::DeltaKind;
 use nanode_proto::daemon::DaemonDelta;
 use nanode_proto::events::{
     EventData, Item, ItemDetail, ItemEvent, TextItem, ToolCall, ToolChannel, ToolOutput, ToolStatus,
@@ -16,6 +15,7 @@ use nanode_proto::events::{
 use nanode_proto::text::{
     STREAM_WINDOW_BYTES, TOOL_OUTPUT_HEAD_BYTES, TOOL_OUTPUT_TAIL_BYTES, char_len, cut_to_bytes, tail_bytes,
 };
+use nanode_proto::{DeltaKind, HarnessUsage};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -132,6 +132,9 @@ pub struct Items {
     /// What those ids carry of the turn, so that they do not repeat in a
     /// later turn of the thread: a client keys an item by its id alone.
     turn_tag: String,
+    /// The item id of the `run_subagent` call whose subagent's tool calls
+    /// these are (`ToolCall.agent_id`); `None` for the main agent's.
+    agent: Option<String>,
 }
 
 impl Items {
@@ -142,6 +145,27 @@ impl Items {
         Self {
             turn_tag: hex[hex.len() - 12..].to_owned(),
             ..Self::default()
+        }
+    }
+
+    /// The tool calls of the subagent that the main agent's `run_subagent`
+    /// call `agent_id` (that call's item id) started (harness-pi.md,
+    /// Subagents). Only its tool calls become items: its text and thinking
+    /// do not, so only the `tool_*` methods are used. Their ids are made of
+    /// the agent's id and the child's own call id, so they are unique in the
+    /// thread whatever ids the child's Pi gives.
+    pub fn for_agent(agent_id: &str) -> Self {
+        Self {
+            agent: Some(agent_id.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    /// The item id of tool call `call_id`.
+    fn tool_item_id(&self, call_id: &str) -> String {
+        match &self.agent {
+            Some(agent) => item_id(&format!("{agent}/{call_id}")),
+            None => item_id(call_id),
         }
     }
 
@@ -230,7 +254,7 @@ impl Items {
         let Some(id) = event.get("toolCallId").and_then(Value::as_str) else {
             return Vec::new();
         };
-        let id = self.item_id(id);
+        let id = self.tool_item_id(id);
         let tool = event
             .get("toolName")
             .and_then(Value::as_str)
@@ -248,9 +272,12 @@ impl Items {
             status: ToolStatus::Running,
             output: None,
             exit_code: None,
-            // Phase 6: Nanode's `bash` runs in the `agent` terminal.
-            terminal_id: (tool == "bash").then(|| nanode_proto::AGENT_TERMINAL_ID.to_owned()),
+            // Phase 6: Nanode's `bash` runs in the `agent` terminal; a
+            // subagent's runs in a private shell of its own.
+            terminal_id: (tool == "bash" && self.agent.is_none())
+                .then(|| nanode_proto::AGENT_TERMINAL_ID.to_owned()),
             duration_ms: None,
+            agent_id: self.agent.clone(),
         };
         let title = one_line(&redactor.text(&title));
         let open = OpenTool {
@@ -276,7 +303,7 @@ impl Items {
         let Some(id) = event.get("toolCallId").and_then(Value::as_str) else {
             return Vec::new();
         };
-        let id = self.item_id(id);
+        let id = self.tool_item_id(id);
         let Some(open) = self.tools.get_mut(&id) else {
             return Vec::new();
         };
@@ -304,7 +331,7 @@ impl Items {
         let Some(id) = event.get("toolCallId").and_then(Value::as_str) else {
             return Vec::new();
         };
-        let id = self.item_id(id);
+        let id = self.tool_item_id(id);
         let Some(mut open) = self.tools.remove(&id) else {
             return Vec::new();
         };
@@ -384,7 +411,7 @@ impl Items {
 
     fn text_id(&mut self, index: u64) -> String {
         match &self.response_id {
-            Some(rid) => self.item_id(&format!("{rid}:{index}")),
+            Some(rid) => item_id(&format!("{rid}:{index}")),
             None => {
                 self.fallback += 1;
                 if self.turn_tag.is_empty() {
@@ -395,19 +422,32 @@ impl Items {
             }
         }
     }
+}
 
-    /// `raw` when it is a valid item id (1 to 64 ASCII characters), else a
-    /// stable shortened form.
-    fn item_id(&self, raw: &str) -> String {
-        if nanode_proto::is_valid_opaque_id(raw) {
-            return raw.to_owned();
-        }
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        raw.hash(&mut h);
-        let ascii: String = raw.chars().filter(char::is_ascii_alphanumeric).take(40).collect();
-        format!("{ascii}-{:016x}", h.finish())
+/// Whether an assistant message (`message_end`) was a model call, for the
+/// usage's `model_calls`. Pi also ends a run that failed or was aborted
+/// outside a model call (an abort while a tool runs) with an assistant
+/// message of its own: stop reason `aborted` and no usage, which no call
+/// made.
+pub fn is_model_call(message: &Value, used: &HarnessUsage) -> bool {
+    let empty = used.input_tokens == 0
+        && used.output_tokens == 0
+        && used.cache_read_tokens == 0
+        && used.cache_write_tokens == 0;
+    !(empty && message["stopReason"].as_str() == Some("aborted"))
+}
+
+/// `raw` when it is a valid item id (1 to 64 ASCII characters), else a
+/// stable shortened form. The item id of the main agent's tool call `raw`.
+pub fn item_id(raw: &str) -> String {
+    if nanode_proto::is_valid_opaque_id(raw) {
+        return raw.to_owned();
     }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    raw.hash(&mut h);
+    let ascii: String = raw.chars().filter(char::is_ascii_alphanumeric).take(40).collect();
+    format!("{ascii}-{:016x}", h.finish())
 }
 
 impl OpenText {
@@ -521,6 +561,22 @@ fn channel_and_title(tool: &str, args: &Value) -> (ToolChannel, String) {
             ToolChannel::Shell,
             arg("command").unwrap_or_else(|| tool.to_owned()),
         ),
+        // Background tasks (tasks.rs): the shell's work, beside it.
+        "task_start" => (
+            ToolChannel::Shell,
+            arg("command").unwrap_or_else(|| "Start a background task".to_owned()),
+        ),
+        "task_output" => (
+            ToolChannel::Shell,
+            arg("task_id").map_or_else(
+                || "Background tasks".to_owned(),
+                |id| format!("Output of task {id}"),
+            ),
+        ),
+        "task_stop" => (
+            ToolChannel::Shell,
+            arg("task_id").map_or_else(|| "Stop a task".to_owned(), |id| format!("Stop task {id}")),
+        ),
         "read" | "edit" | "write" | "grep" | "find" | "ls" => (
             ToolChannel::Files,
             arg("path")
@@ -533,6 +589,17 @@ fn channel_and_title(tool: &str, args: &Value) -> (ToolChannel, String) {
                 || "Open a pull request".to_owned(),
                 |t| format!("Pull request: {t}"),
             ),
+        ),
+        // A subagent (harness-pi.md, Subagents): its title is the job's.
+        "run_subagent" => (
+            ToolChannel::Agent,
+            arg("title")
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| "Subagent".to_owned()),
+        ),
+        "start_thread" => (
+            ToolChannel::Nanode,
+            arg("title").map_or_else(|| "Start a thread".to_owned(), |t| format!("Start thread: {t}")),
         ),
         "request_approval" => (
             ToolChannel::Nanode,
@@ -990,5 +1057,105 @@ mod tests {
             let (c, t) = channel_and_title(tool, &args);
             assert_eq!((c.as_str(), t.as_str()), (channel, title), "{tool}");
         }
+    }
+
+    #[test]
+    fn the_task_tools_are_on_the_shell_channel() {
+        let cases = [
+            ("task_start", json!({"command": "cargo test"}), "cargo test"),
+            (
+                "task_output",
+                json!({"task_id": "t-abc234"}),
+                "Output of task t-abc234",
+            ),
+            ("task_output", json!({}), "Background tasks"),
+            ("task_stop", json!({"task_id": "t-abc234"}), "Stop task t-abc234"),
+        ];
+        for (tool, args, title) in cases {
+            let (c, t) = channel_and_title(tool, &args);
+            assert_eq!((c.as_str(), t.as_str()), ("shell", title), "{tool}");
+        }
+    }
+
+    #[test]
+    fn a_subagent_and_a_new_thread_have_their_channels() {
+        let (c, t) = channel_and_title(
+            "run_subagent",
+            &json!({"title": "Find the parser", "prompt": "…"}),
+        );
+        assert_eq!((c, t.as_str()), (ToolChannel::Agent, "Find the parser"));
+        let (c, t) = channel_and_title("start_thread", &json!({"title": "Docs site"}));
+        assert_eq!((c, t.as_str()), (ToolChannel::Nanode, "Start thread: Docs site"));
+    }
+
+    fn item_of(out: &[Out]) -> (String, ToolCall) {
+        match out.last() {
+            Some(Out::Event(EventData::ItemStarted(e) | EventData::ItemCompleted(e))) => match &e.item.detail
+            {
+                ItemDetail::ToolCall(call) => (e.item.id.clone(), call.clone()),
+                other => panic!("not a tool call: {other:?}"),
+            },
+            other => panic!("not an item event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_subagents_tool_calls_carry_its_id_and_ids_of_their_own() {
+        let r = Redactor::default();
+        let start = |id: &str| json!({"toolCallId": id, "toolName": "bash", "args": {"command": "ls"}});
+        let mut main = Items::for_turn(Uuid::now_v7());
+        let (main_id, main_call) = item_of(&main.tool_start(&start("toolu_01AbC"), &r));
+        assert_eq!(main_id, "toolu_01AbC");
+        assert_eq!(main_call.agent_id, None);
+        assert_eq!(
+            main_call.terminal_id.as_deref(),
+            Some(nanode_proto::AGENT_TERMINAL_ID)
+        );
+
+        let agent = item_id("toolu_01SubagentCallId");
+        let mut child = Items::for_agent(&agent);
+        // A child's Pi may give the same call ids as the main one does.
+        let out = child.tool_start(&start("toolu_01AbC"), &r);
+        let (id, call) = item_of(&out);
+        assert_ne!(id, main_id);
+        assert!(nanode_proto::is_valid_opaque_id(&id), "{id}");
+        assert_eq!(id, item_id("toolu_01SubagentCallId/toolu_01AbC"));
+        assert_eq!(call.agent_id.as_deref(), Some(agent.as_str()));
+        assert_eq!(
+            call.terminal_id, None,
+            "a subagent's shell is not the agent terminal"
+        );
+        assert_eq!(call.channel, ToolChannel::Shell);
+        // A long pair still makes a valid id, the same each time.
+        let long = Items::for_agent(&"a".repeat(64)).tool_item_id(&"b".repeat(64));
+        assert!(nanode_proto::is_valid_opaque_id(&long), "{long}");
+        assert_eq!(
+            long,
+            Items::for_agent(&"a".repeat(64)).tool_item_id(&"b".repeat(64))
+        );
+        // Its end and close carry them too.
+        let end = json!({"toolCallId": "toolu_01AbC", "toolName": "bash", "result": {"content": [{"type": "text", "text": "x"}]}});
+        let (end_id, end_call) = item_of(&child.tool_end(&end, &r));
+        assert_eq!(end_id, id);
+        assert_eq!(end_call.agent_id.as_deref(), Some(agent.as_str()));
+        child.tool_start(&start("toolu_02"), &r);
+        let (_, closed) = item_of(&child.close_all(&r));
+        assert_eq!(closed.status, ToolStatus::Error);
+        assert_eq!(closed.agent_id.as_deref(), Some(agent.as_str()));
+    }
+
+    #[test]
+    fn an_abort_pi_records_itself_is_not_a_model_call() {
+        let none = HarnessUsage::default();
+        let some = HarnessUsage {
+            input_tokens: 12,
+            ..HarnessUsage::default()
+        };
+        // Pi's own message for a run aborted while a tool ran.
+        assert!(!is_model_call(&json!({"stopReason": "aborted"}), &none));
+        // A call aborted while it streamed, a failed call, a normal one.
+        assert!(is_model_call(&json!({"stopReason": "aborted"}), &some));
+        assert!(is_model_call(&json!({"stopReason": "error"}), &none));
+        assert!(is_model_call(&json!({"stopReason": "stop"}), &some));
     }
 }

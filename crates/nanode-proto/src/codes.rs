@@ -33,13 +33,14 @@ pub const RECENT_SIGN_IN_REQUIRED: &str = "recent_sign_in_required";
 /// HTTP 403. The signed-in user is not one the operator lets use this
 /// service (`NANODE_ALLOWED_USERS`), or signed in anonymously.
 pub const NOT_ALLOWED: &str = "not_allowed";
-/// HTTP 404. No such route.
+/// HTTP 404. No such route, or no task with that id in the thread's
+/// machine. Also `res` to `task.read`, `task.stop`.
 pub const NOT_FOUND: &str = "not_found";
 /// HTTP 409. `POST /v1/threads` with an `id` another user holds.
 pub const THREAD_ID_TAKEN: &str = "thread_id_taken";
 /// HTTP 409. A decision on an approval that already has a different one.
 pub const APPROVAL_ALREADY_RESOLVED: &str = "approval_already_resolved";
-/// HTTP 409. Files, diff or live view asked of a thread that is not `active`.
+/// HTTP 409. Files, diff, tasks or live view asked of a thread that is not `active`.
 pub const THREAD_NOT_ACTIVE: &str = "thread_not_active";
 /// HTTP 409. Any request but `DELETE /v1/me` while the user's account is
 /// being deleted, or with a token issued before a deletion finished.

@@ -34,8 +34,8 @@ Rust types and their tests win and the document is fixed.
   not omitted, when the field is required.
 - **Identifiers.** `thread_id`, `user_id`, `turn_id`, `artifact_id`,
   `approval_id`, `boot_id` and `device_id` are UUIDs, lower-case, hyphenated.
-  An opaque id is 1 to 64 ASCII characters, never empty. `item_id` and
-  `terminal_id` are opaque ids, unique within a thread. `client_msg_id`,
+  An opaque id is 1 to 64 ASCII characters, never empty. `item_id`,
+  `terminal_id` and `task_id` are opaque ids, unique within a thread. `client_msg_id`,
   `req_id` and the daemon's request `key` are opaque ids chosen by the
   sender. `trigger_id` is an opaque string. `installation_id` is GitHub's
   integer id. A terminal `channel` (client protocol) is an unsigned 16-bit

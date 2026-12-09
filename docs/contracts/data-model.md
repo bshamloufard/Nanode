@@ -46,7 +46,7 @@ append) and so locked the user's row.
 | Table | One row per | Key columns |
 |---|---|---|
 | `user_settings` | user | `user_id`, `idle_to_warm_secs` (300), `warm_to_cold_secs` (259200), `max_active_threads` (5), `max_turn_secs` (7200), `thread_budget_usd_micros` (0), `monthly_budget_usd_micros` (0), `default_model`, `notify` |
-| `threads` | thread | `id` (chosen by the client), `user_id`, `title`, `repo` (json), `model`, `effort` (null for the model's default), `next_model`, `next_effort` (a change of model asked while the thread was busy; see Model changes), `state`, `state_since`, `state_deadline`, `rev`, `generation`, `waiting_for_slot_at`, `capsule_stale`, `capsule_failures`, `capsule_retry_at`, `capsule_incomplete_n`, `resume_failures`, `resume_retry_at`, `capacity_failures`, `capacity_retry_at`, `capacity_since`, `busy_noticed`, `budget_notice`, `budget_notice_month`, `last_seq`, `last_read_seq`, `delivered_input_seq`, `last_activity_at`, `last_used_at`, `open_turn_id`, `open_turn_for_input`, `turn_started_at`, `last_daemon_output_at`, `pending_abort`, `daemon_boot_id`, `acked_event_n`, `sandbox_id`, `capsule_n`, `archived_at`, `created_at`, usage totals (the `Usage` fields of client-protocol.md) |
+| `threads` | thread | `id` (chosen by the client), `user_id`, `title`, `repo` (json), `model`, `effort` (null for the model's default), `next_model`, `next_effort` (a change of model asked while the thread was busy; see Model changes), `state`, `state_since`, `state_deadline`, `rev`, `generation`, `waiting_for_slot_at`, `capsule_stale`, `capsule_failures`, `capsule_retry_at`, `capsule_incomplete_n`, `resume_failures`, `resume_retry_at`, `capacity_failures`, `capacity_retry_at`, `capacity_since`, `busy_noticed`, `budget_notice`, `budget_notice_month`, `last_seq`, `last_read_seq`, `delivered_input_seq`, `last_activity_at`, `last_used_at`, `open_turn_id`, `open_turn_for_input`, `turn_started_at`, `last_daemon_output_at`, `pending_abort`, `daemon_boot_id`, `acked_event_n`, `sandbox_id`, `capsule_n`, `archived_at`, `created_at`, `parent_thread_id` (null, or the thread whose agent started this one), `spawned` (made by `thread.start`; never cleared), `spawn_count` (threads this one started since its last user message), usage totals (the `Usage` fields of client-protocol.md) |
 | `events` | durable event | `(thread_id, seq)` primary key, `user_id`, `ts`, `type`, `turn_id`, `data` (json), `boot_id`, `boot_n`; unique `(thread_id, boot_id, boot_n)` when `boot_id` is set |
 | `client_messages` | accepted client message | `(user_id, client_msg_id)` primary key, `thread_id`, `seq`. Makes resends idempotent. |
 | `daemon_requests` | daemon request answered | `(thread_id, key)` primary key, `method`, `result` (json), `created_at`. Makes daemon requests idempotent; rows older than 24 hours are deleted by the sweep. |
@@ -123,6 +123,28 @@ Notes on `threads`:
   holds unsaved work, and `resume_retry_at` is when the next may start
   (Rules, Waking prefers the cheapest path). Both are cleared when the
   thread is next `active`.
+- `parent_thread_id` (`uuid null`) is set when a thread is made for
+  `thread.start` or with `parent_thread_id` in `POST /v1/threads`. It
+  names a thread of the same user that exists, but by triggers, not a
+  foreign key, for the reason `user_id` has none (a foreign key re-checked
+  on each update of the child would lock the parent's row and deadlock
+  with its deletion): a row written with a parent that does not exist, or
+  is another user's, gets null (`POST /v1/threads` then creates nothing
+  and answers 404). Deleting a thread clears its children's
+  `parent_thread_id` and moves their `rev` in the same transaction, and the
+  control plane sends each a `thread.patch`; a trigger does the same for a
+  deletion made any other way. Clearing the link changes nothing else (a
+  model change waiting for the thread to be idle is not applied by it). An
+  index on it serves "the threads of this parent".
+- `spawned` (`boolean not null default false`) is set when `thread.start`
+  makes the thread and never cleared. A thread that is `spawned` or has a
+  `parent_thread_id` cannot start another (daemon-protocol.md, Starting a
+  thread), nor be named as a parent in `POST /v1/threads`; `spawned` keeps
+  that true once the parent is deleted and the link is gone.
+- `spawn_count` (`integer not null default 0`) counts the threads this
+  thread started with `thread.start` since its last user message. It is
+  reset to 0 in the transaction that appends a `message.user`;
+  `thread.start` is refused at 4 (a setting of the control plane).
 - `capacity_since` is when the current run of `Capacity` answers began,
   `capacity_failures` how many there were, and `capacity_retry_at` when the
   next try may start (Thread lifecycle). All three are cleared when the

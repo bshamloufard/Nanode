@@ -11,11 +11,11 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::capsule::{BlobRef, Manifest, Sha256Hex};
-use crate::client::{DiffResult, FilesResult};
+use crate::client::{DiffResult, FilesResult, TaskList, TaskOutput, TaskStopped};
 use crate::codes::ErrorCode;
 use crate::common::{
     AbortReason, ApprovalDecision, ApprovalKind, ArtifactKind, ControlHolder, DeltaKind, DesktopInfo,
-    ErrorInfo, MessageMode, RepoRef, TerminalInfo,
+    ErrorInfo, MessageMode, RepoRef, TaskInfo, TaskState, TerminalInfo,
 };
 use crate::events::{Event, EventData, TriggerSource, empty_object, object_or_empty};
 use crate::frame::{FrameError, FrameKind};
@@ -376,6 +376,11 @@ pub struct Status {
     pub last_activity_at: DateTime<Utc>,
     /// The open terminals.
     pub terminals: Vec<TerminalInfo>,
+    /// Every background task the daemon knows: the running ones and the
+    /// ended ones it still remembers. The whole list each time; absent reads
+    /// as empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<TaskInfo>,
     /// The desktop.
     pub desktop: DesktopInfo,
     /// The workspace changed since the last capsule.
@@ -644,6 +649,8 @@ tagged_union! {
         "approval.cancel" => ApprovalCancel(ApprovalCancel),
         /// The user's secrets. Result [`SecretsListResult`].
         "secrets.list" => SecretsList(Empty),
+        /// Start a new thread from this one. Result [`ThreadStartResult`].
+        "thread.start" => ThreadStart(ThreadStart),
     }
 }
 
@@ -671,6 +678,12 @@ tagged_union! {
         "desktop.control" => DesktopControl(DesktopControlParams),
         /// Stop the harness cleanly and exit. No result.
         "shutdown" => Shutdown(Shutdown),
+        /// The background tasks. Result [`TaskList`].
+        "task.list" => TaskList(Empty),
+        /// Read a task's output. Result [`TaskReadResult`].
+        "task.read" => TaskRead(TaskRead),
+        /// Stop a task. Result [`TaskStopped`].
+        "task.stop" => TaskStop(TaskStop),
     }
 }
 
@@ -842,6 +855,29 @@ pub struct SecretValue {
     pub value: Secret,
 }
 
+/// `thread.start` params: a new thread for the same user, repository, model
+/// and effort, whose first input is `prompt`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadStart {
+    /// The new thread's title.
+    pub title: String,
+    /// Its first input, a `trigger.received` with source `thread`.
+    pub prompt: String,
+    /// The branch it starts from; the parent's base branch when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    /// The `start_thread` tool call that asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+}
+
+/// `thread.start` result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadStartResult {
+    /// The new thread.
+    pub thread_id: Uuid,
+}
+
 /// `capsule.write` params.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapsuleWrite {
@@ -958,6 +994,61 @@ pub struct DesktopControlParams {
     pub holder: ControlHolder,
 }
 
+/// `task.read` params. Offsets count bytes of the task's log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRead {
+    /// The task.
+    pub task_id: String,
+    /// Where to start; absent for the last `limit` bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    /// The most bytes to return: default 64 KiB, at most 256 KiB
+    /// ([`crate::common::task_read_limit`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+}
+
+/// `task.read` result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskReadResult {
+    /// The bytes read, as lossy UTF-8, with secrets scrubbed.
+    pub text: String,
+    /// Where `text` starts in the log.
+    pub offset: u64,
+    /// Where the next read starts: the end of what was read.
+    pub next_offset: u64,
+    /// The log's size now.
+    pub total_bytes: u64,
+    /// The task's state.
+    pub state: TaskState,
+    /// Its process's exit code, when it exited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+}
+
+impl TaskReadResult {
+    /// The client API's answer for this read of `task_id`.
+    pub fn into_output(self, task_id: String) -> TaskOutput {
+        TaskOutput {
+            task_id,
+            text: self.text,
+            offset: self.offset,
+            next_offset: self.next_offset,
+            total_bytes: self.total_bytes,
+            state: self.state,
+            exit_code: self.exit_code,
+        }
+    }
+}
+
+/// `task.stop` params. Stopping a task that has already ended does nothing
+/// and answers it as it is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskStop {
+    /// The task.
+    pub task_id: String,
+}
+
 /// `shutdown` params.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shutdown {
@@ -975,11 +1066,15 @@ pub const METHODS_WITH_RESULT: &[&str] = &[
     "pr.open",
     "approval.request",
     "secrets.list",
+    "thread.start",
     "capsule.write",
     "term.open",
     "fs.read",
     "git.diff",
     "desktop.start",
+    "task.list",
+    "task.read",
+    "task.stop",
 ];
 
 /// Read a `res.result` as the type of the method of its `req` and write it
@@ -997,11 +1092,15 @@ pub fn check_result(method: &str, result: &Value) -> Result<Value, serde_json::E
         "pr.open" => re::<PrOpenResult>(result),
         "approval.request" => re::<ApprovalRequestResult>(result),
         "secrets.list" => re::<SecretsListResult>(result),
+        "thread.start" => re::<ThreadStartResult>(result),
         "capsule.write" => re::<CapsuleWriteResult>(result),
         "term.open" => re::<TermOpenResult>(result),
         "fs.read" => re::<FilesResult>(result),
         "git.diff" => re::<DiffResult>(result),
         "desktop.start" => re::<DesktopStartResult>(result),
+        "task.list" => re::<TaskList>(result),
+        "task.read" => re::<TaskReadResult>(result),
+        "task.stop" => re::<TaskStopped>(result),
         _ => Ok(result.clone()),
     }
 }

@@ -368,7 +368,7 @@ impl Daemon {
                 out = link.recv() => match out {
                     Some(out) => {
                         if let Err(e) = send_json(ws, &out).await {
-                            return Ended::Failed(format!("sending: {e}"));
+                            return closed_or_failed(ws, format!("sending: {e}")).await;
                         }
                     }
                     None => {
@@ -379,14 +379,14 @@ impl Daemon {
                 Some(out) = terminals.recv() => match out {
                     LinkOut::Text(msg) => {
                         if let Err(e) = send_json(ws, &msg).await {
-                            return Ended::Failed(format!("sending: {e}"));
+                            return closed_or_failed(ws, format!("sending: {e}")).await;
                         }
                     }
                     LinkOut::Frame(frame, counted) => {
                         let sent = ws.send(Message::Binary(Bytes::from(frame))).await;
                         terminals.sent(counted);
                         if let Err(e) = sent {
-                            return Ended::Failed(format!("sending a terminal frame: {e}"));
+                            return closed_or_failed(ws, format!("sending a terminal frame: {e}")).await;
                         }
                     }
                 },
@@ -396,7 +396,7 @@ impl Daemon {
                     }
                     unanswered_pings += 1;
                     if let Err(e) = ws.send(Message::Ping(Bytes::new())).await {
-                        return Ended::Failed(format!("sending ping: {e}"));
+                        return closed_or_failed(ws, format!("sending ping: {e}")).await;
                     }
                 }
                 _ = self.shutdown.wait_for(|stop| *stop) => {
@@ -427,6 +427,25 @@ type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<t
 async fn send_json<T: serde::Serialize>(ws: &mut Ws, message: &T) -> Result<(), String> {
     let text = serde_json::to_string(message).map_err(|e| e.to_string())?;
     ws.send(Message::text(text)).await.map_err(|e| e.to_string())
+}
+
+/// A send failed: the control plane may have closed the connection with a
+/// code (4410 among them) that is not read yet. A close frame already
+/// received is read and wins; otherwise the send's error.
+async fn closed_or_failed(ws: &mut Ws, error: String) -> Ended {
+    let read_close = async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Close(frame))) => return Some(frame.map(|f| u16::from(f.code))),
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => return None,
+            }
+        }
+    };
+    match tokio::time::timeout(Duration::from_millis(500), read_close).await {
+        Ok(Some(code)) => Ended::Closed(code),
+        _ => Ended::Failed(error),
+    }
 }
 
 /// Says goodbye, without waiting long for a control plane that is gone.

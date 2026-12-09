@@ -23,6 +23,9 @@ languages) are the test for every choice below. The iOS app is not built
 here (decision [0001](decisions/0001-backend-only-in-the-cloud.md)): the
 `nanode` command-line client speaks the same protocol and stands in for
 it, and [`ios-handoff.md`](ios-handoff.md) lists what the app must build.
+[`background-work-handoff.md`](background-work-handoff.md) adds what it
+needs for background tasks, subagents and threads an agent starts
+(decision [0026](decisions/0026-background-work.md)).
 
 ```
   iOS app (later)                     nanode CLI (crates/nanode-cli)

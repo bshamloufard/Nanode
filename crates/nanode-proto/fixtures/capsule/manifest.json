@@ -40,5 +40,8 @@
     { "path": "web/data/big.sqlite", "reason": "over_file_cap", "bytes": 73400320 },
     { "path": "web/.env", "reason": "secret_file" }
   ],
-  "total_bytes": 62045
+  "total_bytes": 62045,
+  "running_tasks": [
+    { "task_id": "t-k3x9qa", "title": "Dev server", "command": "npm run dev", "notify": false, "started_at": "2026-12-03T00:41:07.512Z" }
+  ]
 }

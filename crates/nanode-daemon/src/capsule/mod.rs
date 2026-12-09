@@ -187,6 +187,8 @@ pub struct Marks {
     pub last_input_seq: i64,
     pub consumed_input_seqs: Vec<i64>,
     pub steps: Vec<String>,
+    /// The background tasks running, scrubbed of secrets.
+    pub running_tasks: Vec<nanode_proto::capsule::RunningTask>,
 }
 
 /// What is remembered of the last capsule: its number, what it held (to
@@ -704,6 +706,7 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
         notes,
         omitted,
         total_bytes,
+        running_tasks: marks.running_tasks.clone(),
     };
     // What is compared to skip a write: everything but the time and the
     // event mark. Kept in `last.json` as a hash: the manifest may hold what

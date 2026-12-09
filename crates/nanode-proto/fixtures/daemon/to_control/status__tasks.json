@@ -1,0 +1,43 @@
+{
+  "t": "status",
+  "turn_id": "0193a6c4-1a00-7d2e-8b11-3c4d5e6f7a01",
+  "last_input_seq": 129,
+  "last_activity_at": "2026-12-09T10:01:12.488Z",
+  "terminals": [
+    {
+      "terminal_id": "agent",
+      "title": "agent",
+      "owner": "agent",
+      "cols": 120,
+      "rows": 32
+    }
+  ],
+  "tasks": [
+    {
+      "task_id": "task_1",
+      "title": "Test suite",
+      "command": "npm test -- --run",
+      "state": "exited",
+      "exit_code": 1,
+      "notify": true,
+      "started_at": "2026-12-09T10:00:01.204Z",
+      "ended_at": "2026-12-09T10:03:44.910Z",
+      "output_bytes": 402114
+    },
+    {
+      "task_id": "task_2",
+      "title": "Dev server",
+      "command": "npm run dev",
+      "state": "running",
+      "notify": false,
+      "started_at": "2026-12-09T10:00:02.000Z",
+      "output_bytes": 18322
+    }
+  ],
+  "desktop": {
+    "running": false,
+    "control": "agent"
+  },
+  "dirty": true,
+  "harness": "running"
+}

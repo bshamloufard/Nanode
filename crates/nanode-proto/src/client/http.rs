@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::codes::ErrorCode;
-use crate::common::{ApprovalDecision, ControlHolder, ErrorInfo, MessageMode, RepoRef, ThreadState, Usage};
+use crate::common::{
+    ApprovalDecision, ControlHolder, ErrorInfo, MessageMode, RepoRef, TaskInfo, TaskState, ThreadState, Usage,
+};
 use crate::events::Event;
 use crate::secret::Secret;
 
@@ -87,6 +89,10 @@ pub struct Thread {
     pub shuts_down_at: Option<DateTime<Utc>>,
     /// Its usage so far.
     pub usage: Usage,
+    /// The thread whose agent started this one; omitted for a thread a
+    /// person started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<Uuid>,
 }
 
 impl Thread {
@@ -137,6 +143,9 @@ pub struct CreateThread {
     /// A first message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<NewMessage>,
+    /// The thread this one is started from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<Uuid>,
 }
 
 /// Query of `GET /v1/threads`.
@@ -354,6 +363,54 @@ pub struct RepoDiff {
     pub diff: String,
     /// Whether `diff` was cut.
     pub truncated: bool,
+}
+
+/// `GET /v1/threads/{id}/tasks` and the daemon's `task.list` result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskList {
+    /// The running tasks and the ended ones the machine still remembers.
+    pub tasks: Vec<TaskInfo>,
+}
+
+/// Query of `GET /v1/threads/{id}/tasks/{task_id}/output`. Offsets count
+/// bytes of the task's log.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskOutputQuery {
+    /// Where to start; absent for the last `limit` bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    /// The most bytes to return: default 64 KiB, at most 256 KiB
+    /// ([`crate::common::task_read_limit`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+}
+
+/// `GET /v1/threads/{id}/tasks/{task_id}/output`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskOutput {
+    /// The task.
+    pub task_id: String,
+    /// The bytes read, as lossy UTF-8, with secrets scrubbed.
+    pub text: String,
+    /// Where `text` starts in the log.
+    pub offset: u64,
+    /// Where the next read starts: the end of what was read.
+    pub next_offset: u64,
+    /// The log's size now.
+    pub total_bytes: u64,
+    /// The task's state.
+    pub state: TaskState,
+    /// Its process's exit code, when it exited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+}
+
+/// `POST /v1/threads/{id}/tasks/{task_id}/stop` and the daemon's
+/// `task.stop` result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskStopped {
+    /// The task as it is after the stop.
+    pub task: TaskInfo,
 }
 
 string_enum! {

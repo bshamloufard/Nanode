@@ -5,8 +5,9 @@
 use std::io::Write as _;
 use std::ops::ControlFlow;
 
-use nanode_proto::common::DeltaKind;
-use nanode_proto::events::{Delta, Event, EventData, ItemDetail};
+use chrono::{DateTime, Utc};
+use nanode_proto::common::{DeltaKind, TaskInfo};
+use nanode_proto::events::{Delta, Event, EventData, ItemDetail, ToolCall, ToolChannel, TriggerSource};
 use serde_json::Value;
 
 use crate::client::Handler;
@@ -14,6 +15,8 @@ use crate::log::{DeltaOutcome, ThreadLog};
 
 /// Indent of tool output.
 const OUTPUT_INDENT: &str = "    ";
+/// What a subagent's tool calls are indented by, besides the main agent's.
+const SUBAGENT_INDENT: &str = "    ";
 
 /// Where streamed text is being printed.
 #[derive(Debug)]
@@ -31,6 +34,9 @@ pub struct Printer {
     /// Items whose text or output was streamed, so `item.completed` does
     /// not print it again.
     streamed: std::collections::HashSet<String>,
+    /// Tasks seen to end: a later `task.ended` for one (`lost`, from a
+    /// daemon on a replaced machine) is not printed (events.md).
+    ended_tasks: std::collections::HashSet<String>,
 }
 
 /// Writes one line to stdout and flushes it, so a reader sees it at once.
@@ -65,6 +71,76 @@ pub fn state_label(thread: &nanode_proto::client::Thread) -> &str {
         "waiting"
     } else {
         thread.state.as_str()
+    }
+}
+
+/// A duration for people: `850 ms`, `12.3 s`, `4m05s`, `2h03m`.
+pub fn duration(ms: u64) -> String {
+    let secs = ms / 1000;
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else if secs < 60 {
+        format!("{}.{} s", secs, (ms % 1000) / 100)
+    } else if secs < 3600 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+/// How long ago, in one unit: `5s`, `3m`, `2h`, `4d`.
+fn age(since: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let secs = (now - since).num_seconds().max(0);
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs / 60),
+        3600..86_400 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86_400),
+    }
+}
+
+/// What a task shows as: its title, or its command when it has none.
+fn task_label<'a>(title: &'a str, command: &'a str) -> &'a str {
+    if title.trim().is_empty() { command } else { title }
+}
+
+/// One line of `nanode tasks`: id, state, exit code, age, whether the
+/// agent is told when it ends, and its title (or command).
+pub fn task_row(task: &TaskInfo, now: DateTime<Utc>) -> String {
+    let exit = task
+        .exit_code
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "-".to_owned());
+    let notify = if task.notify { "notify" } else { "-" };
+    format!(
+        "{:<12} {:<9} {:>4} {:>4} {:<6} {}",
+        task.task_id,
+        task.state.as_str(),
+        exit,
+        age(task.started_at, now),
+        notify,
+        task_label(&task.title, &task.command)
+    )
+}
+
+/// The indent of a tool call's lines: deeper for a subagent's.
+fn call_indent(call: &ToolCall) -> &'static str {
+    if call.agent_id.is_some() {
+        SUBAGENT_INDENT
+    } else {
+        ""
+    }
+}
+
+/// The line that starts a tool call: `$ title` for the main agent's,
+/// `[subagent] $ title` under it for a subagent's, `subagent: title` for a
+/// `run_subagent` call (whose title is the subagent's).
+fn call_started(call: &ToolCall, title: &str) -> String {
+    let indent = call_indent(call);
+    match (&call.channel, call.agent_id.is_some()) {
+        (ToolChannel::Agent, _) => format!("  {indent}subagent: {title}"),
+        (_, true) => format!("  {indent}[subagent] $ {title}"),
+        (_, false) => format!("  $ {title}"),
     }
 }
 
@@ -174,9 +250,9 @@ impl Printer {
         let parsed = event.parse();
         let text = match &parsed {
             Ok(EventData::ItemStarted(i)) => {
-                if let ItemDetail::ToolCall(_) = &i.item.detail {
+                if let ItemDetail::ToolCall(c) = &i.item.detail {
                     self.end_stream();
-                    line(&format!("  $ {}", i.item.title));
+                    line(&call_started(c, &i.item.title));
                 }
                 return;
             }
@@ -195,20 +271,22 @@ impl Printer {
                             Some(code) => format!("{} (exit {code})", c.status.as_str()),
                             None => c.status.as_str().to_owned(),
                         };
+                        let pad = format!("{OUTPUT_INDENT}{}", call_indent(c));
                         let mut s = String::new();
                         if !streamed
                             && let Some(out) = &c.output
                             && !out.text.is_empty()
                         {
-                            s.push_str(&indent(out.text.trim_end(), OUTPUT_INDENT));
+                            s.push_str(&indent(out.text.trim_end(), &pad));
                             s.push('\n');
                         }
-                        s.push_str(&format!("{OUTPUT_INDENT}[{status}]"));
+                        s.push_str(&format!("{pad}[{status}]"));
                         Some(s)
                     }
                     _ => None,
                 }
             }
+            Ok(EventData::TaskEnded(t)) if !self.ended_tasks.insert(t.task_id.clone()) => return,
             _ => {
                 self.end_stream();
                 Some(describe(event, parsed.as_ref().ok()))
@@ -244,6 +322,22 @@ pub fn describe(event: &Event, parsed: Option<&EventData>) -> String {
             format!("thread created: {}{repo} ({})", t.title, t.model)
         }
         Some(EventData::MessageUser(m)) => format!("you: {}", indent(&m.text, "  ").trim_start()),
+        Some(EventData::TriggerReceived(t)) if t.source == TriggerSource::Thread => {
+            // The text is Nanode's words, a blank line, then the task the
+            // other thread's agent gave (daemon-protocol.md, Starting a
+            // thread): the task is what a person wants to see.
+            let task = t
+                .text
+                .split_once("\n\n")
+                .map_or(t.text.as_str(), |(_, task)| task);
+            let parent = t
+                .reference
+                .get("parent_thread_id")
+                .and_then(Value::as_str)
+                .map(|p| format!(" (thread {p})"))
+                .unwrap_or_default();
+            format!("{}{parent}:\n{}", t.summary, indent(task, "  "))
+        }
         Some(EventData::TriggerReceived(t)) => format!("trigger ({}): {}", t.source.as_str(), t.summary),
         Some(EventData::ThreadState(s)) => format!("thread {} ({})", s.state.as_str(), s.reason.as_str()),
         Some(EventData::TurnStarted(_)) => "turn started".to_owned(),
@@ -314,6 +408,30 @@ pub fn describe(event: &Event, parsed: Option<&EventData>) -> String {
                 c.tokens_before, c.tokens_after
             )
         }
+        Some(EventData::TaskStarted(t)) => {
+            let notify = if t.notify {
+                " (the agent is told when it ends)"
+            } else {
+                ""
+            };
+            format!(
+                "task {} started: {}{notify}",
+                t.task_id,
+                task_label(&t.title, &t.command)
+            )
+        }
+        Some(EventData::TaskEnded(t)) => {
+            let mut s = format!("task {} {}", t.task_id, t.status.as_str().replace('_', " "));
+            if let Some(code) = t.exit_code {
+                s.push_str(&format!(" (exit {code})"));
+            }
+            if let Some(by) = &t.stopped_by {
+                s.push_str(&format!(" by the {}", by.as_str()));
+            }
+            s.push_str(&format!(" after {}", duration(t.duration_ms)));
+            s
+        }
+        Some(EventData::ThreadSpawned(t)) => format!("started thread {}: {}", t.thread_id, t.title),
         _ => event.event_type.clone(),
     }
 }
@@ -412,6 +530,155 @@ mod tests {
                 json!({ "repo": "acme/web", "ref": "refs/heads/nanode/x", "old_sha": old, "new_sha": zero })
             ),
             "pushed to acme/web: refs/heads/nanode/x deleted (was 4b3a291)"
+        );
+    }
+
+    fn described(ty: &str, data: Value) -> String {
+        let event: Event = serde_json::from_value(json!({
+            "thread_id": "0193a3c2-1f6e-7a4b-9c1d-2e3f4a5b6c7d", "seq": 7,
+            "ts": "2026-12-03T01:02:03.123Z", "type": ty, "data": data
+        }))
+        .unwrap();
+        let parsed = event.parse();
+        assert!(parsed.is_ok(), "{ty}: {parsed:?}");
+        describe(&event, parsed.ok().as_ref())
+    }
+
+    #[test]
+    fn background_tasks_are_shown_starting_and_ending() {
+        assert_eq!(
+            described(
+                "task.started",
+                json!({"task_id": "t-abc", "title": "Dev server", "command": "npm run dev", "notify": false})
+            ),
+            "task t-abc started: Dev server"
+        );
+        assert_eq!(
+            described(
+                "task.started",
+                json!({"task_id": "t-b", "title": "", "command": "cargo test", "notify": true,
+                       "item_id": "call_1"})
+            ),
+            "task t-b started: cargo test (the agent is told when it ends)"
+        );
+        assert_eq!(
+            described(
+                "task.ended",
+                json!({"task_id": "t-b", "status": "exited", "exit_code": 101, "duration_ms": 12_345})
+            ),
+            "task t-b exited (exit 101) after 12.3 s"
+        );
+        assert_eq!(
+            described(
+                "task.ended",
+                json!({"task_id": "t-abc", "status": "stopped", "stopped_by": "user", "duration_ms": 245_000})
+            ),
+            "task t-abc stopped by the user after 4m05s"
+        );
+        assert_eq!(
+            described(
+                "task.ended",
+                json!({"task_id": "t-c", "status": "timed_out", "duration_ms": 7_380_000})
+            ),
+            "task t-c timed out after 2h03m"
+        );
+    }
+
+    #[test]
+    fn a_task_s_second_end_is_not_printed() {
+        let ended = |seq: i64, status: &str| -> Event {
+            serde_json::from_value(json!({
+                "thread_id": "0193a3c2-1f6e-7a4b-9c1d-2e3f4a5b6c7d", "seq": seq,
+                "ts": "2026-12-03T01:02:03.123Z", "type": "task.ended",
+                "data": {"task_id": "t-1", "status": status, "duration_ms": 1}
+            }))
+            .unwrap()
+        };
+        let mut p = Printer::new(false);
+        p.event(&ended(1, "exited"));
+        assert!(p.ended_tasks.contains("t-1"));
+        // The second end returns before printing; it leaves the set as it was.
+        p.event(&ended(2, "lost"));
+        assert_eq!(p.ended_tasks.len(), 1);
+    }
+
+    #[test]
+    fn a_started_thread_is_shown_in_both_threads() {
+        let child = "0193a3c2-1f6e-7a4b-9c1d-2e3f4a5b6c7e";
+        assert_eq!(
+            described(
+                "thread.spawned",
+                json!({"thread_id": child, "title": "Date library", "item_id": "call_9"})
+            ),
+            format!("started thread {child}: Date library")
+        );
+        let parent = "0193a3c2-1f6e-7a4b-9c1d-2e3f4a5b6c7d";
+        assert_eq!(
+            described(
+                "trigger.received",
+                json!({"trigger_id": format!("thread:{parent}:k1"), "source": "thread",
+                       "summary": "Started by \"Fix the login\"",
+                       "ref": {"parent_thread_id": parent},
+                       "text": "This thread was started by the agent working in the thread \"Fix the login\". \
+                                Your task:\n\nPick a date library.\nCompare two."})
+            ),
+            format!(
+                "Started by \"Fix the login\" (thread {parent}):\n  Pick a date library.\n  Compare two."
+            )
+        );
+        // Other triggers as before.
+        assert_eq!(
+            described(
+                "trigger.received",
+                json!({"trigger_id": "ci:1", "source": "github_ci", "summary": "CI failed", "text": "x"})
+            ),
+            "trigger (github_ci): CI failed"
+        );
+    }
+
+    fn call(agent_id: Option<&str>, channel: &str) -> ToolCall {
+        serde_json::from_value(json!({
+            "tool": "bash", "channel": channel, "input": {}, "status": "running", "agent_id": agent_id
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_subagent_s_calls_are_marked_and_indented() {
+        assert_eq!(call_started(&call(None, "shell"), "ls"), "  $ ls");
+        assert_eq!(
+            call_started(&call(None, "agent"), "Read the parser"),
+            "  subagent: Read the parser"
+        );
+        assert_eq!(
+            call_started(&call(Some("call_7"), "shell"), "ls src"),
+            "      [subagent] $ ls src"
+        );
+        assert_eq!(call_indent(&call(Some("call_7"), "files")), SUBAGENT_INDENT);
+        assert_eq!(call_indent(&call(None, "files")), "");
+    }
+
+    #[test]
+    fn a_task_row_has_its_columns() {
+        let task: TaskInfo = serde_json::from_value(json!({
+            "task_id": "t-abc", "title": "", "command": "npm run dev", "state": "exited", "exit_code": 1,
+            "notify": true, "started_at": "2026-12-03T01:00:00.000Z", "ended_at": "2026-12-03T01:01:00.000Z",
+            "output_bytes": 10
+        }))
+        .unwrap();
+        let now = "2026-12-03T03:30:00Z".parse().unwrap();
+        assert_eq!(
+            task_row(&task, now),
+            "t-abc        exited       1   2h notify npm run dev"
+        );
+        let running: TaskInfo = serde_json::from_value(json!({
+            "task_id": "t-b", "title": "Dev server", "command": "npm run dev", "state": "running",
+            "notify": false, "started_at": "2026-12-03T03:29:55.000Z", "output_bytes": 0
+        }))
+        .unwrap();
+        assert_eq!(
+            task_row(&running, now),
+            "t-b          running      -   5s -      Dev server"
         );
     }
 

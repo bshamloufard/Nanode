@@ -1,12 +1,13 @@
 //! Threads: creation, messages (the idempotent insert), reads and patches.
 
-use nanode_proto::EventData;
-use nanode_proto::common::{MessageMode, RepoRef};
-use nanode_proto::events::{MessageUser, ThreadCreated};
+use nanode_proto::common::{ErrorInfo, MessageMode, RepoRef, ThreadState};
+use nanode_proto::events::{MessageUser, ThreadCreated, ThreadSpawned, TriggerReceived};
+use nanode_proto::{ErrorCode, EventData};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::events::append_into;
+use super::requests::StoredResponse;
 use super::{Committed, NewEvent, Store, StoreError, StoreResult, THREAD_COLS, ThreadRow};
 
 /// A thread to create.
@@ -26,6 +27,11 @@ pub struct NewThread {
     pub effort: Option<String>,
     /// A first message: `client_msg_id`, text, mode.
     pub message: Option<(String, String, MessageMode)>,
+    /// The thread it is started from, already checked to be the user's and
+    /// to have no parent itself.
+    pub parent_thread_id: Option<Uuid>,
+    /// Made by `thread.start` (`threads.spawned`).
+    pub spawned: bool,
 }
 
 /// What creating a thread did.
@@ -42,6 +48,9 @@ pub enum CreateOutcome {
     MessageIdUsed,
     /// The user's account is being deleted. Nothing was created.
     AccountDeleting,
+    /// `parent_thread_id` named no thread of the user's when the row was
+    /// written (it was deleted since it was checked). Nothing was created.
+    ParentNotFound,
 }
 
 /// What sending a message did.
@@ -109,6 +118,251 @@ async fn insert_message(
     Ok((inserted == 1).then_some(event.seq))
 }
 
+/// Insert the thread's row; `false` when its id is taken.
+/// What [`insert_thread`] did.
+enum Inserted {
+    /// The id is taken; nothing was written.
+    Conflict,
+    /// Written with the parent asked for.
+    Ok,
+    /// Written, but the parent asked for named no thread of the user's (the
+    /// `thread_parent_exists` trigger left the link null). The caller rolls
+    /// back.
+    ParentGone,
+}
+
+async fn insert_thread(conn: &mut PgConnection, new: &NewThread) -> StoreResult<Inserted> {
+    let repo = match &new.repo {
+        Some(r) => Some(serde_json::to_value(r).map_err(|e| StoreError::Corrupt(e.to_string()))?),
+        None => None,
+    };
+    let row: Option<Option<Uuid>> = sqlx::query_scalar(
+        "INSERT INTO threads (id, user_id, title, repo, model, effort, parent_thread_id, spawned)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (id) DO NOTHING
+         RETURNING parent_thread_id",
+    )
+    .bind(new.id)
+    .bind(new.user_id)
+    .bind(&new.title)
+    .bind(repo)
+    .bind(&new.model)
+    .bind(&new.effort)
+    .bind(new.parent_thread_id)
+    .bind(new.spawned)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(match row {
+        None => Inserted::Conflict,
+        Some(stored) if stored == new.parent_thread_id => Inserted::Ok,
+        Some(_) => Inserted::ParentGone,
+    })
+}
+
+/// The new thread's `thread.created`.
+fn created_event(new: &NewThread) -> StoreResult<NewEvent> {
+    NewEvent::control(
+        None,
+        &EventData::ThreadCreated(ThreadCreated {
+            title: new.title.clone(),
+            repo: new.repo.clone(),
+            model: new.model.clone(),
+            parent_thread_id: new.parent_thread_id,
+        }),
+    )
+}
+
+/// A thread to start for another thread's `thread.start`
+/// (daemon-protocol.md, Starting a thread).
+#[derive(Debug, Clone)]
+pub struct SpawnedThread {
+    /// The new thread; `parent_thread_id` is the calling thread and
+    /// `message` is `None`.
+    pub new: NewThread,
+    /// Its first input, a `trigger.received` with source `thread`.
+    pub trigger: TriggerReceived,
+    /// The `start_thread` tool call, for `thread.spawned`.
+    pub item_id: Option<String>,
+    /// The calling daemon connection's generation.
+    pub generation: i64,
+    /// The most threads the parent may start between two user messages.
+    pub limit: i32,
+}
+
+/// What [`Store::spawn_thread`] did.
+#[derive(Debug)]
+pub enum SpawnOutcome {
+    /// The thread was made: the stored answer, and what was committed in
+    /// the parent's log and in the new thread's.
+    Started {
+        /// The answer, `{thread_id}`.
+        answer: StoredResponse,
+        /// `thread.spawned` in the parent's log.
+        parent: Box<Committed>,
+        /// `thread.created` and the trigger in the new thread's log.
+        child: Box<Committed>,
+    },
+    /// Nothing was made: a refusal now stored for the key, or the answer an
+    /// earlier attempt with the same key stored.
+    Answered(StoredResponse),
+}
+
+impl Store {
+    /// Start a thread for the daemon request `key` of `parent_id`, in one
+    /// transaction: the new thread's row, `thread.created` and first input;
+    /// the parent's `spawn_count` and `thread.spawned`; and the stored
+    /// answer. The parent's row is locked and checked here, under the
+    /// user's lock: it must run at `generation`, have a turn open, have no
+    /// parent itself and be under `limit`. When an answer is already stored
+    /// for the key, nothing is made and that answer is returned.
+    pub async fn spawn_thread(
+        &self,
+        parent_id: Uuid,
+        key: &str,
+        spawn: &SpawnedThread,
+    ) -> StoreResult<SpawnOutcome> {
+        const METHOD: &str = "thread.start";
+        let new = &spawn.new;
+        let mut tx = self.pool.begin().await?;
+        // The user's lock first, then the parent's row, as the slot gate
+        // takes them; a deletion of the account starts under the same lock.
+        super::lifecycle::lock_user(&mut tx, new.user_id).await?;
+        let turn = if super::accounts::account_deleting_in(&mut tx, new.user_id).await? {
+            Err(refusal(
+                ErrorCode::InvalidRequest,
+                "The user's account is being deleted.",
+            ))
+        } else {
+            let row: Option<ParentRow> = sqlx::query_as(
+                "SELECT state, generation, open_turn_id, parent_thread_id, spawned, spawn_count
+                 FROM threads WHERE id = $1 FOR UPDATE",
+            )
+            .bind(parent_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            parent_may_spawn(row, spawn)
+        };
+        let turn = match turn {
+            Ok(turn) => turn,
+            Err(answer) => {
+                let (answer, _) =
+                    super::requests::finish(self, tx, parent_id, key, METHOD, answer, Committed::none())
+                        .await?;
+                return Ok(SpawnOutcome::Answered(answer));
+            }
+        };
+        match insert_thread(&mut tx, new).await? {
+            Inserted::Ok => {}
+            // A fresh UUIDv7 is never taken, and the parent's row is locked
+            // here; refuse rather than guess.
+            Inserted::Conflict => {
+                tx.rollback().await?;
+                return Err(StoreError::Corrupt(format!("new thread id {} is taken", new.id)));
+            }
+            Inserted::ParentGone => {
+                tx.rollback().await?;
+                return Err(StoreError::Corrupt(format!(
+                    "thread {parent_id} could not be linked as a parent"
+                )));
+            }
+        }
+        let mut child = Committed::none();
+        append_into(&mut tx, new.id, &created_event(new)?, &mut child).await?;
+        let trigger = NewEvent::control(None, &EventData::TriggerReceived(spawn.trigger.clone()))?;
+        append_into(&mut tx, new.id, &trigger, &mut child).await?;
+        sqlx::query("UPDATE threads SET spawn_count = spawn_count + 1 WHERE id = $1")
+            .bind(parent_id)
+            .execute(&mut *tx)
+            .await?;
+        let mut parent = Committed::none();
+        let spawned = NewEvent::control(
+            Some(turn),
+            &EventData::ThreadSpawned(ThreadSpawned {
+                thread_id: new.id,
+                title: new.title.clone(),
+                item_id: spawn.item_id.clone(),
+            }),
+        )?;
+        append_into(&mut tx, parent_id, &spawned, &mut parent).await?;
+        let answer = StoredResponse::Ok {
+            result: Some(serde_json::json!({ "thread_id": new.id })),
+        };
+        if super::requests::insert(&mut tx, parent_id, key, METHOD, &answer).await? {
+            tx.commit().await?;
+            return Ok(SpawnOutcome::Started {
+                answer,
+                parent: Box::new(parent),
+                child: Box::new(child),
+            });
+        }
+        // Another attempt with the same key committed first: its thread
+        // stands and this one was never made.
+        tx.rollback().await?;
+        let stored = self
+            .stored_request(parent_id, key)
+            .await?
+            .ok_or_else(|| StoreError::Corrupt("daemon request vanished".into()))?;
+        Ok(SpawnOutcome::Answered(stored))
+    }
+}
+
+/// The parent's `state`, `generation`, `open_turn_id`, `parent_thread_id`,
+/// `spawned` and `spawn_count`.
+type ParentRow = (String, i64, Option<Uuid>, Option<Uuid>, bool, i32);
+
+fn refusal(code: ErrorCode, message: &str) -> StoredResponse {
+    StoredResponse::Err {
+        error: ErrorInfo::new(code, message),
+    }
+}
+
+/// The parent's open turn when it may start a thread now, else the
+/// refusal: it must run at the connection's generation, have a turn open,
+/// have no parent itself and be under the limit.
+fn parent_may_spawn(row: Option<ParentRow>, spawn: &SpawnedThread) -> Result<Uuid, StoredResponse> {
+    let Some((state, generation, open_turn, parent, spawned, count)) = row else {
+        return Err(refusal(ErrorCode::ThreadNotRunning, "No such thread."));
+    };
+    let running = matches!(
+        ThreadState::from(state.as_str()),
+        ThreadState::Active | ThreadState::Pausing | ThreadState::Waking
+    );
+    if generation != spawn.generation || !running {
+        return Err(refusal(
+            ErrorCode::ThreadNotRunning,
+            "The thread is not running at this connection's generation.",
+        ));
+    }
+    let Some(turn) = open_turn else {
+        return Err(refusal(
+            ErrorCode::InvalidRequest,
+            "A thread can be started only while a turn is open.",
+        ));
+    };
+    // `spawned` stays when the parent is deleted and the link goes.
+    if spawned || parent.is_some() {
+        return Err(refusal(
+            ErrorCode::InvalidRequest,
+            "A thread started by an agent cannot start threads.",
+        ));
+    }
+    if count >= spawn.limit {
+        return Err(refusal(
+            ErrorCode::QuotaExceeded,
+            &spawn_limit_message(spawn.limit),
+        ));
+    }
+    Ok(turn)
+}
+
+/// What `thread.start` answers past the limit.
+pub fn spawn_limit_message(limit: i32) -> String {
+    format!(
+        "This thread has started {limit} threads since the user last wrote to it. The user must write to \
+         it before it can start more."
+    )
+}
+
 impl Store {
     /// The thread, whoever owns it.
     pub async fn thread(&self, id: Uuid) -> StoreResult<Option<ThreadRow>> {
@@ -148,24 +402,12 @@ impl Store {
             tx.rollback().await?;
             return Ok(CreateOutcome::AccountDeleting);
         }
-        let repo = match &new.repo {
-            Some(r) => Some(serde_json::to_value(r).map_err(|e| StoreError::Corrupt(e.to_string()))?),
-            None => None,
-        };
-        let inserted = sqlx::query(
-            "INSERT INTO threads (id, user_id, title, repo, model, effort) VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (id) DO NOTHING",
-        )
-        .bind(new.id)
-        .bind(new.user_id)
-        .bind(&new.title)
-        .bind(repo)
-        .bind(&new.model)
-        .bind(&new.effort)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if inserted == 0 {
+        let inserted = insert_thread(&mut tx, new).await?;
+        if let Inserted::ParentGone = inserted {
+            tx.rollback().await?;
+            return Ok(CreateOutcome::ParentNotFound);
+        }
+        if let Inserted::Conflict = inserted {
             tx.rollback().await?;
             return Ok(match self.thread(new.id).await? {
                 Some(t) if t.user_id == new.user_id => CreateOutcome::Existing(t),
@@ -176,15 +418,7 @@ impl Store {
             });
         }
         let mut committed = Committed::none();
-        let created = NewEvent::control(
-            None,
-            &EventData::ThreadCreated(ThreadCreated {
-                title: new.title.clone(),
-                repo: new.repo.clone(),
-                model: new.model.clone(),
-            }),
-        )?;
-        append_into(&mut tx, new.id, &created, &mut committed).await?;
+        append_into(&mut tx, new.id, &created_event(new)?, &mut committed).await?;
         if let Some((id, text, mode)) = &new.message
             && insert_message(&mut tx, new.user_id, new.id, (id, text, mode), &mut committed)
                 .await?
@@ -234,8 +468,14 @@ impl Store {
         .await?
         {
             Some(seq) => {
-                // A message from the user lets CI wake the thread again.
+                // A message from the user lets CI wake the thread again,
+                // and its agent start threads again (daemon-protocol.md,
+                // Quotas).
                 super::watches::reset_ci_failures(&mut tx, thread_id).await?;
+                sqlx::query("UPDATE threads SET spawn_count = 0 WHERE id = $1 AND spawn_count <> 0")
+                    .bind(thread_id)
+                    .execute(&mut *tx)
+                    .await?;
                 tx.commit().await?;
                 Ok(MessageOutcome::Appended { seq, committed })
             }

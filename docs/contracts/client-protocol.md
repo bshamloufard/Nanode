@@ -85,7 +85,7 @@ running copy of the service and start again when it restarts.
 
 | Method and path | Body or query | Returns | Repeat |
 |---|---|---|---|
-| `POST /v1/threads` | `id` (a UUID the client chooses), `title?` (when absent the server takes the start of the first message, else `New thread`), `repo?` (`{provider: "github", owner, name, base_branch?}`; when `base_branch` is absent the control plane fills in the repository's default branch), `model?`, `effort?` (one of the model's `efforts` from `GET /v1/models`, else 400 `invalid_request`; absent leaves the model's default), `message?` (`{client_msg_id, text, mode?}`) | `Thread`, 201 when created | Same `id` from the same user: 200 with the existing `Thread`; the body is ignored and the message is not sent again. An `id` another user holds: 409 `thread_id_taken`. A `message.client_msg_id` the user already used in another thread: 400 `invalid_request`, and nothing is created. |
+| `POST /v1/threads` | `id` (a UUID the client chooses), `title?` (when absent the server takes the start of the first message, else `New thread`), `repo?` (`{provider: "github", owner, name, base_branch?}`; `base_branch` must be a branch name by git's rules, else 400 `invalid_request`; when it is absent the control plane fills in the repository's default branch), `model?`, `effort?` (one of the model's `efforts` from `GET /v1/models`, else 400 `invalid_request`; absent leaves the model's default), `message?` (`{client_msg_id, text, mode?}`), `parent_thread_id?` (the thread this one is started from: one of the user's threads, else 404 `thread_not_found`, that has no parent itself and was not started by an agent, else 400 `invalid_request`) | `Thread`, 201 when created | Same `id` from the same user: 200 with the existing `Thread`; the body is ignored and the message is not sent again. An `id` another user holds: 409 `thread_id_taken`. A `message.client_msg_id` the user already used in another thread: 400 `invalid_request`, and nothing is created. |
 | `GET /v1/threads` | query `include_archived?` (default false) | `{threads: [Thread]}`, by `last_activity_at`, newest first | Safe |
 | `GET /v1/threads/{id}` | | `Thread` | Safe |
 | `PATCH /v1/threads/{id}` | `title?`, `archived?`, `model?` (an `id` from `GET /v1/models`, else 400 `unknown_model`), `effort?` (one of that model's `efforts`, else 400 `invalid_request`) | `Thread` | Sets values; repeating has no further effect |
@@ -100,6 +100,9 @@ running copy of the service and start again when it restarts.
 | `GET /v1/threads/{id}/artifacts/{artifact_id}/url` | | `{url, expires_at}`; the URL is signed and good for five minutes. It answers with the artifact's media type and as an attachment (see Artifacts below) | Each call signs a new URL |
 | `GET /v1/threads/{id}/usage` | | `Usage` | Safe |
 | `GET /v1/threads/{id}/files` | query `path` (missing: the workspace itself) | `{entries: [{name, kind, bytes?}], truncated?}` or `{path, bytes, text?, truncated}` (see Files below); needs an `active` thread | Safe |
+| `GET /v1/threads/{id}/tasks` | | `{tasks: [TaskInfo]}` (see Background tasks below); needs an `active` thread | Safe |
+| `GET /v1/threads/{id}/tasks/{task_id}/output` | query `offset?`, `limit?` (bytes; default 64 KiB, at most 256 KiB) | `{task_id, text, offset, next_offset, total_bytes, state, exit_code?}`; needs an `active` thread. 404 `not_found` for a task the machine does not know, or a `task_id` that cannot be one (not 1 to 64 printable ASCII characters) | Safe |
+| `POST /v1/threads/{id}/tasks/{task_id}/stop` | | `{task: TaskInfo}`, the task after the stop; needs an `active` thread. 404 `not_found` for a task the machine does not know, or a `task_id` that cannot be one | Stopping a task that has ended does nothing and answers the task as it is |
 | `GET /v1/threads/{id}/diff` | | `{repos: [{path, base, diff, truncated}]}`, `base` being the base commit id (git's empty-tree id for a repository with no commit); needs an `active` thread; may take up to 65 seconds | Safe |
 | `POST /v1/threads/{id}/desktop/live-view` | | `{url, kind, expires_at}`; needs an `active` thread | Each call signs a new URL, and counts against the limits below |
 | `POST /v1/threads/{id}/desktop/control` | `holder` (`user`, `agent`) | 204. `user` needs an open live view of this thread (409 `desktop_unavailable` otherwise) | Sets the holder; repeating has no further effect |
@@ -137,6 +140,25 @@ sorted by name, and says `truncated: true` when the directory has more.
 What the agent's secrets would show in a file or a diff is replaced as in
 events (`[redacted:<NAME>]`). A directory listing is told from a file
 by having `entries`. `text` is absent for a file that is not text.
+
+**Background tasks.** A task is a process the agent started beside itself
+(a test run, a build, a dev server); its output goes to a log in the
+machine. `TaskInfo` is `{task_id, title, command, state, exit_code?, notify,
+started_at, ended_at?, output_bytes}`: `state` is `running`, `exited`,
+`stopped`, `timed_out` or `lost`, and `output_bytes` the size of its log.
+The list holds the running tasks and the ended ones the machine still
+remembers; `caught_up.tasks` carries the same list, and `task.started` and
+`task.ended` events say when each started and ended ([events.md](events.md)).
+`…/output` reads bytes of the log: `offset` and `next_offset` count bytes,
+and with no `offset` it returns the last `limit` bytes; a `limit` above
+256 KiB is cut to that. `text` is those bytes as UTF-8 with a broken
+character replaced, and secrets replaced as in events. To follow a running
+task, read again from `next_offset`. Stopping a task ends its process and
+everything it started; it ends `stopped`, by `user`. A task does not keep a
+machine awake once no turn is open; a machine that sleeps stops its tasks.
+Like files and diffs, these requests are not use of the thread: they do
+not move the idle clock. The machine answers within 20 seconds, else 503
+`unavailable`.
 
 **Pausing now.** `POST …/pause` moves an `active` thread into `pausing`
 (`thread.state` reason `user_pause`) and answers once it has: its
@@ -273,6 +295,11 @@ route answers `artifact_not_found`.
   Both move with `rev`, also when the user changes either setting.
 - `title` is always present (see `POST /v1/threads` for the server's choice
   when the client gives none).
+- `parent_thread_id` is set on a thread another thread's agent started
+  (a background session, daemon-protocol.md, Starting a thread), and
+  omitted otherwise. Such a thread runs on its own, like any other; its
+  first input is a `trigger.received` with source `thread`. When the
+  parent is deleted the field goes, with a `thread.patch`.
 - `repo` is omitted for a thread without a repository. Its `base_branch` is
   optional wherever the shape appears, but a stored thread's `repo` always
   has it: the control plane fills it in at creation.
@@ -472,6 +499,8 @@ HTTP upgrade.
 ← { "op": "caught_up", "thread_id": "…", "seq": 118,
     "open_items": [ { "item_id": "it_17", "kind": "text", "text": "So far I have", "text_offset": 0 } ],
     "terminals": [ { "terminal_id": "agent", "title": "agent", "owner": "agent", "cols": 120, "rows": 32 } ],
+    "tasks": [ { "task_id": "task_2", "title": "Dev server", "command": "npm run dev", "state": "running",
+                 "notify": false, "started_at": "2026-12-09T10:00:02.000Z", "output_bytes": 18322 } ],
     "desktop": { "running": false, "control": "agent" } }
 ```
 
@@ -483,7 +512,12 @@ streamed nothing yet has empty text at offset 0), with the text the control plan
 for it (the last 256 KiB, for `tool_output` only the last 32 KiB, with
 `text_offset` counting what was cut). The client sets its held text for each to the snapshot and
 applies deltas from there ([events.md](events.md), guarantee 10).
-`terminals` are the open terminals and `desktop` the desktop's state.
+`terminals` are the open terminals, `tasks` the background tasks as the
+machine last reported them with the `task.started` and `task.ended` events
+up to `seq` applied, so the list agrees with those events (omitted when
+there are none; absent reads as empty; at most 8 running and 32 ended
+tasks, each `title` and `command` at most 512 bytes) and `desktop` the
+desktop's state.
 
 **From the latest event.** A `subscribe` without `after_seq` replays
 nothing: the server sends `baseline`, then `caught_up` at the thread's
@@ -571,7 +605,7 @@ arrives or a socket opens. A socket whose token expires without a fresh `auth` i
 | `ready` | `protocol` (1), `user_id`, `device_id`, `server_time` |
 | `baseline` | `thread_id`, `thread` (`Thread`) |
 | `event` | `event` (an envelope from [events.md](events.md)) |
-| `caught_up` | `thread_id`, `seq`, `open_items` (`[{item_id, kind, text, text_offset}]`), `terminals` (`[{terminal_id, title, owner, cols, rows}]`), `desktop` (`{running, control}`) |
+| `caught_up` | `thread_id`, `seq`, `open_items` (`[{item_id, kind, text, text_offset}]`), `terminals` (`[{terminal_id, title, owner, cols, rows}]`), `tasks?` (`[TaskInfo]`), `desktop` (`{running, control}`) |
 | `resync` | `thread_id`, `last_seq` |
 | `delta` | `thread_id`, `item_id`, `kind`, `offset`, `text` |
 | `thread.patch` | `thread` (the whole `Thread`), or `thread_id`, `rev` and `deleted: true` |
@@ -694,10 +728,10 @@ the op failed for that reason), `turn` for `turn.completed.error.code`, and
 | `path_not_found` | 404 | `GET …/files` named a path that does not exist |
 | `not_allowed` | 403 | The signed-in user is not one the operator lets use this service |
 | `recent_sign_in_required` | 403 | `DELETE /v1/me` with a token issued more than 5 minutes ago: refresh the session and call again |
-| `not_found` | 404 | No such route |
+| `not_found` | 404 | No such route, or no task with that id in the thread's machine |
 | `thread_id_taken` | 409 | `POST /v1/threads` with an `id` another user holds |
 | `approval_already_resolved` | 409 | A decision on an approval that already has a different one |
-| `thread_not_active` | 409 | Files, diff, live view, desktop control or a keepalive asked of a thread that is not `active`; a terminal asked of a thread that cannot run; a pause asked of a thread whose machine is still starting |
+| `thread_not_active` | 409 | Files, diff, tasks, live view, desktop control or a keepalive asked of a thread that is not `active`; a terminal asked of a thread that cannot run; a pause asked of a thread whose machine is still starting |
 | `account_deleting` | 409 | Any request but `DELETE /v1/me` while the user's account is being deleted, or with a token issued before a deletion finished |
 | `thread_deleting` | 409 | Any change to a thread that is `deleting` |
 | `terminal_limit` | 409 | One more terminal or attach than a socket, a thread or a machine may have |

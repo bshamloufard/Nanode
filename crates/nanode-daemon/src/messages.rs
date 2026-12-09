@@ -48,6 +48,7 @@ pub fn hello(boot_id: Uuid, start: StartKind, state: HelloState) -> DaemonToCont
 }
 
 /// The daemon's state report.
+#[allow(clippy::too_many_arguments)]
 pub fn status(
     turn_id: Option<Uuid>,
     last_input_seq: i64,
@@ -56,12 +57,14 @@ pub fn status(
     dirty: bool,
     desktop: DesktopInfo,
     terminals: Vec<TerminalInfo>,
+    tasks: Vec<nanode_proto::TaskInfo>,
 ) -> DaemonToControl {
     DaemonToControl::Status(Status {
         turn_id,
         last_input_seq,
         last_activity_at,
         terminals,
+        tasks,
         desktop,
         dirty,
         harness,
@@ -132,6 +135,17 @@ mod tests {
                     cols: 80,
                     rows: 24,
                 }],
+                vec![nanode_proto::TaskInfo {
+                    task_id: "t-abcdef".into(),
+                    title: "cargo test".into(),
+                    command: "cargo test".into(),
+                    state: nanode_proto::TaskState::Exited,
+                    exit_code: Some(0),
+                    notify: true,
+                    started_at: at,
+                    ended_at: Some(at),
+                    output_bytes: 12,
+                }],
             ),
         ] {
             let text = serde_json::to_string(&msg).expect("json");
@@ -156,10 +170,12 @@ mod tests {
             false,
             desktop(false, ControlHolder::Agent),
             Vec::new(),
+            Vec::new(),
         ))
         .expect("json");
         assert_eq!(v["dirty"], false);
         assert_eq!(v["terminals"], serde_json::json!([]));
+        assert!(v.get("tasks").is_none(), "an empty list is left out");
         assert_eq!(v["harness"], "unavailable");
         assert_eq!(
             v["desktop"],

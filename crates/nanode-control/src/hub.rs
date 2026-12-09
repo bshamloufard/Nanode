@@ -17,10 +17,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use nanode_proto::Event;
 use nanode_proto::client::{Baseline, CaughtUp, EventMsg, ServerMsg, Thread, ThreadPatch};
-use nanode_proto::common::{ControlHolder, DeltaKind, DesktopInfo, TerminalInfo};
+use nanode_proto::common::{ControlHolder, DeltaKind, DesktopInfo, TaskInfo, TaskState, TerminalInfo};
 use nanode_proto::daemon::{Abort, ApprovalResolution, ControlCall, Response, Tokens};
-use nanode_proto::events::{Delta, OpenItem, is_input_type};
-use nanode_proto::text::{STREAM_WINDOW_BYTES, char_len, cut_to_chars, tail_bytes};
+use nanode_proto::events::{Delta, EventData, OpenItem, is_input_type};
+use nanode_proto::text::{STREAM_WINDOW_BYTES, char_len, cut_to_bytes, cut_to_chars, tail_bytes};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -407,6 +407,10 @@ struct ThreadHub {
     /// Items that hold text.
     holding: usize,
     terminals: Vec<TerminalInfo>,
+    /// The background tasks the daemon last reported, with the
+    /// `task.started` and `task.ended` published since applied, so that
+    /// `caught_up` at `seq` agrees with the events up to `seq`.
+    tasks: Vec<TaskInfo>,
     desktop: DesktopInfo,
     /// Some item has a pending delta.
     dirty: bool,
@@ -420,6 +424,7 @@ impl Default for ThreadHub {
             items: HashMap::new(),
             holding: 0,
             terminals: Vec::new(),
+            tasks: Vec::new(),
             desktop: DesktopInfo {
                 running: false,
                 control: ControlHolder::Agent,
@@ -450,6 +455,7 @@ impl ThreadHub {
             seq,
             open_items,
             terminals: self.terminals.clone(),
+            tasks: self.tasks.clone(),
             desktop: self.desktop.clone(),
         })
     }
@@ -757,6 +763,7 @@ impl Hub {
                         }
                     }
                 }
+                "task.started" | "task.ended" => apply_task_event(thread_id, &mut thread.tasks, event),
                 "turn.completed" => {
                     // Items of a turn cannot outlive it.
                     thread.flush(thread_id, None);
@@ -873,17 +880,20 @@ impl Hub {
             .retain(|id, t| !t.subscribers.is_empty() || !t.items.is_empty() || daemons.contains(id));
     }
 
-    /// The terminals and desktop the daemon reported, for `caught_up`.
-    /// Returns the desktop as it was before.
+    /// The terminals, background tasks and desktop the daemon reported,
+    /// for `caught_up`. Returns the desktop as it was before.
     pub fn set_machine(
         &self,
         thread_id: Uuid,
         terminals: Vec<TerminalInfo>,
+        tasks: Vec<TaskInfo>,
         desktop: DesktopInfo,
     ) -> DesktopInfo {
         let mut inner = self.lock();
         let thread = inner.threads.entry(thread_id).or_default();
         thread.terminals = terminals;
+        thread.tasks = tasks;
+        cap_tasks(thread_id, &mut thread.tasks);
         std::mem::replace(&mut thread.desktop, desktop)
     }
 
@@ -906,7 +916,9 @@ impl Hub {
     /// Forget the thread's daemon connection if it is still `conn`. With no
     /// daemon to report it, the desktop is not known to run: `caught_up`
     /// says it is not, with the agent holding it, until a daemon reports
-    /// again.
+    /// again. Nor are its background tasks known: `caught_up` lists none
+    /// until a daemon reports them (a machine that sleeps stops them, and
+    /// a replaced one has lost them).
     pub fn unregister_daemon(&self, thread_id: Uuid, conn: ConnId) {
         let mut inner = self.lock();
         if inner.daemons.get(&thread_id).is_some_and(|l| l.conn == conn) {
@@ -916,6 +928,7 @@ impl Hub {
                     running: false,
                     control: ControlHolder::Agent,
                 };
+                thread.tasks.clear();
             }
         }
     }
@@ -979,9 +992,163 @@ impl Hub {
     }
 }
 
+/// The most running tasks the control plane keeps for a thread
+/// (daemon-protocol.md, Background tasks).
+pub const MAX_RUNNING_TASKS: usize = 8;
+/// The most ended tasks it keeps.
+pub const MAX_ENDED_TASKS: usize = 32;
+/// The longest `title` or `command` it keeps, in bytes.
+pub const MAX_TASK_TEXT_BYTES: usize = 512;
+
+/// A task's text as the control plane keeps it: cut on a character
+/// boundary.
+fn cut_task_text(text: &mut String) {
+    let cut = cut_to_bytes(text, MAX_TASK_TEXT_BYTES).len();
+    text.truncate(cut);
+}
+
+/// Keeps at most [`MAX_RUNNING_TASKS`] running tasks (the first listed)
+/// and [`MAX_ENDED_TASKS`] ended ones (the latest started), in the order
+/// given, each with its text cut. A daemon may report what it likes; this
+/// is all that reaches `caught_up`.
+fn cap_tasks(thread_id: Uuid, tasks: &mut Vec<TaskInfo>) {
+    for task in tasks.iter_mut() {
+        cut_task_text(&mut task.title);
+        cut_task_text(&mut task.command);
+    }
+    let before = tasks.len();
+    let mut ended: Vec<_> = tasks
+        .iter()
+        .filter(|t| t.state != TaskState::Running)
+        .map(|t| (t.started_at, t.task_id.clone()))
+        .collect();
+    ended.sort();
+    let dropped_ended: HashSet<String> = ended
+        .iter()
+        .take(ended.len().saturating_sub(MAX_ENDED_TASKS))
+        .map(|(_, id)| id.clone())
+        .collect();
+    let mut running = 0;
+    tasks.retain(|t| {
+        if t.state == TaskState::Running {
+            running += 1;
+            running <= MAX_RUNNING_TASKS
+        } else {
+            !dropped_ended.contains(&t.task_id)
+        }
+    });
+    if tasks.len() < before {
+        tracing::debug!(%thread_id, dropped = before - tasks.len(), "tasks past the limits dropped");
+    }
+}
+
+/// Applies a published `task.started` or `task.ended` to the thread's task
+/// list: a started task is listed as running, an ended one takes its end.
+/// A `task.ended` for a task not listed changes nothing (its title and
+/// command are not known here).
+fn apply_task_event(thread_id: Uuid, tasks: &mut Vec<TaskInfo>, event: &Event) {
+    match event.parse() {
+        Ok(EventData::TaskStarted(t)) => {
+            tasks.retain(|x| x.task_id != t.task_id);
+            tasks.push(TaskInfo {
+                task_id: t.task_id,
+                title: t.title,
+                command: t.command,
+                state: TaskState::Running,
+                exit_code: None,
+                notify: t.notify,
+                started_at: event.ts,
+                ended_at: None,
+                output_bytes: 0,
+            });
+        }
+        Ok(EventData::TaskEnded(t)) => {
+            // A task that already ended keeps its end: a second
+            // `task.ended` (`lost`, from a daemon on a replaced machine) is
+            // ignored, as events.md has readers do.
+            if let Some(task) = tasks
+                .iter_mut()
+                .find(|x| x.task_id == t.task_id && x.state == TaskState::Running)
+            {
+                // The end statuses are task states of the same names.
+                task.state = TaskState::from(t.status.as_str());
+                task.exit_code = t.exit_code;
+                task.ended_at = Some(event.ts);
+            }
+        }
+        _ => return,
+    }
+    cap_tasks(thread_id, tasks);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn task_event(seq: i64, ts: &str, ty: &str, data: serde_json::Value) -> Event {
+        serde_json::from_value(serde_json::json!({
+            "thread_id": "0193a3c2-1f6e-7a4b-9c1d-2e3f4a5b6c7d", "seq": seq, "ts": ts,
+            "type": ty, "data": data
+        }))
+        .expect("an event")
+    }
+
+    /// A started task is listed running; its end is applied once: a later
+    /// `task.ended` (`lost`) for a task already ended changes nothing.
+    #[test]
+    fn a_task_ends_once() {
+        let thread_id = Uuid::now_v7();
+        let mut tasks = Vec::new();
+        let started = task_event(
+            1,
+            "2026-12-03T01:00:00.000Z",
+            "task.started",
+            serde_json::json!({ "task_id": "t-1", "title": "Tests", "command": "cargo test", "notify": true }),
+        );
+        apply_task_event(thread_id, &mut tasks, &started);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].state, TaskState::Running);
+        assert_eq!(tasks[0].started_at, started.ts);
+
+        let ended = task_event(
+            2,
+            "2026-12-03T01:00:05.000Z",
+            "task.ended",
+            serde_json::json!({ "task_id": "t-1", "status": "exited", "exit_code": 0, "duration_ms": 5000 }),
+        );
+        apply_task_event(thread_id, &mut tasks, &ended);
+        let after_end = tasks.clone();
+        assert_eq!(after_end[0].state, TaskState::Exited);
+        assert_eq!(after_end[0].exit_code, Some(0));
+        assert_eq!(after_end[0].ended_at, Some(ended.ts));
+
+        let lost = task_event(
+            3,
+            "2026-12-03T02:00:00.000Z",
+            "task.ended",
+            serde_json::json!({ "task_id": "t-1", "status": "lost", "duration_ms": 3_600_000 }),
+        );
+        apply_task_event(thread_id, &mut tasks, &lost);
+        assert_eq!(tasks, after_end, "the first end stands");
+
+        // A running task can still be lost.
+        let other = task_event(
+            4,
+            "2026-12-03T02:00:01.000Z",
+            "task.started",
+            serde_json::json!({ "task_id": "t-2", "title": "", "command": "npm run dev", "notify": false }),
+        );
+        apply_task_event(thread_id, &mut tasks, &other);
+        let lost = task_event(
+            5,
+            "2026-12-03T03:00:00.000Z",
+            "task.ended",
+            serde_json::json!({ "task_id": "t-2", "status": "lost", "duration_ms": 1 }),
+        );
+        apply_task_event(thread_id, &mut tasks, &lost);
+        assert_eq!(tasks[1].state, TaskState::Lost);
+        assert_eq!(tasks[1].ended_at, Some(lost.ts));
+    }
 
     #[test]
     fn held_text_follows_guarantee_ten() {

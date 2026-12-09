@@ -1,0 +1,12 @@
+{
+  "id": "0193b7d1-2c40-7a1e-9b22-6d7e8f9a0b12",
+  "title": "Upgrade the date library",
+  "repo": {
+    "provider": "github",
+    "owner": "acme",
+    "name": "web",
+    "base_branch": "main"
+  },
+  "model": "claude-opus-5-5",
+  "parent_thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01"
+}
