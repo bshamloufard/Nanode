@@ -390,6 +390,38 @@ fn processes_with(needle: &str) -> Vec<String> {
         .collect()
 }
 
+/// The process whose command line holds `needle` and whose parent's does
+/// not: a task's shell, not the children it forks.
+fn task_root_pid(needle: &str) -> Option<u32> {
+    let pids: Vec<u32> = processes_with(needle)
+        .iter()
+        .filter_map(|p| p.split(':').next()?.parse().ok())
+        .collect();
+    let roots: Vec<u32> = pids
+        .iter()
+        .copied()
+        .filter(|pid| {
+            stat_field(*pid, 1)
+                .and_then(|p| p.parse().ok())
+                .is_none_or(|parent: u32| !pids.contains(&parent))
+        })
+        .collect();
+    assert!(roots.len() <= 1, "one process runs {needle:?}: {roots:?}");
+    roots.first().copied()
+}
+
+/// Field `n` (0 = the state) after the command name of `/proc/<pid>/stat`.
+fn stat_field(pid: u32, n: usize) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(n).map(str::to_owned)
+}
+
+/// The process's state letter (`R`, `S`, `T`, …).
+fn process_state(pid: u32) -> Option<char> {
+    stat_field(pid, 0).and_then(|s| s.chars().next())
+}
+
 /// Waits until no process's command line holds `needle`.
 async fn wait_gone(needle: &str, what: &str) {
     let deadline = Instant::now() + GONE_LIMIT;
@@ -971,16 +1003,15 @@ async fn a_secret_in_a_tasks_command_is_not_shown_to_clients() {
 }
 
 /// A running task does not keep the machine awake: with no turn open the
-/// thread sleeps on time. Once the machine is gone (cold), the task is gone
-/// with it: a new machine lists no such task and nothing runs it.
-///
-/// With the local provider a warm machine is only stopped (`SIGSTOP`) and
-/// would carry on, so the test takes the thread to cold. A daemon on the
-/// new machine has no record of the old one's tasks, so, as events.md says
-/// for a replaced machine, the task's end is not seen: no `task.ended`, and
-/// the task is absent from the task list.
+/// thread sleeps on time. A warm pause freezes the task and a wake resumes
+/// the same process. Once the machine is gone (cold), the daemon that
+/// restores the capsule reports the task `lost` (harness-pi.md, Background
+/// tasks, Ends; capsule.md, `running_tasks`): one `task.ended` with no
+/// turn, `lost` in the list and in `caught_up`, and a notice at the agent's
+/// next run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_does_not_keep_the_machine_awake_and_is_gone_after_sleep() {
+    const LOST: &str = "is no longer running: the machine it ran on was replaced while this thread slept";
     let ticker = format!("seq 1 8{}", nonce());
     let sys = system_or_skip!(
         "a_task_does_not_keep_the_machine_awake_and_is_gone_after_sleep",
@@ -1002,57 +1033,124 @@ async fn a_task_does_not_keep_the_machine_awake_and_is_gone_after_sleep() {
     let started = only(&sys.stored_events(thread).await, "task.started").clone();
     let task_id = started.data["task_id"].as_str().expect("task_id").to_owned();
     wait_output(&sys, thread, &task_id, "tick-3").await;
+    let pid = task_root_pid(&ticker).expect("the task's process");
 
-    // It prints all the while, and the machine still sleeps.
+    // 1. It prints all the while, and the machine still sleeps (warm): the
+    // task is frozen, and the wake resumes the same process.
     sys.set_sleep_intervals(1, AWAKE.1).await;
     sys.wait_state(thread, "warm", STATE_LIMIT).await;
+    assert_eq!(
+        process_state(pid),
+        Some('T'),
+        "a warm machine's task is stopped, not ended"
+    );
+    sys.set_sleep_intervals(AWAKE.0, AWAKE.1).await;
+    let turn = send_turn(&sys, thread, &job("Wake up.", &["say: Awake."]), TURN_LIMIT).await;
+    assert_eq!(agent_texts(&turn), ["Awake."]);
+    assert_eq!(task_root_pid(&ticker), Some(pid), "the same process runs on");
+    assert!(
+        all_of(&sys.stored_events(thread).await, "task.ended").is_empty(),
+        "a warm sleep ends no task"
+    );
+    let list = tasks_list(&sys, thread).await;
+    assert_eq!(
+        task_in(&list, &task_id).map(|t| t["state"].clone()),
+        Some(json!("running")),
+        "{list:?}"
+    );
+    let before = task_output(&sys, thread, &task_id, None, Some(1)).await["total_bytes"]
+        .as_u64()
+        .expect("total_bytes");
+    let deadline = Instant::now() + STEP_LIMIT;
+    loop {
+        let now = task_output(&sys, thread, &task_id, None, Some(1)).await["total_bytes"]
+            .as_u64()
+            .expect("total_bytes");
+        if now > before {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the task prints again after the wake");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // 2. It goes cold: the machine, and the task with it, are gone.
     sys.set_sleep_intervals(1, 1).await;
     sys.wait_state(thread, "cold", STATE_LIMIT).await;
     assert!(sys.machines_of(thread).await.is_empty(), "the machine is gone");
     wait_gone(&ticker, "the task of a machine that is gone").await;
     sys.set_sleep_intervals(AWAKE.0, AWAKE.1).await;
+    let cold_seq = sys.stored_events(thread).await.last().map_or(0, |e| e.seq);
+    let calls_before = main_calls(&sys).len();
 
-    // Woken on a new machine: the task is not there.
+    // 3. Woken on a new machine: the task is reported lost, and the agent
+    // is told at its run.
     let turn = send_turn(
         &sys,
         thread,
-        &job("Is the ticker still going?", &["say: Let me look."]),
+        &job(
+            "Is the ticker still going?",
+            &["recall: the machine it ran on was replaced while this thread slept"],
+        ),
         TURN_LIMIT,
     )
     .await;
-    assert_eq!(agent_texts(&turn), ["Let me look."]);
-    assert!(
-        sys.stored_events(thread)
-            .await
-            .iter()
-            .any(|e| e.event_type == "thread.restored"),
-        "restored on a new machine"
+    assert_eq!(
+        agent_texts(&turn),
+        ["recall \"the machine it ran on was replaced while this thread slept\": yes"]
     );
-    for ended in all_of(&sys.stored_events(thread).await, "task.ended") {
-        assert_eq!(
-            ended.data["status"], "lost",
-            "an end reported after the machine was replaced: {}",
-            ended.data
-        );
-    }
-    let list = tasks_list(&sys, thread).await;
+    let events = sys.stored_events(thread).await;
+    let restored = events
+        .iter()
+        .find(|e| e.seq > cold_seq && e.event_type == "thread.restored")
+        .expect("restored on a new machine");
+    let ended: Vec<&StoredEvent> = all_of(&events, "task.ended")
+        .into_iter()
+        .filter(|e| e.data["task_id"] == task_id.as_str())
+        .collect();
+    assert_eq!(ended.len(), 1, "one end of the task: {ended:#?}");
+    let ended = ended[0];
+    assert_eq!(ended.data["status"], "lost", "{}", ended.data);
+    assert_eq!(ended.turn_id, None, "with no turn: {ended:?}");
+    let next_turn = only(&turn, "turn.started");
+    eprintln!(
+        "after the cold wake: thread.restored {}, task.ended {}, turn.started {}",
+        restored.seq, ended.seq, next_turn.seq
+    );
     assert!(
-        task_in(&list, &task_id).is_none_or(|t| t["state"] != "running"),
-        "the new machine does not list it as running: {list:?}"
+        restored.seq < ended.seq && ended.seq < next_turn.seq,
+        "thread.restored ({}), then task.ended ({}), then the turn ({})",
+        restored.seq,
+        ended.seq,
+        next_turn.seq
+    );
+
+    let calls = main_calls(&sys);
+    assert_eq!(calls.len(), calls_before + 1, "one call for the one step");
+    let first = calls.last().expect("the run's call");
+    let notice = last_message(first);
+    for needle in [NOTICE, LOST, task_id.as_str(), "Its output is gone."] {
+        assert!(notice.contains(needle), "the notice holds {needle:?}: {notice}");
+    }
+    assert_eq!(occurrences(&messages_of(first), LOST), 1, "told once");
+
+    let list = tasks_list(&sys, thread).await;
+    assert_eq!(
+        task_in(&list, &task_id).map(|t| t["state"].clone()),
+        Some(json!("lost")),
+        "{list:?}"
     );
     let snapshot = caught_up(&sys, thread).await;
     let tasks = snapshot["tasks"].as_array().cloned().unwrap_or_default();
-    assert!(
-        task_in(&tasks, &task_id).is_none_or(|t| t["state"] != "running"),
-        "caught_up does not show it running: {snapshot}"
+    assert_eq!(
+        task_in(&tasks, &task_id).map(|t| t["state"].clone()),
+        Some(json!("lost")),
+        "{snapshot}"
     );
+    // Its output went with the machine: the read answers it empty.
+    let read = task_output(&sys, thread, &task_id, Some(0), None).await;
+    assert_eq!(read["state"], "lost", "{read}");
+    assert_eq!(read["text"], "", "{read}");
     assert!(processes_with(&ticker).is_empty(), "nothing runs it");
-    // The agent is not told it is still running.
-    let first = last_message(main_calls(&sys).last().expect("a call"));
-    assert!(
-        !first.contains(&task_id) || first.contains("is gone"),
-        "the next run is not told the task runs: {first}"
-    );
     sys.stop().await;
 }
 
