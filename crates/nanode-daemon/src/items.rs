@@ -132,6 +132,9 @@ pub struct Items {
     /// What those ids carry of the turn, so that they do not repeat in a
     /// later turn of the thread: a client keys an item by its id alone.
     turn_tag: String,
+    /// The item id of the `run_subagent` call whose subagent's tool calls
+    /// these are (`ToolCall.agent_id`); `None` for the main agent's.
+    agent: Option<String>,
 }
 
 impl Items {
@@ -142,6 +145,27 @@ impl Items {
         Self {
             turn_tag: hex[hex.len() - 12..].to_owned(),
             ..Self::default()
+        }
+    }
+
+    /// The tool calls of the subagent that the main agent's `run_subagent`
+    /// call `agent_id` (that call's item id) started (harness-pi.md,
+    /// Subagents). Only its tool calls become items: its text and thinking
+    /// do not, so only the `tool_*` methods are used. Their ids are made of
+    /// the agent's id and the child's own call id, so they are unique in the
+    /// thread whatever ids the child's Pi gives.
+    pub fn for_agent(agent_id: &str) -> Self {
+        Self {
+            agent: Some(agent_id.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    /// The item id of tool call `call_id`.
+    fn tool_item_id(&self, call_id: &str) -> String {
+        match &self.agent {
+            Some(agent) => item_id(&format!("{agent}/{call_id}")),
+            None => item_id(call_id),
         }
     }
 
@@ -230,7 +254,7 @@ impl Items {
         let Some(id) = event.get("toolCallId").and_then(Value::as_str) else {
             return Vec::new();
         };
-        let id = self.item_id(id);
+        let id = self.tool_item_id(id);
         let tool = event
             .get("toolName")
             .and_then(Value::as_str)
@@ -248,10 +272,12 @@ impl Items {
             status: ToolStatus::Running,
             output: None,
             exit_code: None,
-            // Phase 6: Nanode's `bash` runs in the `agent` terminal.
-            terminal_id: (tool == "bash").then(|| nanode_proto::AGENT_TERMINAL_ID.to_owned()),
+            // Phase 6: Nanode's `bash` runs in the `agent` terminal; a
+            // subagent's runs in a private shell of its own.
+            terminal_id: (tool == "bash" && self.agent.is_none())
+                .then(|| nanode_proto::AGENT_TERMINAL_ID.to_owned()),
             duration_ms: None,
-            agent_id: None,
+            agent_id: self.agent.clone(),
         };
         let title = one_line(&redactor.text(&title));
         let open = OpenTool {
@@ -277,7 +303,7 @@ impl Items {
         let Some(id) = event.get("toolCallId").and_then(Value::as_str) else {
             return Vec::new();
         };
-        let id = self.item_id(id);
+        let id = self.tool_item_id(id);
         let Some(open) = self.tools.get_mut(&id) else {
             return Vec::new();
         };
@@ -305,7 +331,7 @@ impl Items {
         let Some(id) = event.get("toolCallId").and_then(Value::as_str) else {
             return Vec::new();
         };
-        let id = self.item_id(id);
+        let id = self.tool_item_id(id);
         let Some(mut open) = self.tools.remove(&id) else {
             return Vec::new();
         };
@@ -385,7 +411,7 @@ impl Items {
 
     fn text_id(&mut self, index: u64) -> String {
         match &self.response_id {
-            Some(rid) => self.item_id(&format!("{rid}:{index}")),
+            Some(rid) => item_id(&format!("{rid}:{index}")),
             None => {
                 self.fallback += 1;
                 if self.turn_tag.is_empty() {
@@ -397,18 +423,19 @@ impl Items {
         }
     }
 
-    /// `raw` when it is a valid item id (1 to 64 ASCII characters), else a
-    /// stable shortened form.
-    fn item_id(&self, raw: &str) -> String {
-        if nanode_proto::is_valid_opaque_id(raw) {
-            return raw.to_owned();
-        }
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        raw.hash(&mut h);
-        let ascii: String = raw.chars().filter(char::is_ascii_alphanumeric).take(40).collect();
-        format!("{ascii}-{:016x}", h.finish())
+}
+
+/// `raw` when it is a valid item id (1 to 64 ASCII characters), else a
+/// stable shortened form. The item id of the main agent's tool call `raw`.
+pub fn item_id(raw: &str) -> String {
+    if nanode_proto::is_valid_opaque_id(raw) {
+        return raw.to_owned();
     }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    raw.hash(&mut h);
+    let ascii: String = raw.chars().filter(char::is_ascii_alphanumeric).take(40).collect();
+    format!("{ascii}-{:016x}", h.finish())
 }
 
 impl OpenText {
@@ -550,6 +577,17 @@ fn channel_and_title(tool: &str, args: &Value) -> (ToolChannel, String) {
                 || "Open a pull request".to_owned(),
                 |t| format!("Pull request: {t}"),
             ),
+        ),
+        // A subagent (harness-pi.md, Subagents): its title is the job's.
+        "run_subagent" => (
+            ToolChannel::Agent,
+            arg("title")
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| "Subagent".to_owned()),
+        ),
+        "start_thread" => (
+            ToolChannel::Nanode,
+            arg("title").map_or_else(|| "Start a thread".to_owned(), |t| format!("Start thread: {t}")),
         ),
         "request_approval" => (
             ToolChannel::Nanode,

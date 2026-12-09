@@ -1,0 +1,184 @@
+//! The main agent's tool calls that are running now, as the core reads them
+//! from Pi (`tool_execution_start` to `tool_execution_end`).
+//!
+//! The local socket has no caller identity: any process of the agent user
+//! can connect, a subagent included. So a request that only the main agent
+//! may make (`agent.run`, `thread.start`, `task.start`) must name, as its
+//! id, a tool call of the main Pi of the right tool that is running now and
+//! has not been named by such a request before ([`Calls::claim`]). A
+//! subagent's own tool calls are never here: the core records the main Pi's
+//! alone.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use nanode_proto::{ErrorInfo, codes};
+use tokio::sync::Notify;
+use tokio::time::Instant;
+
+/// How long a request waits for its tool call to be seen running. Pi writes
+/// `tool_execution_start` before the tool runs, but the core reads Pi's
+/// output on its own path, so the request can arrive first; the wait is
+/// the core's lag (longer only while its outbox is full).
+pub const SEEN_WAIT: Duration = Duration::from_secs(5);
+
+/// The main agent's running tool calls. Cheap to clone.
+#[derive(Clone, Default)]
+pub struct Calls {
+    inner: Arc<Inner>,
+}
+
+#[derive(Default)]
+struct Inner {
+    running: Mutex<HashMap<String, Running>>,
+    changed: Notify,
+}
+
+struct Running {
+    tool: String,
+    claimed: bool,
+}
+
+/// Why a claim was refused at once.
+#[derive(Debug, PartialEq, Eq)]
+enum Refused {
+    /// Not running (yet, or any more).
+    Unknown,
+    WrongTool(String),
+    Used,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Calls {
+    /// The main Pi started tool call `id` of `tool`.
+    pub fn started(&self, id: &str, tool: &str) {
+        lock(&self.inner.running).insert(
+            id.to_owned(),
+            Running {
+                tool: tool.to_owned(),
+                claimed: false,
+            },
+        );
+        self.inner.changed.notify_waiters();
+    }
+
+    /// Tool call `id` ended.
+    pub fn ended(&self, id: &str) {
+        lock(&self.inner.running).remove(id);
+        self.inner.changed.notify_waiters();
+    }
+
+    /// No tool call runs: the run ended, or Pi exited.
+    pub fn clear(&self) {
+        lock(&self.inner.running).clear();
+        self.inner.changed.notify_waiters();
+    }
+
+    fn try_claim(&self, id: &str, tool: &str) -> Result<(), Refused> {
+        let mut running = lock(&self.inner.running);
+        let Some(call) = running.get_mut(id) else {
+            return Err(Refused::Unknown);
+        };
+        if call.tool != tool {
+            return Err(Refused::WrongTool(call.tool.clone()));
+        }
+        if call.claimed {
+            return Err(Refused::Used);
+        }
+        call.claimed = true;
+        Ok(())
+    }
+
+    /// Claims running tool call `id` of `tool` for one request: it must be
+    /// the main agent's, of that tool, running, and not claimed before. A
+    /// call not seen yet is waited for up to `wait`. Refusals are
+    /// `invalid_request`.
+    pub async fn claim(&self, id: &str, tool: &str, wait: Duration) -> Result<(), ErrorInfo> {
+        let refuse = |why: String| {
+            ErrorInfo::new(
+                codes::INVALID_REQUEST,
+                format!("{why}: only the main agent's running `{tool}` tool call may ask this"),
+            )
+        };
+        if id.is_empty() {
+            return Err(refuse("no item_id".to_owned()));
+        }
+        let deadline = Instant::now() + wait;
+        loop {
+            let changed = self.inner.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            match self.try_claim(id, tool) {
+                Ok(()) => return Ok(()),
+                Err(Refused::WrongTool(other)) => {
+                    return Err(refuse(format!("tool call {id} is a `{other}` call")));
+                }
+                Err(Refused::Used) => {
+                    return Err(refuse(format!("tool call {id} already made this request")));
+                }
+                Err(Refused::Unknown) => {}
+            }
+            if tokio::time::timeout_at(deadline, changed.as_mut()).await.is_err() {
+                return Err(refuse(format!("no tool call {id} is running")));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_running_call_of_the_right_tool_is_claimed_once() {
+        let calls = Calls::default();
+        calls.started("toolu_1", "run_subagent");
+        assert!(calls.claim("toolu_1", "run_subagent", Duration::ZERO).await.is_ok());
+        let again = calls
+            .claim("toolu_1", "run_subagent", Duration::ZERO)
+            .await
+            .expect_err("used");
+        assert_eq!(again.code, codes::INVALID_REQUEST.into());
+        assert!(again.message.contains("already"), "{again:?}");
+
+        calls.started("toolu_2", "bash");
+        let wrong = calls
+            .claim("toolu_2", "thread_start", Duration::ZERO)
+            .await
+            .expect_err("wrong tool");
+        assert!(wrong.message.contains("`bash` call"), "{wrong:?}");
+        // A wrong guess does not use the call up for its own tool.
+        calls.started("toolu_3", "task_start");
+        assert!(calls.claim("toolu_3", "start_thread", Duration::ZERO).await.is_err());
+        assert!(calls.claim("toolu_3", "task_start", Duration::ZERO).await.is_ok());
+
+        // Ended, or never there: refused after the wait.
+        calls.started("toolu_4", "start_thread");
+        calls.ended("toolu_4");
+        assert!(calls.claim("toolu_4", "start_thread", Duration::from_millis(50)).await.is_err());
+        assert!(calls.claim("", "start_thread", Duration::ZERO).await.is_err());
+        calls.started("toolu_5", "run_subagent");
+        calls.clear();
+        assert!(calls.claim("toolu_5", "run_subagent", Duration::ZERO).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_call_the_core_has_not_read_yet_is_waited_for() {
+        let calls = Calls::default();
+        let late = calls.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            late.started("toolu_9", "run_subagent");
+        });
+        let started = Instant::now();
+        calls
+            .claim("toolu_9", "run_subagent", Duration::from_secs(10))
+            .await
+            .expect("claimed once seen");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+}
