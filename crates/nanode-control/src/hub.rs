@@ -450,6 +450,7 @@ impl ThreadHub {
             seq,
             open_items,
             terminals: self.terminals.clone(),
+            tasks: Vec::new(),
             desktop: self.desktop.clone(),
         })
     }

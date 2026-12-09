@@ -378,6 +378,7 @@ impl ThreadRow {
             pauses_at: self.pauses_at(),
             shuts_down_at: self.shuts_down_at(),
             usage: self.usage(),
+            parent_thread_id: None,
         }
     }
 }

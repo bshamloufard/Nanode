@@ -1100,6 +1100,7 @@ async fn create(ctx: &Ctx, a: &NewArgs) -> anyhow::Result<Created> {
             model: a.model.clone(),
             effort: None,
             message,
+            parent_thread_id: None,
         })
         .await?;
     Ok(Created(thread, client_msg_id))

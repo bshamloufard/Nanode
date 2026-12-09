@@ -34,7 +34,7 @@ harness's own protocol.
 | Type | `data` | Written by |
 |---|---|---|
 | `message.user` | `client_msg_id`, `text`, `mode` (`queue`, `steer`; always written, and a reader takes an absent `mode` as `queue`) | Control plane, when it accepts a message |
-| `trigger.received` | `trigger_id` (an opaque string), `source` (`github_ci`, `schedule`, `webhook`, `recovery`), `text` (the prompt the agent will see), `summary`, `ref` (free-form object: repository, branch, run URL; always written, possibly `{}`) | Control plane, when a webhook or schedule wakes a thread, or after an interrupted turn |
+| `trigger.received` | `trigger_id` (an opaque string), `source` (`github_ci`, `schedule`, `webhook`, `recovery`, `thread`), `text` (the prompt the agent will see), `summary`, `ref` (free-form object: repository, branch, run URL; always written, possibly `{}`; for `thread`, `{parent_thread_id}`) | Control plane, when a webhook or schedule wakes a thread, after an interrupted turn, or as the first input of a thread another thread's agent started (`thread.start`, daemon-protocol.md) |
 | `turn.started` | `trigger` (`user`, `trigger`), `input_seqs` (the inputs that started the turn) | Daemon |
 | `input.consumed` | `input_seq` | Daemon, when the harness takes an input into its context during a turn, or handles it without starting one |
 | `input.cancelled` | `input_seqs`, `reason` (`user`, `max_turn`, `no_events`, `offline`, `turn_closed`, `refused`) | Daemon, when inputs it held are dropped without reaching the harness's context. The control plane writes it alone (reason `no_events`) when it gives up on inputs a daemon left untaken (data-model.md, The reaper, step 3b); a later one from the daemon for the same inputs is dropped. |
@@ -95,7 +95,14 @@ item, and the text streamed into it, by `id` alone.
 |---|---|---|
 | `agent_message` | `Message` | `text` |
 | `reasoning` | `Thinking` | `text` (a summary of the model's thinking, when the model provides one) |
-| `tool_call` | chosen per tool (the command, the path) | `tool` (name), `channel` (`shell`, `files`, `browser`, `pixels`, `accessibility`, `nanode`, `other`), `input` (JSON as given to the tool), `status` (`running`, `ok`, `error`), `output` (`{text, truncated, total_bytes}`), `exit_code` (optional), `terminal_id` (optional: the terminal the command ran in), `duration_ms` (on completion) |
+| `tool_call` | chosen per tool (the command, the path) | `tool` (name), `channel` (`shell`, `files`, `browser`, `pixels`, `accessibility`, `nanode`, `agent`, `other`), `input` (JSON as given to the tool), `status` (`running`, `ok`, `error`), `output` (`{text, truncated, total_bytes}`), `exit_code` (optional), `terminal_id` (optional: the terminal the command ran in), `duration_ms` (on completion), `agent_id` (optional: the subagent that made the call) |
+
+**Subagents.** A `run_subagent` call is a `tool_call` item with channel
+`agent`; its `output` is the subagent's final message. Each tool call the
+subagent makes is a `tool_call` item of the same turn, with `agent_id` set
+to the id of the `run_subagent` item that owns it. A subagent's own text and
+reasoning are not in the log. A reader that does not know `agent_id` shows
+such a call as one of the agent's own.
 
 `item.started` carries the item as known at the start (`text` empty, `status`
 `running`, no `output`). `item.completed` carries the whole item. A reader
@@ -144,20 +151,30 @@ short-lived signed URL. The storage path is never in an event.
 
 | Type | `data` | Written by |
 |---|---|---|
-| `thread.created` | `title` (always set), `repo` (optional `{provider, owner, name, base_branch}`, with `base_branch` filled in), `model` | Control plane |
+| `thread.created` | `title` (always set), `repo` (optional `{provider, owner, name, base_branch}`, with `base_branch` filled in), `model`, `parent_thread_id` (optional: the thread whose agent started this one) | Control plane |
 | `thread.state` | `state` (see data-model.md), `reason` (stable string such as `user_message`, `pending_input`, `idle`, `aged`, `trigger`, `capacity`, `capsule_stale`, `capsule_incomplete`, `user_pause`, `user_wake`, `deleted`, `error`; an open list, and a reader keeps a value it does not know), `detail` (optional string, for people) | Control plane |
 | `capsule.written` | `capsule_n`, `at_seq`, `bytes`, `new_bytes` (uploaded this time) | Control plane, when a capsule is committed |
 | `thread.restored` | `capsule_n`, `at_seq` | Control plane, after a cold restore completes |
 | `terminal.opened` | `terminal_id`, `title`, `owner` (`agent`, `user`), `cols`, `rows` | Daemon |
 | `terminal.closed` | `terminal_id`, `exit_code` (optional) | Daemon |
 | `desktop.state` | `running`, `control` (`agent`, `user`), `reason` (a free string) | Daemon |
+| `task.started` | `task_id` (an opaque string, unique in the thread), `title`, `command`, `notify` (whether the agent is told when it ends), `item_id` (optional: the `task_start` tool call) | Daemon |
+| `task.ended` | `task_id`, `status` (`exited`, `stopped`, `timed_out`, `lost`), `exit_code` (optional), `stopped_by` (optional, with `stopped`: `agent`, `user`), `duration_ms` | Daemon |
+| `thread.spawned` | `thread_id` (the new thread), `title`, `item_id` (optional: the `start_thread` tool call) | Control plane only, in the parent's log, when it starts a thread for `thread.start` |
+
+A background task is a process the daemon runs beside the agent (a test
+run, a build, a dev server). Its output goes to a log in the machine, read
+through the client API, never into events. A `task.started` with no
+`task.ended` whose id is not in the current task list (`caught_up.tasks`) is
+over: its end was not seen (the machine was replaced).
 
 ### What the daemon may write
 
 The daemon may append only `turn.started`, `turn.completed`, `item.started`,
 `item.completed`, `input.consumed`, `input.cancelled`, `context.compacted`,
-`notice`, `terminal.opened`, `terminal.closed` and `desktop.state`. The
-control plane checks each against the thread's open turn:
+`notice`, `terminal.opened`, `terminal.closed`, `desktop.state`,
+`task.started` and `task.ended`. The control plane checks each against the
+thread's open turn:
 
 | Event | `turn_id` must be |
 |---|---|
@@ -165,11 +182,12 @@ control plane checks each against the thread's open turn:
 | `turn.completed`, `item.*`, `context.compacted` | the open turn |
 | `input.consumed` | the open turn, or absent (handled without a turn) |
 | `input.cancelled` | absent |
-| `notice`, `terminal.*`, `desktop.state` | absent, or the open turn |
+| `notice`, `terminal.*`, `desktop.state`, `task.*` | absent, or the open turn |
 
 An event whose `turn_id` names a turn the control plane has already closed is
 acknowledged and dropped. Any other type or `turn_id` closes the daemon's
-socket with code 4400.
+socket with code 4400. So a control plane must be deployed before a daemon
+that writes a type new to it.
 
 ## Ephemeral deltas
 

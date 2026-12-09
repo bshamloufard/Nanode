@@ -313,7 +313,7 @@ The control plane closes the socket with these codes:
 | `hello` | above | First message on every connection |
 | `event` | `n`, `ts`, `type`, `turn_id?`, `data` | A durable event. The control plane assigns `seq`. |
 | `delta` | `item_id`, `kind`, `offset`, `text` | Ephemeral streamed text. No `thread_id`: the thread is the connection's. |
-| `status` | `turn_id?`, `last_input_seq`, `last_activity_at`, `terminals`, `desktop`, `dirty`, `harness` (`running`, `restarting`, `unavailable`) | Sent on every change and at least every 30 seconds. `terminals` and `desktop` have the shapes of `caught_up`'s in the client protocol. `dirty` means the workspace changed since the last capsule. |
+| `status` | `turn_id?`, `last_input_seq`, `last_activity_at`, `terminals`, `tasks?`, `desktop`, `dirty`, `harness` (`running`, `restarting`, `unavailable`) | Sent on every change and at least every 30 seconds. `terminals`, `tasks` and `desktop` have the shapes of `caught_up`'s in the client protocol. `tasks` is the whole list each time (running tasks and the ended ones the daemon still remembers), omitted when empty; absent reads as empty. `dirty` means the workspace changed since the last capsule. |
 | `restore.done` | `ok`, `capsule_n`, `last_input_seq`, `error?` (`{code, message}`), `warnings` (strings; always written, possibly empty) | Result of a requested restore |
 | `req` | `id`, `key`, `method`, `params` | A request to the control plane (table below) |
 | `res` | `id`, `ok`, `result?`, `error?` | The answer to a control-plane request |
@@ -349,6 +349,7 @@ connection at a time; a second waits for the first to be answered.
 | `approval.request` | `kind`, `summary`, `details`, `item_id?` | `approval_id`. The decision arrives later as `approval.resolved`. No `expires_at`: the control plane sets that on `approval.requested` (never, in phase 1). |
 | `approval.cancel` | `approval_id` | none. The control plane resolves the approval `cancelled`, by `daemon`. Cancelling an approval already resolved does nothing. |
 | `secrets.list` | none | `secrets: [{name, value}]`: the user's secrets, for injection into the harness environment. Never logged, never in a capsule. |
+| `thread.start` | `title`, `prompt`, `base_branch?`, `item_id?` (the `start_thread` tool call) | `thread_id`. See [Starting a thread](#starting-a-thread). |
 
 ## Control plane to daemon
 
@@ -379,9 +380,13 @@ connection at a time; a second waits for the first to be answered.
 | `desktop.stop` | none | none. Ends every process of the desktop and of the agent's screen tools (browser, recorder), and waits until they are gone. Control goes back to the agent. |
 | `desktop.control` | `holder` (`agent`, `user`) | none. `user` is refused with `desktop_unavailable` while no desktop runs; `agent` always succeeds. |
 | `shutdown` | `reason` (a free string) | none. Stop the harness cleanly and exit. |
+| `task.list` | none | `tasks: [TaskInfo]`, as in `status`. See [Background tasks](#background-tasks). |
+| `task.read` | `task_id`, `offset?`, `limit?` | `text`, `offset`, `next_offset`, `total_bytes`, `state`, `exit_code?`. See [Background tasks](#background-tasks). |
+| `task.stop` | `task_id` | `task` (`TaskInfo`, as it is after the stop). See [Background tasks](#background-tasks). |
 
 Every control-plane request is safe to repeat except `term.open` without
-`terminal_id`, which creates another terminal. `capsule.write` while a
+`terminal_id`, which creates another terminal. `task.stop` of a task that
+has ended does nothing and answers the task as it is. `capsule.write` while a
 capsule is being written waits for that write and then writes again if
 anything changed.
 
@@ -491,6 +496,52 @@ daemon and outlives every attach.
 The control plane relays frames between a client channel and a daemon
 number without reading them, and detaches at the daemon every attach of a
 client socket that closes.
+
+### Background tasks
+
+A background task is a plain process the daemon runs beside the agent,
+started by the agent's tools (harness-pi.md). It is not a terminal: it has
+no pseudo-terminal and no attach, and its output goes to a log file in the
+machine.
+
+- **The list.** `TaskInfo` is `{task_id, title, command, state, exit_code?,
+  notify, started_at, ended_at?, output_bytes}`. `state` is `running`,
+  `exited`, `stopped`, `timed_out` or `lost`; `output_bytes` is the size of
+  its log. `status.tasks` and `task.list` carry the running tasks and the
+  ended ones the daemon still remembers.
+- **Events.** The daemon appends `task.started` when a task starts and
+  `task.ended` when it ends (events.md). A daemon that starts and finds a
+  task an earlier one started and it can no longer find appends
+  `task.ended` with status `lost`.
+- **Reading.** `task.read` reads bytes of the task's log. `offset` and
+  `next_offset` count bytes; with no `offset` it reads the last `limit`
+  bytes. `limit` is 64 KiB by default and at most 256 KiB (a larger one
+  is cut to that). `text` is the bytes read as UTF-8, a broken character
+  replaced, and scrubbed of secrets like other output ([Secrets](#secrets)).
+  `total_bytes` is the log's size now.
+- **Stopping.** `task.stop` ends the task's process and everything it
+  started, and the task ends `stopped` with `stopped_by: user`.
+- **Refusals.** `not_found` for a `task_id` the daemon does not know.
+
+### Starting a thread
+
+`thread.start` asks the control plane for a new thread, a **background
+session**, started by the agent's `start_thread` tool.
+
+- It is idempotent on its `key`, like every daemon request.
+- The new thread has the same user, repository, model and effort as this
+  one, and `parent_thread_id` set to this thread. `base_branch` is the
+  branch it starts from; absent, the base branch of this thread's
+  repository. Its first input is a `trigger.received` with source `thread`,
+  `text` set to `prompt`, and `ref` `{parent_thread_id}`. It is started like
+  any thread with an input waiting, so it may wait for a slot.
+- The control plane appends `thread.spawned` to this thread's log. This
+  thread is not told when the new one finishes.
+- **Refusals.** `invalid_request` when no turn is open, or when this thread
+  itself has a parent (a spawned thread cannot spawn); `quota_exceeded` past
+  4 threads started since this thread's last user message
+  ([Quotas](#quotas)); `repo_not_accessible` when the user can no longer use
+  the repository; `thread_not_running` as for other requests.
 
 ### Files and diffs
 
@@ -686,6 +737,7 @@ Per-thread limits. Defaults are configuration of the control plane.
 | Capsule blobs | 2,048 per `capsule.begin`. A blob named with 0 bytes must be the empty one (else `manifest_invalid`) | `capsule.begin` fails with `quota_exceeded` |
 | Event rate | 100 events per second, averaged over 10 seconds | The socket is closed with 4429; the daemon backs off and resends |
 | Request rate | 20 daemon requests per second, averaged over 10 seconds | The request fails with `quota_exceeded` |
+| Started threads | 4 per thread between two of its user messages (`threads.spawn_count`) | `thread.start` fails with `quota_exceeded` |
 | Delta bytes | 1 MiB per second per connection, averaged over 10 seconds. A delta counts its frame (at least 256 bytes) plus the held text the control plane walked to apply it (a rewind into held text, a trim) | The socket is closed with 4429 |
 | Held text | 256 KiB per open `text` or `reasoning` item, 32 KiB per `tool_output` item, the tail kept; 16 open items per thread | A snapshot carries the tail with its `text_offset`; deltas for a 17th item, or of a kind other than the item's, are dropped |
 
@@ -708,6 +760,7 @@ Per-thread limits. Defaults are configuration of the control plane.
 | `terminal_not_found` | `res` from the daemon | No terminal with that number or id |
 | `terminal_limit` | `res` to `term.open` | The machine already has 8 user terminals |
 | `path_not_found` | `res` to `fs.read` | No such path |
+| `not_found` | `res` to `task.read`, `task.stop` | No task with that id in this machine |
 | `desktop_unavailable` | `res` to `desktop.*` | The machine has no desktop (a program it needs is missing); or `desktop.control` asked to give the user control while no desktop runs |
 | `harness_unavailable` | `res` from the daemon | The harness is not running: three crashes in five minutes, no harness or no usable agent user in the machine, or a firewall rule the daemon was asked for (`NANODE_FIREWALL`, `NANODE_FIREWALL_CLOSED_PORTS`, sandbox-provider.md) is not in place, at start or at any later reading: the daemon reads the rules again every 30 seconds while the agent runs as a user other than root, adds them once more when they are gone, and when they are still missing stops the harness, ends every terminal, refuses new ones and sends a `harness_unavailable` notice |
 | `unauthorized` | git proxy 401 | Missing or invalid git token |

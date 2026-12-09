@@ -142,6 +142,12 @@ tagged_union! {
         "terminal.closed" => TerminalClosed(TerminalClosed),
         /// The desktop started, stopped or changed hands.
         "desktop.state" => DesktopState(DesktopState),
+        /// A background task started.
+        "task.started" => TaskStarted(TaskStarted),
+        /// A background task ended.
+        "task.ended" => TaskEnded(TaskEnded),
+        /// The agent started another thread from this one. Control plane only.
+        "thread.spawned" => ThreadSpawned(ThreadSpawned),
     }
 }
 
@@ -169,6 +175,9 @@ string_enum! {
         Webhook => "webhook",
         /// An interrupted turn (daemon-protocol.md, Liveness).
         Recovery => "recovery",
+        /// Another thread's agent started this thread (`thread.start`);
+        /// `ref` carries `parent_thread_id`.
+        Thread => "thread",
     }
 }
 
@@ -209,6 +218,8 @@ string_enum! {
         Accessibility => "accessibility",
         /// Nanode's own tools.
         Nanode => "nanode",
+        /// A subagent the call started (`run_subagent`).
+        Agent => "agent",
         /// Anything else.
         Other => "other",
     }
@@ -403,6 +414,10 @@ pub struct ToolCall {
     /// How long it ran; on completion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// The subagent that made the call: the id of the `run_subagent` item
+    /// that owns it. Absent for the main agent's own calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
 }
 
 /// A tool's output as an event carries it: at most 32 KiB, the first 8 KiB
@@ -580,6 +595,9 @@ pub struct ThreadCreated {
     pub repo: Option<RepoRef>,
     /// Its model.
     pub model: String,
+    /// The thread whose agent started this one (`thread.start`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<Uuid>,
 }
 
 /// `thread.state`.
@@ -637,6 +655,77 @@ pub struct DesktopState {
     pub reason: String,
 }
 
+string_enum! {
+    /// How a background task ended (`task.ended.status`).
+    pub enum TaskEndStatus {
+        /// Its process exited by itself; `exit_code` says how.
+        Exited => "exited",
+        /// The agent or the user stopped it; `stopped_by` says which.
+        Stopped => "stopped",
+        /// It ran past its time limit and was stopped.
+        TimedOut => "timed_out",
+        /// The daemon lost it: a daemon that starts reports a task an earlier
+        /// one started and it can no longer find.
+        Lost => "lost",
+    }
+}
+
+string_enum! {
+    /// Who stopped a background task (`task.ended.stopped_by`).
+    pub enum TaskStoppedBy {
+        /// The agent, with `task_stop`.
+        Agent => "agent",
+        /// The user, through the client API.
+        User => "user",
+    }
+}
+
+/// `task.started`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskStarted {
+    /// Opaque, unique in the thread.
+    pub task_id: String,
+    /// What the UI shows.
+    pub title: String,
+    /// The shell command it runs.
+    pub command: String,
+    /// Whether the agent is told when it ends, and a run waits for it.
+    pub notify: bool,
+    /// The `task_start` tool call that started it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+}
+
+/// `task.ended`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskEnded {
+    /// The task.
+    pub task_id: String,
+    /// How it ended.
+    pub status: TaskEndStatus,
+    /// Its process's exit code, when it exited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Who stopped it, for `stopped`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_by: Option<TaskStoppedBy>,
+    /// How long it ran.
+    pub duration_ms: u64,
+}
+
+/// `thread.spawned`: the agent started another thread (`thread.start`).
+/// Written by the control plane in the parent's log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSpawned {
+    /// The new thread.
+    pub thread_id: Uuid,
+    /// Its title.
+    pub title: String,
+    /// The `start_thread` tool call that asked for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+}
+
 /// An ephemeral delta as the control plane forwards it (events.md, Ephemeral
 /// deltas; client-protocol.md `delta`). Never stored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -679,6 +768,8 @@ pub const DAEMON_WRITABLE_TYPES: &[&str] = &[
     "terminal.opened",
     "terminal.closed",
     "desktop.state",
+    "task.started",
+    "task.ended",
 ];
 
 /// Whether the daemon may append an event of this type.
@@ -705,9 +796,8 @@ pub fn daemon_turn_rule(event_type: &str) -> Option<TurnIdRule> {
     Some(match event_type {
         "turn.started" => TurnIdRule::NewTurn,
         "turn.completed" | "item.started" | "item.completed" | "context.compacted" => TurnIdRule::OpenTurn,
-        "input.consumed" | "notice" | "terminal.opened" | "terminal.closed" | "desktop.state" => {
-            TurnIdRule::OpenTurnOrAbsent
-        }
+        "input.consumed" | "notice" | "terminal.opened" | "terminal.closed" | "desktop.state"
+        | "task.started" | "task.ended" => TurnIdRule::OpenTurnOrAbsent,
         "input.cancelled" => TurnIdRule::Absent,
         _ => return None,
     })
@@ -781,6 +871,9 @@ mod tests {
         assert!(!daemon_may_write("message.user"));
         assert!(!daemon_may_write("approval.requested"));
         assert!(!daemon_may_write("git.pushed"));
+        assert!(!daemon_may_write("thread.spawned"));
+        assert!(daemon_may_write("task.started"));
+        assert!(daemon_may_write("task.ended"));
         assert_eq!(daemon_turn_rule("thread.state"), None);
     }
 
@@ -845,6 +938,16 @@ mod tests {
             check_daemon_event("desktop.state", Some(closed), None, in_log),
             Drop
         );
+        assert_eq!(check_daemon_event("task.started", None, None, in_log), Append);
+        assert_eq!(
+            check_daemon_event("task.ended", Some(open), Some(open), in_log),
+            Append
+        );
+        assert_eq!(
+            check_daemon_event("task.ended", Some(fresh), Some(open), in_log),
+            Reject
+        );
+        assert_eq!(check_daemon_event("thread.spawned", None, None, in_log), Reject);
 
         assert_eq!(check_daemon_event("message.user", None, None, in_log), Reject);
         assert_eq!(check_daemon_event("future.type", None, None, in_log), Reject);

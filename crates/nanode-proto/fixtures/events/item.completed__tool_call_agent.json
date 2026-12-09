@@ -1,0 +1,28 @@
+{
+  "thread_id": "0193a6c2-7b1e-7c3a-9f00-5b1d2c3e4f01",
+  "seq": 170,
+  "ts": "2026-12-09T10:12:40.002Z",
+  "type": "item.completed",
+  "turn_id": "0193a6c4-1a00-7d2e-8b11-3c4d5e6f7a01",
+  "data": {
+    "item": {
+      "id": "toolu_01Subagent",
+      "kind": "tool_call",
+      "title": "Find every caller of retry()",
+      "tool": "run_subagent",
+      "channel": "agent",
+      "input": {
+        "title": "Find every caller of retry()",
+        "prompt": "List every caller of retry() in web/src and say which pass a custom attempts count.",
+        "context": "fresh"
+      },
+      "status": "ok",
+      "output": {
+        "text": "Three callers: auth/login.ts, auth/refresh.ts (attempts 5), api/client.ts.",
+        "truncated": false,
+        "total_bytes": 74
+      },
+      "duration_ms": 41200
+    }
+  }
+}

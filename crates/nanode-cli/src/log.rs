@@ -346,6 +346,7 @@ mod tests {
                 })
                 .collect(),
             terminals: Vec::new(),
+            tasks: Vec::new(),
             desktop: DesktopInfo {
                 running: false,
                 control: ControlHolder::Agent,

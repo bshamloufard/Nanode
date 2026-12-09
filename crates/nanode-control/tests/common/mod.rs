@@ -1487,6 +1487,7 @@ pub fn status(turn_id: Option<Uuid>, last_input_seq: i64) -> Status {
         last_input_seq,
         last_activity_at: Utc::now(),
         terminals: Vec::new(),
+        tasks: Vec::new(),
         desktop: DesktopInfo {
             running: false,
             control: ControlHolder::Agent,

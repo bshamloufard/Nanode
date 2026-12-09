@@ -1,0 +1,10 @@
+{
+  "t": "req",
+  "id": 41,
+  "method": "task.read",
+  "params": {
+    "task_id": "task_1",
+    "offset": 0,
+    "limit": 65536
+  }
+}

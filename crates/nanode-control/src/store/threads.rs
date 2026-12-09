@@ -182,6 +182,7 @@ impl Store {
                 title: new.title.clone(),
                 repo: new.repo.clone(),
                 model: new.model.clone(),
+                parent_thread_id: None,
             }),
         )?;
         append_into(&mut tx, new.id, &created, &mut committed).await?;

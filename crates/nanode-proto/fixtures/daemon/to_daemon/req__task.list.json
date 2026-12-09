@@ -1,0 +1,6 @@
+{
+  "t": "req",
+  "id": 40,
+  "method": "task.list",
+  "params": {}
+}

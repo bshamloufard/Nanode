@@ -31,3 +31,4 @@ decision always overrides. Newest last.
 | [0023](0023-ios-colour-language.md) | The iOS app's colour: grey is the material, hue is a signal on a mark, nothing glows ([`ios-colour.md`](../ios-colour.md)) | Provisional |
 | [0024](0024-ios-machine-deck.md) | The iOS machine panel: one screen frame that never moves, seen through a camera; the app owns every touch and sends the machine a pointer, buttons and keys ([spec](../specs/ios-machine-deck.md)) | Provisional; run against a real machine on the local stack, not on a phone |
 | [0025](0025-changing-a-threads-model.md) | A thread's model and effort can change; the change waits for the thread to be idle, so the proxy still allows one model at a time | Provisional |
+| [0026](0026-background-work.md) | Background work: a task is a process the daemon owns, a subagent lives inside one tool call, a background session is a thread with a parent; small caps, depth 1 | Provisional |

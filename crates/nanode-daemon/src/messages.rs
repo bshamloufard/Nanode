@@ -62,6 +62,7 @@ pub fn status(
         last_input_seq,
         last_activity_at,
         terminals,
+        tasks: Vec::new(),
         desktop,
         dirty,
         harness,

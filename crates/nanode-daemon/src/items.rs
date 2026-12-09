@@ -251,6 +251,7 @@ impl Items {
             // Phase 6: Nanode's `bash` runs in the `agent` terminal.
             terminal_id: (tool == "bash").then(|| nanode_proto::AGENT_TERMINAL_ID.to_owned()),
             duration_ms: None,
+            agent_id: None,
         };
         let title = one_line(&redactor.text(&title));
         let open = OpenTool {

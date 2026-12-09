@@ -1,0 +1,12 @@
+{
+  "t": "req",
+  "id": 31,
+  "key": "thread-toolu_01StartThread",
+  "method": "thread.start",
+  "params": {
+    "title": "Upgrade the date library",
+    "prompt": "Upgrade date-fns to version 4 across the app and fix what breaks. Open a pull request when the tests pass.",
+    "base_branch": "main",
+    "item_id": "toolu_01StartThread"
+  }
+}
