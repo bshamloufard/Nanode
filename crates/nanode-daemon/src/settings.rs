@@ -40,9 +40,11 @@ pub struct Settings {
 }
 
 /// `NANODE_TEST_OUTBOX_MAX_EVENTS`, `NANODE_TEST_OFFLINE_ABORT_MS`,
-/// `NANODE_TEST_STATUS_MS` and `NANODE_TEST_TERM_BUSY_MS`: for tests only,
-/// so that a full outbox, the offline abort, the next `status` and a busy
-/// `agent` terminal can be reached in seconds. Unset in every real sandbox.
+/// `NANODE_TEST_STATUS_MS`, `NANODE_TEST_TERM_BUSY_MS` and
+/// `NANODE_TEST_TASK_HOLD_MS`: for tests only, so that a full outbox, the
+/// offline abort, the next `status`, a busy `agent` terminal and the end of
+/// a run's wait for its tasks can be reached in seconds. Unset in every
+/// real sandbox.
 #[derive(Clone, Debug, Default)]
 pub struct TestLimits {
     /// The most events the outbox holds (10,000 otherwise).
@@ -55,6 +57,9 @@ pub struct TestLimits {
     /// How long the agent's command waits for a program the user runs in
     /// the `agent` terminal (10 seconds otherwise).
     pub term_busy_ms: Option<u64>,
+    /// How long a run waits at its end for its background tasks (30
+    /// minutes otherwise).
+    pub task_hold_ms: Option<u64>,
 }
 
 impl Settings {

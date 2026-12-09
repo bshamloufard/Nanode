@@ -195,6 +195,120 @@ function registerBash(pi: ExtensionAPI) {
   });
 }
 
+// `notes.settle` (docs/contracts/harness-pi.md, Background tasks): one
+// request on a connection held open, answered when there is something to
+// tell the agent at the end of its run, or nothing more to wait for.
+// Closing the connection gives up the wait; an error reads as nothing.
+function settleNotes(hold: boolean): Promise<string> {
+  return new Promise((resolve) => {
+    let socket: ReturnType<typeof createConnection>;
+    try {
+      socket = createConnection(socketPath());
+    } catch {
+      resolve("");
+      return;
+    }
+    let buffer = "";
+    let done = false;
+    const finish = (value: string) => {
+      if (!done) {
+        done = true;
+        resolve(value);
+        socket.destroy();
+      }
+    };
+    socket.setEncoding("utf8");
+    // Not `end`: the daemon reads a closed side as giving up the wait.
+    socket.on("connect", () => socket.write(JSON.stringify({ method: "notes.settle", params: { hold } }) + "\n"));
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      const nl = buffer.indexOf("\n");
+      if (nl < 0) {
+        return;
+      }
+      try {
+        const reply = JSON.parse(buffer.slice(0, nl)) as Reply;
+        finish(reply.ok ? String(reply.result.text ?? "") : "");
+      } catch {
+        finish("");
+      }
+    });
+    socket.on("error", () => finish(""));
+    socket.on("close", () => finish(""));
+  });
+}
+
+// The background task tools (docs/contracts/harness-pi.md, Background
+// tasks). The daemon runs the tasks; these forward.
+function registerTaskTools(pi: ExtensionAPI) {
+  pi.registerTool({
+    name: "task_start",
+    label: "Start background task",
+    description:
+      "Start a shell command as a background task and return at once with its task_id and log file, " +
+      "instead of waiting for it. Use it for anything slow or long-running: tests, builds, installs, " +
+      "a dev server, a watcher. It runs in the repository with your shell's environment, but not in your " +
+      "shell: a cd or export there does not reach it, and it is not interactive (no input; a command " +
+      "that asks for input fails). notify true (the default) is for a command that finishes, such as " +
+      "tests or a build: you are told when it ends, with its exit code and last output, and your turn " +
+      "stays open until then. notify false is for something that runs until stopped, such as a server or " +
+      "a watcher: it does not keep your turn open, and runs until you call task_stop (you are told if it " +
+      "exits by itself). You never need to poll: you are told when a task ends. Do not sleep or loop to " +
+      "wait for one; keep working, and read its log file with your normal tools when you need detail. " +
+      "Optionally give timeout_secs: the task is stopped when it passes. Tasks stop when the sandbox " +
+      "sleeps.",
+    promptSnippet: "Run a slow or long-running command in the background",
+    parameters: Type.Object({
+      command: Type.String({ description: "The bash command to run" }),
+      title: Type.Optional(Type.String({ description: "A short name for it, for the user; default: the command" })),
+      notify: Type.Optional(
+        Type.Boolean({
+          description:
+            "true (default) for a command that finishes: you are told when it ends and your turn waits for it; " +
+            "false for a server or watcher that runs until stopped",
+        }),
+      ),
+      timeout_secs: Type.Optional(Type.Number({ description: "Stop it after this many seconds" })),
+    }),
+    async execute(toolCallId, params) {
+      const result = await call("task.start", { ...params, item_id: toolCallId });
+      return text(String(result.text ?? `Started background task ${String(result.task_id)}`));
+    },
+  });
+
+  pi.registerTool({
+    name: "task_output",
+    label: "Background task output",
+    description:
+      "With a task_id: the task's state and its new output since you last read it (the end of it when " +
+      "there is much; the whole output is in its log file). Without: the list of background tasks. You " +
+      "never need to poll: you are told when a task ends.",
+    promptSnippet: "Read a background task's new output, or list the tasks",
+    parameters: Type.Object({
+      task_id: Type.Optional(Type.String({ description: "The task, as task_start returned it" })),
+    }),
+    async execute(_toolCallId, params) {
+      const result = await call("task.output", params.task_id === undefined ? {} : { task_id: params.task_id });
+      return text(String(result.text ?? ""));
+    },
+  });
+
+  pi.registerTool({
+    name: "task_stop",
+    label: "Stop background task",
+    description:
+      "Stop a background task and everything it started, and return how it ended and its last output.",
+    promptSnippet: "Stop a background task",
+    parameters: Type.Object({
+      task_id: Type.String({ description: "The task, as task_start returned it" }),
+    }),
+    async execute(_toolCallId, params) {
+      const result = await call("task.stop", { task_id: params.task_id });
+      return text(String(result.text ?? ""));
+    },
+  });
+}
+
 function text(value: string) {
   return { content: [{ type: "text" as const, text: value }], details: undefined };
 }
@@ -495,40 +609,82 @@ export default function (pi: ExtensionAPI) {
 
   registerScreenTools(pi);
   registerBash(pi);
+  registerTaskTools(pi);
 
-  // A recording that reached its cap is said in the next answer of the run,
-  // whatever the tool: the daemon adds it to its own tools' answers, and is
-  // asked after every other tool.
+  // What the agent is to be told comes with the next answer of the run,
+  // whatever the tool: a recording that reached its cap (the daemon adds
+  // that to its own tools' answers, and is asked after every other tool),
+  // and background tasks that ended. One request per tool result.
   pi.on("tool_result", async (event) => {
-    if (DAEMON_TOOLS.has(event.toolName)) {
-      return undefined;
-    }
-    let note = "";
+    let notes = "";
     try {
-      note = String((await call("record.note", {})).text ?? "");
+      notes = String((await call("notes.take", { at: "tool", record: !DAEMON_TOOLS.has(event.toolName) })).text ?? "");
     } catch {
       return undefined;
     }
-    if (note === "") {
+    if (notes === "") {
       return undefined;
     }
     return {
-      content: [...event.content, { type: "text" as const, text: `Note: ${note}` }],
+      content: [...event.content, { type: "text" as const, text: notes }],
       structuredContent: event.structuredContent,
+    };
+  });
+
+  // A run starts with what the agent was not told yet (background tasks
+  // that ended meanwhile) and the tasks still running, so that it knows of
+  // them whatever it remembers.
+  pi.on("before_agent_start", async () => {
+    let notes = "";
+    try {
+      notes = String((await call("notes.take", { at: "start" })).text ?? "");
+    } catch {
+      return undefined;
+    }
+    if (notes === "") {
+      return undefined;
+    }
+    return { message: { customType: "nanode-notice", content: notes, display: false } };
+  });
+
+  // A run that completed waits here while a background task it is to be
+  // told of runs (the daemon decides, and ends the wait for an input, an
+  // abort or a stop); what ended is given to the model as one more message.
+  pi.on("agent_before_settle", async (event, ctx) => {
+    if (event.outcome !== "completed") {
+      return undefined;
+    }
+    // Pi goes on by itself with what is queued: nothing to wait for then.
+    const hold = !event.continue && !ctx.hasPendingMessages() && event.context.pendingMessages.length === 0;
+    const notes = await settleNotes(hold);
+    if (notes === "") {
+      return undefined;
+    }
+    return {
+      entries: [
+        ...event.entries,
+        { type: "custom_message" as const, customType: "nanode-notice", content: notes, display: true },
+      ],
+      continue: true,
     };
   });
 
   // Tells the agent early that a push to the default branch needs an
   // approval with these exact details and that tags cannot be pushed; the
   // daemon's answer says which, and how. The git proxy enforces both either
-  // way.
+  // way. A background task's command is checked as a shell command is.
   pi.on("tool_call", async (event) => {
-    if (!isToolCallEventType("bash", event)) {
+    let command: string;
+    if (isToolCallEventType("bash", event)) {
+      command = event.input.command;
+    } else if (event.toolName === "task_start" && typeof event.input.command === "string") {
+      command = event.input.command;
+    } else {
       return undefined;
     }
     let answer: Record<string, unknown>;
     try {
-      answer = await call("bash.check", { command: event.input.command });
+      answer = await call("bash.check", { command });
     } catch {
       return undefined;
     }

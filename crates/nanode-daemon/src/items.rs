@@ -522,6 +522,19 @@ fn channel_and_title(tool: &str, args: &Value) -> (ToolChannel, String) {
             ToolChannel::Shell,
             arg("command").unwrap_or_else(|| tool.to_owned()),
         ),
+        // Background tasks (tasks.rs): the shell's work, beside it.
+        "task_start" => (
+            ToolChannel::Shell,
+            arg("command").unwrap_or_else(|| "Start a background task".to_owned()),
+        ),
+        "task_output" => (
+            ToolChannel::Shell,
+            arg("task_id").map_or_else(|| "Background tasks".to_owned(), |id| format!("Output of task {id}")),
+        ),
+        "task_stop" => (
+            ToolChannel::Shell,
+            arg("task_id").map_or_else(|| "Stop a task".to_owned(), |id| format!("Stop task {id}")),
+        ),
         "read" | "edit" | "write" | "grep" | "find" | "ls" => (
             ToolChannel::Files,
             arg("path")
@@ -990,6 +1003,20 @@ mod tests {
         for (tool, args, channel, title) in cases {
             let (c, t) = channel_and_title(tool, &args);
             assert_eq!((c.as_str(), t.as_str()), (channel, title), "{tool}");
+        }
+    }
+
+    #[test]
+    fn the_task_tools_are_on_the_shell_channel() {
+        let cases = [
+            ("task_start", json!({"command": "cargo test"}), "cargo test"),
+            ("task_output", json!({"task_id": "t-abc234"}), "Output of task t-abc234"),
+            ("task_output", json!({}), "Background tasks"),
+            ("task_stop", json!({"task_id": "t-abc234"}), "Stop task t-abc234"),
+        ];
+        for (tool, args, title) in cases {
+            let (c, t) = channel_and_title(tool, &args);
+            assert_eq!((c.as_str(), t.as_str()), ("shell", title), "{tool}");
         }
     }
 }

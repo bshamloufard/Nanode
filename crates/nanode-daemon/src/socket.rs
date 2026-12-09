@@ -11,6 +11,10 @@
 //! lines, then the response. Closing the connection before the last line
 //! aborts the command.
 //!
+//! `task.start`, `task.output` and `task.stop` are answered by the
+//! background tasks (`tasks.rs`), and so is `notes.settle`, which may wait
+//! long before it answers; closing the connection gives up that wait.
+//!
 //! Methods (answered by the daemon's core):
 //!
 //! | `method` | `params` | `result` |
@@ -20,6 +24,7 @@
 //! | `approval.request` | `kind`, `summary`, `details`, `item_id?` | `decision`, once decided |
 //! | `bash.check` | `command` | `block` and, when it blocks, `reason` |
 //! | `record_setup_step` | `command` | `recorded`, and `new`: false when it was recorded before |
+//! | `notes.take` | `at` (`tool` or `start`), `record?` (default true) | `text`: a recording's note and the background tasks' notices, empty for none |
 //! | `browser.*`, `screen.*`, `record.*` | see `tools.rs` | `text`, and `image` for a screenshot |
 
 use std::os::unix::fs::PermissionsExt;
@@ -32,6 +37,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::tasks::{self, Tasks};
 use crate::term::{self, Terminals};
 use crate::users::Runner;
 
@@ -67,6 +73,7 @@ pub fn serve(
     runner: &Runner,
     to_core: mpsc::UnboundedSender<Incoming>,
     terms: Terminals,
+    tasks: Tasks,
 ) -> anyhow::Result<()> {
     let path = path(home);
     match std::fs::remove_file(&path) {
@@ -83,8 +90,9 @@ pub fn serve(
                 Ok((stream, _)) => {
                     let to_core = to_core.clone();
                     let terms = terms.clone();
+                    let tasks = tasks.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = serve_one(stream, to_core, terms).await {
+                        if let Err(e) = serve_one(stream, to_core, terms, tasks).await {
                             tracing::debug!(error = %e, "a local socket connection failed");
                         }
                     });
@@ -103,6 +111,7 @@ async fn serve_one(
     stream: UnixStream,
     to_core: mpsc::UnboundedSender<Incoming>,
     terms: Terminals,
+    tasks: Tasks,
 ) -> std::io::Result<()> {
     let (read, mut write) = stream.into_split();
     let mut line = String::new();
@@ -112,6 +121,13 @@ async fn serve_one(
         Ok(request) if request.method == term::BASH_RUN => {
             return term::serve_bash_run(&terms, request.params, read, write).await;
         }
+        Ok(request) if request.method == tasks::SETTLE => {
+            return tasks::serve_settle(&tasks, request.params, read, write).await;
+        }
+        // Started from this worker thread: a task's process dies with the
+        // thread that started it (`setpriv --pdeathsig`), and runtime
+        // workers live as long as the daemon.
+        Ok(request) if tasks::serves(&request.method) => tasks.call(&request.method, &request.params).await,
         Ok(request) => {
             let (tx, rx) = oneshot::channel();
             if to_core.send(Incoming { request, reply: tx }).is_err() {

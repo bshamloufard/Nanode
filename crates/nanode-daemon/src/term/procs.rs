@@ -25,6 +25,9 @@ pub const MARK_VAR: &str = "NANODE_TERMINAL";
 pub struct Target {
     /// The session the terminal's shell leads.
     pub sid: Option<i32>,
+    /// A process group whose leader the caller has not reaped yet (so its
+    /// id is not someone else's): a background task's.
+    pub group: Option<i32>,
     /// [`MARK_VAR`]'s value, or the start of it when `prefix`.
     pub mark: String,
     pub prefix: bool,
@@ -35,6 +38,19 @@ impl Target {
     pub fn terminal(sid: i32, mark: String) -> Self {
         Self {
             sid: Some(sid),
+            group: None,
+            mark,
+            prefix: false,
+        }
+    }
+
+    /// One background task: its process group, while its leader is not
+    /// reaped (a process that has not run its program yet does not carry
+    /// the mark), and its mark.
+    pub fn task(group: Option<i32>, mark: String) -> Self {
+        Self {
+            sid: None,
+            group,
             mark,
             prefix: false,
         }
@@ -154,7 +170,10 @@ fn find(target: &Target) -> Vec<Proc> {
     let me = std::process::id();
     let mine = |p: &Proc| p.pid <= 1 || u32::try_from(p.pid).ok() == Some(me);
     tree(&all(), |p| {
-        !mine(p) && (target.sid.is_some_and(|sid| sid > 1 && p.sid == sid) || target.marks(p.pid))
+        !mine(p)
+            && (target.sid.is_some_and(|sid| sid > 1 && p.sid == sid)
+                || target.group.is_some_and(|g| g > 1 && p.pgrp == g)
+                || target.marks(p.pid))
     })
     .into_iter()
     .filter(|p| !mine(p))
@@ -194,6 +213,21 @@ pub fn end_now(target: &Target) -> bool {
     true
 }
 
+/// Sends `signal`, once, to every process of the target. Returns how many
+/// there were.
+pub fn signal_all(target: &Target, signal: Signal) -> usize {
+    let found = find(target);
+    for p in &found {
+        let _ = kill(Pid::from_raw(p.pid), signal);
+    }
+    found.len()
+}
+
+/// How many processes the target has.
+pub fn count(target: &Target) -> usize {
+    find(target).len()
+}
+
 /// [`end_now`] off the runtime's threads.
 pub async fn end(target: Target) {
     let _ = tokio::task::spawn_blocking(move || end_now(&target)).await;
@@ -224,12 +258,15 @@ pub fn end_left(text: &str, key: &str) -> bool {
         }
         ended |= end_now(&Target {
             sid: Some(sid),
+            group: None,
             mark: String::new(),
             prefix: false,
         });
     }
+    // Background tasks' marks (`<key>-task-<id>`) start the same way.
     ended |= end_now(&Target {
         sid: None,
+        group: None,
         mark: format!("{key}-"),
         prefix: true,
     });
@@ -446,6 +483,7 @@ mod tests {
         let pid = i32::try_from(child.id()).expect("pid");
         let target = Target {
             sid: None,
+            group: None,
             mark: mark.clone(),
             prefix: false,
         };
