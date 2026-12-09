@@ -529,7 +529,10 @@ fn channel_and_title(tool: &str, args: &Value) -> (ToolChannel, String) {
         ),
         "task_output" => (
             ToolChannel::Shell,
-            arg("task_id").map_or_else(|| "Background tasks".to_owned(), |id| format!("Output of task {id}")),
+            arg("task_id").map_or_else(
+                || "Background tasks".to_owned(),
+                |id| format!("Output of task {id}"),
+            ),
         ),
         "task_stop" => (
             ToolChannel::Shell,
@@ -1010,7 +1013,11 @@ mod tests {
     fn the_task_tools_are_on_the_shell_channel() {
         let cases = [
             ("task_start", json!({"command": "cargo test"}), "cargo test"),
-            ("task_output", json!({"task_id": "t-abc234"}), "Output of task t-abc234"),
+            (
+                "task_output",
+                json!({"task_id": "t-abc234"}),
+                "Output of task t-abc234",
+            ),
             ("task_output", json!({}), "Background tasks"),
             ("task_stop", json!({"task_id": "t-abc234"}), "Stop task t-abc234"),
         ];

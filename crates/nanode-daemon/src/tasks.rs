@@ -459,8 +459,9 @@ impl Tasks {
         };
         match method {
             "task.start" => {
-                let p: StartParams = serde_json::from_value(params.clone())
-                    .map_err(|e| ErrorInfo::new(codes::INVALID_REQUEST, format!("bad task.start params: {e}")))?;
+                let p: StartParams = serde_json::from_value(params.clone()).map_err(|e| {
+                    ErrorInfo::new(codes::INVALID_REQUEST, format!("bad task.start params: {e}"))
+                })?;
                 let notify = p.notify.unwrap_or(true);
                 let started = self.start(p).await?;
                 let log = started.log_path.display().to_string();
@@ -530,7 +531,10 @@ impl Tasks {
             .as_deref()
             .map(str::trim)
             .filter(|t| !t.is_empty())
-            .map_or_else(|| shown(&command, 80), |t| nanode_proto::text::cut_to_chars(t, 200).to_owned());
+            .map_or_else(
+                || shown(&command, 80),
+                |t| nanode_proto::text::cut_to_chars(t, 200).to_owned(),
+            );
         let inner = &self.inner;
         let mut st = lock(&inner.state);
         if st.stopped {
@@ -564,7 +568,11 @@ impl Tasks {
             }
         }
         // Nobody reads its screen and nobody answers its prompts.
-        for (name, value) in [("PAGER", "cat"), ("GIT_PAGER", "cat"), ("GIT_TERMINAL_PROMPT", "0")] {
+        for (name, value) in [
+            ("PAGER", "cat"),
+            ("GIT_PAGER", "cat"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+        ] {
             env.retain(|(n, _)| n != name);
             env.push((name.to_owned(), value.to_owned()));
         }
@@ -619,7 +627,13 @@ impl Tasks {
 
     /// Reads a task's output into its tail and log, ends it when asked or
     /// at its timeout, and records its end.
-    async fn pump(self, id: String, spawned: Spawned, mut stop: watch::Receiver<Option<Why>>, timeout: Option<Duration>) {
+    async fn pump(
+        self,
+        id: String,
+        spawned: Spawned,
+        mut stop: watch::Receiver<Option<Why>>,
+        timeout: Option<Duration>,
+    ) {
         let Spawned {
             mut child,
             mut reader,
@@ -714,7 +728,8 @@ impl Tasks {
             let over = task.tail.len().saturating_sub(limits.tail);
             task.tail.drain(..over);
             task.produced += bytes.len() as u64;
-            let room = usize::try_from(limits.log_cap.saturating_sub(task.info.output_bytes)).unwrap_or(usize::MAX);
+            let room =
+                usize::try_from(limits.log_cap.saturating_sub(task.info.output_bytes)).unwrap_or(usize::MAX);
             let take = room.min(bytes.len());
             let marker = take < bytes.len() && !task.capped;
             if marker {
@@ -741,7 +756,12 @@ impl Tasks {
         let (state, end, exit_code, stopped_by) = match why {
             Some(Why::Stop(by)) => (TaskState::Stopped, TaskEndStatus::Stopped, None, by),
             Some(Why::Timeout) => (TaskState::TimedOut, TaskEndStatus::TimedOut, None, None),
-            None => (TaskState::Exited, TaskEndStatus::Exited, status.map(exit_code), None),
+            None => (
+                TaskState::Exited,
+                TaskEndStatus::Exited,
+                status.map(exit_code),
+                None,
+            ),
         };
         let now = Utc::now();
         let (report, forgotten) = {
@@ -756,7 +776,8 @@ impl Tasks {
             task.holds = false;
             task.stop = None;
             // The agent knows of the end of a task it stopped itself.
-            task.notice = (stopped_by != Some(TaskStoppedBy::Agent)).then(|| notice_section(task, end.clone()));
+            task.notice =
+                (stopped_by != Some(TaskStoppedBy::Agent)).then(|| notice_section(task, end.clone()));
             let report = TaskEnded {
                 task_id: id.to_owned(),
                 status: end,
@@ -1028,7 +1049,11 @@ impl Tasks {
         let mut st = lock(&self.inner.state);
         let now = Utc::now();
         let mut lines = Vec::new();
-        for t in st.tasks.iter_mut().filter(|t| t.holds && t.info.state == TaskState::Running) {
+        for t in st
+            .tasks
+            .iter_mut()
+            .filter(|t| t.holds && t.info.state == TaskState::Running)
+        {
             t.holds = false;
             lines.push(format!(
                 "- {} `{}`, running for {}",
@@ -1041,7 +1066,10 @@ impl Tasks {
         if lines.is_empty() {
             return String::new();
         }
-        tracing::info!(tasks = lines.len(), "a run stopped waiting for its background tasks");
+        tracing::info!(
+            tasks = lines.len(),
+            "a run stopped waiting for its background tasks"
+        );
         let minutes = self.inner.limits.hold.as_secs() / 60;
         join_notices(
             &[format!(
@@ -1067,7 +1095,12 @@ impl Drop for HoldGuard<'_> {
 
 /// `notes.settle` on the local socket: answered by [`Tasks::settle`]; a
 /// client that closes its side gives up the wait.
-pub async fn serve_settle<R, W>(tasks: &Tasks, params: Value, mut read: R, mut write: W) -> std::io::Result<()>
+pub async fn serve_settle<R, W>(
+    tasks: &Tasks,
+    params: Value,
+    mut read: R,
+    mut write: W,
+) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -1163,13 +1196,21 @@ fn forget(st: &mut State, keep: usize) -> Vec<PathBuf> {
         .tasks
         .iter()
         .filter(|t| t.info.state != TaskState::Running)
-        .map(|t| (t.info.ended_at.unwrap_or(t.info.started_at), t.info.task_id.clone()))
+        .map(|t| {
+            (
+                t.info.ended_at.unwrap_or(t.info.started_at),
+                t.info.task_id.clone(),
+            )
+        })
         .collect();
     if ended.len() <= keep {
         return Vec::new();
     }
     ended.sort();
-    let gone: Vec<String> = ended[..ended.len() - keep].iter().map(|(_, id)| id.clone()).collect();
+    let gone: Vec<String> = ended[..ended.len() - keep]
+        .iter()
+        .map(|(_, id)| id.clone())
+        .collect();
     let mut logs = Vec::new();
     st.tasks.retain(|t| {
         if gone.contains(&t.info.task_id) {
@@ -1233,31 +1274,38 @@ fn join_notices(sections: &[String], cap: usize) -> String {
 
 /// What the agent is told of a task's end.
 fn notice_section(task: &Task, end: TaskEndStatus) -> String {
-    let mut text = format!("Background task {} (`{}`) {}.", task.info.task_id, shown(&task.info.command, 200), {
-        let ran = human(duration_ms(
-            task.info.started_at,
-            task.info.ended_at.unwrap_or_else(Utc::now),
-        ));
-        match end {
-            TaskEndStatus::Exited => match task.info.exit_code {
-                Some(code) => format!("exited with code {code} after {ran}"),
-                None => format!("exited after {ran}"),
-            },
-            TaskEndStatus::Stopped => match &task.stopped_by {
-                Some(TaskStoppedBy::User) => format!("was stopped by the user after {ran}"),
-                Some(TaskStoppedBy::Agent) => format!("was stopped by you after {ran}"),
-                _ => format!("was stopped by Nanode after {ran}, because the machine is stopping"),
-            },
-            TaskEndStatus::TimedOut => match task.timeout_secs {
-                Some(t) => format!("was stopped when it passed its timeout of {t} s"),
-                None => "was stopped when it passed its timeout".to_owned(),
-            },
-            TaskEndStatus::Lost => "is gone: the machine or Nanode's daemon restarted while it ran, and it no \
+    let mut text = format!(
+        "Background task {} (`{}`) {}.",
+        task.info.task_id,
+        shown(&task.info.command, 200),
+        {
+            let ran = human(duration_ms(
+                task.info.started_at,
+                task.info.ended_at.unwrap_or_else(Utc::now),
+            ));
+            match end {
+                TaskEndStatus::Exited => match task.info.exit_code {
+                    Some(code) => format!("exited with code {code} after {ran}"),
+                    None => format!("exited after {ran}"),
+                },
+                TaskEndStatus::Stopped => match &task.stopped_by {
+                    Some(TaskStoppedBy::User) => format!("was stopped by the user after {ran}"),
+                    Some(TaskStoppedBy::Agent) => format!("was stopped by you after {ran}"),
+                    _ => format!("was stopped by Nanode after {ran}, because the machine is stopping"),
+                },
+                TaskEndStatus::TimedOut => match task.timeout_secs {
+                    Some(t) => format!("was stopped when it passed its timeout of {t} s"),
+                    None => "was stopped when it passed its timeout".to_owned(),
+                },
+                TaskEndStatus::Lost => {
+                    "is gone: the machine or Nanode's daemon restarted while it ran, and it no \
                                    longer runs"
-                .to_owned(),
-            _ => format!("ended after {ran}"),
+                        .to_owned()
+                }
+                _ => format!("ended after {ran}"),
+            }
         }
-    });
+    );
     let lines = last_lines(&task.tail, NOTICE_LINES, NOTICE_BYTES);
     if lines.is_empty() {
         if task.produced == 0 && task.info.state != TaskState::Lost {
@@ -1302,7 +1350,10 @@ fn describe_end(task: &Task, stopped_here: bool) -> String {
 
 /// "running for 1m 2s", "exited with code 0 after 3s", and so on.
 fn state_phrase(task: &Task, now: DateTime<Utc>) -> String {
-    let ran = human(duration_ms(task.info.started_at, task.info.ended_at.unwrap_or(now)));
+    let ran = human(duration_ms(
+        task.info.started_at,
+        task.info.ended_at.unwrap_or(now),
+    ));
     match task.info.state {
         TaskState::Running => format!("is running, for {ran} so far"),
         TaskState::Exited => match task.info.exit_code {
@@ -1341,7 +1392,9 @@ fn read_tail(log: &Path, max: usize) -> VecDeque<u8> {
     };
     let len = meta.len();
     let from = len.saturating_sub(max as u64);
-    read_at(log, from, len - from).map(VecDeque::from).unwrap_or_default()
+    read_at(log, from, len - from)
+        .map(VecDeque::from)
+        .unwrap_or_default()
 }
 
 /// `want` bytes of `path` from `offset`, fewer at its end.
@@ -1420,7 +1473,9 @@ async fn signal(target: Target, signal: Signal) {
 async fn wait_gone(target: Target, until: Instant) {
     loop {
         let t = target.clone();
-        let left = tokio::task::spawn_blocking(move || procs::count(&t)).await.unwrap_or(0);
+        let left = tokio::task::spawn_blocking(move || procs::count(&t))
+            .await
+            .unwrap_or(0);
         if left == 0 || Instant::now() >= until {
             return;
         }

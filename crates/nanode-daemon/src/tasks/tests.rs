@@ -60,7 +60,8 @@ impl Place {
 
     /// The tasks of a daemon that starts here, with its reports.
     fn tasks(&self, limits: Limits) -> (Tasks, Arc<Mutex<Vec<Report>>>) {
-        let secrets: EnvFn = Arc::new(|| vec![("NANODE_DUMMY_SECRET".to_owned(), "nanode-dummy-value".to_owned())]);
+        let secrets: EnvFn =
+            Arc::new(|| vec![("NANODE_DUMMY_SECRET".to_owned(), "nanode-dummy-value".to_owned())]);
         let tasks = Tasks::new(
             Runner::new(self.user.clone()),
             &self.home,
@@ -144,15 +145,23 @@ async fn a_task_runs_as_the_agent_and_its_end_is_told_once() {
     let (tasks, reports) = place.tasks(Limits::default());
     let started = tasks
         .start(StartParams {
-            command: "echo out; echo err >&2; echo \"secret=$NANODE_DUMMY_SECRET\"; pwd; id -u; exit 3".to_owned(),
+            command: "echo out; echo err >&2; echo \"secret=$NANODE_DUMMY_SECRET\"; pwd; id -u; exit 3"
+                .to_owned(),
             title: Some("A test".to_owned()),
             item_id: Some("call-1".to_owned()),
             ..StartParams::default()
         })
         .await
         .expect("starts");
-    assert!(started.task_id.starts_with("t-") && started.task_id.len() == 8, "{}", started.task_id);
-    assert_eq!(started.log_path, place.home.join("tasks").join(format!("{}.log", started.task_id)));
+    assert!(
+        started.task_id.starts_with("t-") && started.task_id.len() == 8,
+        "{}",
+        started.task_id
+    );
+    assert_eq!(
+        started.log_path,
+        place.home.join("tasks").join(format!("{}.log", started.task_id))
+    );
     let info = ended(&tasks, &started.task_id).await;
     assert_eq!(info.state, TaskState::Exited);
     assert_eq!(info.exit_code, Some(3));
@@ -160,10 +169,19 @@ async fn a_task_runs_as_the_agent_and_its_end_is_told_once() {
     assert!(info.notify);
     let log = std::fs::read_to_string(&started.log_path).expect("log");
     assert!(log.contains("out\n") && log.contains("err\n"), "{log}");
-    assert!(log.contains("secret=nanode-dummy-value"), "the shell's environment: {log}");
+    assert!(
+        log.contains("secret=nanode-dummy-value"),
+        "the shell's environment: {log}"
+    );
     assert!(log.contains(&place.workspace.display().to_string()), "{log}");
-    let uid = place.user.as_ref().map_or(nix::unistd::Uid::effective().as_raw(), |u| u.uid);
-    assert!(log.contains(&format!("\n{uid}\n")), "runs as the agent user: {log}");
+    let uid = place
+        .user
+        .as_ref()
+        .map_or(nix::unistd::Uid::effective().as_raw(), |u| u.uid);
+    assert!(
+        log.contains(&format!("\n{uid}\n")),
+        "runs as the agent user: {log}"
+    );
     assert_eq!(info.output_bytes, log.len() as u64);
     // Its reports, in order.
     let reports = lock(&reports).clone();
@@ -176,10 +194,16 @@ async fn a_task_runs_as_the_agent_and_its_end_is_told_once() {
     // One notice, given once.
     let notice = tasks.take_notes(false);
     assert!(notice.starts_with(NOTICE_HEADER), "{notice}");
-    assert!(notice.contains(&format!("Background task {}", started.task_id)), "{notice}");
+    assert!(
+        notice.contains(&format!("Background task {}", started.task_id)),
+        "{notice}"
+    );
     assert!(notice.contains("exited with code 3"), "{notice}");
     assert!(notice.contains("err"), "{notice}");
-    assert!(notice.contains(&format!("Full log: {}", started.log_path.display())), "{notice}");
+    assert!(
+        notice.contains(&format!("Full log: {}", started.log_path.display())),
+        "{notice}"
+    );
     assert_eq!(tasks.take_notes(false), "");
     assert_eq!(tasks.settle(true).await, "", "nothing to wait for");
 }
@@ -204,7 +228,13 @@ async fn a_stop_ends_the_whole_tree_and_the_agent_is_not_told_of_its_own() {
         .await
         .expect("stops");
     assert_eq!(reply["task"]["state"], "stopped");
-    assert!(reply["text"].as_str().unwrap_or_default().contains("was stopped by you"), "{reply}");
+    assert!(
+        reply["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("was stopped by you"),
+        "{reply}"
+    );
     gone(grandchild).await;
     gone(stubborn).await;
     gone(leader).await;
@@ -212,10 +242,17 @@ async fn a_stop_ends_the_whole_tree_and_the_agent_is_not_told_of_its_own() {
     assert_eq!(info.state, TaskState::Stopped);
     assert_eq!(tasks.take_notes(false), "", "the agent stopped it: no notice");
     // A stop of a task that ended answers it as it is.
-    let again = tasks.stop(&started.task_id, Some(TaskStoppedBy::User)).await.expect("as is");
+    let again = tasks
+        .stop(&started.task_id, Some(TaskStoppedBy::User))
+        .await
+        .expect("as is");
     assert_eq!(again.state, TaskState::Stopped);
     assert_eq!(
-        tasks.stop("t-zzzzzz", None).await.map(|_| ()).map_err(|e| e.code.to_string()),
+        tasks
+            .stop("t-zzzzzz", None)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.code.to_string()),
         Err(codes::NOT_FOUND.to_owned())
     );
 }
@@ -226,8 +263,14 @@ async fn a_task_the_user_stops_is_told_and_a_timeout_ends_one() {
         return;
     };
     let (tasks, reports) = place.tasks(Limits::default());
-    let user = tasks.start(params("echo started; sleep 300")).await.expect("starts");
-    let info = tasks.stop(&user.task_id, Some(TaskStoppedBy::User)).await.expect("stops");
+    let user = tasks
+        .start(params("echo started; sleep 300"))
+        .await
+        .expect("starts");
+    let info = tasks
+        .stop(&user.task_id, Some(TaskStoppedBy::User))
+        .await
+        .expect("stops");
     assert_eq!(info.state, TaskState::Stopped);
     let timed = tasks
         .start(StartParams {
@@ -282,13 +325,20 @@ async fn no_more_than_the_running_limit_start() {
     let refused = tasks.start(params("sleep 300")).await.expect_err("third");
     assert_eq!(refused.code.to_string(), codes::QUOTA_EXCEEDED);
     assert!(refused.message.contains("task_stop"), "{}", refused.message);
-    tasks.stop(&a.task_id, Some(TaskStoppedBy::Agent)).await.expect("stops");
+    tasks
+        .stop(&a.task_id, Some(TaskStoppedBy::Agent))
+        .await
+        .expect("stops");
     // Room again.
     tasks.start(params("true")).await.expect("after a stop");
     tasks.shutdown().await;
     assert!(tasks.list().iter().all(|t| t.state != TaskState::Running));
     assert_eq!(
-        tasks.start(params("true")).await.map(|_| ()).map_err(|e| e.code.to_string()),
+        tasks
+            .start(params("true"))
+            .await
+            .map(|_| ())
+            .map_err(|e| e.code.to_string()),
         Err(codes::INTERNAL.to_owned()),
         "none after the shutdown"
     );
@@ -343,8 +393,15 @@ async fn the_log_stops_at_its_cap_with_a_marker_and_reads_by_offset() {
     assert_eq!(last.total_bytes, whole.len() as u64);
     assert_eq!(last.offset, whole.len() as u64 - 30);
     assert_eq!(last.next_offset, whole.len() as u64);
-    assert!(last.text.starts_with(&String::from_utf8_lossy(&whole[whole.len() - 30..whole.len() - 19]).to_string()));
-    assert!(!last.text.contains("nanode-dummy-value"), "scrubbed: {}", last.text);
+    assert!(
+        last.text
+            .starts_with(&String::from_utf8_lossy(&whole[whole.len() - 30..whole.len() - 19]).to_string())
+    );
+    assert!(
+        !last.text.contains("nanode-dummy-value"),
+        "scrubbed: {}",
+        last.text
+    );
     assert_eq!(last.state, TaskState::Exited);
     assert_eq!(last.exit_code, Some(0));
     let first = tasks
@@ -358,7 +415,10 @@ async fn the_log_stops_at_its_cap_with_a_marker_and_reads_by_offset() {
         )
         .await
         .expect("reads");
-    assert_eq!((first.text.as_str(), first.offset, first.next_offset), ("1\n2\n", 0, 4));
+    assert_eq!(
+        (first.text.as_str(), first.offset, first.next_offset),
+        ("1\n2\n", 0, 4)
+    );
     let past = tasks
         .read(
             &TaskRead {
@@ -403,7 +463,10 @@ async fn task_output_gives_what_is_new_and_cuts_it_to_the_cap() {
         .expect("starts");
     let deadline = Instant::now() + PATIENCE;
     let text = loop {
-        let reply = tasks.call("task.output", &json!({"task_id": t.task_id})).await.expect("output");
+        let reply = tasks
+            .call("task.output", &json!({"task_id": t.task_id}))
+            .await
+            .expect("output");
         let text = reply["text"].as_str().unwrap_or_default().to_owned();
         if text.contains("first") {
             break text;
@@ -413,18 +476,39 @@ async fn task_output_gives_what_is_new_and_cuts_it_to_the_cap() {
     };
     assert!(text.contains("is running"), "{text}");
     assert!(text.contains(&format!("Log: {}", t.log_path.display())), "{text}");
-    let reply = tasks.call("task.output", &json!({"task_id": t.task_id})).await.expect("output");
-    assert!(reply["text"].as_str().unwrap_or_default().contains("No new output"), "{reply}");
+    let reply = tasks
+        .call("task.output", &json!({"task_id": t.task_id}))
+        .await
+        .expect("output");
+    assert!(
+        reply["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("No new output"),
+        "{reply}"
+    );
     let list = tasks.call("task.output", &json!({})).await.expect("list");
-    assert!(list["text"].as_str().unwrap_or_default().contains(&t.task_id), "{list}");
-    tasks.stop(&t.task_id, Some(TaskStoppedBy::Agent)).await.expect("stops");
+    assert!(
+        list["text"].as_str().unwrap_or_default().contains(&t.task_id),
+        "{list}"
+    );
+    tasks
+        .stop(&t.task_id, Some(TaskStoppedBy::Agent))
+        .await
+        .expect("stops");
 
     let big = tasks.start(params("seq 1 5000")).await.expect("starts");
     ended(&tasks, &big.task_id).await;
-    let reply = tasks.call("task.output", &json!({"task_id": big.task_id})).await.expect("output");
+    let reply = tasks
+        .call("task.output", &json!({"task_id": big.task_id}))
+        .await
+        .expect("output");
     let text = reply["text"].as_str().unwrap_or_default();
     assert!(text.len() <= 2048, "{}", text.len());
-    assert!(text.contains("earlier bytes of new output are not shown"), "{text}");
+    assert!(
+        text.contains("earlier bytes of new output are not shown"),
+        "{text}"
+    );
     assert!(text.contains("\n5000\n"), "{text}");
     // Its end was in that answer: no notice says it again.
     assert_eq!(tasks.take_notes(false), "");
@@ -447,12 +531,23 @@ async fn a_new_daemon_ends_what_an_earlier_one_ran_and_reports_it_lost() {
                 .build()
                 .expect("runtime");
             rt.block_on(async move {
-                let tasks = Tasks::new(Runner::new(user), &home, Arc::new(Vec::new), workspace.clone(), Limits::default());
-                tasks.set_base(workspace.clone(), vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
+                let tasks = Tasks::new(
+                    Runner::new(user),
+                    &home,
+                    Arc::new(Vec::new),
+                    workspace.clone(),
+                    Limits::default(),
+                );
+                tasks.set_base(
+                    workspace.clone(),
+                    vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+                );
                 let done = tasks.start(params("echo done")).await.expect("starts");
                 ended(&tasks, &done.task_id).await;
                 let running = tasks
-                    .start(params("echo before the restart; sleep 300 & echo $! > orphan.pid; wait"))
+                    .start(params(
+                        "echo before the restart; sleep 300 & echo $! > orphan.pid; wait",
+                    ))
                     .await
                     .expect("starts");
                 pid_in(&workspace.join("orphan.pid")).await;
@@ -484,7 +579,10 @@ async fn a_new_daemon_ends_what_an_earlier_one_ran_and_reports_it_lost() {
     );
     let notice = tasks.take_notes(false);
     // The earlier one's notice for the task that exited, and the lost one.
-    assert!(notice.contains(&format!("Background task {ended_one}")), "{notice}");
+    assert!(
+        notice.contains(&format!("Background task {ended_one}")),
+        "{notice}"
+    );
     assert!(notice.contains(&format!("Background task {id}")), "{notice}");
     assert!(notice.contains("is gone"), "{notice}");
     assert!(notice.contains("before the restart"), "its last output: {notice}");
@@ -546,7 +644,10 @@ async fn a_wait_ends_with_a_notice_a_refusal_or_its_limit() {
 
     // A task with notify holds until it ends.
     tasks.set_hold_allowed(true);
-    let short = tasks.start(params("sleep 0.3; echo finished")).await.expect("starts");
+    let short = tasks
+        .start(params("sleep 0.3; echo finished"))
+        .await
+        .expect("starts");
     let wait = tokio::spawn({
         let tasks = tasks.clone();
         async move { tasks.settle(true).await }
@@ -556,8 +657,14 @@ async fn a_wait_ends_with_a_notice_a_refusal_or_its_limit() {
         assert!(Instant::now() < deadline, "no wait");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let notice = tokio::time::timeout(PATIENCE, wait).await.expect("ends").expect("task");
-    assert!(notice.contains(&short.task_id) && notice.contains("exited with code 0"), "{notice}");
+    let notice = tokio::time::timeout(PATIENCE, wait)
+        .await
+        .expect("ends")
+        .expect("task");
+    assert!(
+        notice.contains(&short.task_id) && notice.contains("exited with code 0"),
+        "{notice}"
+    );
     assert!(notice.contains("finished"), "{notice}");
     assert!(!tasks.holding());
 
@@ -576,26 +683,43 @@ async fn a_wait_ends_with_a_notice_a_refusal_or_its_limit() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     tasks.set_hold_allowed(false);
-    assert_eq!(tokio::time::timeout(PATIENCE, wait).await.expect("ends").expect("task"), "");
+    assert_eq!(
+        tokio::time::timeout(PATIENCE, wait)
+            .await
+            .expect("ends")
+            .expect("task"),
+        ""
+    );
     assert_eq!(tasks.settle(true).await, "", "not allowed: no wait");
 
     // At its limit, a wait ends with a notice naming what still runs, and
     // those tasks hold no run from then on.
     tasks.set_hold_allowed(true);
-    let notice = tokio::time::timeout(PATIENCE, tasks.settle(true)).await.expect("ends");
-    assert!(notice.contains("still running") && notice.contains(&long.task_id), "{notice}");
+    let notice = tokio::time::timeout(PATIENCE, tasks.settle(true))
+        .await
+        .expect("ends");
+    assert!(
+        notice.contains("still running") && notice.contains(&long.task_id),
+        "{notice}"
+    );
     assert!(!notice.contains(&server.task_id), "{notice}");
     assert_eq!(
         tokio::time::timeout(Duration::from_millis(300), tasks.settle(true)).await,
         Ok(String::new())
     );
     // Its end is still told.
-    tasks.stop(&long.task_id, Some(TaskStoppedBy::User)).await.expect("stops");
+    tasks
+        .stop(&long.task_id, Some(TaskStoppedBy::User))
+        .await
+        .expect("stops");
     assert!(tasks.take_notes(false).contains(&long.task_id));
 
     // The start of a run lists what runs.
     let start = tasks.take_notes(true);
-    assert!(start.contains("still running") && start.contains(&server.task_id), "{start}");
+    assert!(
+        start.contains("still running") && start.contains(&server.task_id),
+        "{start}"
+    );
     tasks.shutdown().await;
 }
 
@@ -627,7 +751,11 @@ async fn the_agent_reads_a_log_and_cannot_write_it() {
         .status()
         .await
         .expect("runs");
-    assert_eq!(status.code(), Some(0), "the agent reads the log and cannot change it");
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "the agent reads the log and cannot change it"
+    );
 }
 
 #[test]
@@ -636,7 +764,12 @@ fn ids_are_short_random_and_base32() {
     for id in &ids {
         assert_eq!(id.len(), 8);
         assert!(id.starts_with("t-"));
-        assert!(id[2..].bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b)), "{id}");
+        assert!(
+            id[2..]
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b)),
+            "{id}"
+        );
     }
     let mut unique = ids.clone();
     unique.sort();
@@ -646,11 +779,16 @@ fn ids_are_short_random_and_base32() {
 
 #[test]
 fn notices_fit_their_cap() {
-    let many: Vec<String> = (0..20).map(|i| format!("Background task {i}: {}", "x".repeat(1000))).collect();
+    let many: Vec<String> = (0..20)
+        .map(|i| format!("Background task {i}: {}", "x".repeat(1000)))
+        .collect();
     let text = join_notices(&many, 5000);
     assert!(text.len() <= 5000 + 200, "{}", text.len());
     assert!(text.starts_with(NOTICE_HEADER));
-    assert!(text.contains("more background task notices did not fit"), "{text}");
+    assert!(
+        text.contains("more background task notices did not fit"),
+        "{text}"
+    );
     assert_eq!(join_notices(&[], 5000), "");
     assert_eq!(human(250), "250 ms");
     assert_eq!(human(133_000), "2m 13s");

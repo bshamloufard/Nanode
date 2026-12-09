@@ -1098,16 +1098,16 @@ impl Core {
         tokio::spawn(async move {
             fn answer<T: serde::Serialize>(id: u64, result: Result<T, ErrorInfo>) -> Response {
                 match result {
-                    Ok(value) => Response::success(id, &value)
-                        .unwrap_or_else(|e| Response::failure(id, ErrorInfo::new(codes::INTERNAL, e.to_string()))),
+                    Ok(value) => Response::success(id, &value).unwrap_or_else(|e| {
+                        Response::failure(id, ErrorInfo::new(codes::INTERNAL, e.to_string()))
+                    }),
                     Err(e) => Response::failure(id, e),
                 }
             }
             let res = match req.call {
-                ControlCall::TaskList(_) => answer(
-                    id,
-                    Ok(nanode_proto::client::TaskList { tasks: tasks.list() }),
-                ),
+                ControlCall::TaskList(_) => {
+                    answer(id, Ok(nanode_proto::client::TaskList { tasks: tasks.list() }))
+                }
                 ControlCall::TaskRead(p) => answer(id, tasks.read(&p, &redactor).await),
                 ControlCall::TaskStop(p) => answer(
                     id,
