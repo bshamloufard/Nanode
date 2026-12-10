@@ -54,15 +54,15 @@ private struct FollowsEnd: ViewModifier {
                     position.scrollTo(y: new.y)
                     return
                 }
-                guard following else { return }
+                guard following, new.y != old.y else { return }
                 if new.y > old.y {
                     // More to show, or less room to show it in.
                     scroll { position.scrollTo(y: new.y) }
-                } else if new.contentHeight < old.contentHeight {
-                    // A lazy stack guesses the height of a row it has not
-                    // laid out, and the guess can be far too tall. The
+                } else {
+                    // The end moved back: a bar below the page shrank, or
+                    // a lazy stack had guessed a row far too tall and the
                     // scroll that followed the guess is aimed past the real
-                    // end, and left alone it comes to rest at the top.
+                    // end (left alone, it comes to rest at the top).
                     position.scrollTo(y: new.y)
                 }
             }
