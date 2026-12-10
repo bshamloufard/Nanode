@@ -33,13 +33,14 @@ pub const RECENT_SIGN_IN_REQUIRED: &str = "recent_sign_in_required";
 /// HTTP 403. The signed-in user is not one the operator lets use this
 /// service (`NANODE_ALLOWED_USERS`), or signed in anonymously.
 pub const NOT_ALLOWED: &str = "not_allowed";
-/// HTTP 404. No such route.
+/// HTTP 404. No such route, or no task with that id in the thread's
+/// machine. Also `res` to `task.read`, `task.stop`.
 pub const NOT_FOUND: &str = "not_found";
 /// HTTP 409. `POST /v1/threads` with an `id` another user holds.
 pub const THREAD_ID_TAKEN: &str = "thread_id_taken";
 /// HTTP 409. A decision on an approval that already has a different one.
 pub const APPROVAL_ALREADY_RESOLVED: &str = "approval_already_resolved";
-/// HTTP 409. Files, diff or live view asked of a thread that is not `active`.
+/// HTTP 409. Files, diff, tasks or live view asked of a thread that is not `active`.
 pub const THREAD_NOT_ACTIVE: &str = "thread_not_active";
 /// HTTP 409. Any request but `DELETE /v1/me` while the user's account is
 /// being deleted, or with a token issued before a deletion finished.
@@ -88,6 +89,8 @@ pub const INPUT_HANDLED: &str = "input_handled";
 pub const INPUT_REFUSED: &str = "input_refused";
 /// Notice. The harness was restarted after it died.
 pub const HARNESS_RESTARTED: &str = "harness_restarted";
+/// Notice. The harness could not switch to the thread's new model; it runs on the one it had.
+pub const MODEL_UNCHANGED: &str = "model_unchanged";
 /// Notice. The harness died three times in five minutes and is not restarted.
 /// Also `res` from the daemon.
 pub const HARNESS_UNAVAILABLE: &str = "harness_unavailable";
@@ -173,6 +176,7 @@ pub const ALL: &[&str] = &[
     INPUT_HANDLED,
     INPUT_REFUSED,
     HARNESS_RESTARTED,
+    MODEL_UNCHANGED,
     HARNESS_UNAVAILABLE,
     SETUP_STEP_FAILED,
     FILES_NOT_RESTORED,
@@ -278,6 +282,8 @@ string_enum! {
         InputRefused => "input_refused",
         /// See [`HARNESS_RESTARTED`].
         HarnessRestarted => "harness_restarted",
+        /// See [`MODEL_UNCHANGED`].
+        ModelUnchanged => "model_unchanged",
         /// See [`HARNESS_UNAVAILABLE`].
         HarnessUnavailable => "harness_unavailable",
         /// See [`SETUP_STEP_FAILED`].

@@ -7,7 +7,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::codes::ErrorCode;
-use crate::common::{ApprovalDecision, DesktopInfo, MessageMode, TerminalInfo};
+use crate::common::{ApprovalDecision, DesktopInfo, MessageMode, TaskInfo, TerminalInfo};
 use crate::events::{Delta, Event, OpenItem};
 use crate::secret::Secret;
 
@@ -239,6 +239,10 @@ pub struct CaughtUp {
     pub open_items: Vec<OpenItem>,
     /// The open terminals.
     pub terminals: Vec<TerminalInfo>,
+    /// The background tasks, as the daemon last reported them. Absent reads
+    /// as empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<TaskInfo>,
     /// The desktop.
     pub desktop: DesktopInfo,
 }

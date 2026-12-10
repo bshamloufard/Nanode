@@ -1,7 +1,8 @@
 //! Types shared by more than one contract: thread states, turn status,
-//! approval kinds and decisions, message modes, the error body, usage, and
-//! the README's size limits and identifier rules.
+//! approval kinds and decisions, message modes, background tasks, the error
+//! body, usage, and the README's size limits and identifier rules.
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::codes::ErrorCode;
@@ -13,8 +14,9 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 /// One durable event is at most 256 KiB once serialised.
 pub const MAX_EVENT_BYTES: usize = 256 * 1024;
-/// The longest opaque identifier (`item_id`, `terminal_id`, `client_msg_id`,
-/// `req_id`, the daemon's request `key`), in ASCII characters.
+/// The longest opaque identifier (`item_id`, `terminal_id`, `task_id`,
+/// `client_msg_id`, `req_id`, the daemon's request `key`), in ASCII
+/// characters.
 pub const MAX_OPAQUE_ID_LEN: usize = 64;
 
 /// Whether `id` is a valid opaque identifier: 1 to 64 ASCII characters.
@@ -319,6 +321,67 @@ pub struct TerminalInfo {
     pub rows: u16,
 }
 
+string_enum! {
+    /// A background task's state (`TaskInfo.state`).
+    pub enum TaskState {
+        /// Its process is running.
+        Running => "running",
+        /// Its process exited by itself; `exit_code` says how.
+        Exited => "exited",
+        /// The agent or the user stopped it.
+        Stopped => "stopped",
+        /// It ran past its time limit and was stopped.
+        TimedOut => "timed_out",
+        /// The daemon that started it is gone, and the one running now cannot
+        /// find it (the machine was replaced or restarted).
+        Lost => "lost",
+    }
+}
+
+/// The default `limit` of a task output read, in bytes.
+pub const TASK_READ_DEFAULT_BYTES: u64 = 64 * 1024;
+/// The largest `limit` of a task output read, in bytes.
+pub const TASK_READ_MAX_BYTES: u64 = 256 * 1024;
+
+/// The bytes a task output read returns at most: `limit` with its default
+/// applied, clamped to 1 byte to [`TASK_READ_MAX_BYTES`].
+pub fn task_read_limit(limit: Option<u64>) -> u64 {
+    limit
+        .unwrap_or(TASK_READ_DEFAULT_BYTES)
+        .clamp(1, TASK_READ_MAX_BYTES)
+}
+
+/// A background task: a process the daemon runs beside the agent, as the
+/// daemon's `status`, `caught_up` and the task routes list it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskInfo {
+    /// Opaque, unique in the thread.
+    pub task_id: String,
+    /// What the UI shows.
+    pub title: String,
+    /// The shell command it runs.
+    pub command: String,
+    /// Running, or how it ended.
+    pub state: TaskState,
+    /// Its process's exit code, when it exited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Whether the agent is told when it ends, and a run waits for it.
+    pub notify: bool,
+    /// When it started.
+    #[serde(with = "crate::time::ts")]
+    pub started_at: DateTime<Utc>,
+    /// When it ended.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::time::ts_opt"
+    )]
+    pub ended_at: Option<DateTime<Utc>>,
+    /// The size of its output so far, in bytes.
+    pub output_bytes: u64,
+}
+
 /// The desktop's state, as `caught_up` and the daemon's `status` carry it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopInfo {
@@ -429,6 +492,14 @@ mod tests {
         assert!(!is_valid_opaque_id(&"a".repeat(65)));
         assert!(!is_valid_opaque_id(""));
         assert!(!is_valid_opaque_id("é"));
+    }
+
+    #[test]
+    fn task_read_limits() {
+        assert_eq!(task_read_limit(None), 64 * 1024);
+        assert_eq!(task_read_limit(Some(0)), 1);
+        assert_eq!(task_read_limit(Some(10)), 10);
+        assert_eq!(task_read_limit(Some(1 << 30)), 256 * 1024);
     }
 
     #[test]

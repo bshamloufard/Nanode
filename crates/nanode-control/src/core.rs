@@ -122,6 +122,13 @@ pub struct Tunables {
     pub terminal_open_wait: Duration,
     /// How long `fs.read` is waited for (10 seconds).
     pub workspace_timeout: Duration,
+    /// How long `task.list`, `task.read` and `task.stop` are waited for
+    /// (20 seconds: a stop waits for the task's processes to end, and the
+    /// API's own limit is 30).
+    pub task_timeout: Duration,
+    /// The most threads one thread's agent may start with `thread.start`
+    /// between two of its user's messages (daemon-protocol.md, Quotas: 4).
+    pub thread_spawn_limit: i32,
     /// How long `git.diff` is waited for: the daemon's 60 seconds and a
     /// margin (65 seconds). Its route's HTTP limit is
     /// [`crate::app::DIFF_REQUEST_TIMEOUT`].
@@ -214,6 +221,8 @@ impl Default for Tunables {
             terminal_open_wait: Duration::from_secs(90),
             workspace_timeout: Duration::from_secs(10),
             diff_timeout: Duration::from_secs(nanode_proto::daemon::REQUEST_TIMEOUT_SECS + 5),
+            task_timeout: Duration::from_secs(20),
+            thread_spawn_limit: 4,
             github_access_ttl: Duration::from_secs(5 * 60),
             github_refusal_ttl: Duration::from_secs(30),
             install_urls_per_minute: 6,

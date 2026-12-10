@@ -1143,3 +1143,162 @@ async fn approvals_go_from_daemon_to_user_and_back() {
         Err(_) | Ok(Read::Msg(_))
     ));
 }
+
+/// The model the thread runs on now, as the model proxy reads it, and the
+/// change waiting, once `check` holds of them (status messages land in
+/// the background).
+async fn models_once(
+    app: &TestApp,
+    thread: Uuid,
+    check: impl Fn(&nanode_control::store::ThreadRow) -> bool,
+) -> nanode_control::store::ThreadRow {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let row = app.core.store.thread(thread).await.unwrap().unwrap();
+        if check(&row) {
+            return row;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the thread's model never settled: {row:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Client-protocol.md, Changing the model: a change made during a turn
+/// waits until no turn is open and no input is owed one, so the proxy
+/// never sees a turn change model; the daemon is told before the first
+/// input after it.
+#[tokio::test]
+async fn a_model_change_waits_for_the_thread_to_be_idle() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let thread = app.thread(&token).await;
+    let (mut d, welcome) = app.running_daemon(&token, thread).await;
+    assert_eq!(welcome.config.model, "claude-opus-5-5");
+    let first = app
+        .core
+        .store
+        .thread(thread)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_input_seq;
+    let turn = Uuid::new_v4();
+    d.event(turn_started(1, turn, &[first])).await.unwrap();
+    d.send(&DaemonToControl::Status(status(Some(turn), first))).await;
+
+    // Refused: a model the server does not list, an effort it does not take.
+    let path = format!("/v1/threads/{thread}");
+    let (code, body) = app
+        .patch(&token, &path, json!({ "model": "claude-opus-4-1" }))
+        .await;
+    assert_eq!(
+        (code, body["error"]["code"].as_str()),
+        (400, Some("unknown_model"))
+    );
+    let (code, body) = app
+        .patch(
+            &token,
+            &path,
+            json!({ "model": "claude-sonnet-5-5", "effort": "extreme" }),
+        )
+        .await;
+    assert_eq!(
+        (code, body["error"]["code"].as_str()),
+        (400, Some("invalid_request"))
+    );
+
+    // Asked during the turn: the client sees it at once, the proxy does not.
+    let (code, body) = app
+        .patch(
+            &token,
+            &path,
+            json!({ "model": "claude-sonnet-5-5", "effort": "low" }),
+        )
+        .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(
+        (body["model"].as_str(), body["effort"].as_str()),
+        (Some("claude-sonnet-5-5"), Some("low"))
+    );
+    let row = models_once(&app, thread, |t| t.next_model.is_some()).await;
+    assert_eq!(
+        (row.model.as_str(), row.effort.as_deref()),
+        ("claude-opus-5-5", None)
+    );
+
+    // A message queued into the running turn runs in it: no `config`.
+    let queued = app.message(&token, thread, "m-queued", "also this").await;
+    let got = d
+        .until(|m| match m {
+            ControlToDaemon::Config(c) => panic!("config during a turn: {c:?}"),
+            ControlToDaemon::Input(i) => Some(i.seq),
+            _ => None,
+        })
+        .await;
+    assert_eq!(got, queued);
+
+    // The turn ends while that message is still owed one: not idle yet.
+    d.event(turn_completed(2, turn)).await.unwrap();
+    let row = app.core.store.thread(thread).await.unwrap().unwrap();
+    assert_eq!(row.model, "claude-opus-5-5");
+    assert_eq!(row.next_model.as_deref(), Some("claude-sonnet-5-5"));
+
+    // Its turn ends with nothing owed: the change takes effect.
+    let second = Uuid::new_v4();
+    d.event(turn_started(3, second, &[queued])).await.unwrap();
+    d.send(&DaemonToControl::Status(status(Some(second), queued)))
+        .await;
+    d.event(turn_completed(4, second)).await.unwrap();
+    d.send(&DaemonToControl::Status(status(None, queued))).await;
+    let row = models_once(&app, thread, |t| t.next_model.is_none()).await;
+    assert_eq!(
+        (row.model.as_str(), row.effort.as_deref()),
+        ("claude-sonnet-5-5", Some("low"))
+    );
+
+    // The daemon hears of it just before the next input, once.
+    let next = app.message(&token, thread, "m-next", "now on sonnet").await;
+    let mut seen = Vec::new();
+    while seen.len() < 2 {
+        match d.recv().await {
+            ControlToDaemon::Config(c) => seen.push(format!("config {}", c.model)),
+            ControlToDaemon::Input(i) => seen.push(format!("input {}", i.seq)),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        seen,
+        vec!["config claude-sonnet-5-5".to_owned(), format!("input {next}")]
+    );
+
+    // On an idle thread (the daemon took the input, no turn opened yet in
+    // this test's script: the mark says so) a change of effort alone keeps
+    // the model and applies in the same write.
+    d.send(&DaemonToControl::Status(status(None, next))).await;
+    models_once(&app, thread, |t| t.delivered_input_seq == next).await;
+    let (code, body) = app.patch(&token, &path, json!({ "effort": "max" })).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(
+        (body["model"].as_str(), body["effort"].as_str()),
+        (Some("claude-sonnet-5-5"), Some("max"))
+    );
+    let row = app.core.store.thread(thread).await.unwrap().unwrap();
+    assert_eq!(
+        (row.model.as_str(), row.effort.as_deref(), row.next_model),
+        ("claude-sonnet-5-5", Some("max"), None)
+    );
+    // Another input: the daemon already has this model, so no `config`.
+    let last = app.message(&token, thread, "m-last", "same model").await;
+    let got = d
+        .until(|m| match m {
+            ControlToDaemon::Config(c) => panic!("config for an unchanged model: {c:?}"),
+            ControlToDaemon::Input(i) => Some(i.seq),
+            _ => None,
+        })
+        .await;
+    assert_eq!(got, last);
+}

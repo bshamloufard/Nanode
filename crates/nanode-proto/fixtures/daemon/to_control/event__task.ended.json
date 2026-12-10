@@ -1,0 +1,12 @@
+{
+  "t": "event",
+  "n": 58,
+  "ts": "2026-12-09T10:03:44.910Z",
+  "type": "task.ended",
+  "data": {
+    "task_id": "task_1",
+    "status": "exited",
+    "exit_code": 1,
+    "duration_ms": 223706
+  }
+}

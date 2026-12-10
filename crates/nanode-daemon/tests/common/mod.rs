@@ -44,6 +44,8 @@ pub const DEADLINE: Duration = Duration::from_secs(60);
 
 /// The model id the control plane configures.
 pub const MODEL: &str = "nanode-test-model";
+/// A second model the thread may change to.
+pub const OTHER_MODEL: &str = "nanode-other-model";
 
 /// Lets a daemon that runs as root with no agent user run Pi as root, as
 /// the local development provider does. Tests that run Pi as the test
@@ -79,6 +81,9 @@ pub enum Reply {
     Text(Vec<String>, Duration),
     /// A short text, then a call of `name` with `input`.
     Tool { name: String, input: Value },
+    /// A short text, then these calls, in one message (Pi runs them in
+    /// parallel).
+    Tools(Vec<(String, Value)>),
     /// An HTTP error with this status and body.
     Error(u16, String),
 }
@@ -222,31 +227,43 @@ fn sse_chunks(n: u64, model: &str, reply: &Reply) -> Vec<(Duration, String)> {
             text_block(&mut out, 0, parts, *delay);
             "end_turn"
         }
-        Reply::Tool { name, input } => {
+        Reply::Tool { .. } | Reply::Tools(_) => {
+            let calls: Vec<(String, String, Value)> = match reply {
+                Reply::Tool { name, input } => vec![(format!("toolu_test_{n}"), name.clone(), input.clone())],
+                Reply::Tools(calls) => calls
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (name, input))| (format!("toolu_test_{n}_{i}"), name.clone(), input.clone()))
+                    .collect(),
+                _ => Vec::new(),
+            };
             text_block(&mut out, 0, &["Calling a tool.".to_owned()], quick);
-            out.push((
-                quick,
-                sse(
-                    "content_block_start",
-                    &json!({"type": "content_block_start", "index": 1, "content_block": {
-                        "type": "tool_use", "id": format!("toolu_test_{n}"), "name": name, "input": {}
-                    }}),
-                ),
-            ));
-            out.push((
-                quick,
-                sse(
-                    "content_block_delta",
-                    &json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}),
-                ),
-            ));
-            out.push((
-                quick,
-                sse(
-                    "content_block_stop",
-                    &json!({"type": "content_block_stop", "index": 1}),
-                ),
-            ));
+            for (i, (id, name, input)) in calls.into_iter().enumerate() {
+                let index = i + 1;
+                out.push((
+                    quick,
+                    sse(
+                        "content_block_start",
+                        &json!({"type": "content_block_start", "index": index, "content_block": {
+                            "type": "tool_use", "id": id, "name": name, "input": {}
+                        }}),
+                    ),
+                ));
+                out.push((
+                    quick,
+                    sse(
+                        "content_block_delta",
+                        &json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}),
+                    ),
+                ));
+                out.push((
+                    quick,
+                    sse(
+                        "content_block_stop",
+                        &json!({"type": "content_block_stop", "index": index}),
+                    ),
+                ));
+            }
             "tool_use"
         }
         Reply::Error(..) => unreachable!("errors are not streamed"),
@@ -345,6 +362,12 @@ struct Inner {
     held_secrets: Option<Vec<Res>>,
     /// Terminal output frames: `(connection, number, bytes)`.
     frames: Vec<(usize, u32, Vec<u8>)>,
+    /// What `thread.start` answers when set: a refusal.
+    thread_refusal: Option<ErrorInfo>,
+    /// The threads `thread.start` started, in order.
+    started_threads: Vec<Uuid>,
+    /// `thread.start` gets no answer.
+    hold_threads: bool,
 }
 
 /// The in-test control plane.
@@ -405,6 +428,9 @@ impl Cp {
                 secrets: Some(Vec::new()),
                 held_secrets: None,
                 frames: Vec::new(),
+                thread_refusal: None,
+                started_threads: Vec::new(),
+                hold_threads: false,
             })),
             reading: Arc::new(tokio::sync::watch::channel(true).0),
         };
@@ -579,6 +605,27 @@ impl Cp {
             .await
     }
 
+    /// Answers model calls with `f` from now on (after the replies pushed).
+    pub fn set_script(&self, f: impl Fn(&Value) -> Reply + Send + Sync + 'static) {
+        lock(&self.inner).script = Arc::new(f);
+    }
+
+    /// `thread.start` is refused with this from now on (`None`: it starts
+    /// a thread).
+    pub fn set_thread_refusal(&self, refusal: Option<ErrorInfo>) {
+        lock(&self.inner).thread_refusal = refusal;
+    }
+
+    /// Leaves `thread.start` unanswered (`true`), or answers it.
+    pub fn set_thread_hold(&self, hold: bool) {
+        lock(&self.inner).hold_threads = hold;
+    }
+
+    /// The threads `thread.start` started, in order.
+    pub fn started_threads(&self) -> Vec<Uuid> {
+        lock(&self.inner).started_threads.clone()
+    }
+
     /// Answers the next model calls with these replies, before the script.
     pub fn push_replies(&self, replies: impl IntoIterator<Item = Reply>) {
         lock(&self.inner).scripted.extend(replies);
@@ -611,6 +658,13 @@ impl Cp {
             mode,
             text: text.into(),
             source: None,
+        }));
+    }
+
+    /// Sends `config`: the thread's model changed.
+    pub fn config(&self, model: &str) {
+        self.send(ControlToDaemon::Config(nanode_proto::daemon::ConfigChange {
+            model: model.into(),
         }));
     }
 
@@ -956,6 +1010,7 @@ async fn serve(cp: Cp, socket: WebSocket, bearer: String) {
             abort: next.abort,
             config: DaemonConfig {
                 model: MODEL.into(),
+                models: vec![MODEL.into(), OTHER_MODEL.into()],
                 repo: inner.repo.clone(),
                 limits: inner.limits.clone(),
                 git_user: GitUser {
@@ -1120,10 +1175,25 @@ async fn serve(cp: Cp, socket: WebSocket, bearer: String) {
                         .expect("json"),
                         None => Res::failure(req.id, ErrorInfo::new("internal", "the store is away")),
                     },
+                    // Never sent (below).
+                    DaemonCall::ThreadStart(_) if inner.hold_threads => Res::done(req.id),
+                    DaemonCall::ThreadStart(_) => match inner.thread_refusal.clone() {
+                        Some(e) => Res::failure(req.id, e),
+                        None => {
+                            let thread_id = Uuid::new_v4();
+                            inner.started_threads.push(thread_id);
+                            Res::success(req.id, &nanode_proto::daemon::ThreadStartResult { thread_id })
+                                .expect("json")
+                        }
+                    },
                     _ => Res::done(req.id),
                 };
                 let held = matches!(req.call, DaemonCall::SecretsList(_)) && inner.held_secrets.is_some();
+                let unanswered = matches!(req.call, DaemonCall::ThreadStart(_)) && inner.hold_threads;
                 inner.requests.push(req);
+                if unanswered {
+                    continue;
+                }
                 match inner.held_secrets.as_mut().filter(|_| held) {
                     Some(kept) => kept.push(answer),
                     None => {
@@ -1480,6 +1550,9 @@ impl Daemon {
     /// Kills the daemon and its whole process tree (Pi runs in a group of
     /// its own).
     pub async fn kill(&mut self) {
+        for group in agent_groups(self.pid) {
+            let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
+        }
         let pis = pi_pids(self.pid);
         let terminals = terminal_sessions(self.pid);
         let _ = killpg(Pid::from_raw(self.pid), Signal::SIGKILL);
@@ -1493,6 +1566,9 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
+        for group in task_groups(self.pid).into_iter().chain(agent_groups(self.pid)) {
+            let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
+        }
         let terminals = terminal_sessions(self.pid);
         for pi in pi_pids(self.pid) {
             let _ = killpg(Pid::from_raw(pi), Signal::SIGKILL);
@@ -1577,12 +1653,47 @@ pub fn pi_pids(daemon: i32) -> Vec<i32> {
         let sid = fields.get(3).and_then(|p| p.parse::<i32>().ok());
         // Pi renames itself (`pi`), so it is found as the daemon's child that
         // leads a process group of its own. A terminal's shell leads a
-        // session too.
-        if ppid == Some(daemon) && pgid == Some(pid) && sid != Some(pid) {
+        // session too, and a background task's and a subagent's carry the
+        // terminals' mark.
+        if ppid == Some(daemon) && pgid == Some(pid) && sid != Some(pid) && !is_task(pid) && !is_agent(pid) {
             out.push(pid);
         }
     }
     out
+}
+
+/// Whether `pid` is one of a background task's processes (it carries the
+/// mark of one).
+pub fn is_task(pid: i32) -> bool {
+    environ(pid)
+        .iter()
+        .any(|v| v.starts_with("NANODE_TERMINAL=") && v.contains("-task-"))
+}
+
+/// Whether `pid` is one of a subagent's processes (it carries the mark of
+/// one).
+pub fn is_agent(pid: i32) -> bool {
+    environ(pid)
+        .iter()
+        .any(|v| v.starts_with("NANODE_TERMINAL=") && v.contains("-agent-"))
+}
+
+/// The process groups of the daemon's subagents.
+pub fn agent_groups(daemon: i32) -> Vec<i32> {
+    processes()
+        .into_iter()
+        .filter(|(pid, ppid, pgid, _)| *ppid == daemon && pgid == pid && is_agent(*pid))
+        .map(|(pid, ..)| pid)
+        .collect()
+}
+
+/// The process groups of the daemon's background tasks.
+pub fn task_groups(daemon: i32) -> Vec<i32> {
+    processes()
+        .into_iter()
+        .filter(|(pid, ppid, pgid, _)| *ppid == daemon && pgid == pid && is_task(*pid))
+        .map(|(pid, ..)| pid)
+        .collect()
 }
 
 /// Waits for Pi under `daemon` and returns its pid.

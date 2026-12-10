@@ -7,7 +7,7 @@
 //! driven and what its events become), `docs/contracts/daemon-protocol.md`
 //! (inputs, aborts, requests, liveness) and `docs/contracts/events.md`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -108,6 +108,10 @@ enum Internal {
     },
     /// Phase 6 (terminals): a terminal opened or closed.
     Terminal(crate::term::Report),
+    /// A background task started or ended (`tasks.rs`).
+    Task(crate::tasks::Report),
+    /// A subagent's tool call, its end, its activity (`agents.rs`).
+    Agent(crate::agents::Report),
     /// The firewall's rules went away and could not be put back: the
     /// owner's notice.
     FirewallLost(String),
@@ -121,6 +125,8 @@ type StatusState = (
     bool,
     nanode_proto::DesktopInfo,
     Vec<nanode_proto::TerminalInfo>,
+    // The tasks, without their output's size: output alone sends none.
+    Vec<nanode_proto::TaskInfo>,
 );
 
 /// A restore's result, with what of its manifest the core takes over.
@@ -129,6 +135,8 @@ struct RestoreOutcome {
     last_input_seq: i64,
     consumed_input_seqs: Vec<i64>,
     env: EnvPart,
+    /// The background tasks the capsule's machine was running.
+    running_tasks: Vec<nanode_proto::capsule::RunningTask>,
     result: Result<capsule::restore::Restored, String>,
 }
 
@@ -186,6 +194,13 @@ const SHOW_WAIT: Duration = Duration::from_secs(15);
 /// Why no terminal is made when the agent's processes may not run.
 const UNSAFE_TO_RUN: &str = "the agent's processes cannot run safely on this machine; see the notice";
 
+/// A `thread.start` the control plane did not answer before its deadline:
+/// it may have started the thread. Worded so that the model tells the user
+/// rather than asks again (a new call is a new request: a second thread).
+pub const THREAD_START_UNKNOWN: &str = "the control plane did not answer in time: the thread may or may not have \
+                                        been started. Do not start it again in this turn; tell the user that it \
+                                        may not have started";
+
 /// Starts the core. Returns where the connection sends its messages, and
 /// the terminals, whose requests and frames the connection hands them
 /// directly.
@@ -236,6 +251,9 @@ pub fn start(
     if let Some(ms) = settings.test.offline_abort_ms {
         timing.offline_abort = Duration::from_millis(ms);
     }
+    if let Some(ms) = settings.test.request_timeout_ms {
+        timing.request_timeout = Duration::from_millis(ms);
+    }
     // ---- Phase 6: terminals -------------------------------------------
     // The user's secrets, read afresh each time a terminal is made, so a
     // deleted secret is in no shell opened afterwards.
@@ -255,9 +273,31 @@ pub fn start(
     terms.report_to(move |report| {
         let _ = reports.send(Internal::Terminal(report));
     });
+    // Background tasks: what an earlier daemon left running is ended
+    // and reported lost before anything else runs.
+    let tasks = crate::tasks::Tasks::new(
+        runner.clone(),
+        &settings.home,
+        secrets.environment(),
+        settings.workspace.clone(),
+        task_limits(&settings),
+    );
+    let reports = internal_tx.clone();
+    tasks.report_to(move |report| {
+        let _ = reports.send(Internal::Task(report));
+    });
+    // Subagents: what an earlier daemon's left goes, and their directory
+    // is emptied.
+    let agents = crate::agents::Agents::new(runner.clone(), &settings.home, agent_limits(&settings));
+    let reports = internal_tx.clone();
+    agents.report_to(move |report| {
+        let _ = reports.send(Internal::Agent(report));
+    });
     if fatal {
         // A shell would run as root, or past a firewall that is missing.
         terms.refuse(UNSAFE_TO_RUN.to_owned());
+        tasks.refuse(UNSAFE_TO_RUN.to_owned());
+        agents.refuse(UNSAFE_TO_RUN.to_owned());
     }
     // The rules are read again on a timer: a root process that reloads the
     // machine's firewall removes them, and the agent must then stop.
@@ -306,6 +346,13 @@ pub fn start(
         ),
         desktop,
         terms: terms.clone(),
+        tasks,
+        agents,
+        calls: crate::calls::Calls::default(),
+        child_items: BTreeMap::new(),
+        ended_children: BTreeSet::new(),
+        aborting: false,
+        hold_aborted: false,
         settings,
         runner,
         boot_id,
@@ -345,6 +392,8 @@ pub fn start(
         pi: None,
         pi_generation: 0,
         pi_ready: false,
+        pi_model: None,
+        model_failed: None,
         restart_at: None,
         crashes: VecDeque::new(),
         cmd_queue: VecDeque::new(),
@@ -369,6 +418,9 @@ pub fn start(
     // Fates an earlier daemon saved and the control plane did not take go
     // out first, without a turn (that daemon's turn is closed by now).
     core.resend_fates(&[]);
+    // Tasks `state.json` lists as running that the registry does not know
+    // ran on a machine that is gone.
+    core.adopt_gone_tasks();
     // A Pi the previous daemon left running (it was killed with SIGKILL)
     // would run beside the one this daemon starts.
     harness::end_leftover(&core.settings.home);
@@ -390,11 +442,15 @@ pub fn start(
     }
     // Terminals start with the harness's directory and environment.
     core.terms.set_base(core.launch().cwd, core.terminal_env());
+    core.tasks.set_base(core.launch().cwd, core.terminal_env());
     if let Err(e) = socket::serve(
         &core.settings.home,
         &core.runner,
         core.local_tx.clone(),
         core.terms.clone(),
+        core.tasks.clone(),
+        core.agents.clone(),
+        core.calls.clone(),
     ) {
         tracing::error!(error = format!("{e:#}"), "cannot serve the local socket");
     }
@@ -454,6 +510,8 @@ enum StartedFate {
 #[derive(Debug)]
 enum Cmd {
     GetState,
+    /// Pi's `set_model`, to the thread's model (harness-pi.md, Changing model).
+    SetModel(String),
     Prompt(Waiting),
     ClearQueue(CancelReason),
     Abort,
@@ -529,6 +587,8 @@ enum Purpose {
     Tool(oneshot::Sender<Result<Value, ErrorInfo>>),
     /// `secrets.list`.
     Secrets,
+    /// `thread.start` for the agent's `start_thread` call.
+    ThreadStart(oneshot::Sender<LocalReply>),
 }
 
 /// A request the capsule writer makes of the control plane.
@@ -553,6 +613,25 @@ struct Core {
     tools: crate::tools::Tools,
     /// The terminals (phase 6; `term.rs`).
     terms: crate::term::Terminals,
+    /// The background tasks (`tasks.rs`).
+    tasks: crate::tasks::Tasks,
+    /// The subagents (`agents.rs`).
+    agents: crate::agents::Agents,
+    /// The main agent's running tool calls, which the requests only it may
+    /// make must name (`calls.rs`).
+    calls: crate::calls::Calls,
+    /// The open turn's subagents' tool calls, by agent id (the item id of
+    /// the `run_subagent` call).
+    child_items: BTreeMap<String, Items>,
+    /// The open turn's subagents whose `run_subagent` call ended: their
+    /// items were closed with it, and what they report now is dropped.
+    ended_children: BTreeSet<String>,
+    /// An abort of the current run was sent to Pi (or is about to be):
+    /// no wait at the end of the run holds it.
+    aborting: bool,
+    /// That abort ended a wait at the end of the run: the run that ends
+    /// next ended because of it.
+    hold_aborted: bool,
     boot_id: Uuid,
     timing: Timing,
     harness_version: String,
@@ -596,6 +675,12 @@ struct Core {
     pi_generation: u64,
     /// `get_state` was answered.
     pi_ready: bool,
+    /// The model Pi runs on, and is started on. The thread's model
+    /// (`config.model`) can move away from it; Pi is then given that one
+    /// with `set_model` between runs (harness-pi.md, Changing model).
+    pi_model: Option<String>,
+    /// A model Pi refused: not asked for again.
+    model_failed: Option<String>,
     restart_at: Option<Instant>,
     crashes: VecDeque<Instant>,
     cmd_queue: VecDeque<Cmd>,
@@ -673,6 +758,7 @@ impl Core {
                         // Pi's reader stops waiting on a core that is gone.
                         pi_rx.close();
                         self.shut_down().await;
+                        self.drain_task_reports(&mut internal_rx);
                         let _ = done.send(());
                         return;
                     }
@@ -680,6 +766,7 @@ impl Core {
                     None => {
                         pi_rx.close();
                         self.shut_down().await;
+                        self.drain_task_reports(&mut internal_rx);
                         return;
                     }
                 },
@@ -702,6 +789,8 @@ impl Core {
             // Whatever the message changed, the forwarder ends up with the
             // turn as it is now: no change of `turn_expected` is missed.
             self.publish_turn();
+            self.end_abort_if_idle();
+            self.tasks.set_gate(self.deliver_allowed(), self.hold_allowed());
         }
     }
 
@@ -795,8 +884,11 @@ impl Core {
             self.abort_run(None, CancelReason::TurnClosed);
         }
 
-        if self.config.is_none() {
-            self.config = Some(welcome.config.clone());
+        match self.config.as_mut() {
+            None => self.config = Some(welcome.config.clone()),
+            // A daemon resumed after a pause: the model may have changed
+            // while it slept (daemon-protocol.md, Model changes).
+            Some(config) => config.model.clone_from(&welcome.config.model),
         }
         for resolution in &welcome.resolved_approvals {
             self.on_resolved(resolution);
@@ -839,7 +931,13 @@ impl Core {
             self.send_request(i);
         }
         if self.visible_turn().is_some() {
-            for delta in self.items.repair() {
+            let deltas: Vec<_> = self
+                .items
+                .repair()
+                .into_iter()
+                .chain(self.child_items.values().flat_map(Items::repair))
+                .collect();
+            for delta in deltas {
                 self.send(DaemonToControl::Delta(delta));
             }
         }
@@ -867,6 +965,14 @@ impl Core {
                     mode: input.mode,
                     text: input.text,
                 });
+            }
+            ControlToDaemon::Config(change) => {
+                if let Some(config) = self.config.as_mut()
+                    && config.model != change.model
+                {
+                    tracing::info!(model = %change.model, "the thread's model changed");
+                    config.model = change.model;
+                }
             }
             ControlToDaemon::Abort(abort) => self.on_abort(&abort),
             ControlToDaemon::ApprovalResolved(resolution) => self.on_resolved(&resolution),
@@ -942,6 +1048,10 @@ impl Core {
             // Phase 6: files and diffs, as the agent user, off the loop.
             ControlCall::FsRead(_) | ControlCall::GitDiff(_) => {
                 crate::workspace::serve(self.capsule_ctx(), req, self.link.clone());
+                return;
+            }
+            ControlCall::TaskList(_) | ControlCall::TaskRead(_) | ControlCall::TaskStop(_) => {
+                self.on_task_request(req);
                 return;
             }
             other => Response::failure(
@@ -1028,6 +1138,101 @@ impl Core {
         });
     }
 
+    /// `task.list`, `task.read` and `task.stop`: off the loop (a stop waits
+    /// for the task's processes to end), answered on the connection the
+    /// request came on. A log's text is scrubbed as it is read.
+    fn on_task_request(&mut self, req: ControlRequest) {
+        let tasks = self.tasks.clone();
+        let redactor = self.redactor.clone();
+        let link = self.link.clone();
+        let id = req.id;
+        tokio::spawn(async move {
+            fn answer<T: serde::Serialize>(id: u64, result: Result<T, ErrorInfo>) -> Response {
+                match result {
+                    Ok(value) => Response::success(id, &value).unwrap_or_else(|e| {
+                        Response::failure(id, ErrorInfo::new(codes::INTERNAL, e.to_string()))
+                    }),
+                    Err(e) => Response::failure(id, e),
+                }
+            }
+            let res = match req.call {
+                ControlCall::TaskList(_) => {
+                    answer(id, Ok(nanode_proto::client::TaskList { tasks: tasks.list() }))
+                }
+                ControlCall::TaskRead(p) => answer(id, tasks.read(&p, &redactor).await),
+                ControlCall::TaskStop(p) => answer(
+                    id,
+                    tasks
+                        .stop(&p.task_id, Some(nanode_proto::events::TaskStoppedBy::User))
+                        .await
+                        .map(|task| nanode_proto::client::TaskStopped { task }),
+                ),
+                other => Response::failure(
+                    id,
+                    ErrorInfo::new(
+                        codes::UNKNOWN_METHOD,
+                        format!("{} is not a task request", other.tag()),
+                    ),
+                ),
+            };
+            // Commands and titles are the agent's, as the log is.
+            let res = secrets::scrub_message(&redactor, DaemonToControl::Res(res));
+            if let Some(link) = link {
+                let _ = link.send(res);
+            }
+        });
+    }
+
+    /// Whether the end of a run may be given the notices of ended
+    /// background tasks (`notes.settle`): not while the run is being
+    /// aborted, the harness is gone or the daemon stops; the notices then
+    /// wait for the next run.
+    fn deliver_allowed(&self) -> bool {
+        self.pi.is_some()
+            && !self.stopping
+            && !self.shutdown_requested
+            && !self.harness_blocked
+            && !self.aborting
+            && !self.offline_aborted
+            && !self.full_aborted
+    }
+
+    /// Whether a run may wait at its end for the background tasks it
+    /// started (`notes.settle`): not once anything would have it end, or
+    /// would have to run in it. An input Pi queued (`queued`) runs in the
+    /// same run once the wait ends; an abort, a harness that is gone or a
+    /// daemon that stops end the run.
+    fn hold_allowed(&self) -> bool {
+        self.deliver_allowed() && !self.handed.iter().any(|h| !h.started)
+    }
+
+    /// Before an abort reaches Pi: a wait at the end of the run ends first
+    /// (Pi's abort waits for it), and the run that ends next is reported
+    /// aborted when it was such a wait. The tasks running then keep no
+    /// later run open: the user stopped the run that waited for them.
+    fn end_hold_for_abort(&mut self) {
+        self.aborting = true;
+        if self.tasks.holding() {
+            self.hold_aborted = true;
+        }
+        self.tasks.stop_holding();
+        self.tasks.set_gate(false, false);
+    }
+
+    /// An abort for a run that is over, or never started (its prompt was
+    /// refused or handled without a run), is forgotten once nothing runs
+    /// and no abort is left to write: the next run may be told and wait.
+    fn end_abort_if_idle(&mut self) {
+        if !self.aborting && !self.hold_aborted {
+            return;
+        }
+        let running = self.turn.is_some() || !self.pending_starts.is_empty();
+        if abort_over(running, &self.in_flight, &self.cmd_queue, &self.direct) {
+            self.aborting = false;
+            self.hold_aborted = false;
+        }
+    }
+
     /// Sends on the connection, when there is one. What the agent wrote
     /// into a request, an answer or a restore's result is scrubbed here;
     /// events are scrubbed before they are kept, deltas as they are made.
@@ -1052,13 +1257,19 @@ impl Core {
             self.dirty(),
             self.desktop.info(),
             self.terms.list(),
+            self.tasks
+                .list()
+                .into_iter()
+                .map(|t| nanode_proto::TaskInfo { output_bytes: 0, ..t })
+                .collect::<Vec<_>>(),
         );
         let due = self.last_status_at.elapsed() >= self.timing.status;
         if !force && !due && self.last_status.as_ref() == Some(&now_state) {
             return;
         }
-        if due && self.items.tool_running() && self.pi.is_some() {
-            // A tool call is executing: its silence is not inactivity.
+        if due && (self.items.tool_running() || self.tasks.holding()) && self.pi.is_some() {
+            // A tool call is executing, or the run waits for its background
+            // tasks: its silence is not inactivity.
             self.last_activity = Utc::now();
         }
         // Output sent to a terminal's attach, and input from one, count.
@@ -1069,7 +1280,8 @@ impl Core {
         }
         self.last_status = Some(now_state.clone());
         self.last_status_at = Instant::now();
-        let (turn, mark, harness, dirty, desktop, terminals) = now_state;
+        let (turn, mark, harness, dirty, desktop, terminals, _) = now_state;
+        let tasks = self.tasks.list();
         self.send(messages::status(
             turn,
             mark,
@@ -1078,6 +1290,7 @@ impl Core {
             dirty,
             desktop,
             terminals,
+            tasks,
         ));
     }
 
@@ -1100,8 +1313,12 @@ impl Core {
     fn stage(&mut self, mut turn_id: Option<Uuid>, data: EventData) -> Option<(DaemonEvent, u64)> {
         if turn_id.is_some() && turn_id == self.closed_turn {
             // The control plane closed this turn: its events are not sent,
-            // but an input's fate still is, without the turn.
-            if !matches!(data, EventData::InputConsumed(_)) {
+            // but an input's fate and a background task's start or end
+            // still are, without the turn.
+            if !matches!(
+                data,
+                EventData::InputConsumed(_) | EventData::TaskStarted(_) | EventData::TaskEnded(_)
+            ) {
                 return None;
             }
             turn_id = None;
@@ -1297,7 +1514,10 @@ impl Core {
         if self.run_abort.is_none() {
             self.run_abort = by;
         }
+        self.end_hold_for_abort();
         self.cancel_approvals();
+        // Its subagents end now; their tool calls then end with an error.
+        self.agents.turn_ended();
         self.cmd_queue.push_back(Cmd::ClearQueue(reason));
         self.cmd_queue.push_back(Cmd::Abort);
     }
@@ -1429,6 +1649,12 @@ impl Core {
                 self.settings.pi_sessions_dir().to_string_lossy().into_owned(),
                 "--session-id".into(),
                 thread,
+                // Pi would otherwise resume the session on the model it
+                // last ran, which a refused change may have left it off.
+                "--provider".into(),
+                crate::piconfig::PROVIDER.into(),
+                "--model".into(),
+                self.pi_model.clone().unwrap_or_default(),
                 "--no-approve".into(),
                 "--no-extensions".into(),
                 "-e".into(),
@@ -1462,6 +1688,10 @@ impl Core {
             );
             self.notice(NoticeLevel::Error, codes::EXTENSION_ERROR, &message);
         }
+        // A harness restarted after it died goes on with the model it ran.
+        if self.pi_model.is_none() {
+            self.pi_model = self.config.as_ref().map(|c| c.model.clone());
+        }
         self.pi_generation += 1;
         match Pi::spawn(
             &self.runner,
@@ -1473,6 +1703,9 @@ impl Core {
                 if let Some(pgid) = pi.pgid() {
                     harness::record(&self.settings.home, pgid);
                 }
+                // Its pid is its group's: the socket's methods are its alone
+                // (`socket.rs`). Set before its extension can connect.
+                self.calls.set_main_pid(pi.pgid());
                 self.pi = Some(pi);
                 self.pi_ready = false;
                 self.cmd_queue.push_front(Cmd::GetState);
@@ -1504,6 +1737,20 @@ impl Core {
         false
     }
 
+    /// The model Pi should be given with `set_model` before the next
+    /// input: the thread's, when Pi runs another and is idle, holding no
+    /// run and no input, so nothing already sent changes model.
+    fn model_due(&self) -> Option<String> {
+        let wanted = &self.config.as_ref()?.model;
+        let due = self.pi_model.as_ref() != Some(wanted)
+            && self.model_failed.as_ref() != Some(wanted)
+            && self.direct.is_empty()
+            && self.turn.is_none()
+            && self.pending_starts.is_empty()
+            && self.handed.is_empty();
+        due.then(|| wanted.clone())
+    }
+
     /// Sends Pi its next command: queued commands first, then the lowest
     /// waiting input as a `prompt`. One command at a time.
     fn pump(&mut self) {
@@ -1522,10 +1769,15 @@ impl Core {
                 {
                     return;
                 }
-                let Some((_, input)) = self.waiting.pop_first() else {
-                    return;
-                };
-                Cmd::Prompt(input)
+                match self.model_due() {
+                    Some(model) if !self.waiting.is_empty() => Cmd::SetModel(model),
+                    _ => {
+                        let Some((_, input)) = self.waiting.pop_first() else {
+                            return;
+                        };
+                        Cmd::Prompt(input)
+                    }
+                }
             }
         };
         if matches!(cmd, Cmd::Prompt(_)) && self.turn.is_none() {
@@ -1550,6 +1802,12 @@ impl Core {
         let id = format!("c{}", self.next_cmd);
         let body = match cmd {
             Cmd::GetState => json!({"type": "get_state", "id": id}),
+            Cmd::SetModel(model) => json!({
+                "type": "set_model",
+                "id": id,
+                "provider": crate::piconfig::PROVIDER,
+                "modelId": model,
+            }),
             Cmd::ClearQueue(_) => json!({"type": "clear_queue", "id": id}),
             Cmd::Abort => json!({"type": "abort", "id": id}),
             Cmd::Prompt(input) => json!({
@@ -1605,6 +1863,12 @@ impl Core {
                 _ => {}
             },
             "tool_execution_start" => {
+                if let (Some(id), Some(tool)) = (
+                    r.get("toolCallId").and_then(Value::as_str),
+                    r.get("toolName").and_then(Value::as_str),
+                ) {
+                    self.calls.started(id, tool);
+                }
                 let outs = self.items.tool_start(r, &self.redactor);
                 self.emit_outs(outs);
             }
@@ -1613,6 +1877,15 @@ impl Core {
                 self.emit_outs(outs);
             }
             "tool_execution_end" => {
+                if let Some(id) = r.get("toolCallId").and_then(Value::as_str) {
+                    self.calls.ended(id);
+                    // A subagent's items close before its call does, as
+                    // they would have had it ended first: an aborted call
+                    // ends at once, its child some time later.
+                    if r.get("toolName").and_then(Value::as_str) == Some("run_subagent") {
+                        self.end_child(&crate::items::item_id(id));
+                    }
+                }
                 let outs = self.items.tool_end(r, &self.redactor);
                 self.emit_outs(outs);
             }
@@ -1694,6 +1967,22 @@ impl Core {
                     tracing::info!("the harness is running");
                 } else {
                     tracing::warn!("get_state failed");
+                }
+            }
+            Cmd::SetModel(model) => {
+                if success {
+                    tracing::info!(from = ?self.pi_model, to = %model, "the harness runs on the thread's new model");
+                    self.pi_model = Some(model);
+                } else {
+                    let error = r
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("no reason given");
+                    let message =
+                        format!("Pi could not switch to {model} ({error}); it runs on the model it had");
+                    tracing::error!(%message);
+                    self.notice(NoticeLevel::Error, codes::MODEL_UNCHANGED, &message);
+                    self.model_failed = Some(model);
                 }
             }
             Cmd::Prompt(input) => self.on_prompt_response(input, r, success),
@@ -1794,6 +2083,10 @@ impl Core {
             started_dropped: false,
         });
         self.items = Items::for_turn(id);
+        self.child_items.clear();
+        self.ended_children.clear();
+        // Its subagents start as the main Pi did, on its model.
+        self.agents.turn_started(id, self.launch());
         self.publish_turn();
         // Staged, then the inputs Pi already wrote to its session settled
         // (below), then sent. The usual input is not written yet (Pi emits
@@ -1836,11 +2129,18 @@ impl Core {
             return;
         };
         let usage = &message["usage"];
-        turn.usage.input_tokens += usage["input"].as_u64().unwrap_or(0);
-        turn.usage.output_tokens += usage["output"].as_u64().unwrap_or(0);
-        turn.usage.cache_read_tokens += usage["cacheRead"].as_u64().unwrap_or(0);
-        turn.usage.cache_write_tokens += usage["cacheWrite"].as_u64().unwrap_or(0);
-        turn.usage.model_calls += 1;
+        let used = HarnessUsage {
+            input_tokens: usage["input"].as_u64().unwrap_or(0),
+            output_tokens: usage["output"].as_u64().unwrap_or(0),
+            cache_read_tokens: usage["cacheRead"].as_u64().unwrap_or(0),
+            cache_write_tokens: usage["cacheWrite"].as_u64().unwrap_or(0),
+            model_calls: 0,
+        };
+        turn.usage.input_tokens += used.input_tokens;
+        turn.usage.output_tokens += used.output_tokens;
+        turn.usage.cache_read_tokens += used.cache_read_tokens;
+        turn.usage.cache_write_tokens += used.cache_write_tokens;
+        turn.usage.model_calls += u64::from(crate::items::is_model_call(message, &used));
         turn.last_error = (message["stopReason"].as_str() == Some("error")).then(|| {
             message["errorMessage"]
                 .as_str()
@@ -1882,12 +2182,20 @@ impl Core {
     }
 
     fn on_settled(&mut self, aborted: bool) {
+        // A wait at the end of the run that an abort ended lets Pi end the
+        // run as if it had completed: it ended because of the abort.
+        let aborted = aborted || std::mem::take(&mut self.hold_aborted);
+        self.aborting = false;
         self.cancel_approvals();
+        self.end_children("the turn ended");
         let outs = self.items.close_all(&self.redactor);
         self.emit_outs(outs);
         let by = self.run_abort.take();
         let fate = self.started_fate();
-        let turn = self.turn.take();
+        let mut turn = self.turn.take();
+        if let Some(turn) = turn.as_mut() {
+            self.add_children_usage(turn);
+        }
         self.publish_turn();
         // A recording the run did not stop is discarded with it, however the
         // run ended. After the turn is published as closed, so that no
@@ -1933,6 +2241,11 @@ impl Core {
     fn on_pi_exit(&mut self, how: &str) {
         tracing::warn!(%how, "the harness exited");
         self.pi = None;
+        self.calls.set_main_pid(None);
+        self.aborting = false;
+        self.hold_aborted = false;
+        // A wait the extension made ends with it, and gives nothing.
+        self.tasks.set_gate(false, false);
         // The browser and a recording do not outlive the harness.
         let tools = self.tools.clone();
         tokio::spawn(async move { tools.stop().await });
@@ -1943,13 +2256,17 @@ impl Core {
         self.cmd_queue.clear();
         self.direct.clear();
         self.cancel_approvals();
+        // Its subagents go with it.
+        self.agents.end_all("the main agent's harness exited");
         if self.stopping {
             return;
         }
+        self.end_children("the harness exited");
         let outs = self.items.close_all(&self.redactor);
         self.emit_outs(outs);
         let fate = self.started_fate();
-        if let Some(turn) = self.turn.take() {
+        if let Some(mut turn) = self.turn.take() {
+            self.add_children_usage(&mut turn);
             let data = EventData::TurnCompleted(TurnCompleted {
                 status: TurnStatus::Failed,
                 error: Some(ErrorInfo::new(
@@ -2261,6 +2578,16 @@ impl Core {
                 let _ = reply.send(outcome);
             }
             Purpose::Secrets => self.on_secrets(outcome),
+            Purpose::ThreadStart(reply) => {
+                let result = outcome.and_then(|v| {
+                    serde_json::from_value::<nanode_proto::daemon::ThreadStartResult>(v)
+                        .map(|r| r.thread_id)
+                        .map_err(|e| {
+                            ErrorInfo::new(codes::INTERNAL, format!("a malformed thread.start result: {e}"))
+                        })
+                });
+                let _ = reply.send(result.map(|id| json!({"thread_id": id})));
+            }
         }
     }
 
@@ -2341,6 +2668,10 @@ impl Core {
             "record_setup_step" => {
                 let _ = reply.send(self.record_setup_step(&request.params));
             }
+            "notes.take" => self.take_notes(&request.params, reply),
+            // The socket checked it names the main agent's running
+            // `start_thread` call.
+            "thread.start" => self.start_thread(&request.params, reply),
             method if crate::tools::serves(method) => {
                 // A browser step or a recording takes seconds: off the loop.
                 let tools = self.tools.clone();
@@ -2356,6 +2687,32 @@ impl Core {
                 )));
             }
         }
+    }
+
+    /// `notes.take` (`at`: `tool` or `start`, `record?`): what the agent is
+    /// to be told with a tool's result, or at the start of a run. The notes
+    /// of a recording (`record?`, for a tool that is not the daemon's) and
+    /// the background tasks' notices, in one answer: `text`, empty for
+    /// nothing.
+    fn take_notes(&mut self, params: &Value, reply: oneshot::Sender<LocalReply>) {
+        let at_start = params["at"].as_str() == Some("start");
+        let record = !at_start && params["record"].as_bool().unwrap_or(true);
+        let tools = self.tools.clone();
+        let tasks = self.tasks.clone();
+        tokio::spawn(async move {
+            let mut parts = Vec::new();
+            if record
+                && let Ok(note) = tools.call("record.note", &json!({})).await
+                && let Some(text) = note["text"].as_str().filter(|t| !t.is_empty())
+            {
+                parts.push(format!("Note: {text}"));
+            }
+            let notices = tasks.take_notes(at_start);
+            if !notices.is_empty() {
+                parts.push(notices);
+            }
+            let _ = reply.send(Ok(json!({"text": parts.join("\n\n")})));
+        });
     }
 
     /// The git token for the git proxy's host; nothing for any other.
@@ -2486,11 +2843,170 @@ impl Core {
         });
     }
 
+    /// A background task started or ended: its event, in the open turn when
+    /// there is one, else in none (it is not the turn's work alone).
+    /// `status` follows from the run loop, which sees the change.
+    fn on_task_report(&mut self, report: crate::tasks::Report) {
+        let data = match report {
+            crate::tasks::Report::Started(started) => EventData::TaskStarted(started),
+            crate::tasks::Report::Ended(ended) => EventData::TaskEnded(ended),
+        };
+        let turn = self.visible_turn();
+        self.emit(turn, data);
+        self.record_running_tasks();
+    }
+
+    /// Keeps the running background tasks in `state.json`, and so in the
+    /// capsule, as `task.started` carried them (scrubbed of secrets).
+    fn record_running_tasks(&mut self) {
+        let running: Vec<nanode_proto::capsule::RunningTask> = self
+            .tasks
+            .list()
+            .into_iter()
+            .filter(|t| t.state == nanode_proto::TaskState::Running)
+            .map(|t| nanode_proto::capsule::RunningTask {
+                title: self.redactor.text(&t.title),
+                command: self.redactor.text(&t.command),
+                task_id: t.task_id,
+                notify: t.notify,
+                started_at: t.started_at,
+            })
+            .collect();
+        if let Err(e) = self.mark.set_running_tasks(running) {
+            tracing::error!(error = %e, "cannot write state.json");
+        }
+    }
+
+    /// The tasks `state.json` lists as running that the registry does not
+    /// know (it came with a restored capsule, from another machine) are
+    /// reported lost, as a task an earlier daemon left running is.
+    fn adopt_gone_tasks(&mut self) {
+        let recorded = self.mark.running_tasks().to_vec();
+        if !recorded.is_empty() {
+            self.tasks.adopt_gone(&recorded);
+        }
+        self.record_running_tasks();
+    }
+
+    /// A subagent's report: its tool calls as items of the open turn with
+    /// `agent_id`, its end, its activity. Reports of a turn that is no
+    /// longer open are dropped (its items were closed with it).
+    fn on_agent_report(&mut self, report: crate::agents::Report) {
+        use crate::agents::Report;
+        let open = self.turn.as_ref().map(|t| t.id);
+        match report {
+            Report::Activity => self.last_activity = Utc::now(),
+            Report::Tool {
+                turn,
+                agent_id,
+                record,
+            } if Some(turn) == open && !self.ended_children.contains(&agent_id) => {
+                let items = self
+                    .child_items
+                    .entry(agent_id.clone())
+                    .or_insert_with(|| Items::for_agent(&agent_id));
+                let outs = match record.get("type").and_then(Value::as_str) {
+                    Some("tool_execution_start") => items.tool_start(&record, &self.redactor),
+                    Some("tool_execution_update") => items.tool_update(&record, &self.redactor),
+                    Some("tool_execution_end") => items.tool_end(&record, &self.redactor),
+                    _ => Vec::new(),
+                };
+                self.emit_outs(outs);
+            }
+            Report::Ended { turn, agent_id } if Some(turn) == open => self.end_child(&agent_id),
+            Report::Tool { .. } | Report::Ended { .. } => {}
+        }
+    }
+
+    /// A subagent's call ended, or the child did: its items still open are
+    /// closed, and nothing more of it is shown.
+    fn end_child(&mut self, agent_id: &str) {
+        self.ended_children.insert(agent_id.to_owned());
+        if let Some(mut items) = self.child_items.remove(agent_id) {
+            let outs = items.close_all(&self.redactor);
+            self.emit_outs(outs);
+        }
+    }
+
+    /// What the turn's subagents used, read so far, counted in its usage
+    /// as it closes (not when each child's end is reported, which can come
+    /// after an aborted turn closed).
+    fn add_children_usage(&self, turn: &mut Turn) {
+        let used = self.agents.take_usage(turn.id);
+        turn.usage.input_tokens += used.input_tokens;
+        turn.usage.output_tokens += used.output_tokens;
+        turn.usage.cache_read_tokens += used.cache_read_tokens;
+        turn.usage.cache_write_tokens += used.cache_write_tokens;
+        turn.usage.model_calls += used.model_calls;
+    }
+
+    /// The run is over (it ended, or its harness exited): no tool call of
+    /// the main agent runs, its subagents are ended, and their items still
+    /// open are closed.
+    fn end_children(&mut self, why: &str) {
+        self.calls.clear();
+        self.agents.turn_ended();
+        if !self.child_items.is_empty() {
+            tracing::info!(
+                why,
+                children = self.child_items.len(),
+                "closing subagents' open items"
+            );
+        }
+        for (_, mut items) in std::mem::take(&mut self.child_items) {
+            let outs = items.close_all(&self.redactor);
+            self.emit_outs(outs);
+        }
+    }
+
+    /// `thread.start` (`title`, `prompt`, `base_branch?`, `item_id`): asks
+    /// the control plane for a new thread (daemon-protocol.md, Starting a
+    /// thread) and answers with its id, or with the control plane's
+    /// refusal, so that the agent sees why.
+    fn start_thread(&mut self, params: &Value, reply: oneshot::Sender<LocalReply>) {
+        let invalid = |m: String| Err(ErrorInfo::new(codes::INVALID_REQUEST, m));
+        let text = |name: &str| params.get(name).and_then(Value::as_str).map(str::to_owned);
+        let title = text("title").unwrap_or_default();
+        let prompt = text("prompt").unwrap_or_default();
+        let base_branch = text("base_branch").filter(|b| !b.trim().is_empty());
+        let item_id = text("item_id").unwrap_or_default();
+        let answer = if self.turn.is_none() {
+            invalid("no turn is open".to_owned())
+        } else if prompt.trim().is_empty() {
+            invalid("prompt is empty: say what the new thread is to do".to_owned())
+        } else if prompt.len() > crate::agents::MAX_PROMPT {
+            invalid(format!(
+                "prompt is {} bytes, more than the {} KiB a thread's first message takes",
+                prompt.len(),
+                crate::agents::MAX_PROMPT / 1024
+            ))
+        } else {
+            Ok(())
+        };
+        if let Err(e) = answer {
+            let _ = reply.send(Err(e));
+            return;
+        }
+        tracing::info!(item_id = %item_id, "the agent starts a thread");
+        let key = self.new_key("thread");
+        self.add_request(
+            key,
+            DaemonCall::ThreadStart(nanode_proto::daemon::ThreadStart {
+                title: nanode_proto::text::cut_to_chars(title.trim(), 200).to_owned(),
+                prompt,
+                base_branch,
+                item_id: Some(crate::items::item_id(&item_id)),
+            }),
+            Purpose::ThreadStart(reply),
+        );
+    }
+
     fn on_internal(&mut self, internal: Internal) {
         match internal {
             Internal::SetupDone { cwd, restored } => {
                 tracing::info!(cwd = %cwd.display(), "set-up done");
                 self.terms.set_base(cwd.clone(), self.terminal_env());
+                self.tasks.set_base(cwd.clone(), self.terminal_env());
                 self.cwd = Some(cwd);
                 self.setup_done = true;
                 match restored {
@@ -2534,6 +3050,8 @@ impl Core {
                 };
                 self.emit(None, data);
             }
+            Internal::Task(report) => self.on_task_report(report),
+            Internal::Agent(report) => self.on_agent_report(report),
             Internal::Desktop(state) => {
                 tracing::info!(running = state.running, control = %state.control, reason = %state.reason, "desktop");
                 // `status` follows from the run loop, which sees the change.
@@ -2641,6 +3159,7 @@ impl Core {
             last_input_seq: self.mark.mark(),
             consumed_input_seqs: self.mark.consumed_above(),
             steps: self.mark.setup_steps().to_vec(),
+            running_tasks: self.mark.running_tasks().to_vec(),
         };
         self.write_from = self.changes;
         self.last_capsule_at = Instant::now();
@@ -2721,9 +3240,12 @@ impl Core {
                     outcome.last_input_seq,
                     &outcome.consumed_input_seqs,
                     &outcome.env.installed.steps,
+                    &outcome.running_tasks,
                 ) {
                     tracing::error!(error = %e, "cannot write state.json");
                 }
+                // What the capsule's machine ran is gone with it.
+                self.adopt_gone_tasks();
                 self.capsule_last = Some(capsule::Last {
                     n: Some(outcome.n),
                     ..capsule::Last::default()
@@ -2860,7 +3382,9 @@ impl Core {
         if self.run_abort.is_none() {
             self.run_abort = Some(AbortReason::Offline);
         }
+        self.end_hold_for_abort();
         self.cancel_approvals();
+        self.agents.turn_ended();
         // Written now, beside whatever command is in flight: its response
         // is not read until the outbox has room.
         for cmd in [Cmd::ClearQueue(CancelReason::Offline), Cmd::Abort] {
@@ -2899,13 +3423,14 @@ impl Core {
                 // control plane carried it out is not known.
                 continue;
             }
-            self.finish_request(
-                request,
-                Err(ErrorInfo::new(
-                    codes::INTERNAL,
-                    "the control plane did not answer in time",
-                )),
-            );
+            let message = if matches!(request.purpose, Purpose::ThreadStart(_)) {
+                // Sent, perhaps carried out: a new call would be a new
+                // request, and perhaps a second thread.
+                THREAD_START_UNKNOWN
+            } else {
+                "the control plane did not answer in time"
+            };
+            self.finish_request(request, Err(ErrorInfo::new(codes::INTERNAL, message)));
         }
     }
 
@@ -2920,6 +3445,11 @@ impl Core {
         self.terms.refuse(UNSAFE_TO_RUN.to_owned());
         let terms = self.terms.clone();
         tokio::spawn(async move { terms.end_all().await });
+        self.tasks.refuse(UNSAFE_TO_RUN.to_owned());
+        let tasks = self.tasks.clone();
+        tokio::spawn(async move { tasks.end_all().await });
+        self.agents.refuse(UNSAFE_TO_RUN.to_owned());
+        self.agents.end_all("the machine's firewall went away");
         // Its exit is handled as any other, and it is not restarted.
         if let Some(pi) = self.pi.take() {
             tokio::spawn(pi.stop(Duration::from_secs(1)));
@@ -2930,7 +3460,12 @@ impl Core {
 
     async fn shut_down(&mut self) {
         self.stopping = true;
+        // A run waiting for its tasks lets the harness stop; their notices
+        // stay in the registry.
+        self.tasks.set_gate(false, false);
         self.cancel_approvals();
+        // Before the harness: its `run_subagent` calls then end at once.
+        self.agents.shutdown().await;
         if let Some(pi) = self.pi.take() {
             pi.stop(Duration::from_secs(5)).await;
         }
@@ -2946,7 +3481,39 @@ impl Core {
         self.desktop.stop("shutdown").await;
         // After the harness, so no command starts one again.
         self.terms.shutdown().await;
+        // After the harness too, for the same reason; their ends are
+        // reported by the run loop's caller (`drain_task_reports`).
+        self.tasks.shutdown().await;
     }
+
+    /// The task reports made while the core shut down, as events: the
+    /// connection sends what is queued before it closes.
+    fn drain_task_reports(&mut self, internal_rx: &mut mpsc::UnboundedReceiver<Internal>) {
+        while let Ok(internal) = internal_rx.try_recv() {
+            if let Internal::Task(report) = internal {
+                self.on_task_report(report);
+            }
+        }
+    }
+}
+
+/// The subagents' limits; tests may shorten a child's time.
+fn agent_limits(settings: &Settings) -> crate::agents::Limits {
+    let mut limits = crate::agents::Limits::default();
+    if let Some(ms) = settings.test.agent_timeout_ms {
+        limits.timeout = Duration::from_millis(ms);
+    }
+    limits
+}
+
+/// The background tasks' limits; tests may shorten the wait at the end of
+/// a run.
+fn task_limits(settings: &Settings) -> crate::tasks::Limits {
+    let mut limits = crate::tasks::Limits::default();
+    if let Some(ms) = settings.test.task_hold_ms {
+        limits.hold = Duration::from_millis(ms);
+    }
+    limits
 }
 
 /// `hello.capabilities`: `terminals` always, `desktop` when the desktop
@@ -3231,8 +3798,10 @@ async fn setup(
         agent_dir: &settings.pi_agent_dir(),
         forwarder,
         model: &config.model,
+        models: &config.models,
         socket: &socket_path,
         notes: &settings.notes(),
+        agents_dir: &settings.pi_agents_dir(),
     };
     if let Err(e) = agentfs::write_as_agent(runner, &settings.exe, files.files()).await {
         report(format!("writing Pi's configuration: {e:#}"));
@@ -3260,6 +3829,7 @@ async fn setup(
             last_input_seq: manifest.last_input_seq,
             consumed_input_seqs: manifest.consumed_input_seqs.clone(),
             env: manifest.env.clone(),
+            running_tasks: manifest.running_tasks.clone(),
             result,
         };
         return (pi_cwd(), Some(outcome));
@@ -3291,9 +3861,50 @@ async fn setup(
     (cwd, None)
 }
 
+/// Whether an abort is over: no run is open or about to open (`running`:
+/// a turn, or a prompt answered `started`), no prompt is in flight, and no
+/// `abort` is left to write or to be answered.
+fn abort_over(
+    running: bool,
+    in_flight: &Option<(String, Cmd)>,
+    queue: &VecDeque<Cmd>,
+    direct: &[(String, Cmd)],
+) -> bool {
+    let busy = matches!(in_flight, Some((_, Cmd::Prompt(_) | Cmd::Abort)));
+    let abort_left =
+        queue.iter().any(|c| matches!(c, Cmd::Abort)) || direct.iter().any(|(_, c)| matches!(c, Cmd::Abort));
+    !running && !busy && !abort_left
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_abort_is_over_once_nothing_runs_and_no_abort_is_left() {
+        let none: Option<(String, Cmd)> = None;
+        let queue = VecDeque::new();
+        // A prompt handled or refused without a run, its abort answered.
+        assert!(abort_over(false, &none, &queue, &[]));
+        assert!(abort_over(
+            false,
+            &Some(("1".to_owned(), Cmd::GetState)),
+            &queue,
+            &[]
+        ));
+        // A run open or about to open.
+        assert!(!abort_over(true, &none, &queue, &[]));
+        // The abort still to write, or unanswered.
+        let queued: VecDeque<Cmd> = [Cmd::ClearQueue(CancelReason::User), Cmd::Abort].into();
+        assert!(!abort_over(false, &none, &queued, &[]));
+        assert!(!abort_over(
+            false,
+            &Some(("2".to_owned(), Cmd::Abort)),
+            &queue,
+            &[]
+        ));
+        assert!(!abort_over(false, &none, &queue, &[("3".to_owned(), Cmd::Abort)]));
+    }
 
     #[test]
     fn model_errors_map_by_status() {

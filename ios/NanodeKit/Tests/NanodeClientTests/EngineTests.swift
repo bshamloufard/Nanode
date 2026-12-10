@@ -477,6 +477,25 @@ struct Harness {
         await engine.stop()
     }
 
+    @Test func aModelChangeShowsAsTheServerAnswersIt() async throws {
+        let h = try await Harness()
+        let tid = h.server.addThread()
+        let (engine, _) = h.engine()
+        await engine.start()
+        try await h.waitLive(engine)
+        try await eventually("listed") { await engine.currentThreads().first?.id == tid }
+        try await engine.changeModel(tid, model: "fast", effort: "low")
+        let changed = try #require(await engine.currentThreads().first)
+        #expect(changed.model == "fast" && changed.effort == "low")
+        #expect(try h.store.thread(tid)?.thread?.model == "fast")
+        // A model alone is sent without an effort: it runs at its default.
+        try await engine.changeModel(tid, model: "m", effort: nil)
+        #expect(await engine.currentThreads().first?.effort == nil)
+        let body = try #require(h.server.httpTransport.requests.last { $0.httpMethod == "PATCH" }?.httpBody)
+        #expect(try JSONValue(data: body) == ["model": "m"])
+        await engine.stop()
+    }
+
     @Test func aThreadCreatedHereShowsAtOnceThenBecomesTheServers() async throws {
         let h = try await Harness()
         let (engine, _) = h.engine()

@@ -29,6 +29,11 @@ enum SampleData {
         ]
     }()
 
+    /// What a sample thread's next turn runs on.
+    static func model(_ id: String? = nil, effort: String? = nil) -> ThreadModelState {
+        ThreadModelState(models: models, current: models.first { $0.id == id } ?? models[0], effort: effort)
+    }
+
     static func ago(_ seconds: TimeInterval) -> Date { Date.now.addingTimeInterval(-seconds) }
     static func ahead(_ seconds: TimeInterval) -> Date { Date.now.addingTimeInterval(seconds) }
 

@@ -45,7 +45,8 @@ pub struct ThreadGrant {
     pub thread_id: Uuid,
     /// Its owner.
     pub user_id: Uuid,
-    /// The model the thread may call.
+    /// The model the thread may call: the one it runs on now, never a
+    /// change still waiting for the thread to be idle.
     pub model: String,
     /// The effort its calls run at; `None` leaves each call's own.
     pub effort: Option<String>,

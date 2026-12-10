@@ -702,6 +702,17 @@ fn pause_due(rule: &PauseRule) -> String {
     )
 }
 
+/// What [`Store::delete_thread_row`] deleted.
+#[derive(Debug)]
+pub struct DeletedThread {
+    /// The thread's last `rev`.
+    pub rev: i64,
+    /// Its owner.
+    pub user_id: Uuid,
+    /// The threads that were started from it, now with no parent.
+    pub children: Vec<ThreadRow>,
+}
+
 impl Store {
     /// The slot gate. Move a sleeping thread into `waking` under the user's
     /// lock (and the lock of all slots when `max_sandboxes`, the global cap,
@@ -1197,15 +1208,42 @@ impl Store {
 
     /// Delete a `deleting` thread's row. Every row that refers to it goes
     /// with it (the foreign keys cascade), except its `usage_ledger` rows,
-    /// whose `thread_id` becomes null. Returns the last `rev` and the owner,
-    /// or `None` when there was no such `deleting` thread.
-    pub async fn delete_thread_row(&self, thread_id: Uuid) -> StoreResult<Option<(i64, Uuid)>> {
-        Ok(
-            sqlx::query_as("DELETE FROM threads WHERE id = $1 AND state = 'deleting' RETURNING rev, user_id")
+    /// whose `thread_id` becomes null, and the threads started from it,
+    /// which lose their `parent_thread_id` (and nothing else) in the same
+    /// transaction. Returns the last `rev`, the owner and those threads as
+    /// they are now, or `None` when there was no such `deleting` thread.
+    pub async fn delete_thread_row(&self, thread_id: Uuid) -> StoreResult<Option<DeletedThread>> {
+        let mut tx = self.pool.begin().await?;
+        // The row first: from here no thread can be linked to it (linking
+        // takes a key-share lock on it), so every child is found below.
+        let found: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM threads WHERE id = $1 AND state = 'deleting' FOR UPDATE")
                 .bind(thread_id)
-                .fetch_optional(&self.pool)
-                .await?,
-        )
+                .fetch_optional(&mut *tx)
+                .await?;
+        if found.is_none() {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let sql = format!(
+            "UPDATE threads SET parent_thread_id = NULL, rev = rev + 1
+             WHERE parent_thread_id = $1 RETURNING {THREAD_COLS}"
+        );
+        let children: Vec<ThreadRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(thread_id)
+            .fetch_all(&mut *tx)
+            .await?;
+        let (rev, user_id): (i64, Uuid) =
+            sqlx::query_as("DELETE FROM threads WHERE id = $1 RETURNING rev, user_id")
+                .bind(thread_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        Ok(Some(DeletedThread {
+            rev,
+            user_id,
+            children,
+        }))
     }
 
     /// A capsule attempt failed: a pause went ahead without a fresh

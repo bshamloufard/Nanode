@@ -1,0 +1,48 @@
+{
+  "t": "res",
+  "id": 40,
+  "ok": true,
+  "result": {
+    "tasks": [
+      {
+        "task_id": "task_2",
+        "title": "Dev server",
+        "command": "npm run dev",
+        "state": "running",
+        "notify": false,
+        "started_at": "2026-12-09T10:00:02.000Z",
+        "output_bytes": 18322
+      },
+      {
+        "task_id": "task_3",
+        "title": "Watch types",
+        "command": "npx tsc --watch --noEmit",
+        "state": "stopped",
+        "notify": false,
+        "started_at": "2026-12-09T10:20:00.000Z",
+        "ended_at": "2026-12-09T10:21:00.000Z",
+        "output_bytes": 2048
+      },
+      {
+        "task_id": "task_4",
+        "title": "E2E suite",
+        "command": "npx playwright test",
+        "state": "timed_out",
+        "notify": true,
+        "started_at": "2026-12-09T10:00:02.000Z",
+        "ended_at": "2026-12-09T11:00:02.000Z",
+        "output_bytes": 16777216
+      },
+      {
+        "task_id": "task_5",
+        "title": "Build",
+        "command": "cargo build --release",
+        "state": "lost",
+        "notify": true,
+        "started_at": "2026-12-09T09:58:00.000Z",
+        "ended_at": "2026-12-09T14:00:00.000Z",
+        "output_bytes": 0
+      }
+    ]
+  }
+}

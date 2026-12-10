@@ -54,9 +54,9 @@ pub(super) struct Rules<'a> {
     pub allowed_models: &'a [String],
     /// Apply decision 0010's thinking step.
     pub rewrite_thinking: bool,
-    /// The thread's effort, set as `output_config.effort` on every call. The
-    /// same on every call of a thread, so it never breaks the prompt cache.
-    /// `None` leaves the body's own.
+    /// The thread's effort, set as `output_config.effort` on every call. It
+    /// changes only between turns, so it never breaks the prompt cache
+    /// inside one. `None` leaves the body's own.
     pub effort: Option<&'a str>,
 }
 

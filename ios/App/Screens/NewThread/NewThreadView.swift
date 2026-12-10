@@ -227,31 +227,17 @@ struct NewThreadView: View {
                 .inBar()
                 .accessibilityLabel("Base branch: \(effectiveBranch ?? "default")")
             }
-            if !state.models.isEmpty {
-                Button {
+            if let model {
+                ModelChip(model: model, effort: effort) {
                     writing = false
                     pickingModel = true
-                } label: {
-                    ChipLabel(text: modelSummary, chevron: .down)
                 }
-                .buttonStyle(.press())
-                .inBar()
-                .accessibilityLabel("Model: \(modelSummary)")
             }
         }
     }
 
-    /// "Opus 5.5 · High": the model, and its effort when it takes one.
-    private var modelSummary: String {
-        guard let model else { return "Model" }
-        guard let level = model.effort(effort) else { return model.name }
-        return "\(model.name) · \(EffortLabel.name(level))"
-    }
-
     private func send(_ text: String) {
-        // Only an effort the model takes, and none for its default.
-        let chosen = effort.flatMap { e in model?.efforts.contains(e) == true ? e : nil }
-        create(repo, repo == nil ? nil : effectiveBranch, model?.id, chosen, text)
+        create(repo, repo == nil ? nil : effectiveBranch, model?.id, model?.requestEffort(effort), text)
         writing = false
     }
 }

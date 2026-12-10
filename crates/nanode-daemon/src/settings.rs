@@ -40,9 +40,12 @@ pub struct Settings {
 }
 
 /// `NANODE_TEST_OUTBOX_MAX_EVENTS`, `NANODE_TEST_OFFLINE_ABORT_MS`,
-/// `NANODE_TEST_STATUS_MS` and `NANODE_TEST_TERM_BUSY_MS`: for tests only,
-/// so that a full outbox, the offline abort, the next `status` and a busy
-/// `agent` terminal can be reached in seconds. Unset in every real sandbox.
+/// `NANODE_TEST_STATUS_MS`, `NANODE_TEST_TERM_BUSY_MS`,
+/// `NANODE_TEST_TASK_HOLD_MS` and `NANODE_TEST_AGENT_TIMEOUT_MS`: for tests
+/// only, so that a full outbox, the offline abort, the next `status`, a
+/// busy `agent` terminal, the end of a run's wait for its tasks and a
+/// subagent's time limit can be reached in seconds. Unset in every real
+/// sandbox.
 #[derive(Clone, Debug, Default)]
 pub struct TestLimits {
     /// The most events the outbox holds (10,000 otherwise).
@@ -55,6 +58,14 @@ pub struct TestLimits {
     /// How long the agent's command waits for a program the user runs in
     /// the `agent` terminal (10 seconds otherwise).
     pub term_busy_ms: Option<u64>,
+    /// How long a run waits at its end for its background tasks (30
+    /// minutes otherwise).
+    pub task_hold_ms: Option<u64>,
+    /// How long a subagent may run (30 minutes otherwise).
+    pub agent_timeout_ms: Option<u64>,
+    /// How long a request to the control plane waits for its answer (60
+    /// seconds otherwise).
+    pub request_timeout_ms: Option<u64>,
 }
 
 impl Settings {
@@ -66,6 +77,12 @@ impl Settings {
     /// Pi's session directory (`--session-dir`).
     pub fn pi_sessions_dir(&self) -> PathBuf {
         self.home.join("pi-sessions")
+    }
+
+    /// The subagents' sessions (`agents.rs`), never in `pi-sessions/`: the
+    /// capsule saves the thread's one session from there.
+    pub fn pi_agents_dir(&self) -> PathBuf {
+        self.home.join("pi-agents")
     }
 
     /// The agent's private global git configuration (`GIT_CONFIG_GLOBAL`).

@@ -134,6 +134,48 @@ impl Redactor {
         cut
     }
 
+    /// The length in bytes of the longest known value (0 for none): a piece
+    /// of a longer text read with this many bytes more on each side holds
+    /// every value that touches it whole.
+    pub fn longest(&self) -> usize {
+        self.current()
+            .entries
+            .iter()
+            .map(|e| e.value.len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Bytes `range` of `window`, a piece of a longer text, as lossy UTF-8
+    /// with every known value that touches the range replaced whole (a
+    /// value only partly in the range is replaced too, never shown in
+    /// part). `window` should reach [`Redactor::longest`] bytes past the
+    /// range on each side where the text has them.
+    pub fn bytes_in(&self, window: &[u8], range: std::ops::Range<usize>) -> String {
+        let table = self.current();
+        let end = range.end.min(window.len());
+        let start = range.start.min(end);
+        let mut out = String::new();
+        let mut at = start;
+        for (m, entry) in table.matches_bytes(window) {
+            let m_end = m + table.entries[entry].value.len();
+            if m_end <= start || m >= end {
+                continue;
+            }
+            if m > at {
+                out.push_str(&String::from_utf8_lossy(&window[at..m]));
+            }
+            out.push_str("[redacted:");
+            out.push_str(&table.entries[entry].name);
+            out.push(']');
+            at = at.max(m_end.min(end));
+        }
+        if at < end {
+            out.push_str(&String::from_utf8_lossy(&window[at..end]));
+        }
+        out
+    }
+
     /// The name of a known value `text` holds, if any.
     pub fn find(&self, text: &str) -> Option<String> {
         let table = self.current();
@@ -238,14 +280,19 @@ impl Table {
     /// Every match, left to right, longest first at each place, not
     /// overlapping: `(start, entry)`.
     fn matches(&self, text: &str) -> Vec<(usize, usize)> {
+        self.matches_bytes(text.as_bytes())
+    }
+
+    /// [`Table::matches`] in bytes that need not be UTF-8 (a value is, so a
+    /// match is too).
+    fn matches_bytes(&self, bytes: &[u8]) -> Vec<(usize, usize)> {
         let mut found = Vec::new();
         let Some(m) = &self.matcher else {
             return found;
         };
-        let bytes = text.as_bytes();
         // Keys all have one length, so hits come in the order they start.
         let mut from = 0;
-        for hit in m.keys.find_overlapping_iter(text) {
+        for hit in m.keys.find_overlapping_iter(bytes) {
             let start = hit.start();
             if start < from {
                 continue;
@@ -331,6 +378,24 @@ impl Drop for LogRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_range_of_bytes_is_scrubbed_of_values_it_only_partly_holds() {
+        let r = Redactor::default();
+        assert_eq!(r.longest(), 0);
+        assert_eq!(r.bytes_in(b"plain \xff", 0..7), "plain \u{FFFD}");
+        r.add_secrets([("A", "dummy-secret"), ("B", "dummy")]);
+        assert_eq!(r.longest(), "dummy-secret".len());
+        let window = b"ab dummy-secret cd";
+        // Whole, cut at its start, cut at its end, a byte of it.
+        assert_eq!(r.bytes_in(window, 0..window.len()), "ab [redacted:A] cd");
+        assert_eq!(r.bytes_in(window, 0..5), "ab [redacted:A]");
+        assert_eq!(r.bytes_in(window, 10..18), "[redacted:A] cd");
+        assert_eq!(r.bytes_in(window, 9..10), "[redacted:A]");
+        assert_eq!(r.bytes_in(window, 0..3), "ab ");
+        assert_eq!(r.bytes_in(window, 15..40), " cd");
+        assert_eq!(r.bytes_in(window, 40..50), "");
+    }
 
     #[test]
     fn a_stream_is_held_from_an_end_that_could_start_a_value() {

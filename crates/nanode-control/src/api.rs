@@ -183,6 +183,59 @@ fn title_for(create: &CreateThread) -> String {
     "New thread".to_owned()
 }
 
+/// The longest branch name taken, in bytes.
+const MAX_BRANCH_BYTES: usize = 255;
+
+/// Whether `name` can be a branch to start from: git's rules for a ref
+/// name (`git check-ref-format`), and never one git could read as an
+/// option. A client's `repo.base_branch` and the agent's
+/// `thread.start.base_branch` are both checked with it.
+pub(crate) fn branch_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_BRANCH_BYTES
+        && !name.starts_with(['-', '/', '.'])
+        && !name.ends_with(['/', '.'])
+        && !name.ends_with(".lock")
+        && name != "@"
+        && !name.contains("..")
+        && !name.contains("//")
+        && !name.contains("@{")
+        && !name.contains("/.")
+        && !name
+            .chars()
+            .any(|c| c.is_ascii_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
+}
+
+/// 400 `invalid_request` unless [`branch_name_ok`].
+fn check_branch(name: &str) -> ApiResult<()> {
+    if branch_name_ok(name) {
+        Ok(())
+    } else {
+        Err(ApiError::invalid("repo.base_branch is not a branch name."))
+    }
+}
+
+/// `model` when `GET /v1/models` lists it: a thread may run on no other.
+fn listed_model(core: &Core, model: &str) -> ApiResult<String> {
+    if core.config.anthropic.allowed_models.iter().any(|m| m == model) {
+        Ok(model.to_owned())
+    } else {
+        Err(ApiError::new(ErrorCode::UnknownModel, "No such model."))
+    }
+}
+
+/// `effort` when `model` takes it; none leaves the model's default.
+fn model_effort(model: &str, effort: Option<&str>) -> ApiResult<Option<String>> {
+    match effort {
+        None => Ok(None),
+        Some(e) if crate::models::accepts_effort(model, e) => Ok(Some(e.to_owned())),
+        Some(_) => Err(ApiError::new(
+            ErrorCode::InvalidRequest,
+            format!("{model} does not take that effort."),
+        )),
+    }
+}
+
 async fn user_default_model(core: &Core, user: Uuid) -> ApiResult<String> {
     let settings = core.store.settings(user).await?;
     Ok(settings
@@ -228,23 +281,27 @@ async fn create_thread(
         ops::check_message(&m.client_msg_id, &m.text)?;
     }
     let model = match &create.model {
-        Some(m) if core.config.anthropic.allowed_models.contains(m) => m.clone(),
-        Some(_) => return Err(ApiError::new(ErrorCode::UnknownModel, "No such model.")),
+        Some(m) => listed_model(&core, m)?,
         None => user_default_model(&core, user).await?,
     };
-    let effort = match &create.effort {
-        None => None,
-        Some(e) if crate::models::accepts_effort(&model, e) => Some(e.clone()),
-        Some(_) => {
-            return Err(ApiError::new(
-                ErrorCode::InvalidRequest,
-                format!("{model} does not take that effort."),
-            ));
-        }
-    };
+    let effort = model_effort(&model, create.effort.as_deref())?;
+    // A parent is one of the user's threads that has none itself and was
+    // not started by an agent (daemon-protocol.md, Starting a thread:
+    // depth 1).
+    if let Some(parent) = create.parent_thread_id
+        && let parent = visible_thread(&core, user, parent).await?
+        && (parent.spawned || parent.parent_thread_id.is_some())
+    {
+        return Err(ApiError::invalid(
+            "parent_thread_id names a thread that was itself started from another.",
+        ));
+    }
     let repo = match create.repo.clone() {
         None => None,
         Some(mut repo) => {
+            if let Some(branch) = &repo.base_branch {
+                check_branch(branch)?;
+            }
             let name = RepoName {
                 owner: repo.owner.clone(),
                 name: repo.name.clone(),
@@ -280,6 +337,8 @@ async fn create_thread(
             .message
             .as_ref()
             .map(|m: &NewMessage| (m.client_msg_id.clone(), m.text.clone(), m.mode_or_default())),
+        parent_thread_id: create.parent_thread_id,
+        spawned: false,
     };
     let has_message = new.message.is_some();
     let thread_id = new.id;
@@ -307,6 +366,8 @@ async fn create_thread(
             "message.client_msg_id is already used by a message of another thread.",
         )),
         CreateOutcome::AccountDeleting => Err(crate::account::account_deleting()),
+        // The parent went between the check above and the insert.
+        CreateOutcome::ParentNotFound => Err(ApiError::thread_not_found()),
     }
 }
 
@@ -416,15 +477,35 @@ async fn patch_thread(
     P(id): P<Uuid>,
     Body(patch): Body<PatchThread>,
 ) -> ApiResult<Json<Thread>> {
-    ops::writable_thread(&core, user, id).await?;
+    let current = ops::writable_thread(&core, user, id).await?;
     let title = patch.title.as_deref().map(str::trim);
     if title.is_some_and(str::is_empty) {
         return Err(ApiError::invalid("title must not be empty."));
     }
+    // Model and effort are set together, from the thread's next turn: a
+    // model alone runs at its default effort, an effort alone keeps the
+    // model (client-protocol.md, Changing the model).
+    let settings = match (&patch.model, &patch.effort) {
+        (None, None) => None,
+        (model, effort) => {
+            let model = match model {
+                Some(m) => listed_model(&core, m)?,
+                None => current.chosen_model().to_owned(),
+            };
+            let effort = model_effort(&model, effort.as_deref())?;
+            Some((model, effort))
+        }
+    };
     // Seat (phase 3): archiving also lets the reaper archive the sandbox.
     let thread = core
         .store
-        .patch_thread(user, id, title, patch.archived)
+        .patch_thread(
+            user,
+            id,
+            title,
+            patch.archived,
+            settings.as_ref().map(|(m, e)| (m.as_str(), e.as_deref())),
+        )
         .await?
         .ok_or_else(ApiError::thread_not_found)?;
     core.hub.thread_patch(&thread.to_api(), user);

@@ -49,6 +49,7 @@ public struct ErrorCode: OpenEnum, Error {
     public static let inputHandled: Self = "input_handled"
     public static let inputRefused: Self = "input_refused"
     public static let harnessRestarted: Self = "harness_restarted"
+    public static let modelUnchanged: Self = "model_unchanged"
     public static let harnessUnavailable: Self = "harness_unavailable"
     public static let setupStepFailed: Self = "setup_step_failed"
     public static let filesNotRestored: Self = "files_not_restored"
@@ -109,6 +110,7 @@ public struct ErrorCode: OpenEnum, Error {
         .inputHandled,
         .inputRefused,
         .harnessRestarted,
+        .modelUnchanged,
         .harnessUnavailable,
         .setupStepFailed,
         .filesNotRestored,

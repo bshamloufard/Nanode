@@ -1,0 +1,9 @@
+{
+  "task_id": "task_1",
+  "text": "> web@1.0.0 test\n> vitest --run\n\n",
+  "offset": 0,
+  "next_offset": 33,
+  "total_bytes": 402114,
+  "state": "exited",
+  "exit_code": 1
+}

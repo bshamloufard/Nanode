@@ -47,14 +47,16 @@ pub use installations::{
     FoundInstallation, FoundLink, FoundRepo, GitHubLink, LinkedInstallation, LinkedRepo,
 };
 pub use lifecycle::{
-    ANY_STATE, CapacityTimes, CapacityWait, DueThreads, Move, PauseAsk, PauseRule, RestoreFailed,
-    ResumeRetry, WaitWhy, Waiter, WakeBegin, WakeStep, WakeWay,
+    ANY_STATE, CapacityTimes, CapacityWait, DeletedThread, DueThreads, Move, PauseAsk, PauseRule,
+    RestoreFailed, ResumeRetry, WaitWhy, Waiter, WakeBegin, WakeStep, WakeWay,
 };
 pub use requests::{LinkedArtifact, StoredResponse};
 pub use sandboxes::{SandboxRow, SessionCheck};
 pub use secrets::{PutSecretOutcome, SealedSecret, SecretRow};
 pub use settings::SettingsRow;
-pub use threads::{CreateOutcome, MessageOutcome, NewThread};
+pub use threads::{
+    CreateOutcome, MessageOutcome, NewThread, SpawnOutcome, SpawnedThread, spawn_limit_message,
+};
 pub use usage::{BudgetState, LedgerTotals};
 pub use watches::{CiStep, MAX_WATCHES, WatchKey};
 pub use webhooks::{CiRun, CiWork, DeliveryAction, Recorded};
@@ -171,13 +173,13 @@ impl Store {
 }
 
 /// The columns of `threads` that [`ThreadRow`] reads.
-pub(crate) const THREAD_COLS: &str = "id, user_id, title, repo, model, effort, state, state_since, state_deadline, rev, \
+pub(crate) const THREAD_COLS: &str = "id, user_id, title, repo, model, effort, next_model, next_effort, state, state_since, state_deadline, rev, \
      generation, waiting_for_slot_at, last_seq, last_read_seq, last_input_seq, delivered_input_seq, \
      last_activity_at, last_used_at, open_turn_id, turn_started_at, last_daemon_output_at, pending_abort, \
      abort_requested_at, recovery_turn_id, daemon_boot_id, acked_event_n, wake_attempts, archived_at, \
      created_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, model_calls, \
      model_cost_usd_micros, sandbox_secs, sandbox_cost_usd_micros, stored_bytes, capsule_stale, capsule_n, \
-     woken_for, restore_n, restore_fallback_n, capsule_incomplete_n, \
+     woken_for, restore_n, restore_fallback_n, capsule_incomplete_n, parent_thread_id, spawned, spawn_count, \
      public.user_idle_to_warm_secs(user_id) AS idle_to_warm_secs, \
      public.user_warm_to_cold_secs(user_id) AS warm_to_cold_secs";
 
@@ -192,10 +194,15 @@ pub struct ThreadRow {
     pub title: String,
     /// Repository, as the client protocol's `repo` object.
     pub repo: Option<Value>,
-    /// Model.
+    /// The model it runs on now: the only one the model proxy allows.
     pub model: String,
-    /// Effort; `None` for the model's default.
+    /// Its effort; `None` for the model's default.
     pub effort: Option<String>,
+    /// A model the user chose that waits for the thread to be idle
+    /// (data-model.md, Model changes).
+    pub next_model: Option<String>,
+    /// That choice's effort; `None` for the model's default.
+    pub next_effort: Option<String>,
     /// Lifecycle state.
     pub state: String,
     /// When it entered the state.
@@ -274,6 +281,15 @@ pub struct ThreadRow {
     pub restore_fallback_n: Option<i64>,
     /// The latest capsule, when verification found it incomplete.
     pub capsule_incomplete_n: Option<i64>,
+    /// The thread whose agent started this one (`thread.start`), or the
+    /// one named at `POST /v1/threads`.
+    pub parent_thread_id: Option<Uuid>,
+    /// Made by `thread.start`; never cleared, also when the parent goes
+    /// (a thread an agent started cannot start threads).
+    pub spawned: bool,
+    /// Threads this one started with `thread.start` since its user's last
+    /// message.
+    pub spawn_count: i32,
     /// Its user's `idle_to_warm_secs`, as the reaper reads it.
     pub idle_to_warm_secs: i32,
     /// Its user's `warm_to_cold_secs`, as the reaper reads it.
@@ -293,6 +309,20 @@ impl ThreadRow {
     /// The repository.
     pub fn repo(&self) -> Option<RepoRef> {
         self.repo.clone().and_then(|v| serde_json::from_value(v).ok())
+    }
+
+    /// The model the thread's next turn runs on: a change waiting for the
+    /// thread to be idle, else the one it runs on now.
+    pub fn chosen_model(&self) -> &str {
+        self.next_model.as_deref().unwrap_or(&self.model)
+    }
+
+    /// The effort that goes with [`Self::chosen_model`].
+    pub fn chosen_effort(&self) -> Option<&str> {
+        match &self.next_model {
+            Some(_) => self.next_effort.as_deref(),
+            None => self.effort.as_deref(),
+        }
     }
 
     /// Whether inputs wait above the daemon's mark.
@@ -346,8 +376,8 @@ impl ThreadRow {
             id: self.id,
             title: self.title.clone(),
             repo: self.repo(),
-            model: self.model.clone(),
-            effort: self.effort.clone(),
+            model: self.chosen_model().to_owned(),
+            effort: self.chosen_effort().map(str::to_owned),
             state: self.state(),
             rev: self.rev,
             last_seq: self.last_seq,
@@ -359,6 +389,7 @@ impl ThreadRow {
             pauses_at: self.pauses_at(),
             shuts_down_at: self.shuts_down_at(),
             usage: self.usage(),
+            parent_thread_id: self.parent_thread_id,
         }
     }
 }

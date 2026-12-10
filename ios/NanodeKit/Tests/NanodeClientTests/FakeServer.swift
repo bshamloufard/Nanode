@@ -466,6 +466,27 @@ final class FakeServer: Sendable {
             append(create.id, "thread.created", ["title": .string(create.title ?? "New thread"), "model": "m"])
             if let message = create.message { _ = accept(create.id, message) }
             return (201, [:], encoded(thread(create.id)!))
+        case "PATCH v1/threads/{id}":
+            guard let tid = pathID, thread(tid) != nil else { return (404, [:], errorBody("thread_not_found")) }
+            guard let patch = try? NanodeJSON.decode(PatchThreadRequest.self, from: request.httpBody ?? Data()) else {
+                return (400, [:], errorBody("invalid_request"))
+            }
+            let patched = state.withLock { s -> NanodeThread in
+                var t = s.threads[tid]!
+                if let title = patch.title { t.title = title }
+                if let archived = patch.archived { t.archived = archived }
+                // Set together: a model alone runs at its default.
+                if let model = patch.model {
+                    t.model = model
+                    t.effort = patch.effort
+                } else if let effort = patch.effort {
+                    t.effort = effort
+                }
+                t.rev += 1
+                s.threads[tid] = t
+                return t
+            }
+            return (200, [:], encoded(patched))
         case "GET v1/threads/{id}/events":
             guard let tid = pathID, let all = state.withLock({ $0.events[tid] }) else {
                 return (404, [:], errorBody("thread_not_found"))

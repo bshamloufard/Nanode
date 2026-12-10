@@ -110,6 +110,11 @@ struct EncodeTests {
         try expectEncodes(
             PatchThreadRequest(title: "Fix flaky login test (Safari too)", archived: false), as: "\(dir)/threads.patch.request.json")
         try expectEncodes(PatchThreadRequest(archived: true), as: "\(dir)/threads.patch.request__archive.json")
+        // A model change names both; a model alone runs at its default.
+        #expect(
+            try JSONValue(encoding: PatchThreadRequest(model: "claude-opus-5-5", effort: "high"))
+                == ["model": "claude-opus-5-5", "effort": "high"])
+        #expect(try JSONValue(encoding: PatchThreadRequest(model: "claude-opus-5-5")) == ["model": "claude-opus-5-5"])
         try expectEncodes(MarkReadRequest(seq: 118), as: "\(dir)/threads.read.request.json")
         try expectEncodes(
             UsageQuery(from: Timestamp(rfc3339: "2026-12-01T00:00:00Z"), to: Timestamp(rfc3339: "2027-01-01T00:00:00.000Z")),

@@ -1542,6 +1542,7 @@ user can send a message to carry on.
 | `input_handled` | The agent handled an input without a turn |
 | `input_refused` | The agent refused an input |
 | `harness_restarted` | The agent was restarted after it died |
+| `model_unchanged` | The agent could not switch to the new model and kept the one it had |
 | `harness_unavailable` | The agent is not running in this machine; `message` says why |
 | `setup_step_failed` | A setup step failed after a restore |
 | `files_not_restored` | Files deliberately not restored (such as `.env`), named in `message` |

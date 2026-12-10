@@ -7,8 +7,8 @@ use std::time::Duration;
 use nanode_proto::Secret;
 use nanode_proto::client::{
     CreateThread, DecideApproval, DesktopControl, DiffResult, EventsPage, EventsQuery, FilesResult,
-    GithubLink, GithubRepos, InstallUrl, LiveView, MessageAccepted, NewMessage, PutSecret, SecretList,
-    SignedUrl, Thread, ThreadList,
+    GithubLink, GithubRepos, InstallUrl, LiveView, MessageAccepted, NewMessage, PatchThread, PutSecret,
+    SecretList, SignedUrl, TaskList, TaskOutput, TaskStopped, Thread, ThreadList,
 };
 use nanode_proto::common::{ApprovalDecision, ControlHolder, MessageMode};
 use reqwest::{Method, StatusCode};
@@ -20,6 +20,20 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::session::Sessions;
+
+/// One path segment, percent-encoded: an opaque id (a task's) may hold
+/// any printable ASCII, `/` and `?` included.
+fn path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
 
 /// An error answered by the control plane, or a failure to reach it.
 #[derive(Debug, thiserror::Error)]
@@ -196,6 +210,12 @@ impl Api {
             .await
     }
 
+    /// `PATCH /v1/threads/{id}`.
+    pub async fn patch_thread(&self, id: Uuid, patch: &PatchThread) -> Result<Thread, ApiError> {
+        self.typed(Method::PATCH, &format!("/v1/threads/{id}"), &[], Some(patch))
+            .await
+    }
+
     /// `POST /v1/threads/{id}/messages`. Repeating it with the same
     /// `client_msg_id` is safe.
     pub async fn send(
@@ -324,6 +344,47 @@ impl Api {
             .await
     }
 
+    /// `GET /v1/threads/{id}/tasks`: the background tasks of the thread's
+    /// machine.
+    pub async fn tasks(&self, thread: Uuid) -> Result<TaskList, ApiError> {
+        self.typed::<_, Value>(Method::GET, &format!("/v1/threads/{thread}/tasks"), &[], None)
+            .await
+    }
+
+    /// `GET /v1/threads/{id}/tasks/{task_id}/output`: a slice of a task's
+    /// log; the last `limit` bytes without `offset`.
+    pub async fn task_output(
+        &self,
+        thread: Uuid,
+        task: &str,
+        offset: Option<u64>,
+        limit: Option<u64>,
+    ) -> Result<TaskOutput, ApiError> {
+        let query: Vec<(&str, String)> = [("offset", offset), ("limit", limit)]
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|v| (k, v.to_string())))
+            .collect();
+        self.typed::<_, Value>(
+            Method::GET,
+            &format!("/v1/threads/{thread}/tasks/{}/output", path_segment(task)),
+            &query,
+            None,
+        )
+        .await
+    }
+
+    /// `POST /v1/threads/{id}/tasks/{task_id}/stop`. Stopping an ended task
+    /// answers it as it is.
+    pub async fn task_stop(&self, thread: Uuid, task: &str) -> Result<TaskStopped, ApiError> {
+        self.typed::<_, Value>(
+            Method::POST,
+            &format!("/v1/threads/{thread}/tasks/{}/stop", path_segment(task)),
+            &[],
+            None,
+        )
+        .await
+    }
+
     /// `GET /v1/secrets`: names and times; values are never returned.
     pub async fn secrets(&self) -> Result<SecretList, ApiError> {
         self.typed::<_, Value>(Method::GET, "/v1/secrets", &[], None)
@@ -440,5 +501,15 @@ mod tests {
         let error = anyhow::anyhow!("the cause").context("what was being done");
         let printed = format!("{:#}", anyhow::Error::from(ApiError::from(error)));
         assert_eq!(printed, "what was being done: the cause");
+    }
+
+    /// A task id is one segment of the path, whatever it holds.
+    #[test]
+    fn a_task_id_is_one_path_segment() {
+        assert_eq!(path_segment("t-abc_1.2~"), "t-abc_1.2~");
+        assert_eq!(path_segment("a/b?c#d e%"), "a%2Fb%3Fc%23d%20e%25");
+        let mut url = url::Url::parse("http://127.0.0.1:1").expect("url");
+        url.set_path(&format!("/v1/threads/x/tasks/{}/output", path_segment("a/b%2F")));
+        assert_eq!(url.path(), "/v1/threads/x/tasks/a%2Fb%252F/output");
     }
 }

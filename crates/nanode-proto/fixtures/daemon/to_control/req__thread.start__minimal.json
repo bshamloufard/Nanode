@@ -1,0 +1,10 @@
+{
+  "t": "req",
+  "id": 32,
+  "key": "thread-k2",
+  "method": "thread.start",
+  "params": {
+    "title": "Write the migration guide",
+    "prompt": "Write docs/migrating-to-v4.md for users of the public API."
+  }
+}

@@ -1,17 +1,25 @@
 import SwiftUI
 
-/// The thread's composer. While a turn is open it says "Steer the agent" and,
-/// while the user writes, offers two send modes: Queue (the default;
+/// The thread's composer. While the user writes it shows the model the
+/// thread's next turn runs on, to change it. While a turn is open it says
+/// "Steer the agent" and offers two send modes: Queue (the default;
 /// delivered when the agent would otherwise stop) and Steer (delivered at
 /// the next point it can take it).
 struct Composer: View {
     let turnOpen: Bool
+    /// Nil hides the model chip.
+    let model: ThreadModelState?
     /// The thread's: it places the composer on the keyboard while the
     /// user writes, and a decision's "Reply instead" opens it.
     @Binding var writing: Bool
     let send: (String, SendMode) -> Void
+    let changeModel: (String, String?) -> Void
 
     @State private var mode: SendMode = .queue
+    @State private var pickingModel = false
+    /// What the model sheet edits; sent when it closes.
+    @State private var pickedModelID: String?
+    @State private var pickedEffort: String?
     @Environment(\.mainPanelDisplaced) private var displaced
 
     var body: some View {
@@ -20,6 +28,14 @@ struct Composer: View {
             writing: $writing,
             send: submit
         ) {
+            if let model {
+                ModelChip(model: model.current, effort: model.effort) {
+                    pickedModelID = model.current.id
+                    pickedEffort = model.effort
+                    writing = false
+                    pickingModel = true
+                }
+            }
             if turnOpen {
                 modeMenu.inBar()
             }
@@ -30,6 +46,25 @@ struct Composer: View {
         .onChange(of: turnOpen) { _, open in
             if !open { mode = .queue }
         }
+        // The model is picked while writing: once its sheet closes, the
+        // pick goes to the server and the user is writing again.
+        .onChange(of: pickingModel) { _, picking in
+            guard !picking else { return }
+            commitModel()
+            writing = true
+        }
+        .sheet(isPresented: $pickingModel) {
+            ModelSheet(models: model?.models ?? [], modelID: $pickedModelID, effort: $pickedEffort)
+        }
+    }
+
+    /// Only a change is sent, with an effort the model takes.
+    private func commitModel() {
+        guard let model, let id = pickedModelID else { return }
+        let chosen = model.models.first { $0.id == id } ?? model.current
+        let effort = chosen.requestEffort(pickedEffort)
+        guard chosen.id != model.current.id || effort != model.effort else { return }
+        changeModel(chosen.id, effort)
     }
 
     private var modeMenu: some View {
