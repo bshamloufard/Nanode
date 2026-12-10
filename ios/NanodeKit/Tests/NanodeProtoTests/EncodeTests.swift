@@ -105,6 +105,14 @@ struct EncodeTests {
                 message: NewMessage(clientMsgID: "cli-0001", text: "Upgrade axum to 0.8 and make the tests pass.")),
             as: "\(dir)/threads.create.request__default_branch_and_mode.json")
         try expectEncodes(CreateThreadRequest(id: thread2), as: "\(dir)/threads.create.request__minimal.json")
+        try expectEncodes(
+            CreateThreadRequest(
+                id: "0193b7d1-2c40-7a1e-9b22-6d7e8f9a0b12", title: "Upgrade the date library",
+                repo: RepoRef(owner: "acme", name: "web", baseBranch: "main"), model: "claude-opus-5-5",
+                parentThreadID: threadID),
+            as: "\(dir)/threads.create.request__parent.json")
+        try expectEncodes(TaskOutputQuery(offset: 0, limit: 65536), as: "\(dir)/tasks.output.query.json")
+        try expectEncodes(TaskOutputQuery(), as: "\(dir)/tasks.output.query__default.json")
         try expectEncodes(ListThreadsQuery(includeArchived: true), as: "\(dir)/threads.list.query.json")
         try expectEncodes(ListThreadsQuery(), as: "\(dir)/threads.list.query__default.json")
         try expectEncodes(
@@ -130,5 +138,10 @@ struct EncodeTests {
         #expect(
             UsageQuery(from: Timestamp(millisecondsSince1970: 0)).queryItems.first?.value == "1970-01-01T00:00:00.000Z")
         #expect(FilesQuery(path: "a b").queryItems.first?.value == "a b")
+        #expect(TaskOutputQuery().queryItems.isEmpty)
+        #expect(TaskOutputQuery(limit: 4096).queryItems.map { "\($0.name)=\($0.value!)" } == ["limit=4096"])
+        #expect(
+            TaskOutputQuery(offset: 18_283, limit: 65_536).queryItems.map { "\($0.name)=\($0.value!)" }
+                == ["offset=18283", "limit=65536"])
     }
 }

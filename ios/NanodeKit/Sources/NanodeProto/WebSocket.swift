@@ -476,16 +476,21 @@ public struct CaughtUp: Codable, Hashable, Sendable {
     public var openItems: [OpenItem]
     /// The open terminals.
     public var terminals: [TerminalInfo]
+    /// The background tasks as the machine last reported them, with the
+    /// `task.*` events up to `seq` applied: the running ones and the ended
+    /// ones it still remembers. Absent reads as empty; omitted when empty.
+    public var tasks: [TaskInfo]
     public var desktop: DesktopInfo
 
     public init(
         threadID: UUIDString, seq: Int64, openItems: [OpenItem] = [], terminals: [TerminalInfo] = [],
-        desktop: DesktopInfo = DesktopInfo(running: false, control: .agent)
+        tasks: [TaskInfo] = [], desktop: DesktopInfo = DesktopInfo(running: false, control: .agent)
     ) {
         self.threadID = threadID
         self.seq = seq
         self.openItems = openItems
         self.terminals = terminals
+        self.tasks = tasks
         self.desktop = desktop
     }
 
@@ -493,7 +498,27 @@ public struct CaughtUp: Codable, Hashable, Sendable {
         case threadID = "thread_id"
         case seq
         case openItems = "open_items"
-        case terminals, desktop
+        case terminals, tasks, desktop
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        threadID = try c.decode(UUIDString.self, forKey: .threadID)
+        seq = try c.decode(Int64.self, forKey: .seq)
+        openItems = try c.decode([OpenItem].self, forKey: .openItems)
+        terminals = try c.decode([TerminalInfo].self, forKey: .terminals)
+        tasks = try c.decodeIfPresent([TaskInfo].self, forKey: .tasks) ?? []
+        desktop = try c.decode(DesktopInfo.self, forKey: .desktop)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(threadID, forKey: .threadID)
+        try c.encode(seq, forKey: .seq)
+        try c.encode(openItems, forKey: .openItems)
+        try c.encode(terminals, forKey: .terminals)
+        if !tasks.isEmpty { try c.encode(tasks, forKey: .tasks) }
+        try c.encode(desktop, forKey: .desktop)
     }
 }
 

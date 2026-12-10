@@ -8,8 +8,8 @@ public let protocolVersion = 1
 public let maxMessageBytes = 1024 * 1024
 /// One durable event is at most 256 KiB once serialised.
 public let maxEventBytes = 256 * 1024
-/// The longest opaque identifier (`item_id`, `terminal_id`, `client_msg_id`,
-/// `req_id`), in ASCII characters.
+/// The longest opaque identifier (`item_id`, `terminal_id`, `task_id`,
+/// `client_msg_id`, `req_id`), in ASCII characters.
 public let maxOpaqueIDLength = 64
 
 /// Whether `id` is a valid opaque identifier: 1 to 64 ASCII characters.

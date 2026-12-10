@@ -297,6 +297,120 @@ struct DecodeTests {
         #expect(steer.mode == .steer)
     }
 
+    @Test func backgroundTasks() throws {
+        func body(_ name: String) throws -> EventBody { try Fixtures.decode(Event.self, "events/\(name).json").body }
+
+        let startedEvent = try Fixtures.decode(Event.self, "events/task.started.json")
+        #expect(
+            startedEvent.body
+                == .taskStarted(
+                    TaskStarted(
+                        taskID: "task_1", title: "Test suite", command: "npm test -- --run", notify: true,
+                        itemID: "toolu_01TaskStart")))
+        #expect(startedEvent.turnID != nil)
+        let noItem = try Fixtures.decode(Event.self, "events/task.started__no_item.json")
+        guard case .taskStarted(let server) = noItem.body else { Issue.record("not task.started"); return }
+        #expect(server.itemID == nil && !server.notify && noItem.turnID == nil)
+
+        guard case .taskEnded(let exited) = try body("task.ended__exited") else { Issue.record("wrong body"); return }
+        #expect(exited == TaskEnded(taskID: "task_1", status: .exited, exitCode: 1, durationMs: 223_706))
+        #expect(exited.status.taskState == .exited)
+        guard case .taskEnded(let byAgent) = try body("task.ended__stopped_agent") else { Issue.record("wrong body"); return }
+        #expect(byAgent.status == .stopped && byAgent.stoppedBy == .agent && byAgent.exitCode == nil)
+        guard case .taskEnded(let byUser) = try body("task.ended__stopped_user") else { Issue.record("wrong body"); return }
+        #expect(byUser.stoppedBy == .user && byUser.durationMs == 60_000)
+        guard case .taskEnded(let late) = try body("task.ended__timed_out") else { Issue.record("wrong body"); return }
+        #expect(late.status == .timedOut && late.status.taskState == .timedOut)
+        guard case .taskEnded(let lost) = try body("task.ended__lost") else { Issue.record("wrong body"); return }
+        #expect(lost.status == .lost && lost.durationMs == 0 && lost.stoppedBy == nil)
+
+        guard case .caughtUp(let c) = try Fixtures.decode(ServerMessage.self, "client/ws/server/caught_up__tasks.json") else {
+            Issue.record("not caught_up")
+            return
+        }
+        #expect(c.tasks.map(\.taskID) == ["task_1", "task_2"])
+        #expect(c.tasks[0].state == .exited && c.tasks[0].exitCode == 1 && c.tasks[0].outputBytes == 402_114)
+        #expect(c.tasks[0].endedAt?.rfc3339 == "2026-12-09T10:03:44.910Z")
+        #expect(c.tasks[1].state == .running && c.tasks[1].endedAt == nil && c.tasks[1].exitCode == nil)
+        // Absent reads as empty, and an empty list is not written.
+        guard case .caughtUp(let plain) = try Fixtures.decode(ServerMessage.self, "client/ws/server/caught_up.json") else {
+            Issue.record("not caught_up")
+            return
+        }
+        #expect(plain.tasks.isEmpty)
+        #expect(try JSONValue(encoding: ServerMessage.caughtUp(plain))["tasks"] == nil)
+
+        let list = try Fixtures.decode(TaskList.self, "client/http/tasks.list.response.json")
+        #expect(list.tasks == c.tasks)
+        #expect(try Fixtures.decode(TaskList.self, "client/http/tasks.list.response__empty.json").tasks.isEmpty)
+
+        let output = try Fixtures.decode(TaskOutput.self, "client/http/tasks.output.response.json")
+        #expect(output.offset == 0 && output.nextOffset == 33 && output.totalBytes == 402_114)
+        #expect(output.state == .exited && output.exitCode == 1 && output.text.hasPrefix("> web@1.0.0 test"))
+        let tail = try Fixtures.decode(TaskOutput.self, "client/http/tasks.output.response__running.json")
+        #expect(tail.state == .running && tail.exitCode == nil && tail.nextOffset == tail.totalBytes)
+
+        let stopped = try Fixtures.decode(TaskStopped.self, "client/http/tasks.stop.response.json")
+        #expect(stopped.task.taskID == "task_2" && stopped.task.state == .stopped && stopped.task.endedAt != nil)
+    }
+
+    @Test func subagentsAndStartedThreads() throws {
+        func item(_ name: String) throws -> ToolCall {
+            guard case .itemCompleted(let item) = try Fixtures.decode(Event.self, "events/\(name).json").body,
+                case .toolCall(let call) = item.detail
+            else { throw FixtureError("\(name) is not a completed tool call") }
+            return call
+        }
+        let subagent = try item("item.completed__tool_call_agent")
+        #expect(subagent.channel == .agent && subagent.tool == "run_subagent" && subagent.agentID == nil)
+        #expect(subagent.input["context"]?.stringValue == "fresh")
+        let child = try item("item.completed__tool_call_subagent_child")
+        #expect(child.agentID == "toolu_01Subagent" && child.channel == .shell && child.terminalID == nil)
+
+        guard case .threadSpawned(let spawned) = try Fixtures.decode(Event.self, "events/thread.spawned.json").body else {
+            Issue.record("not thread.spawned")
+            return
+        }
+        #expect(
+            spawned
+                == ThreadSpawned(
+                    threadID: "0193b7d1-2c40-7a1e-9b22-6d7e8f9a0b12", title: "Upgrade the date library",
+                    itemID: "toolu_01StartThread"))
+        guard case .threadSpawned(let bare) = try Fixtures.decode(Event.self, "events/thread.spawned__no_item.json").body else {
+            Issue.record("not thread.spawned")
+            return
+        }
+        #expect(bare.itemID == nil)
+
+        guard case .triggerReceived(let trigger) = try Fixtures.decode(Event.self, "events/trigger.received__thread.json").body
+        else {
+            Issue.record("not trigger.received")
+            return
+        }
+        #expect(trigger.source == .thread && trigger.source.isKnown)
+        #expect(trigger.ref["parent_thread_id"]?.stringValue == threadID.rawValue)
+        #expect(trigger.summary == "Started by \"Fix flaky login test\"")
+
+        guard case .threadCreated(let created) = try Fixtures.decode(Event.self, "events/thread.created__with_parent.json").body
+        else {
+            Issue.record("not thread.created")
+            return
+        }
+        #expect(created.parentThreadID == threadID)
+        guard case .threadCreated(let plain) = try Fixtures.decode(Event.self, "events/thread.created__with_repo.json").body
+        else {
+            Issue.record("not thread.created")
+            return
+        }
+        #expect(plain.parentThreadID == nil)
+
+        let child2 = try Fixtures.decode(NanodeThread.self, "client/http/thread__spawned.json")
+        #expect(child2.parentThreadID == threadID)
+        #expect(try Fixtures.decode(NanodeThread.self, "client/http/thread.json").parentThreadID == nil)
+        // Not written when absent.
+        #expect(try JSONValue(encoding: Fixtures.decode(NanodeThread.self, "client/http/thread.json"))["parent_thread_id"] == nil)
+    }
+
     @Test func unknownEventKeepsItsDataVerbatim() throws {
         let raw = try Fixtures.data("events/zz_unknown.plan_updated.json")
         let event = try NanodeJSON.decode(Event.self, from: raw)

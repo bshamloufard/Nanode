@@ -120,6 +120,13 @@ public enum EventBody: Hashable, Sendable {
     case terminalOpened(TerminalInfo)
     case terminalClosed(TerminalClosed)
     case desktopState(DesktopState)
+    /// A background task started.
+    case taskStarted(TaskStarted)
+    /// A background task ended. A second one for the same task is ignored
+    /// (events.md).
+    case taskEnded(TaskEnded)
+    /// The agent started another thread from this one.
+    case threadSpawned(ThreadSpawned)
     /// A type this build does not know, with its data as read. Store it and
     /// render nothing.
     case unknown(type: String, data: JSONValue)
@@ -132,6 +139,7 @@ public enum EventBody: Hashable, Sendable {
         "turn.completed", "item.started", "item.completed", "context.compacted", "approval.requested",
         "git.pushed", "approval.resolved", "artifact.created", "notice", "thread.created", "thread.state",
         "capsule.written", "thread.restored", "terminal.opened", "terminal.closed", "desktop.state",
+        "task.started", "task.ended", "thread.spawned",
     ]
 
     /// Whether an event type is an input (events.md, Conversation).
@@ -163,6 +171,9 @@ public enum EventBody: Hashable, Sendable {
         case .terminalOpened: "terminal.opened"
         case .terminalClosed: "terminal.closed"
         case .desktopState: "desktop.state"
+        case .taskStarted: "task.started"
+        case .taskEnded: "task.ended"
+        case .threadSpawned: "thread.spawned"
         case .unknown(let type, _), .invalid(let type, _, _): type
         }
     }
@@ -193,6 +204,9 @@ public enum EventBody: Hashable, Sendable {
         case "terminal.opened": return .terminalOpened(try d.decode())
         case "terminal.closed": return .terminalClosed(try d.decode())
         case "desktop.state": return .desktopState(try d.decode())
+        case "task.started": return .taskStarted(try d.decode())
+        case "task.ended": return .taskEnded(try d.decode())
+        case "thread.spawned": return .threadSpawned(try d.decode())
         default: return .unknown(type: type, data: data)
         }
     }
@@ -221,6 +235,9 @@ public enum EventBody: Hashable, Sendable {
         case .terminalOpened(let v): data = try JSONValue(encoding: v)
         case .terminalClosed(let v): data = try JSONValue(encoding: v)
         case .desktopState(let v): data = try JSONValue(encoding: v)
+        case .taskStarted(let v): data = try JSONValue(encoding: v)
+        case .taskEnded(let v): data = try JSONValue(encoding: v)
+        case .threadSpawned(let v): data = try JSONValue(encoding: v)
         case .unknown(_, let raw), .invalid(_, let raw, _): data = raw
         }
         return (type, data)
@@ -243,8 +260,11 @@ public struct TriggerSource: OpenEnum {
     public static let webhook: Self = "webhook"
     /// An interrupted turn.
     public static let recovery: Self = "recovery"
+    /// Another thread's agent started this thread; `ref` carries
+    /// `parent_thread_id`.
+    public static let thread: Self = "thread"
 
-    public static let known: [Self] = [.githubCI, .schedule, .webhook, .recovery]
+    public static let known: [Self] = [.githubCI, .schedule, .webhook, .recovery, .thread]
 }
 
 /// What started a turn (`turn.started.trigger`).
@@ -281,9 +301,12 @@ public struct ToolChannel: OpenEnum {
     public static let pixels: Self = "pixels"
     public static let accessibility: Self = "accessibility"
     public static let nanode: Self = "nanode"
+    /// A subagent the call started (`run_subagent`): its `output` is the
+    /// subagent's final message.
+    public static let agent: Self = "agent"
     public static let other: Self = "other"
 
-    public static let known: [Self] = [.shell, .files, .browser, .pixels, .accessibility, .nanode, .other]
+    public static let known: [Self] = [.shell, .files, .browser, .pixels, .accessibility, .nanode, .agent, .other]
 }
 
 /// The status of a tool call.
@@ -655,11 +678,19 @@ public struct ThreadCreated: Codable, Hashable, Sendable {
     public var title: String
     public var repo: RepoRef?
     public var model: String
+    /// The thread whose agent started this one.
+    public var parentThreadID: UUIDString?
 
-    public init(title: String, repo: RepoRef? = nil, model: String) {
+    public init(title: String, repo: RepoRef? = nil, model: String, parentThreadID: UUIDString? = nil) {
         self.title = title
         self.repo = repo
         self.model = model
+        self.parentThreadID = parentThreadID
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case title, repo, model
+        case parentThreadID = "parent_thread_id"
     }
 }
 
@@ -743,6 +774,125 @@ public struct DesktopState: Codable, Hashable, Sendable {
         self.running = running
         self.control = control
         self.reason = reason
+    }
+}
+
+// MARK: - Background tasks and started threads
+
+/// How a background task ended (`task.ended.status`).
+public struct TaskEndStatus: OpenEnum {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+
+    /// Its process exited by itself; `exit_code` says how.
+    public static let exited: Self = "exited"
+    /// The agent or the user stopped it; `stopped_by` says which.
+    public static let stopped: Self = "stopped"
+    /// It ran past its time limit and was stopped.
+    public static let timedOut: Self = "timed_out"
+    /// Its machine went away (the thread was restored on a new one): not a
+    /// failure of the command.
+    public static let lost: Self = "lost"
+
+    public static let known: [Self] = [.exited, .stopped, .timedOut, .lost]
+
+    /// The task's state after an end with this status. The two lists name
+    /// the same values, so an unknown status is kept as an unknown state.
+    public var taskState: TaskState { TaskState(rawValue: rawValue) }
+}
+
+/// Who stopped a background task (`task.ended.stopped_by`).
+public struct TaskStoppedBy: OpenEnum {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+
+    /// The agent, with `task_stop`.
+    public static let agent: Self = "agent"
+    /// The user, through the client API.
+    public static let user: Self = "user"
+
+    public static let known: [Self] = [.agent, .user]
+}
+
+/// `task.started`. May carry no `turn_id`.
+public struct TaskStarted: Codable, Hashable, Sendable {
+    /// Opaque, unique in the thread.
+    public var taskID: String
+    /// What the UI shows.
+    public var title: String
+    /// The shell command it runs.
+    public var command: String
+    /// Whether the agent is told when it ends, and a run waits for it.
+    public var notify: Bool
+    /// The `task_start` tool call that started it.
+    public var itemID: String?
+
+    public init(taskID: String, title: String, command: String, notify: Bool, itemID: String? = nil) {
+        self.taskID = taskID
+        self.title = title
+        self.command = command
+        self.notify = notify
+        self.itemID = itemID
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case taskID = "task_id"
+        case title, command, notify
+        case itemID = "item_id"
+    }
+}
+
+/// `task.ended`. May carry no `turn_id`: a task can end long after the turn
+/// that started it.
+public struct TaskEnded: Codable, Hashable, Sendable {
+    public var taskID: String
+    public var status: TaskEndStatus
+    /// Its process's exit code, when it exited.
+    public var exitCode: Int?
+    /// Who stopped it, with `stopped`.
+    public var stoppedBy: TaskStoppedBy?
+    /// How long it ran.
+    public var durationMs: Int64
+
+    public init(
+        taskID: String, status: TaskEndStatus, exitCode: Int? = nil, stoppedBy: TaskStoppedBy? = nil, durationMs: Int64
+    ) {
+        self.taskID = taskID
+        self.status = status
+        self.exitCode = exitCode
+        self.stoppedBy = stoppedBy
+        self.durationMs = durationMs
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case taskID = "task_id"
+        case status
+        case exitCode = "exit_code"
+        case stoppedBy = "stopped_by"
+        case durationMs = "duration_ms"
+    }
+}
+
+/// `thread.spawned`: the agent started another thread (`start_thread`).
+/// Written by the control plane in the parent's log.
+public struct ThreadSpawned: Codable, Hashable, Sendable {
+    /// The new thread.
+    public var threadID: UUIDString
+    /// Its title.
+    public var title: String
+    /// The `start_thread` tool call that asked for it.
+    public var itemID: String?
+
+    public init(threadID: UUIDString, title: String, itemID: String? = nil) {
+        self.threadID = threadID
+        self.title = title
+        self.itemID = itemID
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case threadID = "thread_id"
+        case title
+        case itemID = "item_id"
     }
 }
 
@@ -878,10 +1028,13 @@ public struct ToolCall: Codable, Hashable, Sendable {
     public var terminalID: String?
     /// How long it ran; on completion.
     public var durationMs: Int64?
+    /// The subagent that made the call: the id of the `run_subagent` item
+    /// (channel `agent`) that owns it. Nil for the main agent's own calls.
+    public var agentID: String?
 
     public init(
         tool: String, channel: ToolChannel, input: JSONValue, status: ToolStatus, output: ToolOutput? = nil,
-        exitCode: Int? = nil, terminalID: String? = nil, durationMs: Int64? = nil
+        exitCode: Int? = nil, terminalID: String? = nil, durationMs: Int64? = nil, agentID: String? = nil
     ) {
         self.tool = tool
         self.channel = channel
@@ -891,6 +1044,7 @@ public struct ToolCall: Codable, Hashable, Sendable {
         self.exitCode = exitCode
         self.terminalID = terminalID
         self.durationMs = durationMs
+        self.agentID = agentID
     }
 
     enum CodingKeys: String, CodingKey {
@@ -898,6 +1052,7 @@ public struct ToolCall: Codable, Hashable, Sendable {
         case exitCode = "exit_code"
         case terminalID = "terminal_id"
         case durationMs = "duration_ms"
+        case agentID = "agent_id"
     }
 }
 

@@ -1,6 +1,6 @@
 // Types shared by more than one message: thread states, turn status,
-// approval kinds and decisions, message modes, the error body, usage
-// (a port of nanode-proto's common.rs).
+// approval kinds and decisions, message modes, background tasks, the error
+// body, usage (a port of nanode-proto's common.rs).
 
 // MARK: - Enumerated fields
 
@@ -239,6 +239,26 @@ public struct RepoProvider: OpenEnum {
     public static let known: [Self] = [.github]
 }
 
+/// A background task's state (`TaskInfo.state`).
+public struct TaskState: OpenEnum {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+
+    /// Its process is running.
+    public static let running: Self = "running"
+    /// Its process exited by itself; `exit_code` says how.
+    public static let exited: Self = "exited"
+    /// The agent or the user stopped it.
+    public static let stopped: Self = "stopped"
+    /// It ran past its time limit and was stopped.
+    public static let timedOut: Self = "timed_out"
+    /// Its machine went away (the thread was restored on a new one), and its
+    /// output with it.
+    public static let lost: Self = "lost"
+
+    public static let known: [Self] = [.running, .exited, .stopped, .timedOut, .lost]
+}
+
 /// The id of the terminal the agent's shell commands run in.
 public let agentTerminalID = "agent"
 
@@ -290,6 +310,56 @@ public struct TerminalInfo: Codable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case terminalID = "terminal_id"
         case title, owner, cols, rows
+    }
+}
+
+/// A background task: a process the daemon runs beside the agent (a test
+/// run, a build, a dev server), as `caught_up.tasks` and the task routes
+/// list it.
+public struct TaskInfo: Codable, Hashable, Sendable, Identifiable {
+    /// Opaque, unique in the thread.
+    public var taskID: String
+    /// What the UI shows.
+    public var title: String
+    /// The shell command it runs.
+    public var command: String
+    /// Running, or how it ended.
+    public var state: TaskState
+    /// Its process's exit code, when it exited.
+    public var exitCode: Int?
+    /// Whether the agent is told when it ends, and a run waits for it.
+    public var notify: Bool
+    public var startedAt: Timestamp
+    public var endedAt: Timestamp?
+    /// The size of its output so far, in bytes. Not streamed: it changes
+    /// only when the list is read again.
+    public var outputBytes: Int64
+
+    public init(
+        taskID: String, title: String, command: String, state: TaskState, exitCode: Int? = nil, notify: Bool,
+        startedAt: Timestamp, endedAt: Timestamp? = nil, outputBytes: Int64 = 0
+    ) {
+        self.taskID = taskID
+        self.title = title
+        self.command = command
+        self.state = state
+        self.exitCode = exitCode
+        self.notify = notify
+        self.startedAt = startedAt
+        self.endedAt = endedAt
+        self.outputBytes = outputBytes
+    }
+
+    public var id: String { taskID }
+
+    enum CodingKeys: String, CodingKey {
+        case taskID = "task_id"
+        case title, command, state
+        case exitCode = "exit_code"
+        case notify
+        case startedAt = "started_at"
+        case endedAt = "ended_at"
+        case outputBytes = "output_bytes"
     }
 }
 

@@ -308,6 +308,19 @@ struct EventTests {
         #expect(try EventBody.turnCompleted(t).parts().data == data)
     }
 
+    @Test func aTaskEndOfAnUnknownStatusIsKept() throws {
+        let data: JSONValue = ["task_id": "t", "status": "evicted", "stopped_by": "admin", "duration_ms": 5]
+        guard case .taskEnded(let t) = try EventBody.parse(type: "task.ended", data: data) else {
+            Issue.record("not task.ended")
+            return
+        }
+        #expect(!t.status.isKnown && t.stoppedBy?.rawValue == "admin")
+        // The status names the state it leaves the task in, known or not.
+        #expect(t.status.taskState.rawValue == "evicted" && !t.status.taskState.isKnown)
+        #expect(Set(TaskEndStatus.known.map(\.taskState)) == Set(TaskState.known).subtracting([.running]))
+        #expect(try EventBody.taskEnded(t).parts().data == data)
+    }
+
     @Test func toolOutputFromFull() {
         #expect(ToolOutput(full: "hi") == ToolOutput(text: "hi", truncated: false, totalBytes: 2))
         let big = ToolOutput(full: String(repeating: "x", count: 40_000))
