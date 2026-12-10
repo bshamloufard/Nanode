@@ -33,13 +33,14 @@ struct StartedThreadCard: View {
                 .accessibilityHint("Opens that thread")
                 .accessibilityAddTraits(.isButton)
             } else {
-                // Deleted since: the moment stays, and leads nowhere.
+                // Gone from the list since: the moment stays, and leads
+                // nowhere.
                 VStack(alignment: .leading, spacing: Spacing.xxs) {
                     Text(state.title)
                         .type(.rowTitle)
                         .foregroundStyle(Palette.textSecondary)
                         .lineLimit(2)
-                    Text("Deleted")
+                    Text(state.archived ? "Archived" : "Deleted")
                         .type(.subtitle)
                         .foregroundStyle(Palette.textTertiary)
                 }

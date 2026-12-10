@@ -517,6 +517,22 @@ struct StartedThreadTests {
         }
         #expect(started.title == "Upgrade the date library")
         #expect(started.row == nil)
+        #expect(started.archived == false)
+    }
+
+    @Test func aStartedThreadThatWasArchivedSaysSo() throws {
+        var log = Log()
+        try log.add(.threadSpawned(ThreadSpawned(threadID: Self.childID, title: "Upgrade the date library")))
+        let me = Log.thread()
+        var child = Log.thread(Self.childID, title: "Upgrade the date library", state: .warm, parent: Log.threadID)
+        child.archived = true
+        let screen = ThreadMapper.screen(log.inputs(thread: me, threads: [me, child]), now: Log.start)
+        guard case .startedThread(let started) = try #require(screen.entries.first) else {
+            Issue.record("not a started thread")
+            return
+        }
+        #expect(started.row == nil)
+        #expect(started.archived)
     }
 
     @Test func aTriggerFromAThreadShowsOnlyThePromptTheAgentWrote() throws {

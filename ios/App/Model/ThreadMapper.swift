@@ -156,7 +156,8 @@ nonisolated enum ThreadMapper {
                     id: entry.id, threadID: spawned.threadID.rawValue, title: spawned.title,
                     row: listed[spawned.threadID].flatMap {
                         listedRow($0, listed: listed, needsDecision: input.needsDecision, now: now)
-                    })))
+                    },
+                    archived: listed[spawned.threadID]?.archived ?? false)))
 
             case .item(let item):
                 switch item.item.detail {
