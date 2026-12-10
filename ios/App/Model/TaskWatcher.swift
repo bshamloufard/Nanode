@@ -9,7 +9,8 @@ import NanodeSync
 ///
 /// It reads `GET …/tasks` only while all of these hold: the screens say
 /// the tasks are on screen, the thread is active, the app is in the
-/// foreground and a task runs. The routes never wake a thread, but a
+/// foreground and a task runs. One more reading is made when the open
+/// thread wakes, to learn what its machine still runs. The routes never wake a thread, but a
 /// sleeping one is not asked at all. What each reading means and when to
 /// read again is ``TaskSampler``'s; this class only keeps the timer.
 /// Output is read into memory for its last line and dropped: never stored,
@@ -32,6 +33,11 @@ final class TaskWatcher {
     /// active: no more readings until the list catches up or the screens
     /// look again.
     private var refused = false
+    /// The open thread woke: what its machine remembers is read once,
+    /// whether or not anyone looks. Nothing on the stream says a frozen
+    /// task runs again, and a client that connected while the thread slept
+    /// was told of no tasks (`caught_up` lists none for a sleeping thread).
+    private var woke = false
     private var sampler = TaskSampler()
     private var published: [String: TaskSample] = [:]
     private var loop: Task<Void, Never>?
@@ -53,6 +59,9 @@ final class TaskWatcher {
         if threadID != self.threadID {
             stop()
             refused = false
+            woke = false
+        } else if active, !self.active {
+            woke = true
         }
         // Asleep, then awake again: the machine may be asked again.
         if !active { refused = false }
@@ -81,7 +90,8 @@ final class TaskWatcher {
     }
 
     private var shouldRun: Bool {
-        engine != nil && threadID != nil && watched == threadID && active && running && foreground && !refused
+        engine != nil && threadID != nil && active && foreground && !refused
+            && (woke || (watched == threadID && running))
     }
 
     private func reconsider() {
@@ -110,6 +120,11 @@ final class TaskWatcher {
             do {
                 let tasks = try await engine.refreshTasks(threadID)
                 guard !Task.isCancelled, self.threadID == threadID else { return }
+                if woke {
+                    woke = false
+                    // Nothing runs, or nobody looks: that one reading was all.
+                    guard shouldRun else { return reconsider() }
+                }
                 let grew = sampler.record(tasks.map(\.info), at: Date())
                 if let awaited, grew.contains(awaited) {
                     await readLastLine(engine: engine, threadID: threadID, taskID: awaited)
