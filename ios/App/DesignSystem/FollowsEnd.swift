@@ -15,6 +15,7 @@ private struct FollowsEnd: ViewModifier {
 
     @State private var atEnd = true
     @State private var opened = false
+    @State private var phase: ScrollPhase = .idle
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
@@ -40,15 +41,27 @@ private struct FollowsEnd: ViewModifier {
                 atEnd = new.toEnd <= Self.reach
                 if atEnd {
                     following = true
-                } else if new.contentHeight <= old.contentHeight, new.viewport == old.viewport, new.toEnd > old.toEnd {
-                    // The end got further away and nothing grew or resized:
-                    // the reader moved back, by finger, by the status bar's
-                    // tap to the top or by an assistive scroll. Our own
-                    // scrolls only ever close the distance.
+                } else if phase == .animating, new.contentHeight <= old.contentHeight,
+                          new.viewport == old.viewport, new.toEnd > old.toEnd {
+                    // A scroll no finger made is taking the page away from
+                    // the end, and nothing grew or resized: the status
+                    // bar's tap to the top, or an assistive scroll. Our own
+                    // scrolls only ever close the distance. Let go at once,
+                    // so new content does not pull the page back.
                     following = false
                 }
                 if following, new.contentHeight > old.contentHeight {
                     scroll { position.scrollTo(y: new.end) }
+                }
+            }
+            .onScrollPhaseChange { old, new in
+                phase = new
+                // A finger decides directly: where it leaves the page is
+                // where the reader wants to be. A page at rest is never
+                // taken for the reader leaving, whatever its layout does.
+                let byFinger: [ScrollPhase] = [.tracking, .interacting, .decelerating]
+                if byFinger.contains(new) || (byFinger.contains(old) && new == .idle) {
+                    following = atEnd
                 }
             }
             .onChange(of: following) { _, now in
