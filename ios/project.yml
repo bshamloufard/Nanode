@@ -123,9 +123,22 @@ targets:
       - path: App/ViewState/ModelChoice.swift
       - path: App/Screens/Machine/TerminalResponseFilter.swift
       - path: App/Screens/Machine/ScreenCamera.swift
+      # The thread mapper and the view state it draws (background work).
+      - path: App/Model/ThreadMapper.swift
+      - path: App/Model/TaskSampler.swift
+      - path: App/Model/TaskProblems.swift
+      - path: App/ViewState/BackgroundState.swift
+      - path: App/ViewState/SidebarState.swift
+      - path: App/ViewState/ThreadState.swift
+      - path: App/ViewState/TimelineState.swift
+      - path: App/ViewState/WorkspaceState.swift
     dependencies:
       - package: NanodeKit
         product: NanodeProto
+      - package: NanodeKit
+        product: NanodeSync
+      - package: NanodeKit
+        product: NanodeClient
       - package: SwiftTerm
         product: SwiftTerm
     settings:
