@@ -729,9 +729,7 @@ public actor SyncEngine {
                 flushAppend(tid)
                 emit(.eventsAppended(threadID: tid, events: [event]))
             }
-            if ["terminal.opened", "terminal.closed", "desktop.state"].contains(event.type) {
-                emit(.live(threadID: tid, terminals: log.terminals, desktop: log.desktop))
-            }
+            if Self.liveTypes.contains(event.type) { emitLive(tid, log) }
         case .gap:
             logs[tid] = log
             flushAppend(tid)
@@ -739,6 +737,15 @@ public actor SyncEngine {
         case .duplicate, .ignored:
             logs[tid] = log
         }
+    }
+
+    /// The event types that change what ``EngineUpdate/live(threadID:terminals:desktop:tasks:)`` carries.
+    private static let liveTypes: Set<String> = [
+        "terminal.opened", "terminal.closed", "desktop.state", "task.started", "task.ended",
+    ]
+
+    private func emitLive(_ tid: UUIDString, _ log: ThreadLog) {
+        emit(.live(threadID: tid, terminals: log.terminals, desktop: log.desktop, tasks: log.tasks))
     }
 
     private func flushAppend(_ tid: UUIDString) {
@@ -759,7 +766,7 @@ public actor SyncEngine {
             return
         }
         subscribeFailures[tid] = nil
-        emit(.live(threadID: tid, terminals: log.terminals, desktop: log.desktop))
+        emitLive(tid, log)
         dirty[tid] = Set(log.heldTexts.keys)
         flushStreaming(tid)
         // A thread opened with nothing stored: fetch its newest page.
@@ -1114,6 +1121,8 @@ public actor SyncEngine {
             if !result.prepended.isEmpty {
                 logs[tid] = current
                 emit(.eventsPrepended(threadID: tid, events: result.prepended, hasOlder: Self.hasOlder(current)))
+                // An older page can say what started a listed task and how it ended.
+                if current.tasks != log.tasks { emitLive(tid, current) }
                 return
             }
         }
@@ -1127,6 +1136,7 @@ public actor SyncEngine {
             return
         }
         guard var current = logs[tid] else { return }
+        let tasksBefore = current.tasks
         let result = current.prepend(page.events)
         if !result.prepended.isEmpty {
             do {
@@ -1137,6 +1147,7 @@ public actor SyncEngine {
         }
         logs[tid] = current
         emit(.eventsPrepended(threadID: tid, events: result.prepended, hasOlder: Self.hasOlder(current)))
+        if current.tasks != tasksBefore { emitLive(tid, current) }
     }
 
     /// Whether events exist before the first one in memory.
@@ -1160,7 +1171,7 @@ public actor SyncEngine {
         return ThreadSnapshot(
             threadID: tid, thread: thread, events: log.events, hasOlder: Self.hasOlder(log),
             outbox: outbox.filter { $0.threadID == tid }, streaming: streaming, terminals: log.terminals,
-            desktop: log.desktop, phase: log.phase, lastApplied: log.lastApplied)
+            desktop: log.desktop, tasks: log.tasks, phase: log.phase, lastApplied: log.lastApplied)
     }
 
     // MARK: - Sending
@@ -1549,6 +1560,51 @@ public actor SyncEngine {
     public func delete(_ tid: UUIDString) async throws {
         try await api.deleteThread(tid)
         removeThread(tid)
+    }
+
+    // MARK: - Background tasks
+
+    // The routes need an `active` thread and never wake one: asleep they
+    // answer 409 `thread_not_active`, an unknown task 404 `not_found`, a
+    // machine that does not answer 503 `unavailable`. Each throws that
+    // ``APIError``. Task output is never stored.
+
+    /// Read an open thread's tasks again (`GET …/tasks`), for what only the
+    /// machine knows: `output_bytes`, and tasks whose events were missed.
+    /// What the events said is kept; ``EngineUpdate/live(threadID:terminals:desktop:tasks:)``
+    /// follows. Returns the list as the engine now holds it.
+    @discardableResult
+    public func refreshTasks(_ tid: UUIDString) async throws -> [BackgroundTask] {
+        let askedAfter = logs[tid]?.lastApplied
+        let list = try await api.tasks(tid)
+        guard var log = logs[tid] else { return list.tasks.map { BackgroundTask(info: $0) } }
+        log.replaceTasks(list.tasks, askedAfter: askedAfter)
+        logs[tid] = log
+        emitLive(tid, log)
+        return log.tasks
+    }
+
+    /// A slice of a task's output (`GET …/tasks/{task_id}/output`). Without
+    /// `offset`, the last `limit` bytes (``taskOutputDefaultBytes`` when nil):
+    /// the first read. To follow a running task, read again from the
+    /// answer's `nextOffset`; to read further back, from an earlier offset.
+    public func taskOutput(
+        threadID tid: UUIDString, taskID: String, offset: Int64? = nil, limit: Int64? = nil
+    ) async throws -> TaskOutput {
+        try await api.taskOutput(tid, taskID: taskID, offset: offset, limit: limit)
+    }
+
+    /// Stop a running task (`POST …/tasks/{task_id}/stop`); safe to repeat.
+    /// The answer goes into the thread's list at once; the `task.ended` that
+    /// follows adds who stopped it. Returns the task as the engine now holds it.
+    @discardableResult
+    public func stopTask(threadID tid: UUIDString, taskID: String) async throws -> BackgroundTask {
+        let stopped = try await api.stopTask(tid, taskID: taskID)
+        guard var log = logs[tid] else { return BackgroundTask(info: stopped.task) }
+        log.updateTask(stopped.task)
+        logs[tid] = log
+        emitLive(tid, log)
+        return log.task(id: taskID) ?? BackgroundTask(info: stopped.task)
     }
 
     // MARK: - Verify

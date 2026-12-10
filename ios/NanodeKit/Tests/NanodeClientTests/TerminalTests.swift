@@ -243,16 +243,97 @@ func drain(_ handle: TerminalHandle) async -> [TerminalEvent] {
         try await eventually("caught up") { await engine.snapshot(threadID: tid)?.phase == .live }
         h.server.append(tid, "terminal.opened", ["terminal_id": "u1", "title": "u1", "owner": "user", "cols": 80, "rows": 24])
         try await eventually("opened") {
-            updates.all.contains { if case .live(tid, let t, _) = $0 { t.map(\.terminalID) == ["u1"] } else { false } }
+            updates.all.contains { if case .live(tid, let t, _, _) = $0 { t.map(\.terminalID) == ["u1"] } else { false } }
         }
         h.server.append(tid, "terminal.closed", ["terminal_id": "u1", "exit_code": 0])
         try await eventually("closed") {
-            if case .live(tid, let t, _) = updates.all.last(where: { if case .live = $0 { true } else { false } }) {
+            if case .live(tid, let t, _, _) = updates.all.last(where: { if case .live = $0 { true } else { false } }) {
                 return t.isEmpty
             }
             return false
         }
         #expect(await engine.snapshot(threadID: tid)?.terminals.isEmpty == true)
+        await engine.stop()
+    }
+
+    // MARK: - Background tasks
+
+    /// The last task list the engine sent for `tid`.
+    private func lastTasks(_ updates: Collector, _ tid: UUIDString) -> [BackgroundTask]? {
+        for update in updates.all.reversed() {
+            if case .live(tid, _, _, let tasks) = update { return tasks }
+        }
+        return nil
+    }
+
+    @Test func theTaskListFollowsCaughtUpEventsAndTheRoutes() async throws {
+        let (h, engine, updates, tid) = try await live()
+        h.server.startTask(tid, "early", output: "built\n")
+        await engine.open(tid)
+        try await h.waitLive(engine, tid)
+        #expect(await engine.snapshot(threadID: tid)?.tasks.map(\.id) == ["early"])
+        try await eventually("seeded") { self.lastTasks(updates, tid)?.first?.info.outputBytes == 6 }
+
+        h.server.startTask(tid, "dev", notify: false, itemID: "toolu_dev", output: String(repeating: "x", count: 100))
+        try await eventually("started") { self.lastTasks(updates, tid)?.map(\.id) == ["early", "dev"] }
+        #expect(lastTasks(updates, tid)?.last?.itemID == "toolu_dev")
+        h.server.endTask(tid, "early", .exited, exitCode: 1)
+        try await eventually("ended") { self.lastTasks(updates, tid)?.first?.info.state == .exited }
+
+        // Output: the tail first, then from where it left off.
+        let tail = try await engine.taskOutput(threadID: tid, taskID: "dev", limit: 10)
+        #expect(tail.offset == 90 && tail.nextOffset == 100 && tail.text == String(repeating: "x", count: 10))
+        h.server.update { $0.taskOutputs["dev"]! += "ready\n" }
+        let next = try await engine.taskOutput(threadID: tid, taskID: "dev", offset: tail.nextOffset)
+        #expect(next.text == "ready\n" && next.nextOffset == 106)
+
+        // A fresh list brings what only the machine knows, and keeps the item.
+        h.server.update { $0.tasks[tid]![1].outputBytes = 106 }
+        let fresh = try await engine.refreshTasks(tid)
+        #expect(fresh.map(\.id) == ["early", "dev"] && fresh[1].info.outputBytes == 106 && fresh[1].itemID == "toolu_dev")
+        try await eventually("sent") { self.lastTasks(updates, tid) == fresh }
+
+        // Stopped by the user: the answer at once, then the event's facts.
+        let stopped = try await engine.stopTask(threadID: tid, taskID: "dev")
+        #expect(stopped.info.state == .stopped)
+        try await eventually("who stopped it") { self.lastTasks(updates, tid)?.last?.stoppedBy == .user }
+        #expect(await engine.snapshot(threadID: tid)?.tasks.last?.durationMs != nil)
+        // Safe to repeat.
+        #expect(try await engine.stopTask(threadID: tid, taskID: "dev").info.state == .stopped)
+        await engine.stop()
+    }
+
+    @Test func theTaskRoutesRefuseWithTheirCodes() async throws {
+        let (h, engine, _, tid) = try await live()
+        await engine.open(tid)
+        try await h.waitLive(engine, tid)
+        let missing = await #expect(throws: APIError.self) { try await engine.stopTask(threadID: tid, taskID: "nope") }
+        #expect(missing?.code == .notFound)
+        h.server.update { $0.tasksUnavailable = true }
+        let down = await #expect(throws: APIError.self) { try await engine.refreshTasks(tid) }
+        #expect(down?.code == .unavailable)
+        h.server.update {
+            $0.tasksUnavailable = false
+            $0.threads[tid]!.state = .warm
+        }
+        let asleep = await #expect(throws: APIError.self) { try await engine.taskOutput(threadID: tid, taskID: "x") }
+        #expect(asleep?.code == .threadNotActive)
+        await engine.stop()
+    }
+
+    @Test func eventsDuringARefreshApplyOnTopOfItsAnswer() async throws {
+        let (h, engine, updates, tid) = try await live()
+        await engine.open(tid)
+        try await h.waitLive(engine, tid)
+        h.server.update { $0.holdTaskLists = true }
+        let refresh = Task { try await engine.refreshTasks(tid) }
+        try await eventually("list read") { h.server.taskListGate.waiting == 1 }
+        // The answer was read before this task started.
+        h.server.startTask(tid, "late", itemID: "toolu_late")
+        try await eventually("started") { self.lastTasks(updates, tid)?.map(\.id) == ["late"] }
+        h.server.taskListGate.push(0)
+        let list = try await refresh.value
+        #expect(list.map(\.id) == ["late"] && list[0].itemID == "toolu_late")
         await engine.stop()
     }
 

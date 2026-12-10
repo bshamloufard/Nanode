@@ -115,6 +115,21 @@ func th(_ tid: UUIDString, rev: Int64, lastSeq: Int64 = 0, title: String = "t") 
         #expect(all[0].thread?.rev == 5)
     }
 
+    @Test func aThreadKeepsAndLosesItsParent() throws {
+        let store = try Store()
+        let parent = UUIDString.random()
+        var child = th(tid, rev: 1)
+        child.parentThreadID = parent
+        try store.upsertThread(child)
+        #expect(try store.thread(tid)?.thread?.parentThreadID == parent)
+        #expect(try store.threads().first?.thread?.parentThreadID == parent)
+        // The parent is deleted: a `thread.patch` without the field follows.
+        let patch = try JSONValue(encoding: th(tid, rev: 2))
+        #expect(patch["parent_thread_id"] == nil)
+        try store.upsertThread(th(tid, rev: 2), raw: try patch.jsonData())
+        #expect(try store.thread(tid)?.thread?.parentThreadID == nil)
+    }
+
     @Test func theOutboxKeepsItsOrderAndStates() throws {
         let store = try Store()
         let a = OutboxRow(

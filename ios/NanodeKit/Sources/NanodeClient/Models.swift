@@ -97,6 +97,8 @@ public struct ThreadSnapshot: Sendable, Hashable {
     public var streaming: [StreamingText]
     public var terminals: [TerminalInfo]
     public var desktop: DesktopInfo?
+    /// Its background tasks (see ``NanodeSync/BackgroundTask``).
+    public var tasks: [BackgroundTask]
     /// Where its subscription is.
     public var phase: Phase
     /// The last `seq` applied, when known.
@@ -145,8 +147,9 @@ public enum EngineUpdate: Sendable, Hashable {
     case streaming(threadID: UUIDString, StreamingText)
     /// The thread's outbox rows, oldest first, after any change.
     case outbox(threadID: UUIDString, rows: [OutboxRow])
-    /// Terminals and the desktop, from `caught_up` and the events.
-    case live(threadID: UUIDString, terminals: [TerminalInfo], desktop: DesktopInfo?)
+    /// Terminals, the desktop and the background tasks, from `caught_up`,
+    /// the events and the task routes' answers.
+    case live(threadID: UUIDString, terminals: [TerminalInfo], desktop: DesktopInfo?, tasks: [BackgroundTask])
     /// The thread is gone (deleted here or elsewhere, or `deleting`).
     case threadRemoved(UUIDString)
     /// The session ended; the engine has stopped.

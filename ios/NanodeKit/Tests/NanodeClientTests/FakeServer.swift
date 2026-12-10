@@ -63,6 +63,14 @@ final class FakeServer: Sendable {
         var termOpens: [TermOpen] = []
         var keychainCheck: (@Sendable (String) -> Bool)?
         var tokenUseViolations = 0
+        /// Each thread's background tasks, as the machine reports them.
+        var tasks: [UUIDString: [TaskInfo]] = [:]
+        /// Each task's output, by task id.
+        var taskOutputs: [String: String] = [:]
+        /// The task routes answer 503 (the machine does not answer).
+        var tasksUnavailable = false
+        /// `GET …/tasks` reads the list when it arrives and answers when released.
+        var holdTaskLists = false
     }
 
     let state = Mutex(State())
@@ -70,6 +78,7 @@ final class FakeServer: Sendable {
     let userID = UUIDString.random()
     let refreshGate = AsyncQueue<Int>()
     let listGate = AsyncQueue<Int>()
+    let taskListGate = AsyncQueue<Int>()
 
     /// Let every held `GET /v1/threads` answer.
     func releaseLists() {
@@ -350,7 +359,8 @@ final class FakeServer: Sendable {
             }
             c.push(.event(event))
         }
-        c.push(.caughtUp(CaughtUp(threadID: tid, seq: last, openItems: open)))
+        let tasks = state.withLock { $0.tasks[tid] ?? [] }
+        c.push(.caughtUp(CaughtUp(threadID: tid, seq: last, openItems: open, tasks: tasks)))
         state.withLock { _ = $0.subscribed[c.id, default: []].insert(tid) }
     }
 
@@ -365,6 +375,76 @@ final class FakeServer: Sendable {
     }
 
     var messageCount: Int { state.withLock { $0.clientMsgIDs.count } }
+
+    // MARK: - Background tasks
+
+    /// A task starts: listed, and `task.started` appended.
+    func startTask(_ tid: UUIDString, _ taskID: String, notify: Bool = true, itemID: String? = nil, output: String = "") {
+        let info = TaskInfo(
+            taskID: taskID, title: "Task \(taskID)", command: "run \(taskID)", state: .running, notify: notify,
+            startedAt: Timestamp(clock.now()), outputBytes: Int64(output.utf8.count))
+        state.withLock {
+            $0.tasks[tid, default: []].append(info)
+            $0.taskOutputs[taskID] = output
+        }
+        var data: [String: JSONValue] = [
+            "task_id": .string(taskID), "title": .string(info.title), "command": .string(info.command),
+            "notify": .bool(notify),
+        ]
+        if let itemID { data["item_id"] = .string(itemID) }
+        append(tid, "task.started", .object(data))
+    }
+
+    /// A task ends: its listing changes, and `task.ended` is appended.
+    func endTask(_ tid: UUIDString, _ taskID: String, _ status: TaskEndStatus, exitCode: Int? = nil, by: TaskStoppedBy? = nil) {
+        let now = Timestamp(clock.now())
+        let started = state.withLock { s -> Timestamp? in
+            guard let i = s.tasks[tid]?.firstIndex(where: { $0.taskID == taskID }) else { return nil }
+            s.tasks[tid]![i].state = status.taskState
+            s.tasks[tid]![i].exitCode = exitCode
+            s.tasks[tid]![i].endedAt = now
+            return s.tasks[tid]![i].startedAt
+        }
+        let ms = started.map { now.millisecondsSince1970 - $0.millisecondsSince1970 } ?? 0
+        var data: [String: JSONValue] = ["task_id": .string(taskID), "status": .string(status.rawValue), "duration_ms": .int(ms)]
+        if let exitCode { data["exit_code"] = .int(Int64(exitCode)) }
+        if let by { data["stopped_by"] = .string(by.rawValue) }
+        append(tid, "task.ended", .object(data))
+    }
+
+    private func taskRoute(_ method: String, _ tid: UUIDString?, _ rest: [String], _ query: [String: String]) async throws
+        -> (Int, [String: String], Data)
+    {
+        guard let tid, let thread = thread(tid) else { return (404, [:], errorBody("thread_not_found")) }
+        guard thread.state == .active else { return (409, [:], errorBody("thread_not_active")) }
+        if state.withLock({ $0.tasksUnavailable }) { return (503, [:], errorBody("unavailable")) }
+        let tasks = state.withLock { $0.tasks[tid] ?? [] }
+        switch (method, rest.count) {
+        case ("GET", 0):
+            if state.withLock({ $0.holdTaskLists }) { _ = try await taskListGate.pop() }
+            return (200, [:], encoded(TaskList(tasks: tasks)))
+        case ("GET", 2) where rest[1] == "output":
+            guard let task = tasks.first(where: { $0.taskID == rest[0] }) else { return (404, [:], errorBody("not_found")) }
+            let log = Array(state.withLock { $0.taskOutputs[task.taskID] ?? "" }.utf8)
+            let limit = Int(min(Int64(query["limit"] ?? "") ?? taskOutputDefaultBytes, taskOutputMaxBytes))
+            let start = query["offset"].flatMap { Int($0) }.map { min($0, log.count) } ?? max(0, log.count - limit)
+            let end = min(log.count, start + limit)
+            return (
+                200, [:],
+                encoded(
+                    TaskOutput(
+                        taskID: task.taskID, text: String(decoding: log[start..<end], as: UTF8.self), offset: Int64(start),
+                        nextOffset: Int64(end), totalBytes: Int64(log.count), state: task.state, exitCode: task.exitCode))
+            )
+        case ("POST", 2) where rest[1] == "stop":
+            guard let task = tasks.first(where: { $0.taskID == rest[0] }) else { return (404, [:], errorBody("not_found")) }
+            if task.state == .running { endTask(tid, task.taskID, .stopped, by: .user) }
+            let now = state.withLock { $0.tasks[tid]!.first { $0.taskID == task.taskID }! }
+            return (200, [:], encoded(TaskStopped(task: now)))
+        default:
+            return (404, [:], errorBody("not_found"))
+        }
+    }
 
     // MARK: - HTTP
 
@@ -528,6 +608,8 @@ final class FakeServer: Sendable {
                 200, [:],
                 encoded(Me(userID: userID, settings: Settings(defaultModel: "m"), limits: Limits(maxActiveThreads: 10)))
             )
+        case _ where segments.count >= 4 && segments[1] == "threads" && segments[3] == "tasks":
+            return try await taskRoute(method, pathID, Array(segments.dropFirst(4)), query)
         case _ where method == "DELETE" && segments.prefix(2) == ["v1", "devices"]:
             return (204, [:], Data())
         default:
