@@ -6,6 +6,7 @@ struct ThreadView: View {
     let state: ThreadScreenState
     let actions: ThreadActions
     let workspace: WorkspaceActions
+    let tasks: TaskActions
     let openSidebar: () -> Void
     let openMachine: () -> Void
     @Binding var sheetUp: Bool
@@ -18,6 +19,10 @@ struct ThreadView: View {
     /// The user is writing a message: the composer is open on the keyboard.
     @State private var writing = false
     @State private var workspaceMode: WorkspaceMode?
+    /// The Tasks sheet, and what it opened on.
+    @State private var tasksRoute: TasksRoute?
+    /// The subagent whose sheet is up.
+    @State private var presentedAgentID: String?
     @Environment(\.openURL) private var systemOpenURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -28,6 +33,15 @@ struct ThreadView: View {
         if let p = state.pendingApproval, p.id == id { return p }
         for entry in state.entries.reversed() {
             if case .approval(let a) = entry, a.id == id { return a }
+        }
+        return nil
+    }
+
+    /// The subagent the sheet shows, as the timeline has it now.
+    private var presentedAgent: AgentState? {
+        guard let id = presentedAgentID else { return nil }
+        for entry in state.entries.reversed() {
+            if case .agents(let card) = entry, let agent = card.agents.first(where: { $0.id == id }) { return agent }
         }
         return nil
     }
@@ -47,10 +61,10 @@ struct ThreadView: View {
                     loadOlder: actions.loadOlder,
                     loadChanges: actions.loadChanges,
                     openChanges: { workspaceMode = .changes },
-                    openTerminal: { id in
-                        actions.openTerminal(id)
-                        openMachine()
-                    }
+                    openTerminal: openTerminal,
+                    openTask: { tasksRoute = .output(taskID: $0) },
+                    openAgent: { presentedAgentID = $0 },
+                    openThread: actions.openThread
                 )
             )
             .environment(\.openURL, OpenURLAction { url in
@@ -59,7 +73,17 @@ struct ThreadView: View {
                 pendingLink = url.absoluteString
                 return .handled
             })
-            .safeAreaBar(edge: .top, spacing: 0) { header }
+            .safeAreaBar(edge: .top, spacing: 0) {
+                VStack(spacing: 0) {
+                    header
+                    if let origin = state.origin {
+                        OriginChip(origin: origin, open: actions.openThread)
+                            .padding(.horizontal, Layout.edge)
+                            .padding(.top, -Spacing.s)
+                            .transition(.opacity)
+                    }
+                }
+            }
             .safeAreaBar(edge: .bottom, spacing: 0) { bottomBar }
 
             if state.machine.status == .agentDriving && !sheetUp {
@@ -99,6 +123,8 @@ struct ThreadView: View {
         .onAppear {
             actions.markRead()
             if let mode = DemoLaunch.takeWorkspaceMode() { workspaceMode = mode }
+            if let route = DemoLaunch.takeTasksRoute() { tasksRoute = route }
+            if let agentID = DemoLaunch.takeAgentSheet() { presentedAgentID = agentID }
             if DemoLaunch.takeMachineSheet() { presentMachineSheet() }
         }
         .onChange(of: state.entries.count) { _, _ in actions.markRead() }
@@ -112,7 +138,35 @@ struct ThreadView: View {
                 asleep: state.machine.status.isOff || state.machine.status == .failed,
                 actions: workspace)
         }
+        .sheet(item: $tasksRoute) { route in
+            TasksSheet(threadID: state.id, route: route, tasks: state.tasks, actions: tasks)
+        }
+        .sheet(isPresented: Binding(get: { presentedAgent != nil }, set: { if !$0 { presentedAgentID = nil } })) {
+            if let agent = presentedAgent {
+                AgentSheet(
+                    agent: agent,
+                    openTerminal: { id in
+                        presentedAgentID = nil
+                        openTerminal(id)
+                    },
+                    openTask: { id in
+                        presentedAgentID = nil
+                        tasksRoute = .output(taskID: id)
+                    })
+            }
+        }
+        // The model samples a thread's running tasks only while they are
+        // on screen, which is while this thread is and something runs.
+        .onChange(of: state.tasks.running.isEmpty, initial: true) { _, none in
+            tasks.watch(state.id, !none)
+        }
+        .onDisappear { tasks.watch(state.id, false) }
         .linkConfirmation($pendingLink) { url in systemOpenURL(url) }
+    }
+
+    private func openTerminal(_ id: String) {
+        actions.openTerminal(id)
+        openMachine()
     }
 
     private func present(_ approvalID: String) {
@@ -156,7 +210,7 @@ struct ThreadView: View {
         ) {
             IconButton(label: "Threads", action: openSidebar) { MenuGlyph() }
         } trailing: {
-            WorkspaceButton(open: { workspaceMode = $0 })
+            WorkspaceButton(open: { workspaceMode = $0 }, openTasks: { tasksRoute = .list })
             MachineButton(machine: state.machine, action: openMachine)
         }
     }
@@ -180,13 +234,24 @@ struct ThreadView: View {
 
     private var bottomBar: some View {
         VStack(spacing: Spacing.s) {
+            // Writing, the keyboard has the bottom: the dock steps aside.
+            if !writing {
+                TaskDock(tasks: state.tasks, open: { tasksRoute = .output(taskID: $0) })
+                    // The dock runs to the screen's edges; its chips start
+                    // on the bars' own edge.
+                    .padding(.horizontal, -Layout.edge)
+            }
             if let status = state.status {
-                StatusPill(status: status, action: { action in
-                    switch action {
-                    case .stop, .stopWaiting: actions.abort()
-                    case .review: if let id = state.pendingApproval?.id { present(id) }
-                    }
-                })
+                StatusPill(
+                    status: status,
+                    action: { action in
+                        switch action {
+                        case .stop, .stopWaiting: actions.abort()
+                        case .review: if let id = state.pendingApproval?.id { present(id) }
+                        }
+                    },
+                    openTask: { tasksRoute = .output(taskID: $0) }
+                )
                 .transition(.opacity.combined(with: .offset(y: Spacing.s)))
             }
             Composer(
@@ -203,14 +268,17 @@ struct ThreadView: View {
     }
 }
 
-/// The header's workspace button: the files and the changes.
+/// The header's workspace button: what is on the thread's machine. Its
+/// files, its changes, and the tasks running on it.
 private struct WorkspaceButton: View {
     let open: (WorkspaceMode) -> Void
+    let openTasks: () -> Void
 
     var body: some View {
         Menu {
             Button("Files", systemImage: "folder") { open(.files) }
             Button("Changes", systemImage: "plusminus") { open(.changes) }
+            Button("Tasks", systemImage: "square.stack.3d.up") { openTasks() }
         } label: {
             Glyph("folder").iconControl(.glass)
         }

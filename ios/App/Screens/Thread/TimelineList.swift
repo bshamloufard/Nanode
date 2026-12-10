@@ -12,6 +12,12 @@ struct TimelineHandlers {
     var openChanges: () -> Void
     /// A step's "Open in terminal".
     var openTerminal: (String) -> Void = { _ in }
+    /// A task's output: a step's "Open output", a task's line.
+    var openTask: (_ taskID: String) -> Void = { _ in }
+    /// A row of the Agents card: that agent's steps and result.
+    var openAgent: (_ agentID: String) -> Void = { _ in }
+    /// A thread this thread's agent started.
+    var openThread: (_ threadID: String) -> Void = { _ in }
 }
 
 /// The timeline. Built for streaming: a lazy stack, stable ids and
@@ -25,8 +31,6 @@ struct TimelineList: View, Equatable {
 
     @State private var position = ScrollPosition(idType: String.self)
     @State private var pinned = true
-    @State private var atBottom = true
-    @State private var openedAtBottom = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     nonisolated static func == (a: TimelineList, b: TimelineList) -> Bool {
@@ -55,51 +59,10 @@ struct TimelineList: View, Equatable {
             .padding(.bottom, Spacing.xxl)
             .animation(Motion.rise(reduced: reduceMotion), value: entries.count)
         }
-        .scrollPosition($position)
+        .followsEnd(position: $position, following: $pinned)
         .defaultScrollAnchor(.top, for: .alignment)
         .scrollIndicators(.hidden)
         .scrollDismissesKeyboard(.interactively)
-        .onScrollGeometryChange(for: Bool.self) { geo in
-            geo.contentOffset.y + geo.containerSize.height - geo.contentInsets.bottom
-                >= geo.contentSize.height - 40
-        } action: { _, isAtBottom in
-            atBottom = isAtBottom
-            if isAtBottom { pinned = true }
-        }
-        .onScrollPhaseChange { old, phase in
-            // Only the user's own scrolling decides whether to follow the
-            // bottom; programmatic scrolls (ours) never unpin it.
-            let userPhases: [ScrollPhase] = [.tracking, .interacting, .decelerating]
-            if userPhases.contains(phase) || (userPhases.contains(old) && phase == .idle) {
-                pinned = atBottom
-            }
-        }
-        .onScrollGeometryChange(for: BottomOffset.self) { geo in
-            BottomOffset(
-                contentHeight: geo.contentSize.height,
-                y: max(-geo.contentInsets.top,
-                       geo.contentSize.height - geo.containerSize.height + geo.contentInsets.bottom)
-            )
-        } action: { old, new in
-            // Follow growth to the bottom, at the exact offset: content
-            // shorter than the screen stays at the top.
-            if !openedAtBottom, new.contentHeight > 0 {
-                // Open at the newest entry. (defaultScrollAnchor(.bottom, for:
-                // .initialOffset) misplaces content shorter than the screen.)
-                openedAtBottom = true
-                position.scrollTo(y: new.y)
-                return
-            }
-            guard new.contentHeight > old.contentHeight, pinned else { return }
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) {
-                position.scrollTo(y: new.y)
-            }
-        }
-    }
-
-    private struct BottomOffset: Equatable {
-        var contentHeight: CGFloat
-        var y: CGFloat
     }
 
     private var olderLoader: some View {
@@ -132,7 +95,7 @@ struct TimelineRow: View, Equatable {
         case .trigger(let s): TriggerRow(state: s)
         case .reasoning(let s): ReasoningRow(state: s)
         case .agentText(let s): AgentTextRow(state: s)
-        case .steps(let s): StepsCard(state: s, openTerminal: handlers.openTerminal)
+        case .steps(let s): StepsCard(state: s, openTerminal: handlers.openTerminal, openTask: handlers.openTask)
         case .approval(let s):
             ApprovalCard(
                 state: s,
@@ -145,7 +108,9 @@ struct TimelineRow: View, Equatable {
         case .turnEnd(let s): TurnEndRow(state: s)
         case .changes(let s):
             ChangesCard(state: s, load: { handlers.loadChanges(s.id) }, open: handlers.openChanges)
-        case .agents, .taskMoment, .startedThread: EmptyView()
+        case .agents(let s): AgentsCard(state: s, open: handlers.openAgent)
+        case .taskMoment(let s): TaskMomentRow(state: s, open: handlers.openTask)
+        case .startedThread(let s): StartedThreadCard(state: s, open: handlers.openThread)
         }
     }
 }

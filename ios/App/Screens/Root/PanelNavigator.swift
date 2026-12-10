@@ -338,6 +338,7 @@ private struct MainPanel: View {
                     state: thread,
                     actions: model.threadActions,
                     workspace: model.workspaceActions,
+                    tasks: model.taskActions,
                     openSidebar: openSidebar,
                     openMachine: openMachine,
                     sheetUp: $decisionSheetUp
