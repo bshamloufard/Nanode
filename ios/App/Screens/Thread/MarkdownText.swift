@@ -106,6 +106,13 @@ nonisolated enum MarkdownBlocks {
         return line
     }
 
+    /// The words of some Markdown without its markers, for a preview of a
+    /// line or two where a code span's backticks would only be noise.
+    static func words(_ raw: String) -> String {
+        let lines = raw.split(separator: "\n", omittingEmptySubsequences: true).map { rewrite(String($0)) }
+        return String(inline(lines.joined(separator: "\n")).characters)
+    }
+
     private static func inline(_ raw: String) -> AttributedString {
         // While text streams, close an unfinished ** or ` so the markers
         // never flash as literal characters.

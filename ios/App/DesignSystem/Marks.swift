@@ -205,11 +205,16 @@ struct RollingLine<Content: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        content
-            .id(key)
-            .transition(reduceMotion ? .opacity : .push(from: .bottom))
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .clipped()
-            .animation(Motion.disclose, value: key)
+        // The box stays; the line inside it is what comes and goes, so
+        // the one leaving is clipped by the box and never drawn over a
+        // neighbour.
+        ZStack(alignment: .leading) {
+            content
+                .id(key)
+                .transition(reduceMotion ? .opacity : .push(from: .bottom))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .clipped()
+        .animation(Motion.disclose, value: key)
     }
 }

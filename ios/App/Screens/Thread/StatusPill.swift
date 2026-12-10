@@ -56,16 +56,33 @@ struct StatusPill: View {
 
     private var words: some View {
         VStack(alignment: .leading, spacing: Spacing.xxs) {
-            label
-                .type(.callout)
-                .foregroundStyle(status.tone == .idle ? Palette.textSecondary : Palette.text)
-            if let line = status.line {
-                RollingLine(key: line.text) {
-                    Text(line.text)
-                        .type(line.isOutput ? .monoSmall : .caption)
-                        .foregroundStyle(Palette.textTertiary)
+            Group {
+                if status.line == nil {
+                    label
+                } else {
+                    // With a second line the clock moves down to it, and
+                    // the words (which name a task) get the whole width.
+                    Text(status.text)
                         .lineLimit(1)
-                        .truncationMode(.tail)
+                        .minimumScaleFactor(0.9)
+                }
+            }
+            .type(.callout)
+            .foregroundStyle(status.tone == .idle ? Palette.textSecondary : Palette.text)
+            if let line = status.line {
+                HStack(alignment: .firstTextBaseline, spacing: Spacing.s - Spacing.xxs) {
+                    if let since = status.since {
+                        clock(since)
+                            .type(.caption, weight: .medium)
+                            .foregroundStyle(Palette.textSecondary)
+                    }
+                    RollingLine(key: line.text) {
+                        Text(line.text)
+                            .type(line.isOutput ? .monoSmall : .caption)
+                            .foregroundStyle(Palette.textTertiary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
             }
         }
@@ -75,8 +92,8 @@ struct StatusPill: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// The words, then the clock. The clock never gives way: a long task
-    /// title is cut short before the time is.
+    /// The words, then the clock. The clock never gives way: long words
+    /// are cut short before the time is.
     @ViewBuilder
     private var label: some View {
         if let since = status.since {
@@ -84,17 +101,22 @@ struct StatusPill: View {
                 Text(status.text)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                TimelineView(.periodic(from: since, by: 1)) { context in
-                    Text(" · \(Self.clock(context.date.timeIntervalSince(since)))")
-                        .monospacedDigit()
-                        .lineLimit(1)
-                }
-                .fixedSize()
-                .layoutPriority(1)
+                Text(" · ")
+                clock(since)
             }
         } else {
             Text(status.text).lineLimit(1)
         }
+    }
+
+    private func clock(_ since: Date) -> some View {
+        TimelineView(.periodic(from: since, by: 1)) { context in
+            Text(Self.clock(context.date.timeIntervalSince(since)))
+                .monospacedDigit()
+                .lineLimit(1)
+        }
+        .fixedSize()
+        .layoutPriority(1)
     }
 
     @ViewBuilder
