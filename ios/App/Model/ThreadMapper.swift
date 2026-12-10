@@ -45,6 +45,15 @@ nonisolated struct ThreadInputs: Sendable {
     /// What `GET /v1/models` lists, in the picker's order.
     var models: [ModelChoice] = []
     var modelChange: ModelChange?
+    /// The thread's background tasks, as the engine holds them.
+    var tasks: [BackgroundTask] = []
+    /// What the task watcher has seen of each running task, by task id.
+    var taskSamples: [String: TaskSample] = [:]
+    /// The thread list, for the threads this one started and the one that
+    /// started it: their rows are drawn as the sidebar draws them.
+    var threads: [NanodeThread] = []
+    /// Threads known to have an approval waiting, as the sidebar has them.
+    var needsDecision: Set<String> = []
 }
 
 /// Pure functions from what the backend sent to what the screens show.
@@ -58,47 +67,140 @@ nonisolated enum ThreadMapper {
         let thread = input.thread
         let timeline = input.timeline
         let asleep = thread.map { isAsleep($0.state) } ?? false
+        let listed = threadsByID(input.threads)
 
-        var entries: [TimelineEntry] = []
-        var steps: [StepState] = []
-        var stepsID = ""
         var seenClientMsgIDs = Set<String>()
         var lastToolLine: String?
 
+        // A run of tool calls is read in order into cards. A main call joins
+        // the open Steps card; a `run_subagent` call joins the open Agents
+        // card; either one starting a new card closes the other kind, so
+        // cards keep the order of their first calls (Steps, Agents, Steps
+        // for calls, a fan-out, then calls again). A subagent's own calls go
+        // into its row wherever its card is; they neither open nor close a
+        // card. Cards are kept apart from the entries while they grow, so a
+        // call is appended in place.
+        enum Piece { case entry(TimelineEntry), steps(Int), agents(Int) }
+        var pieces: [Piece] = []
+        var stepCards: [(id: String, steps: [StepState])] = []
+        var agentCards: [(id: String, agents: [AgentState])] = []
+        var openSteps: Int?
+        var openAgents: Int?
+        /// Each subagent's card and row.
+        var agentRows: [String: (card: Int, row: Int)] = [:]
+        /// Calls of a subagent whose own item comes later: a page that
+        /// starts mid-fan-out holds only completed items, and a subagent's
+        /// calls complete before it does.
+        var earlyCalls: [String: [StepState]] = [:]
+        let owners = Set(timeline.entries.compactMap { entry -> String? in
+            guard case .item(let item) = entry.kind, case .toolCall(let call) = item.item.detail,
+                  call.channel == .agent else { return nil }
+            return item.item.id
+        })
+        /// Task lines met inside a run: they go after it, so a task ending
+        /// while the agent works does not cut its card in two.
+        var heldLines: [TimelineEntry] = []
+        let taskOfItem = Dictionary(
+            input.tasks.compactMap { task in task.itemID.map { ($0, task.id) } }, uniquingKeysWith: { first, _ in first })
+
+        func add(_ entry: TimelineEntry) {
+            pieces.append(.entry(entry))
+        }
+        /// The run of tool calls is over: the task lines met in it follow it.
         func flushSteps() {
-            guard !steps.isEmpty else { return }
-            entries.append(.steps(StepsState(id: stepsID, steps: steps)))
-            steps = []
+            openSteps = nil
+            openAgents = nil
+            pieces.append(contentsOf: heldLines.map(Piece.entry))
+            heldLines = []
+        }
+        func addStep(_ step: StepState, entryID: String) {
+            if let open = openSteps {
+                stepCards[open].steps.append(step)
+            } else {
+                openSteps = stepCards.count
+                openAgents = nil
+                stepCards.append((entryID, [step]))
+                pieces.append(.steps(stepCards.count - 1))
+            }
+        }
+        func addLine(_ entry: TimelineEntry) {
+            if openSteps != nil || openAgents != nil { heldLines.append(entry) } else { add(entry) }
         }
 
         for entry in timeline.entries {
             switch entry.kind {
-            case .taskStarted, .taskEnded, .threadSpawned:
-                // Background work: mapped in the next change.
-                continue
+            case .taskStarted(let started):
+                // A task a step started is that step's to show.
+                guard started.itemID == nil else { continue }
+                addLine(.taskMoment(TaskMomentState(
+                    id: entry.id, taskID: started.taskID, title: started.title, kind: .started, durationText: nil)))
+
+            case .taskEnded(let ended, let started):
+                let known = input.tasks.first { $0.id == ended.taskID }
+                let status = taskStatus(ended.status.taskState, exitCode: ended.exitCode, stoppedBy: ended.stoppedBy)
+                addLine(.taskMoment(TaskMomentState(
+                    id: entry.id, taskID: ended.taskID, title: started?.title ?? known?.info.title ?? "A task",
+                    kind: .ended(status), durationText: taskDurationText(ended.durationMs, status: status))))
+
+            case .threadSpawned(let spawned):
+                // A card, like an artifact: it ends the run of steps.
+                flushSteps()
+                add(.startedThread(StartedThreadState(
+                    id: entry.id, threadID: spawned.threadID.rawValue, title: spawned.title,
+                    row: listed[spawned.threadID].flatMap {
+                        listedRow($0, listed: listed, needsDecision: input.needsDecision, now: now)
+                    })))
+
             case .item(let item):
                 switch item.item.detail {
+                case .toolCall(let call) where call.channel == .agent:
+                    var agent = self.agent(item, call: call)
+                    agent.steps = earlyCalls.removeValue(forKey: item.item.id) ?? []
+                    if let open = openAgents {
+                        agentRows[item.item.id] = (open, agentCards[open].agents.count)
+                        agentCards[open].agents.append(agent)
+                    } else {
+                        openAgents = agentCards.count
+                        openSteps = nil
+                        agentRows[item.item.id] = (agentCards.count, 0)
+                        agentCards.append((item.item.id, [agent]))
+                        pieces.append(.agents(agentCards.count - 1))
+                    }
                 case .toolCall(let call):
-                    if steps.isEmpty { stepsID = entry.id }
-                    let step = self.step(item, call: call, held: input.streaming[item.item.id]?[.toolOutput])
+                    let step = self.step(
+                        item, call: call, held: input.streaming[item.item.id]?[.toolOutput],
+                        taskID: taskOfItem[item.item.id])
+                    if let owner = call.agentID {
+                        // Never the main agent's own: in its subagent's row,
+                        // or nowhere when that subagent is not loaded.
+                        if let slot = agentRows[owner] {
+                            agentCards[slot.card].agents[slot.row].steps.append(step)
+                        } else if owners.contains(owner) {
+                            earlyCalls[owner, default: []].append(step)
+                        } else {
+                            continue
+                        }
+                        lastToolLine = step.detail ?? step.title
+                        continue
+                    }
                     lastToolLine = step.detail ?? step.title
-                    steps.append(step)
+                    addStep(step, entryID: entry.id)
                 case .unknown:
-                    if steps.isEmpty { stepsID = entry.id }
-                    steps.append(StepState(
+                    addStep(StepState(
                         id: item.item.id, title: item.item.title.isEmpty ? "Step" : item.item.title,
                         status: stepStatus(item.state, tool: nil), detail: nil, output: nil,
-                        outputTruncated: false, durationText: nil, exitCode: nil, terminalID: nil))
+                        outputTruncated: false, durationText: nil, exitCode: nil, terminalID: nil),
+                        entryID: entry.id)
                 case .agentMessage(let text):
                     flushSteps()
                     let shown = item.state == .completed ? text : (input.streaming[item.item.id]?[.text] ?? text)
                     if shown.isEmpty && item.state != .open { continue }
-                    entries.append(.agentText(AgentTextState(
+                    add(.agentText(AgentTextState(
                         id: item.item.id, text: shown, streaming: item.state == .open)))
                 case .reasoning(let text):
                     flushSteps()
                     let shown = item.state == .completed ? text : (input.streaming[item.item.id]?[.reasoning] ?? text)
-                    entries.append(.reasoning(ReasoningState(
+                    add(.reasoning(ReasoningState(
                         id: item.item.id, text: shown, streaming: item.state == .open,
                         durationText: duration(from: item.startedAt, to: item.completedAt))))
                 }
@@ -106,15 +208,15 @@ nonisolated enum ThreadMapper {
             case .userMessage(let message, let fate):
                 flushSteps()
                 seenClientMsgIDs.insert(message.clientMsgID)
-                entries.append(.userMessage(UserMessageState(
+                add(.userMessage(UserMessageState(
                     id: String(entry.seq), text: message.text, isSteer: message.mode == .steer,
                     fate: self.fate(fate, asleep: asleep))))
 
             case .trigger(let trigger, let fate):
                 flushSteps()
-                entries.append(.trigger(TriggerState(
+                add(.trigger(TriggerState(
                     id: String(entry.seq), source: sourceName(trigger.source), summary: trigger.summary,
-                    prompt: trigger.text.isEmpty ? nil : trigger.text,
+                    prompt: triggerPrompt(trigger),
                     runURL: entry.runURL.flatMap(webURL), fate: self.fate(fate, asleep: asleep))))
 
             case .approval(let request, let resolution):
@@ -123,40 +225,48 @@ nonisolated enum ThreadMapper {
                 if state.resolution == .pending, input.answeredApprovals.contains(state.id) {
                     state.resolution = .cancelled(by: "sending")
                 }
-                entries.append(.approval(state))
+                add(.approval(state))
 
             case .artifact(let artifact):
                 flushSteps()
                 var card = self.artifact(artifact, now: now)
                 if input.expiredArtifacts.contains(card.id) { card.expired = true }
-                entries.append(.artifact(card))
+                add(.artifact(card))
 
             case .notice(let notice):
                 flushSteps()
-                entries.append(.notice(NoticeState(
+                add(.notice(NoticeState(
                     id: String(entry.seq), level: level(notice.level), text: noticeText(notice))))
 
             case .gitPushed(let push):
                 flushSteps()
-                entries.append(.quiet(QuietState(id: String(entry.seq), text: pushedText(push), mono: true)))
+                add(.quiet(QuietState(id: String(entry.seq), text: pushedText(push), mono: true)))
 
             case .threadState(let change):
                 if let text = stateLine(change) {
                     flushSteps()
-                    entries.append(.quiet(QuietState(id: String(entry.seq), text: text, mono: false)))
+                    add(.quiet(QuietState(id: String(entry.seq), text: text, mono: false)))
                 }
 
             case .restored:
                 flushSteps()
-                entries.append(.quiet(QuietState(
+                add(.quiet(QuietState(
                     id: String(entry.seq), text: "Restored on a new machine", mono: false)))
 
             case .turnEnded(let end):
                 flushSteps()
-                entries.append(.turnEnd(turnEnd(end, id: String(entry.seq))))
+                add(.turnEnd(turnEnd(end, id: String(entry.seq))))
             }
         }
         flushSteps()
+
+        var entries: [TimelineEntry] = pieces.map { piece in
+            switch piece {
+            case .entry(let entry): entry
+            case .steps(let i): .steps(StepsState(id: stepCards[i].id, steps: stepCards[i].steps))
+            case .agents(let i): .agents(AgentsState(id: agentCards[i].id, agents: agentCards[i].agents))
+            }
+        }
 
         // What the user sent that the log does not hold yet.
         for send in input.pending where !seenClientMsgIDs.contains(send.clientMsgID) {
@@ -166,13 +276,14 @@ nonisolated enum ThreadMapper {
                 id: "pending-" + send.clientMsgID, text: send.text, isSteer: send.isSteer, fate: fate)))
         }
 
-        let pendingApproval = timeline.pendingApprovals.first
-            .map { approval($0, resolution: nil) }
-            .flatMap { input.answeredApprovals.contains($0.id) ? nil : $0 }
+        let pendingApproval = self.pendingApproval(input)
         let working = timeline.openTurn != nil || !timeline.openItems.isEmpty
-        let status = statusPill(
+        var status = statusPill(
             thread: thread, timeline: timeline, needsDecision: pendingApproval != nil,
             working: working, hasQueued: !input.pending.isEmpty)
+        if pendingApproval == nil, let wait = turnWait(input), now >= wait.from {
+            status = waitingPill(wait, input: input, since: timeline.openTurn?.startedAt.date, now: now)
+        }
 
         let tone: Tone = pendingApproval != nil ? .user : (status?.tone ?? .idle)
         let desktop = input.desktop ?? timeline.desktop
@@ -192,7 +303,9 @@ nonisolated enum ThreadMapper {
             connection: input.connection,
             isLoadingOlder: input.isLoadingOlder,
             hasOlder: input.hasOlder,
-            model: model(thread: thread, models: input.models, change: input.modelChange))
+            model: model(thread: thread, models: input.models, change: input.modelChange),
+            tasks: tasks(input),
+            origin: origin(of: thread, listed: listed, needsDecision: input.needsDecision, now: now))
     }
 
     /// What the next turn runs on: a change picked here until the thread
@@ -207,7 +320,228 @@ nonisolated enum ThreadMapper {
         return ThreadModelState(models: models, current: current, effort: effort)
     }
 
+    /// The approval the decision sheet shows: the oldest pending one not
+    /// already answered here.
+    private static func pendingApproval(_ input: ThreadInputs) -> ApprovalState? {
+        input.timeline.pendingApprovals.first
+            .map { approval($0, resolution: nil) }
+            .flatMap { input.answeredApprovals.contains($0.id) ? nil : $0 }
+    }
+
+    // MARK: Background work
+
+    /// How long a message from the agent must have been complete before the
+    /// turn reads as waiting: text and the tool call after it come in one
+    /// answer, a moment apart, and the pill must not flicker between them.
+    static let settleTime: TimeInterval = 1
+    /// How long a task the turn waits for must print nothing before the
+    /// pill says so.
+    static let quietAfter: TimeInterval = 60
+
+    /// A turn waiting for background tasks.
+    struct TurnWait: Equatable {
+        /// The running tasks with `notify`, oldest first.
+        var tasks: [BackgroundTask]
+        /// From when the pill says so (see ``settleTime``).
+        var from: Date
+    }
+
+    /// Whether the open turn only waits for tasks (handoff, section 2.1): a
+    /// turn is open, no item is open, a running task has `notify`, and the
+    /// newest thing in the turn is a completed message from the agent.
+    /// After anything else (a tool's result, an input taken into the turn,
+    /// a task the agent is told about ending) the model is about to run
+    /// again, which is "Working". A pending approval is the caller's: it
+    /// comes first.
+    static func turnWait(_ input: ThreadInputs) -> TurnWait? {
+        let timeline = input.timeline
+        guard let turn = timeline.openTurn, timeline.openItems.isEmpty else { return nil }
+        let awaited = input.tasks.filter { $0.isRunning && $0.info.notify }.sorted(by: startedFirst)
+        guard !awaited.isEmpty else { return nil }
+        for entry in timeline.entries.reversed() {
+            guard entry.seq > turn.seq else { return nil }
+            switch entry.kind {
+            case .item(let item):
+                guard case .agentMessage = item.item.detail, item.state == .completed,
+                      let completed = item.completedAt else { return nil }
+                return TurnWait(tasks: awaited, from: completed.date.addingTimeInterval(settleTime))
+            case .userMessage(_, let fate), .trigger(_, let fate):
+                // Waiting for the agent, or dropped: the model has not run on it.
+                switch fate {
+                case .queued, .cancelled: continue
+                case .startedTurn, .consumed: return nil
+                }
+            case .taskEnded(let ended, let started):
+                // A task the agent is not told about does not wake it.
+                let notifies = started?.notify ?? input.tasks.first { $0.id == ended.taskID }?.info.notify ?? true
+                if notifies { return nil }
+            default:
+                continue
+            }
+        }
+        return nil
+    }
+
+    private static func startedFirst(_ a: BackgroundTask, _ b: BackgroundTask) -> Bool {
+        a.info.startedAt == b.info.startedAt ? a.id < b.id : a.info.startedAt < b.info.startedAt
+    }
+
+    private static func waitingPill(_ wait: TurnWait, input: ThreadInputs, since: Date?, now: Date) -> StatusPillState {
+        let first = wait.tasks[0]
+        let text: String
+        if wait.tasks.count > 1 {
+            text = "Waiting for \(wait.tasks.count) tasks"
+        } else {
+            text = first.info.title.isEmpty ? "Waiting for a task" : "Waiting for \(first.info.title.cut(28))"
+        }
+        return StatusPillState(
+            tone: .agent, pulsing: false, text: text, since: since, action: .stopWaiting, mark: .orbit,
+            line: waitingLine(first, sample: input.taskSamples[first.id], now: now), taskID: first.id)
+    }
+
+    /// The pill's second line: what the task last printed, else that it
+    /// has printed nothing, else, past a minute, how long it has been quiet.
+    private static func waitingLine(_ task: BackgroundTask, sample: TaskSample?, now: Date) -> StatusLine? {
+        if let line = sample?.lastLine { return .output(line) }
+        if task.info.outputBytes == 0 { return .note("No output yet") }
+        guard let quiet = sample?.quietSince else { return nil }
+        let seconds = now.timeIntervalSince(quiet)
+        guard seconds >= quietAfter else { return nil }
+        let minutes = Int(seconds / 60)
+        return .note("Quiet for " + (minutes < 60 ? "\(minutes)m" : "\(minutes / 60)h"))
+    }
+
+    /// When the thread screen changes with nothing new arriving: the moment
+    /// a turn starts to read as waiting, or the next step of a "Quiet for"
+    /// line. Nil when nothing on it waits on the clock. Clocks counted from
+    /// a `since` are the views' own.
+    static func nextChange(_ input: ThreadInputs, now: Date) -> Date? {
+        guard pendingApproval(input) == nil, let wait = turnWait(input) else { return nil }
+        if now < wait.from { return wait.from }
+        let first = wait.tasks[0]
+        guard let sample = input.taskSamples[first.id], sample.lastLine == nil, first.info.outputBytes > 0,
+              let quiet = sample.quietSince else { return nil }
+        let elapsed = now.timeIntervalSince(quiet)
+        let step: TimeInterval = elapsed < 3600 ? 60 : 3600
+        return quiet.addingTimeInterval(max(quietAfter, ((elapsed / step).rounded(.down) + 1) * step))
+    }
+
+    /// The thread's tasks: running oldest first, ended newest first.
+    static func tasks(_ input: ThreadInputs) -> TasksState {
+        // The routes answer only an active thread and never wake one: the
+        // tasks of a thread that is not active are frozen with its machine.
+        let reach: TaskReach = input.thread?.state != .active
+            ? .asleep : (input.connection == .offline ? .offline : .live)
+        let running = input.tasks.filter(\.isRunning).sorted(by: startedFirst)
+        let ended = input.tasks.filter { !$0.isRunning }.sorted { a, b in
+            let (endA, endB) = (a.info.endedAt ?? a.info.startedAt, b.info.endedAt ?? b.info.startedAt)
+            return endA == endB ? a.id > b.id : endA > endB
+        }
+        return TasksState(
+            running: running.map { taskRow($0, sample: input.taskSamples[$0.id]) },
+            ended: ended.map { taskRow($0, sample: nil) },
+            reach: reach)
+    }
+
+    private static func taskRow(_ task: BackgroundTask, sample: TaskSample?) -> TaskRowState {
+        let status = taskStatus(task.info.state, exitCode: task.info.exitCode, stoppedBy: task.stoppedBy)
+        var row = TaskRowState(
+            id: task.id, title: task.info.title, command: task.info.command, status: status,
+            notifies: task.info.notify, startedAt: task.info.startedAt.date,
+            durationText: task.durationMs.flatMap { taskDurationText($0, status: status) },
+            outputBytes: task.info.outputBytes)
+        if task.isRunning, let sample {
+            row.activity = sample.activity
+            row.lastLine = sample.lastLine
+            row.lastOutputAt = sample.lastOutputAt
+        }
+        return row
+    }
+
+    /// How a task stands, from its state (a report, an output read) or its
+    /// end (`task.ended`). Who stopped it is said only by `task.ended`.
+    static func taskStatus(_ state: TaskState, exitCode: Int?, stoppedBy: TaskStoppedBy?) -> TaskStatus {
+        switch state {
+        case .running: return .running
+        case .exited: return exitCode == 0 ? .finished : .failed(exitCode: exitCode)
+        case .stopped:
+            switch stoppedBy {
+            case .some(.user): return .stopped(by: .user)
+            case .some(.agent): return .stopped(by: .agent)
+            default: return .stopped(by: nil)
+            }
+        case .timedOut: return .timedOut
+        case .lost: return .lost
+        // A state this build does not know: over, and how is not known.
+        default: return .stopped(by: nil)
+        }
+    }
+
+    /// How long an ended task ran. Nil while it runs, and for a task lost
+    /// with its machine, whose clock went with it.
+    static func taskDurationText(_ ms: Int64, status: TaskStatus) -> String? {
+        if status == .running || status == .lost { return nil }
+        return taskDuration(ms)
+    }
+
+    /// "5.0s", "42s", "3m 43s", "1h 2m": the mapper's durations, with a
+    /// tenth under ten seconds (a test run's time matters to the tenth) and
+    /// hours for a long build or a server.
+    static func taskDuration(_ ms: Int64) -> String {
+        let ms = max(0, ms)
+        if ms < 10_000 {
+            let tenths = ms / 100
+            return "\(tenths / 10).\(tenths % 10)s"
+        }
+        let seconds = ms / 1000
+        if seconds < 3600 { return durationText(ms) }
+        let minutes = seconds % 3600 / 60
+        return minutes == 0 ? "\(seconds / 3600)h" : "\(seconds / 3600)h \(minutes)m"
+    }
+
     // MARK: Rows of the thread list
+
+    /// The thread list: newest activity first, a thread another thread's
+    /// agent started marked with that thread's title while it is listed.
+    static func rows(_ threads: [NanodeThread], needsDecision: Set<String>, now: Date = Date()) -> [ThreadRowState] {
+        let listed = threadsByID(threads)
+        return threads
+            .sorted { $0.lastActivityAt.millisecondsSince1970 > $1.lastActivityAt.millisecondsSince1970 }
+            .compactMap { listedRow($0, listed: listed, needsDecision: needsDecision, now: now) }
+    }
+
+    private static func threadsByID(_ threads: [NanodeThread]) -> [UUIDString: NanodeThread] {
+        Dictionary(threads.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// A row as the thread list shows it, with its origin.
+    private static func listedRow(
+        _ thread: NanodeThread, listed: [UUIDString: NanodeThread], needsDecision: Set<String>, now: Date
+    ) -> ThreadRowState? {
+        guard var row = row(thread, needsDecision: needsDecision.contains(thread.id.rawValue), now: now) else {
+            return nil
+        }
+        row.origin = parentRow(of: thread, listed: listed, needsDecision: needsDecision, now: now)?.title
+        return row
+    }
+
+    /// The row of the thread that started this one, while the list shows
+    /// it. A deleted parent leaves the list (and a patch takes
+    /// `parent_thread_id` away); an archived one has no row either.
+    private static func parentRow(
+        of thread: NanodeThread, listed: [UUIDString: NanodeThread], needsDecision: Set<String>, now: Date
+    ) -> ThreadRowState? {
+        guard let id = thread.parentThreadID, let parent = listed[id] else { return nil }
+        return row(parent, needsDecision: needsDecision.contains(id.rawValue), now: now)
+    }
+
+    private static func origin(
+        of thread: NanodeThread?, listed: [UUIDString: NanodeThread], needsDecision: Set<String>, now: Date
+    ) -> ThreadOriginState? {
+        guard let thread, let parent = parentRow(of: thread, listed: listed, needsDecision: needsDecision, now: now)
+        else { return nil }
+        return ThreadOriginState(threadID: parent.id, title: parent.title, tone: parent.tone, pulsing: parent.pulsing)
+    }
 
     /// One row of the thread list, or nil for a thread that is not shown.
     static func row(_ thread: NanodeThread, needsDecision: Bool, now: Date = Date()) -> ThreadRowState? {
@@ -360,7 +694,7 @@ nonisolated enum ThreadMapper {
         }
     }
 
-    private static func step(_ item: TimelineItem, call: ToolCall, held: String?) -> StepState {
+    private static func step(_ item: TimelineItem, call: ToolCall, held: String?, taskID: String?) -> StepState {
         let output: String?
         if item.state == .completed {
             output = call.output?.text
@@ -375,7 +709,29 @@ nonisolated enum ThreadMapper {
             output: (output?.isEmpty ?? true) ? nil : output,
             outputTruncated: call.output?.truncated ?? false,
             durationText: call.durationMs.map(durationText),
-            exitCode: call.exitCode, terminalID: call.terminalID)
+            exitCode: call.exitCode, terminalID: call.terminalID, taskID: taskID)
+    }
+
+    /// A `run_subagent` call (channel `agent`): its input is `{title,
+    /// prompt, context?}`, its output the subagent's last message, or why
+    /// it failed (handoff, section 2.2). Its own calls are added by the
+    /// caller.
+    private static func agent(_ item: TimelineItem, call: ToolCall) -> AgentState {
+        func field(_ key: String) -> String? {
+            call.input[key]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+        }
+        let output = call.output?.text
+        return AgentState(
+            id: item.item.id,
+            title: field("title") ?? (item.item.title.isEmpty ? "Agent" : item.item.title),
+            forked: field("context") == "fork",
+            status: stepStatus(item.state, tool: call.status),
+            prompt: field("prompt"),
+            steps: [],
+            result: item.state == .completed && !(output?.isEmpty ?? true) ? output : nil,
+            startedAt: item.startedAt?.date,
+            durationText: item.state == .open
+                ? nil : (call.durationMs.map(durationText) ?? duration(from: item.startedAt, to: item.completedAt)))
     }
 
     private static func stepStatus(_ state: ItemState, tool: ToolStatus?) -> StepStatus {
@@ -539,12 +895,24 @@ nonisolated enum ThreadMapper {
         return .info
     }
 
+    /// The prompt under a trigger. A thread another thread's agent started
+    /// gets a fixed opening from Nanode, a blank line, then the prompt that
+    /// agent wrote (handoff, section 2.3): only the prompt is shown.
+    private static func triggerPrompt(_ trigger: TriggerReceived) -> String? {
+        var text = trigger.text
+        if trigger.source == .thread, let blank = text.range(of: "\n[ \t]*\n", options: .regularExpression) {
+            text = String(text[blank.upperBound...].drop { $0.isNewline })
+        }
+        return text.isEmpty ? nil : text
+    }
+
     private static func sourceName(_ source: TriggerSource) -> String {
         switch source.rawValue {
         case "github_ci": return "CI"
         case "schedule": return "Schedule"
         case "webhook": return "Webhook"
         case "recovery": return "Recovery"
+        case "thread": return "Thread"
         default: return source.rawValue
         }
     }
