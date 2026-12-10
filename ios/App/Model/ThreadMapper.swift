@@ -441,7 +441,11 @@ nonisolated enum ThreadMapper {
         // tasks of a thread that is not active are frozen with its machine.
         let reach: TaskReach = input.thread?.state != .active
             ? .asleep : (input.connection == .offline ? .offline : .live)
-        let running = input.tasks.filter(\.isRunning).sorted(by: startedFirst)
+        // A paused machine keeps its tasks frozen. One that was shut down
+        // took them with it: they are reported lost when the thread next
+        // wakes, and until then nothing of it is shown as running.
+        let machineGone = input.thread?.state.summary == .cold
+        let running = machineGone ? [] : input.tasks.filter(\.isRunning).sorted(by: startedFirst)
         let ended = input.tasks.filter { !$0.isRunning }.sorted { a, b in
             let (endA, endB) = (a.info.endedAt ?? a.info.startedAt, b.info.endedAt ?? b.info.startedAt)
             return endA == endB ? a.id > b.id : endA > endB
@@ -710,9 +714,11 @@ nonisolated enum ThreadMapper {
         } else {
             output = held ?? call.output?.text
         }
-        // A step that started a task is named for the task; its command
-        // is the detail line, as for any shell step.
-        let task = taskID == nil ? nil : call.input["title"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+        // A step that starts a task is named for the task; its command is
+        // the detail line, as for any shell step. The call says so itself:
+        // the task list forgets old tasks, and a sleeping thread's is not
+        // known at all.
+        let task = call.tool != "task_start" ? nil : call.input["title"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
         let title = task.map { "Start \($0)" } ?? (item.item.title.isEmpty ? call.tool : item.item.title)
         return StepState(
             id: item.item.id, title: title,

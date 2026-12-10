@@ -150,6 +150,17 @@ struct StepsAndAgentsTests {
         // Its step says it started: no line of its own.
         #expect(screen.moments.isEmpty)
     }
+
+    @Test func theStepThatStartsATaskIsNamedForItWithoutTheTaskList() throws {
+        // A thread opened while it sleeps is told of no tasks.
+        var log = Log()
+        try log.startTurn()
+        try log.run(.taskStart("toolu_task", title: "Test suite", command: "npm test"))
+        let step = ThreadMapper.screen(log.inputs(), now: log.now).stepsCards.first?.steps.first
+        #expect(step?.taskID == nil)
+        #expect(step?.title == "Start Test suite")
+        #expect(step?.detail == "npm test")
+    }
 }
 
 @Suite("What the thread is doing, with background tasks")
@@ -364,6 +375,20 @@ struct TaskRowsTests {
         #expect(reach(.cold, .offline) == .asleep)
         #expect(reach(.waking, .live) == .asleep)
         #expect(ThreadMapper.tasks(log.inputs(thread: nil)).reach == .asleep)
+    }
+
+    @Test func aPausedMachineKeepsItsTasksAndAShutDownOneTookThemWithIt() {
+        let log = Log()
+        let tasks = [Log.task("r"), Log.task("e", state: .exited, exitCode: 0)]
+        func shown(_ state: ThreadState) -> TasksState {
+            ThreadMapper.tasks(log.inputs(thread: Log.thread(state: state), tasks: tasks))
+        }
+        #expect(shown(.warm).running.map(\.id) == ["r"])
+        // Nothing of a machine that is gone is shown as running; what had
+        // ended stays.
+        #expect(shown(.cold).running.isEmpty)
+        #expect(shown(.cold).ended.map(\.id) == ["e"])
+        #expect(shown(.failed).running.isEmpty)
     }
 }
 
