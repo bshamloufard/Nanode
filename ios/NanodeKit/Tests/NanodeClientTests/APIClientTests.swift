@@ -127,6 +127,44 @@ import Testing
         #expect(request.timeoutInterval == 100)
     }
 
+    @Test func theTaskRoutes() async throws {
+        let id = UUIDString.random()
+        let task = TaskInfo(
+            taskID: "task 1/a", title: "Dev server", command: "npm run dev", state: .stopped, notify: false,
+            startedAt: Timestamp(millisecondsSince1970: 1_000), endedAt: Timestamp(millisecondsSince1970: 4_200),
+            outputBytes: 18_283)
+        let output = TaskOutput(
+            taskID: task.taskID, text: "ready\n", offset: 18_277, nextOffset: 18_283, totalBytes: 18_283, state: .running)
+        let (api, stub) = scripted([
+            (200, [:], encoded(TaskList(tasks: [task]))), (200, [:], encoded(output)), (200, [:], encoded(output)),
+            (200, [:], encoded(TaskStopped(task: task))),
+            (409, [:], errorBody("thread_not_active")), (404, [:], errorBody("not_found")),
+            (503, [:], errorBody("unavailable")),
+        ])
+        try await api.auth.signIn(email: "dev@example.test", password: "pw-dev")
+
+        #expect(try await api.tasks(id).tasks == [task])
+        #expect(try await api.taskOutput(id, taskID: task.taskID) == output)
+        _ = try await api.taskOutput(id, taskID: task.taskID, offset: 18_277, limit: taskOutputMaxBytes)
+        #expect(try await api.stopTask(id, taskID: task.taskID).task == task)
+        let sent = stub.requests.filter { $0.url?.host == "nanode.test" }
+        #expect(
+            sent.map { "\($0.httpMethod!) \($0.url!.absoluteString)" } == [
+                "GET http://nanode.test/v1/threads/\(id)/tasks",
+                "GET http://nanode.test/v1/threads/\(id)/tasks/task%201%2Fa/output",
+                "GET http://nanode.test/v1/threads/\(id)/tasks/task%201%2Fa/output?offset=18277&limit=262144",
+                "POST http://nanode.test/v1/threads/\(id)/tasks/task%201%2Fa/stop",
+            ])
+
+        // The routes' refusals keep their codes: asleep, gone, the machine not answering.
+        let asleep = await #expect(throws: APIError.self) { try await api.tasks(id) }
+        #expect(asleep?.code == .threadNotActive && asleep?.status == 409)
+        let gone = await #expect(throws: APIError.self) { try await api.stopTask(id, taskID: "x") }
+        #expect(gone?.code == .notFound)
+        let unavailable = await #expect(throws: APIError.self) { try await api.taskOutput(id, taskID: "x") }
+        #expect(unavailable?.code == .unavailable && unavailable?.status == 503)
+    }
+
     @Test func accountDeletingEndsTheSession() async throws {
         let events = collectAuthEvents(auth)
         server.update { $0.meError = (409, "account_deleting") }

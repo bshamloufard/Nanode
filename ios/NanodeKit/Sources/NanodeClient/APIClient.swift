@@ -159,6 +159,29 @@ public final class APIClient: Sendable {
         try await typed("GET", "/v1/threads/\(id)/diff", timeout: Self.diffTimeout)
     }
 
+    /// `GET /v1/threads/{id}/tasks`: the running tasks and the ended ones the
+    /// machine still remembers. Needs an `active` thread (else 409
+    /// `thread_not_active`; it never wakes one).
+    public func tasks(_ id: UUIDString) async throws -> TaskList {
+        try await typed("GET", "/v1/threads/\(id)/tasks")
+    }
+
+    /// `GET /v1/threads/{id}/tasks/{task_id}/output`: a slice of a task's log,
+    /// the last `limit` bytes without `offset`. Needs an `active` thread.
+    public func taskOutput(
+        _ id: UUIDString, taskID: String, offset: Int64? = nil, limit: Int64? = nil
+    ) async throws -> TaskOutput {
+        try await typed(
+            "GET", "/v1/threads/\(id)/tasks/\(Self.segment(taskID))/output",
+            query: TaskOutputQuery(offset: offset, limit: limit).queryItems)
+    }
+
+    /// `POST /v1/threads/{id}/tasks/{task_id}/stop`: stops a running task;
+    /// safe to repeat. Needs an `active` thread.
+    public func stopTask(_ id: UUIDString, taskID: String) async throws -> TaskStopped {
+        try await typed("POST", "/v1/threads/\(id)/tasks/\(Self.segment(taskID))/stop")
+    }
+
     /// `POST /v1/threads/{id}/desktop/live-view`: a signed URL that is the
     /// credential to the desktop. Keep it in memory only.
     public func liveView(_ id: UUIDString) async throws -> LiveView {
