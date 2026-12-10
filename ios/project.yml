@@ -126,6 +126,7 @@ targets:
       # The thread mapper and the view state it draws (background work).
       - path: App/Model/ThreadMapper.swift
       - path: App/Model/TaskSampler.swift
+      - path: App/Model/TaskLog.swift
       - path: App/Model/TaskProblems.swift
       - path: App/ViewState/BackgroundState.swift
       - path: App/ViewState/SidebarState.swift
