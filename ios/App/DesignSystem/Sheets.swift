@@ -94,9 +94,10 @@ extension View {
     // MARK: - System sheets
 
     /// A system sheet's presentation: full height, the grabber, the
-    /// surface colour.
+    /// surface colour, the app's text sizes.
     func appSheet() -> some View {
-        presentationDetents([.large])
+        appTextSizes()
+            .presentationDetents([.large])
             .presentationDragIndicator(.visible)
             .presentationBackground(Palette.background)
     }

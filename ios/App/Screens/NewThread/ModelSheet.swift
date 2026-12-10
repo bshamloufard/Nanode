@@ -92,6 +92,7 @@ struct ModelSheet: View {
         }
         // As tall as the first page, so it reads as a menu over the
         // composer rather than a place of its own.
+        .appTextSizes()
         .presentationDetents([.height(height + Self.chrome), .large])
         .presentationDragIndicator(.visible)
         .presentationBackground(Palette.background)

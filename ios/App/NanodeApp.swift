@@ -41,7 +41,7 @@ struct NanodeApp: App {
             RootView(model: model)
                 .preferredColorScheme(.dark)
                 .tint(Palette.text)
-                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                .appTextSizes()
                 // `nanode://github-link?code=…`: taken only while a GitHub
                 // linking this app started is in progress; ignored otherwise.
                 .onOpenURL { url in (model as? LiveAppModel)?.handleIncomingURL(url) }

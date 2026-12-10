@@ -138,3 +138,12 @@ extension View {
         font(.system(size: size.points, weight: weight ?? size.weight))
     }
 }
+
+extension View {
+    /// The text sizes the app lays out for. A system sheet is its own
+    /// presentation and does not take the window's limit, so the window
+    /// and every sheet apply this one.
+    func appTextSizes() -> some View {
+        dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+    }
+}
