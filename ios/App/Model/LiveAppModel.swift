@@ -61,6 +61,11 @@ final class LiveAppModel: AppModel {
     /// Model changes go out one at a time, in the order they were picked.
     @ObservationIgnored private var modelTask: Task<Void, Never>?
     @ObservationIgnored private var modelRequests = 0
+    /// Samples the open thread's running tasks while they are on screen.
+    @ObservationIgnored private let taskWatcher = TaskWatcher()
+    /// One redraw set for when the thread screen changes by the clock alone
+    /// (``ThreadMapper/nextChange(_:now:)``), and when.
+    @ObservationIgnored private var timedRedraw: (at: Date, task: Task<Void, Never>)?
 
     private struct OpenThread {
         var id: UUIDString
@@ -78,6 +83,8 @@ final class LiveAppModel: AppModel {
         /// The model last picked here, and which request carries it.
         var modelChange: ModelChange?
         var modelRequest = 0
+        /// Its background tasks, as the engine holds them.
+        var tasks: [BackgroundTask] = []
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -109,6 +116,10 @@ final class LiveAppModel: AppModel {
         terminals.onChange = { [weak self] state in self?.terminal = state }
         machine.onMessage = { [weak self] text in self?.show(text) }
         artifacts.onChange = { [weak self] state in self?.artifactViewer = state }
+        taskWatcher.onChange = { [weak self] threadID, _ in
+            guard let self, self.open?.id == threadID else { return }
+            self.redrawThread()
+        }
         artifacts.onExpired = { [weak self] id in
             self?.open?.expiredArtifacts.insert(id)
             self?.redrawThread()
@@ -153,7 +164,10 @@ final class LiveAppModel: AppModel {
             markRead: { [weak self] in self?.markRead() },
             loadChanges: { [weak self] id in self?.loadChanges(after: id) },
             openTerminal: { [weak self] id in self?.terminals.show(id) },
-            changeModel: { [weak self] id, effort in self?.changeModel(id, effort: effort) }
+            changeModel: { [weak self] id, effort in self?.changeModel(id, effort: effort) },
+            // A thread this one started, or the one that started it: as a
+            // tap on its row in the thread list.
+            openThread: { [weak self] id in self?.select(id) }
         )
     }
 
@@ -187,7 +201,19 @@ final class LiveAppModel: AppModel {
         )
     }
 
-    var taskActions: TaskActions { .none }
+    var taskActions: TaskActions {
+        TaskActions(
+            read: { [weak self] threadID, taskID, offset, limit in
+                guard let self else { return .failure(.unavailable) }
+                return await self.readTask(threadID, taskID: taskID, offset: offset, limit: limit)
+            },
+            stop: { [weak self] threadID, taskID in
+                guard let self else { return .unavailable }
+                return await self.stopTask(threadID, taskID: taskID)
+            },
+            watch: { [weak self] threadID, watching in self?.taskWatcher.watch(threadID, watching) }
+        )
+    }
 
     var workspaceActions: WorkspaceActions {
         WorkspaceActions(
@@ -230,6 +256,7 @@ final class LiveAppModel: AppModel {
         // Going to the background hands control back and drops the page.
         machine.setForeground(value)
         terminals.setForeground(value)
+        taskWatcher.setForeground(value)
         guard let engine = signedIn?.engine else { return }
         Task { await engine.setForeground(value) }
         if value { markRead() }
@@ -289,6 +316,7 @@ final class LiveAppModel: AppModel {
         ArtifactOpener.sweepExpired()
         let engine = signedIn.engine
         terminals.attach(engine: engine)
+        taskWatcher.attach(engine: engine)
         let updates = engine.updates
         updatesTask?.cancel()
         updatesTask = Task { [weak self] in
@@ -377,6 +405,8 @@ final class LiveAppModel: AppModel {
         machine.attach(api: nil)
         terminals.attach(engine: nil)
         terminals.update(threadID: nil, terminals: nil, thread: nil)
+        taskWatcher.attach(engine: nil)
+        scheduleRedraw(at: nil)
         waitingPush = nil
         artifacts.close()
         ArtifactOpener.wipeCache()
@@ -431,6 +461,7 @@ final class LiveAppModel: AppModel {
             for text in snapshot.streaming { current.streaming[text.itemID, default: [:]][text.kind] = text.text }
             current.outbox = snapshot.outbox
             current.desktop = snapshot.desktop.map(Self.desktop)
+            current.tasks = snapshot.tasks
             terminals.update(threadID: snapshot.threadID, terminals: snapshot.terminals,
                              thread: threads.first { $0.id == snapshot.threadID })
             current.hasOlder = snapshot.hasOlder
@@ -471,11 +502,12 @@ final class LiveAppModel: AppModel {
             open?.outbox = rows
             redrawThread()
 
-        case .live(let threadID, let list, let desktop, _):
+        case .live(let threadID, let list, let desktop, let tasks):
             guard open?.id == threadID else { return }
             terminals.update(threadID: threadID, terminals: list,
                              thread: threads.first { $0.id == threadID })
             open?.desktop = desktop.map(Self.desktop)
+            open?.tasks = tasks
             redrawThread()
 
         case .threadRemoved(let threadID):
@@ -703,6 +735,8 @@ final class LiveAppModel: AppModel {
             thread = nil
             machine.update(threadID: nil, thread: nil, desktop: nil, connection: connection, lastToolLine: nil)
             terminals.update(threadID: nil, terminals: nil, thread: nil)
+            taskWatcher.update(threadID: nil, active: false, running: false, awaited: nil)
+            scheduleRedraw(at: nil)
             return
         }
         terminals.update(threadID: current.id, terminals: nil,
@@ -715,7 +749,7 @@ final class LiveAppModel: AppModel {
             if case .failed(let code, _) = row.state { failure = code.rawValue }
             return PendingSend(clientMsgID: Self.messageID(row), text: text, isSteer: steer, failure: failure)
         }
-        var next = ThreadMapper.screen(ThreadInputs(
+        let inputs = ThreadInputs(
             threadID: current.id.rawValue,
             thread: threads.first { $0.id == current.id },
             timeline: current.timeline,
@@ -729,7 +763,13 @@ final class LiveAppModel: AppModel {
             expiredArtifacts: current.expiredArtifacts,
             shutsDownAfterSecs: settings.values?.warmToColdSecs,
             models: models,
-            modelChange: current.modelChange))
+            modelChange: current.modelChange,
+            tasks: current.tasks,
+            taskSamples: taskWatcher.samples(for: current.id),
+            threads: threads,
+            needsDecision: needsDecision)
+        let now = Date()
+        var next = ThreadMapper.screen(inputs, now: now)
         next.entries = withChanges(next.entries, current: current, turnOpen: next.turnOpen)
         if thread != next { thread = next }
         machine.update(
@@ -737,6 +777,11 @@ final class LiveAppModel: AppModel {
             desktop: current.desktop.map { DesktopInfo(running: $0.running, control: $0.control) }
                 ?? current.timeline.desktop.map { DesktopInfo(running: $0.running, control: $0.control) },
             connection: connection, lastToolLine: next.machine.detail)
+        scheduleRedraw(at: ThreadMapper.nextChange(inputs, now: now))
+        // Last: stopping the watcher redraws again, without its samples.
+        taskWatcher.update(
+            threadID: current.id, active: inputs.thread?.state == .active, running: !next.tasks.running.isEmpty,
+            awaited: next.status?.action == .stopWaiting ? next.status?.taskID : nil)
     }
 
     // MARK: Artifacts
@@ -821,10 +866,7 @@ final class LiveAppModel: AppModel {
     // MARK: Lists
 
     private func rebuildLists() {
-        let now = Date()
-        let rows = threads
-            .sorted { $0.lastActivityAt.millisecondsSince1970 > $1.lastActivityAt.millisecondsSince1970 }
-            .compactMap { ThreadMapper.row($0, needsDecision: needsDecision.contains($0.id.rawValue), now: now) }
+        let rows = ThreadMapper.rows(threads, needsDecision: needsDecision, now: Date())
         let next = SidebarState(
             rows: rows, selectedID: open?.id.rawValue, accountName: email,
             spendText: account.monthSpendMicros.map { "\(Formats.money($0)) this month" } ?? "",
@@ -979,6 +1021,77 @@ final class LiveAppModel: AppModel {
         var result = entries
         result.insert(.changes(card), at: index + 1)
         return result
+    }
+
+    // MARK: Background tasks
+
+    /// A slice of a task's output for the output page. Read into the page
+    /// and kept nowhere else.
+    private func readTask(
+        _ threadID: String, taskID: String, offset: Int64?, limit: Int
+    ) async -> Result<TaskOutputPage, TaskProblem> {
+        let engine: SyncEngine, id: UUIDString
+        switch reachTasks(threadID) {
+        case .success(let reached): (engine, id) = reached
+        case .failure(let problem): return .failure(problem)
+        }
+        do {
+            let output = try await engine.taskOutput(threadID: id, taskID: taskID, offset: offset, limit: Int64(limit))
+            let stoppedBy = open?.id == id ? open?.tasks.first { $0.id == taskID }?.stoppedBy : nil
+            return .success(TaskOutputPage(output, stoppedBy: stoppedBy))
+        } catch {
+            return .failure(taskProblem(error))
+        }
+    }
+
+    /// Stop a task; the engine puts the answer in the thread's list, and the
+    /// `task.ended` that follows says who stopped it.
+    private func stopTask(_ threadID: String, taskID: String) async -> TaskProblem? {
+        let engine: SyncEngine, id: UUIDString
+        switch reachTasks(threadID) {
+        case .success(let reached): (engine, id) = reached
+        case .failure(let problem): return problem
+        }
+        do {
+            try await engine.stopTask(threadID: id, taskID: taskID)
+            return nil
+        } catch {
+            return taskProblem(error)
+        }
+    }
+
+    /// The engine and the thread, when a task route may be called: only for
+    /// an active thread (the routes must not be used to poke a sleeping
+    /// machine; they would refuse anyway) and while the server is reachable.
+    private func reachTasks(_ threadID: String) -> Result<(SyncEngine, UUIDString), TaskProblem> {
+        guard let engine = signedIn?.engine, let id = UUIDString(threadID) else { return .failure(.unavailable) }
+        guard threads.first(where: { $0.id == id })?.state == .active else { return .failure(.asleep) }
+        guard connection != .offline else { return .failure(.offline) }
+        return .success((engine, id))
+    }
+
+    private func taskProblem(_ error: any Error) -> TaskProblem {
+        if let api = error as? APIError, api.code == .accountDeleting {
+            sessionEnded(.accountDeleting)
+        }
+        return TaskProblem(error)
+    }
+
+    /// Redraw the thread at `date`, when its screen changes by the clock
+    /// alone. One timer: a new date replaces the old one.
+    private func scheduleRedraw(at date: Date?) {
+        if timedRedraw?.at == date { return }
+        timedRedraw?.task.cancel()
+        timedRedraw = nil
+        guard let date else { return }
+        let task = Task { [weak self] in
+            // A little past the moment, so the redraw sees it as passed.
+            try? await Task.sleep(for: .seconds(max(0, date.timeIntervalSinceNow) + 0.05))
+            guard !Task.isCancelled, let self else { return }
+            self.timedRedraw = nil
+            self.redrawThread()
+        }
+        timedRedraw = (date, task)
     }
 
     private static func desktop(_ info: DesktopInfo) -> DesktopState {
