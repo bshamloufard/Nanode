@@ -183,6 +183,9 @@ struct TimelineTests {
             case .threadState: "state"
             case .restored: "restored"
             case .turnEnded: "ended"
+            case .taskStarted: "task started"
+            case .taskEnded: "task ended"
+            case .threadSpawned: "spawned"
             }
         }
         #expect(
@@ -337,6 +340,73 @@ struct TimelineTests {
         var s = Script()
         s.add("turn.completed", turn1, ["status": "paused", "duration_ms": 1])
         #expect(ThreadTimeline(events: s.events).lastTurnEnd?.outcome == .other)
+    }
+
+    @Test func backgroundTasksAndStartedThreads() throws {
+        var s = Script()
+        s.add("turn.started", turn1, ["trigger": "user", "input_seqs": []])
+        let start = try s.fixture("task.started", "task.started", turn1)  // task_1, from a tool call
+        let quiet = try s.fixture("task.started__no_item", "task.started")  // task_2
+        let spawned = try s.fixture("thread.spawned", "thread.spawned", turn1)
+        try s.fixture("turn.completed__completed", "turn.completed", turn1)
+        let failed = try s.fixture("task.ended__exited", "task.ended")  // task_1, exit 1
+        let stopped = try s.fixture("task.ended__stopped_agent", "task.ended", turn1)  // task_2
+        s.add("task.ended", nil, ["task_id": "task_2", "status": "lost", "duration_ms": 0])  // a second end
+        let lost = try s.fixture("task.ended__lost", "task.ended")  // task_5, never started here
+        try s.fixture("trigger.received__thread", "trigger.received")
+
+        let t = ThreadTimeline(events: s.events)
+        let rows = t.entries.filter {
+            switch $0.kind {
+            case .taskStarted, .taskEnded, .threadSpawned: true
+            default: false
+            }
+        }
+        #expect(rows.map(\.seq) == [start, quiet, spawned, failed, stopped, lost], "no row for the second end")
+        guard case .taskStarted(let first) = rows[0].kind else { Issue.record("not a start"); return }
+        #expect(first.taskID == "task_1" && first.itemID == "toolu_01TaskStart")
+        guard case .taskStarted(let server) = rows[1].kind else { Issue.record("not a start"); return }
+        #expect(server.itemID == nil && rows[1].turnID == nil)
+        guard case .threadSpawned(let child) = rows[2].kind else { Issue.record("not spawned"); return }
+        #expect(child.title == "Upgrade the date library" && child.itemID == "toolu_01StartThread")
+        guard case .taskEnded(let end, let started?) = rows[3].kind else { Issue.record("not joined"); return }
+        #expect(end.status == .exited && end.exitCode == 1 && started.title == "Test suite")
+        guard case .taskEnded(let agentStop, let devServer?) = rows[4].kind else { Issue.record("not joined"); return }
+        #expect(agentStop.stoppedBy == .agent && devServer.title == "Dev server")
+        guard case .taskEnded(let gone, nil) = rows[5].kind else { Issue.record("joined to nothing"); return }
+        #expect(gone.status == .lost)
+        #expect(Set(t.entries.map(\.id)).count == t.entries.count)
+        // A trigger from another thread is an input like any other.
+        guard case .trigger(let trigger, _) = t.entries.last?.kind else { Issue.record("no trigger"); return }
+        #expect(trigger.source == .thread)
+
+        // The ends in the newest page, their starts in an older one not
+        // loaded: the rows are there, unjoined, until it is.
+        let split = s.events.firstIndex { $0.seq == failed }!
+        var history = ThreadTimeline(events: Array(s.events[split...]))
+        guard case .taskEnded(_, nil) = history.entries.first?.kind else { Issue.record("joined without a start"); return }
+        #expect(history.entries.filter { if case .taskEnded = $0.kind { true } else { false } }.count == 3)
+        history.prepend(Array(s.events[..<split]))
+        #expect(history == t)
+    }
+
+    @Test func subagentCallsKeepTheirAgent() throws {
+        // A subagent's calls arrive between the main agent's, each naming the
+        // `run_subagent` item that owns it.
+        var s = Script()
+        s.add("turn.started", turn1, ["trigger": "user", "input_seqs": []])
+        try s.fixture("item.completed__tool_call_shell", "item.completed", turn1)
+        try s.fixture("item.completed__tool_call_subagent_child", "item.completed", turn1)
+        s.item("item.completed", turn1, "a1", kind: "agent_message", text: "Looking.")
+        try s.fixture("item.completed__tool_call_agent", "item.completed", turn1)
+        let t = ThreadTimeline(events: s.events)
+        func call(_ id: String) -> ToolCall? {
+            if case .toolCall(let c) = t.itemEntry(id: id)?.item?.item.detail { c } else { nil }
+        }
+        #expect(call("toolu_01FzK8w2")?.agentID == nil)
+        #expect(call("toolu_01ChildGrep")?.agentID == "toolu_01Subagent")
+        #expect(call("toolu_01Subagent")?.channel == .agent && call("toolu_01Subagent")?.agentID == nil)
+        #expect(t.entries.compactMap(\.item?.item.id) == ["toolu_01FzK8w2", "toolu_01ChildGrep", "a1", "toolu_01Subagent"])
     }
 
     @Test func applyStaysFastOnALongThread() {

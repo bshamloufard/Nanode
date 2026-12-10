@@ -4,7 +4,8 @@ import NanodeProto
 // text streamed into open items, and the newest `Thread`. Pure state, no
 // I/O. A port of crates/nanode-cli/src/log.rs (events.md, guarantees 7 and
 // 10; client-protocol.md, Opening and `thread.patch`), followed by what an
-// app needs on top, in a separate extension below.
+// app needs on top, in separate extensions below: paging and the store,
+// then the thread's background tasks.
 
 /// Where a subscription is in its opening sequence.
 public enum Phase: Sendable, Hashable {
@@ -122,6 +123,9 @@ public struct ThreadLog: Sendable {
     var lowestStoredSeq: Int64?
     public private(set) var terminals: [TerminalInfo] = []
     public private(set) var desktop: DesktopInfo?
+    /// The thread's background tasks, in the order the machine lists them,
+    /// with tasks started since at the end (see ``BackgroundTask``).
+    public private(set) var tasks: [BackgroundTask] = []
 
     /// A log that starts after `afterSeq` (0 for the whole history), or, with
     /// `nil`, at whatever is latest when the subscription opens.
@@ -199,6 +203,9 @@ public struct ThreadLog: Sendable {
         }
         terminals = caughtUp.terminals
         desktop = caughtUp.desktop
+        // Every end up to `seq` is applied to this list: a task it shows
+        // ended has had its end, and a `task.ended` that follows is a second.
+        tasks = caughtUp.tasks.map { reported($0, endSeen: $0.state != .running) }
         phase = .live
         return .applied
     }
@@ -228,9 +235,7 @@ public struct ThreadLog: Sendable {
 
     mutating func applyEffects(_ event: Event) {
         // Only these types change what the log holds; skip reading the rest.
-        guard ["item.completed", "terminal.opened", "terminal.closed", "desktop.state"].contains(event.type) else {
-            return
-        }
+        guard Self.effectTypes.contains(event.type) else { return }
         switch event.body {
         case .itemCompleted(let item):
             // `item.completed` replaces whatever was accumulated.
@@ -244,10 +249,18 @@ public struct ThreadLog: Sendable {
             terminals.removeAll { $0.terminalID == closed.terminalID }
         case .desktopState(let state):
             desktop = DesktopInfo(running: state.running, control: state.control)
+        case .taskStarted(let started):
+            taskStarted(started, at: event.ts)
+        case .taskEnded(let ended):
+            taskEnded(ended, at: event.ts)
         default:
             break
         }
     }
+
+    static let effectTypes: Set<String> = [
+        "item.completed", "terminal.opened", "terminal.closed", "desktop.state", "task.started", "task.ended",
+    ]
 }
 
 // MARK: - What an app needs on top of log.rs
@@ -462,6 +475,7 @@ extension ThreadLog {
         for event in kept where event.type == "item.completed" {
             if case .itemCompleted(let item) = event.body { completedItemIDs.insert(item.id) }
         }
+        learnTaskFacts(fromOlder: kept)
         events.insert(contentsOf: kept, at: 0)
         if let low = lowestStoredSeq { lowestStoredSeq = min(low, kept[0].seq) }
         result.prepended = kept
@@ -489,6 +503,146 @@ extension ThreadLog {
         lowestStoredSeq = nil
         terminals = []
         desktop = nil
+        tasks = []
         phase = .idle
+    }
+}
+
+// MARK: - Background tasks
+
+/// A background task as the client knows it: what the machine last reported
+/// (``info``), with what only the thread's events say (``itemID``, ``end``).
+///
+/// The list in ``ThreadLog/tasks`` follows events.md and the handoff:
+/// - `caught_up.tasks` replaces it, and so does `GET …/tasks`
+///   (``ThreadLog/replaceTasks(_:askedAfter:)``); `task.started` and
+///   `task.ended` are applied as they arrive.
+/// - A task that is not in the list is over, whatever its events say (its
+///   end was not seen: the machine was lost).
+/// - A second `task.ended` for a task already seen ended is ignored.
+/// - What an event said is kept when a report replaces the list, and a task
+///   whose end was seen never runs again, whatever an older report says.
+public struct BackgroundTask: Sendable, Hashable, Identifiable {
+    /// As the machine last reported it (`caught_up`, `GET …/tasks`, a stop's
+    /// answer), with the `task.*` events since applied. Its `outputBytes`
+    /// moves only with a new report: output is not streamed.
+    public var info: TaskInfo
+    /// The `task_start` tool call that started it (`task.started.item_id`).
+    public var itemID: String?
+    /// Its `task.ended`, once seen: who stopped it and how long it ran.
+    public var end: TaskEnded?
+    /// An end was seen: its `task.ended`, or a `caught_up` that lists it
+    /// ended. Another `task.ended` is then a second one.
+    var endSeen: Bool
+
+    public init(info: TaskInfo, itemID: String? = nil, end: TaskEnded? = nil) {
+        self.info = info
+        self.itemID = itemID
+        self.end = end
+        endSeen = end != nil
+    }
+
+    public var id: String { info.taskID }
+
+    public var isRunning: Bool { info.state == .running }
+
+    /// Who stopped it (with state `stopped`), once its `task.ended` is seen.
+    public var stoppedBy: TaskStoppedBy? { end?.stoppedBy }
+
+    /// How long it ran: its `task.ended`'s, else the report's start and end;
+    /// nil while it runs.
+    public var durationMs: Int64? {
+        if let end { return end.durationMs }
+        guard let endedAt = info.endedAt else { return nil }
+        return max(0, endedAt.millisecondsSince1970 - info.startedAt.millisecondsSince1970)
+    }
+}
+
+extension ThreadLog {
+    /// The listed task with this id. Nil means it is over or never was.
+    public func task(id: String) -> BackgroundTask? {
+        tasks.first { $0.id == id }
+    }
+
+    /// Put the machine's list (`GET …/tasks`) in place of the one held.
+    /// `askedAfter` is ``lastApplied`` when the list was asked for: the
+    /// answer may be older than the events applied while it was out, so
+    /// those are applied again on top of it.
+    public mutating func replaceTasks(_ list: [TaskInfo], askedAfter: Int64?) {
+        tasks = list.map { reported($0, endSeen: false) }
+        guard let askedAfter else { return }
+        for event in events where event.seq > askedAfter && event.type.hasPrefix("task.") {
+            applyEffects(event)
+        }
+    }
+
+    /// One task as the machine reports it now (a stop's answer), in place of
+    /// the one held, or added.
+    public mutating func updateTask(_ info: TaskInfo) {
+        let task = reported(info, endSeen: false)
+        if let i = tasks.firstIndex(where: { $0.id == info.taskID }) {
+            tasks[i] = task
+        } else {
+            tasks.append(task)
+        }
+    }
+
+    /// A reported task, with what the log knows of it kept. A report is
+    /// positioned in the log only when it is a `caught_up` (`endSeen`): a
+    /// `GET …/tasks` or stop answer can come before the `task.ended` that
+    /// says who stopped it.
+    func reported(_ info: TaskInfo, endSeen: Bool) -> BackgroundTask {
+        let held = task(id: info.taskID)
+        var task = BackgroundTask(info: info, itemID: held?.itemID, end: held?.end)
+        task.endSeen = endSeen || held?.endSeen == true
+        if task.isRunning, let held, held.endSeen, !held.isRunning {
+            task.info.state = held.info.state
+            task.info.exitCode = held.info.exitCode
+            task.info.endedAt = held.info.endedAt
+        }
+        return task
+    }
+
+    mutating func taskStarted(_ started: TaskStarted, at ts: Timestamp) {
+        if let i = tasks.firstIndex(where: { $0.id == started.taskID }) {
+            tasks[i].itemID = tasks[i].itemID ?? started.itemID
+            return
+        }
+        let info = TaskInfo(
+            taskID: started.taskID, title: started.title, command: started.command, state: .running,
+            notify: started.notify, startedAt: ts)
+        tasks.append(BackgroundTask(info: info, itemID: started.itemID))
+    }
+
+    mutating func taskEnded(_ ended: TaskEnded, at ts: Timestamp) {
+        // Not listed: over already. Seen ended: a second end (events.md).
+        guard let i = tasks.firstIndex(where: { $0.id == ended.taskID }), !tasks[i].endSeen else { return }
+        tasks[i].end = ended
+        tasks[i].endSeen = true
+        guard tasks[i].isRunning else { return }  // a report already says how it ended
+        tasks[i].info.state = ended.status.taskState
+        tasks[i].info.exitCode = ended.exitCode
+        tasks[i].info.endedAt = ts
+    }
+
+    /// An older page tells listed tasks what started them and how they
+    /// ended. Its first `task.ended` for a task is earlier than any held, so
+    /// it is the one kept.
+    mutating func learnTaskFacts(fromOlder page: [Event]) {
+        var ended: Set<String> = []
+        for event in page where event.type.hasPrefix("task.") {
+            switch event.body {
+            case .taskStarted(let started):
+                guard let i = tasks.firstIndex(where: { $0.id == started.taskID }) else { continue }
+                tasks[i].itemID = tasks[i].itemID ?? started.itemID
+            case .taskEnded(let end):
+                guard let i = tasks.firstIndex(where: { $0.id == end.taskID }), ended.insert(end.taskID).inserted
+                else { continue }
+                tasks[i].end = end
+                tasks[i].endSeen = true
+            default:
+                break
+            }
+        }
     }
 }

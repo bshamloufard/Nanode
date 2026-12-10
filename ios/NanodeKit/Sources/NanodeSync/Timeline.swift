@@ -103,6 +103,15 @@ public enum TimelineEntryKind: Sendable, Hashable {
     case restored(ThreadRestored)
     /// How a turn ended (`turn.completed`): status, `aborted_by`, error, usage.
     case turnEnded(TurnCompleted)
+    /// `task.started`: a background task started here. What it is doing now
+    /// is the engine's task list's to say (by `taskID`), not the log's.
+    case taskStarted(TaskStarted)
+    /// `task.ended`, joined to the `task.started` it ends (nil while that is
+    /// in an older page not held). A second `task.ended` for the same task
+    /// makes no row.
+    case taskEnded(TaskEnded, started: TaskStarted?)
+    /// `thread.spawned`: the agent started another thread, to link to.
+    case threadSpawned(ThreadSpawned)
 }
 
 /// One row of the timeline.
@@ -275,6 +284,9 @@ public struct ThreadTimeline: Sendable, Equatable {
     private var openItemsByTurn: [UUIDString?: [String]] = [:]
     private var openItemOrder: [String] = []
     private var lastNotices: [ErrorCode: NoticeAt] = [:]
+    /// Background tasks by id: their start when held, and which have ended.
+    private var taskStarts: [String: TaskStarted] = [:]
+    private var endedTasks: Set<String> = []
     /// Every event held, parsed once, so an older page can be put in front
     /// by replaying without reading JSON again.
     private var records: [Record] = []
@@ -433,6 +445,15 @@ public struct ThreadTimeline: Sendable, Equatable {
             terminals.removeAll { $0.terminalID == closed.terminalID }
         case .desktopState(let d):
             desktop = d
+        case .taskStarted(let t):
+            taskStarts[t.taskID] = t
+            add(r, .taskStarted(t))
+        case .taskEnded(let t):
+            // A task can be reported ended twice (events.md); the first wins.
+            guard endedTasks.insert(t.taskID).inserted else { return }
+            add(r, .taskEnded(t, started: taskStarts[t.taskID]))
+        case .threadSpawned(let t):
+            add(r, .threadSpawned(t))
         case .capsuleWritten, .contextCompacted, .unknown, .invalid:
             break
         }

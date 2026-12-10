@@ -388,3 +388,180 @@ struct ThreadLogAdditionTests {
         #expect(log.held(itemID: "it", kind: .text)?.text == "🦀Z")
     }
 }
+
+// MARK: - Background tasks
+
+private let started = Timestamp(rfc3339: "2026-12-09T10:00:01.204Z")!
+
+private func taskInfo(_ id: String, _ state: TaskState = .running, exitCode: Int? = nil, bytes: Int64 = 0) -> TaskInfo {
+    TaskInfo(
+        taskID: id, title: "Title \(id)", command: "run \(id)", state: state, exitCode: exitCode, notify: true,
+        startedAt: started, endedAt: state == .running ? nil : Timestamp(rfc3339: "2026-12-09T10:00:06.204Z"),
+        outputBytes: bytes)
+}
+
+private func taskStarted(_ seq: Int64, _ id: String, item: String? = nil) -> Event {
+    var data: [String: JSONValue] = [
+        "task_id": .string(id), "title": .string("Title \(id)"), "command": "npm test", "notify": true,
+    ]
+    if let item { data["item_id"] = .string(item) }
+    return event(seq, "task.started", .object(data))
+}
+
+private func taskEnded(
+    _ seq: Int64, _ id: String, _ status: String, exitCode: Int? = nil, by: String? = nil, ms: Int64 = 5000
+) -> Event {
+    var data: [String: JSONValue] = ["task_id": .string(id), "status": .string(status), "duration_ms": .int(ms)]
+    if let exitCode { data["exit_code"] = .int(Int64(exitCode)) }
+    if let by { data["stopped_by"] = .string(by) }
+    return event(seq, "task.ended", .object(data))
+}
+
+private func caughtUp(_ seq: Int64, tasks: [TaskInfo]) -> CaughtUp {
+    var c = caughtUp(seq)
+    c.tasks = tasks
+    return c
+}
+
+/// A log live at `seq` with `tasks` as the snapshot's.
+private func live(at seq: Int64, tasks: [TaskInfo]) -> ThreadLog {
+    var log = ThreadLog(threadID: tid, afterSeq: seq)
+    _ = log.subscribing()
+    log.onBaseline(thread(1, seq))
+    #expect(log.onCaughtUp(caughtUp(seq, tasks: tasks)) == .applied)
+    return log
+}
+
+@Suite("Background tasks")
+struct BackgroundTaskTests {
+    @Test func seededFromTheSnapshotThenEventsApply() {
+        var log = live(at: 10, tasks: [taskInfo("old", .exited, exitCode: 0, bytes: 9), taskInfo("dev", bytes: 512)])
+        #expect(log.tasks.map(\.id) == ["old", "dev"])
+        #expect(log.task(id: "dev")?.info.outputBytes == 512 && log.task(id: "dev")?.isRunning == true)
+        #expect(log.task(id: "old")?.durationMs == 5000)
+
+        _ = log.onEvent(taskStarted(11, "t", item: "toolu_1"))
+        let t = try! #require(log.task(id: "t"))
+        #expect(t.isRunning && t.itemID == "toolu_1" && t.info.title == "Title t" && t.info.notify)
+        #expect(t.info.startedAt == ts && t.info.outputBytes == 0 && t.durationMs == nil && t.end == nil)
+        #expect(log.tasks.map(\.id) == ["old", "dev", "t"])
+
+        _ = log.onEvent(taskEnded(12, "t", "exited", exitCode: 1, ms: 223_706))
+        let ended = try! #require(log.task(id: "t"))
+        #expect(ended.info.state == .exited && ended.info.exitCode == 1 && ended.info.endedAt == ts)
+        #expect(ended.durationMs == 223_706 && ended.stoppedBy == nil)
+
+        _ = log.onEvent(taskEnded(13, "dev", "stopped", by: "user", ms: 60_000))
+        #expect(log.task(id: "dev")?.info.state == .stopped && log.task(id: "dev")?.stoppedBy == .user)
+        #expect(log.task(id: "dev")?.info.outputBytes == 512, "a report's facts stay")
+    }
+
+    @Test func aSecondEndIsIgnored() {
+        var log = live(at: 0, tasks: [])
+        _ = log.onEvent(taskStarted(1, "t"))
+        _ = log.onEvent(taskEnded(2, "t", "stopped", by: "agent", ms: 20))
+        _ = log.onEvent(taskEnded(3, "t", "lost", ms: 0))
+        #expect(log.task(id: "t")?.info.state == .stopped && log.task(id: "t")?.stoppedBy == .agent)
+        #expect(log.task(id: "t")?.durationMs == 20)
+
+        // A snapshot that lists it ended has had its end: one after it is a second.
+        var seeded = live(at: 5, tasks: [taskInfo("s", .timedOut)])
+        _ = seeded.onEvent(taskEnded(6, "s", "lost", ms: 0))
+        #expect(seeded.task(id: "s")?.info.state == .timedOut && seeded.task(id: "s")?.end == nil)
+    }
+
+    @Test func aStartWithNoEndThatIsNotListedIsOver() {
+        // The start is in the log, but the snapshot after it does not list
+        // the task: its machine is gone, and its end will never come.
+        var log = ThreadLog(threadID: tid, afterSeq: 0)
+        _ = log.subscribing()
+        log.onBaseline(thread(1, 1))
+        _ = log.onEvent(taskStarted(1, "gone"))
+        #expect(log.task(id: "gone")?.isRunning == true)
+        _ = log.onCaughtUp(caughtUp(1, tasks: []))
+        #expect(log.tasks.isEmpty && log.task(id: "gone") == nil)
+        // An end for a task not listed changes nothing.
+        _ = log.onEvent(taskEnded(2, "gone", "lost", ms: 0))
+        #expect(log.tasks.isEmpty)
+    }
+
+    @Test func aFreshListKeepsWhatOnlyEventsSaid() {
+        var log = live(at: 0, tasks: [])
+        _ = log.onEvent(taskStarted(1, "a", item: "toolu_a"))
+        _ = log.onEvent(taskStarted(2, "b", item: "toolu_b"))
+        _ = log.onEvent(taskEnded(3, "b", "stopped", by: "user", ms: 3200))
+        _ = log.onEvent(taskStarted(4, "gone"))
+
+        log.replaceTasks([taskInfo("a", bytes: 4096), taskInfo("b", .stopped, bytes: 77)], askedAfter: 4)
+        #expect(log.tasks.map(\.id) == ["a", "b"], "not listed: over")
+        #expect(log.task(id: "a")?.itemID == "toolu_a" && log.task(id: "a")?.info.outputBytes == 4096)
+        #expect(log.task(id: "b")?.itemID == "toolu_b" && log.task(id: "b")?.stoppedBy == .user)
+        #expect(log.task(id: "b")?.durationMs == 3200 && log.task(id: "b")?.info.outputBytes == 77)
+
+        // A task whose end was seen never runs again, whatever a report says.
+        log.replaceTasks([taskInfo("a"), taskInfo("b")], askedAfter: 4)
+        #expect(log.task(id: "b")?.info.state == .stopped)
+        #expect(log.task(id: "b")?.info.endedAt == taskInfo("b", .stopped).endedAt)
+        // Nor does a second end arrive through a report.
+        _ = log.onEvent(taskEnded(5, "b", "lost", ms: 0))
+        #expect(log.task(id: "b")?.info.state == .stopped)
+    }
+
+    @Test func eventsWhileTheListWasAskedForApplyOnTopOfIt() {
+        var log = live(at: 0, tasks: [])
+        _ = log.onEvent(taskStarted(1, "a"))
+        let asked = log.lastApplied
+        // While the request is out: a starts' end, and a new task.
+        _ = log.onEvent(taskEnded(2, "a", "exited", exitCode: 0, ms: 900))
+        _ = log.onEvent(taskStarted(3, "new", item: "toolu_n"))
+        // The answer was read before either.
+        log.replaceTasks([taskInfo("a", bytes: 10)], askedAfter: asked)
+        #expect(log.tasks.map(\.id) == ["a", "new"])
+        #expect(log.task(id: "a")?.info.state == .exited && log.task(id: "a")?.info.outputBytes == 10)
+        #expect(log.task(id: "new")?.isRunning == true && log.task(id: "new")?.itemID == "toolu_n")
+    }
+
+    @Test func aStopAnswerThenItsEvent() {
+        var log = live(at: 0, tasks: [])
+        _ = log.onEvent(taskStarted(1, "dev"))
+        // The stop's answer comes first; the event that says who stopped it next.
+        log.updateTask(taskInfo("dev", .stopped, bytes: 100))
+        #expect(log.task(id: "dev")?.info.state == .stopped && log.task(id: "dev")?.stoppedBy == nil)
+        _ = log.onEvent(taskEnded(2, "dev", "stopped", by: "user", ms: 3200))
+        let dev = try! #require(log.task(id: "dev"))
+        #expect(dev.stoppedBy == .user && dev.durationMs == 3200 && dev.info.outputBytes == 100)
+        #expect(dev.info.endedAt == taskInfo("dev", .stopped).endedAt, "the report's end time stays")
+        // A stop answer for a task not held adds it.
+        log.updateTask(taskInfo("other", .exited))
+        #expect(log.tasks.map(\.id) == ["dev", "other"])
+    }
+
+    @Test func eventsInHistoryWithoutASnapshot() {
+        // Seeded from the store: the events build the list, before any caught_up.
+        let seed = ThreadLogSeed(
+            lastApplied: 4, events: [
+                taskStarted(1, "a", item: "toolu_a"), taskStarted(2, "b"), taskEnded(3, "a", "timed_out", ms: 3_600_000),
+                note(4),
+            ])
+        let log = ThreadLog(threadID: tid, seed: seed)
+        #expect(log.tasks.map(\.id) == ["a", "b"])
+        #expect(log.task(id: "a")?.info.state == .timedOut && log.task(id: "a")?.itemID == "toolu_a")
+        #expect(log.task(id: "b")?.isRunning == true)
+
+        // Subscribed from the latest: the snapshot lists the tasks, and an
+        // older page fills in what started them and how they ended.
+        var latest = ThreadLog(threadID: tid, afterSeq: nil)
+        _ = latest.subscribing()
+        latest.onBaseline(thread(1, 4))
+        _ = latest.onCaughtUp(caughtUp(4, tasks: [taskInfo("a", .timedOut), taskInfo("b")]))
+        #expect(latest.task(id: "a")?.end == nil && latest.task(id: "a")?.itemID == nil)
+        _ = latest.prepend(seed.events)
+        #expect(latest.task(id: "a")?.itemID == "toolu_a" && latest.task(id: "a")?.durationMs == 3_600_000)
+        #expect(latest.task(id: "b")?.isRunning == true && latest.task(id: "b")?.end == nil)
+        _ = latest.onEvent(taskEnded(5, "a", "lost", ms: 0))
+        #expect(latest.task(id: "a")?.info.state == .timedOut, "a second end")
+
+        latest.resetToLatest()
+        #expect(latest.tasks.isEmpty)
+    }
+}
