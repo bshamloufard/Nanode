@@ -6,88 +6,170 @@ import SwiftUI
 /// `following`, goes back to the end and resumes. The timeline and a task's
 /// output both read this way.
 ///
-/// Only a finger stops it. A scroll the system makes (the status bar's tap
-/// to the top) cannot be told from the ones made here or from the page
-/// settling when a bar below it resizes: all report the same phase.
+/// The end is a real view, ``ScrollEnd``, placed last in the content. A
+/// lazy stack only guesses the height of rows it has not laid out, so the
+/// content's reported height is not where its rows end, and an offset
+/// worked out from it lands short of the end or past it.
+///
+/// The reader leaves by scrolling: with a finger, or with a scroll the
+/// system animates for them (the status bar's tap to the top). The page
+/// settling as a bar below it resizes is animated too, and is not leaving.
 ///
 /// Rows should span the scroll view and keep their margin inside: the
 /// position holds on to a row by its frame, which lines up its leading
 /// edge too.
-private struct FollowsEnd: ViewModifier {
+private struct FollowsEnd<Shown: Equatable>: ViewModifier {
     @Binding var position: ScrollPosition
     @Binding var following: Bool
+    /// What the content shows: when it changes, the content changed. The
+    /// scroll view cannot say so itself, since a lazy stack's size also
+    /// changes as scrolling lays out more rows.
+    let shown: Shown
 
-    @State private var atEnd = true
-    @State private var opened = false
+    /// Where the end mark's lower edge is in the scroll view; nil while
+    /// the mark is too far away to be laid out.
+    @State private var end: CGFloat?
+    /// The lower edge of what shows, between the bars over the scroll view.
+    @State private var floor: CGFloat = 0
+    @State private var phase: ScrollPhase = .idle
+    /// An animated scroll to the end, made here, is under way.
+    @State private var gliding = false
+    /// The content or the bars changed and the page has not yet come to
+    /// rest at its end. Only then is the mark away from the floor a reason
+    /// to scroll: when neither changed, the reader moved the page (the
+    /// system's scroll moves it before its phase says so).
+    @State private var unsettled = false
+    /// The animated scroll under way began with nothing to settle: it is
+    /// not ours, and not the page finding its place around new content or
+    /// a resized bar. The system scrolls for the reader.
+    @State private var scrolledForReader = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var atEnd: Bool {
+        end.map { $0 <= floor + ScrollEnd.reach } ?? false
+    }
+
+    private static func byFinger(_ phase: ScrollPhase) -> Bool {
+        phase == .tracking || phase == .interacting || phase == .decelerating
+    }
+
 
     func body(content: Content) -> some View {
         content
             .scrollPosition($position)
-            .onScrollGeometryChange(for: Bool.self) { geo in
-                geo.contentOffset.y + geo.containerSize.height - geo.contentInsets.bottom
-                    >= geo.contentSize.height - 40
-            } action: { _, isAtEnd in
-                atEnd = isAtEnd
-                if isAtEnd { following = true }
+            .onPreferenceChange(ScrollEnd.Edge.self) { edge in
+                end = edge
+                if atEnd { gliding = false }
+                settle(barsMoved: false)
             }
-            .onScrollPhaseChange { old, phase in
-                // Where a finger leaves the page is where the reader wants
-                // to be; our own scrolls never stop the following.
-                let byFinger: [ScrollPhase] = [.tracking, .interacting, .decelerating]
-                if byFinger.contains(phase) || (byFinger.contains(old) && phase == .idle) {
+            .onChange(of: shown, initial: true) {
+                unsettled = true
+                // The mark is measured when the new content is laid out:
+                // look once that has happened, in case it did not move.
+                Task { @MainActor in settle(barsMoved: false) }
+            }
+            .onScrollGeometryChange(for: CGFloat.self) { geo in
+                // The container is already what shows between the bars,
+                // and the mark's edge is measured from its top.
+                geo.containerSize.height.rounded()
+            } action: { _, new in
+                floor = new
+                unsettled = true
+                scrolledForReader = false
+                settle(barsMoved: true)
+            }
+            .onScrollPhaseChange { old, new in
+                let leftByReader = Self.byFinger(old) || scrolledForReader
+                phase = new
+                scrolledForReader = new == .animating && !gliding && !unsettled
+                if new != .animating { gliding = false }
+                // Where the reader takes the page, and where they leave
+                // it, is where they want to be.
+                if Self.byFinger(new) || (new == .idle && leftByReader) {
                     following = atEnd
                 }
-            }
-            .onScrollGeometryChange(for: End.self) { geo in
-                End(
-                    contentHeight: geo.contentSize.height,
-                    y: max(-geo.contentInsets.top,
-                           geo.contentSize.height - geo.containerSize.height + geo.contentInsets.bottom)
-                )
-            } action: { old, new in
-                if !opened, new.contentHeight > 0 {
-                    // Open at the end, at the exact offset: content shorter
-                    // than the screen stays at the top. (defaultScrollAnchor(
-                    // .bottom, for: .initialOffset) misplaces it.)
-                    opened = true
-                    position.scrollTo(y: new.y)
-                    return
-                }
-                guard following, new.y != old.y else { return }
-                if new.y > old.y {
-                    // More to show, or less room to show it in.
-                    scroll { position.scrollTo(y: new.y) }
-                } else {
-                    // The end moved back: a bar below the page shrank, or
-                    // a lazy stack had guessed a row far too tall and the
-                    // scroll that followed the guess is aimed past the real
-                    // end (left alone, it comes to rest at the top).
-                    position.scrollTo(y: new.y)
-                }
+                if new == .idle { settle(barsMoved: false) }
             }
             .onChange(of: following) { _, now in
-                // Asked to follow again from somewhere back: go to the end.
+                // Asked to follow again from somewhere back.
                 guard now, !atEnd else { return }
-                scroll { position.scrollTo(edge: .bottom) }
+                unsettled = true
+                goToEnd(animated: true)
             }
     }
 
-    private func scroll(_ move: () -> Void) {
-        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25), move)
+    /// Something moved: the end, the bars, or the reader.
+    private func settle(barsMoved: Bool) {
+        if Self.byFinger(phase) {
+            following = atEnd
+            return
+        }
+        // Not ours to correct: it is decided when the scroll stops.
+        if scrolledForReader { return }
+        guard following else {
+            if atEnd { following = true }
+            return
+        }
+        guard unsettled else { return }
+        guard let end else {
+            // The end is out of sight: opening, or a long way off.
+            goToEnd(animated: false)
+            return
+        }
+        // Below the floor there is more to show; above it a bar shrank or
+        // rows turned out shorter than guessed. Glide only to new content.
+        if abs(end - floor) > 1 {
+            goToEnd(animated: end > floor && !barsMoved)
+        } else if phase == .idle {
+            unsettled = false
+        }
     }
 
-    /// The offset that shows the end of the content.
-    private struct End: Equatable {
-        var contentHeight: CGFloat
-        var y: CGFloat
+    private func goToEnd(animated: Bool) {
+        let glide = animated && !reduceMotion
+        if glide { gliding = true }
+        withAnimation(glide ? .easeOut(duration: 0.25) : nil) {
+            position.scrollTo(id: ScrollEnd.id, anchor: .bottom)
+        }
+    }
+}
+
+/// The end of the content of a scroll view that follows its end:
+/// the last view in its stack, as tall as the space wanted below the last
+/// row.
+struct ScrollEnd: View {
+    static let id = "scroll-end"
+    /// How near the end counts as being there.
+    static let reach: CGFloat = 40
+
+    var height: CGFloat = 1
+
+    var body: some View {
+        Color.clear
+            .frame(height: max(height, 1))
+            .accessibilityHidden(true)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.preference(key: Edge.self, value: proxy.frame(in: .scrollView).maxY.rounded())
+                }
+            }
+            .id(Self.id)
+    }
+
+    /// The mark's lower edge in its scroll view.
+    struct Edge: PreferenceKey {
+        static let defaultValue: CGFloat? = nil
+        static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) {
+            value = nextValue() ?? value
+        }
     }
 }
 
 extension View {
-    /// Opens the scroll view at its end and keeps it there as content grows,
-    /// while `following` holds.
-    func followsEnd(position: Binding<ScrollPosition>, following: Binding<Bool>) -> some View {
-        modifier(FollowsEnd(position: position, following: following))
+    /// Opens the scroll view at its end and keeps it there as `shown`
+    /// changes, while `following` holds. The content ends in a
+    /// ``ScrollEnd``.
+    func followsEnd(position: Binding<ScrollPosition>, following: Binding<Bool>, shown: some Equatable) -> some View {
+        modifier(FollowsEnd(position: position, following: following, shown: shown))
     }
 }

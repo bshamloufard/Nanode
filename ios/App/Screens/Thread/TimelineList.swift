@@ -53,13 +53,14 @@ struct TimelineList: View, Equatable {
                         .padding(.horizontal, Layout.edge)
                         .transition(.rise)
                 }
+                // With the stack's spacing, the room below the last entry.
+                ScrollEnd(height: Spacing.xxl - Spacing.xl)
             }
             .scrollTargetLayout()
             .padding(.top, Spacing.s)
-            .padding(.bottom, Spacing.xxl)
             .animation(Motion.rise(reduced: reduceMotion), value: entries.count)
         }
-        .followsEnd(position: $position, following: $pinned)
+        .followsEnd(position: $position, following: $pinned, shown: entries)
         .defaultScrollAnchor(.top, for: .alignment)
         .scrollIndicators(.hidden)
         .scrollDismissesKeyboard(.interactively)

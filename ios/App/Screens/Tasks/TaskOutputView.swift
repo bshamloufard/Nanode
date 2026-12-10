@@ -136,13 +136,13 @@ struct TaskOutputView: View {
                     LogLineView(line: line).equatable()
                         .padding(.horizontal, Layout.pageMargin)
                 }
+                ScrollEnd(height: Spacing.l)
             }
             .scrollTargetLayout()
             .padding(.top, Spacing.s)
-            .padding(.bottom, Spacing.l)
             .textSelection(.enabled)
         }
-        .followsEnd(position: $position, following: $following)
+        .followsEnd(position: $position, following: $following, shown: log.endOffset)
         .overlay(alignment: .topLeading) {
             // Reading back a log held only in part: how much is above, and
             // a way to it. It floats, so a long tail need not be scrolled
