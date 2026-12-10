@@ -54,6 +54,36 @@ enum DemoLaunch {
 
     @MainActor private static var workspaceTaken = false
 
+    /// `-demoScene task-output | tasks-list` open the Tasks sheet at launch, once.
+    @MainActor static func takeTasksRoute() -> TasksRoute? {
+        #if DEBUG
+        guard !tasksTaken else { return nil }
+        tasksTaken = true
+        switch scene {
+        case "task-output": return .output(taskID: SampleBackground.e2eTaskID)
+        case "tasks-list": return .list
+        default: return nil
+        }
+        #else
+        return nil
+        #endif
+    }
+
+    @MainActor private static var tasksTaken = false
+
+    /// `-demoScene agent-sheet` opens a subagent's sheet at launch, once.
+    @MainActor static func takeAgentSheet() -> String? {
+        #if DEBUG
+        guard !agentTaken else { return nil }
+        agentTaken = true
+        return scene == "agent-sheet" ? SampleBackground.sheetAgentID : nil
+        #else
+        return nil
+        #endif
+    }
+
+    @MainActor private static var agentTaken = false
+
     /// `-demoSheet machine` opens the thread's machine sheet at launch,
     /// once, over whichever scene.
     @MainActor static func takeMachineSheet() -> Bool {

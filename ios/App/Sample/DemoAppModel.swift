@@ -9,7 +9,8 @@ import Observation
 /// machine-control | machine-elsewhere | artifact-video | artifact-image | artifact-text |
 /// artifact-diff | artifact-pdf | artifact-file | settings | github | secrets |
 /// delete-account | files | diff | terminal | idle | working | paused |
-/// shutdown | machine-asleep | <thread id>`. `machine-asleep` opens a
+/// shutdown | machine-asleep | task-output | tasks-list | agent-sheet |
+/// <thread id>`. Background work's threads are in `SampleBackground`. `machine-asleep` opens a
 /// paused machine's panel, whose screen and terminal start it on a tap;
 /// `machine-elsewhere` one whose control another device took.
 /// The machine's states: `idle` (running after a
@@ -34,6 +35,8 @@ final class DemoAppModel: AppModel {
     @ObservationIgnored private var order: [String] = []
     @ObservationIgnored private var scripts: [String: DemoScript] = [:]
     @ObservationIgnored private var counter = 0
+    /// Background work's moving parts: the tasks' logs and the demo's clock.
+    @ObservationIgnored let background = DemoBackgroundStore()
 
     init(launchArguments: [String] = []) {
         let demoServer = ServerConfig(
@@ -69,6 +72,8 @@ final class DemoAppModel: AppModel {
             startDemo(text: "Retry the Safari checkout flake", repo: SampleData.repos[0], jumpTo: .sent)
             if let id = sidebar.selectedID { scripts[id]?.finishInstantly() }
         case "machine", "files", "diff", "working": select("node22")
+        case "task-output", "tasks-list": select("waiting")
+        case "agent-sheet": select("agents")
         case "paused": select("ratelimit")
         case "shutdown": select("cimondays")
         case "terminal":
@@ -91,6 +96,7 @@ final class DemoAppModel: AppModel {
             if let id = ids[name] { openArtifact(id) }
         default: if store[scene] != nil { select(scene) }
         }
+        startBackgroundDemo()
         self.demoServer = demoServer
         // Drawn before the panel is first shown, as the live app's is.
         machineView.phase = demoMachineAsleep ? .asleep : .sample
@@ -235,6 +241,11 @@ final class DemoAppModel: AppModel {
             changeModel: { [weak self] modelID, effort in
                 guard let self, let id = self.thread?.id else { return }
                 self.mutate(id) { t in t.model = SampleData.model(modelID, effort: effort) }
+            },
+            openThread: { [weak self] id in
+                guard let self else { return }
+                if self.state(of: id) == nil { self.toast = ToastState(text: "That thread was deleted") }
+                self.select(id)
             }
         )
     }
@@ -281,7 +292,7 @@ final class DemoAppModel: AppModel {
         if let t = thread { store[t.id] = t }
     }
 
-    private func select(_ id: String) {
+    func select(_ id: String) {
         guard store[id] != nil || thread?.id == id else { return }
         commitOpenThread()
         thread = store[id]
@@ -474,7 +485,12 @@ final class DemoAppModel: AppModel {
     }
 
     private func power(of id: String) -> MachinePowerState? {
-        thread?.id == id ? thread?.power : store[id]?.power
+        state(of: id)?.power
+    }
+
+    /// A thread as it stands, on screen or in the store.
+    func state(of id: String) -> ThreadScreenState? {
+        thread?.id == id ? thread : store[id]
     }
 
     /// The sheet's Pause now: refused while a turn is open, as the server does.

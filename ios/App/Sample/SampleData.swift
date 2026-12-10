@@ -42,10 +42,12 @@ enum SampleData {
     /// The sidebar order (newest activity first) and each thread's content.
     static func threads() -> [ThreadScreenState] {
         [stripe(), nightly(), node22(), receipts(), playwright(), rateLimit(), review482(), ciMondays()]
+            + SampleBackground.threads()
     }
 
     /// Row metadata the sidebar shows for each sample thread.
     static func row(for t: ThreadScreenState, unread: Bool) -> ThreadRowState {
+        if let row = SampleBackground.row(for: t, unread: unread) { return row }
         let (group, tone, pulsing, subtitle): (ThreadGroup, Tone, Bool, String) = {
             switch t.id {
             case "stripe": (.needsYou, .user, false, "Asks to run a migration · 18m")
