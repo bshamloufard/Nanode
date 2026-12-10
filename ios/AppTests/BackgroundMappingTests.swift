@@ -142,7 +142,11 @@ struct StepsAndAgentsTests {
         try log.taskStarted("task_1", title: "Test suite", item: "toolu_task")
         let screen = ThreadMapper.screen(
             log.inputs(tasks: [Log.task("task_1", item: "toolu_task")]), now: log.now)
-        #expect(screen.stepsCards.first?.steps.first?.taskID == "task_1")
+        let step = screen.stepsCards.first?.steps.first
+        #expect(step?.taskID == "task_1")
+        // Named for the task, with the command as its detail.
+        #expect(step?.title == "Start Test suite")
+        #expect(step?.detail == "npm test")
         // Its step says it started: no line of its own.
         #expect(screen.moments.isEmpty)
     }

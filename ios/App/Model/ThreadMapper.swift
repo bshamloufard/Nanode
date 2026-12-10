@@ -701,7 +701,10 @@ nonisolated enum ThreadMapper {
         } else {
             output = held ?? call.output?.text
         }
-        let title = item.item.title.isEmpty ? call.tool : item.item.title
+        // A step that started a task is named for the task; its command
+        // is the detail line, as for any shell step.
+        let task = taskID == nil ? nil : call.input["title"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+        let title = task.map { "Start \($0)" } ?? (item.item.title.isEmpty ? call.tool : item.item.title)
         return StepState(
             id: item.item.id, title: title,
             status: stepStatus(item.state, tool: call.status),
