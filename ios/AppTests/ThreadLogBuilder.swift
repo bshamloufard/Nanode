@@ -37,6 +37,12 @@ struct ThreadLogBuilder {
             return Call(id: id, title: title, tool: "run_subagent", channel: .agent, input: .object(input))
         }
 
+        static func startThread(_ id: String, title: String) -> Call {
+            Call(
+                id: id, title: "Start thread: \(title)", tool: "start_thread", channel: .nanode,
+                input: ["title": .string(title), "prompt": .string("p")])
+        }
+
         static func taskStart(_ id: String, title: String, command: String) -> Call {
             Call(
                 id: id, title: title, tool: "task_start", channel: .nanode,

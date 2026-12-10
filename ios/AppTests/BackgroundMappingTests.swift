@@ -462,6 +462,26 @@ struct StartedThreadTests {
         #expect(started.row?.pulsing == true)
     }
 
+    @Test func theCallThatStartedAThreadIsNotAlsoAStep() throws {
+        var log = Log()
+        try log.startTurn()
+        try log.run(.shell("c1", "ls"))
+        try log.run(.startThread("c2", title: "Upgrade the date library"))
+        try log.add(.threadSpawned(ThreadSpawned(threadID: Self.childID, title: "Upgrade the date library", itemID: "c2")))
+        // One that failed started nothing: its step stays, to say so.
+        try log.run(.startThread("c3", title: "Another"))
+        let screen = ThreadMapper.screen(log.inputs(), now: log.now)
+        #expect(screen.entries.map { entry -> String in
+            switch entry {
+            case .userMessage: "user"
+            case .steps: "steps"
+            case .startedThread: "started"
+            default: "other"
+            }
+        } == ["user", "steps", "started", "steps"])
+        #expect(screen.stepsCards.map { $0.steps.map(\.id) } == [["c1"], ["c3"]])
+    }
+
     @Test func aStartedThreadThatIsGoneHasNoRow() throws {
         var log = Log()
         try log.add(.threadSpawned(ThreadSpawned(threadID: Self.childID, title: "Upgrade the date library")))

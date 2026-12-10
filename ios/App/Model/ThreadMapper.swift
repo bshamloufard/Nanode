@@ -97,6 +97,13 @@ nonisolated enum ThreadMapper {
                   call.channel == .agent else { return nil }
             return item.item.id
         })
+        /// The `start_thread` calls that worked. The thread's card says
+        /// so; a step beside it would say it twice. A call that failed has
+        /// no card and keeps its step.
+        let startedThreads = Set(timeline.entries.compactMap { entry -> String? in
+            guard case .threadSpawned(let spawned) = entry.kind else { return nil }
+            return spawned.itemID
+        })
         /// Task lines met inside a run: they go after it, so a task ending
         /// while the agent works does not cut its card in two.
         var heldLines: [TimelineEntry] = []
@@ -166,6 +173,8 @@ nonisolated enum ThreadMapper {
                         agentCards.append((item.item.id, [agent]))
                         pieces.append(.agents(agentCards.count - 1))
                     }
+                case .toolCall where startedThreads.contains(item.item.id):
+                    continue
                 case .toolCall(let call):
                     let step = self.step(
                         item, call: call, held: input.streaming[item.item.id]?[.toolOutput],
