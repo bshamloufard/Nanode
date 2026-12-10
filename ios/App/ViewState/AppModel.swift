@@ -26,6 +26,8 @@ protocol AppModel: AnyObject, Observable {
     var artifactActions: ArtifactViewerActions { get }
     var settingsActions: SettingsActions { get }
     var workspaceActions: WorkspaceActions { get }
+    /// A thread's background tasks: their output, and Stop.
+    var taskActions: TaskActions { get }
     /// The machine panel's terminal.
     var terminal: TerminalPanelState { get }
     var terminalActions: TerminalActions { get }

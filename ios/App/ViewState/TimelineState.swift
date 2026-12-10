@@ -16,6 +16,12 @@ nonisolated enum TimelineEntry: Identifiable, Sendable, Equatable {
     case turnEnd(TurnEndState)
     /// The files the turn changed (an awake thread's latest turn only).
     case changes(ChangesState)
+    /// The subagents one message of the agent started.
+    case agents(AgentsState)
+    /// A background task ended (or started with no step to say so).
+    case taskMoment(TaskMomentState)
+    /// A thread this thread's agent started.
+    case startedThread(StartedThreadState)
 
     var id: String {
         switch self {
@@ -30,6 +36,9 @@ nonisolated enum TimelineEntry: Identifiable, Sendable, Equatable {
         case .quiet(let s): "quiet:\(s.id)"
         case .turnEnd(let s): "turnEnd:\(s.id)"
         case .changes(let s): "changes:\(s.id)"
+        case .agents(let s): "agents:\(s.id)"
+        case .taskMoment(let s): "task:\(s.id)"
+        case .startedThread(let s): "started:\(s.id)"
         }
     }
 }
@@ -106,6 +115,8 @@ nonisolated struct StepState: Identifiable, Sendable, Equatable {
     var exitCode: Int?
     /// The terminal the command ran in (for "open in terminal", later).
     var terminalID: String?
+    /// The background task this step started (for "open output").
+    var taskID: String? = nil
 }
 
 nonisolated enum StepStatus: Sendable, Hashable {

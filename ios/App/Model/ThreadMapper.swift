@@ -73,6 +73,9 @@ nonisolated enum ThreadMapper {
 
         for entry in timeline.entries {
             switch entry.kind {
+            case .taskStarted, .taskEnded, .threadSpawned:
+                // Background work: mapped in the next change.
+                continue
             case .item(let item):
                 switch item.item.detail {
                 case .toolCall(let call):

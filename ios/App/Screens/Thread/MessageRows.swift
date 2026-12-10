@@ -91,12 +91,7 @@ struct TriggerRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.s) {
             HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
-                Text(state.source.uppercased())
-                    .type(.monoTiny, weight: .semibold)
-                    .foregroundStyle(Palette.textSecondary)
-                    .padding(.horizontal, Spacing.s)
-                    .padding(.vertical, Spacing.xxs)
-                    .background(Palette.fill, in: .capsule)
+                Tag(state.source)
                 Text(state.summary)
                     .type(.rowTitle)
                     .foregroundStyle(Palette.text)

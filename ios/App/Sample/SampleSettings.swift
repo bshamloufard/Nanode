@@ -119,6 +119,8 @@ extension DemoAppModel {
         )
     }
 
+    var taskActions: TaskActions { .none }
+
     var workspaceActions: WorkspaceActions {
         WorkspaceActions(
             list: { _, path in

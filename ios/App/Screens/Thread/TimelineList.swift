@@ -145,6 +145,7 @@ struct TimelineRow: View, Equatable {
         case .turnEnd(let s): TurnEndRow(state: s)
         case .changes(let s):
             ChangesCard(state: s, load: { handlers.loadChanges(s.id) }, open: handlers.openChanges)
+        case .agents, .taskMoment, .startedThread: EmptyView()
         }
     }
 }

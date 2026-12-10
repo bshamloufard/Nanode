@@ -28,6 +28,9 @@ struct ThreadActions {
     var openTerminal: @MainActor (_ terminalID: String) -> Void
     /// Run the thread's next turns on this model; nil effort is its default.
     var changeModel: @MainActor (_ modelID: String, _ effort: String?) -> Void
+    /// Open another thread from this one: a thread its agent started, or
+    /// the thread that started it.
+    var openThread: @MainActor (_ threadID: String) -> Void = { _ in }
 
     static let none = ThreadActions(
         send: { _, _ in }, abort: {}, pause: { false }, decide: { _, _ in }, openArtifact: { _ in },

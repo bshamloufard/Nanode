@@ -25,6 +25,10 @@ nonisolated struct ThreadScreenState: Identifiable, Sendable, Equatable {
     var hasOlder: Bool
     /// The composer's model chip; nil hides it (no models known yet).
     var model: ThreadModelState? = nil
+    /// The machine's background tasks: the dock and the Tasks sheet.
+    var tasks: TasksState = .none
+    /// The thread whose agent started this one, while it exists.
+    var origin: ThreadOriginState? = nil
 }
 
 /// What the thread's next turn runs on, and what it may change to.
@@ -103,11 +107,36 @@ nonisolated struct StatusPillState: Sendable, Equatable {
     /// this moment, so the model does not have to tick every second.
     var since: Date?
     var action: StatusAction?
+    var mark: StatusMark = .dot
+    /// A second, quieter line: what the thing waited for last said.
+    var line: StatusLine? = nil
+    /// The task the words name; a tap on them opens its output.
+    var taskID: String? = nil
+}
+
+/// The pill's mark. The tone gives its colour; the mark says how the
+/// thread is busy.
+nonisolated enum StatusMark: Sendable, Hashable {
+    /// A dot, pulsing while something is happening.
+    case dot
+    /// A dot going round a ring: the agent is waiting for something it
+    /// started, and is not itself working.
+    case orbit
+}
+
+nonisolated enum StatusLine: Sendable, Hashable {
+    /// A line of a process's output: monospaced.
+    case output(String)
+    /// The app's own words ("No output yet", "Quiet for 3m").
+    case note(String)
 }
 
 nonisolated enum StatusAction: Sendable, Hashable {
     /// Abort the open turn.
     case stop
+    /// Abort a turn that is only waiting for a task. The task keeps
+    /// running, so the button says what it does.
+    case stopWaiting
     /// Open the decision sheet for `pendingApproval`.
     case review
 }

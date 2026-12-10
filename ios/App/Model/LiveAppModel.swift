@@ -187,6 +187,8 @@ final class LiveAppModel: AppModel {
         )
     }
 
+    var taskActions: TaskActions { .none }
+
     var workspaceActions: WorkspaceActions {
         WorkspaceActions(
             list: { [weak self] threadID, path in
@@ -469,7 +471,7 @@ final class LiveAppModel: AppModel {
             open?.outbox = rows
             redrawThread()
 
-        case .live(let threadID, let list, let desktop):
+        case .live(let threadID, let list, let desktop, _):
             guard open?.id == threadID else { return }
             terminals.update(threadID: threadID, terminals: list,
                              thread: threads.first { $0.id == threadID })

@@ -183,7 +183,7 @@ struct ThreadView: View {
             if let status = state.status {
                 StatusPill(status: status, action: { action in
                     switch action {
-                    case .stop: actions.abort()
+                    case .stop, .stopWaiting: actions.abort()
                     case .review: if let id = state.pendingApproval?.id { present(id) }
                     }
                 })

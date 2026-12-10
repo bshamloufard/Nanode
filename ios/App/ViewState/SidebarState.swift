@@ -22,6 +22,9 @@ nonisolated struct ThreadRowState: Identifiable, Sendable, Hashable {
     var pulsing: Bool
     var unread: Bool
     var group: ThreadGroup
+    /// The title of the thread whose agent started this one, while that
+    /// thread exists.
+    var origin: String? = nil
 }
 
 /// The sidebar: the thread list and the account footer.

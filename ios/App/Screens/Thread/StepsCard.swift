@@ -7,6 +7,8 @@ struct StepsCard: View {
     let state: StepsState
     /// A step that ran in a terminal offers it ("Open in terminal").
     var openTerminal: (String) -> Void = { _ in }
+    /// A step that started a background task offers its output.
+    var openTask: (String) -> Void = { _ in }
     @State private var expanded: Set<String> = []
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -31,16 +33,10 @@ struct StepsCard: View {
                             if expanded.contains(step.id) { expanded.remove(step.id) } else { expanded.insert(step.id) }
                         }
                     }
-                    if expanded.contains(step.id), let terminalID = step.terminalID {
-                        Button {
-                            openTerminal(terminalID)
-                        } label: {
-                            ChipLabel(text: "Open in terminal", systemImage: "terminal")
-                        }
-                        .buttonStyle(.press())
-                        .padding(.leading, StepRow.textInset)
-                        .padding(.bottom, Spacing.xs)
-                        .transition(.rise)
+                    if expanded.contains(step.id), let taskID = step.taskID {
+                        chip("Open output", systemImage: "text.alignleft") { openTask(taskID) }
+                    } else if expanded.contains(step.id), let terminalID = step.terminalID {
+                        chip("Open in terminal", systemImage: "terminal") { openTerminal(terminalID) }
                     }
                 }
                 .transition(.rise)
@@ -49,6 +45,17 @@ struct StepsCard: View {
         .card(padding: CardHeader<EmptyView>.rowsInset)
         .animation(Motion.rise(reduced: reduceMotion), value: state.steps.map(\.id))
     }
+
+    /// Where an expanded step leads: its terminal, or its task's output.
+    private func chip(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            ChipLabel(text: title, systemImage: systemImage)
+        }
+        .buttonStyle(.press())
+        .padding(.leading, StepRow.textInset)
+        .padding(.bottom, Spacing.xs)
+        .transition(.rise)
+    }
 }
 
 private struct StepRow: View {
@@ -56,15 +63,15 @@ private struct StepRow: View {
     let expanded: Bool
     let toggle: () -> Void
 
-    private var expandable: Bool { step.detail != nil || step.output != nil }
+    private var expandable: Bool { step.detail != nil || step.output != nil || step.taskID != nil }
 
     /// Where a row's text starts: past the dot.
-    static let textInset = Layout.rowPadding + StepDot.size + Spacing.m
+    static let textInset = Layout.rowPadding + StepMark.size + Spacing.m
 
     var body: some View {
         Button(action: toggle) {
             HStack(alignment: .top, spacing: Spacing.m) {
-                StepDot(status: step.status)
+                StepMark(status: step.status)
                     .padding(.top, 1)
                 VStack(alignment: .leading, spacing: Spacing.xs) {
                     HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
@@ -155,39 +162,5 @@ private struct StepRow: View {
             }
         }
         .padding(.top, Spacing.xs)
-    }
-}
-
-/// A step's mark, and the only colour in its row: the agent's colour
-/// pulsing while it runs, a grey check when done, the failed colour when it
-/// failed, a dim dash when interrupted.
-private struct StepDot: View {
-    static let size: CGFloat = 18
-    let status: StepStatus
-
-    var body: some View {
-        ZStack {
-            switch status {
-            case .running:
-                Circle().strokeBorder(Tone.agent.color, lineWidth: 1.5)
-                StatusDot(color: Tone.agent.color, size: 6, pulsing: true)
-            case .ok:
-                Circle().fill(Palette.fill)
-                Image(systemName: "checkmark")
-                    .icon(.micro, weight: .bold)
-                    .foregroundStyle(Palette.textStrong)
-            case .error:
-                Circle().fill(Tone.failed.color)
-                Image(systemName: "xmark")
-                    .icon(.micro, weight: .bold)
-                    .foregroundStyle(Palette.onPrimary)
-            case .interrupted:
-                Circle().strokeBorder(Palette.textFaint, lineWidth: 1.5)
-                Capsule().fill(Palette.textFaint).frame(width: 6, height: 1.5)
-            }
-        }
-        .frame(width: Self.size, height: Self.size)
-        .transition(.opacity)
-        .accessibilityHidden(true)
     }
 }
