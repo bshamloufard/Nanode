@@ -213,25 +213,7 @@ struct SidebarView: View {
         return Button {
             select(row.id)
         } label: {
-            HStack(alignment: .top, spacing: Spacing.m) {
-                StatusDot(color: row.tone.color, pulsing: row.pulsing)
-                    .padding(.top, 6)
-                VStack(alignment: .leading, spacing: Spacing.xxs) {
-                    Text(row.title)
-                        .type(.rowTitle, weight: row.unread ? .semibold : .medium)
-                        .foregroundStyle(dim ? Palette.textStrong : Palette.text)
-                        .lineLimit(2)
-                    Text(row.subtitle)
-                        .type(.subtitle)
-                        .foregroundStyle(Palette.textSecondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                if row.unread {
-                    StatusDot(color: Palette.text)
-                        .padding(.top, 6)
-                }
-            }
+            ThreadRowLabel(row: row, dim: dim)
             .padding(.horizontal, Layout.rowPadding)
             .padding(.vertical, Spacing.m)
             .frame(maxWidth: .infinity, minHeight: Layout.tapTarget, alignment: .leading)
@@ -260,13 +242,5 @@ private extension ThreadGroup {
         case .running: "Running"
         case .earlier: "Earlier"
         }
-    }
-}
-
-private extension ThreadRowState {
-    var accessibilityText: String {
-        var parts = [title, subtitle]
-        if unread { parts.append("unread") }
-        return parts.joined(separator: ", ")
     }
 }
