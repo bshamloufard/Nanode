@@ -15,14 +15,9 @@ struct StatusDot: View {
 
     var body: some View {
         if pulsing && !reduceMotion {
-            Circle()
-                .fill(color)
+            // Core Animation runs the pulse (Loops.swift).
+            PulsingDot(color: color, period: period)
                 .frame(width: size, height: size)
-                .phaseAnimator([false, true]) { dot, dim in
-                    dot.opacity(dim ? 0.35 : 1).scaleEffect(dim ? 0.8 : 1)
-                } animation: { _ in
-                    .easeInOut(duration: period / 2)
-                }
                 .accessibilityHidden(true)
         } else {
             Circle()
@@ -45,29 +40,10 @@ struct RingingDot: View {
             .fill(color)
             .frame(width: size, height: size)
             .background {
-                if !reduceMotion {
-                    Circle()
-                        .fill(color)
-                        .keyframeAnimator(initialValue: RingFrame(), repeating: true) { ring, frame in
-                            ring.scaleEffect(frame.scale).opacity(frame.opacity)
-                        } keyframes: { _ in
-                            KeyframeTrack(\.scale) {
-                                LinearKeyframe(1, duration: 0)
-                                CubicKeyframe(1 + 28 / size, duration: 1.6)
-                            }
-                            KeyframeTrack(\.opacity) {
-                                LinearKeyframe(0.55, duration: 0)
-                                CubicKeyframe(0, duration: 1.6)
-                            }
-                        }
-                }
+                // Core Animation runs the ring (Loops.swift).
+                if !reduceMotion { Ring(color: color, growth: 28) }
             }
             .accessibilityHidden(true)
-    }
-
-    private struct RingFrame {
-        var scale: CGFloat = 1
-        var opacity: Double = 0.55
     }
 }
 
@@ -87,22 +63,8 @@ struct ShimmerText: View {
         } else {
             label
                 .foregroundStyle(Palette.textFaint)
-                .overlay {
-                    GeometryReader { geo in
-                        let w = geo.size.width
-                        LinearGradient(stops: Self.band, startPoint: .leading, endPoint: .trailing)
-                            .frame(width: w * 0.6)
-                            .keyframeAnimator(initialValue: -w * 0.6, repeating: true) { band, x in
-                                band.offset(x: x)
-                            } keyframes: { _ in
-                                KeyframeTrack {
-                                    LinearKeyframe(-w * 0.6, duration: 0)
-                                    LinearKeyframe(w * 1.2, duration: 1.6)
-                                }
-                            }
-                    }
-                    .mask(label)
-                }
+                // Core Animation sweeps the band (Loops.swift).
+                .overlay { ShimmerBand(stops: Self.band).mask(label) }
         }
     }
 

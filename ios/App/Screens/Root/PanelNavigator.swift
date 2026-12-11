@@ -11,29 +11,25 @@ import UIKit
 ///
 /// Panels track the finger 1:1 and settle with velocity, on the navigation
 /// curve, so a flick works as well as a full drag.
+///
+/// Where the panels are lives in `PanelMotion`, and only the modifiers that
+/// move a panel read it (`SidebarSlide`, `MainPanelSlide`, `MachineSlide`,
+/// the scrim and the list's rows). A drag therefore re-evaluates those
+/// alone, 120 times a second: never this body, a panel's content, the
+/// thread list's rows or the timeline (docs/ios-motion.md).
 struct PanelNavigator: View {
     let model: any AppModel
 
-    /// 0 closed … 1 open.
-    @State private var sidebar: CGFloat = 0
-    /// 0 closed … 1 open.
-    @State private var machine: CGFloat = 0
+    @State private var motion = PanelMotion()
     /// The machine panel is on screen: from when it settles open until it
     /// has gone, close animation included. Only then do its live view and
     /// terminal attach. What it says never waits for this: that comes from
     /// the thread's state, so it is the same while it is dragged in and out.
     @State private var machineShown = false
-    @State private var drag: DragSession?
     @State private var decisionSheetUp = false
     /// The settings sheet, and the page it opens on.
     @State private var settingsSheet: SettingsPresentation?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private struct DragSession {
-        enum Mode { case sidebar, machine }
-        var mode: Mode
-        var start: CGFloat
-    }
 
     var body: some View {
         FullScreenStage { size, insets, keyboard in
@@ -58,8 +54,7 @@ struct PanelNavigator: View {
 
                 SidebarView(
                     state: model.sidebar,
-                    progress: sidebar,
-                    isDragging: drag != nil,
+                    motion: motion,
                     select: { id in
                         model.appActions.selectThread(id)
                         settle(sidebar: 0)
@@ -77,13 +72,9 @@ struct PanelNavigator: View {
                 )
                 .safeAreaPadding(panelInsets)
                 .frame(width: sidebarWidth)
-                .offset(x: (sidebar - 1) * sidebarWidth * Stage.sidebarParallax)
-                // Closed, it is not drawn: the main panel's rounded corners
-                // would show slivers of it.
-                .opacity(sidebar > 0 ? 1 : 0)
-                .accessibilityHidden(sidebar < 0.5)
+                .modifier(SidebarSlide(motion: motion, width: sidebarWidth))
 
-                mainPanel(size: size, insets: panelInsets, sidebarWidth: sidebarWidth, keyboardUp: keyboardUp)
+                mainPanel(size: size, insets: panelInsets, sidebarWidth: sidebarWidth)
 
                 if hasThread {
                     // The machine panel keeps its whole height under the
@@ -95,19 +86,16 @@ struct PanelNavigator: View {
                         .safeAreaPadding(insets)
                         .frame(width: width, height: size.height + keyboard)
                         .ignoresSafeArea(.keyboard)
-                        .clipShape(Stage.panelShape(Radius.display, keyboardUp: false))
-                        .elevation(.sheet, visible: machine > 0)
+                        .clipShape(.rect(cornerRadius: Radius.display, style: .continuous))
                         // In the layout it is the stage's height, or the
                         // panels beside it would be laid out as tall as
                         // it is, their composers under the keyboard.
                         .frame(height: size.height, alignment: .top)
-                        .offset(x: (1 - machine) * (width + Stage.machineGap))
-                        .accessibilityHidden(machine < 0.5)
+                        .modifier(MachineSlide(motion: motion, width: width))
                 }
             }
             .gesture(
                 HorizontalPan(
-                    isEnabled: !decisionSheetUp || machine > 0,
                     shouldBegin: { direction in begin(direction: direction, hasThread: hasThread) },
                     onChanged: { t in track(t, width: width, sidebarWidth: sidebarWidth) },
                     onEnded: { t, v in end(velocity: v, width: width, sidebarWidth: sidebarWidth) }
@@ -119,7 +107,7 @@ struct PanelNavigator: View {
             // Another thread (from the list or a push): the machine panel
             // belongs to the old one and closes.
             .onChange(of: model.sidebar.selectedID) { _, _ in
-                if machine > 0 { closeMachineAtOnce() }
+                if motion.machine > 0 { closeMachineAtOnce() }
             }
             // The live view is asked for only while the panel is shown, and
             // leaving hands back. Not animated: nothing it changes moves.
@@ -155,13 +143,8 @@ struct PanelNavigator: View {
     /// The main panel is one card: its surface, its content and the scrim
     /// over it share one shape and move together. Its content keeps the
     /// screen's safe areas wherever the card is (see `FullScreenStage`).
-    private func mainPanel(size: CGSize, insets: EdgeInsets, sidebarWidth: CGFloat, keyboardUp: Bool) -> some View {
-        let away = min(1, (sidebar + machine) * 4)
-        // The panel recedes about its header's row, so its header controls
-        // stay level with the thread list's while the list is open.
-        let headerRow = insets.top + Layout.edgeVertical + Layout.tapTarget / 2
-        let anchor = UnitPoint(x: machine > 0 ? 0.5 : 0, y: size.height > 0 ? headerRow / size.height : 0)
-        return ZStack {
+    private func mainPanel(size: CGSize, insets: EdgeInsets, sidebarWidth: CGFloat) -> some View {
+        ZStack {
             Palette.background
             MainPanel(
                 model: model,
@@ -177,73 +160,59 @@ struct PanelNavigator: View {
                 }
             )
             .safeAreaPadding(insets)
-            // Displaced, the main panel takes no taps (a tap meant for the
-            // sliding sidebar must not land on a composer) and its fields
-            // give up the keyboard.
-            .allowsHitTesting(sidebar == 0 && machine == 0)
-            .environment(\.mainPanelDisplaced, sidebar > 0 || machine > 0)
-            // The scrim: tap to close the sidebar. Its colour fades in from
-            // nothing, so a clear layer with a shape takes the taps.
-            Palette.scrim
-                .opacity(sidebar)
-                .allowsHitTesting(false)
-            Color.clear
-                .contentShape(.rect)
-                .allowsHitTesting(sidebar > 0)
-                .onTapGesture { settle(sidebar: 0) }
-                .accessibilityAddTraits(.isButton)
-                .accessibilityLabel("Close threads")
-                .accessibilityHidden(sidebar < 0.5)
+            .modifier(Displaced(motion: motion))
+            SidebarScrim(motion: motion) { settle(sidebar: 0) }
         }
-        .clipShape(Stage.panelShape(Radius.display - (Radius.display - Radius.sheet) * away,
-                                    keyboardUp: keyboardUp && away == 0))
-        .elevation(.sheet, visible: sidebar > 0)
-        .scaleEffect(1 - sidebar * Stage.sidebarRecede - machine * Stage.machineRecede, anchor: anchor)
-        .offset(x: sidebar * sidebarWidth - machine * Stage.machineShift)
-        .accessibilityHidden(sidebar > 0.5 || machine > 0.5)
+        .modifier(MainPanelSlide(motion: motion, size: size, insets: insets, sidebarWidth: sidebarWidth))
     }
 
     // MARK: Dragging
 
     private func begin(direction: CGFloat, hasThread: Bool) -> Bool {
+        // Over the decision sheet only the machine panel, if it is out,
+        // follows a drag.
+        guard !decisionSheetUp || motion.machine > 0 else { return false }
         dismissKeyboard()
-        if machine > 0 {
-            drag = DragSession(mode: .machine, start: machine)
-        } else if sidebar > 0 {
-            drag = DragSession(mode: .sidebar, start: sidebar)
+        if motion.machine > 0 {
+            motion.drag = PanelMotion.Drag(mode: .machine, start: motion.machine)
+        } else if motion.sidebar > 0 {
+            motion.drag = PanelMotion.Drag(mode: .sidebar, start: motion.sidebar)
         } else if direction > 0 {
-            drag = DragSession(mode: .sidebar, start: 0)
+            motion.drag = PanelMotion.Drag(mode: .sidebar, start: 0)
         } else if hasThread {
-            drag = DragSession(mode: .machine, start: 0)
+            motion.drag = PanelMotion.Drag(mode: .machine, start: 0)
         } else {
             return false
         }
+        // Until the settle that ends the drag takes over.
+        FullFrameRate.shared.hold()
         return true
     }
 
     private func track(_ translation: CGFloat, width: CGFloat, sidebarWidth: CGFloat) {
-        guard let drag else { return }
+        guard let drag = motion.drag else { return }
         var t = Transaction()
         t.disablesAnimations = true
         withTransaction(t) {
             switch drag.mode {
-            case .sidebar: sidebar = clamp(drag.start + translation / sidebarWidth)
-            case .machine: machine = clamp(drag.start - translation / width)
+            case .sidebar: motion.sidebar = clamp(drag.start + translation / sidebarWidth)
+            case .machine: motion.machine = clamp(drag.start - translation / width)
             }
         }
     }
 
     private func end(velocity: CGFloat, width: CGFloat, sidebarWidth: CGFloat) {
-        guard let session = drag else { return }
-        drag = nil
+        guard let session = motion.drag else { return }
+        motion.drag = nil
+        defer { FullFrameRate.shared.release() }
         // The prototype's threshold: 0.35 px/ms.
         let flick: CGFloat = 350
         switch session.mode {
         case .sidebar:
-            let open = velocity > flick ? true : velocity < -flick ? false : sidebar > 0.5
+            let open = velocity > flick ? true : velocity < -flick ? false : motion.sidebar > 0.5
             settle(sidebar: open ? 1 : 0, velocity: velocity, span: sidebarWidth)
         case .machine:
-            let open = velocity < -flick ? true : velocity > flick ? false : machine > 0.5
+            let open = velocity < -flick ? true : velocity > flick ? false : motion.machine > 0.5
             settle(machine: open ? 1 : 0, velocity: -velocity, span: width)
         }
     }
@@ -252,8 +221,13 @@ struct PanelNavigator: View {
     /// starts at the finger's speed (never longer than 500 ms).
     private func settle(sidebar target: CGFloat, velocity: CGFloat = 0, span: CGFloat = 320) {
         if target > 0 { dismissKeyboard() }
-        let animation = settleAnimation(from: sidebar, to: target, velocity: velocity, span: span)
-        withAnimation(animation) { sidebar = target }
+        let animation = settleAnimation(from: motion.sidebar, to: target, velocity: velocity, span: span)
+        FullFrameRate.shared.hold()
+        withAnimation(animation) {
+            motion.sidebar = target
+        } completion: {
+            FullFrameRate.shared.release()
+        }
     }
 
     private func settle(machine target: CGFloat, velocity: CGFloat = 0, span: CGFloat = 400) {
@@ -261,16 +235,18 @@ struct PanelNavigator: View {
         // Opening, it attaches as the panel arrives; closing, it stays
         // attached until the panel is out of sight.
         if target == 1 { machineShown = true }
-        let animation = settleAnimation(from: machine, to: target, velocity: velocity, span: span)
+        let animation = settleAnimation(from: motion.machine, to: target, velocity: velocity, span: span)
+        FullFrameRate.shared.hold()
         withAnimation(animation) {
-            machine = target
+            motion.machine = target
         } completion: {
-            if machine == 0 { machineShown = false }
+            FullFrameRate.shared.release()
+            if motion.machine == 0 { machineShown = false }
         }
     }
 
     private func closeMachineAtOnce() {
-        machine = 0
+        motion.machine = 0
         machineShown = false
     }
 
@@ -290,6 +266,26 @@ struct PanelNavigator: View {
     }
 }
 
+/// Where the panels are, and the drag moving them.
+///
+/// Its own observable, read only by what moves, so that a drag invalidates
+/// the transforms alone and not the views whose content they move.
+@Observable
+final class PanelMotion {
+    /// 0 closed … 1 open.
+    var sidebar: CGFloat = 0
+    /// 0 closed … 1 open.
+    var machine: CGFloat = 0
+    /// The drag in progress.
+    var drag: Drag?
+
+    struct Drag {
+        enum Mode { case sidebar, machine }
+        var mode: Mode
+        var start: CGFloat
+    }
+}
+
 /// How the panels sit and move against each other.
 private enum Stage {
     /// The thread list's share of the screen's width.
@@ -303,15 +299,106 @@ private enum Stage {
     static let machineShift: CGFloat = 110
     /// The gap that keeps the machine's shadow off screen while it is away.
     static let machineGap: CGFloat = 40
+}
 
-    /// A panel's outline. Over the keyboard its bottom corners are square:
-    /// they rest on the keyboard, not on the display's rounded corners.
-    static func panelShape(_ radius: CGFloat, keyboardUp: Bool) -> UnevenRoundedRectangle {
-        let bottom = keyboardUp ? 0 : radius
-        return UnevenRoundedRectangle(
-            topLeadingRadius: radius, bottomLeadingRadius: bottom,
-            bottomTrailingRadius: bottom, topTrailingRadius: radius,
-            style: .continuous)
+// MARK: What moves
+
+/// The thread list, sliding in a little behind the main panel.
+private struct SidebarSlide: ViewModifier {
+    let motion: PanelMotion
+    let width: CGFloat
+
+    func body(content: Content) -> some View {
+        let progress = motion.sidebar
+        content
+            .offset(x: (progress - 1) * width * Stage.sidebarParallax)
+            // Closed, it is not drawn: the main panel's rounded corners
+            // would show slivers of it.
+            .opacity(progress > 0 ? 1 : 0)
+            .accessibilityHidden(progress < 0.5)
+    }
+}
+
+/// The main panel's card: its corners, its shadow, and how it slides and
+/// recedes from the thread list or the machine.
+private struct MainPanelSlide: ViewModifier {
+    let motion: PanelMotion
+    let size: CGSize
+    let insets: EdgeInsets
+    let sidebarWidth: CGFloat
+
+    func body(content: Content) -> some View {
+        let sidebar = motion.sidebar, machine = motion.machine
+        let away = min(1, (sidebar + machine) * 4)
+        // At rest the card fills the screen, whose own corners round it, and
+        // over the keyboard its bottom corners must stay square: it is not
+        // clipped at all. Moved, it rounds from the display's corners to a
+        // sheet's. A plain rounded rectangle, all corners alike, is a clip
+        // Core Animation does without drawing the panel off screen.
+        let radius = away == 0 ? 0 : Radius.display - (Radius.display - Radius.sheet) * away
+        // The panel recedes about its header's row, so its header controls
+        // stay level with the thread list's while the list is open.
+        let headerRow = insets.top + Layout.edgeVertical + Layout.tapTarget / 2
+        let anchor = UnitPoint(x: machine > 0 ? 0.5 : 0, y: size.height > 0 ? headerRow / size.height : 0)
+        content
+            .clipShape(.rect(cornerRadius: radius, style: .continuous))
+            .background { PanelShadow(radius: radius, strength: sidebar > 0 ? 1 : 0) }
+            .scaleEffect(1 - sidebar * Stage.sidebarRecede - machine * Stage.machineRecede, anchor: anchor)
+            .offset(x: sidebar * sidebarWidth - machine * Stage.machineShift)
+            .accessibilityHidden(sidebar > 0.5 || machine > 0.5)
+    }
+}
+
+/// The machine panel, sliding in from the right edge over the main panel.
+private struct MachineSlide: ViewModifier {
+    let motion: PanelMotion
+    let width: CGFloat
+
+    func body(content: Content) -> some View {
+        let machine = motion.machine
+        content
+            .background { PanelShadow(radius: Radius.display, strength: machine > 0 ? 1 : 0) }
+            .offset(x: (1 - machine) * (width + Stage.machineGap))
+            .accessibilityHidden(machine < 0.5)
+    }
+}
+
+/// The main panel's content, while the panel is moved: it takes no taps (a
+/// tap meant for the sliding sidebar must not land on a composer) and its
+/// fields give up the keyboard. Both change once a drag starts and once
+/// the panel is back, not on every frame between.
+private struct Displaced: ViewModifier {
+    let motion: PanelMotion
+
+    func body(content: Content) -> some View {
+        let displaced = motion.sidebar > 0 || motion.machine > 0
+        content
+            .allowsHitTesting(!displaced)
+            .environment(\.mainPanelDisplaced, displaced)
+    }
+}
+
+/// The scrim over the main panel while the thread list is out: tap to
+/// close it. Its colour fades in from nothing, so a clear layer with a
+/// shape takes the taps.
+private struct SidebarScrim: View {
+    let motion: PanelMotion
+    let close: () -> Void
+
+    var body: some View {
+        let progress = motion.sidebar
+        ZStack {
+            Palette.scrim
+                .opacity(progress)
+                .allowsHitTesting(false)
+            Color.clear
+                .contentShape(.rect)
+                .allowsHitTesting(progress > 0)
+                .onTapGesture(perform: close)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityLabel("Close threads")
+                .accessibilityHidden(progress < 0.5)
+        }
     }
 }
 

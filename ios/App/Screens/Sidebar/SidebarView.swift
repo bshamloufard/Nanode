@@ -9,9 +9,10 @@ import SwiftUI
 /// blurs out under them (the scroll edge effect).
 struct SidebarView: View {
     let state: SidebarState
-    /// 0 closed … 1 open; rows fade and slide in with it.
-    let progress: CGFloat
-    let isDragging: Bool
+    /// Where the list is. Read only by the modifiers that fade and slide
+    /// the rows in (`RowReveal`), never by this body: dragging the list
+    /// moves the rows without rebuilding them.
+    let motion: PanelMotion
     let select: (String) -> Void
     let newThread: () -> Void
     let archive: (String) -> Void
@@ -22,7 +23,6 @@ struct SidebarView: View {
     @State private var searching = false
     @State private var pendingDelete: ThreadRowState?
     @FocusState private var searchFocused: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ScrollView {
@@ -48,9 +48,7 @@ struct SidebarView: View {
                     .transition(.opacity)
             }
         }
-        .onChange(of: progress < 0.01) { _, closed in
-            if closed { endSearch() }
-        }
+        .modifier(WhenClosed(motion: motion, action: endSearch))
         .alert(
             "Delete this thread?",
             isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
@@ -219,12 +217,7 @@ struct SidebarView: View {
             .frame(maxWidth: .infinity, minHeight: Layout.tapTarget, alignment: .leading)
         }
         .buttonStyle(.row(selected: selected))
-        .opacity(0.2 + progress * 0.8)
-        .offset(x: (1 - progress) * -24)
-        .animation(
-            isDragging || reduceMotion ? nil : Motion.navigation(duration: 0.55).delay(Double(index) * 0.035),
-            value: progress
-        )
+        .modifier(RowReveal(motion: motion, index: index))
         .contextMenu {
             Button("Archive", systemImage: "archivebox") { archive(row.id) }
             Button("Delete…", systemImage: "trash", role: .destructive) { pendingDelete = row }
@@ -232,6 +225,37 @@ struct SidebarView: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel(row.accessibilityText)
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+/// A row fades and slides in with the list. Settling, the rows follow one
+/// after another; dragged, they track the finger together.
+private struct RowReveal: ViewModifier {
+    let motion: PanelMotion
+    let index: Int
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        let progress = motion.sidebar
+        content
+            .opacity(0.2 + progress * 0.8)
+            .offset(x: (1 - progress) * -24)
+            .animation(
+                motion.drag != nil || reduceMotion ? nil : Motion.navigation(duration: 0.55).delay(Double(index) * 0.035),
+                value: progress
+            )
+    }
+}
+
+/// Runs `action` when the list has closed.
+private struct WhenClosed: ViewModifier {
+    let motion: PanelMotion
+    let action: () -> Void
+
+    func body(content: Content) -> some View {
+        content.onChange(of: motion.sidebar < 0.01) { _, closed in
+            if closed { action() }
+        }
     }
 }
 

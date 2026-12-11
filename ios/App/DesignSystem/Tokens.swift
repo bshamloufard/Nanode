@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // The design language's fixed values. A screen never writes a corner
 // radius, an edge margin, a control height or a shadow of its own: it names
@@ -95,14 +96,14 @@ enum Elevation {
     case bar
     case sheet
 
-    fileprivate var contact: Double {
+    var contact: Double {
         switch self {
         case .bar: 0.35
         case .sheet: 0.45
         }
     }
 
-    fileprivate var ambient: (opacity: Double, radius: CGFloat, y: CGFloat) {
+    var ambient: (opacity: Double, radius: CGFloat, y: CGFloat) {
         switch self {
         case .bar: (0.32, 12, 6)
         case .sheet: (0.45, 28, 12)
@@ -116,6 +117,86 @@ extension View {
         let ambient = elevation.ambient
         return shadow(color: .black.opacity(visible ? elevation.contact : 0), radius: 1, y: 1)
             .shadow(color: .black.opacity(visible ? ambient.opacity : 0), radius: ambient.radius, y: ambient.y)
+    }
+}
+
+/// The sheet's shadow under a panel that moves (the main panel, the
+/// machine), drawn by Core Animation from the panel's outline.
+///
+/// `.elevation` on a view makes the GPU draw that view off screen, every
+/// frame it moves, to find the edge its shadow follows: for a panel, the
+/// whole screen, twice. Here the edge is given (`shadowPath`), so only the
+/// shadow is drawn, and Core Animation keeps it while the panel slides.
+/// The same two layers and values as `.elevation(.sheet)`. Put it behind
+/// an opaque panel clipped to a rounded rectangle of `radius`.
+struct PanelShadow: UIViewRepresentable, Animatable {
+    var radius: CGFloat
+    /// 0 none … 1 the whole shadow. It fades as the panel comes to rest.
+    var strength: CGFloat
+
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(radius, strength) }
+        set { (radius, strength) = (newValue.first, newValue.second) }
+    }
+
+    func makeUIView(context: Context) -> PanelShadowView { PanelShadowView() }
+
+    func updateUIView(_ view: PanelShadowView, context: Context) {
+        view.update(radius: radius, strength: strength)
+    }
+}
+
+final class PanelShadowView: UIView {
+    private let contact = CALayer()
+    private let ambient = CALayer()
+    private var radius: CGFloat = 0
+
+    init() {
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        let sheet = Elevation.sheet
+        // The wide one under the tight one, as `.elevation` stacks them.
+        for (layer, offset, blur) in [(ambient, sheet.ambient.y, sheet.ambient.radius), (contact, 1, 1)] {
+            layer.shadowColor = UIColor.black.cgColor
+            layer.shadowOffset = CGSize(width: 0, height: offset)
+            layer.shadowRadius = blur
+            layer.shadowOpacity = 0
+            self.layer.addSublayer(layer)
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    func update(radius: CGFloat, strength: CGFloat) {
+        let sheet = Elevation.sheet
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        contact.shadowOpacity = Float(sheet.contact * strength)
+        ambient.shadowOpacity = Float(sheet.ambient.opacity * strength)
+        if radius != self.radius {
+            self.radius = radius
+            updatePaths()
+        }
+        CATransaction.commit()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        updatePaths()
+        CATransaction.commit()
+    }
+
+    private func updatePaths() {
+        // SwiftUI's continuous rounded rectangle, so the shadow's edge is
+        // the panel's.
+        let path = RoundedRectangle(cornerRadius: radius, style: .continuous).path(in: bounds).cgPath
+        for layer in [contact, ambient] {
+            layer.frame = bounds
+            layer.shadowPath = path
+        }
     }
 }
 

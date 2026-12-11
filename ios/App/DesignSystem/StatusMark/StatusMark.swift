@@ -89,6 +89,10 @@ final class StatusMarkView: UIView {
     func show(_ next: StatusMarkState, helpers nextHelpers: Int, size nextSize: CGFloat, frame: StatusMark.Frame) {
         let now = CACurrentMediaTime()
         let helpers = min(3, max(0, nextHelpers))
+        // SwiftUI asks again whenever the view around the mark is
+        // re-evaluated. Nothing new: what is up (the still image, or the
+        // live layer on the clock) is already right.
+        if shown, next == state, helpers == self.helpers, nextSize == size, frame == frozen { return }
         if nextSize != size { size = nextSize; invalidateIntrinsicContentSize(); setNeedsLayout() }
         frozen = frame
         if !shown {
