@@ -1,4 +1,4 @@
-# 0028 The iOS app's motion at 120 Hz: per-frame values read only by what moves, shadows from outlines, loops in Core Animation
+# 0029 The iOS app's motion at 120 Hz: per-frame values read only by what moves, shadows from outlines, loops in Core Animation
 
 Date: 2026-12-11. Status: provisional (the agent that built it), measured
 on an iPhone 18 Pro.
