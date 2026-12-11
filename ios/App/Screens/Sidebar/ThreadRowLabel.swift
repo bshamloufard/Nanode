@@ -17,7 +17,7 @@ struct ThreadRowLabel: View {
         HStack(alignment: .top, spacing: Spacing.m) {
             StatusMark(state: row.mark, size: Self.markSize)
                 .frame(width: Self.markSize, height: Self.markSize)
-                .padding(.top, showsOrigin && row.origin != nil ? 3 + Self.originHeight : 3)
+                .padding(.top, showsOrigin && row.origin != nil ? 1 + Self.originHeight : 1)
             VStack(alignment: .leading, spacing: Spacing.xxs) {
                 if showsOrigin, let origin = row.origin {
                     HStack(spacing: Spacing.xs) {
@@ -50,7 +50,7 @@ struct ThreadRowLabel: View {
 
     /// The origin line's height with its gap, so the mark stays beside the title.
     private static let originHeight: CGFloat = 18
-    private static let markSize: CGFloat = 16
+    private static let markSize: CGFloat = 20
 }
 
 extension ThreadRowState {
