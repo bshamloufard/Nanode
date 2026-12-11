@@ -141,7 +141,9 @@ Four signals, one colour each, and a fifth state with no hue.
 can carry the signal:
 
 - a dot (`StatusDot`, `RingingDot`): the header's status, a thread in the
-  list, the status pill, the connection;
+  list, the connection;
+- the status mark (`StatusMark`): the status pill's, shaded
+  ([exception 6](#4-the-exceptions));
 - a glyph (`StatusLabel`, `.flagged(_:)`): "Done", "Failed", "Denied", a
   warning on a line;
 - a sign: the `+14` and `−6` of a change, the `+` and `-` that open a
@@ -168,8 +170,9 @@ How much: a screen at rest shows one or two marks. A failed thread shows
 more (its header, its step, its notice, its last line), each of them
 small. A block of colour on a screen means something is wrong.
 
-A change of state cross-fades the mark over 0.6 s (`Motion.tone`).
-Nothing else animates a colour.
+A change of state cross-fades the mark over 0.6 s (`Motion.tone`); the
+status mark instead morphs into its next shape over 0.8 s, and its
+colour moves with it. Nothing else animates a colour.
 
 ## 4. The exceptions
 
@@ -194,6 +197,17 @@ judgement made on one screen.
    "You" tag filled with it (`PointerMark`, decision 0024). It lies over
    content the app does not colour and has to be found on any page, so
    the tag is a filled plate and not a grey word.
+6. **The status mark's faces.** The status pill's mark (`StatusMark`,
+   decision 0027) is a few small blocks seen from above, and each face
+   is shaded from one fixed light along a ramp of one palette: in
+   shadow, deep, bright, pale (`StatusMarkPalette.swift`, OKLab). The
+   palettes are the four signals and two greys, so the hue still has its
+   reason: blue the agent working, amber the user's turn, green done,
+   red failed, grey resting, stopped, offline or waiting. The shading is
+   the form, not a sheen: without it the blocks read as a flat blot at
+   16 pt. It is the only shaded thing in the app. No glow, no outline,
+   nothing behind it, and it is drawn on nothing but its own clear
+   layer. The dots elsewhere stay flat.
 
 Content is not the app's colour at all: the terminal
 ([section 9](#9-the-terminal)), the machine's screen, a recording, a
@@ -243,6 +257,10 @@ gradient of ours: it blurs out in the system's scroll edge effect, soft
 style (`scrollEdgeEffectStyle(.soft, for: .all)` at the root). A bar
 joins it by being placed with `safeAreaBar`, not `safeAreaInset`, and
 the effect is the material, not a colour: it takes no hue and no tint.
+
+The status mark's shaded faces are not a gradient in this sense: they
+are light on a solid, and listed on their own
+([exception 6](#4-the-exceptions)).
 
 Nothing else is a gradient: no gradient fill, no gradient text, no radial
 light behind a thing, no mesh, no sheen across a card. A second would
