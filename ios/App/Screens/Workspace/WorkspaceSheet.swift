@@ -118,8 +118,11 @@ private struct WorkspacePage: View {
             WorkspaceProblemView(problem: problem, retry: problem == .unavailable || problem == .offline ? { attempt += 1 } : nil)
         case .loaded(.directory(let entries, let truncated)):
             directory(entries, truncated: truncated)
-        case .loaded(.file(_, let size, let text, let truncated)):
-            file(size: size, text: text, truncated: truncated)
+        case .loaded(.file(let path, let size, let text?, let truncated)):
+            FileReader(path: path, size: size, text: text, truncated: truncated)
+        case .loaded(.file(_, let size, nil, _)):
+            EmptyState(mark: .symbol("doc"), title: "Not a text file",
+                       detail: "\(size). Only text files can be shown; there is no download.")
         }
     }
 
@@ -206,24 +209,49 @@ private struct WorkspacePage: View {
         case .other: "questionmark.square.dashed"
         }
     }
+}
 
-    @ViewBuilder
-    private func file(size: String, text: String?, truncated: Bool) -> some View {
-        if let text {
-            // A final newline ends the last line; it does not start another.
-            let body = text.hasSuffix("\n") ? String(text.dropLast()) : text
-            let lines = body.split(separator: "\n", omittingEmptySubsequences: false)
-            CodeScroll { _ in
-                CodeNote(truncated ? "\(size) · Showing the first 256 KB" : size,
-                         flag: truncated ? .user : nil)
-                ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
-                    CodeLine(text: String(line), number: index + 1)
+/// A text file, full page: coloured as its language reads, its lines
+/// numbered, wrapped or scrolled sideways as the user last chose.
+private struct FileReader: View {
+    let path: String
+    let size: String
+    let text: String
+    let truncated: Bool
+    @AppStorage(CodeReader.wrapsKey) private var wraps = true
+    @State private var document: CodeDocument?
+    @State private var copies = 0
+
+    private var language: CodeLanguage? { CodeLanguage.of(fileName: path) }
+
+    var body: some View {
+        Group {
+            if let document {
+                CodeReader(document: document, wraps: wraps)
+                    .ignoresSafeArea(edges: .bottom)
+            } else {
+                EmptyState(mark: .progress, title: "")
+            }
+        }
+        .navigationSubtitle(subtitle)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                CodeOptions(wraps: $wraps) {
+                    UIPasteboard.general.string = text
+                    copies += 1
                 }
             }
-        } else {
-            EmptyState(mark: .symbol("doc"), title: "Not a text file",
-                       detail: "\(size). Only text files can be shown; there is no download.")
         }
+        .sensoryFeedback(.success, trigger: copies)
+        .task(id: text) { document = await CodeDocument.file(text, language: language) }
+    }
+
+    /// "Python · 124 lines · 5 KB"; a cut file says so.
+    private var subtitle: String {
+        var parts = [language?.name ?? "Text"]
+        if let document { parts.append(document.lineCount == 1 ? "1 line" : "\(document.lineCount) lines") }
+        parts.append(truncated ? "first 256 KB of \(size)" : size)
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -295,55 +323,63 @@ private struct ChangesView: View {
                 EmptyState(mark: .symbol("checkmark"), title: "No changes",
                            detail: "Nothing differs from where the work branched off.")
             } else {
-                DiffList(repos: repos)
-                    .refreshable { attempt += 1 }
+                DiffReader(repos: repos)
             }
         }
     }
 }
 
-/// The unified diffs, one section per repository, monospaced, added lines
-/// green and removed lines red.
-private struct DiffList: View {
+/// The unified diffs, one section per repository: its name, where it
+/// branched from and what changed, then its lines, added ones green and
+/// removed ones red.
+private struct DiffReader: View {
     let repos: [RepoDiffState]
+    @AppStorage(CodeReader.wrapsKey) private var wraps = true
+    @State private var document: CodeDocument?
+    @State private var copies = 0
 
     var body: some View {
-        CodeScroll { width in
-            ForEach(repos) { repo in
-                VStack(alignment: .leading, spacing: Spacing.xs) {
-                    HStack(spacing: Spacing.s) {
-                        Text(DisplayText.name(repo.path))
-                            .type(.mono, weight: .semibold)
-                            .foregroundStyle(Palette.text)
-                        Text("from \(repo.base)")
-                            .type(.monoTiny)
-                            .foregroundStyle(Palette.textTertiary)
-                    }
-                    Text(summary(repo))
-                        .type(.caption)
-                        .foregroundStyle(Palette.textSecondary)
-                }
-                .padding(.horizontal, Layout.pageMargin)
-                .padding(.top, Spacing.s)
-                .padding(.bottom, Spacing.s)
-                if repo.truncated {
-                    CodeNote("This diff was cut at 1 MB.", flag: .user)
-                }
-                ForEach(repo.lines) { line in
-                    CodeLine(text: line.text, tone: CodeTone(line.kind), minWidth: width)
-                        .equatable()
-                        // A new file's diff stands apart from the last one's.
-                        .padding(.top, line.kind == .header && line.text.hasPrefix("diff --git") ? Spacing.s : 0)
+        Group {
+            if let document {
+                CodeReader(document: document, wraps: wraps)
+                    .ignoresSafeArea(edges: .bottom)
+            } else {
+                EmptyState(mark: .progress, title: "")
+            }
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                CodeOptions(wraps: $wraps) {
+                    UIPasteboard.general.string = repos.map { $0.lines.map(\.text).joined(separator: "\n") }
+                        .joined(separator: "\n")
+                    copies += 1
                 }
             }
         }
+        .sensoryFeedback(.success, trigger: copies)
+        .task(id: repos) { document = await CodeDocument.lines(lines) }
+    }
+
+    private var lines: [(text: String, tone: CodeTone)] {
+        var out: [(text: String, tone: CodeTone)] = []
+        for repo in repos {
+            if !out.isEmpty { out.append(("", .plain)) }
+            out.append(("\(repo.path) · from \(repo.base) · \(summary(repo))", .header))
+            if repo.truncated { out.append(("This diff was cut at 1 MB.", .hunk)) }
+            for line in repo.lines {
+                // A new file's diff stands apart from the last one's.
+                if line.kind == .header, line.text.hasPrefix("diff --git") { out.append(("", .plain)) }
+                out.append((line.text, CodeTone(line.kind)))
+            }
+        }
+        return out
     }
 
     private func summary(_ repo: RepoDiffState) -> String {
         let added = repo.files.reduce(0) { $0 + $1.added }
         let removed = repo.files.reduce(0) { $0 + $1.removed }
         let files = repo.files.count
-        return "\(files) \(files == 1 ? "file" : "files") · +\(added) −\(removed)"
+        return "\(files) \(files == 1 ? "file" : "files") +\(added) −\(removed)"
     }
 }
 

@@ -144,11 +144,11 @@ final class DemoAppModel: AppModel {
     func demoWake() {
         guard demoMachineAsleep else { return }
         demoMachineAsleep = false
-        machineView.phase = .waking
+        machineView.phase = .starting
         terminal.phase = .opening(wakes: true)
         Task {
             try? await Task.sleep(for: .seconds(2))
-            if machineView.phase == .waking { machineView.phase = .sample }
+            if machineView.phase == .starting { machineView.phase = .sample }
             terminal.phase = .live
             replayTerminal()
         }
@@ -330,14 +330,14 @@ final class DemoAppModel: AppModel {
         let t = ThreadScreenState(
             id: id, title: title,
             tone: .agent,
-            machine: MachineState(title: "webkit-runner", subtitle: "Ubuntu 24.04 · 4 vCPU · 1280×800", status: .waking, detail: nil),
+            machine: MachineState(title: "webkit-runner", subtitle: "Ubuntu 24.04 · 4 vCPU · 1280×800", status: .starting, detail: nil),
             power: MachinePowerState(phase: .starting, cost: "$0.02", repo: repoName),
             entries: [], status: nil, pendingApproval: nil, turnOpen: true,
             connection: .live, isLoadingOlder: false, hasOlder: false, model: model
         )
         commitOpenThread()
         store[id] = t
-        rows[id] = ThreadRowState(id: id, title: title, subtitle: "Starting · now", tone: .agent, pulsing: true, unread: false, group: .running)
+        rows[id] = ThreadRowState(id: id, title: title, subtitle: "Starting…", tone: .agent, pulsing: true, unread: false, group: .running)
         order.insert(id, at: 0)
         thread = t
         sidebar.selectedID = id
@@ -366,13 +366,13 @@ final class DemoAppModel: AppModel {
             t.entries.append(.userMessage(UserMessageState(id: msgID, text: text, isSteer: t.turnOpen && mode == .steer,
                                                            fate: asleep ? .waitingForWake : .waiting)))
             t.status = asleep
-                ? StatusPillState(tone: .agent, pulsing: true, text: "Waking…", since: nil, action: nil)
+                ? StatusPillState(tone: .agent, pulsing: true, text: "Starting…", since: nil, action: nil)
                 : StatusPillState(tone: .agent, pulsing: true, text: "Working", since: start, action: .stop)
             t.tone = .agent
-            t.machine.status = asleep ? .waking : .agentDriving
+            t.machine.status = asleep ? .starting : .agentDriving
             t.turnOpen = true
         }
-        updateRow(id) { $0.group = .running; $0.tone = .agent; $0.pulsing = true; $0.subtitle = asleep ? "Waking · now" : "Working · now" }
+        updateRow(id) { $0.group = .running; $0.tone = .agent; $0.pulsing = true; $0.subtitle = asleep ? "Starting…" : "Working · now" }
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(asleep ? 2.2 : 0.8))
             guard let self else { return }
@@ -457,7 +457,7 @@ final class DemoAppModel: AppModel {
         var power = t.power
         power.turnOpen = t.turnOpen
         switch t.machine.status {
-        case .waking: power.phase = .waking
+        case .starting: power.phase = .starting
         case .waitingForMachine: power.phase = .waitingForMachine
         case .failed: power.phase = .failed
         case .paused, .shutDown: return

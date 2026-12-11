@@ -537,7 +537,7 @@ struct MachineScreenMessage: View {
 
     private var mark: EmptyMark {
         switch phase {
-        case .loading, .waking, .waitingForMachine: .progress
+        case .loading, .starting, .waitingForMachine: .progress
         default: .symbol(symbol)
         }
     }
@@ -556,7 +556,7 @@ struct MachineScreenMessage: View {
         switch phase {
         case .idle: ""
         case .loading: "Opening the screen…"
-        case .waking: "Waking the machine…"
+        case .starting: "Starting the machine…"
         case .waitingForMachine: "Waiting for a machine"
         case .asleep: "The machine isn't running"
         case .unavailable: "No screen right now"

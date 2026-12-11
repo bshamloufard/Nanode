@@ -53,7 +53,7 @@ enum SampleData {
             case "stripe": (.needsYou, .user, false, "Asks to run a migration · 18m")
             case "nightly": (.needsYou, .failed, false, "Failed: the machine stopped responding · 1h")
             case "node22": (.running, .agent, true, "Running the test suite · 12m")
-            case "receipts": (.running, .agent, true, "Waking · now")
+            case "receipts": (.running, .agent, true, "Starting…")
             case "playwright": (.running, .agent, true, "Waiting for a machine · 3m")
             case "ratelimit": (.earlier, .idle, false, "PR #489 open · 2h")
             case "review482": (.earlier, .idle, false, "Stopped by you · yesterday")
@@ -202,17 +202,17 @@ enum SampleData {
             id: "receipts",
             title: "Dark mode for receipts",
             tone: .agent,
-            machine: MachineState(title: "web-runner", subtitle: "Ubuntu 24.04 · 4 vCPU", status: .waking, detail: "Restoring the workspace"),
-            power: MachinePowerState(phase: .waking, shutsDownAfterSecs: 259_200, cost: "$0.31", repo: "northwind/checkout-web"),
+            machine: MachineState(title: "web-runner", subtitle: "Ubuntu 24.04 · 4 vCPU", status: .starting, detail: "Restoring the workspace"),
+            power: MachinePowerState(phase: .starting, shutsDownAfterSecs: 259_200, cost: "$0.31", repo: "northwind/checkout-web"),
             entries: [
                 .userMessage(UserMessageState(id: "m1", text: "Add a dark theme to the emailed receipts.", isSteer: false, fate: .taken)),
                 .agentText(AgentTextState(id: "a1", text: "Done: receipts follow `prefers-color-scheme`, with a forced-light fallback for clients that ignore it.", streaming: false)),
                 .turnEnd(TurnEndState(id: "e1", outcome: .completed, detail: "1m 48s · $0.22")),
                 .quiet(QuietState(id: "q1", text: "Machine paused", mono: false)),
                 .userMessage(UserMessageState(id: "m2", text: "Gmail on Android inverts the logo. Can you check?", isSteer: false, fate: .waitingForWake)),
-                .quiet(QuietState(id: "q2", text: "Waking for your message", mono: false)),
+                .quiet(QuietState(id: "q2", text: "Starting the machine for your message", mono: false)),
             ],
-            status: StatusPillState(tone: .agent, pulsing: true, text: "Waking…", since: nil, action: nil),
+            status: StatusPillState(tone: .agent, pulsing: true, text: "Starting…", since: nil, action: nil),
             pendingApproval: nil,
             turnOpen: false,
             connection: .live,

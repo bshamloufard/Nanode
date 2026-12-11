@@ -11,10 +11,9 @@ nonisolated enum MachinePhase: Sendable, Hashable {
     case working
     /// On and billed: idle, or waiting on the user mid-turn.
     case running
-    /// A new thread's first machine.
+    /// The machine is coming up: a new thread's first, or one coming back
+    /// from paused or shut down. One word for both: it is starting.
     case starting
-    /// Coming back from paused or shut down.
-    case waking
     case waitingForMachine
     case pausing
     /// Stopped: only its disk is kept.
@@ -54,7 +53,6 @@ nonisolated struct MachinePowerState: Sendable, Equatable {
         case .working: "Working"
         case .running: "Running"
         case .starting: "Starting…"
-        case .waking: "Waking…"
         case .waitingForMachine: "Waiting for a machine"
         case .pausing: "Pausing…"
         case .paused: "Paused"
@@ -67,7 +65,7 @@ nonisolated struct MachinePowerState: Sendable, Equatable {
     /// Blue while it is on, neutral while it is not.
     var tone: Tone {
         switch phase {
-        case .working, .running, .starting, .waking, .waitingForMachine: .agent
+        case .working, .running, .starting, .waitingForMachine: .agent
         case .pausing, .paused, .shuttingDown, .shutDown: .idle
         case .failed: .failed
         }
@@ -76,7 +74,7 @@ nonisolated struct MachinePowerState: Sendable, Equatable {
     /// Something is changing right now.
     var pulsing: Bool {
         switch phase {
-        case .working, .starting, .waking, .waitingForMachine, .pausing, .shuttingDown: true
+        case .working, .starting, .waitingForMachine, .pausing, .shuttingDown: true
         case .running, .paused, .shutDown, .failed: false
         }
     }
@@ -93,7 +91,6 @@ nonisolated struct MachinePowerState: Sendable, Equatable {
         case .working: "The agent is using the machine"
         case .running: "The machine is on"
         case .starting: "The machine is starting"
-        case .waking: "The machine is waking"
         case .waitingForMachine: "Waiting for a free machine"
         case .pausing: "The machine is pausing"
         case .paused: "The machine is paused"
@@ -108,7 +105,7 @@ nonisolated struct MachinePowerState: Sendable, Equatable {
         switch phase {
         case .running where turnOpen, .working:
             "It's billed while it runs, and pauses by itself after the turn, once nothing uses it."
-        case .running, .starting, .waking:
+        case .running, .starting:
             "It's billed while it runs, and pauses by itself when nothing uses it."
         case .waitingForMachine:
             "All your machines are busy. This one starts by itself when one is free; nothing is billed until then."

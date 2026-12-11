@@ -21,9 +21,10 @@ whichever is wrong.
 7. [Glass](#7-glass)
 8. [Controls](#8-controls)
 9. [The terminal](#9-the-terminal)
-10. [Adding or changing a colour](#10-adding-or-changing-a-colour)
-11. [What this replaced](#11-what-this-replaced)
-12. [Sources](#12-sources)
+10. [Code](#10-code)
+11. [Adding or changing a colour](#11-adding-or-changing-a-colour)
+12. [What this replaced](#12-what-this-replaced)
+13. [Sources](#13-sources)
 
 ## 1. The three rules
 
@@ -174,7 +175,7 @@ Nothing else animates a colour.
 ## 4. The exceptions
 
 The complete list of places where a hue is more than a mark. Adding to it
-is a decision ([section 10](#10-adding-or-changing-a-colour)), not a
+is a decision ([section 11](#11-adding-or-changing-a-colour)), not a
 judgement made on one screen.
 
 1. **The focus ring.** While the user controls the machine, its screen
@@ -196,7 +197,7 @@ judgement made on one screen.
    the tag is a filled plate and not a grey word.
 
 Content is not the app's colour at all: the terminal
-([section 9](#9-the-terminal)), the machine's screen, a recording, a
+([section 9](#9-the-terminal)), code ([section 10](#10-code)), the machine's screen, a recording, a
 screenshot, a PDF. The app frames them with a hairline and leaves them
 alone. `Color(hex:)` exists for sample content only.
 
@@ -323,7 +324,35 @@ where it is not, and the app's greys for the rest (`TerminalPalette`).
   and clears before it draws; a view background makes UIKit draw an
   opaque bitmap, and the terminal lands on black.
 
-## 10. Adding or changing a colour
+## 10. Code
+
+Code in the reader (a file, a thread's changes, an artifact's text) is
+content too, coloured by what each word is (`CodePalette`, decision
+[0027](decisions/0027-ios-code-reader.md)). It borrows the terminal's
+hues at its bright lightness, a little calmer, because a page of code is
+read for minutes. It sits on `background` and is measured there.
+
+| What | Colour | Hex | Lc |
+|---|---|---|---|
+| Plain code | `textStrong` | `#D1D1D1` | 78 |
+| Keyword | 0.79 0.11 330 | `#E3A1DC` | 63 |
+| Decorator, directive, doctype | 0.78 0.07 330 | `#D2A8CD` | 62 |
+| String | 0.80 0.10 152 | `#8CD19E` | 69 |
+| Number, constant | 0.84 0.09 72 | `#EFC189` | 74 |
+| Type, attribute, key | 0.82 0.08 205 | `#83D4DD` | 72 |
+| Function, tag | 0.80 0.10 250 | `#8CC3FC` | 67 |
+| Comment | `textSecondary` | `#B7B7B7` | 63 |
+| Line numbers | `textFaint` | `#7D7D7D` | |
+
+- Every colour that is read clears Lc 60. Line numbers are only seen, as
+  the faint grey is.
+- No span is bold, italic or on a fill. A diff's rows keep their tint
+  (section 4) and its file headers are semibold: that is the diff's
+  structure, not the code's.
+- A diff's code is not coloured by language: its rows already carry
+  meaning, and two systems of colour on one line read as noise.
+
+## 11. Adding or changing a colour
 
 Before a new colour, in order:
 
@@ -360,7 +389,7 @@ What to refuse in review:
 - a second primary button in one place;
 - a border around a card.
 
-## 11. What this replaced
+## 12. What this replaced
 
 For the record, and so the old habits are recognised if they come back.
 
@@ -377,7 +406,7 @@ For the record, and so the old habits are recognised if they come back.
 | The terminal: the emulator's stock colours in a black box. | The app's table, on the backdrop. |
 | Opacity as state: a settled approval and an expired artifact faded to 40% or less on top of their own greys (their titles measured Lc 26 and 15 at best). | Greys (Lc 63 and 47). Nothing fades but a small control that cannot be used. |
 
-## 12. Sources
+## 13. Sources
 
 Read on 2026-12-06. What each gave this language is in the second
 sentence; the wording here is ours.

@@ -123,10 +123,10 @@ final class DemoScript {
             t.status = StatusPillState(tone: .agent, pulsing: true, text: "Working", since: self.startedAt, action: .stop)
             t.turnOpen = true
             t.tone = .agent
-            t.machine.status = .waking
+            t.machine.status = .starting
             t.machine.detail = "Starting the machine"
         }
-        model?.updateRow(threadID) { $0.group = .running; $0.tone = .agent; $0.pulsing = true; $0.subtitle = "Starting · now" }
+        model?.updateRow(threadID) { $0.group = .running; $0.tone = .agent; $0.pulsing = true; $0.subtitle = "Starting…" }
 
         guard await pause(0.4, .sent) else { return }
         updateMessage("m1") { $0.fate = .taken }

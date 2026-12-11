@@ -48,8 +48,8 @@ nonisolated enum LiveViewPhase: Sendable, Hashable {
     case sample
     /// `thread_not_active`: the thread is asleep; a message wakes it.
     case asleep
-    /// The thread is waking.
-    case waking
+    /// The thread's machine is starting.
+    case starting
     /// The thread waits for a free machine.
     case waitingForMachine
     /// `desktop_unavailable`: the machine has no screen right now.

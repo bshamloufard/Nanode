@@ -53,6 +53,8 @@ enum SampleSettings {
                 WorkspaceEntry(name: ".github", kind: .directory),
                 WorkspaceEntry(name: "e2e", kind: .directory),
                 WorkspaceEntry(name: "node_modules", kind: .symlink),
+                WorkspaceEntry(name: "index.html", kind: .file, size: "3 KB"),
+                WorkspaceEntry(name: "load_test.py", kind: .file, size: "5 KB"),
                 WorkspaceEntry(name: "package.json", kind: .file, size: "2 KB"),
                 WorkspaceEntry(name: "README.md", kind: .file, size: "4 KB"),
                 WorkspaceEntry(name: "src", kind: .directory),
@@ -65,6 +67,10 @@ enum SampleSettings {
             ], truncated: false)
         case "checkout-web/logo.png":
             return .file(path: path, size: "18 KB", text: nil, truncated: false)
+        case "checkout-web/index.html":
+            return .file(path: path, size: "3 KB", text: SampleCode.html, truncated: false)
+        case "checkout-web/load_test.py":
+            return .file(path: path, size: "5 KB", text: SampleCode.python, truncated: false)
         case let p where p.hasSuffix(".md") || p.hasSuffix(".ts") || p.hasSuffix(".json"):
             return .file(path: path, size: "4 KB", text: SampleArtifacts.loadTest, truncated: false)
         default:

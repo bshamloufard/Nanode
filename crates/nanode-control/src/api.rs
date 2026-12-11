@@ -354,9 +354,19 @@ async fn create_thread(
         .await?;
     match outcome {
         CreateOutcome::Created(committed) => {
-            let thread = committed.thread.ok_or_else(ApiError::internal)?;
+            let mut thread = committed.thread.ok_or_else(ApiError::internal)?;
+            // A thread with a message starts now, and the answer says so: a
+            // thread answered as `cold` reads as shut down until it wakes.
             if has_message {
-                core.wake_soon(thread.id, ThreadStateReason::UserMessage);
+                match core.start(thread.id, ThreadStateReason::UserMessage).await {
+                    Ok(()) => {
+                        if let Some(started) = core.store.thread(thread.id).await? {
+                            thread = started;
+                        }
+                    }
+                    // The thread exists: the reaper wakes it for its message.
+                    Err(e) => tracing::warn!(thread_id = %thread.id, error = %e, "starting a new thread failed"),
+                }
             }
             Ok((StatusCode::CREATED, Json(thread.to_api())).into_response())
         }
