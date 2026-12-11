@@ -198,7 +198,8 @@ struct StatusLabel: View {
         /// Asking for the user: a dot with an expanding ring.
         case ringing
         case dot
-        case symbol(String)
+        /// A turn's stage or end, in the status mark's blocks.
+        case status(StatusMarkState)
     }
 
     let text: String
@@ -219,11 +220,9 @@ struct StatusLabel: View {
             switch mark {
             case .ringing: RingingDot(color: tone.color)
             case .dot: StatusDot(color: tone.color)
-            case .symbol(let name):
-                Image(systemName: name)
-                    .icon(.small)
-                    .foregroundStyle(tone.color)
-                    .accessibilityHidden(true)
+            case .status(let state):
+                StatusMark(state: state, size: 16)
+                    .frame(width: 20, height: 16)
             }
             Text(text)
                 .type(.label, weight: .semibold)

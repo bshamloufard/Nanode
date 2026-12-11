@@ -4,12 +4,12 @@ import SwiftUI
 /// Every status mark, for judging the design and measuring its cost.
 /// Debug builds only; launched with `-statusMarks <mode>`:
 ///
-/// - `gallery`: each state in the status pill, at 22, 20 and 16 points,
+/// - `gallery`: each state in a thread's header, at 22, 20 and 16 points,
 ///   its still frame large, and film strips of loops and morphs.
 /// - `bench`: forty moving marks in a scrolling list, with the clock's
 ///   figures. `bench-still` is forty marks that do not move, and
 ///   `bench-dots` the same list with the pulsing dots it replaces.
-/// - `one`: a single pill, working.
+/// - `one`: a single header, working.
 struct StatusMarkGallery: View {
     enum Mode: String {
         case gallery, bench, benchStill = "bench-still", benchDots = "bench-dots", one
@@ -39,28 +39,39 @@ struct StatusMarkGallery: View {
 
     // MARK: The gallery
 
-    /// What the pill says in each state, as the prototype's pills did.
-    private static let pills: [(StatusMarkState, Tone, String, Int, StatusAction?)] = [
-        (.rest, .idle, "Ready", 0, nil),
-        (.boot, .agent, "Starting…", 0, nil),
-        (.think, .agent, "Thinking", 0, .stop),
-        (.work, .agent, "Working · 2 helpers", 2, .stop),
-        (.write, .agent, "Working", 0, .stop),
-        (.wait, .agent, "Waiting on 1 task", 0, .stopWaiting),
-        (.ask, .user, "Needs your decision", 0, .review),
-        (.done, .done, "Done", 0, nil),
-        (.fail, .failed, "Failed", 0, nil),
-        (.stop, .idle, "Stopped", 0, nil),
-        (.offline, .idle, "Can't reach the machine", 0, nil),
+    /// What a thread's header says in each state.
+    private static let lines: [(StatusMarkState, String, Int)] = [
+        (.rest, "Ready", 0),
+        (.boot, "Starting…", 0),
+        (.think, "Thinking", 0),
+        (.work, "Working · 2 helpers", 2),
+        (.write, "Working", 0),
+        (.wait, "Waiting on 1 task", 0),
+        (.ask, "Needs your decision", 0),
+        (.done, "Done", 0),
+        (.fail, "Failed", 0),
+        (.stop, "Stopped", 0),
+        (.offline, "Can't reach the machine", 0),
     ]
+
+    private static func header(_ state: StatusMarkState, _ text: String, helpers: Int = 0) -> some View {
+        ScreenHeader(
+            title: "Fix the checkout test",
+            status: HeaderStatus(mark: state, helpers: helpers, text: { _ in text }, hint: "", action: {})
+        ) {
+            HeaderSpacer()
+        } trailing: {
+            HeaderSpacer()
+        }
+    }
 
     private var gallery: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: Spacing.xl) {
-                    heading("Status pill").id("pills")
-                    ForEach(Self.pills, id: \.0) { state, tone, text, helpers, action in
-                        StatusPill(status: StatusPillState(tone: tone, mark: state, helpers: helpers, text: text, since: nil, action: action), action: { _ in })
+                    heading("Header").id("headers")
+                    ForEach(Self.lines, id: \.0) { state, text, helpers in
+                        Self.header(state, text, helpers: helpers)
                     }
 
                     heading("22, 20 and 16 points").id("sizes")
@@ -172,7 +183,7 @@ struct StatusMarkGallery: View {
         VStack {
             Spacer()
             BenchFigures(dots: false)
-            StatusPill(status: StatusPillState(tone: .agent, mark: .work, text: "Working", since: .now, action: .stop), action: { _ in })
+            Self.header(.work, "Working")
                 .padding(Spacing.l)
         }
     }

@@ -140,17 +140,14 @@ struct TriggerRow: View {
 
 // MARK: - Reasoning
 
-/// "Thinking" shimmers while the summary streams; after, a quiet "Thought 4s"
-/// that expands to the summary.
+/// A quiet "Thought 4s" that expands to the summary. While it streams the
+/// thread's live row says "Thinking", so the row waits for the whole thought.
 struct ReasoningRow: View {
     let state: ReasoningState
     @State private var expanded = false
 
     var body: some View {
-        if state.streaming {
-            ShimmerText(text: "Thinking")
-                .accessibilityLabel("Thinking")
-        } else {
+        if !state.streaming {
             VStack(alignment: .leading, spacing: Spacing.xs) {
                 DisclosureButton(
                     ["Thought", state.durationText].compactMap { $0 }.joined(separator: " "), expanded: expanded
@@ -264,13 +261,12 @@ struct TurnEndRow: View {
     var body: some View {
         switch state.outcome {
         case .completed:
-            StatusLabel("Done", tone: .done, mark: .symbol("checkmark.circle.fill"), detail: state.detail)
+            StatusLabel("Done", tone: .done, mark: .status(.done), detail: state.detail)
         case .stopped(let reason):
-            StatusLabel(reason, tone: .idle, mark: .symbol("stop.circle"), detail: state.detail)
+            StatusLabel(reason, tone: .idle, mark: .status(.stop), detail: state.detail)
         case .failed(let message):
             VStack(alignment: .leading, spacing: Spacing.xs) {
-                StatusLabel("Failed", tone: .failed, mark: .symbol("exclamationmark.circle.fill"),
-                            detail: state.detail)
+                StatusLabel("Failed", tone: .failed, mark: .status(.fail), detail: state.detail)
                 Text(message)
                     .type(.subtitle)
                     .foregroundStyle(Palette.textStrong)

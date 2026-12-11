@@ -1,7 +1,7 @@
 import Foundation
 
 // Whether a thread's machine is on, and so costing money, in the words
-// the header, the machine sheet, the pill and the thread list share:
+// the header, the machine sheet and the thread list share:
 // Running, Pausing, Paused, Shut down (work saved). Settings says the same
 // ("Pause when idle for", "Shut down when paused for").
 

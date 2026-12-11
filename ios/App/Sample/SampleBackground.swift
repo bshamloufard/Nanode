@@ -79,9 +79,8 @@ enum SampleBackground {
                 ])),
                 .agentText(AgentTextState(id: "a1", text: "The locator is fixed. The whole suite is running against a local server now: 64 tests, usually about six minutes. I'll wait for it and report what it finds.", streaming: false)),
             ],
-            status: StatusPillState(
+            status: ThreadStatusState(
                 tone: .agent, mark: .wait, text: "Waiting for End-to-end tests", since: ago(5 * 60 + 2),
-                action: .stopWaiting,
                 line: .output("✓ 41 cart.spec.ts:88 keeps the cart after sign-in (2.1s)"), taskID: e2eTaskID),
             pendingApproval: nil, turnOpen: true, connection: .live, isLoadingOlder: false, hasOlder: false,
             tasks: TasksState(running: [devServer(), e2eRun()], ended: [], reach: .live)
@@ -117,7 +116,7 @@ enum SampleBackground {
                     step("s2c", "Measure the page with Lighthouse", .running, detail: "pnpm lighthouse http://localhost:3000/product/aurora-lamp --preset=mobile", output: "Running Lighthouse 3 times…\n  run 1: TTI 4.1s", terminal: "agent"),
                 ])),
             ],
-            status: StatusPillState(tone: .agent, mark: .work, text: "Working", since: ago(4 * 60 + 30), action: .stop),
+            status: ThreadStatusState(tone: .agent, mark: .work, text: "Working", since: ago(4 * 60 + 30)),
             pendingApproval: nil, turnOpen: true, connection: .live, isLoadingOlder: false, hasOlder: false,
             tasks: TasksState(running: [devServer(), build], ended: [install], reach: .live)
         )
@@ -156,7 +155,7 @@ enum SampleBackground {
                 .agentText(AgentTextState(id: "a2", text: "Types check. The pipeline tests still fail on **two** of the AVIF cases; the output shows which. The backfill was lost with the old machine and has to be started again.", streaming: false)),
                 .turnEnd(TurnEndState(id: "e1", outcome: .completed, detail: "1h 12m · $1.04")),
             ],
-            status: StatusPillState(tone: .done, mark: .done, text: "Done", since: nil, action: nil),
+            status: ThreadStatusState(tone: .done, mark: .done, text: "Done", since: nil),
             pendingApproval: nil, turnOpen: false, connection: .live, isLoadingOlder: false, hasOlder: false,
             tasks: TasksState(running: [], ended: rows.reversed(), reach: .live)
         )
@@ -180,7 +179,7 @@ enum SampleBackground {
                 .turnEnd(TurnEndState(id: "e1", outcome: .completed, detail: "1m 31s · $0.16")),
                 .quiet(QuietState(id: "q1", text: "Machine paused", mono: false)),
             ],
-            status: StatusPillState(tone: .idle, mark: .rest, text: "Paused", since: nil, action: nil),
+            status: ThreadStatusState(tone: .idle, mark: .rest, text: "Paused", since: nil),
             pendingApproval: nil, turnOpen: false, connection: .live, isLoadingOlder: false, hasOlder: false,
             tasks: TasksState(
                 running: [TaskRowState(id: "t-story", title: "Storybook", command: "pnpm storybook --port 6006 --no-open",
@@ -233,7 +232,7 @@ enum SampleBackground {
                 .agentText(AgentTextState(id: "a1", text: "This smells like rounding done in two different orders. I'm looking at it from three sides at once.", streaming: false)),
                 .agents(card),
             ],
-            status: StatusPillState(tone: .agent, mark: .work, text: "Working", since: ago(82), action: .stop),
+            status: ThreadStatusState(tone: .agent, mark: .work, text: "Working", since: ago(82)),
             pendingApproval: nil, turnOpen: true, connection: .live, isLoadingOlder: false, hasOlder: false
         )
     }
@@ -273,7 +272,7 @@ enum SampleBackground {
                 .agentText(AgentTextState(id: "a1", text: "Auth and billing are clean apart from one thing: two auth handlers trust `x-forwarded-for`. The webhooks pass ran out of steps and the admin pass was cut short when you sent your message, so those two still need doing.", streaming: false)),
                 .turnEnd(TurnEndState(id: "e1", outcome: .completed, detail: "2m 31s · $0.71")),
             ],
-            status: StatusPillState(tone: .done, mark: .done, text: "Done", since: nil, action: nil),
+            status: ThreadStatusState(tone: .done, mark: .done, text: "Done", since: nil),
             pendingApproval: nil, turnOpen: false, connection: .live, isLoadingOlder: false, hasOlder: false
         )
     }
@@ -298,7 +297,7 @@ enum SampleBackground {
                 .startedThread(StartedThreadState(id: "st2", threadID: "gone", title: "Move the dunning emails to the new templates", row: nil)),
                 .turnEnd(TurnEndState(id: "e1", outcome: .completed, detail: "3m 2s · $0.47")),
             ],
-            status: StatusPillState(tone: .done, mark: .done, text: "Done", since: nil, action: nil),
+            status: ThreadStatusState(tone: .done, mark: .done, text: "Done", since: nil),
             pendingApproval: nil, turnOpen: false, connection: .live, isLoadingOlder: false, hasOlder: false
         )
     }
@@ -324,7 +323,7 @@ enum SampleBackground {
                     step("s1c", "Run the renderer's tests", .running, detail: "pnpm vitest run packages/invoice-pdf", terminal: "agent"),
                 ])),
             ],
-            status: StatusPillState(tone: .agent, mark: .work, text: "Working", since: ago(6 * 60 + 10), action: .stop),
+            status: ThreadStatusState(tone: .agent, mark: .work, text: "Working", since: ago(6 * 60 + 10)),
             pendingApproval: nil, turnOpen: true, connection: .live, isLoadingOlder: false, hasOlder: false,
             origin: ThreadOriginState(threadID: "started", title: "Split the billing module out of the monolith", tone: .done, pulsing: false)
         )

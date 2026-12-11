@@ -366,8 +366,8 @@ final class DemoAppModel: AppModel {
             t.entries.append(.userMessage(UserMessageState(id: msgID, text: text, isSteer: t.turnOpen && mode == .steer,
                                                            fate: asleep ? .waitingForWake : .waiting)))
             t.status = asleep
-                ? StatusPillState(tone: .agent, mark: .boot, text: "Waking…", since: nil, action: nil)
-                : StatusPillState(tone: .agent, mark: .work, text: "Working", since: start, action: .stop)
+                ? ThreadStatusState(tone: .agent, mark: .boot, text: "Waking…", since: nil)
+                : ThreadStatusState(tone: .agent, mark: .work, text: "Working", since: start)
             t.tone = .agent
             t.machine.status = asleep ? .waking : .agentDriving
             t.turnOpen = true
@@ -381,7 +381,7 @@ final class DemoAppModel: AppModel {
                     if case .userMessage(var m) = e, m.id == msgID { m.fate = .taken; return .userMessage(m) }
                     return e
                 }
-                t.status = StatusPillState(tone: .agent, mark: .work, text: "Working", since: start, action: .stop)
+                t.status = ThreadStatusState(tone: .agent, mark: .think, text: "Thinking", since: start)
                 t.machine.status = .agentDriving
                 t.entries.append(.reasoning(ReasoningState(id: "r-\(msgID)", text: "", streaming: true)))
             }
@@ -410,7 +410,7 @@ final class DemoAppModel: AppModel {
             }
             self.mutate(id) { t in
                 t.entries.append(.turnEnd(TurnEndState(id: "end-\(msgID)", outcome: .completed, detail: "\(Int(Date.now.timeIntervalSince(start)))s · $0.02")))
-                t.status = StatusPillState(tone: .done, mark: .done, text: "Done", since: nil, action: nil)
+                t.status = ThreadStatusState(tone: .done, mark: .done, text: "Done", since: nil)
                 t.tone = .done
                 t.turnOpen = false
             }
@@ -439,7 +439,7 @@ final class DemoAppModel: AppModel {
                 t.machine.status = .agentDriving
                 t.machine.detail = nil
                 t.entries.append(.turnEnd(TurnEndState(id: "end-stop-\(UUID().uuidString.prefix(4))", outcome: .stopped(reason: "Stopped by you"), detail: nil)))
-                t.status = StatusPillState(tone: .idle, mark: .stop, text: "Stopped", since: nil, action: nil)
+                t.status = ThreadStatusState(tone: .idle, mark: .stop, text: "Stopped", since: nil)
                 t.turnOpen = false
                 t.tone = .idle
             }
@@ -521,7 +521,7 @@ final class DemoAppModel: AppModel {
                 t.power.phase = .paused
                 t.power.shutsDownAt = .now.addingTimeInterval(shutsDownAfter)
                 t.entries.append(.quiet(QuietState(id: "paused-\(UUID().uuidString.prefix(6))", text: "Machine paused", mono: false)))
-                t.status = StatusPillState(tone: .idle, mark: .rest, text: "Paused", since: nil, action: nil)
+                t.status = ThreadStatusState(tone: .idle, mark: .rest, text: "Paused", since: nil)
                 t.tone = .idle
             }
             self.updateRow(id) { $0.group = .earlier; $0.tone = .idle; $0.pulsing = false; $0.subtitle = "Paused · now" }
@@ -545,7 +545,7 @@ final class DemoAppModel: AppModel {
                 return e
             }
             t.pendingApproval = nil
-            t.status = StatusPillState(tone: .agent, mark: .work, text: "Working", since: .now, action: .stop)
+            t.status = ThreadStatusState(tone: .agent, mark: .work, text: "Working", since: .now)
             t.tone = .agent
         }
         updateRow(id) { $0.group = .running; $0.tone = .agent; $0.pulsing = true; $0.subtitle = "Working · now" }
@@ -559,7 +559,7 @@ final class DemoAppModel: AppModel {
                     streaming: false
                 )))
                 t.entries.append(.turnEnd(TurnEndState(id: "end-\(approvalID)", outcome: .completed, detail: "2m 10s · $0.19")))
-                t.status = StatusPillState(tone: .done, mark: .done, text: "Done", since: nil, action: nil)
+                t.status = ThreadStatusState(tone: .done, mark: .done, text: "Done", since: nil)
                 t.tone = .done
                 t.turnOpen = false
             }

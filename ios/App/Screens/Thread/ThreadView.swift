@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// One thread: the floating header, the timeline, the status pill, the
-/// composer, the decision sheet and the machine sheet.
+/// One thread: the floating header, which says what the thread is doing,
+/// the timeline, the composer, the decision sheet and the machine sheet.
 struct ThreadView: View {
     let state: ThreadScreenState
     let actions: ThreadActions
@@ -50,6 +50,7 @@ struct ThreadView: View {
         ZStack {
             TimelineList(
                 entries: state.entries,
+                status: state.status,
                 hasOlder: state.hasOlder,
                 isLoadingOlder: state.isLoadingOlder,
                 handlers: TimelineHandlers(
@@ -119,7 +120,7 @@ struct ThreadView: View {
         }
         .animation(Motion.tone, value: state.machine.status == .agentDriving)
         // An approval that was already waiting does not spring up when the
-        // thread opens; the pill's Review and the card open it.
+        // thread opens; the status line and the card open it.
         .onAppear {
             actions.markRead()
             if let mode = DemoLaunch.takeWorkspaceMode() { workspaceMode = mode }
@@ -200,18 +201,19 @@ struct ThreadView: View {
 
     // MARK: Header
 
-    /// The machine's state under the title; the connection's while it is
-    /// not live, as that makes the state stale.
+    /// What the thread is doing, under the title; the connection's state
+    /// while it is not live, as that makes it stale.
     private var header: some View {
         ScreenHeader(
             title: state.title, subtitle: connectionText,
             subtitleTone: state.connection == .offline ? .failed : nil,
-            status: state.connection == .live ? machineStatus : nil
+            status: state.connection == .live ? threadStatus : nil
         ) {
             IconButton(label: "Threads", action: openSidebar) { MenuGlyph() }
         } trailing: {
-            WorkspaceButton(open: { workspaceMode = $0 }, openTasks: { tasksRoute = .list })
-            MachineButton(machine: state.machine, action: openMachine)
+            MachineMenu(
+                openScreen: openMachine, open: { workspaceMode = $0 },
+                openTasks: { tasksRoute = .list }, openPower: presentMachineSheet)
         }
     }
 
@@ -223,14 +225,30 @@ struct ThreadView: View {
         }
     }
 
-    private var machineStatus: HeaderStatus {
-        let power = state.power
-        return HeaderStatus(
-            tone: power.tone, pulsing: power.pulsing, text: power.headline(now:), ticks: power.counts,
+    /// What the thread is doing, else whether its machine is on. A tap
+    /// opens more about it: the decision waiting, the task waited for, or
+    /// the machine.
+    private var threadStatus: HeaderStatus {
+        var line = HeaderStatus(
+            mark: .rest, text: state.power.headline(now:), ticks: state.power.counts,
             hint: "Shows whether the machine is running and what it costs", action: presentMachineSheet)
+        if let status = state.status {
+            line.mark = status.mark
+            line.helpers = status.helpers
+            line.text = { _ in status.text }
+            line.ticks = false
+        }
+        if let id = state.pendingApproval?.id {
+            line.hint = "Opens the decision"
+            line.action = { present(id) }
+        } else if let taskID = state.status?.taskID {
+            line.hint = "Shows the task's output"
+            line.action = { tasksRoute = .output(taskID: taskID) }
+        }
+        return line
     }
 
-    // MARK: Pill and composer
+    // MARK: Composer
 
     private var bottomBar: some View {
         VStack(spacing: Spacing.s) {
@@ -241,66 +259,40 @@ struct ThreadView: View {
                     // on the bars' own edge.
                     .padding(.horizontal, -Layout.edge)
             }
-            if let status = state.status {
-                StatusPill(
-                    status: status,
-                    action: { action in
-                        switch action {
-                        case .stop, .stopWaiting: actions.abort()
-                        case .review: if let id = state.pendingApproval?.id { present(id) }
-                        }
-                    },
-                    openTask: { tasksRoute = .output(taskID: $0) }
-                )
-                .transition(.opacity.combined(with: .offset(y: Spacing.s)))
-            }
             Composer(
                 turnOpen: state.turnOpen,
                 model: state.model,
                 writing: $writing,
                 send: { text, mode in actions.send(text, mode) },
+                stop: actions.abort,
                 changeModel: { id, effort in actions.changeModel(id, effort) }
             )
         }
         .floatingBarInset(onKeyboard: writing)
-        .animation(Motion.arrive(reduced: reduceMotion), value: state.status)
         .animation(Motion.pop(), value: writing)
     }
 }
 
-/// The header's workspace button: what is on the thread's machine. Its
-/// files, its changes, and the tasks running on it.
-private struct WorkspaceButton: View {
+/// The header's machine button: what is on the thread's machine. Its
+/// screen, its files, its changes, the tasks running on it, and whether
+/// it is on and what that costs.
+private struct MachineMenu: View {
+    let openScreen: () -> Void
     let open: (WorkspaceMode) -> Void
     let openTasks: () -> Void
+    let openPower: () -> Void
 
     var body: some View {
         Menu {
+            Button("Screen", systemImage: "display", action: openScreen)
             Button("Files", systemImage: "folder") { open(.files) }
             Button("Changes", systemImage: "plusminus") { open(.changes) }
-            Button("Tasks", systemImage: "square.stack.3d.up") { openTasks() }
+            Button("Tasks", systemImage: "square.stack.3d.up", action: openTasks)
+            Divider()
+            Button("Power and cost", systemImage: "power", action: openPower)
         } label: {
-            Glyph("folder").iconControl(.glass)
+            Glyph("display").iconControl(.glass)
         }
-        .accessibilityLabel("Workspace")
-    }
-}
-
-/// The header's machine button: a state dot and a display glyph.
-private struct MachineButton: View {
-    let machine: MachineState
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: Spacing.s) {
-                StatusDot(color: machine.tone.color, pulsing: machine.pulsing)
-                    .animation(Motion.tone, value: machine.tone)
-                Glyph("display")
-            }
-            .headerPill()
-        }
-        .buttonStyle(.press(.icon))
-        .accessibilityLabel("Machine, \(machine.statusText)")
+        .accessibilityLabel("Machine")
     }
 }

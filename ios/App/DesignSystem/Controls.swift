@@ -137,14 +137,16 @@ struct MenuGlyph: View {
 
 /// The round send button, the composer's primary action: a quiet fill and
 /// a faint arrow until there is something to send, then the light fill,
-/// slightly larger.
+/// slightly larger. With nothing to send while the agent works, it stops
+/// the agent: a square in the light fill.
 struct SendButton: View {
     let enabled: Bool
+    var stops = false
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            Glyph("arrow.up", color: enabled ? Palette.onPrimary : Palette.textFaint)
+            Glyph(stops ? "stop.fill" : "arrow.up", color: enabled ? Palette.onPrimary : Palette.textFaint)
                 .fontWeight(.bold)
                 .frame(width: 36, height: 36)
                 .background(enabled ? Palette.text : Palette.fill, in: .circle)
@@ -154,7 +156,8 @@ struct SendButton: View {
         }
         .buttonStyle(.press(.icon, dimsWhenDisabled: false))
         .disabled(!enabled)
-        .accessibilityLabel("Send")
+        .accessibilityLabel(stops ? "Stop" : "Send")
+        .accessibilityHint(stops ? "Stops the agent's turn" : "")
     }
 }
 

@@ -98,11 +98,11 @@ private struct ResolutionLabel: View {
 
     var label: StatusLabel {
         switch resolution {
-        case .pending: StatusLabel("Needs your decision", tone: .user, mark: .ringing)
-        case .approved: StatusLabel("Approved", tone: .done, mark: .symbol("checkmark.circle.fill"))
-        case .denied: StatusLabel("Denied", tone: .failed, mark: .symbol("xmark.circle.fill"))
+        case .pending: StatusLabel("Needs your decision", tone: .user, mark: .status(.ask))
+        case .approved: StatusLabel("Approved", tone: .done, mark: .status(.done))
+        case .denied: StatusLabel("Denied", tone: .failed, mark: .status(.fail))
         case .cancelled(let by):
-            StatusLabel("Cancelled · \(by)", tone: .idle, mark: .symbol("minus.circle"))
+            StatusLabel("Cancelled · \(by)", tone: .idle, mark: .status(.stop))
         }
     }
 

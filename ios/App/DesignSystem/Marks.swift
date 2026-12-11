@@ -1,16 +1,17 @@
 import SwiftUI
 
-// The marks of work in progress: a step's state, a process that writes,
-// the calls a helper has made. Each is small, each moves only when a fact
-// arrives, and each stands still under Reduce Motion, where the words
-// beside it carry the meaning. (What a thread is doing is `StatusMark`.)
+// The marks of work in progress: a step's state, a turn's stage, a process
+// that writes, the calls a helper has made. Each is small, each moves only
+// while that work goes on, and each stands still under Reduce Motion, where
+// the words beside it carry the meaning. (What a thread is doing is
+// `StatusMark`.)
 
 // MARK: - A step
 
-/// A step's mark, and the only colour in its row: the agent's colour
-/// pulsing while it runs, a grey check when done, the failed colour when it
-/// failed, a dim dash when interrupted. A tool call's row, a subagent's
-/// row and a task's row all use it.
+/// A step's mark, and the only colour in its row: the working blocks while
+/// it runs, a grey check when done, the failed colour when it failed, a dim
+/// dash when interrupted. A tool call's row, a subagent's row and a task's
+/// row all use it.
 struct StepMark: View {
     static let size: CGFloat = 18
     let status: StepStatus
@@ -19,8 +20,7 @@ struct StepMark: View {
         ZStack {
             switch status {
             case .running:
-                Circle().strokeBorder(Tone.agent.color, lineWidth: 1.5)
-                StatusDot(color: Tone.agent.color, size: 6, pulsing: true)
+                StatusMark(state: .work, size: Self.size)
             case .ok:
                 Circle().fill(Palette.fill)
                 Image(systemName: "checkmark")
@@ -39,6 +39,25 @@ struct StepMark: View {
         .frame(width: Self.size, height: Self.size)
         .transition(.opacity)
         .accessibilityHidden(true)
+    }
+}
+
+// MARK: - A stage of a turn
+
+/// A stage of a turn: its status mark, in a step's slot, beside what it
+/// is about.
+struct StageRow<Content: View>: View {
+    let mark: StatusMarkState
+    var helpers = 0
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        HStack(alignment: .top, spacing: Spacing.m) {
+            StatusMark(state: mark, size: StepMark.size, helpers: helpers)
+                .frame(width: StepMark.size, height: StepMark.size)
+                .padding(.top, 1)
+            content.frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }
 

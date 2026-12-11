@@ -140,12 +140,12 @@ Four signals, one colour each, and a fifth state with no hue.
 **Colour a mark, never a sentence.** A mark is the smallest thing that
 can carry the signal:
 
-- a dot (`StatusDot`, `RingingDot`): the header's status, a thread in the
-  list, the connection;
-- the status mark (`StatusMark`): the status pill's, shaded
+- a dot (`StatusDot`, `RingingDot`): a thread in the list, the
+  connection;
+- the status mark (`StatusMark`): what a thread is doing, a running step
+  or helper, a decision, a turn's end; shaded
   ([exception 6](#4-the-exceptions));
-- a glyph (`StatusLabel`, `.flagged(_:)`): "Done", "Failed", "Denied", a
-  warning on a line;
+- a glyph (`StatusLabel`, `.flagged(_:)`): a warning on a line;
 - a sign: the `+14` and `−6` of a change, the `+` and `-` that open a
   diff's lines;
 - a step's mark in the steps card.
@@ -197,7 +197,7 @@ judgement made on one screen.
    "You" tag filled with it (`PointerMark`, decision 0024). It lies over
    content the app does not colour and has to be found on any page, so
    the tag is a filled plate and not a grey word.
-6. **The status mark's faces.** The status pill's mark (`StatusMark`,
+6. **The status mark's faces.** The status mark (`StatusMark`,
    decision 0027) is a few small blocks seen from above, and each face
    is shaded from one fixed light along a ramp of one palette: in
    shadow, deep, bright, pale (`StatusMarkPalette.swift`, OKLab). The
@@ -291,9 +291,9 @@ Every control is grey. Emphasis is lightness.
 | Destructive | `fill` | the failed red | It removes something. |
 | Plain | none | `textSecondary` | A way out that should not compete. |
 
-- **One primary per place.** A sheet's "Approve", a page's "Save". The
-  status pill's action is always secondary, so it never competes with the
-  decision it leads to.
+- **One primary per place.** A sheet's "Approve", a page's "Save", the
+  composer's send, which is Stop while the agent works and nothing is
+  written.
 - **Pressed** is one step: `fill` to `fillStrong`, clear to `fillQuiet`,
   the light fill down to `textStrong`. A press adds contrast and never a
   hue.
