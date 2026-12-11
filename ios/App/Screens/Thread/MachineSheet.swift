@@ -1,30 +1,21 @@
 import SwiftUI
 
 /// The machine sheet's content: whether the thread's machine is on, what
-/// that costs, and pausing it now. Opened from the header's status line;
-/// presented with `bottomSheet`, which brings the chrome. It reads the
-/// thread's state, so it follows Pausing and Paused as they arrive.
+/// that costs, and pausing it now. Opened from the header's status line and
+/// the machine menu; presented with `bottomSheet`, which brings the chrome.
+/// It reads the thread's state, so it follows Pausing and Paused as they
+/// arrive.
 struct MachineSheet: View {
     let power: MachinePowerState
     let pause: () async -> Bool
     let stopTurn: () -> Void
-    let dismiss: () -> Void
 
     /// The pause request is in flight, or was taken and its state is on its way.
     @State private var pausing = false
 
     var body: some View {
-        SheetHeading(status: StatusLabel(power.word, tone: power.tone)) {
-            VStack(alignment: .leading, spacing: Spacing.s) {
-                Text(power.title)
-                    .type(.sheetTitle)
-                    .foregroundStyle(Palette.text)
-                Text(power.explanation)
-                    .type(.callout, weight: .regular)
-                    .foregroundStyle(Palette.textSecondary)
-            }
-            .fixedSize(horizontal: false, vertical: true)
-        }
+        SheetHeading(mark: power.mark, title: power.title, detail: power.explanation)
+            .onChange(of: power.phase) { _, _ in pausing = false }
 
         if power.counts {
             TimelineView(.periodic(from: .now, by: 1)) { context in rows(now: context.date) }
@@ -33,7 +24,6 @@ struct MachineSheet: View {
         }
 
         actions
-            .onChange(of: power.phase) { _, _ in pausing = false }
     }
 
     @ViewBuilder
@@ -45,13 +35,7 @@ struct MachineSheet: View {
             power.repo.map { ("Repository", $0, true) },
         ].compactMap { $0 }
         if !items.isEmpty {
-            VStack(spacing: 0) {
-                ForEach(items, id: \.label) { item in
-                    if item.label != items.first?.label { RowDivider() }
-                    SettingsValueRow(label: item.label, value: item.value, mono: item.mono)
-                }
-            }
-            .panel(padding: 0)
+            FactRows(facts: items)
         }
     }
 
@@ -68,17 +52,9 @@ struct MachineSheet: View {
             .disabled(pausing)
             .accessibilityHint("Stops the machine and keeps its disk")
         } else if power.turnOpen {
-            VStack(alignment: .leading, spacing: Spacing.s) {
-                Text("To pause it sooner, stop the turn first.")
-                    .type(.caption)
-                    .foregroundStyle(Palette.textTertiary)
-                    .padding(.horizontal, Spacing.xs)
-                Button("Stop the turn", action: stopTurn)
-                    .buttonStyle(.action(.secondary, size: .large))
-            }
-        } else {
-            Button("Close", action: dismiss)
-                .buttonStyle(.action(.secondary, fullWidth: true))
+            Button("Stop the turn", action: stopTurn)
+                .buttonStyle(.action(.secondary, size: .large))
+                .accessibilityHint("The machine can pause once the turn is over")
         }
     }
 }

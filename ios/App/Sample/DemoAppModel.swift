@@ -337,7 +337,7 @@ final class DemoAppModel: AppModel {
         )
         commitOpenThread()
         store[id] = t
-        rows[id] = ThreadRowState(id: id, title: title, subtitle: "Starting · now", tone: .agent, pulsing: true, unread: false, group: .running)
+        rows[id] = ThreadRowState(id: id, title: title, subtitle: "Starting · now", mark: .boot, unread: false, group: .running)
         order.insert(id, at: 0)
         thread = t
         sidebar.selectedID = id
@@ -372,7 +372,7 @@ final class DemoAppModel: AppModel {
             t.machine.status = asleep ? .waking : .agentDriving
             t.turnOpen = true
         }
-        updateRow(id) { $0.group = .running; $0.tone = .agent; $0.pulsing = true; $0.subtitle = asleep ? "Waking · now" : "Working · now" }
+        updateRow(id) { $0.group = .running; $0.mark = asleep ? .boot : .work; $0.subtitle = asleep ? "Waking · now" : "Working · now" }
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(asleep ? 2.2 : 0.8))
             guard let self else { return }
@@ -414,7 +414,7 @@ final class DemoAppModel: AppModel {
                 t.tone = .done
                 t.turnOpen = false
             }
-            self.updateRow(id) { $0.group = .earlier; $0.tone = .done; $0.pulsing = false; $0.subtitle = "Answered · now" }
+            self.updateRow(id) { $0.group = .earlier; $0.mark = .rest; $0.subtitle = "Answered · now" }
         }
     }
 
@@ -443,7 +443,7 @@ final class DemoAppModel: AppModel {
                 t.turnOpen = false
                 t.tone = .idle
             }
-            updateRow(t.id) { $0.group = .earlier; $0.tone = .idle; $0.pulsing = false; $0.subtitle = "Stopped by you · now" }
+            updateRow(t.id) { $0.group = .earlier; $0.mark = .rest; $0.subtitle = "Stopped by you · now" }
         }
         toast = ToastState(text: "Stopped the agent")
     }
@@ -524,7 +524,7 @@ final class DemoAppModel: AppModel {
                 t.status = ThreadStatusState(tone: .idle, mark: .rest, text: "Paused", since: nil)
                 t.tone = .idle
             }
-            self.updateRow(id) { $0.group = .earlier; $0.tone = .idle; $0.pulsing = false; $0.subtitle = "Paused · now" }
+            self.updateRow(id) { $0.group = .earlier; $0.mark = .rest; $0.subtitle = "Paused · now" }
         }
     }
 
@@ -548,7 +548,7 @@ final class DemoAppModel: AppModel {
             t.status = ThreadStatusState(tone: .agent, mark: .work, text: "Working", since: .now)
             t.tone = .agent
         }
-        updateRow(id) { $0.group = .running; $0.tone = .agent; $0.pulsing = true; $0.subtitle = "Working · now" }
+        updateRow(id) { $0.group = .running; $0.mark = .work; $0.subtitle = "Working · now" }
         toast = ToastState(text: approve ? "Approved" : "Denied")
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(2))
@@ -563,7 +563,7 @@ final class DemoAppModel: AppModel {
                 t.tone = .done
                 t.turnOpen = false
             }
-            self?.updateRow(id) { $0.group = .earlier; $0.tone = .done; $0.pulsing = false; $0.subtitle = "Done · now" }
+            self?.updateRow(id) { $0.group = .earlier; $0.mark = .rest; $0.subtitle = "Done · now" }
         }
     }
 

@@ -137,10 +137,8 @@ nonisolated enum Palette {
     static let fillStrong = Color.white.opacity(0.18)
     /// Dividers, and the edge of imagery. Drawn one pixel wide.
     static let hairline = Color.white.opacity(0.10)
-    /// What dims the screen behind a sheet or an opened panel.
+    /// What dims the screen behind an opened panel.
     static let scrim = Color.black.opacity(0.5)
-    /// The neutral that darkens a glass sheet enough to read on.
-    static let sheetTint = Color(grey: 0.225, opacity: 0.7)
 
     // MARK: A diff's rows
     //

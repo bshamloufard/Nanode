@@ -16,10 +16,8 @@ nonisolated struct ThreadRowState: Identifiable, Sendable, Hashable {
     var title: String
     /// One line: what is happening and how long ago ("Running tests · 12m").
     var subtitle: String
-    /// The dot's colour.
-    var tone: Tone
-    /// A pulsing dot: something is happening right now.
-    var pulsing: Bool
+    /// What the thread is doing, as the status mark.
+    var mark: StatusMarkState
     var unread: Bool
     var group: ThreadGroup
     /// The title of the thread whose agent started this one, while that

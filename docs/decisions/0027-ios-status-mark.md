@@ -4,11 +4,12 @@ Date: 2026-12-10. Status: provisional (the agent that built it).
 The owner approved the third pass of the status language: a few small
 blocks, seen from above and shaded, that take a shape for each state and
 morph from one to the next. This is what was built of it, and how.
-It says what a thread is doing in two places: a line under the thread's
-title, and, while the thread is under way, the timeline's last row (the
-mark, the words shimmering, the turn's clock, and the last line of a task
-waited for). It also marks a running step or helper, a decision and a
-turn's end. The thread list and other screens keep their dots for now.
+It says what a thread is doing in three places: its row in the thread
+list, a line under the thread's title, and, while the thread is under
+way, the timeline's last row (the mark, the words shimmering, the turn's
+clock, and the last line of a task waited for). It also marks a running
+step or helper, a decision and a turn's end. The connection and the
+machine panel keep their dots for now.
 
 ## What was decided
 

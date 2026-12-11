@@ -27,7 +27,6 @@ struct StartedThreadCard: View {
                     .frame(maxWidth: .infinity, minHeight: Layout.tapTarget, alignment: .leading)
                 }
                 .buttonStyle(.row())
-                .animation(Motion.tone, value: row.tone)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Started a thread: \(row.title), \(row.subtitle)")
                 .accessibilityHint("Opens that thread")
@@ -68,8 +67,8 @@ struct OriginChip: View {
                     .icon(.micro)
                     .foregroundStyle(Palette.textTertiary)
                     .accessibilityHidden(true)
-                StatusDot(color: origin.tone.color, size: StatusDot.small, pulsing: origin.pulsing)
-                    .animation(Motion.tone, value: origin.tone)
+                StatusMark(state: origin.mark, size: 12)
+                    .frame(width: 12, height: 12)
                 Text(origin.title)
                     .type(.caption, weight: .medium)
                     .foregroundStyle(Palette.textStrong)

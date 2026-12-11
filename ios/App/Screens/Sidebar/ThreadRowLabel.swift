@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// A thread as a row: its state dot, its title and one line of what is
+/// A thread as a row: its status mark, its title and one line of what is
 /// happening. The thread list is made of these, and so is the card a
 /// parent thread shows for a thread its agent started: a thread looks the
 /// same wherever it is met.
@@ -15,8 +15,9 @@ struct ThreadRowLabel: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: Spacing.m) {
-            StatusDot(color: row.tone.color, pulsing: row.pulsing)
-                .padding(.top, showsOrigin && row.origin != nil ? 6 + Self.originHeight : 6)
+            StatusMark(state: row.mark, size: Self.markSize)
+                .frame(width: Self.markSize, height: Self.markSize)
+                .padding(.top, showsOrigin && row.origin != nil ? 3 + Self.originHeight : 3)
             VStack(alignment: .leading, spacing: Spacing.xxs) {
                 if showsOrigin, let origin = row.origin {
                     HStack(spacing: Spacing.xs) {
@@ -47,8 +48,9 @@ struct ThreadRowLabel: View {
         }
     }
 
-    /// The origin line's height with its gap, so the dot stays beside the title.
+    /// The origin line's height with its gap, so the mark stays beside the title.
     private static let originHeight: CGFloat = 18
+    private static let markSize: CGFloat = 16
 }
 
 extension ThreadRowState {

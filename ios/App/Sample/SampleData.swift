@@ -48,19 +48,19 @@ enum SampleData {
     /// Row metadata the sidebar shows for each sample thread.
     static func row(for t: ThreadScreenState, unread: Bool) -> ThreadRowState {
         if let row = SampleBackground.row(for: t, unread: unread) { return row }
-        let (group, tone, pulsing, subtitle): (ThreadGroup, Tone, Bool, String) = {
+        let (group, mark, subtitle): (ThreadGroup, StatusMarkState, String) = {
             switch t.id {
-            case "stripe": (.needsYou, .user, false, "Asks to run a migration · 18m")
-            case "nightly": (.needsYou, .failed, false, "Failed: the machine stopped responding · 1h")
-            case "node22": (.running, .agent, true, "Running the test suite · 12m")
-            case "receipts": (.running, .agent, true, "Waking · now")
-            case "playwright": (.running, .agent, true, "Waiting for a machine · 3m")
-            case "ratelimit": (.earlier, .idle, false, "PR #489 open · 2h")
-            case "review482": (.earlier, .idle, false, "Stopped by you · yesterday")
-            default: (.earlier, .idle, false, "Answered · Mon")
+            case "stripe": (.needsYou, .ask, "Asks to run a migration · 18m")
+            case "nightly": (.needsYou, .fail, "Failed: the machine stopped responding · 1h")
+            case "node22": (.running, .work, "Running the test suite · 12m")
+            case "receipts": (.running, .boot, "Waking · now")
+            case "playwright": (.running, .boot, "Waiting for a machine · 3m")
+            case "ratelimit": (.earlier, .rest, "PR #489 open · 2h")
+            case "review482": (.earlier, .rest, "Stopped by you · yesterday")
+            default: (.earlier, .rest, "Answered · Mon")
             }
         }()
-        return ThreadRowState(id: t.id, title: t.title, subtitle: subtitle, tone: tone, pulsing: pulsing, unread: unread, group: group)
+        return ThreadRowState(id: t.id, title: t.title, subtitle: subtitle, mark: mark, unread: unread, group: group)
     }
 
     static let unreadIDs: Set<String> = ["stripe", "nightly", "ratelimit"]

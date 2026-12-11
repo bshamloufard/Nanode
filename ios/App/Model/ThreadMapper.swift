@@ -554,7 +554,7 @@ nonisolated enum ThreadMapper {
     ) -> ThreadOriginState? {
         guard let thread, let parent = parentRow(of: thread, listed: listed, needsDecision: needsDecision, now: now)
         else { return nil }
-        return ThreadOriginState(threadID: parent.id, title: parent.title, tone: parent.tone, pulsing: parent.pulsing)
+        return ThreadOriginState(threadID: parent.id, title: parent.title, mark: parent.mark)
     }
 
     /// One row of the thread list, or nil for a thread that is not shown.
@@ -563,36 +563,36 @@ nonisolated enum ThreadMapper {
         let ago = relative(thread.lastActivityAt.date, now: now)
         let running = isAwake(thread.state) || thread.waitingForSlot
         let group: ThreadGroup
-        let tone: Tone
+        let mark: StatusMarkState
         let subtitle: String
         if thread.state == .pendingCreate {
             return ThreadRowState(
                 id: thread.id.rawValue, title: thread.title.isEmpty ? "New thread" : thread.title,
-                subtitle: "Starting…", tone: .agent, pulsing: true, unread: false, group: .running)
+                subtitle: "Starting…", mark: .boot, unread: false, group: .running)
         }
         if thread.state == .failed {
-            group = .needsYou; tone = .failed
+            group = .needsYou; mark = .fail
             subtitle = "Failed · send a message to retry"
         } else if needsDecision {
-            group = .needsYou; tone = .user
+            group = .needsYou; mark = .ask
             subtitle = "Needs your decision · \(ago)"
         } else if running {
-            group = .running; tone = .agent
+            group = .running
             let what: String
-            if thread.waitingForSlot { what = "Waiting for a machine" }
-            else if thread.state == .waking { what = "Waking" }
-            else if thread.state == .pausing { what = "Pausing" }
-            else { what = "Running" }
+            if thread.waitingForSlot { what = "Waiting for a machine"; mark = .boot }
+            else if thread.state == .waking { what = "Waking"; mark = .boot }
+            else if thread.state == .pausing { what = "Pausing"; mark = .rest }
+            else { what = "Running"; mark = .work }
             subtitle = "\(what) · \(ago)"
         } else {
-            group = .earlier; tone = .idle
+            group = .earlier; mark = .rest
             let cost = money(thread.usage.modelCostUSDMicros + thread.usage.sandboxCostUSDMicros)
             let repo = thread.repo.map { "\($0.owner)/\($0.name)" }
             subtitle = [repo, cost, ago].compactMap { $0 }.joined(separator: " · ")
         }
         return ThreadRowState(
             id: thread.id.rawValue, title: thread.title.isEmpty ? "New thread" : thread.title,
-            subtitle: subtitle, tone: tone, pulsing: running && thread.state != .failed,
+            subtitle: subtitle, mark: mark,
             unread: thread.lastSeq > thread.lastReadSeq, group: group)
     }
 

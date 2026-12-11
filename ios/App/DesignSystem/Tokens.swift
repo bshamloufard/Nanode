@@ -26,7 +26,7 @@ nonisolated enum Radius {
     /// Floating glass bars. A one-row bar is as tall as twice this at most,
     /// so it reads as a capsule; a taller bar keeps the same corners.
     static let bar: CGFloat = 28
-    /// Bottom sheets, and a panel while it is away from its place.
+    /// A panel while it is away from its place.
     static let sheet: CGFloat = 40
     /// A panel at rest: the display's own corners.
     static let display: CGFloat = 60
@@ -54,7 +54,8 @@ nonisolated enum Layout {
     static let edgeVertical: CGFloat = Spacing.xs
     /// Pages inside a system sheet (their cards pad 16 again inside).
     static let pageMargin: CGFloat = 16
-    /// A custom bottom sheet's distance from the screen's edge.
+    /// A surface's distance from the screen's edge where it hugs it (a bar
+    /// over the keyboard, the panel's deck).
     static let sheetInset: CGFloat = 8
 
     /// The smallest thing a finger is asked to hit.

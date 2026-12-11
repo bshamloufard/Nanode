@@ -103,20 +103,15 @@ struct ThreadView: View {
                         actions.decide(approval.id, approve)
                         dismissSheet()
                     },
-                    takeOver: {
-                        dismissSheet()
-                        openMachine()
-                    },
                     replyInstead: {
                         dismissSheet()
                         writing = true
-                    },
-                    dismiss: dismissSheet
+                    }
                 )
             }
         }
         .bottomSheet(isPresented: machineSheetUp, dismiss: dismissMachineSheet) {
-            MachineSheet(power: state.power, pause: actions.pause, stopTurn: actions.abort, dismiss: dismissMachineSheet)
+            MachineSheet(power: state.power, pause: actions.pause, stopTurn: actions.abort)
         }
         .animation(Motion.tone, value: state.machine.status == .agentDriving)
         // An approval that was already waiting does not spring up when the
@@ -230,7 +225,7 @@ struct ThreadView: View {
     /// the machine.
     private var threadStatus: HeaderStatus {
         var line = HeaderStatus(
-            mark: .rest, text: state.power.headline(now:), ticks: state.power.counts,
+            mark: state.power.mark, text: state.power.headline(now:), ticks: state.power.counts,
             hint: "Shows whether the machine is running and what it costs", action: presentMachineSheet)
         if let status = state.status {
             line.mark = status.mark

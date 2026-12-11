@@ -507,7 +507,7 @@ struct StartedThreadTests {
         let row = ThreadMapper.rows([me, child], needsDecision: [], now: Log.start).first { $0.id == Self.childID.rawValue }
         #expect(started.row == row)
         #expect(started.row?.origin == "Fix flaky login test")
-        #expect(started.row?.pulsing == true)
+        #expect(started.row?.mark == .work)
     }
 
     @Test func theCallThatStartedAThreadIsNotAlsoAStep() throws {
@@ -579,7 +579,7 @@ struct StartedThreadTests {
         let me = Log.thread(title: "Upgrade the date library", parent: Self.parentID, activeAt: Log.start.addingTimeInterval(5))
         let screen = ThreadMapper.screen(Log().inputs(thread: me, threads: [me, parent]), now: Log.start)
         #expect(screen.origin == ThreadOriginState(
-            threadID: Self.parentID.rawValue, title: "Fix flaky login test", tone: .idle, pulsing: false))
+            threadID: Self.parentID.rawValue, title: "Fix flaky login test", mark: .rest))
         let rows = ThreadMapper.rows([parent, me], needsDecision: [], now: Log.start)
         #expect(rows.map(\.id) == [Log.threadID.rawValue, Self.parentID.rawValue])
         #expect(rows.map(\.origin) == ["Fix flaky login test", nil])
@@ -594,13 +594,12 @@ struct StartedThreadTests {
         }
     }
 
-    @Test func theOriginTakesTheParentsToneAsTheListShowsIt() {
+    @Test func theOriginTakesTheParentsMarkAsTheListShowsIt() {
         let parent = Log.thread(Self.parentID, title: "Fix flaky login test", state: .active)
         let me = Log.thread(title: "Upgrade", parent: Self.parentID)
         let screen = ThreadMapper.screen(
             Log().inputs(thread: me, threads: [me, parent]).with(needsDecision: [Self.parentID.rawValue]), now: Log.start)
-        #expect(screen.origin?.tone == .user)
-        #expect(screen.origin?.pulsing == true)
+        #expect(screen.origin?.mark == .ask)
     }
 }
 

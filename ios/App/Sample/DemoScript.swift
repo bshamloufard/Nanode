@@ -95,7 +95,7 @@ final class DemoScript {
             t.machine.status = .agentDriving
             t.machine.detail = nil
         }
-        model?.updateRow(threadID) { $0.group = .earlier; $0.tone = .idle; $0.pulsing = false; $0.subtitle = "Stopped by you · now" }
+        model?.updateRow(threadID) { $0.group = .earlier; $0.mark = .rest; $0.subtitle = "Stopped by you · now" }
     }
 
     /// A message sent while the turn is open: queued (or steered), then taken,
@@ -126,7 +126,7 @@ final class DemoScript {
             t.machine.status = .waking
             t.machine.detail = "Starting the machine"
         }
-        model?.updateRow(threadID) { $0.group = .running; $0.tone = .agent; $0.pulsing = true; $0.subtitle = "Starting · now" }
+        model?.updateRow(threadID) { $0.group = .running; $0.mark = .boot; $0.subtitle = "Starting · now" }
 
         guard await pause(0.4, .sent) else { return }
         updateMessage("m1") { $0.fate = .taken }
@@ -188,7 +188,7 @@ final class DemoScript {
             t.tone = .user
             t.machine.detail = "Waiting for you"
         }
-        model?.updateRow(threadID) { $0.group = .needsYou; $0.tone = .user; $0.pulsing = false; $0.subtitle = "Wants to push to main · now" }
+        model?.updateRow(threadID) { $0.group = .needsYou; $0.mark = .ask; $0.subtitle = "Wants to push to main · now" }
     }
 
     private func secondHalf() async {
@@ -198,7 +198,7 @@ final class DemoScript {
             t.tone = .agent
             t.machine.detail = "Pushing to main"
         }
-        model?.updateRow(threadID) { $0.group = .running; $0.tone = .agent; $0.pulsing = true; $0.subtitle = "Pushing to main · now" }
+        model?.updateRow(threadID) { $0.group = .running; $0.mark = .work; $0.subtitle = "Pushing to main · now" }
         guard await pause(0.5, .pushing) else { return }
         entries.append(.steps(StepsState(id: "s2", steps: [Self.step(5, .running)])))
         push()
@@ -250,7 +250,7 @@ final class DemoScript {
             t.machine.status = .agentDriving
             t.machine.detail = nil
         }
-        model?.updateRow(threadID) { $0.group = .earlier; $0.tone = .done; $0.pulsing = false; $0.subtitle = subtitle }
+        model?.updateRow(threadID) { $0.group = .earlier; $0.mark = .rest; $0.subtitle = subtitle }
     }
 
     // MARK: Helpers

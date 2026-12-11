@@ -17,19 +17,19 @@ enum SampleBackground {
 
     /// The sidebar row of one of these threads.
     static func row(for t: ThreadScreenState, unread: Bool) -> ThreadRowState? {
-        let found: (ThreadGroup, Tone, Bool, String, String?)? = switch t.id {
-        case "waiting": (.running, .agent, true, "Waiting for End-to-end tests · 4m", nil)
-        case "tasks": (.running, .agent, true, "Reading the bundle report · 2m", nil)
-        case "agents": (.running, .agent, true, "3 agents working · 1m", nil)
-        case "child": (.running, .agent, true, "Running the renderer's tests · 6m", "Split the billing module out of the monolith")
-        case "started": (.earlier, .done, false, "Done · 8m", nil)
-        case "agents-done": (.earlier, .done, false, "Done · 1h", nil)
-        case "task-failed": (.earlier, .idle, false, "Done · 3h", nil)
-        case "tasks-asleep": (.earlier, .idle, false, "Paused · yesterday", nil)
+        let found: (ThreadGroup, StatusMarkState, String, String?)? = switch t.id {
+        case "waiting": (.running, .wait, "Waiting for End-to-end tests · 4m", nil)
+        case "tasks": (.running, .work, "Reading the bundle report · 2m", nil)
+        case "agents": (.running, .work, "3 agents working · 1m", nil)
+        case "child": (.running, .work, "Running the renderer's tests · 6m", "Split the billing module out of the monolith")
+        case "started": (.earlier, .rest, "Done · 8m", nil)
+        case "agents-done": (.earlier, .rest, "Done · 1h", nil)
+        case "task-failed": (.earlier, .rest, "Done · 3h", nil)
+        case "tasks-asleep": (.earlier, .rest, "Paused · yesterday", nil)
         default: nil
         }
-        guard let (group, tone, pulsing, subtitle, origin) = found else { return nil }
-        return ThreadRowState(id: t.id, title: t.title, subtitle: subtitle, tone: tone, pulsing: pulsing,
+        guard let (group, mark, subtitle, origin) = found else { return nil }
+        return ThreadRowState(id: t.id, title: t.title, subtitle: subtitle, mark: mark,
                               unread: unread, group: group, origin: origin)
     }
 
@@ -325,7 +325,7 @@ enum SampleBackground {
             ],
             status: ThreadStatusState(tone: .agent, mark: .work, text: "Working", since: ago(6 * 60 + 10)),
             pendingApproval: nil, turnOpen: true, connection: .live, isLoadingOlder: false, hasOlder: false,
-            origin: ThreadOriginState(threadID: "started", title: "Split the billing module out of the monolith", tone: .done, pulsing: false)
+            origin: ThreadOriginState(threadID: "started", title: "Split the billing module out of the monolith", mark: .rest)
         )
     }
 }

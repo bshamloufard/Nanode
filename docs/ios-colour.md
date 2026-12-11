@@ -110,8 +110,7 @@ solid grey would be right on one of them and wrong on the rest.
 | `fill` | white 10% | Chips, keys, secondary buttons, round controls inside a bar. |
 | `fillStrong` | white 18% | `fill`, pressed or switched on. |
 | `hairline` | white 10% | Dividers and the edge of imagery, one pixel wide. |
-| `scrim` | black 50% | What dims the screen behind a sheet or an opened panel. |
-| `sheetTint` | grey 0.225 at 70% | The neutral that darkens a glass sheet enough to read on. |
+| `scrim` | black 50% | What dims the screen behind an opened panel. |
 
 Solid when the place is known; an overlay when it is not.
 
@@ -140,10 +139,10 @@ Four signals, one colour each, and a fifth state with no hue.
 **Colour a mark, never a sentence.** A mark is the smallest thing that
 can carry the signal:
 
-- a dot (`StatusDot`, `RingingDot`): a thread in the list, the
-  connection;
-- the status mark (`StatusMark`): what a thread is doing, a running step
-  or helper, a decision, a turn's end; shaded
+- a dot (`StatusDot`, `RingingDot`): the connection, the machine;
+- the status mark (`StatusMark`): what a thread is doing, in its header
+  and in the thread list; a running step or helper, a decision, a turn's
+  end; shaded
   ([exception 6](#4-the-exceptions));
 - a glyph (`StatusLabel`, `.flagged(_:)`): a warning on a line;
 - a sign: the `+14` and `−6` of a change, the `+` and `-` that open a
@@ -232,7 +231,7 @@ alone. `Color(hex:)` exists for sample content only.
   | Token | Under | Contact | Ambient |
   |---|---|---|---|
   | `.bar` | Floating bars, the toast | black 35%, radius 1, y 1 | black 32%, radius 12, y 6 |
-  | `.sheet` | Bottom sheets, a panel that slides over another | black 45%, radius 1, y 1 | black 45%, radius 28, y 12 |
+  | `.sheet` | A panel that slides over another | black 45%, radius 1, y 1 | black 45%, radius 28, y 12 |
 
   Light comes from above, so both layers fall straight down. The tight
   one pins the edge to what is under it; the wide one says how far up the
@@ -270,14 +269,13 @@ eased, hiding or revealing content.
 ## 7. Glass
 
 Liquid Glass is the navigation layer and nothing else: header controls,
-floating bars, bottom sheets, the toast (`navGlass`, `floatingBar`,
+floating bars, the toast (`navGlass`, `floatingBar`,
 `iconControl(.glass)`). Content never sits on it for effect, and glass
-never sits on glass: a control inside a bar or a sheet is a `fill`.
+never sits on glass: a control inside a bar is a `fill`. Sheets hold
+text to read, so every sheet is solid `background`, the system's.
 
 - Glass is clear. It takes no hue as a tint and no ring. What a bar
   reports is said by the mark and the words inside it.
-- A sheet's glass takes `sheetTint`, a neutral, because a sheet holds
-  text to read.
 - Text and marks on glass follow the same ladder as everywhere else.
 
 ## 8. Controls

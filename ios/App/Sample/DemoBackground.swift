@@ -92,7 +92,7 @@ extension DemoAppModel {
                 t.tone = .done
                 t.turnOpen = false
             }
-            self?.updateRow(threadID) { $0.group = .earlier; $0.tone = .done; $0.pulsing = false; $0.subtitle = "Done · now" }
+            self?.updateRow(threadID) { $0.group = .earlier; $0.mark = .rest; $0.subtitle = "Done · now" }
         }
     }
 
