@@ -20,7 +20,8 @@ nonisolated enum StatusMarkState: String, CaseIterable, Sendable, Hashable {
     case boot
     /// A puzzle cube whose layers turn a quarter at a time.
     case think
-    /// Three blocks hop round four places; helpers ride on them.
+    /// Working: one of the Working loops (`WorkLoop`), chosen by whose
+    /// work the mark shows (`MarkOwner`). Helpers ride on the blocks.
     case work
     /// Three lines written in turn, then cleared.
     case write
@@ -57,13 +58,14 @@ nonisolated enum StatusMarkState: String, CaseIterable, Sendable, Hashable {
     }
 
     /// The moment that stands for the state when nothing may move (Reduce
-    /// Motion): the frame that says the most on its own.
-    var stillTime: Double {
+    /// Motion): the frame that says the most on its own. Working's is its
+    /// loop's.
+    func stillTime(loop: WorkLoop = .round) -> Double {
         switch self {
         case .rest, .stop, .offline, .ask: 0
         case .boot: 0.27
         case .think: MarkStates.settle + 0.26
-        case .work: 0.38
+        case .work: loop.stillTime
         case .write: 1.6
         case .wait: MarkStates.sip * 1.5
         case .done, .fail: 2
@@ -72,13 +74,14 @@ nonisolated enum StatusMarkState: String, CaseIterable, Sendable, Hashable {
 
     /// The pose `t` seconds into the state. Defined for any `t`, including
     /// a little before zero (a frame's timestamp can precede the change).
-    /// `helpers` (0...3) ride on the working blocks; other states ignore it.
-    func pose(at t: Double, helpers: Int = 0) -> MarkPose {
+    /// `helpers` (0...3) ride on the working blocks, and `loop` is the one
+    /// Working plays; other states ignore both.
+    func pose(at t: Double, helpers: Int = 0, loop: WorkLoop = .round) -> MarkPose {
         switch self {
         case .rest: MarkStates.pose(MarkShapes.cube, .grey)
         case .boot: MarkStates.pile(at: t)
         case .think: MarkStates.puzzle(at: t)
-        case .work: MarkStates.ring(at: t, helpers: helpers)
+        case .work: loop.pose(at: t, helpers: helpers)
         case .write: MarkStates.lines(at: t)
         case .wait: MarkStates.timer(at: t)
         case .ask: MarkStates.bang(at: t)
@@ -90,7 +93,125 @@ nonisolated enum StatusMarkState: String, CaseIterable, Sendable, Hashable {
     }
 
     /// The state's still frame.
-    func still(helpers: Int = 0) -> MarkPose { pose(at: stillTime, helpers: helpers) }
+    func still(helpers: Int = 0, loop: WorkLoop = .round) -> MarkPose {
+        pose(at: stillTime(loop: loop), helpers: helpers, loop: loop)
+    }
+}
+
+// MARK: - Working
+
+/// The ways Working can look: the same three blue blocks at a different
+/// job each, with the helpers placed to suit the job. Which one a mark
+/// plays is chosen by whose work it shows (`MarkOwner`), never by what the
+/// work is: a loop carries no meaning to learn, and a list of eight working
+/// threads is not eight of the same thing.
+///
+/// A loop is a pose function, its period and its still frame. A new loop
+/// is one more case here; nothing outside the model counts them.
+nonisolated enum WorkLoop: String, CaseIterable, Sendable, Hashable {
+    /// Three blocks hop round four places, each in turn into the empty one.
+    case round
+    /// A three-plate Tower of Hanoi on three places, carried home in three
+    /// journeys. Helpers stand in the fourth place.
+    case tower
+    /// Stock rises through a bed and a ram flattens it in four blows.
+    /// Helpers ride the ram.
+    case press
+    /// Three columns change places a pair at a time, into order and back.
+    /// Helpers ride the columns.
+    case sort
+
+    /// Seconds until the loop is back where it began.
+    var period: Double {
+        switch self {
+        case .round: 12 * MarkStates.beat
+        case .tower: MarkStates.towerPeriod
+        case .press: MarkStates.pressPeriod
+        case .sort: MarkStates.sortPeriod
+        }
+    }
+
+    /// The frame that stands for the loop when nothing may move.
+    var stillTime: Double {
+        switch self {
+        // A block in mid-hop.
+        case .round: 0.38
+        // The pile part way to the next place: the small plate on the
+        // left, the middle one just set down on the big one on the right.
+        case .tower: 6 * MarkStates.move - 0.01
+        // After the first blow: the stock squashed and spread, the ram
+        // back up.
+        case .press: MarkStates.rise + 0.46
+        // The columns in order, shortest first.
+        case .sort: 3 * MarkStates.swap + 0.2
+        }
+    }
+
+    func pose(at t: Double, helpers: Int) -> MarkPose {
+        switch self {
+        case .round: MarkStates.ring(at: t, helpers: helpers)
+        case .tower: MarkStates.tower(at: t, helpers: helpers)
+        case .press: MarkStates.press(at: t, helpers: helpers)
+        case .sort: MarkStates.sort(at: t, helpers: helpers)
+        }
+    }
+}
+
+/// Whose work a mark shows, as far as its drawing cares: the Working loop
+/// it plays, and where in it a mark that appears already working begins.
+///
+/// Both come from a stable id: a thread's id for the thread's own marks
+/// (its row, its header, its timeline), a helper's id for the helper's. So
+/// a thread keeps its loop on every screen, across launches, and each time
+/// it returns to Working.
+nonisolated struct MarkOwner: Sendable, Hashable {
+    var loop: WorkLoop
+    /// 0..<1: the part of the loop's period a mark that appears already
+    /// working has played (`lead(in:)`).
+    var phase: Double
+
+    init(loop: WorkLoop, phase: Double = 0) {
+        self.loop = loop
+        self.phase = phase
+    }
+
+    init(id: String) {
+        let h = Self.hash(id)
+        // The high half picks the loop, the low half the phase.
+        loop = WorkLoop.allCases[Int((h >> 32) % UInt64(WorkLoop.allCases.count))]
+        phase = Double(h & 0xFFFF_FFFF) / 0x1_0000_0000
+    }
+
+    /// A mark nobody owns (a gallery's) plays the round, from its start.
+    static let nobody = MarkOwner(loop: .round)
+
+    /// Seconds into `state` at which a mark that appears already showing
+    /// it begins. A thread that changes into Working starts its loop at the
+    /// first frame (the change lands on a clean shape); one that is working
+    /// when its mark appears (a list that opens on eight working threads, a
+    /// row scrolled in) starts at its phase, so marks that appear together
+    /// on one loop are out of step. Every other state starts at its start.
+    func lead(in state: StatusMarkState) -> Double {
+        state == .work ? phase * loop.period : 0
+    }
+
+    /// The same number for the same id on every launch and every device
+    /// (Swift's own `Hasher` is seeded per process): FNV-1a over the id's
+    /// UTF-8, then MurmurHash3's finaliser, so that every bit depends on
+    /// every byte and ids that differ in one character land far apart.
+    static func hash(_ id: String) -> UInt64 {
+        var h: UInt64 = 0xCBF2_9CE4_8422_2325
+        for byte in id.utf8 {
+            h ^= UInt64(byte)
+            h &*= 0x0000_0100_0000_01B3
+        }
+        h ^= h >> 33
+        h &*= 0xFF51_AFD7_ED55_8CCD
+        h ^= h >> 33
+        h &*= 0xC4CE_B9FE_1A85_EC53
+        h ^= h >> 33
+        return h
+    }
 }
 
 // MARK: - A pose
@@ -333,6 +454,47 @@ nonisolated enum MarkShapes {
         ]
     }
     static let timer = MarkShape(grid, glass(0), frameOf: [.span(-glassWidth, glassWidth, -glassWidth, glassWidth, 0, glassHeight)])
+
+    // The tower: three plates on three of the ground's places, left, near
+    // and right, so a plate in the air never hides a pile; the far place is
+    // left for helpers.
+    static let plateHeight = 0.18
+    /// Half the width of each plate, smallest first.
+    static let plateWide: InlineArray<3, Double> = [0.15, 0.24, 0.33]
+    static let peg: InlineArray<3, SIMD2<Double>> = [cell[3], cell[2], cell[1]]
+    static func plate(_ j: Int, _ x: Double, _ y: Double, _ z: Double) -> MarkBox {
+        let w = plateWide[j]
+        return .span(x - w, x + w, y - w, y + w, z, z + plateHeight)
+    }
+    static let yard = MarkShape(
+        grid, [plate(0, peg[0].x, peg[0].y, 2 * plateHeight), plate(1, peg[0].x, peg[0].y, plateHeight), plate(2, peg[0].x, peg[0].y, 0)],
+        frameOf: (0..<4).map { tile(cell[$0].x, cell[$0].y, 0.24, 0) })
+
+    // The press: a ram above, the stock, and the bed it rises through.
+    static let bed = 0.2, bedWide = 0.42, ramWide = 0.33, ramThick = 0.26, stock = 0.15
+    /// How tall the stock stands before each blow, and after the last.
+    static let blow: InlineArray<5, Double> = [0.6, 0.38, 0.22, 0.11, 0]
+    /// Where the ram waits between blows.
+    static let hover = bed + blow[0] + 0.17
+    /// A square slab `half` across each way, from `z0` up to `z1`.
+    static func slab(_ half: Double, _ z0: Double, _ z1: Double) -> MarkBox { .span(-half, half, -half, half, z0, z1) }
+    static let shop = MarkShape(
+        grid, [slab(ramWide, hover, hover + ramThick), slab(stock, bed, bed + blow[0]), slab(bedWide, 0, bed)],
+        frameOf: [slab(bedWide, 0, hover + ramThick * 0.6)])
+
+    // The sort: three columns, short, middle and tall, in a row across the
+    // page.
+    /// Half a column's width, and the room from one column to the next.
+    static let columnHalf = 0.2, apart = 0.66
+    static let columnTall: InlineArray<3, Double> = [0.26, 0.5, 0.74]
+    /// Column `j`, `along` the page to the right and `front` toward the eye.
+    static func column(_ j: Int, along: Double, front: Double) -> MarkBox {
+        let r2 = 0.5.squareRoot(), x = (along + front) * r2, y = (front - along) * r2
+        return .span(x - columnHalf, x + columnHalf, y - columnHalf, y + columnHalf, 0, columnTall[j])
+    }
+    static let row = MarkShape(
+        grid, [column(0, along: -apart, front: 0), column(1, along: 0, front: 0), column(2, along: apart, front: 0)],
+        frameOf: [column(1, along: -apart, front: 0), column(1, along: 0, front: 0), column(1, along: apart, front: 0)])
 }
 
 // MARK: - How each state moves
@@ -379,6 +541,163 @@ nonisolated enum MarkStates {
             riders[j] = MarkBox(c: [x + shift.x, y + shift.y, lift + 2 * hz + shift.z + mote], h: [mote, mote, mote])
         }
         return pose(MarkShapes.home, .blue, boxes: boxes, riders: riders, riderCount: min(3, max(0, helpers)))
+    }
+
+    // The other Working loops place their helpers as a crew: one in the
+    // middle of a floor, two corner to corner, a third in a third corner.
+    private static let crewStep = 0.135
+    private static let crewCorner: InlineArray<3, SIMD2<Double>> = [[-1, 1], [1, -1], [1, 1]]
+
+    /// `n` helpers standing on a floor at height `z` round (`x`, `y`),
+    /// helper `i` lifted by `hop(i)`.
+    private static func crew(_ n: Int, _ x: Double, _ y: Double, _ z: Double, hop: (Int) -> Double) -> InlineArray<3, MarkBox> {
+        var out: InlineArray<3, MarkBox> = [.none, .none, .none]
+        for i in 0..<min(3, max(0, n)) {
+            let at = n == 1 ? SIMD2<Double>.zero : crewCorner[i]
+            out[i] = cubeOn(x + at.x * crewStep, y + at.y * crewStep, z + hop(i))
+        }
+        return out
+    }
+
+    /// A helper's cube standing at (`x`, `y`, `z`).
+    private static func cubeOn(_ x: Double, _ y: Double, _ z: Double) -> MarkBox {
+        MarkBox(c: [x, y, z + mote], h: [mote, mote, mote])
+    }
+
+    /// `high` times a half sine while `u` is between `a` and `a + len`.
+    private static func hop(_ u: Double, _ a: Double, _ len: Double, _ high: Double) -> Double {
+        let v = (u - a) / len
+        return v > 0 && v < 1 ? high * sin(Double.pi * v) : 0
+    }
+
+    // The tower: one plate is carried at a time and never set down on a
+    // smaller one. Seven moves take the pile to the next place; it stands a
+    // moment, then is taken on. Three journeys bring it home.
+    static let move = 0.44, stand = 0.56, trip = 7 * move + stand, towerPeriod = 3 * trip
+    /// How high a carried plate clears what it passes over.
+    static let clear = 0.16
+
+    /// A move of the tower: plate `j` from place `from` to place `to`.
+    struct HanoiMove {
+        var j: Int, from: Int, to: Int
+        /// Where every plate stands before the move: its place and level.
+        var at: InlineArray<3, SIMD2<Int>>
+        /// The plate's level where it leaves and where it lands, and the
+        /// height of the pile on the third place.
+        var z0: Int, z1: Int, by: Int
+        /// It passes over the middle place.
+        var over: Bool
+    }
+
+    /// The 21 moves of the three journeys, worked out once.
+    static let hanoi: [HanoiMove] = {
+        var pegs: [[Int]] = [[2, 1, 0], [], []], list: [HanoiMove] = []
+        func go(_ n: Int, _ a: Int, _ b: Int, _ c: Int) {
+            guard n > 0 else { return }
+            go(n - 1, a, c, b)
+            var at: InlineArray<3, SIMD2<Int>> = [.zero, .zero, .zero]
+            for (k, p) in pegs.enumerated() { for (lv, j) in p.enumerated() { at[j] = [k, lv] } }
+            let j = pegs[a].removeLast()
+            list.append(HanoiMove(j: j, from: a, to: b, at: at, z0: pegs[a].count, z1: pegs[b].count, by: pegs[c].count, over: a + b == 2))
+            pegs[b].append(j)
+            go(n - 1, c, b, a)
+        }
+        go(3, 0, 2, 1); go(3, 2, 1, 0); go(3, 1, 0, 2)
+        return list
+    }()
+
+    static func tower(at t: Double, helpers: Int) -> MarkPose {
+        let t = max(0, t), w = t.truncatingRemainder(dividingBy: towerPeriod)
+        let trip = min(2, Int((w / Self.trip).rounded(.down))), tr = w - Double(trip) * Self.trip
+        let mi = min(6, Int((tr / move).rounded(.down))), m = hanoi[trip * 7 + mi]
+        let u = min(1, (tr - Double(mi) * move) / move)
+        let k = MarkEase.inOut(MarkEase.seg(u, 0.16, 0.84))
+        let up = MarkEase.inOut(MarkEase.seg(u, 0, 0.4)), down = MarkEase.inOut(MarkEase.seg(u, 0.6, 1))
+        let plate = MarkShapes.plateHeight, peg = MarkShapes.peg
+        let z0 = Double(m.z0) * plate, z1 = Double(m.z1) * plate
+        let top = max(z0, z1, m.over ? Double(max(m.by, 2)) * plate : 0) + clear
+        let a = peg[m.from], b = peg[m.to]
+        let shape = MarkShapes.yard, shift = shape.shift
+        var boxes: InlineArray<3, MarkBox> = [.none, .none, .none]
+        for j in 0..<3 {
+            let box = j == m.j
+                ? MarkShapes.plate(j, a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k, z0 + (top - z0) * up - (top - z1) * down)
+                : MarkShapes.plate(j, peg[m.at[j].x].x, peg[m.at[j].x].y, Double(m.at[j].y) * plate)
+            boxes[j] = box.moved(shift)
+        }
+        let far = MarkShapes.cell[0]
+        let riders = crew(helpers, far.x + shift.x, far.y + shift.y, shift.z) { i in
+            hop(MarkEase.frac(t / 1.76 - Double(i) / 3), 0, 0.2, 0.12)
+        }
+        return pose(shape, .blue, boxes: boxes, riders: riders, riderCount: min(3, max(0, helpers)))
+    }
+
+    // The press: stock comes up through the bed. The ram flattens it in
+    // three blows, each spreading it wider, and the fourth stamps it home.
+    static let rise = 0.34, hit = 0.5, pressPeriod = rise + 4 * hit
+    /// How long the ram takes to fall, and when it starts back up.
+    static let fall = 0.14, lift = 0.2
+
+    /// How wide the stock is at `h` tall: it keeps its volume until it is a plate.
+    private static func spread(_ h: Double) -> Double {
+        MarkShapes.stock * (MarkShapes.blow[0] / max(h, MarkShapes.blow[3])).squareRoot()
+    }
+
+    static func press(at t: Double, helpers: Int) -> MarkPose {
+        let u = max(0, t).truncatingRemainder(dividingBy: pressPeriod)
+        let bed = MarkShapes.bed, blow = MarkShapes.blow, hover = MarkShapes.hover
+        var tall: Double, wide = MarkShapes.stock, ram = hover, v = -1.0
+        if u < rise {
+            tall = blow[0] * MarkEase.out(MarkEase.seg(u, 0, rise * 0.9))
+        } else {
+            let i = min(3, Int(((u - rise) / hit).rounded(.down))), low = bed + blow[i + 1]
+            v = u - rise - Double(i) * hit
+            ram = v < lift
+                ? hover - (hover - low) * MarkEase.in(MarkEase.seg(v, 0, fall))
+                : low + (hover - low) * MarkEase.inOut(MarkEase.seg(v, lift, hit - 0.02))
+            tall = v < fall ? min(blow[i], ram - bed) : blow[i + 1]
+            wide = spread(max(tall, i == 3 ? blow[3] : 0))
+        }
+        let shape = MarkShapes.shop, shift = shape.shift
+        let boxes: InlineArray<3, MarkBox> = [
+            MarkShapes.slab(MarkShapes.ramWide, ram, ram + MarkShapes.ramThick).moved(shift),
+            MarkShapes.slab(wide, bed, bed + tall).moved(shift),
+            MarkShapes.slab(MarkShapes.bedWide, 0, bed).moved(shift),
+        ]
+        // The blow jolts whoever rides the ram.
+        let riders = crew(helpers, shift.x, shift.y, ram + MarkShapes.ramThick + shift.z) { i in
+            hop(v, fall + 0.03 * Double(i), 0.2, 0.09)
+        }
+        return pose(shape, .blue, boxes: boxes, riders: riders, riderCount: min(3, max(0, helpers)))
+    }
+
+    // The sort: a pair at a time changes places by going round each other,
+    // the shorter always passing in front, so neither is ever hidden. Three
+    // changes put them in order, shortest first; they stand; three more put
+    // them in order the other way.
+    static let swap = 0.58, ordered = 0.5, sortHalf = 3 * swap + ordered, sortPeriod = 2 * sortHalf
+    /// Which column stands where, left to right, before each change.
+    private static let queue: InlineArray<6, SIMD3<Int>> = [[2, 1, 0], [1, 2, 0], [1, 0, 2], [0, 1, 2], [0, 2, 1], [2, 0, 1]]
+
+    static func sort(at t: Double, helpers: Int) -> MarkPose {
+        let u = max(0, t).truncatingRemainder(dividingBy: sortPeriod)
+        let half = u >= sortHalf ? 1 : 0, uu = u - Double(half) * sortHalf
+        let si = min(2, Int((uu / swap).rounded(.down))), s = half * 3 + si
+        let v = min(1, (uu - Double(si) * swap) / swap)
+        let q = queue[s], pair = s % 2, apart = MarkShapes.apart
+        let th = Double.pi * MarkEase.inOut(MarkEase.seg(v, 0.03, 0.97))
+        let turn: Double = q[pair] < q[pair + 1] ? 1 : -1, mid = (Double(pair) - 0.5) * apart
+        var boxes: InlineArray<3, MarkBox> = [.none, .none, .none]
+        boxes[q[pair]] = MarkShapes.column(q[pair], along: mid - apart / 2 * cos(th), front: turn * apart / 2 * sin(th))
+        boxes[q[pair + 1]] = MarkShapes.column(q[pair + 1], along: mid + apart / 2 * cos(th), front: -turn * apart / 2 * sin(th))
+        boxes[q[2 - 2 * pair]] = MarkShapes.column(q[2 - 2 * pair], along: Double(1 - 2 * pair) * apart, front: 0)
+        let shape = MarkShapes.row, shift = shape.shift
+        var riders: InlineArray<3, MarkBox> = [.none, .none, .none]
+        for j in 0..<min(3, max(0, helpers)) {
+            riders[j] = cubeOn(boxes[j].c.x + shift.x, boxes[j].c.y + shift.y, MarkShapes.columnTall[j] + shift.z)
+        }
+        for j in 0..<3 { boxes[j] = boxes[j].moved(shift) }
+        return pose(shape, .blue, boxes: boxes, riders: riders, riderCount: min(3, max(0, helpers)))
     }
 
     // Getting ready: plates keep arriving. One lands on the pile; the pile

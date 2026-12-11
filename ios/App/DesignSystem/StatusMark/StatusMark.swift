@@ -11,6 +11,9 @@ import os
 /// (the timer and the signs are taller than the cube), so give it room. The
 /// words beside it carry the meaning, so it is hidden from VoiceOver.
 ///
+/// Working plays the loop of whoever's work the mark shows: set it once
+/// for a screen or a row with `markOwner(_:)`, and every mark inside agrees.
+///
 /// What it costs: a mark that holds still is an image, drawn once and
 /// shared by every mark showing the same frame; it does no work per frame.
 /// A mark that moves is drawn by one display link shared by every moving
@@ -37,11 +40,25 @@ struct StatusMark: UIViewRepresentable {
     func makeUIView(context: Context) -> StatusMarkView { StatusMarkView() }
 
     func updateUIView(_ view: StatusMarkView, context: Context) {
-        view.show(state, helpers: helpers, size: size, frame: frame)
+        view.show(state, helpers: helpers, owner: context.environment.markOwner, size: size, frame: frame)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: StatusMarkView, context: Context) -> CGSize? {
         CGSize(width: size, height: size)
+    }
+}
+
+extension EnvironmentValues {
+    /// Whose work the status marks inside show; it picks the loop a
+    /// Working mark plays.
+    @Entry var markOwner = MarkOwner.nobody
+}
+
+extension View {
+    /// The status marks inside show the work of the thread or helper with
+    /// this id: a thread's screen and its row, a helper's row and sheet.
+    func markOwner(_ id: String) -> some View {
+        environment(\.markOwner, MarkOwner(id: id))
     }
 }
 
@@ -51,6 +68,7 @@ struct StatusMark: UIViewRepresentable {
 final class StatusMarkView: UIView {
     private(set) var state: StatusMarkState = .rest
     private var helpers = 0
+    private var owner = MarkOwner.nobody
     private var size: CGFloat = 22
     private var frozen: StatusMark.Frame = .live
     private var shown = false
@@ -86,38 +104,44 @@ final class StatusMarkView: UIView {
 
     // MARK: State
 
-    func show(_ next: StatusMarkState, helpers nextHelpers: Int, size nextSize: CGFloat, frame: StatusMark.Frame) {
+    func show(_ next: StatusMarkState, helpers nextHelpers: Int, owner nextOwner: MarkOwner, size nextSize: CGFloat, frame: StatusMark.Frame) {
         let now = CACurrentMediaTime()
         let helpers = min(3, max(0, nextHelpers))
         // SwiftUI asks again whenever the view around the mark is
         // re-evaluated. Nothing new: what is up (the still image, or the
         // live layer on the clock) is already right.
-        if shown, next == state, helpers == self.helpers, nextSize == size, frame == frozen { return }
+        if shown, next == state, helpers == self.helpers, nextOwner == owner, nextSize == size, frame == frozen { return }
         if nextSize != size { size = nextSize; invalidateIntrinsicContentSize(); setNeedsLayout() }
         frozen = frame
+        // A new owner is a new loop only to a mark that is working.
+        let newLoop = nextOwner != owner && (next == .work || state == .work)
         if !shown {
             shown = true
-            state = next; self.helpers = helpers; start = now
-        } else if next != state || helpers != self.helpers {
+            state = next; self.helpers = helpers; owner = nextOwner
+            // Appearing part way through (only Working does).
+            start = now - nextOwner.lead(in: next)
+        } else if next != state || helpers != self.helpers || newLoop {
             // Morph out of what is on screen now. Under Reduce Motion the
             // new state's still frame simply replaces the old one.
             if !Self.reduceMotion { morph = (pose(at: now), now) }
-            if next != state { state = next; start = now }
+            // A new state, or a new loop, starts at its first frame.
+            if next != state || newLoop { state = next; start = now }
             self.helpers = helpers
         }
+        owner = nextOwner
         refresh()
     }
 
     /// The pose on screen at `now`.
     func pose(at now: CFTimeInterval) -> MarkPose {
         switch frozen {
-        case .at(let t): return state.pose(at: t, helpers: helpers)
+        case .at(let t): return state.pose(at: t, helpers: helpers, loop: owner.loop)
         case .morph(let from, let u):
-            return MarkPose.morph(from: from.still(helpers: helpers), to: state.still(helpers: helpers), progress: u)
+            return MarkPose.morph(from: from.still(helpers: helpers, loop: owner.loop), to: state.still(helpers: helpers, loop: owner.loop), progress: u)
         case .live: break
         }
-        if Self.reduceMotion { return state.still(helpers: helpers) }
-        var p = state.pose(at: now - start, helpers: helpers)
+        if Self.reduceMotion { return state.still(helpers: helpers, loop: owner.loop) }
+        var p = state.pose(at: now - start, helpers: helpers, loop: owner.loop)
         if let morph {
             let u = (now - morph.start) / MarkPose.morphDuration
             if u < 1 { p = MarkPose.morph(from: morph.from, to: p, progress: max(0, u)) }
@@ -173,7 +197,7 @@ final class StatusMarkView: UIView {
         morph = nil
         guard let renderer = StatusMarkRenderer.shared else { return }
         let image: CGImage? = switch frozen {
-        case .live: renderer.still(state, helpers: helpers, slot: slot, pixels: pixels)
+        case .live: renderer.still(state, helpers: helpers, loop: owner.loop, slot: slot, pixels: pixels)
         case .at, .morph: renderer.image(of: pose(at: now), slot: slot, pixels: pixels)
         }
         CATransaction.begin()

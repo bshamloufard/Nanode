@@ -11,7 +11,7 @@ import simd
 ///
 /// Two targets, one encoder: a moving mark's drawable, each frame
 /// (`encode(_:into:commandBuffer:)`), and a still frame's image, drawn once
-/// and shared by every mark showing it (`still(_:helpers:pixels:)`).
+/// and shared by every mark showing it (`still(_:helpers:loop:slot:pixels:)`).
 @MainActor
 final class StatusMarkRenderer {
     /// Nil only where the device has no Metal, which iOS 26 hardware always has.
@@ -148,11 +148,13 @@ final class StatusMarkRenderer {
                        bitmapInfo: info, provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
 
-    /// A state's still frame, drawn once per size and shared.
-    func still(_ state: StatusMarkState, helpers: Int, slot: Double, pixels: Int) -> CGImage? {
-        let key = StillKey(state: state, helpers: state == .work ? helpers : 0, slot: slot, pixels: pixels)
+    /// A state's still frame, drawn once per size and shared. Only Working
+    /// has helpers and a loop; every other state is one image per size.
+    func still(_ state: StatusMarkState, helpers: Int, loop: WorkLoop, slot: Double, pixels: Int) -> CGImage? {
+        let working = state == .work
+        let key = StillKey(state: state, helpers: working ? helpers : 0, loop: working ? loop : .round, slot: slot, pixels: pixels)
         if let image = stills[key] { return image }
-        let image = image(of: state.still(helpers: key.helpers), slot: slot, pixels: pixels)
+        let image = image(of: state.still(helpers: key.helpers, loop: key.loop), slot: slot, pixels: pixels)
         stills[key] = image
         return image
     }
@@ -160,6 +162,7 @@ final class StatusMarkRenderer {
     private struct StillKey: Hashable {
         var state: StatusMarkState
         var helpers: Int
+        var loop: WorkLoop
         var slot: Double
         var pixels: Int
     }

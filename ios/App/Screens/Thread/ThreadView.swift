@@ -158,6 +158,9 @@ struct ThreadView: View {
         }
         .onDisappear { tasks.watch(state.id, false) }
         .linkConfirmation($pendingLink) { url in systemOpenURL(url) }
+        // Every mark on the screen and in its sheets is this thread's work,
+        // but for a helper's (its row and sheet) and the parent's chip.
+        .markOwner(state.id)
     }
 
     private func openTerminal(_ id: String) {
