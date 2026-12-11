@@ -288,11 +288,11 @@ nonisolated enum ThreadMapper {
 
         let pendingApproval = self.pendingApproval(input)
         let working = timeline.openTurn != nil || !timeline.openItems.isEmpty
-        var status = statusPill(
+        var status = self.status(
             thread: thread, timeline: timeline, needsDecision: pendingApproval != nil,
             working: working, hasQueued: !input.pending.isEmpty)
         if pendingApproval == nil, let wait = turnWait(input), now >= wait.from {
-            status = waitingPill(wait, input: input, since: timeline.openTurn?.startedAt.date, now: now)
+            status = waitingStatus(wait, input: input, since: timeline.openTurn?.startedAt.date, now: now)
         }
 
         let tone: Tone = pendingApproval != nil ? .user : (status?.tone ?? .idle)
@@ -342,17 +342,17 @@ nonisolated enum ThreadMapper {
 
     /// How long a message from the agent must have been complete before the
     /// turn reads as waiting: text and the tool call after it come in one
-    /// answer, a moment apart, and the pill must not flicker between them.
+    /// answer, a moment apart, and the status must not flicker between them.
     static let settleTime: TimeInterval = 1
     /// How long a task the turn waits for must print nothing before the
-    /// pill says so.
+    /// thread says so.
     static let quietAfter: TimeInterval = 60
 
     /// A turn waiting for background tasks.
     struct TurnWait: Equatable {
         /// The running tasks with `notify`, oldest first.
         var tasks: [BackgroundTask]
-        /// From when the pill says so (see ``settleTime``).
+        /// From when the thread says so (see ``settleTime``).
         var from: Date
     }
 
@@ -396,7 +396,7 @@ nonisolated enum ThreadMapper {
         a.info.startedAt == b.info.startedAt ? a.id < b.id : a.info.startedAt < b.info.startedAt
     }
 
-    private static func waitingPill(_ wait: TurnWait, input: ThreadInputs, since: Date?, now: Date) -> StatusPillState {
+    private static func waitingStatus(_ wait: TurnWait, input: ThreadInputs, since: Date?, now: Date) -> ThreadStatusState {
         let first = wait.tasks[0]
         let text: String
         if wait.tasks.count > 1 {
@@ -404,12 +404,12 @@ nonisolated enum ThreadMapper {
         } else {
             text = first.info.title.isEmpty ? "Waiting for a task" : "Waiting for \(first.info.title.cut(28))"
         }
-        return StatusPillState(
-            tone: .agent, pulsing: false, text: text, since: since, action: .stopWaiting, mark: .orbit,
+        return ThreadStatusState(
+            tone: .agent, mark: .wait, text: text, since: since,
             line: waitingLine(first, sample: input.taskSamples[first.id], now: now), taskID: first.id)
     }
 
-    /// The pill's second line: what the task last printed, else that it
+    /// The status's second line: what the task last printed, else that it
     /// has printed nothing, else, past a minute, how long it has been quiet.
     private static func waitingLine(_ task: BackgroundTask, sample: TaskSample?, now: Date) -> StatusLine? {
         if let line = sample?.lastLine { return .output(line) }
@@ -554,7 +554,7 @@ nonisolated enum ThreadMapper {
     ) -> ThreadOriginState? {
         guard let thread, let parent = parentRow(of: thread, listed: listed, needsDecision: needsDecision, now: now)
         else { return nil }
-        return ThreadOriginState(threadID: parent.id, title: parent.title, tone: parent.tone, pulsing: parent.pulsing)
+        return ThreadOriginState(threadID: parent.id, title: parent.title, mark: parent.mark)
     }
 
     /// One row of the thread list, or nil for a thread that is not shown.
@@ -563,36 +563,36 @@ nonisolated enum ThreadMapper {
         let ago = relative(thread.lastActivityAt.date, now: now)
         let running = isAwake(thread.state) || thread.waitingForSlot
         let group: ThreadGroup
-        let tone: Tone
+        let mark: StatusMarkState
         let subtitle: String
         if thread.state == .pendingCreate {
             return ThreadRowState(
                 id: thread.id.rawValue, title: thread.title.isEmpty ? "New thread" : thread.title,
-                subtitle: "Starting…", tone: .agent, pulsing: true, unread: false, group: .running)
+                subtitle: "Starting…", mark: .boot, unread: false, group: .running)
         }
         if thread.state == .failed {
-            group = .needsYou; tone = .failed
+            group = .needsYou; mark = .fail
             subtitle = "Failed · send a message to retry"
         } else if needsDecision {
-            group = .needsYou; tone = .user
+            group = .needsYou; mark = .ask
             subtitle = "Needs your decision · \(ago)"
         } else if running {
-            group = .running; tone = .agent
+            group = .running
             let what: String
-            if thread.waitingForSlot { what = "Waiting for a machine" }
-            else if thread.state == .waking { what = "Waking" }
-            else if thread.state == .pausing { what = "Pausing" }
-            else { what = "Running" }
+            if thread.waitingForSlot { what = "Waiting for a machine"; mark = .boot }
+            else if thread.state == .waking { what = "Waking"; mark = .boot }
+            else if thread.state == .pausing { what = "Pausing"; mark = .rest }
+            else { what = "Running"; mark = .work }
             subtitle = "\(what) · \(ago)"
         } else {
-            group = .earlier; tone = .idle
+            group = .earlier; mark = .rest
             let cost = money(thread.usage.modelCostUSDMicros + thread.usage.sandboxCostUSDMicros)
             let repo = thread.repo.map { "\($0.owner)/\($0.name)" }
             subtitle = [repo, cost, ago].compactMap { $0 }.joined(separator: " · ")
         }
         return ThreadRowState(
             id: thread.id.rawValue, title: thread.title.isEmpty ? "New thread" : thread.title,
-            subtitle: subtitle, tone: tone, pulsing: running && thread.state != .failed,
+            subtitle: subtitle, mark: mark,
             unread: thread.lastSeq > thread.lastReadSeq, group: group)
     }
 
@@ -661,50 +661,85 @@ nonisolated enum ThreadMapper {
             detail: status == .agentDriving ? detail : nil)
     }
 
-    private static func statusPill(
+    private static func status(
         thread: NanodeThread?, timeline: ThreadTimeline, needsDecision: Bool, working: Bool, hasQueued: Bool
-    ) -> StatusPillState? {
+    ) -> ThreadStatusState? {
         if needsDecision {
-            return StatusPillState(tone: .user, pulsing: true, text: "Needs your decision", since: nil, action: .review)
+            return ThreadStatusState(tone: .user, mark: .ask, text: "Needs your decision", since: nil)
         }
         if working {
-            return StatusPillState(
-                tone: .agent, pulsing: true, text: "Working",
-                since: timeline.openTurn?.startedAt.date, action: .stop)
+            let doing = activity(timeline)
+            return ThreadStatusState(
+                tone: .agent, mark: doing.mark, helpers: doing.helpers, text: doing.text,
+                since: timeline.openTurn?.startedAt.date)
         }
         guard let thread else {
-            return StatusPillState(tone: .agent, pulsing: true, text: "Starting…", since: nil, action: nil)
+            return ThreadStatusState(tone: .agent, mark: .boot, text: "Starting…", since: nil)
         }
         if thread.state == .pendingCreate {
-            return StatusPillState(tone: .agent, pulsing: true, text: "Starting…", since: nil, action: nil)
+            return ThreadStatusState(tone: .agent, mark: .boot, text: "Starting…", since: nil)
         }
         if thread.state == .failed {
-            return StatusPillState(tone: .failed, pulsing: false, text: "Failed · send a message to retry", since: nil, action: nil)
+            return ThreadStatusState(tone: .failed, mark: .fail, text: "Failed · send a message to retry", since: nil)
         }
         if thread.waitingForSlot {
-            return StatusPillState(tone: .agent, pulsing: true, text: "Waiting for a machine", since: nil, action: nil)
+            return ThreadStatusState(tone: .agent, mark: .boot, text: "Waiting for a machine", since: nil)
         }
         if thread.state == .waking {
-            return StatusPillState(tone: .agent, pulsing: true, text: "Waking…", since: nil, action: nil)
+            return ThreadStatusState(tone: .agent, mark: .boot, text: "Waking…", since: nil)
         }
         if hasQueued {
-            return StatusPillState(tone: .agent, pulsing: true, text: "Sending…", since: nil, action: nil)
+            return ThreadStatusState(tone: .agent, mark: .boot, text: "Sending…", since: nil)
         }
         if isAsleep(thread.state) {
             let text = thread.state == .warm ? "Paused" : (thread.state == .archiving ? "Shutting down…" : "Shut down")
-            return StatusPillState(tone: .idle, pulsing: false, text: text, since: nil, action: nil)
+            return ThreadStatusState(tone: .idle, mark: .rest, text: text, since: nil)
         }
         guard let end = timeline.lastTurnEnd else { return nil }
         switch end.outcome {
         case .done:
             let cost = end.completed.usage.map { " · " + money($0.modelCostUSDMicros) } ?? ""
-            return StatusPillState(tone: .done, pulsing: false, text: "Done\(cost)", since: nil, action: nil)
+            return ThreadStatusState(tone: .done, mark: .done, text: "Done\(cost)", since: nil)
         case .stopped:
-            return StatusPillState(tone: .idle, pulsing: false, text: "Stopped", since: nil, action: nil)
+            return ThreadStatusState(tone: .idle, mark: .stop, text: "Stopped", since: nil)
         case .failed:
-            return StatusPillState(tone: .failed, pulsing: false, text: "Failed", since: nil, action: nil)
+            return ThreadStatusState(tone: .failed, mark: .fail, text: "Failed", since: nil)
         case .other:
             return nil
+        }
+    }
+
+    /// What an open turn is doing, as its open items say. The main agent's
+    /// latest open item decides: reasoning is thinking, a call on the files
+    /// channel is writing (reading or editing a file), anything else is
+    /// working, in words for what it works with. Subagents still running
+    /// are its helpers, at most three of them drawn; with nothing of its own
+    /// open, the agent is running them.
+    static func activity(_ timeline: ThreadTimeline) -> (mark: StatusMarkState, helpers: Int, text: String) {
+        var mark = StatusMarkState.work, text: String?, helpers = 0
+        for open in timeline.openItems {
+            guard case .item(let item)? = timeline.itemEntry(id: open.itemID)?.kind else { continue }
+            switch item.item.detail {
+            case .toolCall(let call) where call.channel == .agent: helpers += 1
+            case .toolCall(let call) where call.agentID != nil: continue
+            case .toolCall(let call): (mark, text) = (call.channel == .files ? .write : .work, words(for: call.channel))
+            case .reasoning: (mark, text) = (.think, "Thinking")
+            case .agentMessage: (mark, text) = (.work, "Writing")
+            case .unknown: (mark, text) = (.work, nil)
+            }
+        }
+        let running = helpers == 1 ? "Running a helper" : "Running \(helpers) helpers"
+        return (mark, min(3, helpers), text ?? (helpers > 0 ? running : "Working"))
+    }
+
+    /// What a call works with, in words.
+    private static func words(for channel: ToolChannel) -> String {
+        switch channel {
+        case .shell: "Running a command"
+        case .files: "Working in files"
+        case .browser: "Using the browser"
+        case .pixels, .accessibility: "Using the computer"
+        default: "Working"
         }
     }
 
@@ -892,7 +927,7 @@ nonisolated enum ThreadMapper {
     }
 
     /// The states worth a line in the conversation; the rest only move the
-    /// header and the pill.
+    /// header.
     private static func stateLine(_ change: ThreadStateChanged) -> String? {
         if change.state == .warm { return "Machine paused" }
         if change.state == .cold { return "Machine shut down · work saved" }

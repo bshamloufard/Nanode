@@ -25,6 +25,8 @@ struct TimelineHandlers {
 /// only itself. It follows the bottom only while the user is already there.
 struct TimelineList: View, Equatable {
     let entries: [TimelineEntry]
+    /// What the thread is doing: the last row while it is under way.
+    let status: ThreadStatusState?
     let hasOlder: Bool
     let isLoadingOlder: Bool
     let handlers: TimelineHandlers
@@ -34,7 +36,8 @@ struct TimelineList: View, Equatable {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     nonisolated static func == (a: TimelineList, b: TimelineList) -> Bool {
-        a.entries == b.entries && a.hasOlder == b.hasOlder && a.isLoadingOlder == b.isLoadingOlder
+        a.entries == b.entries && a.status == b.status && a.hasOlder == b.hasOlder
+            && a.isLoadingOlder == b.isLoadingOlder
     }
 
     var body: some View {
@@ -53,12 +56,18 @@ struct TimelineList: View, Equatable {
                         .padding(.horizontal, Layout.edge)
                         .transition(.rise)
                 }
+                if let status, status.isUnderWay {
+                    ActivityRow(status: status, openTask: handlers.openTask)
+                        .padding(.horizontal, Layout.edge)
+                        .transition(.rise)
+                }
                 // With the stack's spacing, the room below the last entry.
                 ScrollEnd(height: Spacing.xxl - Spacing.xl)
             }
             .scrollTargetLayout()
             .padding(.top, Spacing.s)
             .animation(Motion.rise(reduced: reduceMotion), value: entries.count)
+            .animation(Motion.rise(reduced: reduceMotion), value: status?.isUnderWay)
         }
         .followsEnd(position: $position, following: $pinned, shown: entries)
         .defaultScrollAnchor(.top, for: .alignment)

@@ -110,8 +110,7 @@ solid grey would be right on one of them and wrong on the rest.
 | `fill` | white 10% | Chips, keys, secondary buttons, round controls inside a bar. |
 | `fillStrong` | white 18% | `fill`, pressed or switched on. |
 | `hairline` | white 10% | Dividers and the edge of imagery, one pixel wide. |
-| `scrim` | black 50% | What dims the screen behind a sheet or an opened panel. |
-| `sheetTint` | grey 0.225 at 70% | The neutral that darkens a glass sheet enough to read on. |
+| `scrim` | black 50% | What dims the screen behind an opened panel. |
 
 Solid when the place is known; an overlay when it is not.
 
@@ -140,10 +139,12 @@ Four signals, one colour each, and a fifth state with no hue.
 **Colour a mark, never a sentence.** A mark is the smallest thing that
 can carry the signal:
 
-- a dot (`StatusDot`, `RingingDot`): the header's status, a thread in the
-  list, the status pill, the connection;
-- a glyph (`StatusLabel`, `.flagged(_:)`): "Done", "Failed", "Denied", a
-  warning on a line;
+- a dot (`StatusDot`, `RingingDot`): the connection, the machine;
+- the status mark (`StatusMark`): what a thread is doing, in its header
+  and in the thread list; a running step or helper, a decision, a turn's
+  end; shaded
+  ([exception 6](#4-the-exceptions));
+- a glyph (`StatusLabel`, `.flagged(_:)`): a warning on a line;
 - a sign: the `+14` and `−6` of a change, the `+` and `-` that open a
   diff's lines;
 - a step's mark in the steps card.
@@ -168,8 +169,9 @@ How much: a screen at rest shows one or two marks. A failed thread shows
 more (its header, its step, its notice, its last line), each of them
 small. A block of colour on a screen means something is wrong.
 
-A change of state cross-fades the mark over 0.6 s (`Motion.tone`).
-Nothing else animates a colour.
+A change of state cross-fades the mark over 0.6 s (`Motion.tone`); the
+status mark instead morphs into its next shape over 0.8 s, and its
+colour moves with it. Nothing else animates a colour.
 
 ## 4. The exceptions
 
@@ -194,6 +196,17 @@ judgement made on one screen.
    "You" tag filled with it (`PointerMark`, decision 0024). It lies over
    content the app does not colour and has to be found on any page, so
    the tag is a filled plate and not a grey word.
+6. **The status mark's faces.** The status mark (`StatusMark`,
+   decision 0027) is a few small blocks seen from above, and each face
+   is shaded from one fixed light along a ramp of one palette: in
+   shadow, deep, bright, pale (`StatusMarkPalette.swift`, OKLab). The
+   palettes are the four signals and two greys, so the hue still has its
+   reason: blue the agent working, amber the user's turn, green done,
+   red failed, grey resting, stopped, offline or waiting. The shading is
+   the form, not a sheen: without it the blocks read as a flat blot at
+   16 pt. It is the only shaded thing in the app. No glow, no outline,
+   nothing behind it, and it is drawn on nothing but its own clear
+   layer. The dots elsewhere stay flat.
 
 Content is not the app's colour at all: the terminal
 ([section 9](#9-the-terminal)), the machine's screen, a recording, a
@@ -218,7 +231,7 @@ alone. `Color(hex:)` exists for sample content only.
   | Token | Under | Contact | Ambient |
   |---|---|---|---|
   | `.bar` | Floating bars, the toast | black 35%, radius 1, y 1 | black 32%, radius 12, y 6 |
-  | `.sheet` | Bottom sheets, a panel that slides over another | black 45%, radius 1, y 1 | black 45%, radius 28, y 12 |
+  | `.sheet` | A panel that slides over another | black 45%, radius 1, y 1 | black 45%, radius 28, y 12 |
 
   Light comes from above, so both layers fall straight down. The tight
   one pins the edge to what is under it; the wide one says how far up the
@@ -244,6 +257,10 @@ style (`scrollEdgeEffectStyle(.soft, for: .all)` at the root). A bar
 joins it by being placed with `safeAreaBar`, not `safeAreaInset`, and
 the effect is the material, not a colour: it takes no hue and no tint.
 
+The status mark's shaded faces are not a gradient in this sense: they
+are light on a solid, and listed on their own
+([exception 6](#4-the-exceptions)).
+
 Nothing else is a gradient: no gradient fill, no gradient text, no radial
 light behind a thing, no mesh, no sheen across a card. A second would
 have to pass the same test as the shimmer: one colour going to clear,
@@ -252,14 +269,13 @@ eased, hiding or revealing content.
 ## 7. Glass
 
 Liquid Glass is the navigation layer and nothing else: header controls,
-floating bars, bottom sheets, the toast (`navGlass`, `floatingBar`,
+floating bars, the toast (`navGlass`, `floatingBar`,
 `iconControl(.glass)`). Content never sits on it for effect, and glass
-never sits on glass: a control inside a bar or a sheet is a `fill`.
+never sits on glass: a control inside a bar is a `fill`. Sheets hold
+text to read, so every sheet is solid `background`, the system's.
 
 - Glass is clear. It takes no hue as a tint and no ring. What a bar
   reports is said by the mark and the words inside it.
-- A sheet's glass takes `sheetTint`, a neutral, because a sheet holds
-  text to read.
 - Text and marks on glass follow the same ladder as everywhere else.
 
 ## 8. Controls
@@ -273,9 +289,9 @@ Every control is grey. Emphasis is lightness.
 | Destructive | `fill` | the failed red | It removes something. |
 | Plain | none | `textSecondary` | A way out that should not compete. |
 
-- **One primary per place.** A sheet's "Approve", a page's "Save". The
-  status pill's action is always secondary, so it never competes with the
-  decision it leads to.
+- **One primary per place.** A sheet's "Approve", a page's "Save", the
+  composer's send, which is Stop while the agent works and nothing is
+  written.
 - **Pressed** is one step: `fill` to `fillStrong`, clear to `fillQuiet`,
   the light fill down to `textStrong`. A press adds contrast and never a
   hue.

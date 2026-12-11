@@ -76,7 +76,7 @@ extension DemoAppModel {
                 kind: .ended(status), durationText: task.durationText)))
             if t.status?.taskID == taskID {
                 wasAwaited = true
-                t.status = StatusPillState(tone: .agent, pulsing: true, text: "Working", since: t.status?.since, action: .stop)
+                t.status = ThreadStatusState(tone: .agent, mark: .work, text: "Working", since: t.status?.since)
             }
         }
         guard wasAwaited else { return }
@@ -88,11 +88,11 @@ extension DemoAppModel {
                     : "The run was stopped before it finished, so I can't say the suite passes."
                 t.entries.append(.agentText(AgentTextState(id: "after-\(taskID)", text: text, streaming: false)))
                 t.entries.append(.turnEnd(TurnEndState(id: "end-\(taskID)", outcome: .completed, detail: "7m 4s · $0.41")))
-                t.status = StatusPillState(tone: .done, pulsing: false, text: "Done", since: nil, action: nil)
+                t.status = ThreadStatusState(tone: .done, mark: .done, text: "Done", since: nil)
                 t.tone = .done
                 t.turnOpen = false
             }
-            self?.updateRow(threadID) { $0.group = .earlier; $0.tone = .done; $0.pulsing = false; $0.subtitle = "Done · now" }
+            self?.updateRow(threadID) { $0.group = .earlier; $0.mark = .rest; $0.subtitle = "Done · now" }
         }
     }
 
@@ -203,7 +203,7 @@ extension DemoAppModel {
                 text: "Found it. The order builder rounds **each line**; the cart and the receipt round **the sum**. Three of an item at $33.35 with 15% off is $85.04 one way and $85.05 the other. Refunds are not involved.",
                 streaming: false)))
             t.entries.append(.turnEnd(TurnEndState(id: "ag-end", outcome: .completed, detail: "2m 9s · $0.52")))
-            t.status = StatusPillState(tone: .done, pulsing: false, text: "Done", since: nil, action: nil)
+            t.status = ThreadStatusState(tone: .done, mark: .done, text: "Done", since: nil)
             t.tone = .done
             t.turnOpen = false
         }

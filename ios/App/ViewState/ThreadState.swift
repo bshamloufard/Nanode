@@ -1,6 +1,6 @@
 import Foundation
 
-/// One open thread: the header, the timeline, the status pill and the composer.
+/// One open thread: the header, the timeline and the composer.
 nonisolated struct ThreadScreenState: Identifiable, Sendable, Equatable {
     var id: String
     var title: String
@@ -13,8 +13,9 @@ nonisolated struct ThreadScreenState: Identifiable, Sendable, Equatable {
     var power: MachinePowerState
     /// The event log, oldest first.
     var entries: [TimelineEntry]
-    /// The pill above the composer; nil hides it.
-    var status: StatusPillState?
+    /// What the thread is doing, under its title; nil leaves the line to
+    /// the machine's power.
+    var status: ThreadStatusState?
     /// The approval the decision sheet shows (the newest pending one).
     var pendingApproval: ApprovalState?
     /// A turn is open: the composer offers Queue and Steer and says "Steer the agent".
@@ -96,32 +97,35 @@ nonisolated enum MachineStatus: Sendable, Hashable {
     var isOff: Bool { self == .paused || self == .shutDown }
 }
 
-/// The pill above the composer.
-nonisolated struct StatusPillState: Sendable, Equatable {
+/// What the thread is doing. The header says it in a line under the
+/// title; while the thread is under way, the timeline's last row says it
+/// in full, with the clock and what a task waited for last printed.
+nonisolated struct ThreadStatusState: Sendable, Equatable {
+    /// Whose turn it is, taken as the thread's.
     var tone: Tone
-    var pulsing: Bool
-    /// "Working", "Needs your decision", "Waking…", "Waiting for a machine",
-    /// "Done", "Failed", "Paused", "Shut down".
+    /// What the thread is doing, drawn as a `StatusMark`.
+    var mark: StatusMarkState
+    /// Helpers (subagents) running now, which ride on the working blocks.
+    var helpers: Int = 0
+    /// "Thinking", "Running a command", "Needs your decision", "Waking…",
+    /// "Waiting for a machine", "Done", "Failed", "Paused", "Shut down".
     var text: String
-    /// When set, the pill appends a running clock (" · m:ss") counted from
-    /// this moment, so the model does not have to tick every second.
+    /// When set, the live row shows a running clock counted from this
+    /// moment, so the model does not have to tick every second.
     var since: Date?
-    var action: StatusAction?
-    var mark: StatusMark = .dot
     /// A second, quieter line: what the thing waited for last said.
     var line: StatusLine? = nil
     /// The task the words name; a tap on them opens its output.
     var taskID: String? = nil
-}
 
-/// The pill's mark. The tone gives its colour; the mark says how the
-/// thread is busy.
-nonisolated enum StatusMark: Sendable, Hashable {
-    /// A dot, pulsing while something is happening.
-    case dot
-    /// A dot going round a ring: the agent is waiting for something it
-    /// started, and is not itself working.
-    case orbit
+    /// Something is happening that will end by itself: the thread is
+    /// starting, thinking, working or waiting, not resting, asking or done.
+    var isUnderWay: Bool {
+        switch mark {
+        case .boot, .think, .work, .write, .wait: true
+        case .rest, .ask, .done, .fail, .stop, .offline: false
+        }
+    }
 }
 
 nonisolated enum StatusLine: Sendable, Hashable {
@@ -129,16 +133,6 @@ nonisolated enum StatusLine: Sendable, Hashable {
     case output(String)
     /// The app's own words ("No output yet", "Quiet for 3m").
     case note(String)
-}
-
-nonisolated enum StatusAction: Sendable, Hashable {
-    /// Abort the open turn.
-    case stop
-    /// Abort a turn that is only waiting for a task. The task keeps
-    /// running, so the button says what it does.
-    case stopWaiting
-    /// Open the decision sheet for `pendingApproval`.
-    case review
 }
 
 /// How a message joins an open turn.

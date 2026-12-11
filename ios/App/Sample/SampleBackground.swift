@@ -17,19 +17,19 @@ enum SampleBackground {
 
     /// The sidebar row of one of these threads.
     static func row(for t: ThreadScreenState, unread: Bool) -> ThreadRowState? {
-        let found: (ThreadGroup, Tone, Bool, String, String?)? = switch t.id {
-        case "waiting": (.running, .agent, true, "Waiting for End-to-end tests · 4m", nil)
-        case "tasks": (.running, .agent, true, "Reading the bundle report · 2m", nil)
-        case "agents": (.running, .agent, true, "3 agents working · 1m", nil)
-        case "child": (.running, .agent, true, "Running the renderer's tests · 6m", "Split the billing module out of the monolith")
-        case "started": (.earlier, .done, false, "Done · 8m", nil)
-        case "agents-done": (.earlier, .done, false, "Done · 1h", nil)
-        case "task-failed": (.earlier, .idle, false, "Done · 3h", nil)
-        case "tasks-asleep": (.earlier, .idle, false, "Paused · yesterday", nil)
+        let found: (ThreadGroup, StatusMarkState, String, String?)? = switch t.id {
+        case "waiting": (.running, .wait, "Waiting for End-to-end tests · 4m", nil)
+        case "tasks": (.running, .work, "Reading the bundle report · 2m", nil)
+        case "agents": (.running, .work, "3 agents working · 1m", nil)
+        case "child": (.running, .work, "Running the renderer's tests · 6m", "Split the billing module out of the monolith")
+        case "started": (.earlier, .rest, "Done · 8m", nil)
+        case "agents-done": (.earlier, .rest, "Done · 1h", nil)
+        case "task-failed": (.earlier, .rest, "Done · 3h", nil)
+        case "tasks-asleep": (.earlier, .rest, "Paused · yesterday", nil)
         default: nil
         }
-        guard let (group, tone, pulsing, subtitle, origin) = found else { return nil }
-        return ThreadRowState(id: t.id, title: t.title, subtitle: subtitle, tone: tone, pulsing: pulsing,
+        guard let (group, mark, subtitle, origin) = found else { return nil }
+        return ThreadRowState(id: t.id, title: t.title, subtitle: subtitle, mark: mark,
                               unread: unread, group: group, origin: origin)
     }
 
@@ -79,9 +79,8 @@ enum SampleBackground {
                 ])),
                 .agentText(AgentTextState(id: "a1", text: "The locator is fixed. The whole suite is running against a local server now: 64 tests, usually about six minutes. I'll wait for it and report what it finds.", streaming: false)),
             ],
-            status: StatusPillState(
-                tone: .agent, pulsing: false, text: "Waiting for End-to-end tests", since: ago(5 * 60 + 2),
-                action: .stopWaiting, mark: .orbit,
+            status: ThreadStatusState(
+                tone: .agent, mark: .wait, text: "Waiting for End-to-end tests", since: ago(5 * 60 + 2),
                 line: .output("✓ 41 cart.spec.ts:88 keeps the cart after sign-in (2.1s)"), taskID: e2eTaskID),
             pendingApproval: nil, turnOpen: true, connection: .live, isLoadingOlder: false, hasOlder: false,
             tasks: TasksState(running: [devServer(), e2eRun()], ended: [], reach: .live)
@@ -117,7 +116,7 @@ enum SampleBackground {
                     step("s2c", "Measure the page with Lighthouse", .running, detail: "pnpm lighthouse http://localhost:3000/product/aurora-lamp --preset=mobile", output: "Running Lighthouse 3 times…\n  run 1: TTI 4.1s", terminal: "agent"),
                 ])),
             ],
-            status: StatusPillState(tone: .agent, pulsing: true, text: "Working", since: ago(4 * 60 + 30), action: .stop),
+            status: ThreadStatusState(tone: .agent, mark: .work, text: "Working", since: ago(4 * 60 + 30)),
             pendingApproval: nil, turnOpen: true, connection: .live, isLoadingOlder: false, hasOlder: false,
             tasks: TasksState(running: [devServer(), build], ended: [install], reach: .live)
         )
@@ -156,7 +155,7 @@ enum SampleBackground {
                 .agentText(AgentTextState(id: "a2", text: "Types check. The pipeline tests still fail on **two** of the AVIF cases; the output shows which. The backfill was lost with the old machine and has to be started again.", streaming: false)),
                 .turnEnd(TurnEndState(id: "e1", outcome: .completed, detail: "1h 12m · $1.04")),
             ],
-            status: StatusPillState(tone: .done, pulsing: false, text: "Done", since: nil, action: nil),
+            status: ThreadStatusState(tone: .done, mark: .done, text: "Done", since: nil),
             pendingApproval: nil, turnOpen: false, connection: .live, isLoadingOlder: false, hasOlder: false,
             tasks: TasksState(running: [], ended: rows.reversed(), reach: .live)
         )
@@ -180,7 +179,7 @@ enum SampleBackground {
                 .turnEnd(TurnEndState(id: "e1", outcome: .completed, detail: "1m 31s · $0.16")),
                 .quiet(QuietState(id: "q1", text: "Machine paused", mono: false)),
             ],
-            status: StatusPillState(tone: .idle, pulsing: false, text: "Paused", since: nil, action: nil),
+            status: ThreadStatusState(tone: .idle, mark: .rest, text: "Paused", since: nil),
             pendingApproval: nil, turnOpen: false, connection: .live, isLoadingOlder: false, hasOlder: false,
             tasks: TasksState(
                 running: [TaskRowState(id: "t-story", title: "Storybook", command: "pnpm storybook --port 6006 --no-open",
@@ -233,7 +232,7 @@ enum SampleBackground {
                 .agentText(AgentTextState(id: "a1", text: "This smells like rounding done in two different orders. I'm looking at it from three sides at once.", streaming: false)),
                 .agents(card),
             ],
-            status: StatusPillState(tone: .agent, pulsing: true, text: "Working", since: ago(82), action: .stop),
+            status: ThreadStatusState(tone: .agent, mark: .work, text: "Working", since: ago(82)),
             pendingApproval: nil, turnOpen: true, connection: .live, isLoadingOlder: false, hasOlder: false
         )
     }
@@ -273,7 +272,7 @@ enum SampleBackground {
                 .agentText(AgentTextState(id: "a1", text: "Auth and billing are clean apart from one thing: two auth handlers trust `x-forwarded-for`. The webhooks pass ran out of steps and the admin pass was cut short when you sent your message, so those two still need doing.", streaming: false)),
                 .turnEnd(TurnEndState(id: "e1", outcome: .completed, detail: "2m 31s · $0.71")),
             ],
-            status: StatusPillState(tone: .done, pulsing: false, text: "Done", since: nil, action: nil),
+            status: ThreadStatusState(tone: .done, mark: .done, text: "Done", since: nil),
             pendingApproval: nil, turnOpen: false, connection: .live, isLoadingOlder: false, hasOlder: false
         )
     }
@@ -298,7 +297,7 @@ enum SampleBackground {
                 .startedThread(StartedThreadState(id: "st2", threadID: "gone", title: "Move the dunning emails to the new templates", row: nil)),
                 .turnEnd(TurnEndState(id: "e1", outcome: .completed, detail: "3m 2s · $0.47")),
             ],
-            status: StatusPillState(tone: .done, pulsing: false, text: "Done", since: nil, action: nil),
+            status: ThreadStatusState(tone: .done, mark: .done, text: "Done", since: nil),
             pendingApproval: nil, turnOpen: false, connection: .live, isLoadingOlder: false, hasOlder: false
         )
     }
@@ -324,9 +323,9 @@ enum SampleBackground {
                     step("s1c", "Run the renderer's tests", .running, detail: "pnpm vitest run packages/invoice-pdf", terminal: "agent"),
                 ])),
             ],
-            status: StatusPillState(tone: .agent, pulsing: true, text: "Working", since: ago(6 * 60 + 10), action: .stop),
+            status: ThreadStatusState(tone: .agent, mark: .work, text: "Working", since: ago(6 * 60 + 10)),
             pendingApproval: nil, turnOpen: true, connection: .live, isLoadingOlder: false, hasOlder: false,
-            origin: ThreadOriginState(threadID: "started", title: "Split the billing module out of the monolith", tone: .done, pulsing: false)
+            origin: ThreadOriginState(threadID: "started", title: "Split the billing module out of the monolith", mark: .rest)
         )
     }
 }

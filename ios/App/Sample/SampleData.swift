@@ -1,6 +1,6 @@
 import Foundation
 
-/// Sample threads covering every timeline entry kind, every status pill and
+/// Sample threads covering every timeline entry kind, every thread status and
 /// every approval state. Fiction: the names, repositories and numbers are
 /// made up for the demo.
 enum SampleData {
@@ -48,19 +48,19 @@ enum SampleData {
     /// Row metadata the sidebar shows for each sample thread.
     static func row(for t: ThreadScreenState, unread: Bool) -> ThreadRowState {
         if let row = SampleBackground.row(for: t, unread: unread) { return row }
-        let (group, tone, pulsing, subtitle): (ThreadGroup, Tone, Bool, String) = {
+        let (group, mark, subtitle): (ThreadGroup, StatusMarkState, String) = {
             switch t.id {
-            case "stripe": (.needsYou, .user, false, "Asks to run a migration · 18m")
-            case "nightly": (.needsYou, .failed, false, "Failed: the machine stopped responding · 1h")
-            case "node22": (.running, .agent, true, "Running the test suite · 12m")
-            case "receipts": (.running, .agent, true, "Waking · now")
-            case "playwright": (.running, .agent, true, "Waiting for a machine · 3m")
-            case "ratelimit": (.earlier, .idle, false, "PR #489 open · 2h")
-            case "review482": (.earlier, .idle, false, "Stopped by you · yesterday")
-            default: (.earlier, .idle, false, "Answered · Mon")
+            case "stripe": (.needsYou, .ask, "Asks to run a migration · 18m")
+            case "nightly": (.needsYou, .fail, "Failed: the machine stopped responding · 1h")
+            case "node22": (.running, .work, "Running the test suite · 12m")
+            case "receipts": (.running, .boot, "Waking · now")
+            case "playwright": (.running, .boot, "Waiting for a machine · 3m")
+            case "ratelimit": (.earlier, .rest, "PR #489 open · 2h")
+            case "review482": (.earlier, .rest, "Stopped by you · yesterday")
+            default: (.earlier, .rest, "Answered · Mon")
             }
         }()
-        return ThreadRowState(id: t.id, title: t.title, subtitle: subtitle, tone: tone, pulsing: pulsing, unread: unread, group: group)
+        return ThreadRowState(id: t.id, title: t.title, subtitle: subtitle, mark: mark, unread: unread, group: group)
     }
 
     static let unreadIDs: Set<String> = ["stripe", "nightly", "ratelimit"]
@@ -112,7 +112,7 @@ enum SampleData {
                 ])),
                 .approval(approval),
             ],
-            status: StatusPillState(tone: .user, pulsing: false, text: "Needs your decision", since: nil, action: .review),
+            status: ThreadStatusState(tone: .user, mark: .ask, text: "Needs your decision", since: nil),
             pendingApproval: approval,
             turnOpen: true,
             connection: .live,
@@ -156,7 +156,7 @@ enum SampleData {
                 .notice(NoticeState(id: "n1", level: .error, text: "The machine stopped responding while the agent was working.")),
                 .turnEnd(TurnEndState(id: "e1", outcome: .failed(message: "The machine was lost (sandbox_lost). Send a message to try again on a new machine."), detail: nil)),
             ],
-            status: StatusPillState(tone: .failed, pulsing: false, text: "Failed", since: nil, action: nil),
+            status: ThreadStatusState(tone: .failed, mark: .fail, text: "Failed", since: nil),
             pendingApproval: nil,
             turnOpen: false,
             connection: .live,
@@ -186,7 +186,7 @@ enum SampleData {
                 .userMessage(UserMessageState(id: "m2", text: "Skip the flaky billing snapshot tests for now.", isSteer: true, fate: .taken)),
                 .userMessage(UserMessageState(id: "m3", text: "When you're done, open a draft PR.", isSteer: false, fate: .waiting)),
             ],
-            status: StatusPillState(tone: .agent, pulsing: true, text: "Working", since: ago(12 * 60 + 4), action: .stop),
+            status: ThreadStatusState(tone: .agent, mark: .work, text: "Working", since: ago(12 * 60 + 4)),
             pendingApproval: nil,
             turnOpen: true,
             connection: .live,
@@ -212,7 +212,7 @@ enum SampleData {
                 .userMessage(UserMessageState(id: "m2", text: "Gmail on Android inverts the logo. Can you check?", isSteer: false, fate: .waitingForWake)),
                 .quiet(QuietState(id: "q2", text: "Waking for your message", mono: false)),
             ],
-            status: StatusPillState(tone: .agent, pulsing: true, text: "Waking…", since: nil, action: nil),
+            status: ThreadStatusState(tone: .agent, mark: .boot, text: "Waking…", since: nil),
             pendingApproval: nil,
             turnOpen: false,
             connection: .live,
@@ -234,7 +234,7 @@ enum SampleData {
                 .userMessage(UserMessageState(id: "m1", text: "Bump Playwright to 1.50 and update the snapshots.", isSteer: false, fate: .waiting)),
                 .notice(NoticeState(id: "n1", level: .info, text: "All your machines are busy (3 of 3). This thread starts by itself when one is free.")),
             ],
-            status: StatusPillState(tone: .agent, pulsing: true, text: "Waiting for a machine", since: ago(3 * 60), action: nil),
+            status: ThreadStatusState(tone: .agent, mark: .boot, text: "Waiting for a machine", since: ago(3 * 60)),
             pendingApproval: nil,
             turnOpen: false,
             connection: .connecting,
@@ -279,7 +279,7 @@ enum SampleData {
                     FileChangeState(path: "test/auth/limiter.test.ts", added: 52, removed: 0),
                 ])),
             ],
-            status: StatusPillState(tone: .idle, pulsing: false, text: "Paused", since: nil, action: nil),
+            status: ThreadStatusState(tone: .idle, mark: .rest, text: "Paused", since: nil),
             pendingApproval: nil,
             turnOpen: false,
             connection: .live,
@@ -324,7 +324,7 @@ enum SampleData {
                 .turnEnd(TurnEndState(id: "e1", outcome: .stopped(reason: "Stopped by you"), detail: "6m 40s")),
                 .quiet(QuietState(id: "q2", text: "Machine paused", mono: false)),
             ],
-            status: StatusPillState(tone: .idle, pulsing: false, text: "Paused", since: nil, action: nil),
+            status: ThreadStatusState(tone: .idle, mark: .rest, text: "Paused", since: nil),
             pendingApproval: nil,
             turnOpen: false,
             connection: .live,
@@ -347,7 +347,7 @@ enum SampleData {
                 .agentText(AgentTextState(id: "a1", text: "The dependency cache key includes the week number, so every Monday starts cold: about **4 minutes** of installs per job. Keying it on the lockfile hash alone fixes it.", streaming: false)),
                 .turnEnd(TurnEndState(id: "e1", outcome: .completed, detail: "48s · $0.06")),
             ],
-            status: StatusPillState(tone: .idle, pulsing: false, text: "Shut down", since: nil, action: nil),
+            status: ThreadStatusState(tone: .idle, mark: .rest, text: "Shut down", since: nil),
             pendingApproval: nil,
             turnOpen: false,
             connection: .live,

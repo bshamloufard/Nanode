@@ -80,12 +80,12 @@ struct ScreenHeader<Leading: View, Trailing: View>: View {
     }
 }
 
-/// A header's subtitle as a control, like a title menu: a state dot, a few
-/// words, and a chevron that says a tap opens more.
+/// A header's subtitle as a control, like a title menu: a status mark, a
+/// few words, and a chevron that says a tap opens more.
 struct HeaderStatus {
-    /// The state's tone: the dot's colour.
-    var tone: Tone
-    var pulsing = false
+    var mark: StatusMarkState
+    /// Helpers riding on the working blocks.
+    var helpers = 0
     /// The words at a moment. Asked again every second while `ticks`.
     var text: (Date) -> String
     /// The words count down.
@@ -98,10 +98,15 @@ struct HeaderStatus {
 private struct HeaderStatusLine: View {
     let status: HeaderStatus
 
+    /// The mark's size, and the slot it sits in: its drawing reaches past
+    /// its size (the timer and the signs are taller than the cube).
+    static let markSize: CGFloat = 16
+    static let markSlot: CGFloat = 20
+
     var body: some View {
-        HStack(spacing: Spacing.xs + Spacing.xxs) {
-            StatusDot(color: status.tone.color, size: StatusDot.small, pulsing: status.pulsing)
-                .animation(Motion.tone, value: status.tone)
+        HStack(spacing: Spacing.xs) {
+            StatusMark(state: status.mark, size: Self.markSize, helpers: status.helpers)
+                .frame(width: Self.markSlot, height: Self.markSize)
             Group {
                 if status.ticks {
                     TimelineView(.periodic(from: .now, by: 1)) { context in line(context.date) }

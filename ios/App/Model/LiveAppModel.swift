@@ -781,7 +781,7 @@ final class LiveAppModel: AppModel {
         // Last: stopping the watcher redraws again, without its samples.
         taskWatcher.update(
             threadID: current.id, active: inputs.thread?.state == .active, running: !next.tasks.running.isEmpty,
-            awaited: next.status?.action == .stopWaiting ? next.status?.taskID : nil)
+            awaited: next.status?.taskID)
     }
 
     // MARK: Artifacts

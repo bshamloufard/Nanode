@@ -38,7 +38,7 @@ struct NanodeApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootView(model: model)
+            root
                 .preferredColorScheme(.dark)
                 .tint(Palette.text)
                 .appTextSizes()
@@ -51,5 +51,20 @@ struct NanodeApp: App {
             guard let live = model as? LiveAppModel, phase != .inactive else { return }
             live.setForeground(phase == .active)
         }
+    }
+
+    /// The app, or in a debug build launched with `-statusMarks`, the
+    /// status mark's gallery (`StatusMarkGallery`).
+    @ViewBuilder
+    private var root: some View {
+        #if DEBUG
+        if let mode = StatusMarkGallery.requested {
+            StatusMarkGallery(mode: mode)
+        } else {
+            RootView(model: model)
+        }
+        #else
+        RootView(model: model)
+        #endif
     }
 }

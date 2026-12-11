@@ -60,20 +60,19 @@ struct AgentSheet: View {
         case .running:
             if let start = agent.startedAt {
                 TimelineView(.periodic(from: start, by: 1)) { context in
-                    StatusLabel("Working", tone: .agent,
-                                detail: StatusPill.clock(context.date.timeIntervalSince(start)))
+                    StatusLabel("Working", tone: .agent, mark: .status(.work),
+                                detail: Formats.clock(context.date.timeIntervalSince(start)))
                         .monospacedDigit()
                 }
             } else {
-                StatusLabel("Working", tone: .agent)
+                StatusLabel("Working", tone: .agent, mark: .status(.work))
             }
         case .ok:
-            StatusLabel("Done", tone: .done, mark: .symbol("checkmark.circle.fill"), detail: agent.durationText)
+            StatusLabel("Done", tone: .done, mark: .status(.done), detail: agent.durationText)
         case .error:
-            StatusLabel("Failed", tone: .failed, mark: .symbol("exclamationmark.circle.fill"),
-                        detail: agent.durationText)
+            StatusLabel("Failed", tone: .failed, mark: .status(.fail), detail: agent.durationText)
         case .interrupted:
-            StatusLabel("Interrupted", tone: .idle, mark: .symbol("stop.circle"), detail: agent.durationText)
+            StatusLabel("Interrupted", tone: .idle, mark: .status(.stop), detail: agent.durationText)
         }
     }
 
