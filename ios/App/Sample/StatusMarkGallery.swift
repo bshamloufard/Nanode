@@ -5,14 +5,26 @@ import SwiftUI
 /// Debug builds only; launched with `-statusMarks <mode>`:
 ///
 /// - `gallery`: each state in a thread's header, at 22, 20 and 16 points,
-///   its still frame large, and film strips of loops and morphs.
+///   its still frame large, and film strips of loops and morphs; each
+///   Working loop in a header, still, and frame by frame with 0 to 3
+///   helpers.
+/// - `threads`: eight working threads in the thread list.
 /// - `bench`: forty moving marks in a scrolling list, with the clock's
-///   figures. `bench-still` is forty marks that do not move, and
+///   figures; the working ones each have their own owner, so their loops
+///   are mixed. `bench-still` is forty marks that do not move, and
 ///   `bench-dots` the same list with the pulsing dots it replaces.
-/// - `one`: a single header, working.
+/// - `one`: a single header, working (`-statusMarksLoop <loop>` picks the
+///   loop; the round by default).
 struct StatusMarkGallery: View {
     enum Mode: String {
-        case gallery, bench, benchStill = "bench-still", benchDots = "bench-dots", one
+        case gallery, threads, bench, benchStill = "bench-still", benchDots = "bench-dots", one
+    }
+
+    /// The loop `-statusMarksLoop` asks for.
+    static var requestedLoop: WorkLoop {
+        let args = ProcessInfo.processInfo.arguments
+        guard let i = args.firstIndex(of: "-statusMarksLoop"), args.indices.contains(i + 1) else { return .round }
+        return WorkLoop(rawValue: args[i + 1]) ?? .round
     }
 
     /// The mode the launch arguments ask for, if any.
@@ -29,6 +41,7 @@ struct StatusMarkGallery: View {
             Palette.backdrop.ignoresSafeArea()
             switch mode {
             case .gallery: gallery
+            case .threads: threads
             case .bench: bench(dots: false)
             case .benchStill: bench(dots: false, still: true)
             case .benchDots: bench(dots: true)
@@ -74,6 +87,43 @@ struct StatusMarkGallery: View {
                         Self.header(state, text, helpers: helpers)
                     }
 
+                    heading("Working, four ways").id("working")
+                    ForEach(WorkLoop.allCases, id: \.self) { loop in
+                        Self.header(.work, "Working · \(loop.rawValue)")
+                            .environment(\.markOwner, MarkOwner(loop: loop))
+                    }
+                    ForEach(WorkLoop.allCases, id: \.self) { loop in
+                        Self.header(.work, "Working · 3 helpers", helpers: 3)
+                            .environment(\.markOwner, MarkOwner(loop: loop))
+                    }
+
+                    heading("Working, still").id("working-stills")
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4), spacing: Spacing.l) {
+                        ForEach(WorkLoop.allCases, id: \.self) { loop in
+                            ForEach(0..<4, id: \.self) { helpers in
+                                VStack(spacing: Spacing.s) {
+                                    StatusMark(state: .work, size: 34, helpers: helpers, frame: .at(loop.stillTime))
+                                        .frame(height: 70)
+                                    caption("\(loop.rawValue) +\(helpers)")
+                                }
+                                .environment(\.markOwner, MarkOwner(loop: loop))
+                            }
+                        }
+                    }
+
+                    heading("Working, frame by frame").id("working-loops")
+                    ForEach(WorkLoop.allCases, id: \.self) { loop in
+                        ForEach([0, 3], id: \.self) { helpers in
+                            strip("\(loop.rawValue) +\(helpers), \(String(format: "%.2f", loop.period)) s", (0..<8).map { (StatusMarkState.work, StatusMark.Frame.at(loop.period * Double($0) / 8)) }, helpers: helpers)
+                                .environment(\.markOwner, MarkOwner(loop: loop))
+                        }
+                    }
+                    ForEach(Self.workMorphs.indices, id: \.self) { i in
+                        let (from, to, loop) = Self.workMorphs[i]
+                        strip("\(from.rawValue) to \(to.rawValue) · \(loop.rawValue)", (0...7).map { (to, StatusMark.Frame.morph(from: from, progress: Double($0) / 7)) })
+                            .environment(\.markOwner, MarkOwner(loop: loop))
+                    }
+
                     heading("22, 20 and 16 points").id("sizes")
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: Spacing.l) {
                         ForEach(StatusMarkState.allCases, id: \.self) { state in
@@ -93,7 +143,7 @@ struct StatusMarkGallery: View {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: Spacing.l) {
                         ForEach(StatusMarkState.allCases, id: \.self) { state in
                             VStack(spacing: Spacing.s) {
-                                StatusMark(state: state, size: 56, helpers: state == .work ? 2 : 0, frame: .at(state.stillTime))
+                                StatusMark(state: state, size: 56, helpers: state == .work ? 2 : 0, frame: .at(state.stillTime()))
                                     .frame(height: 110)
                                 caption(state.rawValue)
                             }
@@ -123,6 +173,13 @@ struct StatusMarkGallery: View {
         }
     }
 
+    /// Into and out of each new loop.
+    private static let workMorphs: [(StatusMarkState, StatusMarkState, WorkLoop)] = [
+        (.think, .work, .tower), (.work, .done, .tower),
+        (.think, .work, .press), (.work, .ask, .press),
+        (.think, .work, .sort), (.work, .wait, .sort),
+    ]
+
     private static let morphs: [(StatusMarkState, StatusMarkState)] = [
         (.work, .done), (.work, .ask), (.work, .fail), (.boot, .think), (.think, .work), (.work, .wait), (.wait, .fail),
     ]
@@ -149,6 +206,40 @@ struct StatusMarkGallery: View {
         Text(text).type(.caption).foregroundStyle(Palette.textTertiary)
     }
 
+    // MARK: Eight working threads
+
+    /// Eight threads as the thread list draws them, every one working.
+    /// The ids are random version-4 UUIDs (seeded, not picked), so the
+    /// loops fall as the rule would pick them for real threads.
+    private static let workingRows: [ThreadRowState] = [
+        ("4a1631d5-1a87-4c85-a5a9-e2d37bc27155", "Fix the flaky checkout test", "Running the test suite"),
+        ("a03996af-66cd-4dac-ba13-01fd4aa6a5a1", "Split billing out of the monolith", "Editing 4 files"),
+        ("a47fa7a8-d234-4103-a049-f9e269442194", "Upgrade to Node 22", "Running a command"),
+        ("cf862bc5-9a50-47c8-ae7a-58fa365ddf73", "Add rate limits to the public API", "Running 2 helpers"),
+        ("e91a2d49-371d-4cf9-bbb5-ead834bac0f8", "Profile the slow dashboard query", "Working"),
+        ("bb7ce3a6-566c-4df7-b6ee-1075bc9041fc", "Write the migration for tags", "Running a command"),
+        ("5b00f2e2-7e9a-4c25-a47e-d828f0a3921a", "Port the settings page to SwiftUI", "Reading the bundle report"),
+        ("aaf45fb8-a732-4e02-ac8d-38a7249872c7", "Triage last night's crash reports", "Working"),
+    ].map { id, title, what in
+        ThreadRowState(id: id, title: title, subtitle: "\(what) · now", mark: .work, unread: false, group: .running)
+    }
+
+    private var threads: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Spacing.l) {
+                ForEach(Self.workingRows) { row in
+                    ThreadRowLabel(row: row)
+                    Text(MarkOwner(id: row.id).loop.rawValue)
+                        .type(.caption)
+                        .foregroundStyle(Palette.textFaint)
+                        .padding(.leading, 20 + Spacing.m)
+                        .padding(.top, -Spacing.m)
+                }
+            }
+            .padding(Spacing.l)
+        }
+    }
+
     // MARK: The bench
 
     private static let benchStates: [StatusMarkState] = [.work, .think, .boot, .wait, .write, .ask]
@@ -168,8 +259,9 @@ struct StatusMarkGallery: View {
                     } else {
                         StatusMark(state: state, size: 16, helpers: i % 4)
                             .frame(width: 22)
+                            .markOwner("bench-thread-\(i)")
                     }
-                    Text("Thread \(i + 1) · \(state.rawValue)")
+                    Text("Thread \(i + 1) · \(state == .work ? MarkOwner(id: "bench-thread-\(i)").loop.rawValue : state.rawValue)")
                         .type(.body)
                         .foregroundStyle(Palette.textStrong)
                 }
@@ -185,6 +277,7 @@ struct StatusMarkGallery: View {
             BenchFigures(dots: false)
             Self.header(.work, "Working")
                 .padding(Spacing.l)
+                .environment(\.markOwner, MarkOwner(loop: Self.requestedLoop))
         }
     }
 
