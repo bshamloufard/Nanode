@@ -91,7 +91,7 @@ private struct AgentRow: View {
         case .running:
             if let start = agent.startedAt {
                 TimelineView(.periodic(from: start, by: 1)) { context in
-                    Text(StatusPill.clock(context.date.timeIntervalSince(start)))
+                    Text(Formats.clock(context.date.timeIntervalSince(start)))
                 }
                 .foregroundStyle(Palette.textSecondary)
             }

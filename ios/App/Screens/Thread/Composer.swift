@@ -4,7 +4,7 @@ import SwiftUI
 /// thread's next turn runs on, to change it. While a turn is open it says
 /// "Steer the agent" and offers two send modes: Queue (the default;
 /// delivered when the agent would otherwise stop) and Steer (delivered at
-/// the next point it can take it).
+/// the next point it can take it); with nothing written, send stops it.
 struct Composer: View {
     let turnOpen: Bool
     /// Nil hides the model chip.
@@ -13,6 +13,8 @@ struct Composer: View {
     /// user writes, and a decision's "Reply instead" opens it.
     @Binding var writing: Bool
     let send: (String, SendMode) -> Void
+    /// Stops the open turn.
+    let stop: () -> Void
     let changeModel: (String, String?) -> Void
 
     @State private var mode: SendMode = .queue
@@ -26,7 +28,8 @@ struct Composer: View {
         ComposerBar(
             prompt: turnOpen ? "Steer the agent" : "Message the agent",
             writing: $writing,
-            send: submit
+            send: submit,
+            stop: turnOpen ? stop : nil
         ) {
             if let model {
                 ModelChip(model: model.current, effort: model.effort) {

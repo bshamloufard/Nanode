@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The running tasks of a thread, above its status pill: one chip each,
+/// The running tasks of a thread, above its composer: one chip each,
 /// the oldest first, so a new one arrives at the end. A chip is the trace
 /// of what the task wrote lately and its title; a tap opens its output.
 ///

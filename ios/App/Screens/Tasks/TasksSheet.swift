@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// A thread's background tasks: the list, and each task's output. It is
-/// the one place a task lives; the dock, the status pill, a step and a
+/// the one place a task lives; the dock, the status line, a step and a
 /// line of the timeline all open it at the task they point at.
 struct TasksSheet: View {
     let threadID: String

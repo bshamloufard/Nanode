@@ -158,8 +158,8 @@ extension View {
     }
 
     /// A bar that floats over content at the bottom of a panel: the
-    /// composer, the status pill, the machine's bars. One row of it is a
-    /// capsule; more rows keep the same corners. The bar itself is always
+    /// composer, the machine's bars. One row of it is a capsule; more rows
+    /// keep the same corners. The bar itself is always
     /// clear glass: what it reports is said by the mark and the words
     /// inside it.
     func floatingBar() -> some View {

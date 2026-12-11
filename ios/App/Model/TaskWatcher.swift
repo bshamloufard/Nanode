@@ -5,7 +5,7 @@ import NanodeSync
 
 /// Samples the open thread's running tasks while someone looks at them:
 /// how much each one writes (the dock's traces) and, for the task a turn
-/// waits for, the last line it printed (the pill's second line).
+/// waits for, the last line it printed (the second line of the live row).
 ///
 /// It reads `GET …/tasks` only while all of these hold: the screens say
 /// the tasks are on screen, the thread is active, the app is in the

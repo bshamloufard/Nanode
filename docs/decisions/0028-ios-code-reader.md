@@ -1,4 +1,4 @@
-# 0027 The iOS code reader: one reader for files, diffs and artifacts; code coloured as content
+# 0028 The iOS code reader: one reader for files, diffs and artifacts; code coloured as content
 
 Date: 2026-12-11. Status: provisional (the agent that built the reader).
 

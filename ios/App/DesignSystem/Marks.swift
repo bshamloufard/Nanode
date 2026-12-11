@@ -1,16 +1,17 @@
 import SwiftUI
 
-// The marks of work in progress: a step's state, a turn that waits, a
-// process that writes, the calls a helper has made. Each is small, each
-// moves only when a fact arrives, and each stands still under Reduce
-// Motion, where the words beside it carry the meaning.
+// The marks of work in progress: a step's state, a turn's stage, a process
+// that writes, the calls a helper has made. Each is small, each moves only
+// while that work goes on, and each stands still under Reduce Motion, where
+// the words beside it carry the meaning. (What a thread is doing is
+// `StatusMark`.)
 
 // MARK: - A step
 
-/// A step's mark, and the only colour in its row: the agent's colour
-/// pulsing while it runs, a grey check when done, the failed colour when it
-/// failed, a dim dash when interrupted. A tool call's row, a subagent's
-/// row and a task's row all use it.
+/// A step's mark, and the only colour in its row: the working blocks while
+/// it runs, a grey check when done, the failed colour when it failed, a dim
+/// dash when interrupted. A tool call's row, a subagent's row and a task's
+/// row all use it.
 struct StepMark: View {
     static let size: CGFloat = 18
     let status: StepStatus
@@ -19,8 +20,7 @@ struct StepMark: View {
         ZStack {
             switch status {
             case .running:
-                Circle().strokeBorder(Tone.agent.color, lineWidth: 1.5)
-                StatusDot(color: Tone.agent.color, size: 6, pulsing: true)
+                StatusMark(state: .work, size: Self.size)
             case .ok:
                 Circle().fill(Palette.fill)
                 Image(systemName: "checkmark")
@@ -42,42 +42,22 @@ struct StepMark: View {
     }
 }
 
-// MARK: - Waiting
+// MARK: - A stage of a turn
 
-/// A dot going round a ring: the agent is waiting for something it
-/// started and is not itself working. The pulse says "working"; this says
-/// "the work is elsewhere". The ring is grey; the dot is the tone's.
-struct OrbitMark: View {
-    static let size: CGFloat = 14
-    var tone: Tone = .agent
-    /// One turn, in seconds: slow enough to read as waiting.
-    var period: Double = 2.4
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+/// A stage of a turn: its status mark, in a step's slot, beside what it
+/// is about.
+struct StageRow<Content: View>: View {
+    let mark: StatusMarkState
+    var helpers = 0
+    @ViewBuilder var content: Content
 
     var body: some View {
-        ZStack {
-            Circle().strokeBorder(Palette.fillStrong, lineWidth: 1.5)
-            if reduceMotion {
-                dot
-            } else {
-                TimelineView(.animation) { context in
-                    let turn = context.date.timeIntervalSinceReferenceDate
-                        .truncatingRemainder(dividingBy: period) / period
-                    dot.rotationEffect(.degrees(turn * 360))
-                }
-            }
+        HStack(alignment: .top, spacing: Spacing.m) {
+            StatusMark(state: mark, size: StepMark.size, helpers: helpers)
+                .frame(width: StepMark.size, height: StepMark.size)
+                .padding(.top, 1)
+            content.frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(width: Self.size, height: Self.size)
-        .accessibilityHidden(true)
-    }
-
-    /// The dot, on the ring at twelve o'clock.
-    private var dot: some View {
-        Circle()
-            .fill(tone.color)
-            .frame(width: 5, height: 5)
-            .frame(maxHeight: .infinity, alignment: .top)
-            .offset(y: -1.75)
     }
 }
 

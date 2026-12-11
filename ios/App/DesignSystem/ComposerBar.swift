@@ -24,6 +24,8 @@ struct ComposerBar<Accessories: View>: View {
     @Binding var writing: Bool
     /// The words, trimmed and never empty. The bar empties itself after.
     let send: (String) -> Void
+    /// Set while the agent works: with nothing written, send is Stop.
+    var stop: (() -> Void)? = nil
     @ViewBuilder var accessories: Accessories
 
     /// What is being written belongs to the bar, beside its field.
@@ -71,7 +73,8 @@ struct ComposerBar<Accessories: View>: View {
     /// Send moves from the end of the line to the end of the choices: one
     /// button, so it travels there rather than fading out and in.
     private var sendButton: some View {
-        SendButton(enabled: !text.isEmpty, action: submit)
+        let stopping = text.isEmpty ? stop : nil
+        return SendButton(enabled: stopping != nil || !text.isEmpty, stops: stopping != nil, action: stopping ?? submit)
             .matchedGeometryEffect(id: "send", in: bar)
     }
 

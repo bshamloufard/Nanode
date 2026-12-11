@@ -1,7 +1,7 @@
 import Foundation
 
 // Whether a thread's machine is on, and so costing money, in the words
-// the header, the machine sheet, the pill and the thread list share:
+// the header, the machine sheet and the thread list share:
 // Running, Pausing, Paused, Shut down (work saved). Settings says the same
 // ("Pause when idle for", "Shut down when paused for").
 
@@ -47,7 +47,7 @@ nonisolated struct MachinePowerState: Sendable, Equatable {
         return "Running · pauses in \(left)"
     }
 
-    /// The state in a word or two: the sheet's status line.
+    /// The state in a word or two: the header's line.
     var word: String {
         switch phase {
         case .working: "Working"
@@ -62,20 +62,13 @@ nonisolated struct MachinePowerState: Sendable, Equatable {
         }
     }
 
-    /// Blue while it is on, neutral while it is not.
-    var tone: Tone {
+    /// The status mark: getting ready, working, still, or failed.
+    var mark: StatusMarkState {
         switch phase {
-        case .working, .running, .starting, .waitingForMachine: .agent
-        case .pausing, .paused, .shuttingDown, .shutDown: .idle
-        case .failed: .failed
-        }
-    }
-
-    /// Something is changing right now.
-    var pulsing: Bool {
-        switch phase {
-        case .working, .starting, .waitingForMachine, .pausing, .shuttingDown: true
-        case .running, .paused, .shutDown, .failed: false
+        case .starting, .waitingForMachine: .boot
+        case .working: .work
+        case .running, .pausing, .paused, .shuttingDown, .shutDown: .rest
+        case .failed: .fail
         }
     }
 

@@ -472,21 +472,13 @@ private struct TakeControlWarning: View {
     let cancel: () -> Void
 
     var body: some View {
-        SheetHeading(status: StatusLabel("Before you take control", tone: .user, mark: .ringing)) {
-            Text("The agent still sees this machine")
-                .type(.sheetTitle)
-                .foregroundStyle(Palette.text)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityAddTraits(.isHeader)
-        }
+        SheetHeading(mark: .ask, title: "The agent still sees this machine")
 
         VStack(alignment: .leading, spacing: Spacing.m) {
             point("eye", "The agent can see the screen and everything you type here.")
             point("person.badge.key", "Whatever you sign in to stays in the agent's browser.")
             point("stop.circle", "Taking control doesn't stop the agent. Stop in the thread does.")
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .panel()
 
         VStack(spacing: Spacing.xs) {
             Button("Take control", action: confirm)
@@ -501,8 +493,8 @@ private struct TakeControlWarning: View {
             Glyph(symbol, size: .small, color: Palette.textSecondary)
                 .frame(width: 20)
             Text(text)
-                .type(.callout, weight: .regular)
-                .foregroundStyle(Palette.textStrong)
+                .type(.body)
+                .foregroundStyle(Palette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }

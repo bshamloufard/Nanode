@@ -137,10 +137,8 @@ nonisolated enum Palette {
     static let fillStrong = Color.white.opacity(0.18)
     /// Dividers, and the edge of imagery. Drawn one pixel wide.
     static let hairline = Color.white.opacity(0.10)
-    /// What dims the screen behind a sheet or an opened panel.
+    /// What dims the screen behind an opened panel.
     static let scrim = Color.black.opacity(0.5)
-    /// The neutral that darkens a glass sheet enough to read on.
-    static let sheetTint = Color(grey: 0.225, opacity: 0.7)
 
     // MARK: A diff's rows
     //
@@ -208,7 +206,7 @@ nonisolated enum TerminalPalette {
     ]
 }
 
-/// The colours of code in the reader (decision 0027).
+/// The colours of code in the reader (decision 0028).
 ///
 /// Code is content, as the terminal's output is: its colours say what a
 /// word is, not how the app is doing. They are the terminal's hues at the

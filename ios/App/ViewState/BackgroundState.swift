@@ -260,6 +260,6 @@ nonisolated struct StartedThreadState: Identifiable, Sendable, Equatable {
 nonisolated struct ThreadOriginState: Sendable, Equatable {
     var threadID: String
     var title: String
-    var tone: Tone
-    var pulsing: Bool
+    /// The parent's status mark, as its row has it now.
+    var mark: StatusMarkState
 }

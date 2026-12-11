@@ -105,8 +105,9 @@ targets:
   # Logic tests of the app's pure types (no host app): the money parser,
   # the terminal's output and answer filters, what links and file names
   # show, the image check, what the header says about the machine, how a
-  # model and its effort read, how the code reader colours a file. They compile those files directly and feed
-  # SwiftTerm itself. Run:
+  # model and its effort read, how the code reader colours a file. They
+  # compile those files directly and feed SwiftTerm itself; the status
+  # mark's model against its prototype. Run:
   #   xcodebuild test -project Nanode.xcodeproj -scheme NanodeAppTests \
   #     -destination 'platform=iOS Simulator,name=iPhone 17 Pro' -skipPackagePluginValidation
   NanodeAppTests:
@@ -134,6 +135,10 @@ targets:
       - path: App/ViewState/ThreadState.swift
       - path: App/ViewState/TimelineState.swift
       - path: App/ViewState/WorkspaceState.swift
+      # The status mark's model (shapes, states and morphs) and its shader source.
+      - path: App/DesignSystem/StatusMark/StatusMarkModel.swift
+      - path: App/DesignSystem/StatusMark/StatusMarkPalette.swift
+      - path: App/DesignSystem/StatusMark/StatusMarkShader.swift
     dependencies:
       - package: NanodeKit
         product: NanodeProto

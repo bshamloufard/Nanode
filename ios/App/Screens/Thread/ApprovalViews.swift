@@ -18,9 +18,9 @@ struct ApprovalCard: View {
             Button(action: review) {
                 VStack(alignment: .leading, spacing: Spacing.s) {
                     ResolutionLabel(resolution: state.resolution)
-                    ApprovalTitle(state: state, style: .headline, settled: !pending)
+                    ApprovalTitle(state: state, settled: !pending)
                     if !state.details.isEmpty {
-                        DetailRows(details: state.details, compact: true, settled: !pending)
+                        FactRows(facts: state.facts, settled: !pending)
                     }
                     TrustNote(state: state)
                 }
@@ -48,44 +48,36 @@ struct ApprovalCard: View {
 }
 
 /// The decision sheet's content: an approval, up close. Presented with
-/// `bottomSheet`, which brings the chrome.
+/// `bottomSheet`, which brings the chrome. It asks one thing: approve or
+/// deny, or neither and reply.
 struct DecisionSheet: View {
     let approval: ApprovalState
     let decide: (Bool) -> Void
-    let takeOver: () -> Void
     let replyInstead: () -> Void
-    let dismiss: () -> Void
 
     private var pending: Bool { approval.resolution == .pending }
 
     var body: some View {
-        SheetHeading(status: ResolutionLabel(resolution: approval.resolution).label) {
-            ApprovalTitle(state: approval, style: .sheetTitle)
-        }
+        SheetHeading(
+            mark: approval.resolution.mark,
+            title: approval.heading,
+            detail: pending ? approval.trust : approval.resolution.words)
 
         if !approval.details.isEmpty {
-            DetailRows(details: approval.details, compact: false)
+            FactRows(facts: approval.facts)
         }
-        TrustNote(state: approval)
-            .padding(.horizontal, Spacing.xs)
 
         if pending {
             VStack(spacing: Spacing.xs) {
-                Button("Approve") { decide(true) }
-                    .buttonStyle(.action(.primary, size: .large))
                 HStack(spacing: Spacing.s) {
                     Button("Deny") { decide(false) }
-                        .buttonStyle(.action(.secondary))
-                    Button("Take over the machine", action: takeOver)
-                        .buttonStyle(.action(.secondary, fullWidth: true))
-                        .minimumScaleFactor(0.85)
+                        .buttonStyle(.action(.secondary, size: .large))
+                    Button("Approve") { decide(true) }
+                        .buttonStyle(.action(.primary, size: .large))
                 }
                 Button("Reply instead", action: replyInstead)
                     .buttonStyle(.action(.plain, fullWidth: true))
             }
-        } else {
-            Button("Close", action: dismiss)
-                .buttonStyle(.action(.secondary, fullWidth: true))
         }
     }
 }
@@ -96,32 +88,68 @@ struct DecisionSheet: View {
 private struct ResolutionLabel: View {
     let resolution: ApprovalResolution
 
-    var label: StatusLabel {
-        switch resolution {
-        case .pending: StatusLabel("Needs your decision", tone: .user, mark: .ringing)
-        case .approved: StatusLabel("Approved", tone: .done, mark: .symbol("checkmark.circle.fill"))
-        case .denied: StatusLabel("Denied", tone: .failed, mark: .symbol("xmark.circle.fill"))
-        case .cancelled(let by):
-            StatusLabel("Cancelled · \(by)", tone: .idle, mark: .symbol("minus.circle"))
+    var body: some View {
+        StatusLabel(resolution.words, tone: resolution.tone, mark: .status(resolution.mark))
+    }
+}
+
+private extension ApprovalResolution {
+    var words: String {
+        switch self {
+        case .pending: "Needs your decision"
+        case .approved: "Approved"
+        case .denied: "Denied"
+        case .cancelled(let by): "Cancelled · \(by)"
         }
     }
 
-    var body: some View { label }
+    var tone: Tone {
+        switch self {
+        case .pending: .user
+        case .approved: .done
+        case .denied: .failed
+        case .cancelled: .idle
+        }
+    }
+
+    var mark: StatusMarkState {
+        switch self {
+        case .pending: .ask
+        case .approved: .done
+        case .denied: .fail
+        case .cancelled: .stop
+        }
+    }
+}
+
+private extension ApprovalState {
+    /// The summary; in quotes when it is the agent's own words.
+    var heading: String { enforced ? summary : "“\(summary)”" }
+
+    /// Repository, branch, commits; or the agent's details, as data.
+    var facts: [(label: String, value: String, mono: Bool)] {
+        details.map { ($0.label, $0.value, $0.mono) }
+    }
+
+    /// What Nanode does, or does not do, with it.
+    var trust: String {
+        enforced
+            ? "Nanode lets exactly this push through, once."
+            : "Written by the agent. Nanode doesn't check or enforce it."
+    }
 }
 
 /// The summary. For anything but an enforced push it reads as the agent's
 /// own words: "The agent asks: …".
 private struct ApprovalTitle: View {
     let state: ApprovalState
-    /// `.headline` on the card, `.sheetTitle` on the sheet.
-    let style: TypeStyle
     /// Decided already, in the timeline: a record, one step quieter.
     var settled = false
 
     var body: some View {
         if state.enforced {
-            Text(state.summary)
-                .type(style, weight: .bold)
+            Text(state.heading)
+                .type(.headline, weight: .bold)
                 .foregroundStyle(settled ? Palette.textSecondary : Palette.text)
                 .fixedSize(horizontal: false, vertical: true)
         } else {
@@ -129,45 +157,13 @@ private struct ApprovalTitle: View {
                 Text("The agent asks:")
                     .type(.callout, weight: .regular)
                     .foregroundStyle(settled ? Palette.textTertiary : Palette.textSecondary)
-                Text("“\(state.summary)”")
-                    .type(style, weight: .semibold)
+                Text(state.heading)
+                    .type(.headline, weight: .semibold)
                     .foregroundStyle(settled ? Palette.textSecondary : Palette.text)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .accessibilityElement(children: .combine)
         }
-    }
-}
-
-/// Labelled rows: repository, branch, commits; or the agent's details as
-/// data. Compact on the card; in a panel on the sheet.
-private struct DetailRows: View {
-    let details: [ApprovalDetail]
-    let compact: Bool
-    /// One step quieter, with its title (`ApprovalTitle.settled`).
-    var settled = false
-
-    var body: some View {
-        let rows = VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(details.enumerated()), id: \.offset) { index, d in
-                if index > 0 && !compact { RowDivider() }
-                HStack(alignment: .firstTextBaseline, spacing: Spacing.m) {
-                    Text(d.label)
-                        .type(.subtitle)
-                        .foregroundStyle(settled ? Palette.textTertiary : Palette.textSecondary)
-                        .frame(minWidth: 80, alignment: .leading)
-                    Text(d.value)
-                        .type(d.mono ? .mono : .callout, weight: .regular)
-                        .foregroundStyle(settled ? Palette.textSecondary : Palette.textStrong)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
-                }
-                .padding(.vertical, compact ? Spacing.xs : Spacing.m)
-                .padding(.horizontal, compact ? 0 : Layout.cardPadding)
-                .accessibilityElement(children: .combine)
-            }
-        }
-        if compact { rows } else { rows.panel(padding: 0) }
     }
 }
 
@@ -181,9 +177,7 @@ private struct TrustNote: View {
                 Image(systemName: state.enforced ? "lock.fill" : "text.bubble")
                     .icon(.micro)
                     .accessibilityHidden(true)
-                Text(state.enforced
-                     ? "Nanode lets exactly this push through, once."
-                     : "Written by the agent. Nanode doesn't check or enforce it.")
+                Text(state.trust)
             }
             .type(.caption)
             .foregroundStyle(Palette.textTertiary)

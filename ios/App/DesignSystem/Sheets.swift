@@ -1,93 +1,101 @@
 import SwiftUI
 
-// The two kinds of sheet.
+// The two kinds of sheet, both the system's.
 //
-// - A bottom sheet (`bottomSheet`) asks for a decision over the place it
-//   belongs to: glass, with a grabber, dragged or tapped away.
+// - A bottom sheet (`bottomSheet`) asks for one decision over the place it
+//   belongs to: as tall as what it holds, led by its status mark, closed
+//   with a drag.
 // - A system sheet (`appSheet`) is a place of its own with pages: full
-//   height, the surface colour, the system's close button.
+//   height, the system's close button.
 
 // MARK: - Bottom sheets
 
-/// A bottom sheet's chrome: the grabber, the glass, the padding and the
-/// drag that dismisses it.
-struct BottomSheet<Content: View>: View {
-    let dismiss: () -> Void
+/// A bottom sheet's chrome: as tall as its content, the surface colour and
+/// the grabber.
+private struct BottomSheet<Content: View>: View {
     @ViewBuilder var content: Content
-    @State private var dragY: CGFloat = 0
+    @State private var height: CGFloat = 320
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.l) {
-            Capsule()
-                .fill(Palette.fillStrong)
-                .frame(width: 38, height: 5)
-                .frame(maxWidth: .infinity)
-                .accessibilityHidden(true)
-            content
-        }
-        .padding(.horizontal, Layout.cardPadding)
-        .padding(.top, Spacing.m)
-        .padding(.bottom, Spacing.xxl)
-        // Darker than plain glass: a sheet carries reading, not just
-        // controls. The tint is a grey; a sheet takes no state's hue.
-        .navGlass(in: .rounded(Radius.sheet), tint: Palette.sheetTint)
-        .elevation(.sheet)
-        .offset(y: max(0, dragY))
-        .gesture(
-            DragGesture(minimumDistance: 8)
-                .onChanged { dragY = $0.translation.height }
-                .onEnded { value in
-                    if value.translation.height > 120 || value.predictedEndTranslation.height > 260 {
-                        dismiss()
-                    }
-                    withAnimation(Motion.arrive()) { dragY = 0 }
-                }
-        )
-        .accessibilityAddTraits(.isModal)
-        .accessibilityAction(.escape, dismiss)
+        VStack(alignment: .leading, spacing: Spacing.xl) { content }
+            .padding(.horizontal, Layout.edge)
+            .padding(.top, Spacing.xxl + Spacing.s)
+            .padding(.bottom, Spacing.s)
+            .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: CGFloat.self, of: \.size.height) { height = $0 }
+            .frame(maxHeight: .infinity, alignment: .top)
+            .appTextSizes()
+            .presentationDetents([.height(height)])
+            .presentationDragIndicator(.visible)
+            .presentationBackground(Palette.background)
     }
 }
 
-/// A bottom sheet's opening lines: what is being asked (a mark in the
-/// asking state's colour, and its words), then the title.
-struct SheetHeading<Title: View>: View {
-    let status: StatusLabel
-    @ViewBuilder var title: Title
+/// A bottom sheet's opening: its status mark, large, what it is about, and
+/// one quieter line when the title alone does not say enough.
+struct SheetHeading: View {
+    let mark: StatusMarkState
+    let title: String
+    var detail: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.s) {
-            status
-            title
+        VStack(alignment: .leading, spacing: Spacing.l) {
+            StatusMark(state: mark, size: 30)
+                .frame(width: 30, height: 30)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: Spacing.s) {
+                Text(title)
+                    .type(.sheetTitle)
+                    .foregroundStyle(Palette.text)
+                    .accessibilityAddTraits(.isHeader)
+                if let detail {
+                    Text(detail)
+                        .type(.body)
+                        .foregroundStyle(Palette.textSecondary)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, Spacing.xs)
+    }
+}
+
+/// Labelled values, each label in a column of its own: "Repository
+/// northwind/api". Values wrap, so nothing asked about is cut short. A
+/// sheet's facts, and an approval card's.
+struct FactRows: View {
+    let facts: [(label: String, value: String, mono: Bool)]
+    /// A record, not a question: one step quieter.
+    var settled = false
+
+    var body: some View {
+        Grid(alignment: Alignment(horizontal: .leading, vertical: .firstTextBaseline),
+             horizontalSpacing: Spacing.l, verticalSpacing: Spacing.s) {
+            ForEach(facts.indices, id: \.self) { i in
+                GridRow {
+                    Text(facts[i].label)
+                        .type(.subtitle)
+                        .foregroundStyle(settled ? Palette.textTertiary : Palette.textSecondary)
+                    Text(facts[i].value)
+                        .type(facts[i].mono ? .mono : .callout, weight: .regular)
+                        .foregroundStyle(settled ? Palette.textSecondary : Palette.textStrong)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
     }
 }
 
 extension View {
-    /// Presents a bottom sheet over this view, with the scrim behind it.
-    /// The caller animates `isPresented` (`Motion.arrive` in,
-    /// `Motion.dismiss` out), so the sheet and whatever else changes with
-    /// it move together.
+    /// Presents a bottom sheet over this view. `dismiss` runs when it is
+    /// dragged away, as well as when its own buttons close it.
     func bottomSheet<Content: View>(
         isPresented: Bool, dismiss: @escaping () -> Void, @ViewBuilder content: @escaping () -> Content
     ) -> some View {
-        overlay {
-            ZStack(alignment: .bottom) {
-                if isPresented {
-                    Palette.scrim
-                        .ignoresSafeArea()
-                        .onTapGesture(perform: dismiss)
-                        .transition(.opacity)
-                        .accessibilityLabel("Close")
-                        .accessibilityAddTraits(.isButton)
-                    BottomSheet(dismiss: dismiss, content: content)
-                        .padding(.horizontal, Layout.sheetInset)
-                        .padding(.bottom, Layout.sheetInset)
-                        .transition(.move(edge: .bottom).combined(with: .offset(y: 40)))
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-            .ignoresSafeArea(edges: .bottom)
+        sheet(isPresented: Binding(get: { isPresented }, set: { if !$0 { dismiss() } })) {
+            BottomSheet(content: content)
         }
     }
 
