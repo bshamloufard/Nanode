@@ -17,6 +17,7 @@ struct ThreadRowLabel: View {
         HStack(alignment: .top, spacing: Spacing.m) {
             StatusMark(state: row.mark, size: Self.markSize)
                 .frame(width: Self.markSize, height: Self.markSize)
+                .markOwner(row.id)
                 .padding(.top, showsOrigin && row.origin != nil ? 1 + Self.originHeight : 1)
             VStack(alignment: .leading, spacing: Spacing.xxs) {
                 if showsOrigin, let origin = row.origin {

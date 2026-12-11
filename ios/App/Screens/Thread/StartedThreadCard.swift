@@ -69,6 +69,7 @@ struct OriginChip: View {
                     .accessibilityHidden(true)
                 StatusMark(state: origin.mark, size: 12)
                     .frame(width: 12, height: 12)
+                    .markOwner(origin.threadID)
                 Text(origin.title)
                     .type(.caption, weight: .medium)
                     .foregroundStyle(Palette.textStrong)

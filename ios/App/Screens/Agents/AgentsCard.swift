@@ -46,6 +46,7 @@ private struct AgentRow: View {
             HStack(alignment: .top, spacing: Spacing.m) {
                 StepMark(status: agent.status)
                     .padding(.top, 1)
+                    .markOwner(agent.id)
                 VStack(alignment: .leading, spacing: Spacing.s - Spacing.xxs) {
                     HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
                         title
