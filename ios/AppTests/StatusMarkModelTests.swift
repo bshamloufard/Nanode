@@ -25,6 +25,27 @@ struct StatusMarkModelTests {
         }
     }
 
+    /// A Working loop at `t` with `helpers`.
+    struct LoopCase {
+        var loop: WorkLoop, t: Double, helpers: Int, sums: [Double]
+        init(_ loop: WorkLoop, _ t: Double, _ helpers: Int, _ sums: [Double]) {
+            self.loop = loop; self.t = t; self.helpers = helpers; self.sums = sums
+        }
+    }
+
+    /// A morph between states, either of which may be any Working loop.
+    struct LoopMorph {
+        var from: StatusMarkState, fromLoop: WorkLoop, at: Double, to: StatusMarkState, toLoop: WorkLoop, u: Double, sums: [Double]
+        init(_ from: StatusMarkState, _ fromLoop: WorkLoop, _ at: Double, _ to: StatusMarkState, _ toLoop: WorkLoop, _ u: Double, _ sums: [Double]) {
+            self.from = from; self.fromLoop = fromLoop; self.at = at; self.to = to; self.toLoop = toLoop; self.u = u; self.sums = sums
+        }
+    }
+
+    /// Every state, Working once for each of its loops.
+    static let everyLook: [(StatusMarkState, WorkLoop)] = StatusMarkState.allCases.flatMap { state in
+        state == .work ? WorkLoop.allCases.map { (state, $0) } : [(state, .round)]
+    }
+
     static func sums(_ p: MarkPose) -> [Double] {
         var c = 0.0, h = 0.0, r = 0.0, w = 0.0
         let axes = SIMD3<Double>(1, 2, 3)
@@ -134,6 +155,145 @@ struct StatusMarkModelTests {
         Morph(.write, 1, .stop, 0.9, [0.705885514577, 8.34005071375, 0.00000000000, 41.9160000000, 2.43344946607, 2.43344946607, 0.00000000000]),
     ]
 
+    /// The three Working loops added after the third pass (the prototype's
+    /// `towerAt`, `pressAt` and `sortAt`), at times across their periods,
+    /// at their still frames, and past one period.
+    static let loopCases: [LoopCase] = [
+        LoopCase(.tower, -0.004, 0, [5.40000000000, 6.48000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, -0.004, 1, [2.10000000000, 9.24000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, -0.004, 2, [-2.16000000000, 12.6900000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, -0.004, 3, [-4.68000000000, 16.8300000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 0, 0, [5.40000000000, 6.48000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 0, 1, [2.10000000000, 9.24000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 0, 2, [-2.16000000000, 12.6900000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 0, 3, [-4.68000000000, 16.8300000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 0.37, 0, [3.99259133171, 6.48000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 0.37, 1, [0.692591331705, 9.24000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 0.37, 2, [-3.56740866829, 12.6900000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 0.37, 3, [-6.08740866829, 16.8300000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 1.23, 0, [6.19437533270, 6.48000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 1.23, 1, [2.89437533270, 9.24000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 1.23, 2, [-1.36562466730, 12.6900000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 1.23, 3, [-2.83918534234, 16.8300000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 2.9, 0, [1.70155961820, 6.48000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 2.9, 1, [-1.59844038180, 9.24000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 2.9, 2, [-5.85844038180, 12.6900000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 2.9, 3, [-8.37844038180, 16.8300000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 7.77, 0, [8.00804470323, 6.48000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 7.77, 1, [4.70804470323, 9.24000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 7.77, 2, [2.17208415354, 12.6900000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 7.77, 3, [-0.347915846459, 16.8300000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 2.63, 0, [0.720704357626, 6.48000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 2.63, 1, [-2.57929564237, 9.24000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 2.63, 2, [-5.80393572349, 12.6900000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 2.63, 3, [-8.32393572349, 16.8300000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 6.6612, 0, [9.79159706236, 6.48000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 6.6612, 1, [6.49159706236, 9.24000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 6.6612, 2, [2.23159706236, 12.6900000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 6.6612, 3, [1.78482458144, 16.8300000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 11.42, 0, [3.75214124718, 6.48000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 11.42, 1, [0.452141247183, 9.24000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 11.42, 2, [-2.64538062765, 12.6900000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.tower, 11.42, 3, [-5.16538062765, 16.8300000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, -0.004, 0, [2.92200000000, 6.96000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, -0.004, 1, [17.4100000000, 9.72000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, -0.004, 2, [35.3850000000, 13.1700000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, -0.004, 3, [59.5470000000, 17.3100000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 0, 0, [2.92200000000, 6.96000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 0, 1, [17.4100000000, 9.72000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 0, 2, [35.3850000000, 13.1700000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 0, 3, [59.5470000000, 17.3100000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 0.37, 0, [4.66827551020, 8.76000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 0.37, 1, [18.9413775510, 11.5200000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 0.37, 2, [36.6477551020, 14.9700000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 0.37, 3, [60.4874081633, 19.1100000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 1.23, 0, [3.36282179300, 8.20630108292, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 1.23, 1, [16.9741089650, 10.9663010829, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 1.23, 2, [33.8532179300, 14.4163010829, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 1.23, 3, [56.9535725214, 18.5563010829, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 2.9, 0, [2.89370553936, 8.33090555239, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 2.9, 1, [13.7356687344, 11.0909055524, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 2.9, 2, [26.8237905858, 14.5409055524, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 2.9, 3, [44.4766313528, 18.6809055524, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 7.77, 0, [3.98887500000, 8.33090555239, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 7.77, 1, [18.1843750000, 11.0909055524, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 7.77, 2, [35.7937500000, 14.5409055524, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 7.77, 3, [59.5170000000, 18.6809055524, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 0.8, 0, [4.06029446064, 8.33090555239, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 0.8, 1, [18.5414723032, 11.0909055524, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 0.8, 2, [36.5079446064, 14.5409055524, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 0.8, 3, [60.6597113703, 18.6809055524, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 1.4274, 0, [2.81032934694, 8.20630108292, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 1.4274, 1, [14.2116467347, 10.9663010829, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 1.4274, 2, [28.3282934694, 14.4163010829, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 1.4274, 3, [47.8602695510, 18.5563010829, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 2.84, 0, [2.89200000000, 8.33090555239, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 2.84, 1, [13.0337383539, 11.0909055524, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 2.84, 2, [25.1587383539, 14.5409055524, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.press, 2.84, 3, [42.3007383539, 18.6809055524, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, -0.004, 0, [5.55338095117, 8.82000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, -0.004, 1, [7.78661904883, 11.5800000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, -0.004, 2, [16.5116190488, 15.0300000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, -0.004, 3, [34.1017619023, 19.1700000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 0, 0, [5.55338095117, 8.82000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 0, 1, [7.78661904883, 11.5800000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 0, 2, [16.5116190488, 15.0300000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 0, 3, [34.1017619023, 19.1700000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 0.37, 0, [4.75330780077, 8.82000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 0.37, 1, [6.98654589844, 11.5800000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 0.37, 2, [19.7119116504, 15.0300000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 0.37, 3, [32.5016156015, 19.1700000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 1.23, 0, [4.14539496749, 8.82000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 1.23, 1, [8.27705319519, 11.5800000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 1.23, 2, [19.2959327885, 15.0300000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 1.23, 3, [31.2857899350, 19.1700000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 2.9, 0, [4.12676284493, 8.82000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 2.9, 1, [10.1466181062, 11.5800000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 2.9, 2, [16.5381657283, 15.0300000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 2.9, 3, [31.2485256899, 19.1700000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 7.77, 0, [4.99965699107, 8.82000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 7.77, 1, [9.27372396009, 11.5800000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 7.77, 2, [15.6652715822, 15.0300000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 7.77, 3, [32.9943139821, 19.1700000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 1.94, 0, [3.68661904883, 8.82000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 1.94, 1, [9.65338095117, 11.5800000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 1.94, 2, [18.3783809512, 15.0300000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 1.94, 3, [30.3682380977, 19.1700000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 2.7328, 0, [4.13477066126, 8.82000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 2.7328, 1, [10.1015325636, 11.5800000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 2.7328, 2, [16.5857745015, 15.0300000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 2.7328, 3, [31.2645413225, 19.1700000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 4.98, 0, [5.07341713584, 8.82000000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 4.98, 1, [7.30665523351, 11.5800000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 4.98, 2, [18.4314743101, 15.0300000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopCase(.sort, 4.98, 3, [33.1418342717, 19.1700000000, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+    ]
+
+    static let loopMorphs: [LoopMorph] = [
+        LoopMorph(.think, .round, 1.5, .work, .tower, 0.45, [4.57871794420, 9.14415171863, -0.0000417077896682, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopMorph(.work, .tower, 2.63, .done, .round, 0.3, [-6.64153448947, 12.3337232344, 0.00000000000, 30.0720000000, 4.01726522486, 4.01726522486, 0.00000000000]),
+        LoopMorph(.think, .round, 1.5, .work, .press, 0.45, [4.42237054170, 9.98072572314, -0.0000417077896682, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopMorph(.work, .press, 0.8, .ask, .round, 0.55, [31.7769033579, 10.6135689967, 0.00000000000, 61.0365000000, 3.08299314221, 3.08299314221, 0.00000000000]),
+        LoopMorph(.think, .round, 1.5, .work, .sort, 0.45, [4.99411625585, 10.0551418107, -0.0000417077896682, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopMorph(.work, .sort, 1.94, .wait, .round, 0.7, [18.4901971451, 8.52922567618, 0.00000000000, 37.9480000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopMorph(.work, .round, 1.1, .work, .sort, 0.5, [22.9252956088, 10.7727195079, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+        LoopMorph(.work, .tower, 4, .work, .press, 0.6, [-4.76828018107, 8.63801933734, 0.00000000000, 21.0000000000, 4.00000000000, 4.00000000000, 0.00000000000]),
+    ]
+
+    @Test(arguments: loopCases)
+    func loopMatchesThePrototype(_ c: LoopCase) {
+        let got = Self.sums(StatusMarkState.work.pose(at: c.t, helpers: c.helpers, loop: c.loop))
+        #expect(Self.close(got, c.sums), "\(c.loop) at \(c.t) with \(c.helpers): \(got) vs \(c.sums)")
+    }
+
+    @Test(arguments: loopMorphs)
+    func loopMorphMatchesThePrototype(_ m: LoopMorph) {
+        let a = m.from.pose(at: m.at, helpers: 2, loop: m.fromLoop)
+        let b = m.to.pose(at: m.u * MarkPose.morphDuration, loop: m.toLoop)
+        let got = Self.sums(MarkPose.morph(from: a, to: b, progress: m.u))
+        #expect(Self.close(got, m.sums), "\(m.from) \(m.fromLoop) to \(m.to) \(m.toLoop) at \(m.u): \(got) vs \(m.sums)")
+    }
+
     @Test(arguments: cases)
     func poseMatchesThePrototype(_ c: Case) {
         let got = Self.sums(c.state.pose(at: c.t, helpers: c.helpers))
@@ -169,19 +329,33 @@ struct StatusMarkModelTests {
 
     // MARK: Blocks never cross
 
-    /// The prototype's check: in every frame of every loop (12 s at 60 fps,
-    /// working with 0 to 3 helpers), no two visible blocks overlap by more
-    /// than a hair, unless one is wholly inside the other (out of sight).
-    @Test(arguments: StatusMarkState.allCases)
+    /// The prototype's check: in every frame of every state (12 s at
+    /// 60 fps), no two visible blocks overlap by more than a hair, unless
+    /// one is wholly inside the other (out of sight).
+    @Test(arguments: StatusMarkState.allCases.filter { $0 != .work })
     func blocksNeverCross(_ state: StatusMarkState) {
-        for helpers in state == .work ? [0, 1, 2, 3] : [0] {
+        var worst = 0.0, at = 0.0
+        for f in 0..<720 {
+            let t = Double(f) / 60
+            let d = Self.worstCrossing(state.pose(at: t))
+            if d > worst { worst = d; at = t }
+        }
+        #expect(worst == 0, "\(state): blocks cross by \(worst) at \(at) s")
+    }
+
+    /// Every Working loop, with 0 to 3 helpers, over its whole period and a
+    /// little past it, at 120 frames a second: no blocks cross.
+    @Test(arguments: WorkLoop.allCases)
+    func workingBlocksNeverCross(_ loop: WorkLoop) {
+        let frames = Int((loop.period + 0.5) * 120)
+        for helpers in 0...3 {
             var worst = 0.0, at = 0.0
-            for f in 0..<720 {
-                let t = Double(f) / 60
-                let d = Self.worstCrossing(state.pose(at: t, helpers: helpers))
+            for f in 0...frames {
+                let t = Double(f) / 120
+                let d = Self.worstCrossing(StatusMarkState.work.pose(at: t, helpers: helpers, loop: loop))
                 if d > worst { worst = d; at = t }
             }
-            #expect(worst == 0, "\(state) +\(helpers): blocks cross by \(worst) at \(at) s")
+            #expect(worst == 0, "\(loop) +\(helpers): blocks cross by \(worst) at \(at) s")
         }
     }
 
@@ -214,24 +388,28 @@ struct StatusMarkModelTests {
     // MARK: Time
 
     /// A frame's timestamp can be a little earlier than the change of state
-    /// (the prototype once froze on that). Every state is defined there.
-    @Test(arguments: StatusMarkState.allCases)
-    func everyPoseIsDefinedForAnyTime(_ state: StatusMarkState) {
-        let times: [Double] = [-1, -1.0 / 60, -0.004, -1e-9, 0, 1e-9, 0.5, 3.7, 1234.5678]
+    /// (the prototype once froze on that). Every state is defined there,
+    /// and a Working loop on the shared clock (seconds since the device
+    /// started, perhaps weeks) too.
+    @Test(arguments: everyLook.indices)
+    func everyPoseIsDefinedForAnyTime(_ i: Int) {
+        let (state, loop) = Self.everyLook[i]
+        let times: [Double] = [-1, -1.0 / 60, -0.004, -1e-9, 0, 1e-9, 0.5, 3.7, 1234.5678, 3_000_000.017]
         for t in times {
             for helpers in 0...3 {
-                let p = state.pose(at: t, helpers: helpers)
+                let p = state.pose(at: t, helpers: helpers, loop: loop)
                 let finite = Self.sums(p).allSatisfy(\.isFinite)
                     && (0..<6).allSatisfy { p.blocks[$0].box.h.min() >= 0 }
-                #expect(finite, "\(state) at \(t)")
+                #expect(finite, "\(state) \(loop) at \(t)")
             }
         }
     }
 
     /// What holds still holds still; what loops moves; what settles stops.
-    @Test(arguments: StatusMarkState.allCases)
-    func motionMatchesThePoses(_ state: StatusMarkState) {
-        let frames = (0..<240).map { Self.sums(state.pose(at: Double($0) / 60, helpers: 2)) }
+    @Test(arguments: everyLook.indices)
+    func motionMatchesThePoses(_ i: Int) {
+        let (state, loop) = Self.everyLook[i]
+        let frames = (0..<240).map { Self.sums(state.pose(at: Double($0) / 60, helpers: 2, loop: loop)) }
         let changes = zip(frames, frames.dropFirst()).filter { !Self.close($0, $1) }.count
         switch state.motion {
         case .still: #expect(changes == 0)
@@ -254,12 +432,155 @@ struct StatusMarkModelTests {
                 return x.box.isGone && y.box.isGone || near
             } && abs(a.dx - b.dx) < 1e-12 && simd_distance(a.q.vector, b.q.vector) < 1e-9
         }
-        for a in StatusMarkState.allCases {
-            for b in StatusMarkState.allCases where a != b {
-                let pa = a.pose(at: 1.3, helpers: 1), pb = b.pose(at: 0.4, helpers: 2)
-                #expect(same(MarkPose.morph(from: pa, to: pb, progress: 0), pa), "\(a) to \(b) at 0")
-                #expect(same(MarkPose.morph(from: pa, to: pb, progress: 1), pb), "\(a) to \(b) at 1")
+        for (a, la) in Self.everyLook {
+            for (b, lb) in Self.everyLook where a != b || la != lb {
+                let pa = a.pose(at: 1.3, helpers: 1, loop: la), pb = b.pose(at: 0.4, helpers: 2, loop: lb)
+                #expect(same(MarkPose.morph(from: pa, to: pb, progress: 0), pa), "\(a) \(la) to \(b) \(lb) at 0")
+                #expect(same(MarkPose.morph(from: pa, to: pb, progress: 1), pb), "\(a) \(la) to \(b) \(lb) at 1")
             }
+        }
+    }
+
+    // MARK: Working loops
+
+    /// A loop is back where it began after its period, so it can run on
+    /// the shared clock from any moment. (The tower's helpers hop on a beat
+    /// of their own, 1.76 s, in the far place: its blocks repeat, its
+    /// helpers need not.)
+    @Test(arguments: WorkLoop.allCases)
+    func aLoopRepeatsAfterItsPeriod(_ loop: WorkLoop) {
+        for f in 0..<120 {
+            let t = 0.05 + Double(f) * loop.period / 120
+            for helpers in loop == .tower ? [0] : [0, 3] {
+                let a = StatusMarkState.work.pose(at: t, helpers: helpers, loop: loop)
+                let b = StatusMarkState.work.pose(at: t + loop.period, helpers: helpers, loop: loop)
+                #expect(Self.close(Self.sums(a), Self.sums(b)), "\(loop) at \(t)")
+            }
+        }
+    }
+
+    /// Periods and still frames are the prototype's.
+    @Test func loopTimesMatchThePrototype() {
+        let want: [WorkLoop: (period: Double, still: Double)] = [
+            .round: (5.04, 0.38), .tower: (10.92, 2.63), .press: (2.34, 0.8), .sort: (4.48, 1.94),
+        ]
+        for loop in WorkLoop.allCases {
+            let w = want[loop]!
+            #expect(abs(loop.period - w.period) < 1e-9, "\(loop) period")
+            #expect(abs(loop.stillTime - w.still) < 1e-9, "\(loop) still")
+            #expect(StatusMarkState.work.stillTime(loop: loop) == loop.stillTime)
+        }
+    }
+
+    /// Each loop's still frame shows what was designed to stand for it.
+    @Test func stillFramesAreAsDesigned() {
+        func page(_ b: MarkBox) -> Double { simd_dot(b.c, MarkCamera.right) }
+        // The tower: the pile part way to the next place, the small plate
+        // on the left, the middle one set down on the big one on the right.
+        let tower = StatusMarkState.work.still(helpers: 0, loop: .tower)
+        let shift = MarkShapes.yard.shift, plate = MarkShapes.plateHeight
+        func standsOn(_ b: MarkBox, _ place: Int, level: Int) -> Bool {
+            let at = MarkShapes.peg[place]
+            return abs(b.c.x - shift.x - at.x) < 1e-9 && abs(b.c.y - shift.y - at.y) < 1e-9
+                && abs(b.c.z - b.h.z - shift.z - Double(level) * plate) < 1e-3
+        }
+        #expect(standsOn(tower.blocks[0].box, 0, level: 0))
+        #expect(standsOn(tower.blocks[1].box, 2, level: 1))
+        #expect(standsOn(tower.blocks[2].box, 2, level: 0))
+        // The press: just after the first blow, the stock squashed to the
+        // second height and spread, the ram back up above it.
+        let press = StatusMarkState.work.still(helpers: 0, loop: .press)
+        let ramBottom = press.blocks[0].box.c.z - press.blocks[0].box.h.z
+        let stockTop = press.blocks[1].box.c.z + press.blocks[1].box.h.z
+        #expect(abs(2 * press.blocks[1].box.h.z - MarkShapes.blow[1]) < 1e-9)
+        #expect(press.blocks[1].box.h.x > MarkShapes.stock)
+        #expect(ramBottom > stockTop + 0.1)
+        // The sort: shortest, middle, tallest, left to right, standing apart.
+        let sort = StatusMarkState.work.still(helpers: 0, loop: .sort)
+        #expect(page(sort.blocks[0].box) < page(sort.blocks[1].box) - 0.4)
+        #expect(page(sort.blocks[1].box) < page(sort.blocks[2].box) - 0.4)
+        // Every loop is all blue, with only as many helpers as asked.
+        for loop in WorkLoop.allCases {
+            for helpers in 0...3 {
+                let p = StatusMarkState.work.still(helpers: helpers, loop: loop)
+                #expect((0..<6).filter { !p.blocks[$0].box.isGone }.count == 3 + helpers, "\(loop) +\(helpers)")
+                #expect((3..<3 + helpers).allSatisfy { p.blocks[$0].tone == .blue && !p.blocks[$0].box.isGone })
+                #expect((0..<6).allSatisfy { p.blocks[$0].tone == .blue })
+            }
+        }
+    }
+
+    // MARK: Whose loop
+
+    /// The rule's hash, pinned against an independent implementation
+    /// (Python, in decision 0030), so no change to it slips by: a change
+    /// would move every thread to another loop.
+    @Test func theHashIsPinned() {
+        #expect(MarkOwner.hash("") == 0xEFD0_1F60_BA99_2926)
+        #expect(MarkOwner.hash("3f1c9a52-7d4e-4b8a-9c11-5e2f0a6b7c3d") == 0xB303_8FF2_9FC4_B245)
+        #expect(MarkOwner.hash("call_8f2k") == 0x3E3E_1CB5_9DD1_9FD5)
+        let owner = MarkOwner(id: "3f1c9a52-7d4e-4b8a-9c11-5e2f0a6b7c3d")
+        #expect(owner.loop == .press)
+        #expect(abs(owner.phase - 0.6240950983483344) < 1e-12)
+        #expect(MarkOwner(id: "call_8f2k").loop == .tower)
+    }
+
+    /// One id, one owner, every time it is asked.
+    @Test func anOwnerIsStableForItsId() {
+        for i in 0..<200 {
+            let id = Self.uuid(i)
+            #expect(MarkOwner(id: id) == MarkOwner(id: id))
+            #expect(MarkOwner(id: id).phase >= 0 && MarkOwner(id: id).phase < 1)
+        }
+    }
+
+    /// Ids spread evenly over the four loops and over the phase.
+    @Test func ownersSpreadAcrossTheLoops() {
+        var count: [WorkLoop: Int] = [:], tenths = [Int](repeating: 0, count: 10)
+        let n = 20_000
+        for i in 0..<n {
+            let owner = MarkOwner(id: Self.uuid(i))
+            count[owner.loop, default: 0] += 1
+            tenths[Int(owner.phase * 10)] += 1
+        }
+        for loop in WorkLoop.allCases {
+            #expect(abs(Double(count[loop] ?? 0) / Double(n) - 0.25) < 0.015, "\(loop): \(count[loop] ?? 0)")
+        }
+        #expect(tenths.allSatisfy { abs(Double($0) / Double(n) - 0.1) < 0.012 }, "\(tenths)")
+    }
+
+    /// Only Working runs on the shared clock, ahead by its owner's phase;
+    /// two owners on one loop are out of step, and every other state tells
+    /// its story from when it began.
+    @Test func onlyWorkingRunsOnTheClock() {
+        let a = MarkOwner(loop: .press, phase: 0.1), b = MarkOwner(loop: .press, phase: 0.6)
+        let now = 1000.25, start = 998.0
+        #expect(StatusMarkState.work.time(at: now, since: start, owner: a) == now + 0.1 * WorkLoop.press.period)
+        for state in StatusMarkState.allCases where state != .work {
+            #expect(state.time(at: now, since: start, owner: a) == now - start)
+        }
+        let pa = StatusMarkState.work.pose(at: StatusMarkState.work.time(at: now, since: start, owner: a), loop: .press)
+        let pb = StatusMarkState.work.pose(at: StatusMarkState.work.time(at: now, since: start, owner: b), loop: .press)
+        #expect(!Self.close(Self.sums(pa), Self.sums(pb)))
+    }
+
+    /// A version-4 UUID string made from `i`, the shape thread ids have.
+    static func uuid(_ i: Int) -> String {
+        var g = SplitMix(seed: UInt64(i) &+ 0x5EED)
+        let a = g.next(), b = g.next()
+        let hex = String(format: "%016llx%016llx", a, b)
+        let c = Array(hex)
+        return "\(String(c[0..<8]))-\(String(c[8..<12]))-4\(String(c[13..<16]))-a\(String(c[17..<20]))-\(String(c[20..<32]))"
+    }
+
+    struct SplitMix {
+        var seed: UInt64
+        mutating func next() -> UInt64 {
+            seed &+= 0x9E37_79B9_7F4A_7C15
+            var z = seed
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return z ^ (z >> 31)
         }
     }
 
