@@ -51,7 +51,8 @@ struct ArtifactViewer: View {
             switch content {
             case .video(let file): ArtifactVideo(file: file)
             case .image(let file): ZoomableImage(file: file).ignoresSafeArea(edges: .bottom)
-            case .text(let text, let diff, let truncated): ArtifactText(text: text, diff: diff, truncated: truncated)
+            case .text(let text, let diff, let truncated):
+                ArtifactText(name: state.title, text: text, diff: diff, truncated: truncated)
             case .pdf(let file):
                 PDFKitView(file: file, link: { url in
                     // A link in the PDF shows its URL first; only http(s) is offered.
@@ -154,23 +155,39 @@ private struct ZoomableImage: UIViewRepresentable {
     }
 }
 
-/// Text, monospaced; a diff colours its added and removed lines.
+/// Text in the code reader: coloured as its name says it reads, or, for a
+/// diff, by what each line changed.
 private struct ArtifactText: View {
+    let name: String
     let text: String
     let diff: Bool
     let truncated: Bool
+    @AppStorage(CodeReader.wrapsKey) private var wraps = true
+    @State private var document: CodeDocument?
 
     var body: some View {
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
-        CodeScroll { width in
+        VStack(alignment: .leading, spacing: 0) {
             if truncated {
-                CodeNote("Only the first megabyte is shown.", flag: .user)
+                Text("Only the first megabyte is shown.")
+                    .cardCaption(flag: .user)
+                    .padding(.horizontal, Layout.pageMargin)
+                    .padding(.vertical, Spacing.s)
             }
-            ForEach(lines.indices, id: \.self) { i in
-                CodeLine(text: String(lines[i]), tone: diff ? CodeTone(diffLine: lines[i]) : .plain, minWidth: width)
+            if let document {
+                CodeReader(document: document, wraps: wraps)
+                    .ignoresSafeArea(edges: .bottom)
+            } else {
+                Spacer()
             }
         }
-        .scrollIndicators(.hidden)
+        .task(id: text) {
+            if diff {
+                let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+                document = await CodeDocument.lines(lines.map { (String($0), CodeTone(diffLine: $0)) })
+            } else {
+                document = await CodeDocument.file(text, language: CodeLanguage.of(fileName: name))
+            }
+        }
     }
 }
 

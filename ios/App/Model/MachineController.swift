@@ -56,7 +56,7 @@ final class MachineController {
     /// The thread whose hand-back is being retried.
     private var handingBack: UUIDString?
     /// The user tapped to start the machine and its `waking` has not come
-    /// yet: the screen says it is waking rather than asleep meanwhile.
+    /// yet: the screen says it is starting rather than asleep meanwhile.
     private var wakeAsked = false
 
     /// "This device took control of thread X": the thread id only, kept
@@ -177,7 +177,7 @@ final class MachineController {
     }
 
     /// The user's tap on the asleep screen (or the terminal's): the
-    /// screen says it is waking at once; the thread's states follow.
+    /// screen says it is starting at once; the thread's states follow.
     func setWakeAsked(_ value: Bool) {
         wakeAsked = value
         evaluate()
@@ -294,11 +294,11 @@ final class MachineController {
     /// opening until then.
     private var restingPhase: LiveViewPhase {
         guard threadID != nil else { return .idle }
-        guard let thread else { return .waking }
+        guard let thread else { return .starting }
         if thread.state == .failed { return .failed }
         if thread.waitingForSlot { return .waitingForMachine }
-        if thread.state == .waking || thread.state == .pendingCreate { return .waking }
-        if thread.state != .active { return wakeAsked ? .waking : .asleep }
+        if thread.state == .waking || thread.state == .pendingCreate { return .starting }
+        if thread.state != .active { return wakeAsked ? .starting : .asleep }
         return .loading
     }
 

@@ -177,7 +177,7 @@ struct TerminalPane: View {
     private var phaseOverlay: some View {
         switch state.phase {
         case .opening(let wakes):
-            message(wakes ? "Waking the machine…" : "Opening the terminal…", progress: true)
+            message(wakes ? "Starting the machine…" : "Opening the terminal…", progress: true)
         case .asleep:
             card {
                 VStack(spacing: Spacing.s) {

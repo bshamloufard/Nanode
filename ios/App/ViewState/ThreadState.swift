@@ -54,7 +54,7 @@ nonisolated struct MachineState: Sendable, Equatable {
     /// The header dot's colour.
     var tone: Tone {
         switch status {
-        case .agentDriving, .waking, .waitingForMachine: .agent
+        case .agentDriving, .starting, .waitingForMachine: .agent
         case .userInControl: .user
         case .paused, .shutDown: .idle
         case .failed: .failed
@@ -64,7 +64,7 @@ nonisolated struct MachineState: Sendable, Equatable {
     /// The header dot pulses while something is happening.
     var pulsing: Bool {
         switch status {
-        case .agentDriving, .waking, .waitingForMachine, .userInControl: true
+        case .agentDriving, .starting, .waitingForMachine, .userInControl: true
         case .paused, .shutDown, .failed: false
         }
     }
@@ -73,7 +73,7 @@ nonisolated struct MachineState: Sendable, Equatable {
         switch status {
         case .agentDriving: "Agent is driving"
         case .userInControl: "You're in control"
-        case .waking: "Waking…"
+        case .starting: "Starting…"
         case .waitingForMachine: "Waiting for a machine"
         case .paused: "Paused"
         case .shutDown: "Shut down"
@@ -85,7 +85,7 @@ nonisolated struct MachineState: Sendable, Equatable {
 nonisolated enum MachineStatus: Sendable, Hashable {
     case agentDriving
     case userInControl
-    case waking
+    case starting
     case waitingForMachine
     /// Stopped, its disk kept.
     case paused
@@ -107,7 +107,7 @@ nonisolated struct ThreadStatusState: Sendable, Equatable {
     var mark: StatusMarkState
     /// Helpers (subagents) running now, which ride on the working blocks.
     var helpers: Int = 0
-    /// "Thinking", "Running a command", "Needs your decision", "Waking…",
+    /// "Thinking", "Running a command", "Needs your decision", "Starting…",
     /// "Waiting for a machine", "Done", "Failed", "Paused", "Shut down".
     var text: String
     /// When set, the live row shows a running clock counted from this

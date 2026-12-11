@@ -1,4 +1,5 @@
 import Foundation
+import NanodeProto
 import Testing
 
 /// What the thread header and the machine sheet say about the machine.
@@ -64,5 +65,19 @@ struct MachinePowerStateTests {
         #expect(!paused.canPause)
 
         #expect(MachinePowerState(phase: .shutDown).shutsDownValue(now: now) == nil)
+    }
+
+    /// A machine coming up says "Starting…", first time or not, and the
+    /// header, the machine panel and the thread list read the same phase.
+    @Test func aMachineComingUpIsStartingEverywhere() {
+        for state in [ThreadState.pendingCreate, .waking] {
+            let thread = ThreadLogBuilder.thread(state: state)
+            #expect(ThreadMapper.phase(of: thread, working: false, needsDecision: false) == .starting)
+            let row = ThreadMapper.row(thread, needsDecision: false, now: now)
+            #expect(row?.subtitle == "Starting…")
+            #expect(row?.group == .running)
+        }
+        #expect(ThreadMapper.phase(of: nil, working: false, needsDecision: false) == .starting)
+        #expect(ThreadMapper.phase(of: ThreadLogBuilder.thread(state: .cold), working: false, needsDecision: false) == .shutDown)
     }
 }
