@@ -152,8 +152,29 @@ impl Core {
     /// gate (or queued), then create or resume its machine. Returns when
     /// the daemon has been started, or the attempt has ended.
     pub async fn wake(&self, thread_id: Uuid, reason: ThreadStateReason) -> StoreResult<()> {
+        match self.gate(thread_id, reason).await? {
+            Some(step) => self.drive(thread_id, step).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Wake a thread through the gate now, and make its machine in the
+    /// background. A caller that answers with the thread reads it after
+    /// this, so the answer says `waking` (or waiting for a slot) rather
+    /// than the state it is about to leave.
+    pub async fn start(&self, thread_id: Uuid, reason: ThreadStateReason) -> StoreResult<()> {
+        if let Some(step) = self.gate(thread_id, reason).await? {
+            self.drive_soon(thread_id, step);
+        }
+        Ok(())
+    }
+
+    /// The gate, and what follows a thread it did not wake: the step to
+    /// drive, or `None` when the thread is queued, already awake or not to
+    /// be woken now.
+    async fn gate(&self, thread_id: Uuid, reason: ThreadStateReason) -> StoreResult<Option<WakeStep>> {
         match self.begin(thread_id, reason).await? {
-            WakeBegin::Woken(step) => self.drive(thread_id, step).await,
+            WakeBegin::Woken(step) => Ok(Some(step)),
             WakeBegin::Waiting { why, user_id, .. } => {
                 tracing::info!(%thread_id, ?why, "thread waits for a slot");
                 // `Behind`: a slot is free and an older thread should have
@@ -164,9 +185,9 @@ impl Core {
                 if why != WaitWhy::Backoff {
                     self.slot_freed(user_id);
                 }
-                Ok(())
+                Ok(None)
             }
-            WakeBegin::Awake | WakeBegin::NotNow => Ok(()),
+            WakeBegin::Awake | WakeBegin::NotNow => Ok(None),
         }
     }
 

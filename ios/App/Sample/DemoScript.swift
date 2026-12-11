@@ -123,10 +123,10 @@ final class DemoScript {
             t.status = ThreadStatusState(tone: .agent, mark: .work, text: "Working", since: self.startedAt)
             t.turnOpen = true
             t.tone = .agent
-            t.machine.status = .waking
+            t.machine.status = .starting
             t.machine.detail = "Starting the machine"
         }
-        model?.updateRow(threadID) { $0.group = .running; $0.mark = .boot; $0.subtitle = "Starting · now" }
+        model?.updateRow(threadID) { $0.group = .running; $0.mark = .boot; $0.subtitle = "Starting…" }
 
         guard await pause(0.4, .sent) else { return }
         updateMessage("m1") { $0.fate = .taken }

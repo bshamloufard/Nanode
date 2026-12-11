@@ -288,8 +288,11 @@ nonisolated enum ThreadMapper {
 
         let pendingApproval = self.pendingApproval(input)
         let working = timeline.openTurn != nil || !timeline.openItems.isEmpty
+        let power = power(
+            thread: thread, repo: repo(thread: thread, header: timeline.header), working: working,
+            needsDecision: pendingApproval != nil, shutsDownAfterSecs: input.shutsDownAfterSecs)
         var status = self.status(
-            thread: thread, timeline: timeline, needsDecision: pendingApproval != nil,
+            power: power, timeline: timeline, needsDecision: pendingApproval != nil,
             working: working, hasQueued: !input.pending.isEmpty)
         if pendingApproval == nil, let wait = turnWait(input), now >= wait.from {
             status = waitingStatus(wait, input: input, since: timeline.openTurn?.startedAt.date, now: now)
@@ -302,10 +305,8 @@ nonisolated enum ThreadMapper {
             id: input.threadID,
             title: title(thread: thread, header: timeline.header),
             tone: tone,
-            machine: machine(thread: thread, desktop: desktop, detail: lastToolLine),
-            power: power(
-                thread: thread, repo: repo(thread: thread, header: timeline.header), working: working,
-                needsDecision: pendingApproval != nil, shutsDownAfterSecs: input.shutsDownAfterSecs),
+            machine: machine(thread: thread, phase: power.phase, desktop: desktop, detail: lastToolLine),
+            power: power,
             entries: entries,
             status: status,
             pendingApproval: pendingApproval,
@@ -561,28 +562,32 @@ nonisolated enum ThreadMapper {
     static func row(_ thread: NanodeThread, needsDecision: Bool, now: Date = Date()) -> ThreadRowState? {
         if thread.state == .deleting || thread.archived { return nil }
         let ago = relative(thread.lastActivityAt.date, now: now)
-        let running = isAwake(thread.state) || thread.waitingForSlot
+        let phase = phase(of: thread, working: false, needsDecision: needsDecision)
         let group: ThreadGroup
         let mark: StatusMarkState
         let subtitle: String
-        if thread.state == .pendingCreate {
-            return ThreadRowState(
-                id: thread.id.rawValue, title: thread.title.isEmpty ? "New thread" : thread.title,
-                subtitle: "Starting…", mark: .boot, unread: false, group: .running)
+        let running: Bool
+        switch phase {
+        case .starting, .waitingForMachine, .working, .running, .pausing: running = true
+        case .paused, .shuttingDown, .shutDown, .failed: running = false
         }
-        if thread.state == .failed {
+        if phase == .failed {
             group = .needsYou; mark = .fail
             subtitle = "Failed · send a message to retry"
         } else if needsDecision {
             group = .needsYou; mark = .ask
             subtitle = "Needs your decision · \(ago)"
+        } else if phase == .starting {
+            group = .running; mark = .boot
+            subtitle = "Starting…"
         } else if running {
             group = .running
             let what: String
-            if thread.waitingForSlot { what = "Waiting for a machine"; mark = .boot }
-            else if thread.state == .waking { what = "Waking"; mark = .boot }
-            else if thread.state == .pausing { what = "Pausing"; mark = .rest }
-            else { what = "Running"; mark = .work }
+            switch phase {
+            case .waitingForMachine: what = "Waiting for a machine"; mark = .boot
+            case .pausing: what = "Pausing"; mark = .rest
+            default: what = "Running"; mark = .work
+            }
             subtitle = "\(what) · \(ago)"
         } else {
             group = .earlier; mark = .rest
@@ -597,10 +602,6 @@ nonisolated enum ThreadMapper {
     }
 
     // MARK: Pieces
-
-    static func isAwake(_ state: ThreadState) -> Bool {
-        state == .waking || state == .active || state == .pausing
-    }
 
     static func isAsleep(_ state: ThreadState) -> Bool {
         state == .warm || state == .cold || state == .archiving
@@ -618,22 +619,29 @@ nonisolated enum ThreadMapper {
         return "\(repo.owner)/\(repo.name)\(base)"
     }
 
+    /// Where the thread's machine is in its life: the one reading of the
+    /// thread's state that the header, the status line, the machine panel and the
+    /// thread list all word. A thread not acknowledged yet, and one the
+    /// screen has no row for, is starting.
+    static func phase(of thread: NanodeThread?, working: Bool, needsDecision: Bool) -> MachinePhase {
+        guard let thread else { return .starting }
+        if thread.state == .failed { return .failed }
+        if thread.waitingForSlot { return .waitingForMachine }
+        if thread.state == .pendingCreate || thread.state == .waking { return .starting }
+        if thread.state == .active { return working && !needsDecision ? .working : .running }
+        if thread.state == .pausing { return .pausing }
+        if thread.state == .warm { return .paused }
+        if thread.state == .archiving { return .shuttingDown }
+        return .shutDown
+    }
+
     /// Whether the machine is on and what it has cost. Waiting on a
     /// decision is not work, but the open turn still keeps the machine on.
     private static func power(
         thread: NanodeThread?, repo: String?, working: Bool, needsDecision: Bool, shutsDownAfterSecs: Int64?
     ) -> MachinePowerState {
-        guard let thread else { return MachinePowerState(phase: .starting, turnOpen: working, repo: repo) }
-        let phase: MachinePhase
-        if thread.state == .failed { phase = .failed }
-        else if thread.waitingForSlot { phase = .waitingForMachine }
-        else if thread.state == .pendingCreate { phase = .starting }
-        else if thread.state == .waking { phase = .waking }
-        else if thread.state == .active { phase = working && !needsDecision ? .working : .running }
-        else if thread.state == .pausing { phase = .pausing }
-        else if thread.state == .warm { phase = .paused }
-        else if thread.state == .archiving { phase = .shuttingDown }
-        else { phase = .shutDown }
+        let phase = phase(of: thread, working: working, needsDecision: needsDecision)
+        guard let thread else { return MachinePowerState(phase: phase, turnOpen: working, repo: repo) }
         return MachinePowerState(
             phase: phase, turnOpen: working,
             pausesAt: thread.state == .active && !working ? thread.pausesAt?.date : nil,
@@ -643,17 +651,18 @@ nonisolated enum ThreadMapper {
             repo: repo)
     }
 
-    private static func machine(thread: NanodeThread?, desktop: DesktopState?, detail: String?) -> MachineState {
+    private static func machine(
+        thread: NanodeThread?, phase: MachinePhase, desktop: DesktopState?, detail: String?
+    ) -> MachineState {
         let status: MachineStatus
-        if let thread {
-            if thread.state == .failed { status = .failed }
-            else if thread.waitingForSlot { status = .waitingForMachine }
-            else if thread.state == .waking { status = .waking }
-            else if thread.state == .active || thread.state == .pausing {
-                status = (desktop?.running == true && desktop?.control == .user) ? .userInControl : .agentDriving
-            } else { status = thread.state == .warm ? .paused : .shutDown }
-        } else {
-            status = .waking
+        switch phase {
+        case .failed: status = .failed
+        case .waitingForMachine: status = .waitingForMachine
+        case .starting: status = .starting
+        case .working, .running, .pausing:
+            status = (desktop?.running == true && desktop?.control == .user) ? .userInControl : .agentDriving
+        case .paused: status = .paused
+        case .shuttingDown, .shutDown: status = .shutDown
         }
         let name = thread?.repo.map { $0.name } ?? "Machine"
         return MachineState(
@@ -662,7 +671,7 @@ nonisolated enum ThreadMapper {
     }
 
     private static func status(
-        thread: NanodeThread?, timeline: ThreadTimeline, needsDecision: Bool, working: Bool, hasQueued: Bool
+        power: MachinePowerState, timeline: ThreadTimeline, needsDecision: Bool, working: Bool, hasQueued: Bool
     ) -> ThreadStatusState? {
         if needsDecision {
             return ThreadStatusState(tone: .user, mark: .ask, text: "Needs your decision", since: nil)
@@ -673,27 +682,21 @@ nonisolated enum ThreadMapper {
                 tone: .agent, mark: doing.mark, helpers: doing.helpers, text: doing.text,
                 since: timeline.openTurn?.startedAt.date)
         }
-        guard let thread else {
-            return ThreadStatusState(tone: .agent, mark: .boot, text: "Starting…", since: nil)
-        }
-        if thread.state == .pendingCreate {
-            return ThreadStatusState(tone: .agent, mark: .boot, text: "Starting…", since: nil)
-        }
-        if thread.state == .failed {
+        switch power.phase {
+        case .failed:
             return ThreadStatusState(tone: .failed, mark: .fail, text: "Failed · send a message to retry", since: nil)
-        }
-        if thread.waitingForSlot {
-            return ThreadStatusState(tone: .agent, mark: .boot, text: "Waiting for a machine", since: nil)
-        }
-        if thread.state == .waking {
-            return ThreadStatusState(tone: .agent, mark: .boot, text: "Waking…", since: nil)
+        case .starting, .waitingForMachine:
+            return ThreadStatusState(tone: .agent, mark: .boot, text: power.word, since: nil)
+        case .paused, .shuttingDown, .shutDown:
+            // A message sent to a sleeping thread is on its way: say that,
+            // until the thread starts for it.
+            if hasQueued { break }
+            return ThreadStatusState(tone: .idle, mark: .rest, text: power.word, since: nil)
+        case .working, .running, .pausing:
+            break
         }
         if hasQueued {
             return ThreadStatusState(tone: .agent, mark: .boot, text: "Sending…", since: nil)
-        }
-        if isAsleep(thread.state) {
-            let text = thread.state == .warm ? "Paused" : (thread.state == .archiving ? "Shutting down…" : "Shut down")
-            return ThreadStatusState(tone: .idle, mark: .rest, text: text, since: nil)
         }
         guard let end = timeline.lastTurnEnd else { return nil }
         switch end.outcome {

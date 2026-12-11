@@ -21,6 +21,26 @@ async fn states(app: &TestApp, thread: Uuid) -> Vec<String> {
     .unwrap()
 }
 
+/// A thread created with a message is answered as starting, not as the
+/// `cold` it leaves at once: a client would say "shut down" in between.
+#[tokio::test]
+async fn a_thread_created_with_a_message_is_answered_waking() {
+    let db = need_db!();
+    let app = TestApp::start(db).await;
+    let (_, token) = app.user();
+    let id = Uuid::new_v4();
+    let (code, body) = app
+        .post(
+            &token,
+            "/v1/threads",
+            json!({ "id": id, "message": { "client_msg_id": "c1", "text": "hello" } }),
+        )
+        .await;
+    assert_eq!(code, 201, "{body}");
+    assert_eq!(body["state"], "waking", "{body}");
+    assert_eq!(states(&app, id).await[0], "waking");
+}
+
 #[tokio::test]
 async fn a_message_wakes_a_cold_thread_and_the_daemon_makes_it_active() {
     let db = need_db!();
