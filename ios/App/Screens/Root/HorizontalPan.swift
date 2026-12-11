@@ -5,7 +5,6 @@ import UIKit
 /// scrolling underneath keeps working. Touches that start in a text field
 /// never start it. The navigator decides per drag whether it applies.
 struct HorizontalPan: UIGestureRecognizerRepresentable {
-    var isEnabled: Bool
     /// Asked when a sideways drag starts, with the sign of its direction
     /// (+1 right, -1 left). Return false to let the touch go elsewhere.
     var shouldBegin: (_ direction: CGFloat) -> Bool
@@ -26,7 +25,6 @@ struct HorizontalPan: UIGestureRecognizerRepresentable {
     }
 
     func updateUIGestureRecognizer(_ recognizer: UIPanGestureRecognizer, context: Context) {
-        recognizer.isEnabled = isEnabled
         context.coordinator.shouldBegin = shouldBegin
     }
 

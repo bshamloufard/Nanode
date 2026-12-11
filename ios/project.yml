@@ -68,6 +68,10 @@ targets:
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UIUserInterfaceStyle: Dark
         UIStatusBarStyle: UIStatusBarStyleLightContent
+        # ProMotion: without this an iPhone app's own animations (every
+        # SwiftUI animation, the panels' settle) are held to 60 Hz while
+        # the system's scrolling runs at 120. See docs/ios-motion.md.
+        CADisableMinimumFrameDurationOnPhone: true
         # GitHub linking's callback, `nanode://github-link` (handoff section 6).
         # The control plane's NANODE_APP_LINK_URL is set to that address.
         CFBundleURLTypes:
@@ -155,6 +159,25 @@ targets:
         SWIFT_STRICT_CONCURRENCY: complete
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: "-"
+  # Performance on a phone: the panels' swipes, measured for hitches
+  # (UITests/SidebarSwipePerfTests.swift says how to run it).
+  NanodeUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    configFiles:
+      Debug: Config/Base.xcconfig
+      Release: Config/Base.xcconfig
+    sources:
+      - path: UITests
+    dependencies:
+      - target: Nanode
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.nanode.app.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: Nanode
+        CODE_SIGN_STYLE: Automatic
+        SWIFT_STRICT_CONCURRENCY: complete
 schemes:
   NanodeAppTests:
     build:
@@ -172,3 +195,12 @@ schemes:
       config: Debug
     archive:
       config: Release
+  NanodeUITests:
+    build:
+      targets:
+        Nanode: all
+        NanodeUITests: [test]
+    test:
+      config: Debug
+      targets:
+        - NanodeUITests
