@@ -31,6 +31,10 @@ private struct FollowsEnd<Shown: Equatable>: ViewModifier {
     @State private var end: CGFloat?
     /// The lower edge of what shows, between the bars over the scroll view.
     @State private var floor: CGFloat = 0
+    /// The page is as far back as it goes: its first row is at the top.
+    /// Content that does not fill the page rests there, its end above the
+    /// floor, and no scroll brings the end any lower.
+    @State private var atStart = true
     @State private var phase: ScrollPhase = .idle
     /// An animated scroll to the end, made here, is under way.
     @State private var gliding = false
@@ -78,6 +82,12 @@ private struct FollowsEnd<Shown: Equatable>: ViewModifier {
                 scrolledForReader = false
                 settle(barsMoved: true)
             }
+            .onScrollGeometryChange(for: Bool.self) { geo in
+                geo.contentOffset.y <= 1 - geo.contentInsets.top
+            } action: { _, new in
+                atStart = new
+                settle(barsMoved: false)
+            }
             .onScrollPhaseChange { old, new in
                 let leftByReader = Self.byFinger(old) || scrolledForReader
                 phase = new
@@ -117,8 +127,11 @@ private struct FollowsEnd<Shown: Equatable>: ViewModifier {
             return
         }
         // Below the floor there is more to show; above it a bar shrank or
-        // rows turned out shorter than guessed. Glide only to new content.
-        if abs(end - floor) > 1 {
+        // rows turned out shorter than guessed, unless the page is at its
+        // start: then the content is short and already rests where it
+        // can. Glide only to new content.
+        let short = end < floor && atStart
+        if abs(end - floor) > 1, !short {
             goToEnd(animated: end > floor && !barsMoved)
         } else if phase == .idle {
             unsettled = false
