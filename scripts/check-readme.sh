@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Runs the commands of README.md's "Try it" section, as written, and checks
-# what each block prints. The commands and the expected results come from
-# the README itself: every ```sh block in that section must follow an HTML
+# Runs the commands of the "Try it" section of docs/getting-started.md (or
+# the Markdown file given as the argument), as written, and checks what each
+# block prints. The commands and the expected results come from the guide
+# itself: every ```sh block in that section must follow an HTML
 # comment (invisible when the Markdown is rendered) of this form:
 #
 #   <!-- check-readme
@@ -19,16 +20,18 @@
 # with no comment.
 #
 # At the end it stops the stack with SIGINT, as Ctrl-C would, and checks it
-# went. It removes the files the README's commands left in the repository:
+# went. It removes the files the guide's commands left in the repository:
 # a new untracked file is removed only when a block names it (as
 # `-o change.mp4` does); anything else made meanwhile is kept.
 #
-# Usage: scripts/check-readme.sh
+# Usage: scripts/check-readme.sh [file.md]
 # Environment: NANODE_DEV_PORT (default: the first free port from 8150),
 #   CHECK_README_KEEP=1 keeps its work directory.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
+DOC="${1:-docs/getting-started.md}"
+[ -f "$DOC" ] || { echo "check-readme: no $DOC" >&2; exit 1; }
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/check-readme.XXXXXX")"
 # The stack's own run directory and database, apart from any other stack on
@@ -68,10 +71,10 @@ awk -v dir="$WORK" '
   }
   /^```/ { other = !other; next }
   END { if (bad) exit 1; print n + 0 }
-' README.md >"$WORK/count" || { echo "check-readme: README.md has a shell block without a check comment" >&2; exit 1; }
+' "$DOC" >"$WORK/count" || { echo "check-readme: $DOC has a shell block without a check comment" >&2; exit 1; }
 N="$(cat "$WORK/count")"
 if [ "$N" = 0 ]; then
-  echo "check-readme: README.md has no checked blocks in a \"## Try it\" section" >&2
+  echo "check-readme: $DOC has no checked blocks in a \"## Try it\" section" >&2
   exit 1
 fi
 
@@ -126,7 +129,7 @@ R="$WORK/runner.sh"
 # ---- Run ----------------------------------------------------------------
 
 # The untracked files in the repository before the run, and every word the
-# README's blocks hold: at the end, only a new file that a block names (as
+# guide's blocks hold: at the end, only a new file that a block names (as
 # `-o change.mp4` does) is removed. A file someone else makes meanwhile is
 # kept. Names are read NUL-separated, never split or globbed.
 declare -A before=() named=()
@@ -154,12 +157,12 @@ stop_all() {
 }
 cleanup() {
   stop_all
-  # Files the README's commands left in the repository: new, and named by
+  # Files the guide's commands left in the repository: new, and named by
   # a block.
   local f
   while IFS= read -r -d '' f; do
     [ -z "${before[$f]+x}" ] && [ -n "${named[$f]+x}" ] || continue
-    echo "check-readme: removing $f, left by the README's commands"
+    echo "check-readme: removing $f, left by the guide's commands"
     rm -f -- "$ROOT/$f"
   done < <(cd "$ROOT" && git ls-files -z --others --exclude-standard)
   rm -rf "$NANODE_DEV_RUN"
@@ -168,7 +171,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-echo "check-readme: $N blocks from README.md; the stack on port $NANODE_DEV_PORT, run directory $NANODE_DEV_RUN"
+echo "check-readme: $N blocks from $DOC; the stack on port $NANODE_DEV_PORT, run directory $NANODE_DEV_RUN"
 stopped_cleanly=1
 status=0
 setsid bash "$R" &

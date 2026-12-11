@@ -565,7 +565,7 @@ pub fn daytona_config(
     if get("DAYTONA_SNAPSHOTS").is_none_or(|v| v.trim().is_empty()) {
         return Err(nanode_sandbox::ProviderError::fatal(
             "DAYTONA_SNAPSHOTS is not set: it names the snapshot of Nanode's sandbox image \
-             (README.md, \"The sandbox image\"); Daytona's own snapshots have no Nanode daemon",
+             (docs/deploy.md, \"The sandbox image\"); Daytona's own snapshots have no Nanode daemon",
         ));
     }
     Ok(config)

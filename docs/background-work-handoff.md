@@ -84,7 +84,7 @@ A client that does not know `agent_id` shows a subagent's calls as the main agen
 
 ## 3. How to run it
 
-Everything runs on one computer with every vendor faked; the model is a fake that follows a script written in the prompt. `README.md` has the full instructions.
+Everything runs on one computer with every vendor faked; the model is a fake that follows a script written in the prompt. `docs/getting-started.md` has the full instructions.
 
 ```sh
 scripts/setup.sh                 # checks prerequisites, builds, starts the whole stack; leave it running
