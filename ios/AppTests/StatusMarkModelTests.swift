@@ -549,18 +549,17 @@ struct StatusMarkModelTests {
         #expect(tenths.allSatisfy { abs(Double($0) / Double(n) - 0.1) < 0.012 }, "\(tenths)")
     }
 
-    /// Only Working runs on the shared clock, ahead by its owner's phase;
-    /// two owners on one loop are out of step, and every other state tells
-    /// its story from when it began.
-    @Test func onlyWorkingRunsOnTheClock() {
+    /// A mark that appears already working starts at its owner's phase,
+    /// so two owners on one loop that appear together are out of step; a
+    /// change into Working, and every other state, starts at its start.
+    @Test func onlyAWorkingMarkAppearsPartWay() {
         let a = MarkOwner(loop: .press, phase: 0.1), b = MarkOwner(loop: .press, phase: 0.6)
-        let now = 1000.25, start = 998.0
-        #expect(StatusMarkState.work.time(at: now, since: start, owner: a) == now + 0.1 * WorkLoop.press.period)
+        #expect(a.lead(in: .work) == 0.1 * WorkLoop.press.period)
         for state in StatusMarkState.allCases where state != .work {
-            #expect(state.time(at: now, since: start, owner: a) == now - start)
+            #expect(a.lead(in: state) == 0)
         }
-        let pa = StatusMarkState.work.pose(at: StatusMarkState.work.time(at: now, since: start, owner: a), loop: .press)
-        let pb = StatusMarkState.work.pose(at: StatusMarkState.work.time(at: now, since: start, owner: b), loop: .press)
+        let pa = StatusMarkState.work.pose(at: a.lead(in: .work), loop: .press)
+        let pb = StatusMarkState.work.pose(at: b.lead(in: .work), loop: .press)
         #expect(!Self.close(Self.sums(pa), Self.sums(pb)))
     }
 

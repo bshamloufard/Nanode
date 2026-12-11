@@ -96,17 +96,6 @@ nonisolated enum StatusMarkState: String, CaseIterable, Sendable, Hashable {
     func still(helpers: Int = 0, loop: WorkLoop = .round) -> MarkPose {
         pose(at: stillTime(loop: loop), helpers: helpers, loop: loop)
     }
-
-    /// How far into its story a mark that has shown the state since
-    /// `start` is at `now` (both on the shared clock, in seconds).
-    ///
-    /// A Working loop runs on the clock itself, ahead by its owner's phase:
-    /// one thread's mark is the same frame wherever it is drawn (its row and
-    /// its header agree), and two owners on the same loop are out of step.
-    /// Every other state tells its story from when it began.
-    func time(at now: Double, since start: Double, owner: MarkOwner) -> Double {
-        self == .work ? now + owner.phase * owner.loop.period : now - start
-    }
 }
 
 // MARK: - Working
@@ -169,7 +158,7 @@ nonisolated enum WorkLoop: String, CaseIterable, Sendable, Hashable {
 }
 
 /// Whose work a mark shows, as far as its drawing cares: the Working loop
-/// it plays, and how far ahead of the shared clock it plays it.
+/// it plays, and where in it a mark that appears already working begins.
 ///
 /// Both come from a stable id: a thread's id for the thread's own marks
 /// (its row, its header, its timeline), a helper's id for the helper's. So
@@ -177,7 +166,8 @@ nonisolated enum WorkLoop: String, CaseIterable, Sendable, Hashable {
 /// it returns to Working.
 nonisolated struct MarkOwner: Sendable, Hashable {
     var loop: WorkLoop
-    /// 0..<1: the part of the loop's period it runs ahead of the clock.
+    /// 0..<1: the part of the loop's period a mark that appears already
+    /// working has played (`lead(in:)`).
     var phase: Double
 
     init(loop: WorkLoop, phase: Double = 0) {
@@ -194,6 +184,16 @@ nonisolated struct MarkOwner: Sendable, Hashable {
 
     /// A mark nobody owns (a gallery's) plays the round, from its start.
     static let nobody = MarkOwner(loop: .round)
+
+    /// Seconds into `state` at which a mark that appears already showing
+    /// it begins. A thread that changes into Working starts its loop at the
+    /// first frame (the change lands on a clean shape); one that is working
+    /// when its mark appears (a list that opens on eight working threads, a
+    /// row scrolled in) starts at its phase, so marks that appear together
+    /// on one loop are out of step. Every other state starts at its start.
+    func lead(in state: StatusMarkState) -> Double {
+        state == .work ? phase * loop.period : 0
+    }
 
     /// The same number for the same id on every launch and every device
     /// (Swift's own `Hasher` is seeded per process): FNV-1a over the id's

@@ -117,12 +117,15 @@ final class StatusMarkView: UIView {
         let newLoop = nextOwner != owner && (next == .work || state == .work)
         if !shown {
             shown = true
-            state = next; self.helpers = helpers; owner = nextOwner; start = now
+            state = next; self.helpers = helpers; owner = nextOwner
+            // Appearing part way through (only Working does).
+            start = now - nextOwner.lead(in: next)
         } else if next != state || helpers != self.helpers || newLoop {
             // Morph out of what is on screen now. Under Reduce Motion the
             // new state's still frame simply replaces the old one.
             if !Self.reduceMotion { morph = (pose(at: now), now) }
-            if next != state { state = next; start = now }
+            // A new state, or a new loop, starts at its first frame.
+            if next != state || newLoop { state = next; start = now }
             self.helpers = helpers
         }
         owner = nextOwner
@@ -138,7 +141,7 @@ final class StatusMarkView: UIView {
         case .live: break
         }
         if Self.reduceMotion { return state.still(helpers: helpers, loop: owner.loop) }
-        var p = state.pose(at: state.time(at: now, since: start, owner: owner), helpers: helpers, loop: owner.loop)
+        var p = state.pose(at: now - start, helpers: helpers, loop: owner.loop)
         if let morph {
             let u = (now - morph.start) / MarkPose.morphDuration
             if u < 1 { p = MarkPose.morph(from: morph.from, to: p, progress: max(0, u)) }
