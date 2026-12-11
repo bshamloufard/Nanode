@@ -550,12 +550,15 @@ struct StatusMarkModelTests {
     }
 
     /// A mark that appears already working starts at its owner's phase,
-    /// so two owners on one loop that appear together are out of step; a
-    /// change into Working, and every other state, starts at its start.
-    @Test func onlyAWorkingMarkAppearsPartWay() {
+    /// so two owners on one loop that appear together are out of step, and
+    /// one that appears failed has already landed: a row scrolled into view
+    /// does not shake again. Every other state starts at its start.
+    @Test func aMarkAppearsAsThingsAre() {
         let a = MarkOwner(loop: .press, phase: 0.1), b = MarkOwner(loop: .press, phase: 0.6)
         #expect(a.lead(in: .work) == 0.1 * WorkLoop.press.period)
-        for state in StatusMarkState.allCases where state != .work {
+        #expect(a.lead(in: .fail) == MarkStates.shakeEnd)
+        #expect(Self.close(Self.sums(StatusMarkState.fail.pose(at: a.lead(in: .fail))), Self.sums(StatusMarkState.fail.still())))
+        for state in StatusMarkState.allCases where state != .work && state != .fail {
             #expect(a.lead(in: state) == 0)
         }
         let pa = StatusMarkState.work.pose(at: a.lead(in: .work), loop: .press)

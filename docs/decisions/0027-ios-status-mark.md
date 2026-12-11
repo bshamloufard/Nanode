@@ -45,6 +45,23 @@ machine panel keep their dots for now.
   are drawn once into an image that is set as the layer's contents and
   shared by every mark with the same state, helpers and size (and, for
   Working, loop).
+- **One picture at a time.** A mark has two layers, the still image and
+  the live one, and shows one. When a mark that held still starts to
+  move, the still image stays under the first live frame (which draws
+  the same pose, so the change leaves no gap) and is taken down with the
+  second; a mark that appears already moving never puts one up. The
+  first build left it up: every moving mark had its loop's still frame
+  behind it. `StatusMarkViewTests` holds this.
+- **Appearing is not the event.** Only a change plays from its start. A
+  mark that appears already failed (a row scrolled into view) has
+  landed and does not shake again; one that appears working starts at
+  its phase (decision 0030).
+- **A mark morphs; two marks swap.** Where one place shows a status mark
+  in every state (a header, a sheet's status line), it is one view, so
+  the blocks turn into the next shape. Where a status mark gives way to
+  a different kind of mark (a step's working blocks to its check disc),
+  the old one leaves before the new one lands (`AnyTransition.swap`). A
+  crossfade drew the two over each other for 0.6 s.
 - **Crisp at 16–22 pt.** The drawing's side in pixels has the slot's
   parity, so the mark sits on whole pixels.
 - **The shader is compiled from source at launch, off the main thread**

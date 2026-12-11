@@ -17,20 +17,28 @@ struct TaskMark: View {
                     Image(systemName: "pause.fill")
                         .icon(.micro)
                         .foregroundStyle(Palette.textTertiary)
+                        .transition(.swap)
                 } else {
                     ActivityTrace(samples: activity)
+                        .transition(.swap)
                 }
             case .finished:
                 StepMark(status: .ok)
+                    .transition(.swap)
             case .failed, .timedOut:
                 StepMark(status: .error)
+                    .transition(.swap)
             case .stopped:
-                Circle().fill(Palette.fill)
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(Palette.textStrong)
-                    .frame(width: 6, height: 6)
+                ZStack {
+                    Circle().fill(Palette.fill)
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                        .fill(Palette.textStrong)
+                        .frame(width: 6, height: 6)
+                }
+                .transition(.swap)
             case .lost:
                 StepMark(status: .interrupted)
+                    .transition(.swap)
             }
         }
         .frame(width: StepMark.size, height: StepMark.size)
