@@ -203,7 +203,9 @@ judgement made on one screen.
    shadow, deep, bright, pale (`StatusMarkPalette.swift`, OKLab). The
    palettes are the four signals and two greys, so the hue still has its
    reason: blue the agent working, amber the user's turn, green done,
-   red failed, grey resting, stopped, offline or waiting. The shading is
+   red failed, grey resting, stopped, offline or waiting. Working plays
+   one of four loops (decision 0030), all in the same blue: the loop
+   is variety, never a sign of what the work is. The shading is
    the form, not a sheen: without it the blocks read as a flat blot at
    16 pt. It is the only shaded thing in the app. No glow, no outline,
    nothing behind it, and it is drawn on nothing but its own clear

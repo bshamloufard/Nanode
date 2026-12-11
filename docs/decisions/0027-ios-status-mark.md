@@ -16,7 +16,8 @@ machine panel keep their dots for now.
 - **Ported, not redrawn.** The model (`StatusMarkModel.swift`) is the
   prototype's `knot2.js` line for line: the same shapes, timings, easing,
   camera and palettes. Golden values from the prototype check it to
-  1e-9 (78 poses, 7 morphs, the bounds, a mixed ramp). The one change
+  1e-9 (78 poses, 7 morphs, the bounds, a mixed ramp; decision 0030
+  adds Working's three other loops, checked the same way). The one change
   is a fix: the prototype set the vertical centre with the wrong sign,
   so every mark sat about 0.054 × its size too high (1.2 pt at 22 pt).
   It is centred now.
@@ -42,7 +43,8 @@ machine panel keep their dots for now.
 - **A still mark costs nothing per frame.** Rest, done, stop and offline,
   a failed mark once it has shaken, and every mark under Reduce Motion
   are drawn once into an image that is set as the layer's contents and
-  shared by every mark with the same state, helpers and size.
+  shared by every mark with the same state, helpers and size (and, for
+  Working, loop).
 - **Crisp at 16–22 pt.** The drawing's side in pixels has the slot's
   parity, so the mark sits on whole pixels.
 - **The shader is compiled from source at launch, off the main thread**
@@ -59,7 +61,8 @@ machine panel keep their dots for now.
 
 `ThreadMapper.activity` reads the open items of the turn: open reasoning
 is **think**, an open call on the files channel is **write**, any other
-open call or a message is **work**, and the latest open item wins. Each
+open call or a message is **work** (played as one of four loops, chosen
+by whose work it is: decision 0030), and the latest open item wins. Each
 running subagent call is a **helper** (at most three); a subagent's own
 calls are not the thread's. Starting, waking, sending and waiting for a
 machine are **boot**; a pending decision is **ask**; waiting on a task is
@@ -85,6 +88,8 @@ In the iOS simulator on a Mac (iPhone 17 Pro, debug build), over 10 s:
 
 Most of the busy time is in the simulator's Metal layer, so these
 figures are an upper bound; on a phone it has not been measured.
+Decision 0030 measures the list again with Working's four loops mixed,
+beside this build on the same day.
 
 ## Left open
 
