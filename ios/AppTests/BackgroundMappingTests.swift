@@ -183,9 +183,8 @@ struct WaitingPillTests {
         let screen = ThreadMapper.screen(log.inputs(tasks: [testSuite]), now: log.now.addingTimeInterval(2))
         let pill = try #require(screen.status)
         #expect(pill.text == "Waiting for Test suite")
-        #expect(pill.mark == .orbit)
+        #expect(pill.mark == .wait)
         #expect(pill.tone == .agent)
-        #expect(!pill.pulsing)
         #expect(pill.since == log.turnStartedAt.map { Timestamp($0).date })
         #expect(pill.action == .stopWaiting)
         #expect(pill.taskID == "task_1")
@@ -199,7 +198,7 @@ struct WaitingPillTests {
         let inputs = log.inputs(tasks: [testSuite])
         let screen = ThreadMapper.screen(inputs, now: log.now.addingTimeInterval(0.5))
         #expect(screen.status?.text == "Working")
-        #expect(screen.status?.mark == .dot)
+        #expect(screen.status?.mark == .work)
         #expect(screen.status?.action == .stop)
         // The model redraws when the second has passed.
         #expect(ThreadMapper.nextChange(inputs, now: log.now.addingTimeInterval(0.5)) == log.now.addingTimeInterval(1))
@@ -251,6 +250,29 @@ struct WaitingPillTests {
         try log.add(.itemStarted(Item(id: "m2", title: "Message", detail: .agentMessage(text: ""))))
         let screen = ThreadMapper.screen(log.inputs(tasks: [testSuite]), now: log.now.addingTimeInterval(5))
         #expect(screen.status?.text == "Working")
+    }
+
+    @Test func theMarkSaysWhatTheOpenItemIsAndCountsRunningSubagents() throws {
+        func pill(_ log: ThreadLogBuilder) -> StatusPillState? {
+            ThreadMapper.screen(log.inputs(tasks: [testSuite]), now: log.now.addingTimeInterval(5)).status
+        }
+        var log = try waitingLog()
+        try log.add(.itemStarted(Item(id: "r1", title: "Thinking", detail: .reasoning(text: ""))))
+        #expect(pill(log)?.mark == .think)
+
+        var edit = ThreadLogBuilder.Call.shell("e1", "edit")
+        edit.channel = .files
+        try log.begin(edit)
+        #expect(pill(log)?.mark == .write)
+
+        for i in 1...4 { try log.begin(.subagent("a\(i)", title: "Helper \(i)", prompt: "p")) }
+        // A subagent's own call is its helper's work, not the thread's.
+        try log.begin(.shell("s1", "ls", agent: "a1"))
+        #expect(pill(log)?.mark == .write)
+        #expect(pill(log)?.helpers == 3)
+
+        try log.begin(.shell("c1", "ls"))
+        #expect(pill(log)?.mark == .work)
     }
 
     @Test func aPendingApprovalComesFirst() throws {
@@ -618,7 +640,7 @@ struct NoBackgroundWorkTests {
         ]
         #expect(open.entries == expected)
         #expect(open.status == StatusPillState(
-            tone: .agent, pulsing: true, text: "Working", since: log.turnStartedAt.map { Timestamp($0).date },
+            tone: .agent, mark: .work, text: "Working", since: log.turnStartedAt.map { Timestamp($0).date },
             action: .stop))
         #expect(open.tasks == .none)
         #expect(open.origin == nil)
@@ -631,7 +653,7 @@ struct NoBackgroundWorkTests {
             .agentText(AgentTextState(id: "m2", text: "Fixed.", streaming: false)),
             .turnEnd(TurnEndState(id: "13", outcome: .completed, detail: "1s")),
         ])
-        #expect(done.status == StatusPillState(tone: .done, pulsing: false, text: "Done", since: nil, action: nil))
+        #expect(done.status == StatusPillState(tone: .done, mark: .done, text: "Done", since: nil, action: nil))
         #expect(done.tasks == .none)
     }
 }

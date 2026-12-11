@@ -133,9 +133,10 @@ targets:
       - path: App/ViewState/ThreadState.swift
       - path: App/ViewState/TimelineState.swift
       - path: App/ViewState/WorkspaceState.swift
-      # The status mark's model: shapes, states and morphs (no drawing).
+      # The status mark's model (shapes, states and morphs) and its shader source.
       - path: App/DesignSystem/StatusMark/StatusMarkModel.swift
       - path: App/DesignSystem/StatusMark/StatusMarkPalette.swift
+      - path: App/DesignSystem/StatusMark/StatusMarkShader.swift
     dependencies:
       - package: NanodeKit
         product: NanodeProto

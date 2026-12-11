@@ -405,7 +405,7 @@ nonisolated enum ThreadMapper {
             text = first.info.title.isEmpty ? "Waiting for a task" : "Waiting for \(first.info.title.cut(28))"
         }
         return StatusPillState(
-            tone: .agent, pulsing: false, text: text, since: since, action: .stopWaiting, mark: .orbit,
+            tone: .agent, mark: .wait, text: text, since: since, action: .stopWaiting,
             line: waitingLine(first, sample: input.taskSamples[first.id], now: now), taskID: first.id)
     }
 
@@ -665,47 +665,68 @@ nonisolated enum ThreadMapper {
         thread: NanodeThread?, timeline: ThreadTimeline, needsDecision: Bool, working: Bool, hasQueued: Bool
     ) -> StatusPillState? {
         if needsDecision {
-            return StatusPillState(tone: .user, pulsing: true, text: "Needs your decision", since: nil, action: .review)
+            return StatusPillState(tone: .user, mark: .ask, text: "Needs your decision", since: nil, action: .review)
         }
         if working {
+            let doing = activity(timeline)
             return StatusPillState(
-                tone: .agent, pulsing: true, text: "Working",
+                tone: .agent, mark: doing.mark, helpers: doing.helpers, text: "Working",
                 since: timeline.openTurn?.startedAt.date, action: .stop)
         }
         guard let thread else {
-            return StatusPillState(tone: .agent, pulsing: true, text: "Starting…", since: nil, action: nil)
+            return StatusPillState(tone: .agent, mark: .boot, text: "Starting…", since: nil, action: nil)
         }
         if thread.state == .pendingCreate {
-            return StatusPillState(tone: .agent, pulsing: true, text: "Starting…", since: nil, action: nil)
+            return StatusPillState(tone: .agent, mark: .boot, text: "Starting…", since: nil, action: nil)
         }
         if thread.state == .failed {
-            return StatusPillState(tone: .failed, pulsing: false, text: "Failed · send a message to retry", since: nil, action: nil)
+            return StatusPillState(tone: .failed, mark: .fail, text: "Failed · send a message to retry", since: nil, action: nil)
         }
         if thread.waitingForSlot {
-            return StatusPillState(tone: .agent, pulsing: true, text: "Waiting for a machine", since: nil, action: nil)
+            return StatusPillState(tone: .agent, mark: .boot, text: "Waiting for a machine", since: nil, action: nil)
         }
         if thread.state == .waking {
-            return StatusPillState(tone: .agent, pulsing: true, text: "Waking…", since: nil, action: nil)
+            return StatusPillState(tone: .agent, mark: .boot, text: "Waking…", since: nil, action: nil)
         }
         if hasQueued {
-            return StatusPillState(tone: .agent, pulsing: true, text: "Sending…", since: nil, action: nil)
+            return StatusPillState(tone: .agent, mark: .boot, text: "Sending…", since: nil, action: nil)
         }
         if isAsleep(thread.state) {
             let text = thread.state == .warm ? "Paused" : (thread.state == .archiving ? "Shutting down…" : "Shut down")
-            return StatusPillState(tone: .idle, pulsing: false, text: text, since: nil, action: nil)
+            return StatusPillState(tone: .idle, mark: .rest, text: text, since: nil, action: nil)
         }
         guard let end = timeline.lastTurnEnd else { return nil }
         switch end.outcome {
         case .done:
             let cost = end.completed.usage.map { " · " + money($0.modelCostUSDMicros) } ?? ""
-            return StatusPillState(tone: .done, pulsing: false, text: "Done\(cost)", since: nil, action: nil)
+            return StatusPillState(tone: .done, mark: .done, text: "Done\(cost)", since: nil, action: nil)
         case .stopped:
-            return StatusPillState(tone: .idle, pulsing: false, text: "Stopped", since: nil, action: nil)
+            return StatusPillState(tone: .idle, mark: .stop, text: "Stopped", since: nil, action: nil)
         case .failed:
-            return StatusPillState(tone: .failed, pulsing: false, text: "Failed", since: nil, action: nil)
+            return StatusPillState(tone: .failed, mark: .fail, text: "Failed", since: nil, action: nil)
         case .other:
             return nil
         }
+    }
+
+    /// What an open turn is doing, as its open items say. The main agent's
+    /// latest open item decides: reasoning is thinking, a call on the files
+    /// channel is writing (reading or editing a file), anything else is
+    /// working. Subagents still running are its helpers, at most three of
+    /// them drawn.
+    static func activity(_ timeline: ThreadTimeline) -> (mark: StatusMarkState, helpers: Int) {
+        var mark = StatusMarkState.work, helpers = 0
+        for open in timeline.openItems {
+            guard case .item(let item)? = timeline.itemEntry(id: open.itemID)?.kind else { continue }
+            switch item.item.detail {
+            case .toolCall(let call) where call.channel == .agent: helpers += 1
+            case .toolCall(let call) where call.agentID != nil: continue
+            case .toolCall(let call): mark = call.channel == .files ? .write : .work
+            case .reasoning: mark = .think
+            case .agentMessage, .unknown: mark = .work
+            }
+        }
+        return (mark, min(3, helpers))
     }
 
     private static func step(_ item: TimelineItem, call: ToolCall, held: String?, taskID: String?) -> StepState {

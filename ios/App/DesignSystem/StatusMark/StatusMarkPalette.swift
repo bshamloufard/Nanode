@@ -3,8 +3,7 @@ import simd
 /// The status mark's shading palettes, in OKLab.
 ///
 /// A face is shaded along a ramp of four stops (in shadow, deep, bright,
-/// pale), the way the app icon's mark is: the listed exception in
-/// `docs/ios-colour.md`. Each palette is one of the signals (blue working,
+/// pale): exception 6 in `docs/ios-colour.md`. Each palette is one of the signals (blue working,
 /// amber your turn, green done, red failed) or a grey, so a mark's colour
 /// always has a reason. These are the only colours the mark uses.
 nonisolated enum MarkPalette {

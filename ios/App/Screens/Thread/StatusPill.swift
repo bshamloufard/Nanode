@@ -5,11 +5,12 @@ import SwiftUI
 ///
 /// The mark carries the turn's colour and nothing else does: the bar stays
 /// clear glass, the words stay grey, and the action is a secondary button,
-/// so the pill never competes with the decision it points at.
+/// so the pill never competes with the decision it points at. Each change
+/// of state morphs the mark out of the one before.
 ///
-/// A turn that waits for a background task says so: the mark circles
-/// instead of pulsing, the words name the task, and a second line shows
-/// the last thing the task printed, so waiting never looks like stuck.
+/// A turn that waits for a background task says so: the mark is a sand
+/// timer, the words name the task, and a second line shows the last thing
+/// the task printed, so waiting never looks like stuck.
 struct StatusPill: View {
     let status: StatusPillState
     let action: (StatusAction) -> Void
@@ -34,24 +35,17 @@ struct StatusPill: View {
         .padding(.trailing, status.action == nil ? Spacing.xl : Spacing.s)
         .floatingBar()
         .animation(Motion.tone, value: status.tone)
-        .animation(Motion.tone, value: status.mark)
         .accessibilityElement(children: .contain)
     }
 
-    @ViewBuilder
+    /// The mark's size, and the slot it sits in: its drawing reaches past
+    /// its size (the timer and the signs are taller than the cube).
+    static let markSize: CGFloat = 22
+    static let markSlot: CGFloat = 28
+
     private var mark: some View {
-        ZStack {
-            if status.tone == .user && status.action == .review {
-                RingingDot()
-            } else if status.mark == .orbit {
-                OrbitMark(tone: status.tone).transition(.opacity)
-            } else {
-                StatusDot(color: status.tone.color, pulsing: status.pulsing).transition(.opacity)
-            }
-        }
-        // One width for every mark, so the words do not shift when the
-        // pulse gives way to the orbit.
-        .frame(width: OrbitMark.size)
+        StatusMark(state: status.mark, size: Self.markSize, helpers: status.helpers)
+            .frame(width: Self.markSlot)
     }
 
     private var words: some View {

@@ -1,9 +1,9 @@
 import SwiftUI
 
-// The marks of work in progress: a step's state, a turn that waits, a
-// process that writes, the calls a helper has made. Each is small, each
-// moves only when a fact arrives, and each stands still under Reduce
-// Motion, where the words beside it carry the meaning.
+// The marks of work in progress: a step's state, a process that writes,
+// the calls a helper has made. Each is small, each moves only when a fact
+// arrives, and each stands still under Reduce Motion, where the words
+// beside it carry the meaning. (What a thread is doing is `StatusMark`.)
 
 // MARK: - A step
 
@@ -39,45 +39,6 @@ struct StepMark: View {
         .frame(width: Self.size, height: Self.size)
         .transition(.opacity)
         .accessibilityHidden(true)
-    }
-}
-
-// MARK: - Waiting
-
-/// A dot going round a ring: the agent is waiting for something it
-/// started and is not itself working. The pulse says "working"; this says
-/// "the work is elsewhere". The ring is grey; the dot is the tone's.
-struct OrbitMark: View {
-    static let size: CGFloat = 14
-    var tone: Tone = .agent
-    /// One turn, in seconds: slow enough to read as waiting.
-    var period: Double = 2.4
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        ZStack {
-            Circle().strokeBorder(Palette.fillStrong, lineWidth: 1.5)
-            if reduceMotion {
-                dot
-            } else {
-                TimelineView(.animation) { context in
-                    let turn = context.date.timeIntervalSinceReferenceDate
-                        .truncatingRemainder(dividingBy: period) / period
-                    dot.rotationEffect(.degrees(turn * 360))
-                }
-            }
-        }
-        .frame(width: Self.size, height: Self.size)
-        .accessibilityHidden(true)
-    }
-
-    /// The dot, on the ring at twelve o'clock.
-    private var dot: some View {
-        Circle()
-            .fill(tone.color)
-            .frame(width: 5, height: 5)
-            .frame(maxHeight: .infinity, alignment: .top)
-            .offset(y: -1.75)
     }
 }
 

@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import simd
 import Testing
 
@@ -260,5 +261,15 @@ struct StatusMarkModelTests {
                 #expect(same(MarkPose.morph(from: pa, to: pb, progress: 1), pb), "\(a) to \(b) at 1")
             }
         }
+    }
+
+    // MARK: The shader
+
+    /// The shader is compiled by the device at run time: it must compile,
+    /// with both functions.
+    @Test func theShaderCompiles() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let library = try device.makeLibrary(source: StatusMarkShader.source, options: nil)
+        #expect(Set(library.functionNames) == ["markVertex", "markFragment"])
     }
 }

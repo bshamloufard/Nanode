@@ -87,7 +87,7 @@ final class DemoScript {
         stopStreaming()
         entries.append(.turnEnd(TurnEndState(id: "end", outcome: .stopped(reason: "Stopped by you"), detail: elapsedText)))
         push { t in
-            t.status = StatusPillState(tone: .idle, pulsing: false, text: "Stopped", since: nil, action: nil)
+            t.status = StatusPillState(tone: .idle, mark: .stop, text: "Stopped", since: nil, action: nil)
             t.pendingApproval = nil
             t.turnOpen = false
             t.tone = .idle
@@ -120,7 +120,7 @@ final class DemoScript {
     private func firstHalf() async {
         entries = [.userMessage(UserMessageState(id: "m1", text: userText, isSteer: false, fate: .waiting))]
         push { t in
-            t.status = StatusPillState(tone: .agent, pulsing: true, text: "Working", since: self.startedAt, action: .stop)
+            t.status = StatusPillState(tone: .agent, mark: .work, text: "Working", since: self.startedAt, action: .stop)
             t.turnOpen = true
             t.tone = .agent
             t.machine.status = .waking
@@ -178,7 +178,7 @@ final class DemoScript {
         entries.append(.approval(approval))
         push { t in
             t.pendingApproval = approval
-            t.status = StatusPillState(tone: .user, pulsing: false, text: "Needs your decision", since: nil, action: .review)
+            t.status = StatusPillState(tone: .user, mark: .ask, text: "Needs your decision", since: nil, action: .review)
             t.tone = .user
             t.machine.detail = "Waiting for you"
         }
@@ -188,7 +188,7 @@ final class DemoScript {
     private func secondHalf() async {
         push { t in
             t.pendingApproval = nil
-            t.status = StatusPillState(tone: .agent, pulsing: true, text: "Working", since: self.startedAt, action: .stop)
+            t.status = StatusPillState(tone: .agent, mark: .work, text: "Working", since: self.startedAt, action: .stop)
             t.tone = .agent
             t.machine.detail = "Pushing to main"
         }
@@ -221,7 +221,7 @@ final class DemoScript {
     private func denied() async {
         push { t in
             t.pendingApproval = nil
-            t.status = StatusPillState(tone: .agent, pulsing: true, text: "Working", since: self.startedAt, action: .stop)
+            t.status = StatusPillState(tone: .agent, mark: .work, text: "Working", since: self.startedAt, action: .stop)
             t.tone = .agent
         }
         guard await pause(0.6, .summary) else { return }
@@ -237,7 +237,7 @@ final class DemoScript {
         entries.append(.turnEnd(TurnEndState(id: "end", outcome: .completed, detail: "\(elapsedText) · $0.34")))
         entries.append(.changes(ChangesState(id: "end", files: nil)))
         push { t in
-            t.status = StatusPillState(tone: .done, pulsing: false, text: "Done in \(StatusPill.clock(Date.now.timeIntervalSince(self.startedAt)))", since: nil, action: nil)
+            t.status = StatusPillState(tone: .done, mark: .done, text: "Done in \(StatusPill.clock(Date.now.timeIntervalSince(self.startedAt)))", since: nil, action: nil)
             t.turnOpen = false
             t.tone = .done
             // Still on: it pauses after the idle time, as a real one does.

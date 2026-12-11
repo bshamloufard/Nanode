@@ -158,6 +158,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         PushCoordinator.shared.configure()
         // Rule lists from earlier builds named the live view's host.
         LiveViewScreen.removeRetiredRuleLists()
+        // The status mark's shader, compiled off the main thread.
+        StatusMarkRenderer.prepare()
         #if DEBUG
         PushCoordinator.shared.simulateTapFromLaunchArguments()
         #endif

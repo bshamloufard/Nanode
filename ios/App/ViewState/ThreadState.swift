@@ -98,8 +98,12 @@ nonisolated enum MachineStatus: Sendable, Hashable {
 
 /// The pill above the composer.
 nonisolated struct StatusPillState: Sendable, Equatable {
+    /// Whose turn it is, for the words: nothing happening is said more quietly.
     var tone: Tone
-    var pulsing: Bool
+    /// What the thread is doing, drawn as a `StatusMark`.
+    var mark: StatusMarkState
+    /// Helpers (subagents) running now, which ride on the working blocks.
+    var helpers: Int = 0
     /// "Working", "Needs your decision", "Waking…", "Waiting for a machine",
     /// "Done", "Failed", "Paused", "Shut down".
     var text: String
@@ -107,21 +111,10 @@ nonisolated struct StatusPillState: Sendable, Equatable {
     /// this moment, so the model does not have to tick every second.
     var since: Date?
     var action: StatusAction?
-    var mark: StatusMark = .dot
     /// A second, quieter line: what the thing waited for last said.
     var line: StatusLine? = nil
     /// The task the words name; a tap on them opens its output.
     var taskID: String? = nil
-}
-
-/// The pill's mark. The tone gives its colour; the mark says how the
-/// thread is busy.
-nonisolated enum StatusMark: Sendable, Hashable {
-    /// A dot, pulsing while something is happening.
-    case dot
-    /// A dot going round a ring: the agent is waiting for something it
-    /// started, and is not itself working.
-    case orbit
 }
 
 nonisolated enum StatusLine: Sendable, Hashable {
