@@ -10,8 +10,7 @@ import SwiftUI
 ///   helpers.
 /// - `threads`: eight working threads in the thread list.
 /// - `bench`: forty moving marks in a scrolling list, with the clock's
-///   figures; the working ones each have their own owner, so their loops
-///   are mixed. `bench-still` is forty marks that do not move, and
+///   figures; the working ones take the four loops in turn. `bench-still` is forty marks that do not move, and
 ///   `bench-dots` the same list with the pulsing dots it replaces.
 /// - `one`: a single header, working (`-statusMarksLoop <loop>` picks the
 ///   loop; the round by default).
@@ -246,6 +245,13 @@ struct StatusMarkGallery: View {
     /// Still marks, and fail, which shakes once and then holds.
     private static let stillStates: [StatusMarkState] = [.rest, .done, .stop, .offline, .fail]
 
+    /// The bench's rows take the loops in turn (its working rows are every
+    /// sixth), so every loop is on screen whatever ids would hash to.
+    private static func benchOwner(_ i: Int) -> MarkOwner {
+        MarkOwner(loop: WorkLoop.allCases[(i / benchStates.count) % WorkLoop.allCases.count],
+                  phase: Double(i) / 40)
+    }
+
     private func bench(dots: Bool, still: Bool = false) -> some View {
         VStack(spacing: 0) {
             BenchFigures(dots: dots)
@@ -253,15 +259,16 @@ struct StatusMarkGallery: View {
                 HStack(spacing: Spacing.m) {
                     let states = still ? Self.stillStates : Self.benchStates
                     let state = states[i % states.count]
+                    let owner = Self.benchOwner(i)
                     if dots {
                         StatusDot(color: Tone.agent.color, pulsing: true)
                             .frame(width: 22)
                     } else {
                         StatusMark(state: state, size: 16, helpers: i % 4)
                             .frame(width: 22)
-                            .markOwner("bench-thread-\(i)")
+                            .environment(\.markOwner, owner)
                     }
-                    Text("Thread \(i + 1) · \(state == .work ? MarkOwner(id: "bench-thread-\(i)").loop.rawValue : state.rawValue)")
+                    Text("Thread \(i + 1) · \(state == .work ? owner.loop.rawValue : state.rawValue)")
                         .type(.body)
                         .foregroundStyle(Palette.textStrong)
                 }
