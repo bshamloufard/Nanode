@@ -57,7 +57,9 @@ struct ShimmerText: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let label = Text(text).type(.rowTitle)
+        // The words change at once. Faded, the new word would show where
+        // the row is going while the old one is still on its way there.
+        let label = Text(text).type(.rowTitle).contentTransition(.identity)
         if reduceMotion {
             label.foregroundStyle(Palette.textSecondary)
         } else {
@@ -169,12 +171,15 @@ struct StatusLabel: View {
     var mark: Mark = .dot
     /// A quieter second half ("1m 58s · $0.34").
     var detail: String?
+    /// The second half counts up from here instead ("0:42").
+    var since: Date?
 
-    init(_ text: String, tone: Tone, mark: Mark = .dot, detail: String? = nil) {
+    init(_ text: String, tone: Tone, mark: Mark = .dot, detail: String? = nil, since: Date? = nil) {
         self.text = text
         self.tone = tone
         self.mark = mark
         self.detail = detail
+        self.since = since
     }
 
     var body: some View {
@@ -190,13 +195,22 @@ struct StatusLabel: View {
                 .type(.label, weight: .semibold)
                 // Nothing happening is said more quietly.
                 .foregroundStyle(tone == .idle ? Palette.textSecondary : Palette.text)
-            if let detail {
-                Text(detail)
-                    .type(.label, weight: .regular)
-                    .foregroundStyle(Palette.textTertiary)
+            if let since {
+                TimelineView(.periodic(from: since, by: 1)) { context in
+                    second(Formats.clock(context.date.timeIntervalSince(since)))
+                        .monospacedDigit()
+                }
+            } else if let detail {
+                second(detail)
             }
         }
         .accessibilityElement(children: .combine)
+    }
+
+    private func second(_ text: String) -> some View {
+        Text(text)
+            .type(.label, weight: .regular)
+            .foregroundStyle(Palette.textTertiary)
     }
 }
 

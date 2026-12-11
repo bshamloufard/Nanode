@@ -60,17 +60,36 @@ enum Motion {
     /// resolves.
     static let tone: Animation = .easeInOut(duration: 0.6)
 
+    /// One mark giving way to another in its slot: the old one leaves,
+    /// then the new one lands (`AnyTransition.swap`).
+    static let swapOut: Animation = .easeIn(duration: 0.12)
+    static let swapIn: Animation = .easeOut(duration: 0.24).delay(0.12)
+
+    /// How a landing row fades in (`AnyTransition.rise`).
+    static let riseFade: Animation = .easeIn(duration: 0.25)
+
     /// The distance a landing row rises.
     static let riseDistance: CGFloat = 14
 }
 
 extension AnyTransition {
-    /// A row that rises 14 pt as it fades in.
+    /// A row that rises 14 pt as it fades in. The fade starts slowly: the
+    /// rows below are still moving out of its place, and it would show
+    /// through them (a new message over the thread's status row).
     static var rise: AnyTransition {
         .asymmetric(
-            insertion: .opacity.combined(with: .offset(y: Motion.riseDistance)),
+            insertion: .opacity.animation(Motion.riseFade).combined(with: .offset(y: Motion.riseDistance)),
             removal: .opacity
         )
+    }
+
+    /// One mark giving way to another in the same slot (a step's working
+    /// blocks to its check): the old one is gone before the new one shows.
+    /// A crossfade would draw the two over each other, and they are
+    /// different shapes.
+    static var swap: AnyTransition {
+        let small = AnyTransition.opacity.combined(with: .scale(scale: 0.7))
+        return .asymmetric(insertion: small.animation(Motion.swapIn), removal: small.animation(Motion.swapOut))
     }
 
     /// A pop for cards that arrive (the prototype's tern-pop).

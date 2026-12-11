@@ -143,6 +143,9 @@ targets:
       - path: App/DesignSystem/StatusMark/StatusMarkModel.swift
       - path: App/DesignSystem/StatusMark/StatusMarkPalette.swift
       - path: App/DesignSystem/StatusMark/StatusMarkShader.swift
+      # Its view and renderer: which of a mark's layers is up.
+      - path: App/DesignSystem/StatusMark/StatusMark.swift
+      - path: App/DesignSystem/StatusMark/StatusMarkRenderer.swift
     dependencies:
       - package: NanodeKit
         product: NanodeProto

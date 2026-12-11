@@ -56,26 +56,19 @@ struct AgentSheet: View {
         .animation(Motion.tone, value: agent.status)
     }
 
-    @ViewBuilder
+    /// One label for every state, so its mark is one mark: when the helper
+    /// ends, the working blocks turn into the end's sign.
     private var status: some View {
-        switch agent.status {
-        case .running:
-            if let start = agent.startedAt {
-                TimelineView(.periodic(from: start, by: 1)) { context in
-                    StatusLabel("Working", tone: .agent, mark: .status(.work),
-                                detail: Formats.clock(context.date.timeIntervalSince(start)))
-                        .monospacedDigit()
-                }
-            } else {
-                StatusLabel("Working", tone: .agent, mark: .status(.work))
-            }
-        case .ok:
-            StatusLabel("Done", tone: .done, mark: .status(.done), detail: agent.durationText)
-        case .error:
-            StatusLabel("Failed", tone: .failed, mark: .status(.fail), detail: agent.durationText)
-        case .interrupted:
-            StatusLabel("Interrupted", tone: .idle, mark: .status(.stop), detail: agent.durationText)
+        let (words, tone, mark): (String, Tone, StatusMarkState) = switch agent.status {
+        case .running: ("Working", .agent, .work)
+        case .ok: ("Done", .done, .done)
+        case .error: ("Failed", .failed, .fail)
+        case .interrupted: ("Interrupted", .idle, .stop)
         }
+        let running = agent.status == .running
+        return StatusLabel(words, tone: tone, mark: .status(mark),
+                           detail: running ? nil : agent.durationText,
+                           since: running ? agent.startedAt : nil)
     }
 
     /// What it knew when it started, which is the difference between a

@@ -186,13 +186,20 @@ nonisolated struct MarkOwner: Sendable, Hashable {
     static let nobody = MarkOwner(loop: .round)
 
     /// Seconds into `state` at which a mark that appears already showing
-    /// it begins. A thread that changes into Working starts its loop at the
-    /// first frame (the change lands on a clean shape); one that is working
-    /// when its mark appears (a list that opens on eight working threads, a
-    /// row scrolled in) starts at its phase, so marks that appear together
-    /// on one loop are out of step. Every other state starts at its start.
+    /// it begins. Appearing is not the event: a row scrolled in, or a list
+    /// that opens, shows what is so, and only a change plays from its start.
+    ///
+    /// So a mark that appears working starts at its phase (marks that
+    /// appear together on one loop are out of step, while a thread that
+    /// changes into Working starts on a clean shape), and one that appears
+    /// in a state that lands and holds (the cross and its shake) appears
+    /// landed. Every other state starts at its start.
     func lead(in state: StatusMarkState) -> Double {
-        state == .work ? phase * loop.period : 0
+        switch state.motion {
+        case .settles(let after): after
+        case .loops: state == .work ? phase * loop.period : 0
+        case .still: 0
+        }
     }
 
     /// The same number for the same id on every launch and every device

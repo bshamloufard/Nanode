@@ -82,6 +82,15 @@ final class StatusMarkView: UIView {
     private let still = CALayer()
     /// The moving frames, only while something moves.
     private var live: CAMetalLayer?
+    /// Frames handed to the live layer since it went up. The still frame
+    /// stays behind the first, so the change leaves no gap, and goes with
+    /// the second: left up, it would show through every frame after.
+    private var liveFrames = 0
+
+    /// Which of the two is up. Only ever one, but for the frame in which a
+    /// mark that held still starts to move.
+    var showsStill: Bool { !still.isHidden && still.contents != nil }
+    var isLive: Bool { live != nil }
 
     init() {
         super.init(frame: .zero)
@@ -174,17 +183,24 @@ final class StatusMarkView: UIView {
     }
     private var scale: CGFloat { traitCollection.displayScale > 0 ? traitCollection.displayScale : 3 }
 
-    /// Puts up the right kind of frame: the shared still image, a frozen
-    /// frame, or the live layer driven by the clock.
+    /// Puts up the right kind of frame, and only one: the shared still
+    /// image or a frozen frame when nothing moves, the live layer driven by
+    /// the clock when something does, and nothing while a moving mark is in
+    /// no window (its still frame is not what it will show when it is).
     func refresh() {
         guard shown else { return }
         let now = CACurrentMediaTime()
-        if window != nil, moves(after: now) {
+        guard moves(after: now) else {
+            StatusMarkClock.shared.remove(self)
+            showStill(now: now)
+            return
+        }
+        if window != nil {
             startLive()
             StatusMarkClock.shared.add(self)
         } else {
             StatusMarkClock.shared.remove(self)
-            showStill(now: now)
+            showNothing()
         }
     }
 
@@ -210,6 +226,27 @@ final class StatusMarkView: UIView {
         CATransaction.commit()
     }
 
+    private func showNothing() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        still.contents = nil
+        still.isHidden = true
+        live?.removeFromSuperlayer()
+        live = nil
+        CATransaction.commit()
+    }
+
+    /// Takes down the still frame a moving mark began from. Called once the
+    /// live layer covers for it, or while the mark is off screen.
+    func dropStill() {
+        guard live != nil, !still.isHidden else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        still.contents = nil
+        still.isHidden = true
+        CATransaction.commit()
+    }
+
     private func startLive() {
         guard live == nil, let renderer = StatusMarkRenderer.shared else { return }
         let metal = CAMetalLayer()
@@ -225,6 +262,7 @@ final class StatusMarkView: UIView {
         CATransaction.setDisableActions(true)
         layer.addSublayer(metal)
         live = metal
+        liveFrames = 0
         CATransaction.commit()
     }
 
@@ -234,6 +272,10 @@ final class StatusMarkView: UIView {
         guard let live, let renderer = StatusMarkRenderer.shared, let drawable = live.nextDrawable() else { return }
         renderer.encode(pose(at: now), slot: slot, into: drawable.texture, commandBuffer: commands)
         commands.present(drawable)
+        // The frame before this one is on the glass, in the place of the
+        // still frame the mark began from.
+        if liveFrames == 1 { dropStill() }
+        liveFrames = min(liveFrames + 1, 2)
     }
 
     /// Whether any of the mark is inside its window's bounds.
@@ -352,7 +394,7 @@ final class StatusMarkClock {
         if let commands = StatusMarkRenderer.shared?.makeCommandBuffer() {
             for mark in marks.values {
                 if !mark.moves(after: now) { settled.append(mark); continue }
-                guard mark.isOnScreen else { continue }
+                guard mark.isOnScreen else { mark.dropStill(); continue }
                 mark.encodeFrame(at: now, into: commands)
                 drawn += 1
             }

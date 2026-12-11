@@ -17,23 +17,34 @@ struct StepMark: View {
     let status: StepStatus
 
     var body: some View {
+        // One mark at a time: the blocks leave before the end's mark lands.
         ZStack {
             switch status {
             case .running:
                 StatusMark(state: .work, size: Self.size)
+                    .transition(.swap)
             case .ok:
-                Circle().fill(Palette.fill)
-                Image(systemName: "checkmark")
-                    .icon(.micro, weight: .bold)
-                    .foregroundStyle(Palette.textStrong)
+                ZStack {
+                    Circle().fill(Palette.fill)
+                    Image(systemName: "checkmark")
+                        .icon(.micro, weight: .bold)
+                        .foregroundStyle(Palette.textStrong)
+                }
+                .transition(.swap)
             case .error:
-                Circle().fill(Tone.failed.color)
-                Image(systemName: "xmark")
-                    .icon(.micro, weight: .bold)
-                    .foregroundStyle(Palette.onPrimary)
+                ZStack {
+                    Circle().fill(Tone.failed.color)
+                    Image(systemName: "xmark")
+                        .icon(.micro, weight: .bold)
+                        .foregroundStyle(Palette.onPrimary)
+                }
+                .transition(.swap)
             case .interrupted:
-                Circle().strokeBorder(Palette.textFaint, lineWidth: 1.5)
-                Capsule().fill(Palette.textFaint).frame(width: 6, height: 1.5)
+                ZStack {
+                    Circle().strokeBorder(Palette.textFaint, lineWidth: 1.5)
+                    Capsule().fill(Palette.textFaint).frame(width: 6, height: 1.5)
+                }
+                .transition(.swap)
             }
         }
         .frame(width: Self.size, height: Self.size)
