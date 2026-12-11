@@ -272,7 +272,7 @@ In another shell, from this directory:
 That sets NANODE_URL, NANODE_CONFIG_DIR (signed in as $EMAIL,
 password $PASSWORD), SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY, and puts
 the client and nanode-dev-ci-fail on PATH. The fake model only acts on
-scripted prompts: README.md has some to try, and
+scripted prompts: docs/getting-started.md has some to try, and
 crates/nanode-fakes/src/anthropic.rs the script language.
 
 Capsules go to the fake S3 at $S3_ENDPOINT. A thread sleeps after

@@ -124,7 +124,7 @@ check_common() {
 
 check_fake_stack() {
   have openssl || need "openssl" "sudo apt-get install openssl"
-  have python3 || need "python3 (the README's video example serves a page with it)" "sudo apt-get install python3"
+  have python3 || need "python3 (the getting-started guide's video example serves a page with it)" "sudo apt-get install python3"
 
   local want_node got_node
   want_node="$(sed -n 's/.*"node": *">=\([0-9.]*\)".*/\1/p' harness/package.json)"
@@ -157,7 +157,7 @@ check_fake_stack() {
   if [ ${#screen_missing[@]} -gt 0 ]; then
     echo "optional, for the screen: missing ${screen_missing[*]}" >&2
     echo "  Without them the stack runs, but the agent has no desktop, browser or screen recording:" >&2
-    echo "  the README's video example and \`nanode live-view\` will not work." >&2
+    echo "  the getting-started guide's video example and \`nanode live-view\` will not work." >&2
     echo "  install: sudo apt-get install xvfb openbox x11vnc xdotool x11-utils ffmpeg novnc chromium" >&2
   fi
 }

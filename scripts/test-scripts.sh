@@ -486,7 +486,7 @@ cat >"$d/developer.sh" <<EOF
 : >"$d/*"
 EOF
 status=0
-(cd "$d" && DEVELOPER="$d/developer.sh" NANODE_DEV_PORT=18090 timeout 60 bash scripts/check-readme.sh) \
+(cd "$d" && DEVELOPER="$d/developer.sh" NANODE_DEV_PORT=18090 timeout 60 bash scripts/check-readme.sh README.md) \
   >"$d/out" 2>&1 </dev/null || status=$?
 check "check-readme passes" test "$status" = 0
 check "it removes the file its block named" test ! -e "$d/made.out"

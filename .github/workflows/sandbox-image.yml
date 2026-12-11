@@ -6,7 +6,7 @@ name: Sandbox image
 # ghcr.io/<owner, lower case>/nanode-sandbox:<full git sha>. Daytona makes
 # a linux-vm snapshot only from an image in a registry, with an explicit
 # tag; scripts/daytona-snapshot.sh makes that snapshot from the pushed
-# reference (README.md, "The sandbox image").
+# reference (docs/deploy.md, "The sandbox image").
 #
 # It runs on a push to main that changes a file the image is built from
 # (the Dockerfile's COPY lines, the build script, the build context's
@@ -94,7 +94,7 @@ jobs:
             echo "| By digest | \`${IMAGE%:*}@$DIGEST\` |"
             echo "| Platform | \`linux/amd64\` |"
             echo
-            echo "Make the Daytona snapshot from it (README.md, \"The sandbox image\"):"
+            echo "Make the Daytona snapshot from it (docs/deploy.md, \"The sandbox image\"):"
             echo
             echo '```sh'
             echo "DAYTONA_TARGET=us scripts/daytona-snapshot.sh $IMAGE"

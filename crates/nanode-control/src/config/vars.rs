@@ -126,7 +126,7 @@ impl Feature {
             Feature::Database | Feature::SignIn | Feature::Storage => "See NEEDS_FROM_OWNER.md item 7.",
             Feature::Model => "See NEEDS_FROM_OWNER.md item 4.",
             Feature::Sandbox => {
-                "See NEEDS_FROM_OWNER.md items 1 and 3; DAYTONA_SNAPSHOTS names your snapshot of Nanode's sandbox image (README.md, \"The sandbox image\")."
+                "See NEEDS_FROM_OWNER.md items 1 and 3; DAYTONA_SNAPSHOTS names your snapshot of Nanode's sandbox image (docs/deploy.md, \"The sandbox image\")."
             }
             Feature::GitHub => "See NEEDS_FROM_OWNER.md item 12.",
             Feature::Push => "See NEEDS_FROM_OWNER.md item 9.",
