@@ -1,6 +1,6 @@
 # 0033 The operator holds no model keys: a user's plan first, then the user's own key
 
-Date: 2026-12-12. Status: provisional. Changes 0031 and 0032.
+Date: 2026-12-12. Status: provisional.
 
 ## What the owner decided
 
@@ -17,12 +17,12 @@ And, asked whether that meant the users' keys are not stored either:
 > we would obviously store the keys but it's their keys not ours
 
 So: **the operator holds no model keys.** Users' own API keys, ChatGPT
-sign-ins and Claude plan tokens are stored, sealed, exactly as before
-(0031, 0032); what goes is the operator's own key and every way the
-server paid for a user's call. And for each provider, a user's
-subscription plan runs first; their own key takes over when the plan is
-used up, and the plan comes back when it resets. 0032 already did this
-for Claude; this does it for ChatGPT too.
+sign-ins and Claude plan tokens are stored, sealed (0031, 0032); what
+goes is the operator's own key and every way the server paid for a
+user's call. And for each provider, a user's subscription plan runs
+first; their own key takes over when the plan is used up, and the plan
+comes back when it resets. For Claude that is 0032's rule 4; for ChatGPT
+it is rule 4 below.
 
 ## What changes
 
@@ -37,15 +37,14 @@ for Claude; this does it for ChatGPT too.
    user connects can be stored, so no model could run, and the service
    does not start.
 
-2. **Every call is paid by the user.** The ledger's `paid_by` is written
-   `plan` or `user_key`. `server` stays a value the column takes, for
-   rows written before this change, and is no longer written.
+2. **Every call is paid by the user.** A model row's `paid_by` in the
+   ledger is `plan` or `user_key`. Sandbox and storage rows, and model
+   rows from before model accounts, carry none.
 
-3. **A ChatGPT sign-in and an OpenAI key side by side.** Until now a
-   user had one model account per provider, and connecting a key
-   replaced a sign-in. Now an OpenAI user may hold both: model accounts
-   are one per (user, provider, kind), and each is connected and removed
-   on its own (`DELETE /v1/model-accounts/{provider}/api-key`, `DELETE
+3. **A ChatGPT sign-in and an OpenAI key side by side.** An OpenAI user
+   may hold both: model accounts are one per (user, provider, kind)
+   (0031, rule 1), and each is connected and removed on its own
+   (`DELETE /v1/model-accounts/{provider}/api-key`, `DELETE
    /v1/model-accounts/openai/chatgpt`). The client's view of a provider
    shows its `plan` and its `key` separately (client-protocol.md, Model
    accounts).
@@ -76,9 +75,10 @@ for Claude; this does it for ChatGPT too.
    gone, no call is made again on the key: it costs the user, and no one
    would read the answer.
 
-5. **0032's rule stands and is now everyone's:** a Claude Code thread's
-   calls through the proxy run on the user's own key and nothing else.
-   With no server key, every thread is held to the same rule.
+5. **The Anthropic route runs on the user's key alone.** A Claude plan's
+   calls go from the machine to Anthropic and never reach the proxy
+   (0032), so the proxy's Anthropic route takes only the user's own
+   Anthropic API key.
 
 ## How "used up" is recognised
 
@@ -140,8 +140,8 @@ the one reliable signal.
 ## Considered and not done
 
 - **Keeping an optional operator key** as a last fallback for users
-  with nothing connected. The owner decided against it; for Claude Code
-  threads Anthropic's terms forbid it anyway (0032).
+  with nothing connected. The owner decided against it; for Anthropic's
+  models Anthropic's terms forbid it anyway (0032).
 - **Retrying a plan call on the key after part of the answer was sent.**
   The harness would see two answers to one request. The next call takes
   the key instead.

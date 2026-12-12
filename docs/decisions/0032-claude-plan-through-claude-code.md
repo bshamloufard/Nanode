@@ -1,15 +1,9 @@
-# 0032 A Claude plan runs through the real Claude Code, and an API key of the user's own takes over when the plan is used up
+# 0032 Anthropic's models run in Claude Code: on the user's Claude plan, then their own key
 
-Date: 2026-12-11. Status: provisional. Answers the question 0031 left to
-the owner, who asked for "a clean way for our harness to use the Claude
-binary if a user chooses to connect their account, and once that usage
-is out, back to API credit". Researched the same day from Anthropic's
-own pages, quoted below.
-
-Since [0033](0033-plans-first-then-the-users-keys.md) (2026-12-12) there
-is no server key at all: rule 4's "the server's key is never used" holds
-for every thread, and a ChatGPT plan now falls back to the user's OpenAI
-key the same way.
+Date: 2026-12-11. Status: provisional. The owner asked for "a clean way
+for our harness to use the Claude binary if a user chooses to connect
+their account, and once that usage is out, back to API credit".
+Researched the same day from Anthropic's own pages, quoted below.
 
 ## What Anthropic allows (2026-12-11)
 
@@ -53,39 +47,45 @@ credential, never the operator's key.
 
 ## Decision
 
-1. **Claude Code is a second harness.** A thread runs either Pi (every
-   thread until now) or Claude Code. Which one is fixed when the thread
-   is created and kept for its life: their transcripts do not convert. A
-   thread runs Claude Code when, at creation, its model is Anthropic's,
-   the server offers it (`NANODE_CLAUDE_CODE=on`, off by default) and
-   the user has a Claude plan connected. Every other thread runs Pi, as
-   before.
+1. **The harness follows the provider.** A thread's harness is chosen
+   from its model's provider when the thread is created, and kept for its
+   life: Claude Code for Anthropic's models, Pi for every other
+   provider's. Who pays does not choose it: connecting or removing a plan
+   changes only the credential under a thread. Threads made before this
+   decision keep Pi. A change of model keeps the harness, since the two
+   transcripts do not convert: a Claude Code thread changes only to
+   another of Anthropic's models, a Pi thread only to a model that is not
+   Anthropic's.
 
 2. **Connecting a plan is the GitHub Actions pattern.** On the Models
    page, Anthropic's card offers "Use your Claude plan". It tells the
    user to run `claude setup-token` on their own computer and paste
    what it prints. That is Anthropic's flow; Nanode shows no Claude
    sign-in page of its own and never calls Anthropic with the token. The
-   token is kept sealed like a model key (0031) and goes only to the
-   `claude` process in that user's own machines. Not through its
-   environment: the agent's own commands run as the same user and could
-   read `/proc/<pid>/environ`. The daemon writes it on a pipe that
-   `claude` reads through `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`
-   (harness-claude-code.md). That variable is in Claude Code 2.1.346
-   but not in its documentation; if a later version drops it, the
-   documented `CLAUDE_CODE_OAUTH_TOKEN` is the fallback, which Claude
-   Code keeps out of its commands' environment. The token is not in
-   terminals, in Pi, in the secrets list, in a capsule or in a log. The control plane checks only
-   its shape (`sk-ant-oat`, no whitespace, at most 512 bytes); the first
+   token is kept sealed as a model account of kind `claude_plan` (0031)
+   and goes only to the `claude` process in that user's own machines.
+   Not through its environment: the agent's own commands run as the same
+   user and could read `/proc/<pid>/environ`. The daemon writes it on a
+   pipe that `claude` reads through
+   `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR` (harness-claude-code.md).
+   That variable is in Claude Code 2.1.346 but not in its documentation;
+   if a later version drops it, the documented `CLAUDE_CODE_OAUTH_TOKEN`
+   is the fallback, which Claude Code keeps out of its commands'
+   environment. The token is not in terminals, in Pi, in the secrets
+   list, in a capsule or in a log. The control plane checks only its
+   shape (`sk-ant-oat`, no whitespace, at most 512 bytes); the first
    run in a machine is the real check, and a token Anthropic refuses
    marks the plan `needs_sign_in`.
 
 3. **The binary is the published one, unmodified,** pinned to a version
    in the sandbox image with updates off. Nanode removes and restricts
    no sign-in method: it sets which credential a run uses through the
-   environment, as Claude Code's documentation describes.
+   environment, as Claude Code's documentation describes. There is no
+   setting to turn it off: an operator who will not run it offers no
+   Anthropic models (`docs/deploy.md`).
 
 4. **Plan first, then the user's own API key, then the plan again.**
+   With no plan connected, `claude` runs on the key from the start.
    - On the plan, `claude` talks to Anthropic directly. The model proxy
      is not in the path: Nanode does not intermediate plan calls. The
      sandbox's firewall lets the `claude` process reach
@@ -93,18 +93,16 @@ credential, never the operator's key.
      the plan is in use.
    - When Claude Code reports the plan used up (a `rate_limit_event`
      with `status: "rejected"`, or a turn that ends on the plan's limit),
-     the daemon tells the control plane (`plan.limited`, with
-     `resets_at`) and, if the user has an Anthropic API key of their
+     the daemon tells the control plane (`claude_plan.report`,
+     `limited`, with `resets_at`) and, if the user has an Anthropic API key of their
      own, restarts `claude` on it: the same session (`--resume`,
      `--allow-account-switch`), with `ANTHROPIC_BASE_URL` at the
      daemon's forwarder and a dummy credential, so the real key stays in
      the control plane and the model proxy meters each call as `paid_by:
      user_key`. The turn goes on from where the plan stopped.
    - With no key of the user's own, the turn ends with `usage_limit`,
-     naming when the plan resets. The server's key is never used for a
-     Claude Code thread, in any mode: the terms forbid the operator to
-     pay for a user's Claude Code usage. A self-hoster who is also the
-     operator connects their key on the Models page like anyone else.
+     naming when the plan resets. The operator never pays: the terms
+     forbid it, and it holds no key (0033).
    - At each new turn after `resets_at`, the daemon goes back to the
      plan.
    - If the user has turned on Anthropic's usage credits for their plan,
@@ -122,13 +120,17 @@ credential, never the operator's key.
    (`can_use_tool`), which the daemon answers by the same rules as Pi's
    `tool_call` hook (a push to the default branch asks the user).
 
-6. **The client sees which way a turn is paid.** A thread says its
-   harness (`pi` or `claude_code`), and a Claude Code thread says
-   whether it is on the plan or the user's key, and when the plan
-   resets. The Models page shows the plan's state.
+6. **The client sees the harness and the plan.** A thread says its
+   harness (`pi` or `claude_code`). The Models page shows the plan's
+   state, and when a used-up plan resets.
 
 ## Considered and not done
 
+- **Pi for Anthropic's models when the user has no plan.** The harness
+  would then change with who pays, and a thread made on the key could
+  not move to the plan the user connects later.
+- **A setting to turn Claude Code off.** The owner decided against it;
+  `ANTHROPIC_ALLOWED_MODELS=none` does the same.
 - **The operator's key as the fallback.** Forbidden by the second
   condition above.
 - **Signing in inside each machine** (`claude auth login` in the
@@ -144,12 +146,13 @@ credential, never the operator's key.
 
 ## What is not settled
 
-- A hosted operator must accept Anthropic's Commercial Terms. Whether
-  keeping the user's setup token sealed on the operator's server, as
-  GitHub keeps it, counts as "storing" a session token under the legal
-  page is not answered there; an open issue asks the same question
-  (github.com/anthropics/claude-code/issues/115817). Hence off by
-  default, and `docs/deploy.md` says so.
+- A hosted operator offers Anthropic's models only after accepting
+  Anthropic's Commercial Terms. Whether keeping the user's setup token
+  sealed on the operator's server, as GitHub keeps it, counts as
+  "storing" a session token under the legal page is not answered there;
+  an open issue asks the same question
+  (github.com/anthropics/claude-code/issues/115817). `docs/deploy.md`
+  says so.
 - Anthropic says plan limits "assume ordinary, individual usage". Many
   threads at once on one plan may not be ordinary.
 - Untested against the real service: the exact lines Claude Code prints

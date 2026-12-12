@@ -1,14 +1,7 @@
-# 0031 Bring your own model account: API keys for both providers, a ChatGPT plan where OpenAI allows it, no Claude plan
+# 0031 Each user brings their own model access: a plan and an API key per provider
 
 Date: 2026-12-11. Status: provisional. Researched the same day from the
 providers' own pages, quoted below.
-
-Changed by [0033](0033-plans-first-then-the-users-keys.md) (2026-12-12):
-there is no server key, so rule 2 below no longer holds and `paid_by` is
-never `server` for a new call (rule 9); and an OpenAI user may hold a
-ChatGPT sign-in and an API key at once, the plan first and the key once
-the plan is used up, so rule 1's "at most one per provider" holds per
-kind.
 
 Until now every model call was paid for with one key the operator set
 (`ANTHROPIC_API_KEY`), and only Anthropic's models could run. The owner
@@ -18,8 +11,8 @@ OpenAI and Anthropic subscriptions.
 
 ## What the providers allow (2026-12-11)
 
-**Anthropic does not allow a Claude plan (Pro, Max, Ultra, Team,
-Enterprise) to be used through Nanode.** Claude Code's legal page:
+**Anthropic allows a Claude plan (Pro, Max, Ultra, Team, Enterprise)
+only in its own, unmodified Claude Code.** Claude Code's legal page:
 "Anthropic does not permit third-party developers to offer Claude.ai
 login into their own applications, or to route requests through Free,
 Pro, Max, or Ultra plan credentials on behalf of their users", and
@@ -35,7 +28,8 @@ Anthropic allows a third party: the user's own API key, or, in beta
 since 2026-11-17, "linked billing" through Claude Platform OAuth, which
 links a Console organization (API-billed) and not a plan. The one place
 a plan may be used on someone else's machine is the unmodified Claude
-Code program, signed in by the user through Anthropic's own flow.
+Code program, signed in by the user through Anthropic's own flow
+(decision 0032).
 
 **OpenAI allows a ChatGPT plan through "Sign in with ChatGPT", for
 open-source and self-hosted apps.** Its docs cover "open-source and
@@ -55,24 +49,23 @@ would be impersonating Codex.
 
 ## What was decided
 
-1. **A model account is a user's own access to one provider.** A user
-   has at most one per provider: `anthropic` or `openai`. Connecting
-   another replaces it. Its kind is `api_key` (both providers) or
-   `chatgpt` (OpenAI, a ChatGPT plan through Sign in with ChatGPT).
-   There is no `claude` kind, for the reason above; the app says so in
-   one line where a person would look for it.
-2. **The operator's key becomes optional.** `ANTHROPIC_API_KEY` may be
-   unset. When it is set, a user with no Anthropic account of their own
-   runs Anthropic models on it ("provided by this server"); a user's
-   own account always wins over it. When it is unset, a user must
-   connect an account before any Anthropic model runs. OpenAI has no
-   server key: only a user's own account runs OpenAI models.
+1. **A model account is a user's own access to one provider**
+   (`anthropic` or `openai`), one per user, provider and kind. Each
+   provider has a plan slot and a key slot. The plan is `chatgpt` for
+   OpenAI (a ChatGPT plan through Sign in with ChatGPT) or `claude_plan`
+   for Anthropic (a Claude plan, which runs only in Claude Code, decision
+   0032). The key is `api_key`. A user may fill both; connecting another
+   of the same kind replaces it.
+2. **Nothing runs on the operator's account.** The operator holds no
+   model key (decision 0033). A user runs a provider's models only on
+   their own plan or key, the plan first.
 3. **Credentials live where the user's secrets live**: sealed with the
-   same key ring, under their own associated-data prefix, in a table of
-   their own; never returned by any route, never logged, never in a
-   sandbox. The model proxy adds them to each call, as it added the
-   operator's key. Without an encryption key the routes answer 503 and
-   only the server's key can run anything.
+   same key ring, under associated data that names the user, the
+   provider and the kind, in a table of their own; never returned by any
+   route, never logged, never in a sandbox. The one exception is a Claude
+   plan's token, which goes to the `claude` process alone (decision
+   0032). The model proxy adds the others to each call. The service does
+   not start without an encryption key.
 4. **A key is checked when it is given.** The control plane calls the
    provider's model list with it once; a key the provider refuses is not
    stored.
@@ -95,33 +88,25 @@ would be impersonating Codex.
    user can run it now.** A thread can be created on, or switched to,
    only a model the user can run (400 `model_account_missing`
    otherwise). A thread whose account is disconnected later stops at
-   its next model call with the same code. Changing a thread between
-   providers follows decision 0025; Pi carries the conversation across
-   (it drops the other provider's thinking blocks and maps tool-call
-   ids).
-8. **OpenAI models run through Pi's own OpenAI Responses support**, the
-   way Anthropic's do: a second provider in Pi's `models.json` pointing
-   at the daemon's forwarder, a second proxy route, metered from the
-   stream's `response.completed` usage.
-9. **The ledger says who paid.** Each model call records whether it
-   ran on the server's key, the user's key, or the user's plan. Calls on
-   a user's key are priced at the provider's list price and count toward
-   the user's budgets, which become a cap on their own spend. Calls on a
-   plan cost nothing in Nanode's figures (the plan's limits are
-   OpenAI's to enforce, and the app links to ChatGPT's usage page).
+   its next model call with the same code. A change of model keeps the
+   thread's harness (decision 0032, rule 1).
+8. **OpenAI models run through Pi's own OpenAI Responses support**: a
+   provider in Pi's `models.json` pointing at the daemon's forwarder, a
+   proxy route of its own, metered from the stream's
+   `response.completed` usage.
+9. **The ledger says who paid.** Each model call through the proxy
+   records whether it ran on the user's key (`user_key`) or their plan
+   (`plan`). Calls on a user's key are priced at the provider's list
+   price and count toward the user's budgets, which become a cap on
+   their own spend. Calls on a plan cost nothing in Nanode's figures (the
+   plan's limits are the provider's to enforce, and the app links to its
+   usage page).
 
 ## Considered and not done
 
 - **Pi's "Claude Pro/Max" login, or a pasted `claude setup-token` given
   to Pi.** Both put a Claude plan's token in a third-party harness,
   which Anthropic forbids; the first also impersonates Claude Code.
-- **Running the Claude Code program in the sandbox for Claude plans.**
-  Anthropic allows it, but it replaces Pi as the harness for those
-  threads, and the user's Claude credential would sit inside the
-  sandbox, against Nanode's rule that model credentials never enter one.
-  The owner chose it: decision 0032, where a `claude setup-token` goes
-  only to the unmodified Claude Code in the user's own machines, as an
-  exception to that rule, off unless the deployer turns it on.
 - **Anthropic's linked billing.** It is for Console organizations, not
   plans, needs an OAuth app Anthropic reviews, and client authentication
   through workload identity federation. An API key gives a Console user
@@ -132,6 +117,6 @@ would be impersonating Codex.
 - **Exchanging the ChatGPT code on the phone and uploading the tokens.**
   It works too, but puts refresh tokens in the phone's memory and makes
   the phone, not the server, the place they were first checked.
-- **Several accounts per provider, picked per thread.** Nothing asks for
-  it yet; one per provider keeps "which credential paid for this call"
-  a fact of the user, not of the thread.
+- **Several plans or keys per provider, picked per thread.** Nothing asks
+  for it yet; one of each keeps "which credential paid for this call" a
+  fact of the user, not of the thread.
