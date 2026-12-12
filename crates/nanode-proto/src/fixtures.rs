@@ -385,7 +385,7 @@ fn enums() -> Vec<(&'static str, &'static [&'static str])> {
         ("ModelProvider", ModelProvider::KNOWN),
         ("ModelAccountKind", ModelAccountKind::KNOWN),
         ("ModelAccountStatus", ModelAccountStatus::KNOWN),
-        ("ClaudePlanStatus", ClaudePlanStatus::KNOWN),
+        ("PlanStatus", PlanStatus::KNOWN),
         ("Harness", Harness::KNOWN),
         ("ClaudePlanReportStatus", ClaudePlanReportStatus::KNOWN),
         ("PresenceState", PresenceState::KNOWN),

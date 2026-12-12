@@ -668,8 +668,8 @@ pub struct ModelInfo {
     pub name: String,
     /// Who runs it.
     pub provider: ModelProvider,
-    /// Whether this user can run it now: they have an account of their own
-    /// with its provider connected, or the server has a key for it.
+    /// Whether this user can run it now: they have a plan or an API key of
+    /// their own connected for its provider (the server has no key).
     pub available: bool,
     /// One line on what it is for; omitted when the server knows none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -693,8 +693,13 @@ pub struct ModelAccountList {
     pub providers: Vec<ProviderAccount>,
 }
 
-/// A model provider and the user's account with it (client-protocol.md,
-/// Model accounts). What `PUT …/api-key` and `…/chatgpt/finish` return.
+/// A model provider and what the user has connected for it
+/// (client-protocol.md, Model accounts; decision 0033). What `GET
+/// /v1/model-accounts` lists and every connecting route returns.
+///
+/// Nanode holds no model key of its own: every call runs on the user's
+/// plan, else on their own API key. A user may have both at once; the plan
+/// pays first, and the key takes over while the plan is used up.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderAccount {
     /// The provider.
@@ -702,42 +707,37 @@ pub struct ProviderAccount {
     /// For people: `Anthropic`, `OpenAI`.
     pub name: String,
     /// The ways this server lets the user connect, in the order a page
-    /// offers them.
+    /// offers them: the plan's way first, then `api_key`.
     pub methods: Vec<ModelAccountKind>,
-    /// Whether the server runs this provider's models on a key of its own
-    /// for users with no account.
-    pub server_key: bool,
-    /// The user's account; absent when they have none.
+    /// The user's subscription: a Claude plan (Anthropic) or a ChatGPT
+    /// sign-in (OpenAI). Absent when none is connected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account: Option<ModelAccount>,
-    /// The user's Claude plan, connected for Claude Code (decision 0032);
-    /// only Anthropic's has one, and absent when none is connected. It is
-    /// kept beside `account`, not in it: a plan pays only for Claude Code
-    /// threads, and the API key takes over when the plan is used up.
+    pub plan: Option<Plan>,
+    /// The user's own API key. Absent when none is connected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claude_plan: Option<ClaudePlan>,
+    pub key: Option<ApiKey>,
 }
 
 string_enum! {
-    /// How a model account was connected.
+    /// A way to connect a model provider.
     pub enum ModelAccountKind {
         /// An API key of the provider's.
         ApiKey => "api_key",
-        /// A ChatGPT sign-in, whose plan pays.
+        /// A ChatGPT sign-in, whose plan pays (OpenAI).
         Chatgpt => "chatgpt",
-        /// A Claude plan's setup token, for Claude Code threads (decision
-        /// 0032). Only ever in `ProviderAccount.methods`; a connected plan
-        /// is `ProviderAccount.claude_plan`, never `account`.
+        /// A Claude plan's setup token, for Claude Code threads (Anthropic;
+        /// decision 0032).
         ClaudePlan => "claude_plan",
     }
 }
 
 string_enum! {
-    /// Where a connected Claude plan stands.
-    pub enum ClaudePlanStatus {
+    /// Where a connected plan stands.
+    pub enum PlanStatus {
         /// Usable, as far as the server knows.
         Ok => "ok",
-        /// Anthropic refused the token: run `claude setup-token` again.
+        /// The provider refused it: connect it again (a ChatGPT sign-in
+        /// ended, or `claude setup-token` must be run again).
         NeedsSignIn => "needs_sign_in",
         /// Used up until `resets_at`; the user's own API key, if any, pays
         /// meanwhile.
@@ -745,15 +745,24 @@ string_enum! {
     }
 }
 
-/// A user's Claude plan, connected for Claude Code. The token is never sent.
+/// A user's subscription with a provider. Its token is never sent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClaudePlan {
+pub struct Plan {
+    /// `chatgpt` or `claude_plan`.
+    pub kind: ModelAccountKind,
+    /// What a person recognises it by: a ChatGPT account's email. Absent
+    /// for a Claude plan, whose token names no one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The plan's name as the provider writes it (`plus`), when it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// When it was connected.
     #[serde(with = "crate::time::ts")]
     pub connected_at: DateTime<Utc>,
     /// Where it stands.
-    pub status: ClaudePlanStatus,
-    /// When a `limited` plan is usable again, when Claude Code said.
+    pub status: PlanStatus,
+    /// When a `limited` plan is usable again.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -763,26 +772,20 @@ pub struct ClaudePlan {
 }
 
 string_enum! {
-    /// Whether the provider still accepts a model account.
+    /// Whether the provider still accepts a user's API key.
     pub enum ModelAccountStatus {
         /// It does, as far as the server knows.
         Ok => "ok",
-        /// It refused it (a key revoked, a sign-in ended): connect again.
+        /// It refused it (the key was revoked): connect one again.
         NeedsSignIn => "needs_sign_in",
     }
 }
 
-/// A user's account with a model provider. The credential is never sent.
+/// A user's own API key with a provider. The key is never sent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelAccount {
-    /// How it was connected.
-    pub kind: ModelAccountKind,
-    /// What a person recognises it by: a key's first characters and last
-    /// four, or a ChatGPT account's email.
+pub struct ApiKey {
+    /// Its first characters and last four (`sk-ant-api03…a1b2`).
     pub label: String,
-    /// The ChatGPT plan's name as OpenAI writes it, when OpenAI says.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan: Option<String>,
     /// When it was connected.
     #[serde(with = "crate::time::ts")]
     pub connected_at: DateTime<Utc>,
