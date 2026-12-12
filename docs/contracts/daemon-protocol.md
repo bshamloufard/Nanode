@@ -15,7 +15,8 @@ plane's public URL except the last:
 | Connection | Purpose | Credential |
 |---|---|---|
 | WebSocket `GET /v1/daemon/ws` | Control messages, events, terminal bytes | Boot token, then session token |
-| `POST /v1/proxy/anthropic/v1/messages` | Model calls from the harness, through the daemon's forwarder | Proxy token |
+| `POST /v1/proxy/anthropic/v1/messages` | Anthropic model calls from the harness, through the daemon's forwarder | Proxy token |
+| `POST /v1/proxy/openai/v1/responses` | OpenAI model calls from the harness, through the daemon's forwarder | Proxy token |
 | `/v1/git/github/{owner}/{repo}.git/…` | Git fetch and push (see [Git](#git)) | Git token |
 | Signed blob URLs | Capsule and artifact uploads and downloads | The signature in the URL |
 
@@ -97,7 +98,9 @@ The harness never holds a token. It calls a forwarder the daemon serves on
 `127.0.0.1`. The forwarder:
 
 - serves only `POST /v1/messages`, which it sends to the control plane's
-  `POST /v1/proxy/anthropic/v1/messages`; every other path is 404;
+  `POST /v1/proxy/anthropic/v1/messages`, and `POST /v1/responses`, which
+  it sends to `POST /v1/proxy/openai/v1/responses`; every other path is
+  404;
 - refuses with 403 any request that carries an `Origin` header, so a web
   page open in the sandbox's browser cannot use it;
 - adds the current proxy token, and `x-nanode-turn: <turn_id>` while a turn
@@ -112,6 +115,51 @@ The harness never holds a token. It calls a forwarder the daemon serves on
 
 The control plane adds the real model key. The model key never enters the
 sandbox.
+
+### Model proxy
+
+Both routes check the same things: the proxy token; at most 4 calls of
+the thread in flight; the thread is `waking`, `active` or `pausing`; the
+budget; the credential; and the request's `model`, which must be the
+thread's and one of the route's provider's allowed models
+(`ANTHROPIC_ALLOWED_MODELS`, `OPENAI_ALLOWED_MODELS`). The credential
+(decision 0031; client-protocol.md, Model accounts) is the user's own
+account with the provider when they have one connected, else the server's
+key (Anthropic only, `ANTHROPIC_API_KEY`). With neither, or with an
+account that needs signing in again, the call is refused with 403
+`model_account_missing` before anything reaches the provider.
+
+- Anthropic: the key goes in `x-api-key`. OpenAI: the key, or a ChatGPT
+  sign-in's access token, goes in `Authorization: Bearer`; an access token
+  with less than 5 minutes left is refreshed first (one refresh per user at
+  a time).
+- The thread's effort is set in the body: `output_config.effort` for
+  Anthropic, `reasoning.effort` for OpenAI. Decision 0010's thinking step
+  is Anthropic's.
+- A call paid by a ChatGPT plan is made into what a plan accepts: the
+  proxy removes `background`, `conversation`, `max_output_tokens`,
+  `max_tool_calls`, `metadata`, `moderation`, `multi_agent`,
+  `previous_response_id`, `prompt`, `prompt_cache_retention`,
+  `safety_identifier`, `service_tier`, `temperature`, `top_logprobs`,
+  `top_p`, `truncation` and `user`, and sets `store: false` and
+  `stream: true`.
+- When the provider refuses the user's own credential (401, or for a plan
+  403 `subscription_sharing_user_not_eligible`), the account is marked as
+  needing to be connected again and the call is answered 403
+  `model_account_missing`. The server key's refusals pass through.
+- Only listed headers pass each way. Nothing that names the account goes
+  back to the sandbox (`anthropic-organization-id`, `openai-organization`,
+  `openai-project`, cookies).
+- Each call writes one ledger row however it ends (data-model.md, Usage),
+  with `paid_by`. OpenAI's usage comes from the `response.completed`,
+  `response.incomplete` or `response.failed` event (or the JSON answer):
+  input tokens less the cached ones, the cached ones as cache reads, and
+  output tokens. A call paid by a plan costs 0; one paid by the user's key
+  is priced as the server's would be and counts toward the budgets.
+- A plan's usage limit (429 `subscription_sharing_usage_limit_exceeded`,
+  before the answer or as a `response.failed` during it) passes through;
+  the daemon reports the turn's error as `usage_limit` (harness-pi.md,
+  Turns).
 
 ## Git
 
@@ -223,7 +271,8 @@ seconds to 10 seconds, with jitter, forever.
     "resolved_approvals": [ { "approval_id": "…", "decision": "approved" } ],
     "abort": { "reason": "user", "through_input_seq": 41 },
     "config": { "model": "claude-opus-5-5",
-                "models": [ "claude-opus-5-5", "claude-sonnet-5-5" ],
+                "models": [ "claude-opus-5-5", "claude-sonnet-5-5", "gpt-6.2-sol" ],
+                "model_providers": { "gpt-6.2-sol": "openai" },
                 "repo": { }, "limits": { },
                 "git_user": { "name": "…", "email": "…" },
                 "git_proxy_url": "https://cp.example/v1/git/github/" },
@@ -270,7 +319,13 @@ seconds to 10 seconds, with jitter, forever.
   the thread may be changed to (the server's list, `GET /v1/models`), so
   the harness can be set up for them when it starts; it may be omitted,
   and then only `config.model` is set up. The model proxy, not this list,
-  decides which model a call may use.
+  decides which model a call may use. `config.model_providers` names the
+  provider (`openai`) of each model in `model` and `models` that is not
+  Anthropic's; a model it does not name is Anthropic's, and it is omitted
+  when every model is. The daemon sets the harness up for each model with
+  its provider (harness-pi.md, Launch) and never guesses one from a
+  model's id. A model whose provider the daemon does not know is not set
+  up.
 - `config.repo` has the shape of the client protocol's `repo` and is
   omitted for a thread without one. `config.git_user` is required.
   `config.limits` is an object of byte counts, each optional with the
@@ -798,6 +853,7 @@ Per-thread limits. Defaults are configuration of the control plane.
 | `unauthorized` | git proxy 401 | Missing or invalid git token |
 | `thread_not_running` | model and git proxy 403; `res` to `capsule.begin`, `capsule.commit`, `artifact.begin`, `artifact.commit` | The thread is not `waking`, `active` or `pausing`. For a capsule or artifact request also: the daemon's generation is no longer the thread's. For a capsule request also: the thread is `waking` with its restore not yet done |
 | `proxy_unauthorized` | model proxy 401 | Missing, invalid or expired proxy token |
+| `model_account_missing` | model proxy 403 | The user has no usable account with the model's provider and the server has no key for it ([Model proxy](#model-proxy)) |
 | `budget_exceeded` | model proxy 402 | The thread or monthly budget is spent |
 | `approval_required` | git proxy `report-status` | A push to the default branch without a matching approval |
 | `ref_not_allowed` | git proxy `report-status`, or 403 | A push that updates a ref outside `refs/heads/` |
@@ -805,7 +861,9 @@ Per-thread limits. Defaults are configuration of the control plane.
 The model proxy passes the provider's own errors (for example 429 and 529)
 through unchanged. Its own errors and the git proxy's have the client
 protocol's error body, `{"error": {"code", "message"}}`. The model proxy's
-body also carries Anthropic's error envelope so the harness can read it:
+body also carries Anthropic's error envelope so the harness can read it
+(on both routes; Pi's OpenAI client reads `error.code` and `error.message`
+from it too):
 
 ```json
 { "type": "error", "error": { "type": "<anthropic error type>", "message": "…", "code": "<nanode code>" } }

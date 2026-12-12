@@ -2,7 +2,10 @@
 //! calls it with the dummy key; it calls the control plane's model proxy
 //! with the proxy token, streaming the answer back unchanged.
 //!
-//! - only `POST /v1/messages`; every other path or method is 404;
+//! - only `POST /v1/messages` (Anthropic, to the proxy's
+//!   `/v1/proxy/anthropic/v1/messages`) and `POST /v1/responses` (OpenAI,
+//!   to `/v1/proxy/openai/v1/responses`); every other path or method is
+//!   404;
 //! - a request with an `Origin` header is refused with 403;
 //! - the proxy token replaces whatever key the caller sent, and
 //!   `x-nanode-turn` names the open turn;
@@ -91,6 +94,7 @@ async fn start_with(
     };
     let app = Router::new()
         .route("/v1/messages", post(messages).fallback(not_found))
+        .route("/v1/responses", post(responses).fallback(not_found))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(shared);
@@ -126,6 +130,11 @@ async fn not_found() -> Response {
     (StatusCode::NOT_FOUND, "not found").into_response()
 }
 
+/// The model proxy's Anthropic route.
+const ANTHROPIC_PROXY_PATH: &str = "/v1/proxy/anthropic/v1/messages";
+/// The model proxy's OpenAI route.
+const OPENAI_PROXY_PATH: &str = "/v1/proxy/openai/v1/responses";
+
 async fn messages(
     State(s): State<Shared>,
     method: Method,
@@ -134,6 +143,23 @@ async fn messages(
     body: Bytes,
 ) -> Response {
     debug_assert_eq!(method, Method::POST);
+    relay(&s, ANTHROPIC_PROXY_PATH, &uri, &headers, body).await
+}
+
+async fn responses(
+    State(s): State<Shared>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    debug_assert_eq!(method, Method::POST);
+    relay(&s, OPENAI_PROXY_PATH, &uri, &headers, body).await
+}
+
+/// One call to the model proxy at `proxy_path`, retried once after a 401
+/// with a fresh proxy token.
+async fn relay(s: &Shared, proxy_path: &str, uri: &Uri, headers: &HeaderMap, body: Bytes) -> Response {
     if headers.contains_key(header::ORIGIN) {
         return (
             StatusCode::FORBIDDEN,
@@ -142,7 +168,7 @@ async fn messages(
             .into_response();
     }
     let token = s.target.borrow().proxy_token.clone();
-    let first = match forward(&s, &uri, &headers, body.clone()).await {
+    let first = match forward(s, proxy_path, uri, headers, body.clone()).await {
         Ok(response) => response,
         Err(response) => return response,
     };
@@ -160,7 +186,7 @@ async fn messages(
     if !fresh {
         return pass_back(first);
     }
-    match forward(&s, &uri, &headers, body).await {
+    match forward(s, proxy_path, uri, headers, body).await {
         Ok(response) => pass_back(response),
         Err(response) => response,
     }
@@ -169,6 +195,7 @@ async fn messages(
 /// Sends the request to the model proxy.
 async fn forward(
     s: &Shared,
+    proxy_path: &str,
     uri: &Uri,
     headers: &HeaderMap,
     body: Bytes,
@@ -178,10 +205,7 @@ async fn forward(
         return Err((StatusCode::SERVICE_UNAVAILABLE, "the daemon is not connected yet").into_response());
     };
     let mut url = base;
-    let path = format!(
-        "{}/v1/proxy/anthropic/v1/messages",
-        url.path().trim_end_matches('/')
-    );
+    let path = format!("{}{proxy_path}", url.path().trim_end_matches('/'));
     url.set_path(&path);
     url.set_query(uri.query());
 
@@ -386,6 +410,39 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), 403);
         assert_eq!(seen.lock().unwrap().requests.len(), 1);
+
+        // OpenAI's Responses go to the proxy's OpenAI route, the same way.
+        let res = c
+            .post(format!("http://{addr}/v1/responses"))
+            .header("authorization", "Bearer nanode-dummy-key")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        {
+            let seen = seen.lock().unwrap();
+            let (uri, headers) = &seen.requests[1];
+            assert_eq!(uri, "/base/v1/proxy/openai/v1/responses");
+            assert_eq!(headers["authorization"], "Bearer nanode-dummy-proxy-good");
+            assert_eq!(headers[TURN_HEADER], turn.to_string().as_str());
+        }
+        let res = c
+            .post(format!("http://{addr}/v1/responses"))
+            .header("origin", "http://evil.example")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 403);
+        assert_eq!(
+            c.get(format!("http://{addr}/v1/responses"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
     }
 
     #[tokio::test]

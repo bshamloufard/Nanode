@@ -1630,6 +1630,15 @@ impl Core {
         env
     }
 
+    /// The Pi provider that declares `model` (`piconfig.rs`), from what the
+    /// control plane said of it.
+    fn pi_provider(&self, model: &str) -> &'static str {
+        self.config
+            .as_ref()
+            .and_then(|c| crate::piconfig::provider_of(model, &c.model_providers))
+            .unwrap_or(crate::piconfig::PROVIDER)
+    }
+
     fn launch(&self) -> Launch {
         let mut env = self.machine_env();
         // The user's secrets, under every name the daemon does not set
@@ -1652,7 +1661,8 @@ impl Core {
                 // Pi would otherwise resume the session on the model it
                 // last ran, which a refused change may have left it off.
                 "--provider".into(),
-                crate::piconfig::PROVIDER.into(),
+                self.pi_provider(self.pi_model.as_deref().unwrap_or_default())
+                    .into(),
                 "--model".into(),
                 self.pi_model.clone().unwrap_or_default(),
                 "--no-approve".into(),
@@ -1805,7 +1815,7 @@ impl Core {
             Cmd::SetModel(model) => json!({
                 "type": "set_model",
                 "id": id,
-                "provider": crate::piconfig::PROVIDER,
+                "provider": self.pi_provider(model),
                 "modelId": model,
             }),
             Cmd::ClearQueue(_) => json!({"type": "clear_queue", "id": id}),
@@ -3605,18 +3615,47 @@ fn first_line(s: &str) -> String {
     nanode_proto::text::cut_to_chars(s.lines().next().unwrap_or(""), 500).to_owned()
 }
 
-/// `turn.completed.error` for a run whose last model call failed, from the
-/// HTTP status at the start of Pi's `errorMessage`.
+/// `turn.completed.error` for a run whose last model call failed, from
+/// Pi's `errorMessage`: the codes the model proxy and a ChatGPT plan answer
+/// with first, then the HTTP status. Pi's Anthropic errors start with the
+/// status (`429 {…}`); its OpenAI ones name it as `… API error (429): …`, or
+/// carry no status when the stream failed (`<code>: <message>`).
 fn model_error(message: &str) -> ErrorInfo {
-    let status: String = message.chars().take_while(char::is_ascii_digit).collect();
-    let code = match status.as_str() {
-        "401" => codes::PROXY_UNAUTHORIZED,
-        "402" => codes::BUDGET_EXCEEDED,
-        "429" => codes::RATE_LIMITED,
-        "529" => codes::OVERLOADED,
-        _ => codes::MODEL_ERROR,
+    let code = if message.contains(codes::MODEL_ACCOUNT_MISSING) {
+        codes::MODEL_ACCOUNT_MISSING
+    } else if USAGE_LIMIT_CODES.iter().any(|c| message.contains(c)) {
+        codes::USAGE_LIMIT
+    } else {
+        match error_status(message) {
+            Some("401") => codes::PROXY_UNAUTHORIZED,
+            Some("402") => codes::BUDGET_EXCEEDED,
+            Some("429") => codes::RATE_LIMITED,
+            Some("529") => codes::OVERLOADED,
+            _ => codes::MODEL_ERROR,
+        }
     };
     ErrorInfo::new(code, nanode_proto::text::cut_to_chars(message, 1000))
+}
+
+/// The codes OpenAI answers with when a ChatGPT plan's usage limit (or a
+/// workspace's limit for the user) is reached.
+const USAGE_LIMIT_CODES: [&str; 2] = [
+    "subscription_sharing_usage_limit_exceeded",
+    "subscription_sharing_workplace_individual_usage_limit_exceeded",
+];
+
+/// The HTTP status in one of Pi's error messages: three digits at the
+/// start, or in `(NNN):` after the provider's name.
+fn error_status(message: &str) -> Option<&str> {
+    let three = |s: &str| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit());
+    if let Some(lead) = message.get(..3).filter(|s| three(s))
+        && !message[3..].starts_with(|c: char| c.is_ascii_digit())
+    {
+        return Some(lead);
+    }
+    let start = message.find(" API error (")? + " API error (".len();
+    let status = message.get(start..start + 3)?;
+    (three(status) && message[start + 3..].starts_with("):")).then_some(status)
 }
 
 /// The branch `origin/HEAD` names (the remote's default branch, recorded
@@ -3799,6 +3838,7 @@ async fn setup(
         forwarder,
         model: &config.model,
         models: &config.models,
+        providers: &config.model_providers,
         socket: &socket_path,
         notes: &settings.notes(),
         agents_dir: &settings.pi_agents_dir(),
@@ -3917,6 +3957,29 @@ mod tests {
         assert_eq!(model_error("529 {}").code, codes::OVERLOADED.into());
         assert_eq!(model_error("500 {}").code, codes::MODEL_ERROR.into());
         assert_eq!(model_error("Connection error.").code, codes::MODEL_ERROR.into());
+        assert_eq!(
+            model_error("nanode-openai API error (529): 529 overloaded").code,
+            codes::OVERLOADED.into()
+        );
+        assert_eq!(
+            model_error("nanode-openai API error (429): 429 slow").code,
+            codes::RATE_LIMITED.into()
+        );
+        assert_eq!(model_error("4290 x").code, codes::MODEL_ERROR.into());
+    }
+
+    #[test]
+    fn model_errors_name_a_missing_account_and_a_plan_limit() {
+        let missing = "403 {\"type\":\"error\",\"error\":{\"type\":\"permission_error\",\
+                       \"code\":\"model_account_missing\",\"message\":\"…\"}}";
+        assert_eq!(model_error(missing).code, codes::MODEL_ACCOUNT_MISSING.into());
+        let openai = "nanode-openai API error (403): 403 {\"error\":{\"code\":\"model_account_missing\"}}";
+        assert_eq!(model_error(openai).code, codes::MODEL_ACCOUNT_MISSING.into());
+        let limit = "nanode-openai API error (429): 429 {\"error\":{\"code\":\
+                     \"subscription_sharing_usage_limit_exceeded\"}}";
+        assert_eq!(model_error(limit).code, codes::USAGE_LIMIT.into());
+        let mid_stream = "subscription_sharing_usage_limit_exceeded: You have hit your usage limit.";
+        assert_eq!(model_error(mid_stream).code, codes::USAGE_LIMIT.into());
     }
 
     fn pending(key: &str, purpose: Purpose, deadline: Instant) -> PendingRequest {

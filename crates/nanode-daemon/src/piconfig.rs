@@ -5,9 +5,11 @@
 //! environment holds no `NANODE_*` variable, but a subagent's
 //! `NANODE_AGENT_ID`).
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use nanode_proto::ModelProvider;
 use serde_json::json;
 
 use crate::agentfs::{FileText, WriteFiles};
@@ -15,8 +17,24 @@ use crate::agentfs::{FileText, WriteFiles};
 /// The only key Pi ever holds. The forwarder drops it.
 pub const DUMMY_KEY: &str = "nanode-dummy-key";
 
-/// The provider name in `models.json`.
+/// The provider name in `models.json` of Anthropic's models.
 pub const PROVIDER: &str = "nanode";
+
+/// The provider name in `models.json` of OpenAI's models. Not `openai`:
+/// that is Pi's built-in provider, whose own models and settings a
+/// declaration under its name would merge with.
+pub const OPENAI_PROVIDER: &str = "nanode-openai";
+
+/// The Pi provider that declares `model`: from `welcome.config`'s
+/// `model_providers`, where a model that is absent is Anthropic's. `None`
+/// for a provider this build does not know; its models are not declared.
+pub fn provider_of(model: &str, providers: &BTreeMap<String, ModelProvider>) -> Option<&'static str> {
+    match providers.get(model) {
+        None | Some(ModelProvider::Anthropic) => Some(PROVIDER),
+        Some(ModelProvider::Openai) => Some(OPENAI_PROVIDER),
+        Some(ModelProvider::Unknown(_)) => None,
+    }
+}
 
 /// The file in the agent directory that names the daemon's socket.
 pub const EXTENSION_CONFIG: &str = "nanode.json";
@@ -30,6 +48,9 @@ pub struct PiFiles<'a> {
     /// The other models the user may switch the thread to. Pi's `set_model`
     /// takes only a model these files declared when it started.
     pub models: &'a [String],
+    /// The provider of each model that is not Anthropic's
+    /// (`welcome.config.model_providers`).
+    pub providers: &'a BTreeMap<String, ModelProvider>,
     pub socket: &'a Path,
     pub notes: &'a Path,
     /// The subagents' sessions directory (`agents.rs`).
@@ -60,28 +81,48 @@ impl PiFiles<'_> {
     }
 
     fn models(&self) -> serde_json::Value {
-        json!({
-            "providers": {
-                PROVIDER: {
-                    "name": "Nanode",
-                    // No `/v1`: Pi appends `/v1/messages`.
-                    "baseUrl": format!("http://{}", self.forwarder),
-                    "api": "anthropic-messages",
+        let of = |provider: &str| {
+            self.declared()
+                .filter(|id| provider_of(id, self.providers) == Some(provider))
+                .collect::<Vec<_>>()
+        };
+        let mut providers = serde_json::Map::new();
+        providers.insert(
+            PROVIDER.to_owned(),
+            json!({
+                "name": "Nanode",
+                // No `/v1`: Pi appends `/v1/messages`.
+                "baseUrl": format!("http://{}", self.forwarder),
+                "api": "anthropic-messages",
+                "apiKey": DUMMY_KEY,
+                "models": of(PROVIDER).into_iter().map(|id| json!({
+                    "id": id,
+                    "name": id,
+                    "reasoning": true,
+                    "compat": { "forceAdaptiveThinking": true },
+                    "input": ["text", "image"],
+                    "contextWindow": 200000,
+                    "maxTokens": 32000,
+                    // No `promptCache`: Pi's cache warming stays off.
+                    "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+                })).collect::<Vec<_>>()
+            }),
+        );
+        let openai = of(OPENAI_PROVIDER);
+        if !openai.is_empty() {
+            providers.insert(
+                OPENAI_PROVIDER.to_owned(),
+                json!({
+                    "name": "Nanode (OpenAI)",
+                    // The OpenAI SDK posts to `{baseUrl}/responses`.
+                    "baseUrl": format!("http://{}/v1", self.forwarder),
+                    "api": "openai-responses",
                     "apiKey": DUMMY_KEY,
-                    "models": self.declared().map(|id| json!({
-                        "id": id,
-                        "name": id,
-                        "reasoning": true,
-                        "compat": { "forceAdaptiveThinking": true },
-                        "input": ["text", "image"],
-                        "contextWindow": 200000,
-                        "maxTokens": 32000,
-                        // No `promptCache`: Pi's cache warming stays off.
-                        "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
-                    })).collect::<Vec<_>>()
-                }
-            }
-        })
+                    "models": openai.into_iter().map(openai_model).collect::<Vec<_>>()
+                }),
+            );
+        }
+        json!({ "providers": providers })
     }
 
     /// The thread's model first, then each other one once.
@@ -96,7 +137,7 @@ impl PiFiles<'_> {
 
     fn settings(&self) -> serde_json::Value {
         json!({
-            "defaultProvider": PROVIDER,
+            "defaultProvider": provider_of(self.model, self.providers).unwrap_or(PROVIDER),
             "defaultModel": self.model,
             "defaultProjectTrust": "never",
             "cacheWarming": "off"
@@ -121,6 +162,54 @@ impl PiFiles<'_> {
             self.notes.display()
         )
     }
+}
+
+/// An OpenAI model as Pi declares it (harness-pi.md, OpenAI models). The
+/// `compat` flags make Pi send what a ChatGPT plan accepts whether the
+/// user's account is a plan or a key: Pi recognises a plan only by the
+/// provider `openai` on `https://api.openai.com/v1` with a key that does not
+/// start with `sk-`, none of which holds behind the forwarder. The model
+/// proxy removes, for a plan, the fields a plan refuses
+/// (daemon-protocol.md, Model proxy). The figures are Pi 1.7.0's own for
+/// these models (`pi-ai`'s `providers/data/openai.json`).
+fn openai_model(id: &str) -> serde_json::Value {
+    // GPT-6.2 cannot turn reasoning off (Pi's data maps `off` to null,
+    // which Pi reads as not offered); the earlier ones send effort `none`.
+    let off = if id.starts_with("gpt-6.2") {
+        serde_json::Value::Null
+    } else {
+        json!("none")
+    };
+    json!({
+        "id": id,
+        "name": id,
+        "reasoning": true,
+        "thinkingLevelMap": {
+            "off": off,
+            "minimal": null,
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": "max"
+        },
+        "compat": {
+            "supportsDeveloperRole": true,
+            "supportsMidConvoSystemMessages": true,
+            "supportsAdditionalTools": true,
+            "supportsToolSearch": false,
+            "supportsStrictMode": true,
+            "supportsOpenAIGrammarTools": true,
+            "supportsExplicitPromptCacheMode": false,
+            "supportsLongCacheRetention": false,
+            "supportsMaxOutputTokens": false,
+            "supportsMidConvoEffort": false
+        },
+        "input": ["text", "image"],
+        "contextWindow": 272000,
+        "maxTokens": 128000,
+        "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+    })
 }
 
 fn pretty(v: &serde_json::Value) -> String {
@@ -239,7 +328,12 @@ mod tests {
             agent_dir: dir.path(),
             forwarder: "127.0.0.1:4321".parse().unwrap(),
             model: "nanode-test-model",
-            models: &["nanode-other-model".to_owned(), "nanode-test-model".to_owned()],
+            models: &[
+                "nanode-other-model".to_owned(),
+                "nanode-test-model".to_owned(),
+                "gpt-test".to_owned(),
+            ],
+            providers: &BTreeMap::from([("gpt-test".to_owned(), ModelProvider::Openai)]),
             socket: Path::new("/var/lib/nanode/run/daemon.sock"),
             notes: Path::new("/var/lib/nanode/notes.md"),
             agents_dir: Path::new("/var/lib/nanode/pi-agents"),
@@ -259,6 +353,13 @@ mod tests {
         assert_eq!(ids, ["nanode-test-model", "nanode-other-model"]);
         assert_eq!(provider["models"][0]["compat"]["forceAdaptiveThinking"], true);
         assert!(provider["models"][0].get("promptCache").is_none());
+        let openai = &models["providers"][OPENAI_PROVIDER];
+        assert_eq!(openai["baseUrl"], "http://127.0.0.1:4321/v1");
+        assert_eq!(openai["api"], "openai-responses");
+        assert_eq!(openai["apiKey"], DUMMY_KEY);
+        assert_eq!(openai["models"][0]["id"], "gpt-test");
+        assert_eq!(openai["models"][1], serde_json::Value::Null);
+        assert_eq!(openai["models"][0]["compat"]["supportsMaxOutputTokens"], false);
         let settings: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(dir.path().join("settings.json")).unwrap())
                 .unwrap();
