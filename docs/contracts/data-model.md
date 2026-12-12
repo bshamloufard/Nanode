@@ -25,7 +25,8 @@ role as Supabase's Data API does and proves all of this for every table.
 Deleting a user deletes their rows in every table, except `usage_ledger`,
 which keeps the rows, so spend is kept, and sets their `user_id` to null.
 The `user_id` of `user_settings`, `devices`, `user_secrets`,
-`github_links`, `github_installations`, `github_installation_repos`,
+`model_accounts`, `chatgpt_hosts`, `chatgpt_sign_ins`, `github_links`,
+`github_installations`, `github_installation_repos`,
 `github_link_attempts` and `usage_ledger` is a foreign key to `auth.users`.
 `threads.user_id` is not: a trigger checks it names a user when a thread is
 made. When a user is deleted in `auth.users` by anything other than the
@@ -57,9 +58,12 @@ append) and so locked the user's row.
 | `artifacts` | artifact | `id`, `thread_id`, `user_id`, `kind`, `title`, `mime`, `bytes`, `duration_ms`, `url` (for things stored elsewhere), `stored` (the bytes are in Nanode's storage), `pending` (begun, not yet committed), `seq` (of its `artifact.created`; empty while pending), `expires_at`, `bytes_deleted_at`, `created_at`. The object's key is derived from the row (`artifacts/{user_id}/{thread_id}/{id}`) and never stored, since the owner can read these rows. |
 | `storage_recounts` | thread whose stored bytes must be counted again | `thread_id` primary key, `since`. Written by the sweep in the transaction that expires artifacts; removed in the transaction that writes the storage meter's row, so a recount that fails is done by a later sweep. |
 | `approvals` | approval request | `id`, `thread_id`, `user_id`, `turn_id`, `item_id`, `kind`, `summary`, `details`, `decision` (empty while pending), `resolved_by`, `requested_seq`, `expires_at`, `resolved_at`, `used_at` (when an approved `push_default_branch` authorised its one push) |
-| `usage_ledger` | metered amount | `id`, `user_id` (cleared when the user is deleted), `thread_id` (cleared when the thread is deleted), `turn_id`, `kind` (`model`, `sandbox`, `storage`), quantity fields, `cost_usd_micros`, `ts` (for a sandbox row, the start of its span), `sandbox_id`, `span_from`, `span_bytes`, `estimated` (a model call cut short, charged by estimate), `meta` |
+| `usage_ledger` | metered amount | `id`, `user_id` (cleared when the user is deleted), `thread_id` (cleared when the thread is deleted), `turn_id`, `kind` (`model`, `sandbox`, `storage`), quantity fields, `cost_usd_micros`, `ts` (for a sandbox row, the start of its span), `sandbox_id`, `span_from`, `span_bytes`, `estimated` (a model call cut short, charged by estimate), `paid_by` (a `model` row: `server` for the server's key, `user_key` for the user's own API key, `plan` for the user's ChatGPT plan, which costs 0; decision 0031), `meta` |
 | `devices` | client device | `(user_id, device_id)` primary key, `apns_token` (unique across all rows, empty when none), `environment`, `bundle_id`, `updated_at`, `disabled_at` |
 | `user_secrets` | user secret | `(user_id, name)` primary key, `ciphertext`, `nonce`, `key_version`, `updated_at`. The value is encrypted with AES-256-GCM under the key `key_version` names, with a nonce made for each write and the user id and name as associated data, so a row copied to another user or name does not decrypt. |
+| `model_accounts` | user's own account with a model provider (decision 0031; client-protocol.md, Model accounts) | `(user_id, provider)` primary key, `provider` (`anthropic`, `openai`), `kind` (`api_key`, or `chatgpt` for OpenAI only), `label` (a key's first characters and last four, or the ChatGPT account's email), `plan`, `status` (`ok`, `needs_sign_in`), `connected_at`, `ciphertext`, `nonce`, `key_version`, and for `chatgpt`: `client_id` (the one OpenAI issued, which the tokens belong to), `access_expires_at`, `refresh_not_before`. The credential (the key, or a JSON object with the access and refresh tokens) is sealed as `user_secrets` values are, with associated data that starts `nanode/model_accounts/v1` and names the user and provider. A ChatGPT refresh takes the row's lock (`FOR UPDATE`) and reads the row again under it, so one user's refresh token is used once: OpenAI rotates it and refuses one used twice. |
+| `chatgpt_hosts` | user's control plane as OpenAI's "agent host" | `user_id` primary key, `host_id` (`urn:uuid:` and a version-4 UUID, made before the first sign-in), `client_id` (the one OpenAI issued at the first sign-in). Kept when the user disconnects, so a later sign-in names the same host and client. |
+| `chatgpt_sign_ins` | ChatGPT sign-in waiting for its finish | `state_hash` (SHA-256 of `state`) primary key, `user_id`, `verifier_ciphertext`, `verifier_nonce`, `key_version` (the PKCE verifier, sealed), `oidc_nonce`, `redirect_uri`, `client_id` (the one the authorization request named), `expires_at` (10 minutes), `used_at`. Used at most once, by its own user, before it expires; the sweep deletes rows an hour past `expires_at`. |
 | `github_links` | user who linked a GitHub account | `user_id` primary key, `github_user_id`, `github_login`, `linked_at`. One GitHub account per user. |
 | `github_installations` | GitHub App installation a user reaches | `(installation_id, user_id)` primary key, `account_login`. Several users may reach one installation. |
 | `github_installation_repos` | repository a user may use | `(user_id, installation_id, repo_id)` primary key, `full_name` (looked up without regard to case). A thread may use a repository only when it has a row here for the thread's user, the installation GitHub reports for the repository is that row's, and GitHub says the linked account can still push to it (client-protocol.md, Linking GitHub). That the App is installed on the repository is not enough. Rows are written only by the linking flow, all of a user's at once. |
@@ -414,7 +418,8 @@ order, each step idempotent:
 `DELETE /v1/me`, in one transaction: inserts the user's row in
 `account_deletions` (or, when a completed one is there, starts it again
 by clearing `completed_at` and setting `requested_at`; an unfinished one
-is left as it is); deletes their rows in `user_secrets`, `github_links`,
+is left as it is); deletes their rows in `user_secrets`,
+`model_accounts`, `chatgpt_sign_ins`, `chatgpt_hosts`, `github_links`,
 `github_installations`, `github_installation_repos`,
 `github_link_attempts` and `devices`; and moves every thread of theirs
 that is not `deleting` to `deleting`. Then it answers.
