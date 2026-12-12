@@ -8,3 +8,8 @@
 # phase-0-contracts branch; the second is the owner's list quoting it.
 639c44e8ad6aa46d309ff59bf2933eab7bababf5:crates/nanode-proto/fixtures/daemon/to_control/req__capsule.begin.json:generic-api-key:4
 a83cc1c89eac5e52994212c21a56d2744a3a448e:NEEDS_FROM_OWNER.md:generic-api-key:14
+#
+# The control plane's test configuration's SECRETS_ENCRYPTION_KEY: the
+# base64 of "nanode-dummy-secrets-key-32bytes", which the allowlist cannot
+# see as fake once encoded.
+73d7efa2c018ea92f36ee9a541ff0eab283f5e61:crates/nanode-control/src/config.rs:generic-api-key:607
