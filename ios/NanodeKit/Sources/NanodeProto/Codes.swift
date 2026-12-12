@@ -156,7 +156,7 @@ public struct ErrorCode: OpenEnum, Error {
         case .payloadTooLarge: 413
         case .rateLimited: 429
         case .internal: 500
-        case .githubError: 502
+        case .githubError, .modelError: 502
         case .unavailable: 503
         default: nil
         }

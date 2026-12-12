@@ -37,7 +37,7 @@ needs for background tasks, subagents and threads an agent starts
   |   REST API . client socket . hub (per-thread fan-out)              |
   |   lifecycle engine + reaper . daemon gateway /v1/daemon/ws         |
   |   capsule and artifact services . push . terminal relay            |
-  |   model proxy  /v1/proxy/anthropic/v1/messages                     |
+  |   model proxy  /v1/proxy/anthropic/... and /v1/proxy/openai/...    |
   |   git proxy    /v1/git/github/{owner}/{repo}.git/...               |
   +---+-----------+------------+------------+-------------+------------+
       |           |            |            |             |
@@ -268,7 +268,8 @@ items 15 and 20 of decision
 
 | Secret | Where it lives | Who sees it |
 |---|---|---|
-| Model provider key (`ANTHROPIC_API_KEY`) | The control plane's environment only | The model proxy adds it to each upstream call (`model_proxy.rs`) |
+| The server's model key (`ANTHROPIC_API_KEY`, optional) | The control plane's environment only | The model proxy adds it to each upstream call for a user with no account of their own (`model_proxy.rs`) |
+| Users' model accounts: API keys, ChatGPT sign-in tokens | AES-256-GCM ciphertext in `model_accounts`, key from `SECRETS_ENCRYPTION_KEY(S)`, user id and provider as associated data; a sign-in's PKCE verifier sealed in `chatgpt_sign_ins` for ten minutes (decision [0031](decisions/0031-bring-your-own-model-account.md)) | The model proxy, which adds the user's own credential to their threads' calls in place of the server's; the provider. Never the client after it is sent, never the sandbox |
 | GitHub App private key, installation tokens | The control plane; installation tokens are minted per use, scoped to one repository, never stored (decision [0012](decisions/0012-hosting-notes.md)) | The git proxy and `pr.open` |
 | Storage access keys | The control plane (`objects/`) | Nobody else: the sandbox gets one presigned URL per object, with its size (and media type, for an artifact) signed in |
 | Boot token (15 min, single use) | A root-owned file on tmpfs, `/run/nanode/boot.json`, deleted on read | The daemon |
@@ -284,14 +285,18 @@ items 15 and 20 of decision
 
 **How the model proxy keeps the key out.** Pi's `models.json` points at
 `http://127.0.0.1:<port>` with the literal dummy key `nanode-dummy-key`.
-The daemon's forwarder (`forwarder.rs`) serves only `POST /v1/messages`,
+The daemon's forwarder (`forwarder.rs`) serves only `POST /v1/messages`
+and, for OpenAI's models (Pi's `nanode-openai` provider), `POST /v1/responses`,
 refuses any request with an `Origin` header (so a page in the sandbox's
 browser cannot use it), replaces the key with the current proxy token,
 tags the call with the open turn, and sends it to
-`/v1/proxy/anthropic/v1/messages`. The proxy verifies the token, checks
+`/v1/proxy/anthropic/v1/messages` or `/v1/proxy/openai/v1/responses`.
+The proxy verifies the token, checks
 the thread is `waking`, `active` or `pausing`, refuses a fifth call in
 flight, checks the budget and the model against
-`ANTHROPIC_ALLOWED_MODELS`, and only then adds the real key. It passes on
+the allowed models, and only then adds the real credential: the thread
+owner's own account with that provider if they have one, else the
+server's key. It passes on
 only listed headers each way and writes one ledger row per call however
 it ends. The one body rewrite is decision 0010's thinking-parameter step.
 

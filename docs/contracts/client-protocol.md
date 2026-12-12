@@ -334,7 +334,7 @@ monthly budget only.
 | `GET /v1/model-accounts` | | `{providers: [ProviderAccount]}`, one per provider the server runs, in the order a page shows them (Model accounts) | Safe |
 | `PUT /v1/model-accounts/{provider}/api-key` | `key`: the provider's API key (1 to 512 bytes, no whitespace) | `ProviderAccount`. The control plane checks the key with the provider (one model-list call) before it stores it; the key replaces any account the user had for that provider. 400 `invalid_api_key` when the provider refuses it, 502 `model_error` when the provider cannot be reached, 404 `not_found` for a provider the server does not run. A user may try 10 times a minute (429 `rate_limited`). | Upsert |
 | `POST /v1/model-accounts/openai/chatgpt` | `redirect_uri`: `http://127.0.0.1:<port>/auth/callback`, the address the client listens on (anything else is 400 `invalid_request`) | `{authorize_url, expires_at}`: open `authorize_url` in a browser; it is good for ten minutes. 503 `unavailable` when this server does not offer ChatGPT sign-in. 6 a minute (429 `rate_limited`). | Each call starts a new sign-in |
-| `POST /v1/model-accounts/openai/chatgpt/finish` | `state`, `code`, `client_id`: the query of the request the browser sent to `redirect_uri` | `ProviderAccount`. 400 `invalid_request` when `state` is unknown, used, older than ten minutes or another user's, or OpenAI refuses the code; 400 `plan_not_eligible` when the ChatGPT account did not grant plan use (`chatgpt.tokens.use.direct`). | A `state` works once |
+| `POST /v1/model-accounts/openai/chatgpt/finish` | `state`, `code`, and `client_id` when present: the query of the request the browser sent to `redirect_uri` (a later sign-in, reusing the issued client id, may come back without it) | `ProviderAccount`. 400 `invalid_request` when `state` is unknown, used, older than ten minutes or another user's, or OpenAI refuses the code; 400 `plan_not_eligible` when the ChatGPT account did not grant plan use (`chatgpt.tokens.use.direct`). | A `state` works once |
 | `DELETE /v1/model-accounts/{provider}` | | 204. Forgets the account (a ChatGPT sign-in is also revoked with OpenAI, as far as OpenAI answers). Threads on that provider's models stop at their next model call with `model_account_missing` until an account is connected again. | 204 whether or not it existed |
 | `GET /v1/github/repos` | | `{github_login?, installations: [{installation_id, account, repos: [{owner, name, default_branch}]}]}`: the repositories the user has linked (see Linking GitHub below). `github_login` is absent when nothing is linked. | Safe |
 | `GET /v1/github/install-url` | | `{url, authorize_url, expires_at}`. `url` is where the user installs Nanode's GitHub App or adds repositories to it; `authorize_url` is where a user whose repositories already have the App lets Nanode read again which of them they can reach. Both are opened in a browser and both end at the linking page below. They are good for ten minutes. A user may ask 6 times a minute (429 `rate_limited`). 503 `unavailable` when the service has no GitHub App configured. | Each call makes new URLs |
@@ -778,7 +778,7 @@ the op failed for that reason), `turn` for `turn.completed.error.code`, and
 | `unknown_model` | 400 | A model that `GET /v1/models` does not list |
 | `model_account_missing` | 400; turn | The model's provider has no account of the user's connected and the server has no key for it (Model accounts). As a turn error: the account was disconnected, or the provider stopped accepting it |
 | `invalid_api_key` | 400 | The provider refused the API key given |
-| `plan_not_eligible` | 400 | The ChatGPT sign-in did not grant use of the plan, or the plan cannot be used by other apps (a Business admin may need to allow it) |
+| `plan_not_eligible` | 400 | The ChatGPT sign-in did not grant use of the plan, or the plan is not one other apps may use (Plus and Pro are) |
 | `repo_not_accessible` | 400 | The repository is not one the user has linked, or their GitHub account can no longer push to it (Linking GitHub) |
 | `unauthorized` | 401 | Token missing, invalid or expired |
 | `thread_not_found` | 404 | No such thread, or another user's |
@@ -809,7 +809,7 @@ the op failed for that reason), `turn` for `turn.completed.error.code`, and
 | `budget_exceeded` | turn; notice | The thread or monthly budget is spent |
 | `overloaded` | turn | The model provider was overloaded |
 | `usage_limit` | turn | The user's ChatGPT plan reached its usage limit; it resets on OpenAI's schedule (`https://chatgpt.com/settings/usage`) |
-| `model_error` | turn | Any other model failure |
+| `model_error` | 502; turn | Any other model failure. As 502: the provider could not be reached to check a key or finish a ChatGPT sign-in |
 | `model_retry` | notice | A model call failed and is being retried |
 | `model_retry_exhausted` | notice | Retries of a model call ran out |
 | `extension_error` | notice | Nanode's harness extension reported an error |
