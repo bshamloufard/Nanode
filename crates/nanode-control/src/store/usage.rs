@@ -245,8 +245,8 @@ impl Store {
                 .await?;
         sqlx::query(
             "INSERT INTO usage_ledger (user_id, thread_id, turn_id, kind, input_tokens, output_tokens,
-               cache_read_tokens, cache_write_tokens, cost_usd_micros, ts, meta, estimated)
-             VALUES ($1, $2, $3, 'model', $4, $5, $6, $7, $8, $9, $10, $11)",
+               cache_read_tokens, cache_write_tokens, cost_usd_micros, ts, meta, estimated, paid_by)
+             VALUES ($1, $2, $3, 'model', $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(call.user_id)
         .bind(thread_exists.then_some(call.thread_id))
@@ -259,6 +259,7 @@ impl Store {
         .bind(call.finished_at)
         .bind(meta)
         .bind(call.estimated)
+        .bind(call.paid_by.as_str())
         .execute(&mut *tx)
         .await?;
         let sql = format!(

@@ -11,6 +11,13 @@ pub const INVALID_REQUEST: &str = "invalid_request";
 pub const SETTING_OUT_OF_RANGE: &str = "setting_out_of_range";
 /// HTTP 400. A model that `GET /v1/models` does not list.
 pub const UNKNOWN_MODEL: &str = "unknown_model";
+/// HTTP 400; turn. The model's provider has no account of the user's
+/// connected and the server has no key for it. Also the model proxy's 403.
+pub const MODEL_ACCOUNT_MISSING: &str = "model_account_missing";
+/// HTTP 400. The provider refused the API key given.
+pub const INVALID_API_KEY: &str = "invalid_api_key";
+/// HTTP 400. The ChatGPT sign-in did not grant use of the plan.
+pub const PLAN_NOT_ELIGIBLE: &str = "plan_not_eligible";
 /// HTTP 400. The repository is not in any of the user's GitHub App installations.
 pub const REPO_NOT_ACCESSIBLE: &str = "repo_not_accessible";
 /// HTTP 401. Token missing, invalid or expired. Also the git proxy's 401.
@@ -73,6 +80,8 @@ pub const PROXY_UNAUTHORIZED: &str = "proxy_unauthorized";
 pub const BUDGET_EXCEEDED: &str = "budget_exceeded";
 /// Turn. The model provider was overloaded.
 pub const OVERLOADED: &str = "overloaded";
+/// Turn. The user's ChatGPT plan reached its usage limit.
+pub const USAGE_LIMIT: &str = "usage_limit";
 /// Turn. Any other model failure.
 pub const MODEL_ERROR: &str = "model_error";
 /// Notice. A model call failed and is being retried.
@@ -139,6 +148,9 @@ pub const ALL: &[&str] = &[
     INVALID_REQUEST,
     SETTING_OUT_OF_RANGE,
     UNKNOWN_MODEL,
+    MODEL_ACCOUNT_MISSING,
+    INVALID_API_KEY,
+    PLAN_NOT_ELIGIBLE,
     REPO_NOT_ACCESSIBLE,
     UNAUTHORIZED,
     THREAD_NOT_FOUND,
@@ -168,6 +180,7 @@ pub const ALL: &[&str] = &[
     PROXY_UNAUTHORIZED,
     BUDGET_EXCEEDED,
     OVERLOADED,
+    USAGE_LIMIT,
     MODEL_ERROR,
     MODEL_RETRY,
     MODEL_RETRY_EXHAUSTED,
@@ -208,6 +221,12 @@ string_enum! {
         SettingOutOfRange => "setting_out_of_range",
         /// See [`UNKNOWN_MODEL`].
         UnknownModel => "unknown_model",
+        /// See [`MODEL_ACCOUNT_MISSING`].
+        ModelAccountMissing => "model_account_missing",
+        /// See [`INVALID_API_KEY`].
+        InvalidApiKey => "invalid_api_key",
+        /// See [`PLAN_NOT_ELIGIBLE`].
+        PlanNotEligible => "plan_not_eligible",
         /// See [`REPO_NOT_ACCESSIBLE`].
         RepoNotAccessible => "repo_not_accessible",
         /// See [`UNAUTHORIZED`].
@@ -266,6 +285,8 @@ string_enum! {
         BudgetExceeded => "budget_exceeded",
         /// See [`OVERLOADED`].
         Overloaded => "overloaded",
+        /// See [`USAGE_LIMIT`].
+        UsageLimit => "usage_limit",
         /// See [`MODEL_ERROR`].
         ModelError => "model_error",
         /// See [`MODEL_RETRY`].
@@ -330,7 +351,8 @@ impl ErrorCode {
     pub fn client_http_status(&self) -> Option<u16> {
         use ErrorCode::*;
         Some(match self {
-            InvalidRequest | SettingOutOfRange | UnknownModel | RepoNotAccessible => 400,
+            InvalidRequest | SettingOutOfRange | UnknownModel | ModelAccountMissing | InvalidApiKey
+            | PlanNotEligible | RepoNotAccessible => 400,
             Unauthorized => 401,
             RecentSignInRequired | NotAllowed => 403,
             ThreadNotFound | ApprovalNotFound | ArtifactNotFound | TerminalNotFound | PathNotFound
@@ -346,7 +368,7 @@ impl ErrorCode {
             PayloadTooLarge => 413,
             RateLimited => 429,
             Internal => 500,
-            GithubError => 502,
+            GithubError | ModelError => 502,
             Unavailable => 503,
             _ => return None,
         })
@@ -359,7 +381,7 @@ impl ErrorCode {
         Some(match self {
             Unauthorized | ProxyUnauthorized => 401,
             BudgetExceeded => 402,
-            ThreadNotRunning => 403,
+            ThreadNotRunning | ModelAccountMissing => 403,
             RepoNotAttached => 404,
             GithubError => 502,
             _ => return None,

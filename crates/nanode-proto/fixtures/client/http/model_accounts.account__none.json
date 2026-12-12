@@ -1,0 +1,1 @@
+{ "provider": "openai", "name": "OpenAI", "methods": ["chatgpt", "api_key"] }

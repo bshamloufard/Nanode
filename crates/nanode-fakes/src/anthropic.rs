@@ -1,16 +1,18 @@
 //! A fake of the Anthropic Messages API whose answers are scripted by the
 //! conversation itself.
 //!
-//! Surface: `POST /v1/messages` (streaming and not) and
-//! `POST /v1/messages/count_tokens`. Shapes, event order and error bodies
+//! Surface: `POST /v1/messages` (streaming and not),
+//! `POST /v1/messages/count_tokens` and `GET /v1/models` (the models the
+//! fake knows, `limit` honoured; what a key check calls). Shapes, event order and error bodies
 //! follow the provider's current documentation (`docs/research/platform.md`
 //! §8); where the fake had to guess, the code says "Guess:". A test that
 //! passes against this fake proves Nanode's side only.
 //!
 //! # What it checks, as the provider does
 //!
-//! - `x-api-key` must equal the configured key: 401 `authentication_error`
-//!   otherwise. `anthropic-version` is required and must be a version the
+//! - `x-api-key` must equal the configured key, or one a test added with
+//!   [`FakeAnthropic::accept_key`] (a user's own key): 401
+//!   `authentication_error` otherwise. `anthropic-version` is required and must be a version the
 //!   provider has published; every `anthropic-beta` value must be known.
 //! - The body: `model` (unknown models are 404 `not_found_error`),
 //!   `max_tokens` (1 up to the model's output cap), `messages` (non-empty,
@@ -58,7 +60,10 @@
 //! | `recall: <needle>` | text: `recall "<needle>": yes` or `… no`, whether the needle occurs anywhere in the system prompt or messages, with every script removed first |
 //!
 //! A step with any `tool_use` block stops with `stop_reason` `tool_use`;
-//! otherwise `end_turn`. Tool-use ids are generated (`toolu_…`).
+//! otherwise `end_turn`. Tool-use ids are generated (`toolu_…`). A tool
+//! the request does not offer by its name gets Claude Code's name for it
+//! when the request offers that: `Bash` for `bash`, `mcp__nanode__<name>`
+//! for Nanode's tools.
 //!
 //! Directives that shape the answer:
 //!
@@ -395,6 +400,8 @@ pub enum Endpoint {
     Messages,
     /// `POST /v1/messages/count_tokens`.
     CountTokens,
+    /// `GET /v1/models`.
+    Models,
     /// Anything else (answered 404).
     Other,
 }
@@ -457,6 +464,8 @@ struct World {
 struct Shared {
     cfg: FakeAnthropicConfig,
     api_key: String,
+    /// Keys accepted besides `api_key`.
+    extra_keys: Mutex<Vec<String>>,
     world: Mutex<World>,
     stopping: watch::Receiver<bool>,
     /// Streamed answers still being generated.
@@ -482,6 +491,16 @@ impl Drop for OpenStream {
 impl Shared {
     fn world(&self) -> MutexGuard<'_, World> {
         self.world.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn accepts(&self, key: &str) -> bool {
+        key == self.api_key
+            || self
+                .extra_keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|k| k == key)
     }
 }
 
@@ -513,6 +532,7 @@ impl FakeAnthropic {
         let shared = Arc::new(Shared {
             cfg,
             api_key,
+            extra_keys: Mutex::new(Vec::new()),
             world: Mutex::new(World {
                 calls: Vec::new(),
                 once_fired: HashSet::new(),
@@ -523,6 +543,7 @@ impl FakeAnthropic {
         let router = Router::new()
             .route("/v1/messages", post(messages))
             .route("/v1/messages/count_tokens", post(count_tokens))
+            .route("/v1/models", axum::routing::get(list_models))
             .fallback(other)
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
             .with_state(shared.clone());
@@ -549,6 +570,25 @@ impl FakeAnthropic {
     /// The key it accepts.
     pub fn api_key(&self) -> &str {
         &self.shared.api_key
+    }
+
+    /// Accept `key` too from now on, as a user's own key.
+    pub fn accept_key(&self, key: &str) {
+        self.shared
+            .extra_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(key.to_owned());
+    }
+
+    /// Stop accepting a key [`FakeAnthropic::accept_key`] added (the user
+    /// revoked it).
+    pub fn revoke_key(&self, key: &str) {
+        self.shared
+            .extra_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k| k != key);
     }
 
     /// Every request so far, in order of arrival.
@@ -647,7 +687,7 @@ fn record(
             .collect(),
         body: serde_json::from_slice(body).unwrap_or(Value::Null),
         body_len: body.len(),
-        key_matched: header_str(headers, "x-api-key") == Some(s.api_key.as_str()),
+        key_matched: header_str(headers, "x-api-key").is_some_and(|k| s.accepts(k)),
         status: 0,
         stream: false,
         step: None,
@@ -666,7 +706,7 @@ fn store(s: &Shared, call: RecordedCall) {
 fn check_headers(s: &Shared, headers: &HeaderMap) -> Result<String, ApiError> {
     match header_str(headers, "x-api-key") {
         None => return Err(ApiError::new(401, "x-api-key header is required")),
-        Some(k) if k != s.api_key => return Err(ApiError::new(401, "invalid x-api-key")),
+        Some(k) if !s.accepts(k) => return Err(ApiError::new(401, "invalid x-api-key")),
         Some(_) => {}
     }
     // Guess: the exact wording of the two version messages.
@@ -964,6 +1004,26 @@ fn rate_limit_headers(h: &mut HeaderMap, remaining: u64) {
     }
 }
 
+/// The tool of the request's `tools` a script's `name` means: that name,
+/// else Claude Code's for it, else `name` as it is.
+fn offered_tool(tools: Option<&Value>, name: &str) -> String {
+    let offered = |n: &str| {
+        tools
+            .and_then(Value::as_array)
+            .is_some_and(|t| t.iter().any(|t| t["name"] == n))
+    };
+    let claude_code = if name == "bash" {
+        "Bash".to_owned()
+    } else {
+        format!("mcp__nanode__{name}")
+    };
+    if !offered(name) && offered(&claude_code) {
+        claude_code
+    } else {
+        name.to_owned()
+    }
+}
+
 fn failure_error(f: Failure) -> ApiError {
     let message = match f.status {
         429 if f.spend_cap => "You have reached your usage tier's monthly spend cap.",
@@ -1018,6 +1078,11 @@ async fn messages(
         Ok(p) => p,
         Err(e) => return fail(&mut call, ApiError::invalid(e.to_string())),
     };
+    for b in &mut plan.blocks {
+        if let Block::ToolUse { name, .. } = b {
+            *name = offered_tool(parsed.get("tools"), name);
+        }
+    }
     call.step = plan.step;
     if let Some(f) = plan.failure {
         return fail(&mut call, failure_error(f));
@@ -1345,6 +1410,51 @@ async fn count_tokens(
             error_response(&s, &e, &rid)
         }
     }
+}
+
+/// `GET /v1/models`: the models the fake knows, as the provider lists
+/// them.
+async fn list_models(State(s): State<Arc<Shared>>, method: Method, uri: Uri, headers: HeaderMap) -> Response {
+    let rid = request_id();
+    let mut call = record(&s, Endpoint::Models, &method, &uri, &headers, &Bytes::new(), &rid);
+    if let Err(e) = check_headers(&s, &headers) {
+        call.status = e.status;
+        call.error = Some(e.message.clone());
+        store(&s, call);
+        return error_response(&s, &e, &rid);
+    }
+    let limit = uri
+        .query()
+        .and_then(|q| q.split('&').find_map(|p| p.strip_prefix("limit=")))
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(20);
+    let data: Vec<Value> = s
+        .cfg
+        .models
+        .keys()
+        .take(limit)
+        .map(
+            |id| json!({"type": "model", "id": id, "display_name": id, "created_at": "2026-01-01T00:00:00Z"}),
+        )
+        .collect();
+    call.status = 200;
+    store(&s, call);
+    let body = json!({
+        "data": data,
+        "has_more": data.len() < s.cfg.models.len(),
+        "first_id": data.first().and_then(|m| m.get("id")),
+        "last_id": data.last().and_then(|m| m.get("id")),
+    });
+    let mut resp = (
+        StatusCode::OK,
+        [("content-type", "application/json")],
+        body.to_string(),
+    )
+        .into_response();
+    if let Ok(v) = HeaderValue::from_str(&rid) {
+        resp.headers_mut().insert("request-id", v);
+    }
+    resp
 }
 
 async fn other(

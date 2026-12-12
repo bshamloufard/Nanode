@@ -196,7 +196,7 @@ async fn start_odd(
 fn configure(admin_url: Option<(String, String)>) -> impl FnOnce(&mut nanode_control::config::Config) {
     let ring = KeyRing::new(vec![(1, random_key())]).unwrap();
     move |c| {
-        c.secrets_keys = Some(ring);
+        c.secrets_keys = ring;
         c.sign_in_admin = admin_url.map(|(url, key)| SignInAdminConfig {
             auth_url: url.parse().unwrap(),
             secret_key: Secret::new(key),
@@ -214,6 +214,25 @@ async fn put_secret(app: &TestApp, token: &str, name: &str, value: &str) {
         .await
         .unwrap();
     assert_eq!(r.status().as_u16(), 204, "{:?}", r.text().await);
+}
+
+/// A model account, a Claude plan, a ChatGPT host and a pending sign-in for
+/// `user`, as stored (decisions 0031 and 0032); the values are dummies.
+async fn put_model_rows(app: &TestApp, user: Uuid) {
+    for sql in [
+        "INSERT INTO model_accounts (user_id, provider, kind, label, ciphertext, nonce, key_version)
+         VALUES ($1, 'openai', 'api_key', '…dumy', decode(repeat('00', 17), 'hex'), decode(repeat('00', 12), 'hex'), 1)",
+        "INSERT INTO model_accounts (user_id, provider, kind, label, ciphertext, nonce, key_version)
+         VALUES ($1, 'anthropic', 'claude_plan', '…dumy', decode(repeat('00', 17), 'hex'), decode(repeat('00', 12), 'hex'), 1)",
+        "INSERT INTO chatgpt_hosts (user_id, host_id) VALUES ($1, 'urn:uuid:' || gen_random_uuid())",
+        "INSERT INTO chatgpt_sign_ins (state_hash, user_id, verifier_nonce, verifier_ciphertext, key_version,
+           oidc_nonce, redirect_uri, client_id, expires_at)
+         VALUES (sha256(gen_random_uuid()::text::bytea), $1, decode(repeat('00', 12), 'hex'),
+           decode(repeat('00', 17), 'hex'), 1, 'n', 'http://127.0.0.1:1/auth/callback', 'dynamic_agent_client',
+           now() + interval '10 minutes')",
+    ] {
+        sqlx::query(sql).bind(user).execute(&app.db.pool).await.unwrap();
+    }
 }
 
 async fn put_device(app: &TestApp, token: &str) -> Uuid {
@@ -244,6 +263,9 @@ async fn rows_of(app: &TestApp, user: Uuid) -> Vec<(&'static str, i64)> {
         "github_installation_repos",
         "github_link_attempts",
         "usage_ledger",
+        "model_accounts",
+        "chatgpt_hosts",
+        "chatgpt_sign_ins",
     ] {
         let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT count(*) FROM {table} WHERE user_id = $1"
@@ -296,7 +318,7 @@ fn token_older_than_five_minutes(app: &TestApp, user: Uuid) -> String {
 async fn deleting_needs_a_token_issued_in_the_last_five_minutes() {
     let db = need_db!();
     let app = start(db, None, |_| {}).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let thread = app.thread(&token).await;
     let old = token_older_than_five_minutes(&app, user);
     let (s, body) = app.delete(&old, "/v1/me").await;
@@ -314,8 +336,8 @@ async fn deleting_needs_a_token_issued_in_the_last_five_minutes() {
 async fn the_request_removes_secrets_link_and_devices_at_once_and_refuses_the_rest() {
     let db = need_db!();
     let app = start(db, None, |_| {}).await;
-    let (user, token) = app.user();
-    let (other, other_token) = app.user();
+    let (user, token) = app.user().await;
+    let (other, other_token) = app.user().await;
     put_secret(
         &app,
         &token,
@@ -331,6 +353,7 @@ async fn the_request_removes_secrets_link_and_devices_at_once_and_refuses_the_re
     )
     .await;
     put_device(&app, &token).await;
+    put_model_rows(&app, user).await;
     let running = app.thread_with_repo(&token).await;
     let cold = app.thread(&token).await;
     let others = app.thread(&other_token).await;
@@ -341,7 +364,15 @@ async fn the_request_removes_secrets_link_and_devices_at_once_and_refuses_the_re
     assert_eq!(me["limits"]["deletes_sign_in"], false, "no admin key");
     let before = rows_of(&app, other).await;
     let mine = rows_of(&app, user).await;
-    for table in ["user_secrets", "devices", "github_links", "user_settings"] {
+    for table in [
+        "user_secrets",
+        "devices",
+        "github_links",
+        "user_settings",
+        "model_accounts",
+        "chatgpt_hosts",
+        "chatgpt_sign_ins",
+    ] {
         assert!(mine.iter().any(|(t, _)| *t == table), "{table}: {mine:?}");
     }
 
@@ -356,6 +387,9 @@ async fn the_request_removes_secrets_link_and_devices_at_once_and_refuses_the_re
         "github_links",
         "github_installations",
         "github_installation_repos",
+        "model_accounts",
+        "chatgpt_hosts",
+        "chatgpt_sign_ins",
     ] {
         assert!(!rows.iter().any(|(t, _)| *t == table), "{table}: {rows:?}");
     }
@@ -401,7 +435,7 @@ async fn the_request_removes_secrets_link_and_devices_at_once_and_refuses_the_re
 async fn an_old_token_stays_refused_and_a_new_sign_in_starts_an_empty_account() {
     let db = need_db!();
     let app = start(db, None, |_| {}).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     app.thread(&token).await;
     app.intervals(&token, 7200, 86_400).await;
     assert_eq!(app.delete(&token, "/v1/me").await.0, 202);
@@ -422,6 +456,18 @@ async fn an_old_token_stays_refused_and_a_new_sign_in_starts_an_empty_account() 
     let (s, list) = app.get(&fresh, "/v1/threads").await;
     assert_eq!(s, 200);
     assert_eq!(list["threads"], json!([]));
+    // Nothing of the old account is left, its model key included.
+    let (s, accounts) = app.get(&fresh, "/v1/model-accounts").await;
+    assert_eq!(s, 200);
+    assert!(
+        accounts["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p.get("key").is_none())
+    );
+    app.connect_key(user, &nanode_proto::ModelProvider::Anthropic, USER_ANTHROPIC_KEY)
+        .await;
     app.thread(&fresh).await;
 
     // Deleting again starts again on what there is.
@@ -453,7 +499,7 @@ async fn an_old_token_stays_refused_and_a_new_sign_in_starts_an_empty_account() 
 async fn while_deleting_no_machine_gets_a_secret_or_a_credential_or_wakes() {
     let db = need_db!();
     let app = start(db, None, |_| {}).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     put_secret(
         &app,
         &token,
@@ -527,7 +573,7 @@ async fn with_the_admin_key_the_sign_in_user_goes_last() {
     let (admin, url) = Admin::start(200).await;
     let key = secret_key();
     let app = start(db, Some((url, key.clone())), |_| {}).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let (s, me) = app.get(&token, "/v1/me").await;
     assert_eq!(s, 200);
     assert_eq!(me["limits"]["deletes_sign_in"], true);
@@ -562,8 +608,8 @@ async fn a_user_deleted_in_the_dashboard_is_deleted_as_an_account() {
     let db = need_db!();
     // The test's daemon does not answer `shutdown`.
     let app = start(db, None, |t| t.shutdown_wait = Duration::from_millis(200)).await;
-    let (user, token) = app.user();
-    let (other, other_token) = app.user();
+    let (user, token) = app.user().await;
+    let (other, other_token) = app.user().await;
     put_secret(
         &app,
         &token,
@@ -660,7 +706,7 @@ async fn a_deletion_interrupted_after_each_step_is_carried_on_by_a_later_tick() 
         t.account_retry_max = Duration::from_millis(50);
     })
     .await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let thread = app.thread(&token).await;
     put_secret(&app, &token, "API_KEY", "val-1").await;
 
@@ -738,8 +784,8 @@ async fn two_ticks_at_once_do_no_harm() {
     let db = need_db!();
     let (admin, url) = Admin::start(200).await;
     let app = start(db, Some((url, secret_key())), |_| {}).await;
-    let (user, token) = app.user();
-    let (other, other_token) = app.user();
+    let (user, token) = app.user().await;
+    let (other, other_token) = app.user().await;
     for _ in 0..3 {
         app.thread(&token).await;
     }
@@ -802,8 +848,8 @@ async fn wait_done(app: &TestApp, user: Uuid) {
 async fn a_hanging_store_holds_up_neither_the_tick_nor_another_users_deletion() {
     let db = need_db!();
     let (app, odd) = start_odd(db, None, |_| {}).await;
-    let (stuck, stuck_token) = app.user();
-    let (other, other_token) = app.user();
+    let (stuck, stuck_token) = app.user().await;
+    let (other, other_token) = app.user().await;
     for token in [&stuck_token, &other_token] {
         assert_eq!(app.get(token, "/v1/me").await.0, 200);
     }
@@ -828,8 +874,8 @@ async fn a_hanging_sign_in_provider_holds_up_neither_the_tick_nor_another_users_
     let db = need_db!();
     let (admin, url) = Admin::start(200).await;
     let app = start(db, Some((url, secret_key())), |_| {}).await;
-    let (stuck, stuck_token) = app.user();
-    let (other, other_token) = app.user();
+    let (stuck, stuck_token) = app.user().await;
+    let (other, other_token) = app.user().await;
     for token in [&stuck_token, &other_token] {
         assert_eq!(app.get(token, "/v1/me").await.0, 200);
     }
@@ -858,7 +904,7 @@ async fn a_refused_admin_key_is_not_tried_again_every_tick() {
     let db = need_db!();
     let (admin, url) = Admin::start(401).await;
     let app = start(db, Some((url, secret_key())), |_| {}).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     assert_eq!(app.delete(&token, "/v1/me").await.0, 202);
     let ok = tokio::time::timeout(WAIT, async {
         while admin.calls() == 0 {
@@ -888,7 +934,7 @@ async fn a_refused_admin_key_is_not_tried_again_every_tick() {
 async fn a_listing_that_keeps_naming_an_undeletable_object_ends_the_pass() {
     let db = need_db!();
     let (app, odd) = start_odd(db, None, |_| {}).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     assert_eq!(app.get(&token, "/v1/me").await.0, 200);
     let thread = Uuid::new_v4();
     app.objects.insert(&format!("artifacts/{user}/{thread}/a1"), "x");
@@ -977,8 +1023,12 @@ async fn write_late_rows(app: &TestApp, user: Uuid) {
         )
         .await
         .unwrap();
+    put_model_rows(app, user).await;
     let rows = rows_of(app, user).await;
     for table in [
+        "model_accounts",
+        "chatgpt_hosts",
+        "chatgpt_sign_ins",
         "user_settings",
         "user_secrets",
         "devices",
@@ -998,7 +1048,7 @@ async fn write_late_rows(app: &TestApp, user: Uuid) {
 async fn rows_written_while_the_deletion_ran_do_not_outlive_it() {
     let db = need_db!();
     let app = start(db, None, |_| {}).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     assert_eq!(app.get(&token, "/v1/me").await.0, 200);
     hold_passes_at_the_objects(&app, user);
     let store = &app.core.store;
@@ -1023,7 +1073,7 @@ async fn rows_written_while_the_deletion_ran_do_not_outlive_it() {
 async fn a_link_being_written_cannot_land_after_the_last_step() {
     let db = need_db!();
     let app = start(db, None, |_| {}).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     assert_eq!(app.get(&token, "/v1/me").await.0, 200);
     hold_passes_at_the_objects(&app, user);
     let store = app.core.store.clone();
@@ -1083,7 +1133,7 @@ async fn a_link_being_written_cannot_land_after_the_last_step() {
 async fn the_sockets_are_closed_when_the_caller_hangs_up_before_the_answer() {
     let db = need_db!();
     let app = start(db, None, |_| {}).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let thread = app.thread(&token).await;
     let mut socket = ClientConn::open(&app, &token).await;
     // The request's step waits for the thread's row.
@@ -1117,7 +1167,7 @@ async fn the_sockets_are_closed_when_the_caller_hangs_up_before_the_answer() {
 async fn the_auth_op_is_refused_while_the_account_is_being_deleted() {
     let db = need_db!();
     let app = start(db, None, |_| {}).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let mut socket = ClientConn::open(&app, &token).await;
     // Let the tick the opening started find nothing, so no pass of the
     // deletion below closes the socket before the `auth` op does.
@@ -1164,7 +1214,7 @@ async fn the_auth_op_is_refused_while_the_account_is_being_deleted() {
 async fn a_daemon_that_reconnects_while_its_account_is_being_deleted_is_refused() {
     let db = need_db!();
     let app = start(db, None, |_| {}).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (daemon, welcome) = app.running_daemon(&token, thread).await;
     drop(daemon);
@@ -1181,7 +1231,7 @@ async fn a_daemon_that_reconnects_while_its_account_is_being_deleted_is_refused(
 async fn a_socket_that_registers_while_the_deletion_starts_is_closed() {
     let db = need_db!();
     let app = start(db, None, |_| {}).await;
-    let (user, token) = app.user();
+    let (user, token) = app.bare_user();
     // The socket's first sight of the user writes the sign-in user's
     // stand-in row; holding that write keeps the socket between its first
     // check and its registration.
@@ -1209,8 +1259,8 @@ async fn over_the_limit_is_429_with_retry_after_and_admitted_after_that_long() {
         t.user_request_burst = 3;
     })
     .await;
-    let (_, token) = app.user();
-    let (_, other) = app.user();
+    let (_, token) = app.user().await;
+    let (_, other) = app.user().await;
     for _ in 0..3 {
         assert_eq!(app.get(&token, "/v1/me").await.0, 200);
     }
@@ -1245,7 +1295,7 @@ async fn messages_on_an_open_socket_draw_from_the_users_limit() {
         t.user_request_burst = 3;
     })
     .await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     // The upgrade is one; two pings make three.
     let mut socket = ClientConn::open(&app, &token).await;
     for n in 0..2 {

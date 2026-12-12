@@ -13,6 +13,9 @@ public struct ErrorCode: OpenEnum, Error {
     public static let settingOutOfRange: Self = "setting_out_of_range"
     public static let unknownModel: Self = "unknown_model"
     public static let repoNotAccessible: Self = "repo_not_accessible"
+    public static let modelAccountMissing: Self = "model_account_missing"
+    public static let invalidAPIKey: Self = "invalid_api_key"
+    public static let planNotEligible: Self = "plan_not_eligible"
     public static let unauthorized: Self = "unauthorized"
     public static let threadNotFound: Self = "thread_not_found"
     public static let approvalNotFound: Self = "approval_not_found"
@@ -41,6 +44,7 @@ public struct ErrorCode: OpenEnum, Error {
     public static let proxyUnauthorized: Self = "proxy_unauthorized"
     public static let budgetExceeded: Self = "budget_exceeded"
     public static let overloaded: Self = "overloaded"
+    public static let usageLimit: Self = "usage_limit"
     public static let modelError: Self = "model_error"
     public static let modelRetry: Self = "model_retry"
     public static let modelRetryExhausted: Self = "model_retry_exhausted"
@@ -74,6 +78,9 @@ public struct ErrorCode: OpenEnum, Error {
         .settingOutOfRange,
         .unknownModel,
         .repoNotAccessible,
+        .modelAccountMissing,
+        .invalidAPIKey,
+        .planNotEligible,
         .unauthorized,
         .threadNotFound,
         .approvalNotFound,
@@ -102,6 +109,7 @@ public struct ErrorCode: OpenEnum, Error {
         .proxyUnauthorized,
         .budgetExceeded,
         .overloaded,
+        .usageLimit,
         .modelError,
         .modelRetry,
         .modelRetryExhausted,
@@ -135,7 +143,9 @@ public struct ErrorCode: OpenEnum, Error {
     /// a code that only appears in a turn, a notice or the daemon protocol.
     public var httpStatus: Int? {
         switch self {
-        case .invalidRequest, .settingOutOfRange, .unknownModel, .repoNotAccessible: 400
+        case .invalidRequest, .settingOutOfRange, .unknownModel, .repoNotAccessible, .modelAccountMissing,
+            .invalidAPIKey, .planNotEligible:
+            400
         case .unauthorized: 401
         case .recentSignInRequired, .notAllowed: 403
         case .threadNotFound, .approvalNotFound, .artifactNotFound, .terminalNotFound, .pathNotFound, .notFound:
@@ -146,7 +156,7 @@ public struct ErrorCode: OpenEnum, Error {
         case .payloadTooLarge: 413
         case .rateLimited: 429
         case .internal: 500
-        case .githubError: 502
+        case .githubError, .modelError: 502
         case .unavailable: 503
         default: nil
         }

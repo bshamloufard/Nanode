@@ -1,7 +1,13 @@
-//! Reading a Messages request body as far as the proxy needs: the model, the
-//! fields that could reach another model, the thinking setting and the
-//! effort. The body is forwarded byte for byte unless the thinking step of
-//! decision 0010 or the thread's effort changes it.
+//! Reading a request body as far as the proxy needs: the model, the fields
+//! that could reach another model, the thinking setting and the effort. The
+//! body is forwarded byte for byte unless the thinking step of decision
+//! 0010, the thread's effort or a ChatGPT plan's rules change it.
+//!
+//! The same reading serves Anthropic's Messages and OpenAI's Responses: the
+//! effort is `output_config.effort` in one and `reasoning.effort` in the
+//! other. A call on a ChatGPT plan also drops the fields the plan does not
+//! take and sets `store: false` and `stream: true`, which the plan requires
+//! (decision 0031).
 //!
 //! The top level is read as a list of keys with their raw JSON values, so
 //! nothing below it is parsed or copied, and a key that appears twice is
@@ -54,11 +60,49 @@ pub(super) struct Rules<'a> {
     pub allowed_models: &'a [String],
     /// Apply decision 0010's thinking step.
     pub rewrite_thinking: bool,
-    /// The thread's effort, set as `output_config.effort` on every call. It
+    /// The thread's effort, set as `{effort_key}.effort` on every call. It
     /// changes only between turns, so it never breaks the prompt cache
     /// inside one. `None` leaves the body's own.
     pub effort: Option<&'a str>,
+    /// The object the effort goes in: `output_config` (Anthropic) or
+    /// `reasoning` (OpenAI).
+    pub effort_key: &'static str,
+    /// The call runs on a ChatGPT plan: apply its rules ([`PLAN_DROPPED`]).
+    pub plan: bool,
+    /// OpenAI's Responses: refuse what OpenAI bills outside the call's
+    /// token usage, which the meter could not see or hold to a budget
+    /// (built-in tools, background runs, stored prompts).
+    pub responses: bool,
 }
+
+/// The tool types a Responses call may declare: the harness's own tools,
+/// run in the sandbox. OpenAI's built-in tools (web search, code
+/// interpreter, file search, image generation, …) bill per use, outside the
+/// usage the meter reads.
+const RESPONSES_TOOL_TYPES: &[&str] = &["function", "custom"];
+
+/// Fields a ChatGPT plan's Responses call refuses, dropped from the body
+/// (OpenAI's rules for using a plan in another app). `service_tier` would
+/// ask for a speed the plan does not sell.
+pub(super) const PLAN_DROPPED: &[&str] = &[
+    "background",
+    "conversation",
+    "max_output_tokens",
+    "max_tool_calls",
+    "metadata",
+    "moderation",
+    "multi_agent",
+    "previous_response_id",
+    "prompt",
+    "prompt_cache_retention",
+    "safety_identifier",
+    "service_tier",
+    "temperature",
+    "top_logprobs",
+    "top_p",
+    "truncation",
+    "user",
+];
 
 /// Check the body and apply the thinking step.
 pub(super) fn check(body: Bytes, rules: &Rules<'_>) -> Result<Checked, Refused> {
@@ -97,10 +141,31 @@ pub(super) fn check(body: Bytes, rules: &Rules<'_>) -> Result<Checked, Refused> 
                 "a tool that names a model is not allowed: a thread calls only its own model.",
             ));
         }
+        if rules.responses
+            && let Some(kind) = tools
+                .iter()
+                .map(|t| t.kind.as_deref().unwrap_or(""))
+                .find(|k| !RESPONSES_TOOL_TYPES.contains(k))
+        {
+            return Err(Refused::invalid(format!(
+                "tool type {kind:?} is not allowed: only function and custom tools are."
+            )));
+        }
+    }
+    if rules.responses {
+        if top.get("background").is_some_and(|v| v.get().trim() != "false") {
+            return Err(Refused::invalid(
+                "background is not allowed: a call is answered while it runs.",
+            ));
+        }
+        if top.get("prompt").is_some() {
+            return Err(Refused::invalid("prompt (a stored prompt) is not allowed."));
+        }
     }
 
     let max_tokens = top
         .get("max_tokens")
+        .or_else(|| top.get("max_output_tokens"))
         .and_then(|v| serde_json::from_str::<i64>(v.get()).ok());
     let mut changes: Vec<(&'static str, Option<String>)> = Vec::new();
 
@@ -121,18 +186,29 @@ pub(super) fn check(body: Bytes, rules: &Rules<'_>) -> Result<Checked, Refused> 
     }
 
     if let Some(effort) = rules.effort {
-        let mut config = match top.get("output_config") {
+        let key = rules.effort_key;
+        let mut config = match top.get(key) {
             None => serde_json::Map::new(),
             Some(raw) => serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw.get())
-                .map_err(|_| Refused::invalid("output_config must be an object"))?,
+                .map_err(|_| Refused::invalid(format!("{key} must be an object")))?,
         };
         if config.get("effort").and_then(|v| v.as_str()) != Some(effort) {
             config.insert("effort".to_owned(), serde_json::Value::from(effort));
             // A map of JSON values always serialises.
-            changes.push((
-                "output_config",
-                Some(serde_json::Value::Object(config).to_string()),
-            ));
+            changes.push((key, Some(serde_json::Value::Object(config).to_string())));
+        }
+    }
+
+    if rules.plan {
+        for key in PLAN_DROPPED {
+            if top.get(key).is_some() {
+                changes.push((key, None));
+            }
+        }
+        for (key, value) in [("store", "false"), ("stream", "true")] {
+            if top.get(key).map(|v| v.get().trim()) != Some(value) {
+                changes.push((key, Some(value.to_owned())));
+            }
         }
     }
 
@@ -154,6 +230,8 @@ pub(super) fn check(body: Bytes, rules: &Rules<'_>) -> Result<Checked, Refused> 
 struct ToolHead {
     #[serde(default)]
     model: Option<IgnoredAny>,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -265,8 +343,89 @@ mod tests {
                 allowed_models: &allowed,
                 rewrite_thinking: rewrite,
                 effort,
+                effort_key: "output_config",
+                plan: false,
+                responses: false,
             },
         )
+    }
+
+    #[test]
+    fn a_plan_call_drops_what_the_plan_refuses() {
+        let allowed = vec!["gpt-6.2-sol".to_owned()];
+        let out = check(
+            Bytes::from_static(
+                br#"{"model":"gpt-6.2-sol","input":[],"temperature":0.2,"max_output_tokens":9,"store":true,"previous_response_id":"r","reasoning":{"effort":"low","summary":"auto"},"service_tier":"priority"}"#,
+            ),
+            &Rules {
+                thread_model: "gpt-6.2-sol",
+                allowed_models: &allowed,
+                rewrite_thinking: false,
+                effort: Some("high"),
+                effort_key: "reasoning",
+                plan: true,
+                responses: true,
+            },
+        )
+        .unwrap();
+        assert!(out.rewritten);
+        assert_eq!(out.max_tokens, Some(9));
+        let v: serde_json::Value = serde_json::from_slice(&out.body).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"model":"gpt-6.2-sol","input":[],"store":false,
+                "reasoning":{"effort":"high","summary":"auto"},"stream":true})
+        );
+        // Already plan-shaped: the same bytes.
+        let body = r#"{"model":"gpt-6.2-sol","store":false,"stream":true}"#;
+        let out = check(
+            Bytes::from(body),
+            &Rules {
+                thread_model: "gpt-6.2-sol",
+                allowed_models: &allowed,
+                rewrite_thinking: false,
+                effort: None,
+                effort_key: "reasoning",
+                plan: true,
+                responses: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(out.body, body.as_bytes());
+    }
+
+    #[test]
+    fn a_responses_call_uses_only_what_the_meter_sees() {
+        let allowed = vec!["gpt-6.2-sol".to_owned()];
+        let run = |body: &'static str| {
+            check(
+                Bytes::from_static(body.as_bytes()),
+                &Rules {
+                    thread_model: "gpt-6.2-sol",
+                    allowed_models: &allowed,
+                    rewrite_thinking: false,
+                    effort: None,
+                    effort_key: "reasoning",
+                    plan: false,
+                    responses: true,
+                },
+            )
+        };
+        assert!(run(r#"{"model":"gpt-6.2-sol","tools":[{"type":"function","name":"bash"},{"type":"custom","name":"x"}]}"#).is_ok());
+        assert!(run(r#"{"model":"gpt-6.2-sol","background":false}"#).is_ok());
+        for bad in [
+            r#"{"model":"gpt-6.2-sol","tools":[{"type":"function","name":"bash"},{"type":"web_search"}]}"#,
+            r#"{"model":"gpt-6.2-sol","tools":[{"type":"code_interpreter","container":{"type":"auto"}}]}"#,
+            r#"{"model":"gpt-6.2-sol","tools":[{"name":"untyped"}]}"#,
+            r#"{"model":"gpt-6.2-sol","background":true}"#,
+            r#"{"model":"gpt-6.2-sol","prompt":{"id":"pmpt_1"}}"#,
+        ] {
+            assert_eq!(
+                run(bad).unwrap_err().code,
+                nanode_proto::codes::INVALID_REQUEST,
+                "{bad}"
+            );
+        }
     }
 
     #[test]

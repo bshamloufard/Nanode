@@ -175,12 +175,17 @@ cat >"$RUN/rates.json" <<'EOF'
   "sizes": { "local": { "vcpus": 1, "memory_gib": 1, "disk_gib": 1 } } } } }
 EOF
 
+# Threads on Anthropic's models run in Claude Code: the `claude` on PATH.
+CLAUDE_BIN="$(command -v claude || true)"
+[ -n "$CLAUDE_BIN" ] || echo "warning: no claude on PATH, so threads on Anthropic's models will not start" >&2
+
 # Only the dev user may use this stack (NANODE_ALLOWED_USERS).
 PORT="$PORT" NANODE_BIND_ADDR=127.0.0.1 PUBLIC_BASE_URL="http://127.0.0.1:$PORT" DATABASE_URL="$DATABASE_URL" \
   NANODE_ALLOWED_USERS="$EMAIL" \
   NANODE_SANDBOX_PROVIDER=local NANODE_ALLOW_INSECURE_LOCAL_PROVIDER=1 NANODE_SANDBOX_SIZE=local \
   NANODE_LOCAL_SANDBOX_ROOT="$RUN/sb" NANODE_LOCAL_DAEMON_BIN="$PWD/target/debug/nanoded" \
   NANODE_LOCAL_PI_BIN="$PWD/harness/node_modules/.bin/pi" NANODE_LOCAL_EXTENSION_DIR="$PWD/extensions/nanode" \
+  NANODE_LOCAL_CLAUDE_BIN="$CLAUDE_BIN" \
   NANODE_RATES_FILE="$RUN/rates.json" NANODE_MAX_SANDBOXES="${NANODE_MAX_SANDBOXES:-0}" \
   DAEMON_TOKEN_SIGNING_KEY="$(head -c 32 /dev/urandom | base64)" \
   PROXY_TOKEN_SIGNING_KEY="$(head -c 32 /dev/urandom | base64)" \
@@ -207,6 +212,12 @@ psql -q "$DATABASE_URL" -c "insert into auth.users (id, email) values ('$USER_ID
 export NANODE_URL="http://127.0.0.1:$PORT" NANODE_CONFIG_DIR="$RUN/client"
 nanode() { target/debug/nanode "$@"; }
 nanode login --email "$EMAIL" --password "$PASSWORD" >/dev/null
+# The operator holds no model key (decision 0033): the dev user connects
+# the fake Anthropic's key as their own, as on the Models page.
+access_token="$(sed -n 's/.*"access_token" *: *"\([^"]*\)".*/\1/p' "$NANODE_CONFIG_DIR/session.json")"
+curl -sf -o /dev/null -X PUT -H "Authorization: Bearer $access_token" -H 'Content-Type: application/json' \
+  --data-binary "{\"key\":\"$NANODE_FAKES_USER_ANTHROPIC_KEY\"}" "$NANODE_URL/v1/model-accounts/anthropic/api-key" ||
+  { echo "connecting the dev user's Anthropic key failed" >&2; exit 1; }
 GITHUB_SESSION="${NANODE_FAKES_GITHUB_USERS##*:}"
 coproc LINK { nanode github link --json; }
 link_pid=$LINK_PID

@@ -8,6 +8,7 @@ mod agents;
 mod browser;
 mod calls;
 mod capsule;
+mod claude;
 mod conn;
 mod core;
 mod desktop;
@@ -17,6 +18,7 @@ mod forwarder;
 mod gitsetup;
 mod harness;
 mod items;
+mod mcp;
 mod messages;
 mod outbox;
 mod piconfig;
@@ -48,8 +50,8 @@ use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
 use crate::settings::{
-    DEFAULT_EXTENSION_DIR, DEFAULT_HOME, DEFAULT_PI_BIN, DEFAULT_WORKSPACE, Settings, TestLimits,
-    path_setting,
+    DEFAULT_CLAUDE_BIN, DEFAULT_EXTENSION_DIR, DEFAULT_HOME, DEFAULT_PI_BIN, DEFAULT_WORKSPACE, Settings,
+    TestLimits, path_setting,
 };
 
 /// Prefix of the variables the daemon removes from its own environment.
@@ -76,6 +78,8 @@ struct Args {
     workspace: Option<PathBuf>,
     #[arg(long, hide = true)]
     pi_bin: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    claude_bin: Option<PathBuf>,
     #[arg(long, hide = true)]
     extension_dir: Option<PathBuf>,
     #[arg(long, hide = true)]
@@ -170,6 +174,7 @@ fn main() -> ExitCode {
         home: path_setting(args.home.clone(), "NANODE_HOME", DEFAULT_HOME),
         workspace: path_setting(args.workspace.clone(), "NANODE_WORKSPACE", DEFAULT_WORKSPACE),
         pi_bin: path_setting(args.pi_bin.clone(), "NANODE_PI_BIN", DEFAULT_PI_BIN),
+        claude_bin: path_setting(args.claude_bin.clone(), "NANODE_CLAUDE_BIN", DEFAULT_CLAUDE_BIN),
         extension_dir: path_setting(
             args.extension_dir.clone(),
             "NANODE_EXTENSION_DIR",
@@ -310,10 +315,22 @@ fn run(boot_file: PathBuf, settings: Settings) -> anyhow::Result<()> {
             .await
             .context("starting the forwarder")?;
         tracing::info!(%forwarder, "forwarder listening");
+        // Nanode's tools for Claude Code, reached by `claude` as the agent
+        // user too.
+        let mcp = mcp::Server::start(socket::path(&settings.home), &closed)
+            .await
+            .context("starting the MCP server")?;
 
         let boot_id = Uuid::new_v4();
-        let (core_tx, core_task, terminals) =
-            core::start(settings, users, firewall, boot_id, stop_tx, target_tx, forwarder);
+        let (core_tx, core_task, terminals) = core::start(
+            settings,
+            users,
+            firewall,
+            boot_id,
+            stop_tx,
+            target_tx,
+            core::Servers { forwarder, mcp },
+        );
         let daemon = conn::Daemon::start(
             boot_file,
             home,
@@ -360,6 +377,8 @@ fn scrub_environment(boot_file: &Path, settings: &Settings) -> Option<String> {
         .arg(&settings.workspace)
         .arg("--pi-bin")
         .arg(&settings.pi_bin)
+        .arg("--claude-bin")
+        .arg(&settings.claude_bin)
         .arg("--extension-dir")
         .arg(&settings.extension_dir);
     if let Some(user) = &settings.agent_user {

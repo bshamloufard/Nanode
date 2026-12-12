@@ -141,7 +141,7 @@ async fn task_events_are_taken_with_or_without_a_turn() {
     let db = need_db!();
     let pushes = Arc::new(PushLog::default());
     let app = TestApp::start_with_push(db, |_| {}, pushes.clone()).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let used = row(&app, thread).await.last_used_at;
@@ -222,7 +222,7 @@ fn task_list() -> Vec<TaskInfo> {
 async fn status_tasks_reach_caught_up_and_go_with_the_machine() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     assert!(caught_up(&app, &token, thread).await.tasks.is_empty());
@@ -273,7 +273,7 @@ async fn status_tasks_reach_caught_up_and_go_with_the_machine() {
 async fn task_routes_are_forwarded() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let used = row(&app, thread).await.last_used_at;
@@ -394,7 +394,7 @@ async fn task_routes_are_forwarded() {
 async fn caught_up_tasks_follow_the_task_events() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let ts_of = |ty: &'static str| {
@@ -476,7 +476,7 @@ async fn caught_up_tasks_follow_the_task_events() {
 async fn status_tasks_are_capped() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let base = chrono::Utc::now() - chrono::Duration::hours(1);
@@ -527,8 +527,8 @@ async fn status_tasks_are_capped() {
 async fn task_routes_are_refused_before_the_daemon() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
-    let (_, other) = app.user();
+    let (_, token) = app.user().await;
+    let (_, other) = app.user().await;
     let cold = app.thread(&token).await;
     let routes = |t: Uuid| {
         [
@@ -597,7 +597,7 @@ async fn task_routes_are_refused_before_the_daemon() {
 async fn an_item_with_agent_id_round_trips() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let turn = open_turn(&app, &mut d, thread, 1).await;
@@ -671,7 +671,7 @@ fn start_params(title: &str) -> Value {
 async fn thread_start_starts_a_thread() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let parent = app.thread_with_repo(&token).await;
     let (status, body) = app
         .patch(
@@ -805,7 +805,7 @@ async fn thread_start_starts_a_thread() {
 async fn a_started_thread_runs_its_trigger() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let parent = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, parent).await;
     open_turn(&app, &mut d, parent, 1).await;
@@ -879,7 +879,7 @@ async fn an_orphaned_started_thread_still_cannot_start_threads() {
     let db = need_db!();
     // The test's daemon does not answer `shutdown`.
     let app = TestApp::start_with(db, |t| t.shutdown_wait = Duration::from_millis(200)).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let parent = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, parent).await;
     open_turn(&app, &mut d, parent, 1).await;
@@ -934,7 +934,7 @@ async fn an_orphaned_started_thread_still_cannot_start_threads() {
 async fn concurrent_thread_starts_respect_the_limit() {
     let db = need_db!();
     let app = TestApp::start_with(db, |t| t.thread_spawn_limit = 2).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let parent = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, parent).await;
     open_turn(&app, &mut d, parent, 1).await;
@@ -979,7 +979,7 @@ async fn concurrent_thread_starts_respect_the_limit() {
 async fn thread_start_while_the_turn_completes() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let parent = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, parent).await;
     let turn = open_turn(&app, &mut d, parent, 1).await;
@@ -1032,7 +1032,7 @@ async fn thread_start_while_the_turn_completes() {
 async fn thread_start_is_refused_without_an_open_turn_or_past_the_limit() {
     let db = need_db!();
     let app = TestApp::start_with(db, |t| t.thread_spawn_limit = 2).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let parent = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, parent).await;
     let res = request(&mut d, 1, "k-1", "thread.start", start_params("A")).await;
@@ -1061,7 +1061,7 @@ async fn thread_start_is_refused_without_an_open_turn_or_past_the_limit() {
 async fn thread_start_checks_its_params_and_the_repository() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let parent = app.thread_with_repo(&token).await;
     let (mut d, _) = app.running_daemon(&token, parent).await;
     open_turn(&app, &mut d, parent, 1).await;
@@ -1159,7 +1159,7 @@ async fn thread_start_checks_its_params_and_the_repository() {
 async fn a_parent_without_a_repository_takes_no_base_branch() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let parent = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, parent).await;
     open_turn(&app, &mut d, parent, 1).await;
@@ -1184,7 +1184,7 @@ async fn a_parent_without_a_repository_takes_no_base_branch() {
 async fn a_started_thread_drops_an_effort_its_model_no_longer_takes() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let parent = app.thread(&token).await;
     sqlx::query("UPDATE threads SET effort = 'no-such-effort' WHERE id = $1")
         .bind(parent)
@@ -1195,7 +1195,7 @@ async fn a_started_thread_drops_an_effort_its_model_no_longer_takes() {
     open_turn(&app, &mut d, parent, 1).await;
     let child = started_id(&request(&mut d, 1, "k-1", "thread.start", start_params("t")).await);
     let child = row(&app, child).await;
-    assert_eq!(child.model, app.core.config.anthropic.default_model);
+    assert_eq!(child.model, app.core.config.default_model);
     assert_eq!(child.effort, None);
 }
 
@@ -1205,7 +1205,7 @@ async fn a_started_thread_drops_an_effort_its_model_no_longer_takes() {
 async fn a_started_thread_waits_for_a_slot() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let (status, body) = app
         .patch(&token, "/v1/me/settings", json!({ "max_active_threads": 1 }))
         .await;
@@ -1229,8 +1229,8 @@ async fn a_started_thread_waits_for_a_slot() {
 async fn create_thread_takes_a_parent() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
-    let (_, other) = app.user();
+    let (_, token) = app.user().await;
+    let (_, other) = app.user().await;
     let parent = app.thread(&token).await;
     let child = Uuid::new_v4();
     let (status, t) = app
@@ -1297,11 +1297,12 @@ async fn create_thread_takes_a_parent() {
                 user_id: user,
                 title: "t".to_owned(),
                 repo: None,
-                model: app.core.config.anthropic.default_model.clone(),
+                model: app.core.config.default_model.clone(),
                 effort: None,
                 message: None,
                 parent_thread_id: Some(gone),
                 spawned: false,
+                harness: nanode_proto::Harness::Pi,
             })
             .await
             .unwrap();
@@ -1329,7 +1330,7 @@ async fn create_thread_takes_a_parent() {
 async fn a_deleted_parent_leaves_its_children() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let parent = app.thread(&token).await;
     let child = Uuid::new_v4();
     let (status, body) = app

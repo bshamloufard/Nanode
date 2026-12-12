@@ -27,7 +27,7 @@ async fn states(app: &TestApp, thread: Uuid) -> Vec<String> {
 async fn a_thread_created_with_a_message_is_answered_waking() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let id = Uuid::new_v4();
     let (code, body) = app
         .post(
@@ -45,7 +45,7 @@ async fn a_thread_created_with_a_message_is_answered_waking() {
 async fn a_message_wakes_a_cold_thread_and_the_daemon_makes_it_active() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     assert_eq!(app.state(thread).await, "cold");
     let (_d, w) = app.running_daemon(&token, thread).await;
@@ -69,7 +69,7 @@ async fn a_message_wakes_a_cold_thread_and_the_daemon_makes_it_active() {
 async fn simultaneous_wakes_make_one_sandbox() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let wakes: Vec<_> = (0..8)
         .map(|_| {
@@ -99,7 +99,7 @@ async fn simultaneous_wakes_make_one_sandbox() {
 async fn a_transient_provider_failure_is_retried() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     app.provider.with(|s| s.transient = 2);
     app.message(&token, thread, "m-1", "hi").await;
@@ -121,7 +121,7 @@ async fn a_wake_that_never_gets_a_daemon_ends_failed_with_sandboxes_destroyed() 
         t.max_wake_attempts = 2;
     })
     .await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     app.message(&token, thread, "m-1", "hi").await;
     app.provider.boot(1).await;
@@ -169,7 +169,7 @@ async fn a_wake_that_never_gets_a_daemon_ends_failed_with_sandboxes_destroyed() 
 async fn a_fatal_provider_error_fails_the_thread() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     app.provider.with(|s| s.fatal = true);
     app.message(&token, thread, "m-1", "hi").await;
@@ -182,7 +182,7 @@ async fn a_fatal_provider_error_fails_the_thread() {
 async fn no_capacity_leaves_the_thread_waiting_and_the_tick_wakes_it() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     app.provider.with(|s| s.capacity = true);
     app.message(&token, thread, "m-1", "hi").await;
@@ -199,7 +199,7 @@ async fn no_capacity_leaves_the_thread_waiting_and_the_tick_wakes_it() {
 async fn the_user_cap_makes_threads_wait_for_a_slot() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let r = app
         .http
         .patch(app.url("/v1/me/settings"))
@@ -234,7 +234,7 @@ async fn the_user_cap_makes_threads_wait_for_a_slot() {
 async fn a_machine_created_for_a_superseded_wake_is_destroyed() {
     let db = need_db!();
     let app = TestApp::start_with(db, |t| t.waking_deadline = Duration::from_millis(300)).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let gate = app.provider.create_gate.lock().await;
     app.message(&token, thread, "m-1", "hi").await;
@@ -310,7 +310,7 @@ async fn a_machine_created_for_a_superseded_wake_is_destroyed() {
 async fn a_slow_wake_does_not_hold_up_the_rest_of_the_tick() {
     let db = need_db!();
     let app = TestApp::start_with(db, |t| t.daemon_lost_after = Duration::from_millis(300)).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     // Thread b's daemon goes away.
     let b = app.thread(&token).await;
     let (d, _) = app.running_daemon(&token, b).await;
@@ -340,7 +340,7 @@ async fn a_slow_wake_does_not_hold_up_the_rest_of_the_tick() {
 async fn after_a_restart_daemons_get_the_full_interval_to_reconnect() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, w) = app.running_daemon(&token, thread).await;
     let input = app
@@ -406,7 +406,7 @@ async fn after_a_restart_daemons_get_the_full_interval_to_reconnect() {
 async fn a_daemon_gone_for_too_long_closes_the_turn_and_restores_the_thread() {
     let db = need_db!();
     let app = TestApp::start_with(db, |t| t.daemon_lost_after = Duration::from_millis(300)).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let input = app
@@ -479,7 +479,7 @@ async fn turn_limits_abort_then_declare_the_daemon_lost() {
         t.abort_grace = Duration::from_millis(300);
     })
     .await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let input = app

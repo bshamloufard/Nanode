@@ -215,10 +215,21 @@ async fn restore_in(
     let (name, log) = session_from(&file(&manifest.harness.session.blob))?;
     let cwd = pi_cwd();
     let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
-    let log = rewrite_cwd(&log, &cwd)?;
+    let (path, log) = if ctx.harness == nanode_proto::Harness::ClaudeCode {
+        // Claude Code is resumed from the transcript's path: it goes in
+        // the project directory of the directory it runs in.
+        let dir = ctx.sessions_dir.join(crate::claude::project_name(&cwd));
+        op(Op::MakeDir { path: dir.clone() }, Input::None)
+            .await
+            .map_err(|e| format!("restoring the session: {e:#}"))?;
+        (dir.join(&name), log)
+    } else {
+        // Pi resumes a session whose header names its directory.
+        (ctx.sessions_dir.join(&name), rewrite_cwd(&log, &cwd)?)
+    };
     op(
         Op::Write {
-            path: ctx.sessions_dir.join(&name),
+            path,
             mode: 0o600,
             in_place: false,
         },

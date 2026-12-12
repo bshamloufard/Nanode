@@ -44,7 +44,7 @@ async fn answer(d: &mut DaemonConn, id: u64, result: Value) {
 async fn files_and_diff_are_forwarded() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
 
@@ -107,8 +107,8 @@ async fn files_and_diff_are_forwarded() {
 async fn refused_when_not_active_or_not_the_callers() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
-    let (_, other) = app.user();
+    let (_, token) = app.user().await;
+    let (_, other) = app.user().await;
     let cold = app.thread(&token).await;
     for path in ["files?path=a", "diff"] {
         let (status, body) = app.get(&token, &format!("/v1/threads/{cold}/{path}")).await;
@@ -151,7 +151,7 @@ async fn a_diff_is_waited_for_as_long_as_the_daemon_may_take() {
         t.diff_timeout = Duration::from_secs(5);
     })
     .await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     // A diff answered after the time `fs.read` is allowed still arrives.
@@ -176,7 +176,7 @@ async fn an_unanswered_request_times_out_cleanly() {
         t.diff_timeout = Duration::from_millis(300);
     })
     .await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let started = std::time::Instant::now();

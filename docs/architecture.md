@@ -37,7 +37,7 @@ needs for background tasks, subagents and threads an agent starts
   |   REST API . client socket . hub (per-thread fan-out)              |
   |   lifecycle engine + reaper . daemon gateway /v1/daemon/ws         |
   |   capsule and artifact services . push . terminal relay            |
-  |   model proxy  /v1/proxy/anthropic/v1/messages                     |
+  |   model proxy  /v1/proxy/anthropic/... and /v1/proxy/openai/...    |
   |   git proxy    /v1/git/github/{owner}/{repo}.git/...               |
   +---+-----------+------------+------------+-------------+------------+
       |           |            |            |             |
@@ -53,9 +53,11 @@ needs for background tasks, subagents and threads an agent starts
   | one machine per thread                 (images/sandbox/Dockerfile) |
   |   nanoded, root            (crates/nanode-daemon)                  |
   |     dials out: daemon socket, model proxy, git proxy, signed URLs  |
-  |     serves: model forwarder on 127.0.0.1, run/daemon.sock          |
+  |     serves: model forwarder, MCP tools on 127.0.0.1, daemon.sock   |
   |   Pi 1.7.0 in RPC mode, as the agent user  (harness/)              |
   |     + Nanode's extension                   (extensions/nanode)     |
+  |   or Claude Code 2.1.346 (stream-json), for Anthropic's models     |
+  |     + Nanode's tools as an MCP server      (decision 0032)         |
   |   desktop on demand: Xvfb, openbox, x11vnc, web bridge             |
   +--------------------------------------------------------------------+
         ^
@@ -76,7 +78,7 @@ except the vendor's own control channel, which only the adapter uses.
 | `crates/nanode-proto` | The wire contracts as Rust types, with hand-written JSON fixtures that every type round-trips (`fixtures/`). The fixtures are the test vectors for the iOS app. | Any transport, database or vendor. |
 | `crates/nanode-control` | The one service: REST API (`api.rs`), client socket (`client_ws.rs`), fan-out (`hub.rs`), daemon gateway (`daemon_ws.rs`), lifecycle and reaper (`lifecycle.rs`, `store/lifecycle.rs`), model proxy, git proxy, capsule and artifact services, meters and budgets, push, terminal relay, secrets. | A vendor's API shape (only `nanode-sandbox` adapters name a vendor), Pi's protocol, the bytes of a terminal or a capsule. It never takes a thread from a daemon message, only from the token. |
 | `crates/nanode-sandbox` | The `SandboxProvider` trait and its adapters: `daytona` (v0) and `local`. | Threads, events, Postgres. An adapter holds configuration and an HTTP client, no hidden state. |
-| `crates/nanode-daemon` | `nanoded`: connection and reconnect, the outbox, Pi as a child process, the mapping of Pi's events to Nanode's, the forwarder, the local socket, capsule write and restore, the desktop and screen tools, terminals and the shared shell, the metadata firewall, file reads and diffs, secrets, redaction. | Postgres, any model key, any GitHub token, any other thread. It is the only place Pi's protocol is known. |
+| `crates/nanode-daemon` | `nanoded`: connection and reconnect, the outbox, the harness (Pi, or Claude Code for Anthropic's models) as a child process, the mapping of its events to Nanode's (harness-pi.md, harness-claude-code.md), Nanode's tools as an MCP server for Claude Code (HTTP on loopback, for the running `claude` alone), the forwarder, the local socket, capsule write and restore, the desktop and screen tools, terminals and the shared shell, the metadata firewall, file reads and diffs, secrets, redaction. | Postgres, any model key, any GitHub token, any other thread. It is the only place Pi's and Claude Code's protocols are known. |
 | `extensions/nanode` | Nanode's Pi extension in TypeScript: declares tools and forwards each to the daemon's local socket; replaces Pi's `bash` with one that runs in the shared shell (`bash.run`); the `tool_call` hook on `bash`. | Anything but the socket path in `pi-agent/nanode.json`. Logic lives in the daemon. |
 | `harness/` | The pinned Pi package and its lockfile. | |
 | `crates/nanode-fakes` | Fakes of every vendor, speaking the vendor's wire protocol on a local port (section 12). | Nanode's internals. |
@@ -84,7 +86,7 @@ except the vendor's own control channel, which only the adapter uses.
 | `crates/nanode-e2e` | Starts a whole system inside one test: fresh database, fakes, control plane, real `nanoded`, real Pi, real `nanode` binary. | |
 | `crates/nanode-provider-check` | The thirteen-step check any provider must pass ([sandbox-provider.md](contracts/sandbox-provider.md), The provider check). | |
 | `supabase/migrations/` | The schema. [data-model.md](contracts/data-model.md) is the intent; the migrations are the fact. | |
-| `images/sandbox/Dockerfile` | The machine image: Ubuntu 24.04, toolchains, Node, the pinned Pi, the extension, `nanoded`, the desktop programs, Chromium, ffmpeg, nftables; the users `daytona` (may sudo) and `agent` (may not). | |
+| `images/sandbox/Dockerfile` | The machine image: Ubuntu 24.04, toolchains, Node, the pinned Pi, the extension, the pinned Claude Code (`images/sandbox/claude-code/`), `nanoded`, the desktop programs, Chromium, ffmpeg, nftables; the users `daytona` (may sudo) and `agent` (may not). | |
 | `scripts/` | `dev-db.sh` (throwaway Postgres), `dev-up.sh` (the whole stack on one machine, every vendor a fake), `build-sandbox-image.sh` (build and check the image), `check-extension.sh` (type-check the extension). | |
 | `docs/` | Contracts, decisions, the plan snapshot, per-task specs, phase reports, research notes, [engineering rules](engineering.md). | |
 
@@ -268,7 +270,7 @@ items 15 and 20 of decision
 
 | Secret | Where it lives | Who sees it |
 |---|---|---|
-| Model provider key (`ANTHROPIC_API_KEY`) | The control plane's environment only | The model proxy adds it to each upstream call (`model_proxy.rs`) |
+| Users' model accounts: API keys, ChatGPT sign-in tokens, Claude plan tokens (the operator holds no model key of its own, decision [0033](decisions/0033-plans-first-then-the-users-keys.md)) | AES-256-GCM ciphertext in `model_accounts`, key from `SECRETS_ENCRYPTION_KEY(S)`, user id, provider and kind as associated data; a sign-in's PKCE verifier sealed in `chatgpt_sign_ins` for ten minutes (decision [0031](decisions/0031-bring-your-own-model-account.md)) | The model proxy, which adds the user's own key or ChatGPT tokens to their threads' calls; the provider. Never the client after it is sent, never the sandbox, except a Claude plan's token: the daemon's memory and the `claude` process of the user's own threads (decision [0032](decisions/0032-claude-plan-through-claude-code.md)) |
 | GitHub App private key, installation tokens | The control plane; installation tokens are minted per use, scoped to one repository, never stored (decision [0012](decisions/0012-hosting-notes.md)) | The git proxy and `pr.open` |
 | Storage access keys | The control plane (`objects/`) | Nobody else: the sandbox gets one presigned URL per object, with its size (and media type, for an artifact) signed in |
 | Boot token (15 min, single use) | A root-owned file on tmpfs, `/run/nanode/boot.json`, deleted on read | The daemon |
@@ -284,14 +286,24 @@ items 15 and 20 of decision
 
 **How the model proxy keeps the key out.** Pi's `models.json` points at
 `http://127.0.0.1:<port>` with the literal dummy key `nanode-dummy-key`.
-The daemon's forwarder (`forwarder.rs`) serves only `POST /v1/messages`,
+Claude Code on the user's key gets the same forwarder as
+`ANTHROPIC_BASE_URL`, with a dummy bearer token
+([harness-claude-code.md](contracts/harness-claude-code.md)); on the
+user's Claude plan it talks to Anthropic itself.
+The daemon's forwarder (`forwarder.rs`) serves only `POST /v1/messages`
+(and Claude Code's `POST /v1/messages/count_tokens`) and, for OpenAI's
+models (Pi's `nanode-openai` provider), `POST /v1/responses`,
 refuses any request with an `Origin` header (so a page in the sandbox's
 browser cannot use it), replaces the key with the current proxy token,
 tags the call with the open turn, and sends it to
-`/v1/proxy/anthropic/v1/messages`. The proxy verifies the token, checks
+`/v1/proxy/anthropic/v1/messages` or `/v1/proxy/openai/v1/responses`.
+The proxy verifies the token, checks
 the thread is `waking`, `active` or `pausing`, refuses a fifth call in
 flight, checks the budget and the model against
-`ANTHROPIC_ALLOWED_MODELS`, and only then adds the real key. It passes on
+the allowed models, and only then adds the real credential, always the
+thread owner's own: for OpenAI their ChatGPT plan while it is usable,
+else their own key (decision 0033; a used-up plan's call is made again
+on the key before any of it is sent). It passes on
 only listed headers each way and writes one ledger row per call however
 it ends. The one body rewrite is decision 0010's thinking-parameter step.
 

@@ -17,10 +17,10 @@ scripts/setup.sh
 ```
 
 It checks what it needs (Rust at the version `rust-toolchain.toml` pins,
-Node 22.19 or newer, Postgres, git, curl, openssl, python3; for the agent's
-screen also Xvfb, openbox, x11vnc, xdotool, xprop, ffmpeg, noVNC and a
-Chromium), says how to install anything missing, installs the harness's
-packages, builds (10 to 30 minutes the first time), and starts the whole
+Node 22.19 or newer, Claude Code, Postgres, git, curl, openssl, python3;
+for the agent's screen also Xvfb, openbox, x11vnc, xdotool, xprop, ffmpeg,
+noVNC and a Chromium), says how to install anything missing, installs the
+harness's packages, builds (10 to 30 minutes the first time), and starts the whole
 system: a throwaway Postgres, fakes of every vendor, the control plane, and
 sandboxes as local processes. It signs a dev user in and links them to a
 fake GitHub account that owns `acme/web`. Leave it running; Ctrl-C stops it
@@ -38,9 +38,9 @@ image it is an unprivileged user.
 **The fake model follows a script written in the prompt** (the
 `[[nanode-fake-script … ]]` blocks below; the language is in
 [crates/nanode-fakes/src/anthropic.rs](../crates/nanode-fakes/src/anthropic.rs)),
-**and a real model needs a key** ([Deploy with your own
-keys](deploy.md)). Everything around the model is the real
-code.
+whether the thread runs Claude Code (Anthropic's models) or Pi; **and a
+real model needs a key** ([Deploy with your own keys](deploy.md)).
+Everything around the model is the real code.
 
 In a second terminal, from the same directory, point your shell at the
 stack (this puts `nanode` on `PATH`):
@@ -229,8 +229,9 @@ eval "$(scripts/mac-dev-env.sh)" # in another terminal: NANODE_URL, SUPABASE_*, 
 nanode run --repo acme/web 'Hello'
 ```
 
-`scripts/mac-dev-up.sh` builds the image (`images/dev/Dockerfile`), starts
-the container in the foreground and runs `scripts/dev-up.sh` in it. The
+`scripts/mac-dev-up.sh` builds the image (`images/dev/Dockerfile`, with
+the sandbox image's pinned Claude Code), starts the container in the
+foreground and runs `scripts/dev-up.sh` in it. The
 source is bind-mounted; the Linux build and the harness's Linux packages
 live in Docker volumes, so the Mac's `target/` and `harness/node_modules`
 are untouched. The first start builds everything (10 to 30 minutes). Once

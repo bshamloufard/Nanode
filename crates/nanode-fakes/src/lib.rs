@@ -9,6 +9,7 @@ pub mod daytona;
 pub mod executable;
 pub mod github;
 mod keys;
+pub mod openai;
 pub mod s3;
 pub mod serve;
 pub mod supabase_auth;

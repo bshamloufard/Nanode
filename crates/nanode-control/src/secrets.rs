@@ -86,13 +86,21 @@ impl std::fmt::Debug for KeyRing {
     }
 }
 
+/// The associated data of a value sealed for one use: `prefix` names the
+/// use (it ends in a NUL), then the user's id, then what the value is
+/// within that use. A row copied to another user, name or use does not
+/// open.
+pub fn aad_for(prefix: &[u8], user_id: Uuid, name: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(prefix.len() + 16 + name.len());
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(user_id.as_bytes());
+    out.extend_from_slice(name);
+    out
+}
+
 /// The associated data of a user's secret.
 fn aad(user_id: Uuid, name: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(AAD_PREFIX.len() + 16 + name.len());
-    out.extend_from_slice(AAD_PREFIX);
-    out.extend_from_slice(user_id.as_bytes());
-    out.extend_from_slice(name.as_bytes());
-    out
+    aad_for(AAD_PREFIX, user_id, name.as_bytes())
 }
 
 /// One key from its base64 text. The error never holds the text.
@@ -132,13 +140,13 @@ impl KeyRing {
 
     /// The ring the settings give: `SECRETS_ENCRYPTION_KEY` (one key in
     /// base64, version 1) or `SECRETS_ENCRYPTION_KEYS` (`version:key,…`),
-    /// not both. `None` when neither is set. An error names the variable
-    /// and what is wrong, never a key.
-    pub fn from_settings(single: Option<String>, list: Option<String>) -> Result<Option<Self>, ConfigError> {
+    /// exactly one. An error names the variable and what is wrong, never a
+    /// key.
+    pub fn from_settings(single: Option<String>, list: Option<String>) -> Result<Self, ConfigError> {
         const SINGLE: &str = "SECRETS_ENCRYPTION_KEY";
         const LIST: &str = "SECRETS_ENCRYPTION_KEYS";
         let keys = match (single, list) {
-            (None, None) => return Ok(None),
+            (None, None) => return Err(ConfigError::Missing(SINGLE)),
             (Some(_), Some(_)) => {
                 return Err(ConfigError::Invalid {
                     name: LIST,
@@ -175,9 +183,7 @@ impl KeyRing {
                 keys
             }
         };
-        Self::new(keys)
-            .map(Some)
-            .map_err(|why| ConfigError::Invalid { name: LIST, why })
+        Self::new(keys).map_err(|why| ConfigError::Invalid { name: LIST, why })
     }
 
     /// The versions held, in order.
@@ -193,10 +199,21 @@ impl KeyRing {
     /// Seal `value` as `name` of `user_id`, under the current key, with a
     /// fresh random nonce.
     pub fn seal(&self, user_id: Uuid, name: &str, value: &str) -> Result<SealedSecret, CipherError> {
+        self.seal_with(&aad(user_id, name), value)
+    }
+
+    /// Open a value stored as `name` of `user_id`.
+    pub fn open(&self, user_id: Uuid, name: &str, sealed: &SealedSecret) -> Result<Secret, CipherError> {
+        self.open_with(&aad(user_id, name), sealed)
+    }
+
+    /// Seal `value` with the associated data `aad` ([`aad_for`]), under
+    /// the current key, with a fresh random nonce.
+    pub fn seal_with(&self, aad: &[u8], value: &str) -> Result<SealedSecret, CipherError> {
         let (&key_version, key) = self.keys.iter().next_back().ok_or(CipherError::SealFailed)?;
         let mut in_out = value.as_bytes().to_vec();
         let nonce = key
-            .seal_in_place_append_tag(Aad::from(aad(user_id, name)), &mut in_out)
+            .seal_in_place_append_tag(Aad::from(aad), &mut in_out)
             .map_err(|_| CipherError::SealFailed)?;
         Ok(SealedSecret {
             ciphertext: in_out,
@@ -205,8 +222,8 @@ impl KeyRing {
         })
     }
 
-    /// Open a value stored as `name` of `user_id`.
-    pub fn open(&self, user_id: Uuid, name: &str, sealed: &SealedSecret) -> Result<Secret, CipherError> {
+    /// Open a value sealed with the associated data `aad`.
+    pub fn open_with(&self, aad: &[u8], sealed: &SealedSecret) -> Result<Secret, CipherError> {
         let key = self
             .keys
             .get(&sealed.key_version)
@@ -218,11 +235,7 @@ impl KeyRing {
             .map_err(|_| CipherError::DoesNotOpen)?;
         let mut in_out = sealed.ciphertext.clone();
         let plain = key
-            .open_in_place(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(aad(user_id, name)),
-                &mut in_out,
-            )
+            .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut in_out)
             .map_err(|_| CipherError::DoesNotOpen)?;
         let len = plain.len();
         in_out.truncate(len);
@@ -232,30 +245,11 @@ impl KeyRing {
     }
 }
 
-/// Log, once at start, that secrets are off when no key is configured.
-pub fn warn_if_unconfigured(config: &crate::config::Config) {
-    if config.secrets_keys.is_none() {
-        tracing::warn!(
-            "SECRETS_ENCRYPTION_KEY is not set: the secrets routes answer unavailable and daemons get no secrets"
-        );
-    }
-}
-
 /// The secrets routes.
 pub fn routes() -> Router<Core> {
     Router::new()
         .route("/v1/secrets", get(list))
         .route("/v1/secrets/{name}", put(put_secret).delete(delete_secret))
-}
-
-/// The ring, or 503 `unavailable` when the service has none.
-fn ring(core: &Core) -> ApiResult<&KeyRing> {
-    core.config.secrets_keys.as_ref().ok_or_else(|| {
-        ApiError::new(
-            ErrorCode::Unavailable,
-            "Secrets are not configured on this service.",
-        )
-    })
 }
 
 /// A name a secret may have: the pattern, and not one the machine sets.
@@ -292,7 +286,6 @@ fn check_value(value: &str) -> ApiResult<()> {
 
 /// `GET /v1/secrets`: names and times, never values.
 async fn list(State(core): State<Core>, User(user): User) -> ApiResult<Json<SecretList>> {
-    ring(&core)?;
     let secrets = core
         .store
         .secret_names(user)
@@ -310,7 +303,7 @@ async fn put_secret(
     P(name): P<String>,
     Body(body): Body<PutSecret>,
 ) -> ApiResult<StatusCode> {
-    let ring = ring(&core)?;
+    let ring = &core.config.secrets_keys;
     check_name(&name)?;
     check_value(body.value.expose())?;
     let sealed = ring.seal(user, &name, body.value.expose()).map_err(|e| {
@@ -359,7 +352,6 @@ async fn delete_secret(
     User(user): User,
     P(name): P<String>,
 ) -> ApiResult<StatusCode> {
-    ring(&core)?;
     if core.store.delete_secret(user, &name).await? {
         tell_daemons(&core, user).await;
     }
@@ -386,9 +378,7 @@ async fn tell_daemons(core: &Core, user: Uuid) {
 /// the rows a page at a time.
 pub async fn count_unopenable(core: Core) {
     const PAGE: i64 = 500;
-    let Some(ring) = core.config.secrets_keys.as_ref() else {
-        return;
-    };
+    let ring = &core.config.secrets_keys;
     let (mut unopenable, mut after) = (0u64, None);
     loop {
         let page = match core.store.sealed_secrets_page(after.as_ref(), PAGE).await {
@@ -420,13 +410,11 @@ pub async fn count_unopenable(core: Core) {
 }
 
 /// `secrets.list` for a daemon of a thread of `user_id`: every secret that
-/// opens, by name. With no key configured, none. A row that does not open
+/// opens, by name. A row that does not open
 /// is left out and logged by name. Answered afresh each time: the result
 /// is never stored under the request's key.
 pub async fn for_daemon(core: &Core, user_id: Uuid) -> StoreResult<SecretsListResult> {
-    let Some(ring) = core.config.secrets_keys.as_ref() else {
-        return Ok(SecretsListResult { secrets: Vec::new() });
-    };
+    let ring = &core.config.secrets_keys;
     // None for a machine of an account being deleted (its rows are gone
     // too; this holds for one written since).
     if core.store.account_deleting(user_id).await? {
@@ -519,11 +507,14 @@ mod tests {
     #[test]
     fn settings_name_the_variable_and_never_the_key() {
         let good = b64(&key(3));
-        let ring = KeyRing::from_settings(Some(good.clone()), None).unwrap().unwrap();
+        let ring = KeyRing::from_settings(Some(good.clone()), None).unwrap();
         assert_eq!(ring.versions(), [1]);
-        assert!(KeyRing::from_settings(None, None).unwrap().is_none());
+        assert_eq!(
+            KeyRing::from_settings(None, None).unwrap_err(),
+            ConfigError::Missing("SECRETS_ENCRYPTION_KEY")
+        );
         let list = format!("1:{},3:{}", good, b64(&key(4)));
-        let ring = KeyRing::from_settings(None, Some(list)).unwrap().unwrap();
+        let ring = KeyRing::from_settings(None, Some(list)).unwrap();
         assert_eq!(ring.versions(), [1, 3]);
         assert_eq!(ring.current_version(), 3);
         assert!(!format!("{ring:?}").contains(&good));

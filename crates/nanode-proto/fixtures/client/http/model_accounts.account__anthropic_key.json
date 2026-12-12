@@ -1,0 +1,10 @@
+{
+  "provider": "anthropic",
+  "name": "Anthropic",
+  "methods": ["claude_plan", "api_key"],
+  "key": {
+    "label": "sk-ant-api03…a1b2",
+    "connected_at": "2026-12-10T18:30:00.000Z",
+    "status": "ok"
+  }
+}

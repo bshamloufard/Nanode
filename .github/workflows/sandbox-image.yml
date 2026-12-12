@@ -27,6 +27,7 @@ on:
       - harness/package.json
       - harness/package-lock.json
       - extensions/nanode/**
+      - images/sandbox/claude-code/**
       - scripts/build-sandbox-image.sh
       - .dockerignore
       - .github/workflows/sandbox-image.yml

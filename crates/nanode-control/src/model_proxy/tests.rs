@@ -18,10 +18,12 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::test_support::{MemBackend, client, serve};
-use super::{Limits, ModelProxyState, PATH, router_with};
+use super::{
+    COUNT_TOKENS_PATH, COUNT_TOKENS_PER_MINUTE, Limits, ModelProxyState, OPENAI_PATH, PATH, router_with,
+};
 use crate::config::Config;
 use crate::pricing::PriceTable;
-use crate::seams::{InFlight, ModelCall};
+use crate::seams::{InFlight, ModelCall, ModelCredential, PaidBy, UserCredential};
 use crate::tokens::{TokenKind, TokenSigner};
 
 const MODEL: &str = "claude-opus-5-5";
@@ -1116,4 +1118,1018 @@ async fn upstream_headers_that_are_hop_by_hop_do_not_leak() {
     ] {
         assert!(resp.headers().get(name).is_none(), "{name} leaked");
     }
+}
+
+// ---- Model accounts (decision 0031) -------------------------------------------
+
+fn user_key(key: &str, paid_by: PaidBy) -> UserCredential {
+    UserCredential::Usable(ModelCredential {
+        secret: nanode_proto::Secret::new(key),
+        paid_by,
+        stored: Some(vec![7; 12]),
+    })
+}
+
+#[tokio::test]
+async fn a_users_own_key_is_charged_at_list_price() {
+    let h = harness(whole_sse).await;
+    h.backend
+        .set_credential("anthropic", user_key("sk-ant-user-own-key", PaidBy::UserKey));
+    let resp = h.post(&body(true)).await;
+    assert_eq!(resp.status(), 200);
+    resp.text().await.unwrap();
+    assert_eq!(h.seen()[0].headers["x-api-key"], "sk-ant-user-own-key");
+    let calls = h.recorded().await;
+    assert_eq!(calls[0].paid_by, PaidBy::UserKey);
+    assert!(calls[0].cost_usd_micros > 0);
+}
+
+#[tokio::test]
+async fn no_plan_and_no_key_is_model_account_missing() {
+    let h = harness(whole_sse).await;
+    for credential in [UserCredential::None, UserCredential::Refused] {
+        h.backend.set_credential("anthropic", credential);
+        let resp = h.post(&body(true)).await;
+        expect_refusal(resp, 403, "permission_error", "model_account_missing").await;
+    }
+    assert!(h.seen().is_empty(), "nothing reached the provider");
+}
+
+#[tokio::test]
+async fn a_refused_user_key_marks_the_account() {
+    let h = harness(|_| provider_error(401, None)).await;
+    h.backend
+        .set_credential("anthropic", user_key("sk-ant-revoked", PaidBy::UserKey));
+    let resp = h.post(&body(true)).await;
+    expect_refusal(resp, 403, "permission_error", "model_account_missing").await;
+    assert_eq!(
+        *h.backend.refused.lock().unwrap(),
+        vec![("anthropic".to_owned(), vec![7; 12])]
+    );
+}
+
+const OPENAI_MODEL: &str = "gpt-6.2-sol";
+
+fn openai_sse(_: &Seen) -> Response {
+    let text = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"usage\":null}}\n\n\
+        data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\n\n\
+        data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1000,\
+        \"input_tokens_details\":{\"cached_tokens\":400},\"output_tokens\":50}}}\n\n";
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .header("x-request-id", "req_openai_1")
+        .header("openai-organization", "org-should-not-leak")
+        .header("openai-project", "proj-should-not-leak")
+        .body(Body::from(text))
+        .unwrap()
+}
+
+async fn openai_harness(
+    reply: impl Fn(&Seen) -> Response + Send + Sync + 'static,
+    effort: Option<&str>,
+) -> Harness {
+    let (upstream, seen) = fake_provider(Arc::new(reply)).await;
+    let mut config = Config::for_tests();
+    config.openai.base_url = format!("http://{upstream}/v1").parse().unwrap();
+    let signer = config.token_signer().unwrap();
+    let mut backend = MemBackend::new(OPENAI_MODEL, None);
+    backend.grant.effort = effort.map(str::to_owned);
+    let backend = Arc::new(backend);
+    let in_flight = InFlight::new();
+    let state = ModelProxyState {
+        config: Arc::new(config),
+        signer: signer.clone(),
+        backend: backend.clone(),
+        in_flight: in_flight.clone(),
+        prices: Arc::new(PriceTable::builtin()),
+        http: client(),
+        calls_per_thread: 4,
+    };
+    let proxy = serve(router_with(state, Limits::default())).await;
+    Harness {
+        proxy,
+        backend,
+        seen,
+        signer,
+        in_flight,
+    }
+}
+
+impl Harness {
+    async fn post_openai(&self, body: &str) -> reqwest::Response {
+        client()
+            .post(format!("http://{}{OPENAI_PATH}", self.proxy))
+            .bearer_auth(self.token())
+            .header("content-type", "application/json")
+            .header("openai-organization", "org-of-the-sandbox")
+            .header("session-id", "s-1")
+            .body(body.to_owned())
+            .send()
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn an_openai_call_needs_the_users_account() {
+    let h = openai_harness(openai_sse, None).await;
+    let body = format!(r#"{{"model":"{OPENAI_MODEL}","input":[],"stream":true,"store":false}}"#);
+    let resp = h.post_openai(&body).await;
+    expect_refusal(resp, 403, "permission_error", "model_account_missing").await;
+    assert!(h.seen().is_empty());
+}
+
+#[tokio::test]
+async fn an_openai_key_call_is_metered_less_its_cached_input() {
+    let h = openai_harness(openai_sse, Some("high")).await;
+    h.backend
+        .set_credential("openai", user_key("sk-proj-user", PaidBy::UserKey));
+    let body = format!(
+        r#"{{"model":"{OPENAI_MODEL}","input":[],"stream":true,"store":false,"temperature":0.5,"reasoning":{{"effort":"low"}}}}"#
+    );
+    let resp = h.post_openai(&body).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-request-id"], "req_openai_1");
+    assert!(resp.headers().get("openai-organization").is_none());
+    assert!(resp.headers().get("openai-project").is_none());
+    resp.text().await.unwrap();
+
+    let s = &h.seen()[0];
+    assert_eq!(s.path_and_query, "/v1/responses");
+    assert_eq!(s.headers["authorization"], "Bearer sk-proj-user");
+    for (name, _) in &s.headers {
+        assert!(
+            [
+                "authorization",
+                "content-type",
+                "content-length",
+                "host",
+                "accept",
+                "user-agent"
+            ]
+            .contains(&name.as_str()),
+            "header {name} reached the provider"
+        );
+    }
+    // A key call keeps its fields; the thread's effort is set.
+    let sent: Value = serde_json::from_slice(&s.body).unwrap();
+    assert_eq!(sent["temperature"], 0.5);
+    assert_eq!(sent["reasoning"]["effort"], "high");
+
+    let calls = h.recorded().await;
+    assert_eq!(calls[0].paid_by, PaidBy::UserKey);
+    assert_eq!(calls[0].provider_request_id.as_deref(), Some("req_openai_1"));
+    assert_eq!(
+        (
+            calls[0].usage.input_tokens,
+            calls[0].usage.cache_read_tokens,
+            calls[0].usage.output_tokens
+        ),
+        (600, 400, 50)
+    );
+    assert!(!calls[0].estimated);
+    assert!(calls[0].cost_usd_micros > 0);
+}
+
+#[tokio::test]
+async fn a_plan_call_is_made_plan_shaped_and_costs_nothing() {
+    let h = openai_harness(openai_sse, None).await;
+    h.backend
+        .set_credential("openai", user_key("fake-access-token", PaidBy::Plan));
+    let body = format!(
+        r#"{{"model":"{OPENAI_MODEL}","input":[],"stream":false,"store":true,"temperature":0.5,"max_output_tokens":10,"previous_response_id":"r1","metadata":{{}}}}"#
+    );
+    let resp = h.post_openai(&body).await;
+    assert_eq!(resp.status(), 200);
+    resp.text().await.unwrap();
+    let s = &h.seen()[0];
+    assert_eq!(s.headers["authorization"], "Bearer fake-access-token");
+    let sent: Value = serde_json::from_slice(&s.body).unwrap();
+    assert_eq!(
+        sent,
+        serde_json::json!({"model": OPENAI_MODEL, "input": [], "stream": true, "store": false})
+    );
+    let calls = h.recorded().await;
+    assert_eq!(calls[0].paid_by, PaidBy::Plan);
+    assert_eq!(calls[0].cost_usd_micros, 0);
+    assert_eq!(calls[0].usage.output_tokens, 50);
+}
+
+#[tokio::test]
+async fn a_plans_lapsed_token_is_refreshed_next_and_the_call_retried() {
+    let h = openai_harness(|_| provider_error(401, None), None).await;
+    h.backend
+        .set_credential("openai", user_key("fake-access-token", PaidBy::Plan));
+    let body = format!(r#"{{"model":"{OPENAI_MODEL}","input":[]}}"#);
+    let resp = h.post_openai(&body).await;
+    assert_eq!(resp.headers()["retry-after"], "1");
+    expect_refusal(resp, 503, "api_error", "unavailable").await;
+    // The token is marked for refreshing; the sign-in is kept.
+    assert_eq!(
+        *h.backend.expired.lock().unwrap(),
+        vec![("openai".to_owned(), vec![7; 12])]
+    );
+    assert!(h.backend.refused.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_plan_that_is_not_eligible_marks_the_account_and_its_usage_limit_passes_through() {
+    let not_eligible = |_: &Seen| {
+        Response::builder()
+            .status(403)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"error":{"code":"subscription_sharing_user_not_eligible","message":"no"}}"#,
+            ))
+            .unwrap()
+    };
+    let h = openai_harness(not_eligible, None).await;
+    h.backend
+        .set_credential("openai", user_key("fake-access-token", PaidBy::Plan));
+    let body = format!(r#"{{"model":"{OPENAI_MODEL}","input":[]}}"#);
+    let resp = h.post_openai(&body).await;
+    expect_refusal(resp, 403, "permission_error", "model_account_missing").await;
+    assert_eq!(h.backend.refused.lock().unwrap().len(), 1);
+
+    // An admission refusal that names nothing of the account passes on.
+    let admission = |_: &Seen| {
+        Response::builder()
+            .status(403)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"detail":"not now"}"#))
+            .unwrap()
+    };
+    let h = openai_harness(admission, None).await;
+    h.backend
+        .set_credential("openai", user_key("fake-access-token", PaidBy::Plan));
+    let resp = h.post_openai(&body).await;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(resp.text().await.unwrap(), r#"{"detail":"not now"}"#);
+    assert!(h.backend.refused.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn each_route_takes_only_its_providers_models() {
+    // An OpenAI thread on the Anthropic route.
+    let h = openai_harness(openai_sse, None).await;
+    let resp = h
+        .post(&format!(
+            r#"{{"model":"{OPENAI_MODEL}","max_tokens":5,"messages":[]}}"#
+        ))
+        .await;
+    expect_refusal(resp, 400, "invalid_request_error", "unknown_model").await;
+    // An Anthropic thread on the OpenAI route.
+    let h = harness(whole_sse).await;
+    h.backend
+        .set_credential("openai", user_key("sk-proj-user", PaidBy::UserKey));
+    let resp = h.post_openai(&body(true)).await;
+    expect_refusal(resp, 400, "invalid_request_error", "unknown_model").await;
+}
+
+fn counted(_: &Seen) -> Response {
+    Response::builder()
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"input_tokens":2095}"#))
+        .unwrap()
+}
+
+impl Harness {
+    async fn count(&self, body: &str, betas: Option<&str>) -> reqwest::Response {
+        let mut req = client()
+            .post(format!("http://{}{COUNT_TOKENS_PATH}?beta=true", self.proxy))
+            .bearer_auth(self.token())
+            .header("content-type", "application/json");
+        if let Some(b) = betas {
+            req = req.header("anthropic-beta", b);
+        }
+        req.body(body.to_owned()).send().await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn the_anthropic_route_keeps_only_the_configured_betas() {
+    let h = harness(whole_sse).await;
+    h.backend
+        .set_credential("anthropic", user_key("sk-ant-user-own-key", PaidBy::UserKey));
+    let resp = client()
+        .post(format!("{}?beta=true", h.url()))
+        .bearer_auth(h.token())
+        .header("content-type", "application/json")
+        .header(
+            "anthropic-beta",
+            "oauth-2025-04-20,interleaved-thinking-2025-05-14,dangerous-tool-use-2026-09-03",
+        )
+        .header("anthropic-beta", "context-1m-2025-08-07,advisor-tool-2026-03-01")
+        .body(body(true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.bytes().await.unwrap();
+    let seen = h.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].path_and_query, "/v1/messages",
+        "no query string goes upstream"
+    );
+    assert_eq!(seen[0].headers["x-api-key"], "sk-ant-user-own-key");
+    assert_eq!(
+        seen[0].headers["anthropic-beta"],
+        "interleaved-thinking-2025-05-14,context-1m-2025-08-07"
+    );
+    let calls = h.recorded().await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].paid_by, PaidBy::UserKey);
+
+    // The thread's own model and no other.
+    let other = body(true).replace(MODEL, "claude-sonnet-5-5");
+    let resp = h.post(&other).await;
+    expect_refusal(resp, 400, "invalid_request_error", "invalid_request").await;
+}
+
+#[tokio::test]
+async fn count_tokens_is_forwarded_and_never_metered() {
+    let h = harness(counted).await;
+    h.backend
+        .set_credential("anthropic", user_key("sk-ant-user-own-key", PaidBy::UserKey));
+    // Not held to a budget either: counting costs nothing.
+    h.backend.over_budget.store(true, Ordering::SeqCst);
+    let resp = h
+        .count(
+            &body(false),
+            Some("token-counting-2024-11-01,fast-mode-2026-02-01"),
+        )
+        .await;
+    assert_eq!(resp.status(), 200);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["input_tokens"], 2095);
+    let seen = h.seen();
+    assert_eq!(seen[0].path_and_query, "/v1/messages/count_tokens");
+    assert_eq!(seen[0].headers["x-api-key"], "sk-ant-user-own-key");
+    assert_eq!(seen[0].headers["anthropic-beta"], "token-counting-2024-11-01");
+    assert!(h.recorded().await.is_empty(), "count_tokens is not a model call");
+
+    // The thread's model rule holds.
+    let other = body(false).replace(MODEL, "claude-sonnet-5-5");
+    let resp = h.count(&other, None).await;
+    expect_refusal(resp, 400, "invalid_request_error", "invalid_request").await;
+}
+
+#[tokio::test]
+async fn count_tokens_is_rate_limited_per_thread() {
+    let h = harness(counted).await;
+    for _ in 0..COUNT_TOKENS_PER_MINUTE {
+        assert_eq!(h.count(&body(false), None).await.status(), 200);
+    }
+    let resp = h.count(&body(false), None).await;
+    assert!(resp.headers().contains_key("retry-after"));
+    expect_refusal(resp, 429, "api_error", "rate_limited").await;
+}
+
+#[tokio::test]
+async fn a_refused_user_key_on_count_tokens_marks_the_account() {
+    let h = harness(|_| provider_error(401, None)).await;
+    h.backend
+        .set_credential("anthropic", user_key("sk-ant-revoked", PaidBy::UserKey));
+    let resp = h.count(&body(false), None).await;
+    expect_refusal(resp, 403, "permission_error", "model_account_missing").await;
+    assert_eq!(h.backend.refused.lock().unwrap().len(), 1);
+}
+
+// ---- A used-up ChatGPT plan, then the user's key (decision 0033) -------------
+
+const PLAN_TOKEN: &str = "fake-access-token";
+const OPENAI_KEY: &str = "sk-proj-user";
+
+/// The plan's answer when OpenAI finds it used up, before the answer.
+fn plan_limit_429(body: &'static str) -> Response {
+    Response::builder()
+        .status(429)
+        .header("content-type", "application/json")
+        .header("x-request-id", "req_plan_limit")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+const USED_UP: &str = r#"{"error":{"message":"You have reached your ChatGPT plan's usage limit.","type":"invalid_request_error","param":null,"code":"subscription_sharing_usage_limit_exceeded"}}"#;
+
+/// The plan's stream when OpenAI finds it used up after the stream opened.
+fn plan_limit_stream(output_first: bool) -> Response {
+    let mut text = String::from(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"usage\":null}}\n\n\
+         event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"usage\":null}}\n\n",
+    );
+    if output_first {
+        text.push_str("data: {\"type\":\"response.output_text.delta\",\"delta\":\"Half\"}\n\n");
+    }
+    text.push_str(
+        "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\
+         \"usage\":null,\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"limit\"}}}\n\n",
+    );
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from(text))
+        .unwrap()
+}
+
+fn bearer(s: &Seen) -> &str {
+    s.headers["authorization"].to_str().unwrap()
+}
+
+/// OpenAI as it answers the plan (`on_plan`) and the user's key (always a
+/// stream with usage).
+async fn plan_then_key(on_plan: impl Fn() -> Response + Send + Sync + 'static, key: bool) -> Harness {
+    let h = openai_harness(
+        move |s| {
+            if bearer(s) == format!("Bearer {PLAN_TOKEN}") {
+                on_plan()
+            } else {
+                openai_sse(s)
+            }
+        },
+        Some("high"),
+    )
+    .await;
+    h.backend
+        .set_credential("openai", user_key(PLAN_TOKEN, PaidBy::Plan));
+    if key {
+        h.backend.set_key("openai", user_key(OPENAI_KEY, PaidBy::UserKey));
+    }
+    h
+}
+
+fn openai_body() -> String {
+    format!(r#"{{"model":"{OPENAI_MODEL}","input":[],"stream":true,"store":false,"temperature":0.5}}"#)
+}
+
+fn near(a: chrono::DateTime<Utc>, b: chrono::DateTime<Utc>) -> bool {
+    (a - b).num_seconds().abs() < 60
+}
+
+/// The same call, made again on the key, and the plan marked used up for
+/// five hours; the next call goes straight to the key.
+async fn goes_on_on_the_key(h: Harness, plan_status: u16) {
+    let resp = h.post_openai(&openai_body()).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-request-id"], "req_openai_1");
+    let text = resp.text().await.unwrap();
+    assert!(text.contains("response.completed"), "{text}");
+    assert!(
+        !text.contains("subscription_sharing"),
+        "nothing of the plan's answer reached the sandbox: {text}"
+    );
+
+    let seen = h.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(bearer(&seen[0]), format!("Bearer {PLAN_TOKEN}"));
+    let plan_body: Value = serde_json::from_slice(&seen[0].body).unwrap();
+    assert!(
+        plan_body.get("temperature").is_none(),
+        "the plan's call is plan-shaped"
+    );
+    assert_eq!(bearer(&seen[1]), format!("Bearer {OPENAI_KEY}"));
+    let key_body: Value = serde_json::from_slice(&seen[1].body).unwrap();
+    assert_eq!(key_body["temperature"], 0.5, "the key's call is the key's shape");
+    assert_eq!(key_body["reasoning"]["effort"], "high");
+
+    let used_up = h.backend.used_up.lock().unwrap().clone();
+    assert_eq!(used_up.len(), 1);
+    assert_eq!(
+        (used_up[0].0.as_str(), used_up[0].1.as_slice()),
+        ("openai", &[7u8; 12][..])
+    );
+    assert!(near(used_up[0].2, Utc::now() + chrono::Duration::hours(5)));
+
+    let calls = h.recorded().await;
+    assert_eq!(calls.len(), 2, "one row per provider call");
+    assert_eq!(
+        (calls[0].paid_by, calls[0].status, calls[0].cost_usd_micros),
+        (PaidBy::Plan, plan_status, 0)
+    );
+    assert_eq!(calls[1].paid_by, PaidBy::UserKey);
+    assert_eq!(calls[1].status, 200);
+    assert_eq!(calls[1].usage.output_tokens, 50);
+    assert!(calls[1].cost_usd_micros > 0);
+
+    // The next call runs on the key from the start.
+    let resp = h.post_openai(&openai_body()).await;
+    assert_eq!(resp.status(), 200);
+    resp.text().await.unwrap();
+    let seen = h.seen();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(bearer(&seen[2]), format!("Bearer {OPENAI_KEY}"));
+}
+
+#[tokio::test]
+async fn a_plan_used_up_before_its_answer_goes_on_on_the_users_key() {
+    let h = plan_then_key(|| plan_limit_429(USED_UP), true).await;
+    goes_on_on_the_key(h, 429).await;
+}
+
+#[tokio::test]
+async fn a_plan_used_up_as_its_stream_opens_goes_on_on_the_users_key() {
+    let h = plan_then_key(|| plan_limit_stream(false), true).await;
+    // The plan's row is a 200 whose stream failed.
+    goes_on_on_the_key(h, 200).await;
+}
+
+#[tokio::test]
+async fn codexs_usage_limit_reached_and_its_reset_time_are_read() {
+    let at = (Utc::now() + chrono::Duration::hours(2)).timestamp();
+    let body: &'static str = Box::leak(
+        format!(r#"{{"error":{{"type":"usage_limit_reached","plan_type":"plus","resets_at":{at}}}}}"#)
+            .into_boxed_str(),
+    );
+    let h = plan_then_key(move || plan_limit_429(body), true).await;
+    let resp = h.post_openai(&openai_body()).await;
+    assert_eq!(resp.status(), 200);
+    resp.text().await.unwrap();
+    let used_up = h.backend.used_up.lock().unwrap().clone();
+    assert_eq!(used_up[0].2.timestamp(), at);
+}
+
+#[tokio::test]
+async fn a_plan_used_up_with_no_key_is_a_final_answer() {
+    let h = plan_then_key(|| plan_limit_429(USED_UP), false).await;
+    let resp = h.post_openai(&openai_body()).await;
+    assert_eq!(resp.status(), 429);
+    assert_eq!(resp.headers()["x-should-retry"], "false");
+    assert!(resp.headers().get("retry-after").is_none());
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "usage_limit");
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("subscription_sharing_usage_limit_exceeded"),
+        "{message}"
+    );
+    let used_up = h.backend.used_up.lock().unwrap().clone();
+    assert_eq!(used_up.len(), 1);
+    let resets = used_up[0].2.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    assert!(message.contains(&resets), "{message}");
+    assert_eq!(h.seen().len(), 1, "only the plan's call reached OpenAI");
+
+    // Until it resets, calls get the same answer without reaching OpenAI.
+    let resp = h.post_openai(&openai_body()).await;
+    assert_eq!(resp.status(), 429);
+    assert_eq!(resp.headers()["x-should-retry"], "false");
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "usage_limit");
+    assert_eq!(h.seen().len(), 1);
+    let calls = h.recorded().await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!((calls[0].paid_by, calls[0].status), (PaidBy::Plan, 429));
+}
+
+#[tokio::test]
+async fn a_plain_rate_limit_on_a_plan_is_not_its_end() {
+    let h = plan_then_key(
+        || {
+            Response::builder()
+                .status(429)
+                .header("content-type", "application/json")
+                .header("retry-after", "2")
+                .body(Body::from(
+                    r#"{"error":{"type":"requests","code":"rate_limit_exceeded","message":"Rate limit reached"}}"#,
+                ))
+                .unwrap()
+        },
+        true,
+    )
+    .await;
+    let resp = h.post_openai(&openai_body()).await;
+    assert_eq!(resp.status(), 429);
+    assert_eq!(resp.headers()["retry-after"], "2");
+    assert!(resp.text().await.unwrap().contains("rate_limit_exceeded"));
+    assert!(h.backend.used_up.lock().unwrap().is_empty());
+    assert_eq!(h.seen().len(), 1, "not made again on the key");
+}
+
+#[tokio::test]
+async fn a_plan_used_up_after_output_began_passes_through_and_the_next_call_takes_the_key() {
+    let h = plan_then_key(|| plan_limit_stream(true), true).await;
+    let resp = h.post_openai(&openai_body()).await;
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+    assert!(
+        text.contains("Half") && text.contains("subscription_sharing_usage_limit_exceeded"),
+        "{text}"
+    );
+    let calls = h.recorded().await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].paid_by, PaidBy::Plan);
+    // Marked when the row was written.
+    let used_up = h.backend.used_up.lock().unwrap().clone();
+    assert_eq!(used_up.len(), 1);
+    assert!(near(used_up[0].2, Utc::now() + chrono::Duration::hours(5)));
+
+    let resp = h.post_openai(&openai_body()).await;
+    assert_eq!(resp.status(), 200);
+    resp.text().await.unwrap();
+    assert_eq!(bearer(&h.seen()[1]), format!("Bearer {OPENAI_KEY}"));
+}
+
+#[tokio::test]
+async fn a_plans_stream_that_is_fine_passes_through_whole() {
+    let h = plan_then_key(openai_sse_owned, true).await;
+    let resp = h.post_openai(&openai_body()).await;
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+    assert!(
+        text.starts_with("event: response.created") && text.contains("response.completed"),
+        "{text}"
+    );
+    assert!(h.backend.used_up.lock().unwrap().is_empty());
+    let calls = h.recorded().await;
+    assert_eq!(
+        (calls.len(), calls[0].paid_by, calls[0].usage.output_tokens),
+        (1, PaidBy::Plan, 50)
+    );
+}
+
+fn openai_sse_owned() -> Response {
+    openai_sse(&Seen {
+        path_and_query: String::new(),
+        headers: HeaderMap::new(),
+        body: Bytes::new(),
+    })
+}
+
+#[tokio::test]
+async fn a_plan_used_up_with_a_refused_key_says_the_key_is_refused() {
+    let h = plan_then_key(|| plan_limit_429(USED_UP), false).await;
+    h.backend.set_key("openai", UserCredential::Refused);
+    let resp = h.post_openai(&openai_body()).await;
+    assert_eq!(resp.status(), 429);
+    let v: Value = resp.json().await.unwrap();
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("no longer accepts your OpenAI API key"),
+        "{message}"
+    );
+    assert!(!message.contains("is connected"), "{message}");
+
+    // The same once the plan is known to be used up.
+    let resp = h.post_openai(&openai_body()).await;
+    let v: Value = resp.json().await.unwrap();
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("no longer accepts your OpenAI API key"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn a_plan_openai_refuses_goes_on_on_the_users_key() {
+    let h = plan_then_key(
+        || {
+            Response::builder()
+                .status(403)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"error":{"code":"subscription_sharing_user_not_eligible","message":"no"}}"#,
+                ))
+                .unwrap()
+        },
+        true,
+    )
+    .await;
+    let resp = h.post_openai(&openai_body()).await;
+    assert_eq!(resp.status(), 200);
+    assert!(resp.text().await.unwrap().contains("response.completed"));
+    assert_eq!(
+        *h.backend.refused.lock().unwrap(),
+        vec![("openai".to_owned(), vec![7; 12])],
+        "the plan is marked"
+    );
+    assert!(h.backend.used_up.lock().unwrap().is_empty(), "not used up");
+    let seen = h.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(bearer(&seen[1]), format!("Bearer {OPENAI_KEY}"));
+    let calls = h.recorded().await;
+    assert_eq!(
+        calls.iter().map(|c| (c.paid_by, c.status)).collect::<Vec<_>>(),
+        vec![(PaidBy::Plan, 403), (PaidBy::UserKey, 200)]
+    );
+}
+
+/// A plan's stream that opens with a preamble of `preamble` bytes of
+/// instructions, then `event`.
+fn plan_stream_with(preamble: usize, event: &str) -> Response {
+    let instructions = "x".repeat(preamble);
+    let text = format!(
+        "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"instructions\":\"{instructions}\",\"usage\":null}}}}\n\n\
+         event: response.in_progress\ndata: {{\"type\":\"response.in_progress\",\"response\":{{\"instructions\":\"{instructions}\",\"usage\":null}}}}\n\n\
+         {event}"
+    );
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from(text))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_plan_used_up_as_an_error_event_goes_on_on_the_users_key() {
+    let h = plan_then_key(
+        || {
+            plan_stream_with(
+                10,
+                "event: error\ndata: {\"type\":\"error\",\"code\":\"usage_limit_reached\",\"message\":\"limit\",\"param\":null}\n\n",
+            )
+        },
+        true,
+    )
+    .await;
+    goes_on_on_the_key(h, 200).await;
+}
+
+#[tokio::test]
+async fn a_long_preamble_does_not_hide_the_plans_end() {
+    // Two echoes of 200 KiB of instructions, past the 64 KiB a hold may
+    // read beyond the preamble.
+    let h = plan_then_key(
+        || {
+            plan_stream_with(
+                200 << 10,
+                "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\
+                 \"usage\":null,\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"limit\"}}}\n\n",
+            )
+        },
+        true,
+    )
+    .await;
+    goes_on_on_the_key(h, 200).await;
+}
+
+#[tokio::test]
+async fn a_stream_cut_while_held_reaches_the_client_cut() {
+    // The plan's stream sends its preamble, then nothing.
+    let (upstream, seen) = fake_provider(Arc::new(|_: &Seen| {
+        let preamble = futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(
+            b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"usage\":null}}\n\n",
+        ))]);
+        Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from_stream(preamble.chain(futures_util::stream::pending())))
+            .unwrap()
+    }))
+    .await;
+    let mut config = Config::for_tests();
+    config.openai.base_url = format!("http://{upstream}/v1").parse().unwrap();
+    let signer = config.token_signer().unwrap();
+    let backend = Arc::new(MemBackend::new(OPENAI_MODEL, None));
+    backend.set_credential("openai", user_key(PLAN_TOKEN, PaidBy::Plan));
+    backend.set_key("openai", user_key(OPENAI_KEY, PaidBy::UserKey));
+    let in_flight = InFlight::new();
+    let state = ModelProxyState {
+        config: Arc::new(config),
+        signer: signer.clone(),
+        backend: backend.clone(),
+        in_flight: in_flight.clone(),
+        prices: Arc::new(PriceTable::builtin()),
+        http: client(),
+        calls_per_thread: 4,
+    };
+    let limits = Limits {
+        idle: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let h = Harness {
+        proxy: serve(router_with(state, limits)).await,
+        backend,
+        seen,
+        signer,
+        in_flight,
+    };
+    // Cut before the answer's head went out or after: never a whole body.
+    let sent = client()
+        .post(format!("http://{}{OPENAI_PATH}", h.proxy))
+        .bearer_auth(h.token())
+        .header("content-type", "application/json")
+        .body(openai_body())
+        .send()
+        .await;
+    let cut = match sent {
+        Err(_) => true,
+        Ok(resp) => resp.text().await.is_err(),
+    };
+    assert!(cut, "the answer is cut short, not ended");
+    assert_eq!(h.seen().len(), 1, "not made again");
+    assert!(h.backend.used_up.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_used_up_plan_is_not_made_again_on_the_key_once_the_client_has_gone() {
+    let (upstream, seen) = fake_provider(Arc::new(openai_sse)).await;
+    let mut config = Config::for_tests();
+    config.openai.base_url = format!("http://{upstream}/v1").parse().unwrap();
+    let backend = Arc::new(MemBackend::new(OPENAI_MODEL, None));
+    backend.set_key("openai", user_key(OPENAI_KEY, PaidBy::UserKey));
+    let state = ModelProxyState {
+        signer: config.token_signer().unwrap(),
+        config: Arc::new(config),
+        backend: backend.clone(),
+        in_flight: InFlight::new(),
+        prices: Arc::new(PriceTable::builtin()),
+        http: client(),
+        calls_per_thread: 4,
+    };
+    let client = super::Client::default();
+    drop(client.waiting());
+    let UserCredential::Usable(credential) = user_key(PLAN_TOKEN, PaidBy::Plan) else {
+        unreachable!()
+    };
+    let resets_at = Utc::now() + chrono::Duration::hours(1);
+    let off = super::OffPlan {
+        meter: super::Meter::done(),
+        call: super::Call {
+            idle: Duration::from_secs(10),
+            thread_id: backend.grant.thread_id,
+            user_id: backend.grant.user_id,
+            rewritten: false,
+            wire: super::Wire::OpenAi,
+            state,
+            credential,
+            client,
+        },
+        why: super::OffPlanWhy::UsedUp(resets_at),
+    };
+    let on_key = super::OnKey {
+        body: Bytes::from(openai_body()),
+        rewritten: false,
+        max_tokens: None,
+    };
+    let answer = super::on_the_key(off, Some(on_key)).await;
+    assert_eq!(answer.unwrap_err().status(), 429);
+    assert!(seen.lock().unwrap().is_empty(), "the key's call was not made");
+    assert_eq!(
+        backend.used_up.lock().unwrap().len(),
+        1,
+        "the plan is still marked"
+    );
+}
+
+/// OpenAI as it answers a call that replays reasoning from another account.
+fn refuses_foreign_reasoning(s: &Seen, as_event: bool) -> Response {
+    if !String::from_utf8_lossy(&s.body).contains("\"encrypted_content\":\"") {
+        return openai_sse(s);
+    }
+    let error = r#"{"message":"The encrypted content gAAA...2A== could not be verified. Reason: Encrypted content organization_id did not match the target organization.","type":"invalid_request_error","param":null,"code":"invalid_encrypted_content"}"#;
+    if as_event {
+        return Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from(format!(
+                "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"usage\":null}}}}\n\n\
+                 event: error\ndata: {{\"type\":\"error\",\"error\":{error},\"status\":400}}\n\n"
+            )))
+            .unwrap();
+    }
+    Response::builder()
+        .status(400)
+        .header("content-type", "application/json")
+        .body(Body::from(format!(r#"{{"error":{error}}}"#)))
+        .unwrap()
+}
+
+fn body_with_reasoning() -> String {
+    format!(
+        r#"{{"model":"{OPENAI_MODEL}","stream":true,"store":false,"include":["reasoning.encrypted_content"],"input":[
+        {{"role":"user","content":"hi"}},
+        {{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"gAAA-dummy-made-on-the-plan"}},
+        {{"type":"function_call","id":"fc_1","call_id":"call_1","name":"ls","arguments":"{{}}"}},
+        {{"type":"function_call_output","call_id":"call_1","output":"a b"}},
+        {{"role":"user","content":"and now?"}}]}}"#
+    )
+}
+
+/// The call was sent twice, the second time without the reasoning, and is
+/// metered once.
+async fn sent_again_without_reasoning(h: Harness) {
+    let resp = h.post_openai(&body_with_reasoning()).await;
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("response.completed"), "{text}");
+    assert!(
+        !text.contains("encrypted content"),
+        "nothing of the refusal reached the sandbox: {text}"
+    );
+
+    let seen = h.seen();
+    assert_eq!(seen.len(), 2);
+    let again: Value = serde_json::from_slice(&seen[1].body).unwrap();
+    let input = again["input"].as_array().unwrap();
+    assert_eq!(input.len(), 4);
+    assert!(input.iter().all(|i| i["type"] != "reasoning"));
+    assert!(input[1].get("id").is_none());
+    assert_eq!(bearer(&seen[0]), bearer(&seen[1]), "on the same credential");
+
+    let calls = h.recorded().await;
+    assert_eq!(calls.len(), 1, "metered once");
+    assert_eq!((calls[0].paid_by, calls[0].status), (PaidBy::UserKey, 200));
+    assert_eq!(calls[0].usage.output_tokens, 50);
+}
+
+#[tokio::test]
+async fn reasoning_openai_refuses_is_left_out_and_the_call_sent_again() {
+    let h = openai_harness(|s| refuses_foreign_reasoning(s, false), None).await;
+    h.backend
+        .set_credential("openai", user_key(OPENAI_KEY, PaidBy::UserKey));
+    sent_again_without_reasoning(h).await;
+}
+
+#[tokio::test]
+async fn reasoning_refused_in_the_stream_is_left_out_and_the_call_sent_again() {
+    let h = openai_harness(|s| refuses_foreign_reasoning(s, true), None).await;
+    h.backend
+        .set_credential("openai", user_key(OPENAI_KEY, PaidBy::UserKey));
+    sent_again_without_reasoning(h).await;
+}
+
+#[tokio::test]
+async fn a_plans_reasoning_refused_on_the_key_is_left_out_there() {
+    // The plan is used up; its reasoning does not open under the key.
+    let h = openai_harness(
+        |s| {
+            if bearer(s) == format!("Bearer {PLAN_TOKEN}") {
+                plan_limit_429(USED_UP)
+            } else {
+                refuses_foreign_reasoning(s, false)
+            }
+        },
+        None,
+    )
+    .await;
+    h.backend
+        .set_credential("openai", user_key(PLAN_TOKEN, PaidBy::Plan));
+    h.backend.set_key("openai", user_key(OPENAI_KEY, PaidBy::UserKey));
+    let resp = h.post_openai(&body_with_reasoning()).await;
+    assert_eq!(resp.status(), 200);
+    assert!(resp.text().await.unwrap().contains("response.completed"));
+    let seen = h.seen();
+    assert_eq!(
+        seen.iter().map(|s| bearer(s).to_owned()).collect::<Vec<_>>(),
+        vec![
+            format!("Bearer {PLAN_TOKEN}"),
+            format!("Bearer {OPENAI_KEY}"),
+            format!("Bearer {OPENAI_KEY}")
+        ]
+    );
+    assert!(!String::from_utf8_lossy(&seen[2].body).contains("gAAA-dummy"));
+    let calls = h.recorded().await;
+    assert_eq!(
+        calls.iter().map(|c| (c.paid_by, c.status)).collect::<Vec<_>>(),
+        vec![(PaidBy::Plan, 429), (PaidBy::UserKey, 200)]
+    );
+}
+
+#[tokio::test]
+async fn other_bad_requests_and_calls_with_no_reasoning_are_not_sent_again() {
+    let h = openai_harness(|s| refuses_foreign_reasoning(s, false), None).await;
+    h.backend
+        .set_credential("openai", user_key(OPENAI_KEY, PaidBy::UserKey));
+    // OpenAI refuses it, but there is nothing to take out.
+    let h2 = openai_harness(
+        |_| {
+            Response::builder()
+                .status(400)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"error":{"message":"The encrypted content gAAA could not be verified.","type":"invalid_request_error","code":"invalid_encrypted_content"}}"#,
+                ))
+                .unwrap()
+        },
+        None,
+    )
+    .await;
+    h2.backend
+        .set_credential("openai", user_key(OPENAI_KEY, PaidBy::UserKey));
+    let resp = h2.post_openai(&openai_body()).await;
+    assert_eq!(resp.status(), 400);
+    assert!(resp.text().await.unwrap().contains("invalid_encrypted_content"));
+    assert_eq!(h2.seen().len(), 1);
+
+    // Another 400 passes through as it came, sent once.
+    let h3 = openai_harness(
+        |_| {
+            Response::builder()
+                .status(400)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"error":{"message":"Invalid value.","code":"invalid_value"}}"#,
+                ))
+                .unwrap()
+        },
+        None,
+    )
+    .await;
+    h3.backend
+        .set_credential("openai", user_key(OPENAI_KEY, PaidBy::UserKey));
+    let resp = h3.post_openai(&body_with_reasoning()).await;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(
+        resp.text().await.unwrap(),
+        r#"{"error":{"message":"Invalid value.","code":"invalid_value"}}"#
+    );
+    assert_eq!(h3.seen().len(), 1);
+    drop(h);
 }

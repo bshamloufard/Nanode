@@ -209,4 +209,21 @@ impl Store {
         .fetch_all(&self.pool)
         .await?)
     }
+
+    /// The user's threads run by `harness` whose daemon may be connected:
+    /// the ones told when the user's Claude plan changes.
+    pub async fn running_threads_with(
+        &self,
+        user_id: Uuid,
+        harness: &nanode_proto::Harness,
+    ) -> StoreResult<Vec<Uuid>> {
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM threads
+             WHERE user_id = $1 AND harness = $2 AND state IN ('waking', 'active', 'pausing')",
+        )
+        .bind(user_id)
+        .bind(harness.as_str())
+        .fetch_all(&self.pool)
+        .await?)
+    }
 }

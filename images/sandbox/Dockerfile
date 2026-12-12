@@ -5,9 +5,11 @@
 # or run scripts/build-sandbox-image.sh, which also checks the result.
 #
 # Layout the rest of Nanode relies on (docs/contracts/sandbox-provider.md,
-# docs/contracts/harness-pi.md, decision 0015):
+# docs/contracts/harness-pi.md, docs/contracts/harness-claude-code.md,
+# decisions 0015 and 0032):
 #   /opt/nanode/bin/nanoded              the daemon; started as root by the adapter
 #   /opt/nanode/pi/node_modules/.bin/pi  the pinned harness
+#   /opt/nanode/claude/claude            the pinned Claude Code, for Anthropic's models
 #   /opt/nanode/extensions/nanode        Nanode's harness extension
 #   /opt/nanode/base                     the image's package lists (capsule recipe)
 #   /etc/nanode/agent-user               the name of the unprivileged agent user
@@ -138,6 +140,18 @@ RUN --mount=type=secret,id=extra_ca,required=false \
     cd /opt/nanode/pi && npm ci --ignore-scripts --omit=dev --no-audit --no-fund \
  && npm cache clean --force \
  && /opt/nanode/pi/node_modules/.bin/pi --version
+
+# The pinned Claude Code (decision 0032): its native Linux x64 build, from
+# the lockfile (the registry's integrity hash), with no install scripts and
+# no Node at run time. It never updates itself: the daemon sets
+# DISABLE_UPDATES, and the agent cannot write here.
+COPY images/sandbox/claude-code/package.json images/sandbox/claude-code/package-lock.json /opt/nanode/claude/
+RUN --mount=type=secret,id=extra_ca,required=false \
+    if [ -s /run/secrets/extra_ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/extra_ca; fi; \
+    cd /opt/nanode/claude && npm ci --ignore-scripts --omit=dev --no-audit --no-fund \
+ && npm cache clean --force \
+ && ln -s node_modules/@anthropic-ai/claude-code-linux-x64/claude /opt/nanode/claude/claude \
+ && DISABLE_UPDATES=1 /opt/nanode/claude/claude --version
 
 COPY extensions/nanode /opt/nanode/extensions/nanode
 COPY --from=daemon /nanoded /opt/nanode/bin/nanoded

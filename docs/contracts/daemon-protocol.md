@@ -15,7 +15,9 @@ plane's public URL except the last:
 | Connection | Purpose | Credential |
 |---|---|---|
 | WebSocket `GET /v1/daemon/ws` | Control messages, events, terminal bytes | Boot token, then session token |
-| `POST /v1/proxy/anthropic/v1/messages` | Model calls from the harness, through the daemon's forwarder | Proxy token |
+| `POST /v1/proxy/anthropic/v1/messages` | Anthropic model calls from the harness, through the daemon's forwarder; a query string (Claude Code's `?beta=true`) is accepted and not forwarded | Proxy token |
+| `POST /v1/proxy/anthropic/v1/messages/count_tokens` | Anthropic token counts from the harness (Claude Code), through the daemon's forwarder | Proxy token |
+| `POST /v1/proxy/openai/v1/responses` | OpenAI model calls from the harness, through the daemon's forwarder | Proxy token |
 | `/v1/git/github/{owner}/{repo}.git/…` | Git fetch and push (see [Git](#git)) | Git token |
 | Signed blob URLs | Capsule and artifact uploads and downloads | The signature in the URL |
 
@@ -97,7 +99,11 @@ The harness never holds a token. It calls a forwarder the daemon serves on
 `127.0.0.1`. The forwarder:
 
 - serves only `POST /v1/messages`, which it sends to the control plane's
-  `POST /v1/proxy/anthropic/v1/messages`; every other path is 404;
+  `POST /v1/proxy/anthropic/v1/messages`, `POST /v1/messages/count_tokens`,
+  which it sends to `POST /v1/proxy/anthropic/v1/messages/count_tokens`,
+  and `POST /v1/responses`, which it sends to
+  `POST /v1/proxy/openai/v1/responses`, each with its query string; every
+  other path is 404;
 - refuses with 403 any request that carries an `Origin` header, so a web
   page open in the sandbox's browser cannot use it;
 - adds the current proxy token, and `x-nanode-turn: <turn_id>` while a turn
@@ -112,6 +118,173 @@ The harness never holds a token. It calls a forwarder the daemon serves on
 
 The control plane adds the real model key. The model key never enters the
 sandbox.
+
+### Model proxy
+
+Both routes check the same things: the proxy token; at most 4 calls of
+the thread in flight; the thread is `waking`, `active` or `pausing`; the
+budget; the credential; and the request's `model`, which must be the
+thread's and one of the route's provider's allowed models
+(`ANTHROPIC_ALLOWED_MODELS`, `OPENAI_ALLOWED_MODELS`). The credential is
+always the user's own (decisions 0031 and 0033; client-protocol.md, Model
+accounts): the server holds no model key. In order:
+
+1. For OpenAI, the user's ChatGPT plan, when it is connected, accepted
+   and not `limited` (or `limited` with its `resets_at` passed).
+2. The user's own API key for the provider.
+3. Neither: 403 `model_account_missing`, before anything reaches the
+   provider. Also when every account the user has for it needs
+   connecting again.
+
+While the ChatGPT plan is `limited` and the user has no OpenAI key, a
+call is answered with the final usage-limit refusal below, without
+reaching OpenAI.
+
+The Anthropic route:
+
+- Its only credential is the user's own Anthropic API key. Calls on the
+  Claude plan go from the machine to Anthropic and never reach the proxy
+  (decision 0032), so the proxy meters none of them. Without the user's
+  key the call is 403 `model_account_missing`.
+- Its `anthropic-beta` values are held to `ANTHROPIC_ALLOWED_BETAS`. By
+  default that is the betas that only change how Anthropic handles the
+  request, whose cost is in the answer's `usage`:
+  `interleaved-thinking-2025-05-14` (the one Pi sends),
+  `context-1m-2025-08-07`, `effort-2025-11-24`, `extended-cache-ttl-2025-04-11`,
+  `context-management-2025-06-27`, `redact-thinking-2026-02-12`,
+  `output-300k-2026-03-24`, `structured-outputs-2025-12-15` and
+  `token-counting-2024-11-01`. Every other value is dropped, among them
+  `oauth-2025-04-20` and the betas that run a model or tool on
+  Anthropic's side, another model than the thread's, or a price the meter
+  does not know (`dangerous-tool-use-…`, `auto-mode-classifier-…`,
+  `advisor-tool-…`, `server-side-fallback-…`, `fallback-credit-…`,
+  `web-search-…`, `mcp-servers-…`, `files-api-…`, `tool-search-tool-…`,
+  `fast-mode-…`, `task-budgets-…`). The daemon also runs Claude Code with
+  `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`.
+- The thread's-own-model rule holds for Claude Code as for Pi: the
+  daemon sets every Claude Code model slot to the thread's model.
+
+`count_tokens` is checked as a call is (proxy token, thread running,
+credential with the rules above, the thread's model) and forwarded on the
+same credential to Anthropic's `/v1/messages/count_tokens`. It costs
+nothing, so it writes no ledger row, is not held to a budget or to the
+calls in flight, and is limited to 120 a minute per thread (429
+`rate_limited`, `Retry-After: 60`). A 401 to the user's key marks the
+account as for a call.
+
+- Anthropic: the key goes in `x-api-key`. OpenAI: the key, or a ChatGPT
+  sign-in's access token, goes in `Authorization: Bearer`; an access token
+  with less than 5 minutes left is refreshed first (one refresh per user at
+  a time).
+- The thread's effort is set in the body: `output_config.effort` for
+  Anthropic, `reasoning.effort` for OpenAI. Decision 0010's thinking step
+  is Anthropic's.
+- An OpenAI call may declare only `function` and `custom` tools, and may
+  not ask for `background: true` or a stored `prompt`: OpenAI bills those
+  outside the call's token usage, where the meter and the budgets cannot
+  see them. Anything else is 400 `invalid_request`.
+- A call paid by a ChatGPT plan is made into what a plan accepts: the
+  proxy removes `background`, `conversation`, `max_output_tokens`,
+  `max_tool_calls`, `metadata`, `moderation`, `multi_agent`,
+  `previous_response_id`, `prompt`, `prompt_cache_retention`,
+  `safety_identifier`, `service_tier`, `temperature`, `top_logprobs`,
+  `top_p`, `truncation` and `user`, and sets `store: false` and
+  `stream: true`.
+- When the provider refuses the user's own API key (401), or a plan with
+  403 `subscription_sharing_user_not_eligible`, the account is marked as
+  needing to be connected again and the call is answered 403
+  `model_account_missing`; a plan's call first goes on on the user's key
+  when there is one, as a used-up plan's does (below). A 401 to a plan's access token marks only that
+  token as expired and is answered 503 `unavailable` with `Retry-After: 1`:
+  the harness retries, and the retry refreshes the token (a refresh OpenAI
+  refuses is what ends the sign-in).
+- An account sealed with a key the server no longer has is left as it is
+  (it opens again once the key is back) and the call is answered 503
+  `unavailable`, logged as an error for the operator. A ChatGPT plan that
+  cannot be used just now, for that reason or because OpenAI's sign-in
+  server does not answer a refresh, does not stop the call: it runs on
+  the user's OpenAI key when that works, and is answered 503 only without
+  one.
+- Only listed headers pass each way. Nothing that names the account goes
+  back to the sandbox (`anthropic-organization-id`, `openai-organization`,
+  `openai-project`, cookies).
+- Each call writes one ledger row however it ends (data-model.md, Usage),
+  with `paid_by`. OpenAI's usage comes from the `response.completed`,
+  `response.incomplete` or `response.failed` event (or the JSON answer):
+  input tokens less the cached ones, the cached ones as cache reads, and
+  output tokens. A call paid by a plan costs 0; one paid by the user's key
+  is priced at the provider's list price and counts toward the budgets.
+  A plan's call made again on the key (below) writes two rows, the
+  plan's (its status, cost 0) and then the key's, both before the call
+  stops counting as in flight.
+
+A ChatGPT plan's call whose plan is used up (decision 0033) goes on on
+the user's OpenAI key when it can:
+
+- **Recognised** by a 429 whose `error.code` is
+  `subscription_sharing_usage_limit_exceeded` or
+  `subscription_sharing_workplace_individual_usage_limit_exceeded`, or
+  whose `error.type` or `error.code` is `usage_limit_reached` (Codex's);
+  or by a `response.failed` event whose `response.error` says the same,
+  or an `error` event (its own `code` and `type`, or its `error`'s) that
+  does.
+  Any other 429 is a rate limit and passes through unchanged.
+- **When it resets:** `error.resets_at` (Unix seconds), else
+  `error.resets_in_seconds`, else the latest `x-codex-primary-reset-at` /
+  `x-codex-secondary-reset-at` of a window at 100% used, else five hours
+  from now; kept between one minute and eight days ahead. The plan is
+  marked `limited` until then (only if it is still the sign-in the call
+  ran on). A later reset already recorded is kept: two windows may run
+  out at once.
+- **Before anything is sent.** A plan's streamed answer is held back
+  until its first `response.*` or `error` event other than
+  `response.created`, `response.in_progress` and `response.queued`.
+  Those three echo the request's instructions and tools, so they do not
+  count against the 64 KiB the hold may read past them; the hold stops
+  at 4 MiB in all, and at the stream's end or a read error, which then
+  reaches the sandbox as a cut body. If the 429
+  or that first event says the plan is used up, nothing of it reaches
+  the sandbox: the proxy makes the same call again with the user's key
+  (the body as a key call sends it, without the plan's changes) and
+  answers with that call's answer, metered `paid_by: user_key`. Later
+  calls go straight to the key until the plan's reset time. A call
+  whose client has gone is not made again.
+- **No key: a final answer.** 429 with `x-should-retry: false` and no
+  `Retry-After`, and the body `{"type": "error", "error": {"type":
+  "api_error", "code": "usage_limit", "message": "The ChatGPT plan's
+  usage limit is reached (subscription_sharing_usage_limit_exceeded)
+  until <RFC 3339>, and no OpenAI API key of yours is connected …"}}`
+  (or, when the user's key is no longer accepted, "… and OpenAI no
+  longer accepts your OpenAI API key …").
+  Neither of Pi's retries takes it again (pi-ai 1.7.0): its request
+  retry (`isRetryableProviderError`) reads `x-should-retry: false`
+  before it looks at the 429, and its turn retry
+  (`isRetryableAssistantError`) checks its list of limits not to retry,
+  which names `subscription_sharing_usage_limit_exceeded`, before its
+  list of retryable errors (which matches 429). The daemon reports the
+  turn's error as `usage_limit` from the same code (harness-pi.md,
+  Turns), with no change of its own.
+- **Found after output began** (a `response.failed` after the first
+  output event): too late to call again. The answer passes through as
+  sent; the plan is marked `limited` for five hours (no reset time is
+  read from the event) when the call's row is written, so the next call
+  takes the key.
+
+Encrypted reasoning made under the user's other OpenAI account (decision
+0033): Pi replays each earlier reasoning item with its
+`encrypted_content`, which OpenAI opens only for the account that made
+it. When OpenAI refuses a call's replayed reasoning — 400, or a first
+`error` or `response.failed` event, whose error has `code:
+invalid_encrypted_content` or a message saying the encrypted content
+"could not be verified" — before anything of the answer has reached the
+sandbox, the proxy sends the same call once more on the same credential
+with every input item of type `reasoning` (or `compaction`) that carries
+`encrypted_content` taken out, and the `id` of each `function_call` and
+`custom_tool_call` removed. The model loses its hidden reasoning from
+earlier turns; the transcript and tool calls stay. The call writes one
+ledger row: the refused attempt cost nothing. A call with no such item
+to take out passes the refusal through. This holds for any OpenAI call,
+plan or key, including a used-up plan's call made again on the key.
 
 ## Git
 
@@ -222,8 +395,9 @@ seconds to 10 seconds, with jitter, forever.
     "closed_turn_id": "…",
     "resolved_approvals": [ { "approval_id": "…", "decision": "approved" } ],
     "abort": { "reason": "user", "through_input_seq": 41 },
-    "config": { "model": "claude-opus-5-5",
-                "models": [ "claude-opus-5-5", "claude-sonnet-5-5" ],
+    "config": { "harness": "pi", "model": "claude-opus-5-5",
+                "models": [ "claude-opus-5-5", "claude-sonnet-5-5", "gpt-6.2-sol" ],
+                "model_providers": { "gpt-6.2-sol": "openai" },
                 "repo": { }, "limits": { },
                 "git_user": { "name": "…", "email": "…" },
                 "git_proxy_url": "https://cp.example/v1/git/github/" },
@@ -266,11 +440,24 @@ seconds to 10 seconds, with jitter, forever.
   fields of the `abort` message.
 - `restore`, when present, is a capsule to restore: the daemon must restore
   it before it accepts input, and report the result with `restore.done`.
+- `config.harness` is the thread's harness, `pi` or `claude_code`
+  (client-protocol.md, `Thread.harness`), fixed for the thread's life;
+  absent reads as `pi`. `config.models` and `config.model_providers`
+  name only models whose provider runs in that harness: Anthropic's for
+  `claude_code`, the others' for `pi`. A `pi` thread made before
+  decision 0032 on one of Anthropic's models still has it in
+  `config.model`.
 - `config.model` is the thread's model. `config.models` lists every model
   the thread may be changed to (the server's list, `GET /v1/models`), so
   the harness can be set up for them when it starts; it may be omitted,
   and then only `config.model` is set up. The model proxy, not this list,
-  decides which model a call may use.
+  decides which model a call may use. `config.model_providers` names the
+  provider (`openai`) of each model in `model` and `models` that is not
+  Anthropic's; a model it does not name is Anthropic's, and it is omitted
+  when every model is. The daemon sets the harness up for each model with
+  its provider (harness-pi.md, Launch) and never guesses one from a
+  model's id. A model whose provider the daemon does not know is not set
+  up.
 - `config.repo` has the shape of the client protocol's `repo` and is
   omitted for a thread without one. `config.git_user` is required.
   `config.limits` is an object of byte counts, each optional with the
@@ -349,6 +536,8 @@ connection at a time; a second waits for the first to be answered.
 | `approval.request` | `kind`, `summary`, `details`, `item_id?` | `approval_id`. The decision arrives later as `approval.resolved`. No `expires_at`: the control plane sets that on `approval.requested` (never, in phase 1). |
 | `approval.cancel` | `approval_id` | none. The control plane resolves the approval `cancelled`, by `daemon`. Cancelling an approval already resolved does nothing. |
 | `secrets.list` | none | `secrets: [{name, value}]`: the user's secrets, for injection into the harness environment. Never logged, never in a capsule. |
+| `claude_plan.get` | none | `token?`, `resets_at?`, `connected_at?`, `user_key`. See [Claude plan](#claude-plan). |
+| `claude_plan.report` | `status` (`limited`, `refused`, `ok`), `connected_at`, `resets_at?` | none. See [Claude plan](#claude-plan). |
 | `thread.start` | `title`, `prompt`, `base_branch?`, `item_id?` (the `start_thread` tool call) | `thread_id`. See [Starting a thread](#starting-a-thread). |
 
 ## Control plane to daemon
@@ -363,6 +552,7 @@ connection at a time; a second waits for the first to be answered.
 | `approval.resolved` | `approval_id`, `decision` (`approved`, `denied`, `cancelled`) | Answer to an earlier `approval.request` |
 | `token` | `proxy_token`, `git_token` | Fresh tokens, sent before the old ones expire |
 | `secrets.changed` | none | The user's secrets changed: ask `secrets.list` again (see [Secrets](#secrets)) |
+| `claude_plan.changed` | none | The user's Claude plan or Anthropic API key changed: ask `claude_plan.get` again before the next run (see [Claude plan](#claude-plan)) |
 | `req` | `id`, `method`, `params` | A request to the daemon (table below) |
 | `res` | `id`, `ok`, `result?`, `error?` | The answer to a daemon request |
 
@@ -755,8 +945,53 @@ machine or the user's own capsule: the harness's own session log in the
 machine, which holds tool output as it was (the capsule's copy is
 scrubbed), and any file the agent itself writes a value into.
 
-`secrets.list` is the one request whose result the control plane does not
-store under its `key`: a repeat is answered afresh.
+`secrets.list` and `claude_plan.get` are the requests whose results the
+control plane does not store under their `key`: a repeat is answered
+afresh.
+
+## Claude plan
+
+A Claude Code thread (decision 0032) runs on the user's Claude plan first
+and on their own Anthropic API key when the plan is used up or there is
+none.
+
+`claude_plan.get` answers:
+
+- `token`: the plan's setup token, for the `claude` process alone
+  (harness-claude-code.md, Credentials; not terminals, not the secrets
+  list, not a capsule, not a log). Given only to a daemon whose thread
+  is `claude_code` and its user's, while the plan is not
+  `needs_sign_in`; absent otherwise. The daemon scrubs it as it does a
+  secret's value.
+- `resets_at`: when a `limited` plan resets; absent when the plan is not
+  limited. A limit whose time has passed reads as no limit.
+- `connected_at`: when the plan whose token this is was connected (to
+  the millisecond); present with `token`. It names the plan in a report.
+- `user_key`: whether the user has an Anthropic API key of their own
+  that the provider accepts, so the daemon knows whether it can go on
+  through the model proxy when the plan is used up.
+
+Never logged, and, like `secrets.list`, never stored under its `key`.
+
+`claude_plan.report` tells the control plane what Claude Code found about
+the plan named by `connected_at` (the `claude_plan.get` answer whose token
+the run used). A report about a plan since replaced is answered and
+changes nothing: the new token has not been tried. `limited` (the plan is
+used up) needs a `resets_at` to come, as Claude Code gave it, and sets
+the plan `limited` until then, kept to eight days ahead at most (a
+plan's longest window is a week); one without a reset time to come is
+refused (`invalid_request`), and the daemon falls back without
+reporting; `refused` (Anthropic refused the token) sets it
+`needs_sign_in`; `ok` sets it `ok` and clears `resets_at`. Only a `claude_code` thread may
+report (else `invalid_request`). A report that changes the plan's status
+or reset time sends `claude_plan.changed` to the user's other Claude Code
+daemons.
+
+The control plane sends `claude_plan.changed` to each of the user's
+running Claude Code threads' daemons when the plan is connected or
+removed, when the user's Anthropic API key is connected or removed or
+the provider refuses it, and on such a report. The daemon asks `claude_plan.get` again before its
+next run.
 
 ## Quotas
 
@@ -798,6 +1033,8 @@ Per-thread limits. Defaults are configuration of the control plane.
 | `unauthorized` | git proxy 401 | Missing or invalid git token |
 | `thread_not_running` | model and git proxy 403; `res` to `capsule.begin`, `capsule.commit`, `artifact.begin`, `artifact.commit` | The thread is not `waking`, `active` or `pausing`. For a capsule or artifact request also: the daemon's generation is no longer the thread's. For a capsule request also: the thread is `waking` with its restore not yet done |
 | `proxy_unauthorized` | model proxy 401 | Missing, invalid or expired proxy token |
+| `model_account_missing` | model proxy 403 | The user has no usable plan or key for the model's provider; for Anthropic, no API key of their own, since a Claude plan's calls never reach the proxy ([Model proxy](#model-proxy)) |
+| `rate_limited` | model proxy 429 | A thread's `count_tokens` calls are over 120 a minute |
 | `budget_exceeded` | model proxy 402 | The thread or monthly budget is spent |
 | `approval_required` | git proxy `report-status` | A push to the default branch without a matching approval |
 | `ref_not_allowed` | git proxy `report-status`, or 403 | A push that updates a ref outside `refs/heads/` |
@@ -805,7 +1042,9 @@ Per-thread limits. Defaults are configuration of the control plane.
 The model proxy passes the provider's own errors (for example 429 and 529)
 through unchanged. Its own errors and the git proxy's have the client
 protocol's error body, `{"error": {"code", "message"}}`. The model proxy's
-body also carries Anthropic's error envelope so the harness can read it:
+body also carries Anthropic's error envelope so the harness can read it
+(on both routes; Pi's OpenAI client reads `error.code` and `error.message`
+from it too):
 
 ```json
 { "type": "error", "error": { "type": "<anthropic error type>", "message": "…", "code": "<nanode code>" } }
@@ -815,6 +1054,10 @@ Close codes are listed under [Handshake](#handshake).
 
 ## Harness mapping
 
-The daemon translates the harness's own events into Nanode's. The mapping
-for Pi is in [harness-pi.md](harness-pi.md). Nothing outside the daemon
-depends on it.
+The daemon translates the harness's own events into Nanode's. Which
+harness a thread runs is `welcome.config.harness`, fixed for the
+thread's life. The mapping for Pi is in [harness-pi.md](harness-pi.md);
+for Claude Code, on the user's Claude plan and then the user's own key
+(decision 0032), in [harness-claude-code.md](harness-claude-code.md). The
+client sees the same events either way. Nothing outside the daemon
+depends on either mapping.

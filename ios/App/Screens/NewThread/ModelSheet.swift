@@ -40,11 +40,14 @@ struct ModelSheet: View {
     }
 
     private var selected: ModelChoice? { models.first { $0.id == modelID } }
+    /// The models the user can run: a provider they have not connected
+    /// offers none here (Settings, Models connects it).
+    private var offered: [ModelChoice] { models.filter(\.available) }
     /// A server that features none (one older than the catalog, or one
     /// allowing only models it does not know) has them all in the first list.
-    private var anyFeatured: Bool { models.contains(where: \.featured) }
-    private var featured: [ModelChoice] { anyFeatured ? models.filter(\.featured) : models }
-    private var others: [ModelChoice] { anyFeatured ? models.filter { !$0.featured } : [] }
+    private var anyFeatured: Bool { offered.contains(where: \.featured) }
+    private var featured: [ModelChoice] { anyFeatured ? offered.filter(\.featured) : offered }
+    private var others: [ModelChoice] { anyFeatured ? offered.filter { !$0.featured } : [] }
 
     var body: some View {
         NavigationStack {

@@ -61,10 +61,16 @@ public struct NanodeThread: Codable, Hashable, Sendable, Identifiable {
     /// started. A `thread.patch` without it follows when the parent is
     /// deleted.
     public var parentThreadID: UUIDString?
+    /// What runs the agent, fixed at creation (decision 0032). Nil from a
+    /// server before it, which only ran Pi: read it through ``runsOn``.
+    public var harness: Harness?
+
+    /// The harness, Pi when the server did not say.
+    public var runsOn: Harness { harness ?? .pi }
 
     public init(
         id: UUIDString, title: String, repo: RepoRef? = nil, model: String, effort: String? = nil,
-        state: ThreadState, rev: Int64,
+        state: ThreadState, harness: Harness? = .pi, rev: Int64,
         lastSeq: Int64, lastReadSeq: Int64, lastActivityAt: Timestamp, createdAt: Timestamp,
         archived: Bool = false, waitingForSlot: Bool = false, pausesAt: Timestamp? = nil,
         shutsDownAt: Timestamp? = nil, usage: Usage = Usage(), parentThreadID: UUIDString? = nil
@@ -75,6 +81,7 @@ public struct NanodeThread: Codable, Hashable, Sendable, Identifiable {
         self.model = model
         self.effort = effort
         self.state = state
+        self.harness = harness
         self.rev = rev
         self.lastSeq = lastSeq
         self.lastReadSeq = lastReadSeq
@@ -92,7 +99,7 @@ public struct NanodeThread: Codable, Hashable, Sendable, Identifiable {
     public var isUnread: Bool { lastSeq > lastReadSeq }
 
     enum CodingKeys: String, CodingKey {
-        case id, title, repo, model, effort, state, rev
+        case id, title, repo, model, effort, state, harness, rev
         case lastSeq = "last_seq"
         case lastReadSeq = "last_read_seq"
         case lastActivityAt = "last_activity_at"
@@ -856,10 +863,17 @@ public struct ModelInfo: Codable, Hashable, Sendable, Identifiable {
     public var defaultEffort: String?
     /// In the picker's first list; the rest are "More models".
     public var featured: Bool
+    /// Who runs it. A server older than model accounts names none: Anthropic.
+    public var provider: ModelProvider
+    /// Whether this user can run it now: a plan or key of theirs for its
+    /// provider is connected.
+    /// A server older than model accounts says nothing: every model it
+    /// lists runs.
+    public var available: Bool
 
     public init(
         id: String, name: String, description: String? = nil, efforts: [String] = [], defaultEffort: String? = nil,
-        featured: Bool = false
+        featured: Bool = false, provider: ModelProvider = .anthropic, available: Bool = true
     ) {
         self.id = id
         self.name = name
@@ -867,10 +881,12 @@ public struct ModelInfo: Codable, Hashable, Sendable, Identifiable {
         self.efforts = efforts
         self.defaultEffort = defaultEffort
         self.featured = featured
+        self.provider = provider
+        self.available = available
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, description, efforts, featured
+        case id, name, description, efforts, featured, provider, available
         case defaultEffort = "default_effort"
     }
 
@@ -882,6 +898,8 @@ public struct ModelInfo: Codable, Hashable, Sendable, Identifiable {
         efforts = try c.decodeIfPresent([String].self, forKey: .efforts) ?? []
         defaultEffort = try c.decodeIfPresent(String.self, forKey: .defaultEffort)
         featured = try c.decodeIfPresent(Bool.self, forKey: .featured) ?? false
+        provider = try c.decodeIfPresent(ModelProvider.self, forKey: .provider) ?? .anthropic
+        available = try c.decodeIfPresent(Bool.self, forKey: .available) ?? true
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -892,6 +910,207 @@ public struct ModelInfo: Codable, Hashable, Sendable, Identifiable {
         if !efforts.isEmpty { try c.encode(efforts, forKey: .efforts) }
         try c.encodeIfPresent(defaultEffort, forKey: .defaultEffort)
         try c.encode(featured, forKey: .featured)
+        try c.encode(provider, forKey: .provider)
+        try c.encode(available, forKey: .available)
+    }
+}
+
+// MARK: - Model accounts
+
+/// A model provider (client-protocol.md, Model accounts).
+public struct ModelProvider: OpenEnum {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+
+    public static let anthropic: Self = "anthropic"
+    public static let openai: Self = "openai"
+
+    public static let known: [Self] = [.anthropic, .openai]
+}
+
+/// A way to connect a provider (decision 0033): a subscription plan, used
+/// first, or the user's own API key, used when the plan is used up.
+public struct ModelAccountKind: OpenEnum {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+
+    public static let apiKey: Self = "api_key"
+    /// A ChatGPT plan, through Sign in with ChatGPT (OpenAI only).
+    public static let chatgpt: Self = "chatgpt"
+    /// A Claude plan, run by the real Claude Code with a token the user made
+    /// with `claude setup-token` (Anthropic only; decision 0032).
+    public static let claudePlan: Self = "claude_plan"
+
+    public static let known: [Self] = [.apiKey, .chatgpt, .claudePlan]
+}
+
+/// Whether a key is still accepted.
+public struct ModelAccountStatus: OpenEnum {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+
+    public static let ok: Self = "ok"
+    /// A key revoked, a sign-in ended: the user connects again.
+    public static let needsSignIn: Self = "needs_sign_in"
+
+    public static let known: [Self] = [.ok, .needsSignIn]
+}
+
+/// Whether a plan can run threads now.
+public struct PlanStatus: OpenEnum {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+
+    public static let ok: Self = "ok"
+    /// The provider stopped accepting it: the user connects again.
+    public static let needsSignIn: Self = "needs_sign_in"
+    /// Used up until ``Plan/resetsAt``; the user's API key, if any, runs meanwhile.
+    public static let limited: Self = "limited"
+
+    public static let known: [Self] = [.ok, .needsSignIn, .limited]
+}
+
+/// The user's subscription with a provider: a Claude plan or a ChatGPT
+/// sign-in. Its credential is never sent.
+public struct Plan: Codable, Hashable, Sendable {
+    /// ``ModelAccountKind/claudePlan`` or ``ModelAccountKind/chatgpt``.
+    public var kind: ModelAccountKind
+    /// What a person recognises it by: a ChatGPT email, a Claude token's ends.
+    public var label: String?
+    /// The plan's name as the provider writes it ("plus"), when it says.
+    public var name: String?
+    public var connectedAt: Timestamp
+    public var status: PlanStatus
+    public var resetsAt: Timestamp?
+
+    public init(kind: ModelAccountKind, label: String? = nil, name: String? = nil, connectedAt: Timestamp,
+                status: PlanStatus = .ok, resetsAt: Timestamp? = nil) {
+        self.kind = kind
+        self.label = label
+        self.name = name
+        self.connectedAt = connectedAt
+        self.status = status
+        self.resetsAt = resetsAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind, label, name, status
+        case connectedAt = "connected_at"
+        case resetsAt = "resets_at"
+    }
+}
+
+/// The user's own API key with a provider. The key itself is never sent.
+public struct APIKey: Codable, Hashable, Sendable {
+    /// Its ends: "sk-ant-api03…a1b2".
+    public var label: String
+    public var connectedAt: Timestamp
+    public var status: ModelAccountStatus
+
+    public init(label: String, connectedAt: Timestamp, status: ModelAccountStatus = .ok) {
+        self.label = label
+        self.connectedAt = connectedAt
+        self.status = status
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case label, status
+        case connectedAt = "connected_at"
+    }
+}
+
+/// One provider as the user has connected it. Nanode holds no model keys
+/// of its own (decision 0033): with neither a plan nor a key, the
+/// provider's models do not run.
+public struct ProviderAccount: Codable, Hashable, Sendable {
+    public var provider: ModelProvider
+    /// For people: "OpenAI".
+    public var name: String
+    /// The ways this server lets the user connect, in the order a page offers them.
+    public var methods: [ModelAccountKind]
+    /// The user's plan, used first; absent when they have none.
+    public var plan: Plan?
+    /// The user's own key, used when the plan is used up or absent.
+    public var key: APIKey?
+
+    public init(provider: ModelProvider, name: String, methods: [ModelAccountKind], plan: Plan? = nil,
+                key: APIKey? = nil) {
+        self.provider = provider
+        self.name = name
+        self.methods = methods
+        self.plan = plan
+        self.key = key
+    }
+}
+
+/// `GET /v1/model-accounts`.
+public struct ProviderAccountList: Codable, Hashable, Sendable {
+    public var providers: [ProviderAccount]
+
+    public init(providers: [ProviderAccount]) { self.providers = providers }
+}
+
+/// `PUT /v1/model-accounts/{provider}/api-key`.
+public struct PutAPIKeyRequest: Codable, Hashable, Sendable {
+    public var key: Secret
+
+    public init(key: Secret) { self.key = key }
+}
+
+/// `PUT /v1/model-accounts/anthropic/claude-plan`: what `claude setup-token` printed.
+public struct PutClaudePlanRequest: Codable, Hashable, Sendable {
+    public var token: Secret
+
+    public init(token: Secret) { self.token = token }
+}
+
+/// `POST /v1/model-accounts/openai/chatgpt`.
+public struct ChatGPTSignInRequest: Codable, Hashable, Sendable {
+    /// `http://127.0.0.1:<port>/auth/callback`: where the client listens.
+    public var redirectURI: String
+
+    public init(redirectURI: String) { self.redirectURI = redirectURI }
+
+    enum CodingKeys: String, CodingKey {
+        case redirectURI = "redirect_uri"
+    }
+}
+
+/// The answer to ``ChatGPTSignInRequest``: where the user signs in.
+public struct ChatGPTSignInStart: Codable, Hashable, Sendable {
+    /// Carries the sign-in's `state`: a credential for ten minutes.
+    public var authorizeURL: Secret
+    public var expiresAt: Timestamp
+
+    public init(authorizeURL: Secret, expiresAt: Timestamp) {
+        self.authorizeURL = authorizeURL
+        self.expiresAt = expiresAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case authorizeURL = "authorize_url"
+        case expiresAt = "expires_at"
+    }
+}
+
+/// `POST /v1/model-accounts/openai/chatgpt/finish`: the query OpenAI sent
+/// to the client's loopback address.
+public struct ChatGPTSignInFinish: Codable, Hashable, Sendable {
+    public var state: Secret
+    public var code: Secret
+    /// The client id OpenAI issued, when the callback carries one: a first
+    /// sign-in always does, a later one (reusing the id) may not.
+    public var clientID: String?
+
+    public init(state: Secret, code: Secret, clientID: String?) {
+        self.state = state
+        self.code = code
+        self.clientID = clientID
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case state, code
+        case clientID = "client_id"
     }
 }
 

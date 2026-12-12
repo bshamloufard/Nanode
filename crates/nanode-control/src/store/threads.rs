@@ -1,6 +1,6 @@
 //! Threads: creation, messages (the idempotent insert), reads and patches.
 
-use nanode_proto::common::{ErrorInfo, MessageMode, RepoRef, ThreadState};
+use nanode_proto::common::{ErrorInfo, Harness, MessageMode, RepoRef, ThreadState};
 use nanode_proto::events::{MessageUser, ThreadCreated, ThreadSpawned, TriggerReceived};
 use nanode_proto::{ErrorCode, EventData};
 use sqlx::PgConnection;
@@ -32,6 +32,9 @@ pub struct NewThread {
     pub parent_thread_id: Option<Uuid>,
     /// Made by `thread.start` (`threads.spawned`).
     pub spawned: bool,
+    /// The program that runs its agent, for its life
+    /// ([`crate::config::Config::harness`]).
+    pub harness: Harness,
 }
 
 /// What creating a thread did.
@@ -137,8 +140,8 @@ async fn insert_thread(conn: &mut PgConnection, new: &NewThread) -> StoreResult<
         None => None,
     };
     let row: Option<Option<Uuid>> = sqlx::query_scalar(
-        "INSERT INTO threads (id, user_id, title, repo, model, effort, parent_thread_id, spawned)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        "INSERT INTO threads (id, user_id, title, repo, model, effort, parent_thread_id, spawned, harness)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          ON CONFLICT (id) DO NOTHING
          RETURNING parent_thread_id",
     )
@@ -150,6 +153,7 @@ async fn insert_thread(conn: &mut PgConnection, new: &NewThread) -> StoreResult<
     .bind(&new.effort)
     .bind(new.parent_thread_id)
     .bind(new.spawned)
+    .bind(new.harness.as_str())
     .fetch_optional(&mut *conn)
     .await?;
     Ok(match row {

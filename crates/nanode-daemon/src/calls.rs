@@ -11,6 +11,13 @@
 //! been named by such a request before ([`Calls::claim`]), so that one tool
 //! call makes one such request. A subagent's own tool calls are never here:
 //! the core records the main Pi's alone.
+//!
+//! Under Claude Code (harness-claude-code.md, Nanode's tools) Nanode's
+//! tools are an MCP server in the daemon itself (`mcp.rs`), which takes
+//! only the running main `claude`'s bearer token and asks the socket as
+//! root. The calls it makes name `claude`'s own tool call ids, recorded
+//! here as the core reads them; Claude Code's subagents' are never
+//! recorded, so they cannot claim one.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

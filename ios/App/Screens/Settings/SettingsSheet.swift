@@ -1,18 +1,10 @@
 import SwiftUI
 import UIKit
 
-/// The pages Settings opens.
-enum SettingsPage: Hashable {
-    case usage
-    case github
-    case secrets
-    case deleteAccount
-}
-
-/// Settings, as a full-height sheet: the account, the agent's settings,
-/// budgets, notifications, usage, GitHub, secrets, sign out and deleting
-/// the account. Every change is sent alone and shows at once; a refusal
-/// puts the old value back and says why.
+/// Settings, as a full-height sheet. Its first page is an index: who is
+/// signed in, then one row per area, each saying where it stands, each
+/// opening a page of its own. Every change on those pages is sent alone
+/// and shows at once; a refusal puts the old value back and says why.
 struct SettingsSheet: View {
     let state: SettingsState
     let actions: SettingsActions
@@ -29,50 +21,38 @@ struct SettingsSheet: View {
 
     @State private var path: [SettingsPage] = []
     @State private var startedOn = false
-    @State private var editing: SettingField?
     @State private var confirmSignOut = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationStack(path: $path) {
-            ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: Spacing.xxl) {
-                    accountSection
-                    if let values = state.values {
-                        agentSection(values)
-                        budgetSection(values)
-                        notificationSection(values)
-                    } else {
-                        HStack(spacing: Spacing.s) {
-                            Spinner()
-                            Text("Reading your settings…")
-                                .type(.subtitle)
-                                .foregroundStyle(Palette.textSecondary)
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 80)
+                    ProfileCard(email: state.email, server: state.server)
+                    SettingsSection(title: "Agent") {
+                        SettingsLinkRow(label: "Models", detail: modelsDetail, systemImage: "cpu",
+                                        value: SettingsPage.models)
+                        SettingsLinkRow(label: "Machines", detail: machinesDetail, systemImage: "desktopcomputer",
+                                        value: SettingsPage.machines)
+                        SettingsLinkRow(label: "Secrets", detail: secretsDetail, systemImage: "key",
+                                        value: SettingsPage.secrets)
+                        SettingsLinkRow(label: "Plugins", detail: pluginsDetail, systemImage: "puzzlepiece.extension",
+                                        value: SettingsPage.plugins)
                     }
-                    accountsSection
+                    SettingsSection(title: "Account") {
+                        SettingsLinkRow(label: "Spending", detail: state.usage.total?.cost, systemImage: "chart.bar",
+                                        value: SettingsPage.spending)
+                        SettingsLinkRow(label: "Notifications", detail: notificationsDetail, systemImage: "bell",
+                                        value: SettingsPage.notifications)
+                        SettingsLinkRow(label: "Password and security", systemImage: "lock",
+                                        value: SettingsPage.security)
+                    }
                     Button("Sign out") { confirmSignOut = true }
                         .buttonStyle(.action(.secondary, size: .large))
-                    SettingsSection(title: "Danger zone") {
-                        SettingsLinkRow(label: "Delete account", systemImage: "trash", destructive: true,
-                                        value: SettingsPage.deleteAccount)
-                    }
                     BrandFooter(version: state.version)
                 }
                 .pageContent()
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .onChange(of: editing) { _, field in
-                guard field != nil else { return }
-                Task {
-                    // After the keyboard is up: the editor's Save above it.
-                    try? await Task.sleep(for: .milliseconds(450))
-                    withAnimation(Motion.disclose) { proxy.scrollTo(SettingsEditorAnchor.id, anchor: .bottom) }
-                }
-            }
             }
             .background(Palette.background)
             .navigationTitle("Settings")
@@ -82,16 +62,7 @@ struct SettingsSheet: View {
                     Button(role: .close) { dismiss() }
                 }
             }
-            .navigationDestination(for: SettingsPage.self) { page in
-                switch page {
-                case .usage: UsagePage(state: state.usage, refresh: actions.refreshUsage)
-                case .github: GitHubPage(state: state.github, actions: actions.github)
-                case .secrets: SecretsPage(state: state.secrets, actions: actions.secrets)
-                case .deleteAccount:
-                    DeleteAccountPage(email: state.email, deletesSignIn: state.values?.deletesSignIn,
-                                      delete: actions.deleteAccount)
-                }
-            }
+            .navigationDestination(for: SettingsPage.self, destination: page)
         }
         .appSheet()
         .task {
@@ -100,7 +71,7 @@ struct SettingsSheet: View {
             guard let startPage, !startedOn else { return }
             startedOn = true
             try? await Task.sleep(for: .milliseconds(300))
-            path = [startPage]
+            path = Self.path(to: startPage)
         }
         .onChange(of: scenePhase) { _, phase in
             // Back from the system's settings: the permission may have changed.
@@ -114,218 +85,102 @@ struct SettingsSheet: View {
         }
     }
 
-    // MARK: Account
-
-    private var accountSection: some View {
-        SettingsSection(title: "Account") {
-            SettingsValueRow(label: "Email", value: state.email)
-            SettingsValueRow(label: "Server", value: state.server, mono: true)
-        }
-    }
-
-    // MARK: Agent
-
-    private func agentSection(_ values: SettingsValues) -> some View {
-        SettingsSection(
-            title: "Agent",
-            footer: "A machine idle for the first time pauses; paused for the second, it is shut down and kept in storage. Both wake when you send a message."
-        ) {
-            modelRow(values)
-            threadsRow(values)
-            durationRow("Longest turn", field: .maxTurn, secs: values.maxTurnSecs, units: [.minutes, .hours],
-                        limit: values.maxActiveThreadsLimit) { .maxTurn(secs: $0) }
-            durationRow("Pause when idle for", field: .idleToWarm, secs: values.idleToWarmSecs,
-                        units: [.minutes, .hours], limit: values.maxActiveThreadsLimit) { .idleToWarm(secs: $0) }
-            durationRow("Shut down when paused for", field: .warmToCold, secs: values.warmToColdSecs,
-                        units: [.hours, .days], limit: values.maxActiveThreadsLimit) { .warmToCold(secs: $0) }
-        }
-    }
-
-    private func modelRow(_ values: SettingsValues) -> some View {
-        VStack(spacing: 0) {
-            HStack {
-                RowLabel("Default model")
-                Spacer(minLength: Spacing.m)
-                if state.saving.contains(.defaultModel) { Spinner(.mini) }
-                Menu {
-                    Picker("Default model", selection: Binding(
-                        get: { values.defaultModelID },
-                        set: { actions.change(.defaultModel(id: $0)) }
-                    )) {
-                        ForEach(state.models) { model in Text(model.name).tag(model.id) }
-                    }
-                } label: {
-                    HStack(spacing: Spacing.xs) {
-                        RowLabel(state.models.first { $0.id == values.defaultModelID }?.name ?? values.defaultModelID,
-                                 color: Palette.textSecondary)
-                            .lineLimit(1)
-                        Glyph("chevron.up.chevron.down", size: .micro, color: Palette.textTertiary)
-                    }
-                    .frame(minHeight: Layout.tapTarget)
-                    .contentShape(.rect)
-                }
-                .disabled(state.models.isEmpty)
-            }
-            .listRow()
-            if let error = state.errors[.defaultModel] { SettingsMessage(text: error) }
-        }
-    }
-
-    private func threadsRow(_ values: SettingsValues) -> some View {
-        VStack(spacing: 0) {
-            Stepper(value: Binding(
-                get: { values.maxActiveThreads },
-                set: { actions.change(.maxActiveThreads($0)) }
-            ), in: 1...max(1, values.maxActiveThreadsLimit)) {
-                HStack(spacing: Spacing.s) {
-                    RowLabel("Threads running at once")
-                    Spacer(minLength: Spacing.xs)
-                    if state.saving.contains(.maxActiveThreads) { Spinner(.mini) }
-                    Text("\(values.maxActiveThreads)")
-                        .type(.mono)
-                        .foregroundStyle(Palette.textSecondary)
-                        .contentTransition(.numericText())
-                }
-            }
-            .listRow()
-            SettingsMessage(
-                text: state.errors[.maxActiveThreads]
-                    ?? SettingRanges.text(.maxActiveThreads, limit: values.maxActiveThreadsLimit) + ". More wait for a free machine.",
-                isError: state.errors[.maxActiveThreads] != nil)
-        }
-    }
-
-    private func durationRow(
-        _ label: String, field: SettingField, secs: Int64, units: [DurationUnit], limit: Int,
-        change: @escaping (Int64) -> SettingChange
-    ) -> some View {
-        SettingsEditableRow(
-            label: label, value: Formats.duration(secs), saving: state.saving.contains(field),
-            error: state.errors[field], isEditing: editingBinding(field)
-        ) {
-            DurationEditor(
-                secs: secs, units: units, range: SettingRanges.text(field, limit: limit),
-                commit: { value in
-                    actions.change(change(value))
-                    close(field)
-                },
-                close: { close(field) })
-        }
-    }
-
-    // MARK: Budgets
-
-    private func budgetSection(_ values: SettingsValues) -> some View {
-        SettingsSection(
-            title: "Budgets",
-            footer: "Checked before each model call: past a budget, the turn stops. Calls already running can take spend a little past it. Storage counts toward the monthly budget only."
-        ) {
-            moneyRow("Per thread", field: .threadBudget, micros: values.threadBudgetMicros) { .threadBudget(micros: $0) }
-            moneyRow("Per month", field: .monthlyBudget, micros: values.monthlyBudgetMicros) { .monthlyBudget(micros: $0) }
-        }
-    }
-
-    private func moneyRow(
-        _ label: String, field: SettingField, micros: Int64, change: @escaping (Int64) -> SettingChange
-    ) -> some View {
-        SettingsEditableRow(
-            label: label, value: Formats.budget(micros), saving: state.saving.contains(field),
-            error: state.errors[field], isEditing: editingBinding(field)
-        ) {
-            MoneyEditor(
-                micros: micros,
-                commit: { value in
-                    actions.change(change(value))
-                    close(field)
-                },
-                close: { close(field) })
-        }
-    }
-
-    // MARK: Notifications
-
-    private func notificationSection(_ values: SettingsValues) -> some View {
-        SettingsSection(title: "Notifications", footer: notificationFooter) {
-            permissionRow
-            SettingsToggleRow(label: "A turn ends", isOn: values.notifyTurnDone) {
-                actions.change(.notifyTurnDone($0))
-            }
-            SettingsToggleRow(label: "The agent needs a decision", isOn: values.notifyNeedsInput) {
-                actions.change(.notifyNeedsInput($0))
-            }
-            SettingsToggleRow(label: "A video or pull request is ready", isOn: values.notifyArtifact) {
-                actions.change(.notifyArtifact($0))
-            }
-        }
-    }
-
-    private var notificationFooter: String {
-        switch state.notifications {
-        case .denied: "Notifications are off for Nanode in the system's settings, so none of these arrive on this phone."
-        case .notAsked: "Nanode asks to notify you when you first send a message."
-        default: "These apply to every device you sign in on."
-        }
-    }
-
     @ViewBuilder
-    private var permissionRow: some View {
-        HStack {
-            RowLabel("On this phone")
-            Spacer()
-            switch state.notifications {
-            case .allowed:
-                RowLabel("Allowed", color: Palette.textSecondary)
-            case .denied:
-                Button("Open Settings") {
-                    if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
-                        UIApplication.shared.open(url)
-                    }
-                }
-                .buttonStyle(.action(.secondary, size: .small))
-            case .notAsked:
-                Button("Allow", action: actions.requestNotifications)
-                    .buttonStyle(.action(.secondary, size: .small))
-            case .unknown:
-                Spinner(.mini)
-            }
-        }
-        .listRow()
-    }
-
-    // MARK: Usage, GitHub, secrets
-
-    private var accountsSection: some View {
-        VStack(alignment: .leading, spacing: Spacing.xxl) {
-            SettingsSection(title: "Usage") {
-                SettingsLinkRow(
-                    label: state.usage.period.isEmpty ? "This month" : state.usage.period,
-                    detail: state.usage.total?.cost, systemImage: "chart.bar", value: SettingsPage.usage)
-            }
-            SettingsSection(title: "Connected accounts") {
-                SettingsLinkRow(label: "GitHub", detail: githubDetail, systemImage: "arrow.triangle.branch",
-                                value: SettingsPage.github)
-            }
-            SettingsSection(title: "Secrets") {
-                SettingsLinkRow(
-                    label: "Secrets",
-                    detail: state.secrets.loaded ? "\(state.secrets.secrets.count)" : nil,
-                    systemImage: "key", value: SettingsPage.secrets)
-            }
+    private func page(_ page: SettingsPage) -> some View {
+        switch page {
+        case .models: ModelsPage(state: state, actions: actions)
+        case .machines: MachinesPage(state: state, actions: actions)
+        case .secrets: SecretsPage(state: state.secrets, actions: actions.secrets)
+        case .plugins: PluginsPage(github: state.github, refresh: actions.github.refresh)
+        case .github: GitHubPage(state: state.github, actions: actions.github)
+        case .spending: SpendingPage(state: state, actions: actions)
+        case .usage: UsagePage(state: state.usage, refresh: actions.refreshUsage)
+        case .notifications: NotificationsPage(state: state, actions: actions)
+        case .security: SecurityPage(email: state.email, server: state.server, actions: actions)
+        case .deleteAccount:
+            DeleteAccountPage(email: state.email, deletesSignIn: state.values?.deletesSignIn,
+                              delete: actions.deleteAccount)
         }
     }
 
-    private var githubDetail: String? {
+    /// The pages pushed to reach `page`, so Back walks out the way a tap in.
+    static func path(to page: SettingsPage) -> [SettingsPage] {
+        switch page {
+        case .github: [.plugins, .github]
+        case .usage: [.spending, .usage]
+        case .deleteAccount: [.security, .deleteAccount]
+        default: [page]
+        }
+    }
+
+    // MARK: Where each area stands
+
+    private var modelsDetail: String? {
+        if state.values == nil { return nil }
+        return state.defaultModelName ?? "Not set up"
+    }
+
+    private var machinesDetail: String? {
+        state.values.map { "\($0.maxActiveThreads) at once" }
+    }
+
+    private var secretsDetail: String? {
+        state.secrets.loaded ? "\(state.secrets.secrets.count)" : nil
+    }
+
+    private var pluginsDetail: String? {
         if let login = state.github.login { return "@\(login)" }
-        return state.github.known ? "Not linked" : nil
+        return state.github.known ? "None linked" : nil
     }
 
-    // MARK: Editing
+    private var notificationsDetail: String? {
+        switch state.notifications {
+        case .allowed: "On"
+        case .denied: "Off on this phone"
+        case .notAsked: "Not asked yet"
+        case .unknown: nil
+        }
+    }
+}
 
-    private func editingBinding(_ field: SettingField) -> Binding<Bool> {
-        Binding(get: { editing == field }, set: { editing = $0 ? field : nil })
+/// Who is signed in, and to which server, at the top of Settings.
+private struct ProfileCard: View {
+    let email: String
+    let server: String
+
+    var body: some View {
+        HStack(spacing: Spacing.m) {
+            Text(initial)
+                .type(.headline, weight: .semibold)
+                .foregroundStyle(Palette.textStrong)
+                .frame(width: Layout.fieldHeight, height: Layout.fieldHeight)
+                .background(Palette.raised, in: .circle)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: Spacing.xxs) {
+                Text(email)
+                    .type(.headline, weight: .semibold)
+                    .foregroundStyle(Palette.text)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(host)
+                    .type(.subtitle)
+                    .foregroundStyle(Palette.textTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 0)
+        }
+        .card(padding: Layout.cardPadding)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Signed in as \(email), on \(host)")
     }
 
-    private func close(_ field: SettingField) {
-        withAnimation(Motion.disclose) { if editing == field { editing = nil } }
+    private var initial: String {
+        email.first.map { String($0).uppercased() } ?? "?"
+    }
+
+    /// The server's host: the whole address is on Password and security.
+    private var host: String {
+        URL(string: server)?.host() ?? server
     }
 }

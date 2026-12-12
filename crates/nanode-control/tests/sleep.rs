@@ -150,7 +150,7 @@ fn inputs(msgs: &[ControlToDaemon]) -> Vec<i64> {
 async fn the_happy_round_pauses_archives_and_restores() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
 
@@ -194,7 +194,7 @@ async fn the_happy_round_pauses_archives_and_restores() {
 async fn a_failed_capsule_pauses_stale_and_is_woken_to_write_one_before_archiving() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
 
@@ -251,7 +251,7 @@ async fn a_failed_capsule_pauses_stale_and_is_woken_to_write_one_before_archivin
 async fn a_capsule_that_takes_too_long_pauses_stale() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, _) = idle_thread(&app, &token).await;
     app.core.tick().await.unwrap();
@@ -273,7 +273,7 @@ async fn a_capsule_that_takes_too_long_pauses_stale() {
 async fn a_corrupt_blob_destroys_nothing() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     pause(&app, &mut d, thread, true, mark).await;
@@ -334,7 +334,7 @@ async fn woken_for_a_capsule(
 async fn a_capsule_that_did_not_verify_is_repaired_and_a_skip_keeps_it_stale() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     assert_eq!(pause(&app, &mut d, thread, true, mark).await, Some(1));
@@ -400,7 +400,7 @@ async fn notices(app: &TestApp, thread: Uuid, code: &str) -> i64 {
 async fn a_capsule_that_keeps_failing_is_retried_less_often() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     app.intervals(&token, 60, 3600).await;
@@ -484,7 +484,7 @@ async fn a_capsule_that_keeps_failing_is_retried_less_often() {
 async fn an_incomplete_capsule_keeps_the_machine_until_a_later_capsule() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     assert_eq!(pause(&app, &mut d, thread, true, mark).await, Some(1));
@@ -585,7 +585,7 @@ async fn a_resume_error_never_destroys_the_only_copy_of_unsaved_work() {
         t.resume_retry_backoff = Duration::from_secs(3600);
     })
     .await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     assert_eq!(pause(&app, &mut d, thread, false, mark).await, None);
@@ -667,7 +667,7 @@ async fn a_resume_error_never_destroys_the_only_copy_of_unsaved_work() {
 async fn a_wake_from_warm_resumes_the_same_machine() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     pause(&app, &mut d, thread, true, mark).await;
@@ -693,7 +693,7 @@ async fn a_wake_from_warm_resumes_the_same_machine() {
 async fn a_paused_machine_that_is_gone_is_restored_from_the_capsule() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     pause(&app, &mut d, thread, true, mark).await;
@@ -712,7 +712,7 @@ async fn a_paused_machine_that_is_gone_is_restored_from_the_capsule() {
 async fn a_failed_restore_falls_back_to_the_older_capsule_with_a_notice() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     assert_eq!(d.commit_capsule(thread, mark).await, 1);
@@ -746,7 +746,7 @@ async fn a_failed_restore_falls_back_to_the_older_capsule_with_a_notice() {
 async fn a_failed_restore_with_nothing_older_fails_the_thread() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     pause(&app, &mut d, thread, true, mark).await;
@@ -764,7 +764,7 @@ async fn a_failed_restore_with_nothing_older_fails_the_thread() {
 async fn a_message_while_pausing_wins_and_is_delivered_once() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     app.core.tick().await.unwrap();
@@ -799,7 +799,7 @@ async fn reason_of(app: &TestApp, thread: Uuid, state: &str) -> String {
 async fn the_user_pauses_an_idle_thread_the_way_idleness_does() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 3600, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     let path = format!("/v1/threads/{thread}/pause");
@@ -842,7 +842,7 @@ async fn the_user_pauses_an_idle_thread_the_way_idleness_does() {
 async fn the_user_wakes_a_paused_thread_without_a_message() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     let path = format!("/v1/threads/{thread}/wake");
@@ -865,7 +865,7 @@ async fn the_user_wakes_a_paused_thread_without_a_message() {
     assert_eq!(row(&app, thread).await.last_input_seq, mark);
 
     // Someone else's thread is not found.
-    let (_, other) = app.user();
+    let (_, other) = app.user().await;
     let (status, _) = app.post(&other, &path, json!({})).await;
     assert_eq!(status, 404);
 }
@@ -876,7 +876,7 @@ async fn the_user_wakes_a_paused_thread_without_a_message() {
 async fn a_wake_during_a_pause_resumes_once_it_has_paused() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     app.core.tick().await.unwrap();
@@ -899,7 +899,7 @@ async fn a_wake_during_a_pause_resumes_once_it_has_paused() {
 async fn a_pause_is_refused_while_a_turn_runs_or_the_machine_starts() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 3600, 3600).await;
     let refusal = |(status, body): (u16, serde_json::Value)| (status, body["error"]["code"].clone());
     let pause = |thread: Uuid| format!("/v1/threads/{thread}/pause");
@@ -935,7 +935,7 @@ async fn a_pause_is_refused_while_a_turn_runs_or_the_machine_starts() {
     let (status, _) = app.post(&token, &pause(cold), json!({})).await;
     assert_eq!(status, 202);
     assert_eq!(app.state(cold).await, "cold");
-    let (_, stranger) = app.user();
+    let (_, stranger) = app.user().await;
     assert_eq!(
         refusal(app.post(&stranger, &pause(thread), json!({})).await),
         (404, json!("thread_not_found"))
@@ -946,7 +946,7 @@ async fn a_pause_is_refused_while_a_turn_runs_or_the_machine_starts() {
 async fn a_change_of_the_sleep_intervals_is_sent_to_clients() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 3600, 3600).await;
     let (thread, _d, _, _) = idle_thread(&app, &token).await;
     let mut client = ClientConn::open(&app, &token).await;
@@ -977,7 +977,7 @@ async fn a_change_of_the_sleep_intervals_is_sent_to_clients() {
 async fn a_message_while_archiving_wins_and_is_delivered_once() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     pause(&app, &mut d, thread, true, mark).await;
@@ -1016,7 +1016,7 @@ async fn a_message_while_archiving_wins_and_is_delivered_once() {
 async fn a_message_while_storage_is_down_resumes_instead_of_waiting() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     pause(&app, &mut d, thread, true, mark).await;
@@ -1058,7 +1058,7 @@ async fn a_message_while_storage_is_down_resumes_instead_of_waiting() {
 async fn a_failed_provider_pause_leaves_the_thread_running() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     app.provider.with(|s| s.pause_fails = true);
@@ -1088,7 +1088,7 @@ async fn a_failed_provider_pause_leaves_the_thread_running() {
 async fn a_machine_that_was_never_paused_is_not_resumed() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, w, mark) = idle_thread(&app, &token).await;
     app.provider.with(|s| s.pause_unsupported = true);
@@ -1139,7 +1139,7 @@ async fn a_daemon_lost_mid_turn_is_restored_into_a_new_generation() {
         t.daemon_lost_after = Duration::from_millis(300);
     })
     .await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let (thread, mut d, welcome, mark) = idle_thread(&app, &token).await;
     assert_eq!(d.commit_capsule(thread, mark).await, 1);
     let seq = app.message(&token, thread, "m-turn", "work").await;
@@ -1188,7 +1188,7 @@ async fn a_daemon_lost_mid_turn_is_restored_into_a_new_generation() {
 async fn after_a_crash_mid_pause_and_mid_archive_two_ticks_finish_the_job_once() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
 
@@ -1248,7 +1248,7 @@ async fn after_a_crash_mid_restore_two_ticks_make_one_machine() {
         t.waking_deadline = Duration::from_secs(1);
     })
     .await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     pause(&app, &mut d, thread, true, mark).await;
@@ -1273,7 +1273,7 @@ async fn after_a_crash_mid_restore_two_ticks_make_one_machine() {
 async fn after_a_crash_mid_delete_two_ticks_delete_once() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let (thread, mut d, _, _) = idle_thread(&app, &token).await;
 
     // The process died right after moving the thread to `deleting`.
@@ -1315,7 +1315,7 @@ fn machines_of(app: &TestApp, thread: Uuid) -> usize {
 async fn a_thread_is_deleted_from_every_state() {
     let db = need_db!();
     let app = start(db).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
 
     // warm
@@ -1401,7 +1401,7 @@ async fn a_thread_is_deleted_from_every_state() {
 async fn the_sweep_destroys_unknown_machines_and_spares_young_ones() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let env = app.core.config.env.clone();
     let labels = |env: &str, key: &str| {
         [
@@ -1557,7 +1557,7 @@ async fn the_idle_timer_makes_no_query() {
         Some(pool),
     )
     .await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     assert_eq!(app.state(thread).await, "cold");
 
@@ -1586,7 +1586,7 @@ async fn the_idle_timer_makes_no_query() {
 async fn the_sleep_intervals_have_bounds() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let t = Tunables::default();
     let (lo_idle, lo_warm) = (t.min_idle_to_warm_secs, t.min_warm_to_cold_secs);
     for (patch, ok) in [
@@ -1645,7 +1645,7 @@ async fn build_refuses_a_size_the_provider_does_not_have() {
 async fn two_reports_of_the_same_lost_daemon_make_one_machine() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let (thread, _d, _, _) = idle_thread(&app, &token).await;
     let seen = row(&app, thread).await.generation;
 
@@ -1665,7 +1665,7 @@ async fn two_reports_of_the_same_lost_daemon_make_one_machine() {
 async fn a_reconnect_during_a_restore_gets_the_restore_again() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     assert_eq!(pause(&app, &mut d, thread, true, mark).await, Some(1));
@@ -1701,7 +1701,7 @@ async fn a_reconnect_during_a_restore_gets_the_restore_again() {
 async fn a_restore_result_sent_again_is_taken_and_changes_nothing() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     assert_eq!(pause(&app, &mut d, thread, true, mark).await, Some(1));
@@ -1766,7 +1766,7 @@ async fn a_restore_result_sent_again_is_taken_and_changes_nothing() {
 async fn a_restore_plan_that_fails_leaves_the_boot_token_usable() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 0, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     assert_eq!(pause(&app, &mut d, thread, true, mark).await, Some(1));
@@ -1793,7 +1793,7 @@ async fn a_restore_plan_that_fails_leaves_the_boot_token_usable() {
 async fn inputs_settled_after_the_capsule_are_not_sent_again_after_a_restore() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     assert_eq!(d.commit_capsule(thread, mark).await, 1);
 
@@ -1842,7 +1842,7 @@ async fn backdate_use(app: &TestApp, thread: Uuid) {
 async fn daemon_activity_with_no_turn_open_does_not_hold_the_thread_awake() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 60, 3600).await;
     let (thread, mut d, _, mark) = idle_thread(&app, &token).await;
     backdate_use(&app, thread).await;
@@ -1869,7 +1869,7 @@ async fn daemon_activity_with_no_turn_open_does_not_hold_the_thread_awake() {
 async fn the_idle_clock_runs_from_the_end_of_the_last_turn() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let (thread, mut d, _, _) = idle_thread(&app, &token).await;
     let seq = app.message(&token, thread, "m-turn", "work").await;
     assert_eq!(next_input(&mut d).await, seq);
@@ -1889,7 +1889,7 @@ async fn the_idle_clock_runs_from_the_end_of_the_last_turn() {
 async fn a_message_clears_the_capsule_wake_mark() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let (thread, _d, _, _) = idle_thread(&app, &token).await;
     sqlx::query("UPDATE threads SET woken_for = 'capsule_stale' WHERE id = $1")
         .bind(thread)
@@ -1905,7 +1905,7 @@ async fn a_daemon_connection_runs_one_capsule_request_at_a_time() {
     use nanode_proto::daemon::{BlobSize, CapsuleBegin, DaemonCall, DaemonRequest};
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let (_thread, mut d, _, _) = idle_thread(&app, &token).await;
 
     let gate = app.capsules.begin_gate.lock().await;
@@ -1940,7 +1940,7 @@ async fn a_capsule_begin_stores_no_upload_url_and_a_resend_gets_fresh_ones() {
     use nanode_proto::daemon::{BlobSize, CapsuleBegin, DaemonCall, DaemonRequest};
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let (thread, mut d, _, _) = idle_thread(&app, &token).await;
     app.capsules.with(|s| s.begin_missing = true);
 
@@ -1994,7 +1994,7 @@ async fn the_welcome_names_the_capsule_caps_the_control_plane_enforces() {
         t.capsule.capsule_max_bytes = 5000;
     })
     .await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (_d, welcome) = app.running_daemon(&token, thread).await;
     assert_eq!(welcome.config.limits.get("capsule_blob_cap"), Some(&json!(1000)));

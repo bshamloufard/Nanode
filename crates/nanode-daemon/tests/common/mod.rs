@@ -368,6 +368,10 @@ struct Inner {
     started_threads: Vec<Uuid>,
     /// `thread.start` gets no answer.
     hold_threads: bool,
+    /// The thread's harness (`welcome.config.harness`).
+    harness: nanode_proto::Harness,
+    /// What `claude_plan.get` answers.
+    claude_plan: nanode_proto::daemon::ClaudePlanGetResult,
 }
 
 /// The in-test control plane.
@@ -431,6 +435,13 @@ impl Cp {
                 thread_refusal: None,
                 started_threads: Vec::new(),
                 hold_threads: false,
+                harness: nanode_proto::Harness::Pi,
+                claude_plan: nanode_proto::daemon::ClaudePlanGetResult {
+                    token: None,
+                    resets_at: None,
+                    user_key: false,
+                    connected_at: None,
+                },
             })),
             reading: Arc::new(tokio::sync::watch::channel(true).0),
         };
@@ -461,6 +472,16 @@ impl Cp {
             name: name.into(),
             base_branch: Some(base.into()),
         });
+    }
+
+    /// The thread runs Claude Code (from the next `welcome`).
+    pub fn set_harness(&self, harness: nanode_proto::Harness) {
+        lock(&self.inner).harness = harness;
+    }
+
+    /// What `claude_plan.get` answers from now on.
+    pub fn set_claude_plan(&self, plan: nanode_proto::daemon::ClaudePlanGetResult) {
+        lock(&self.inner).claude_plan = plan;
     }
 
     pub fn set_auto_ack(&self, on: bool) {
@@ -1011,6 +1032,7 @@ async fn serve(cp: Cp, socket: WebSocket, bearer: String) {
             config: DaemonConfig {
                 model: MODEL.into(),
                 models: vec![MODEL.into(), OTHER_MODEL.into()],
+                model_providers: Default::default(),
                 repo: inner.repo.clone(),
                 limits: inner.limits.clone(),
                 git_user: GitUser {
@@ -1018,6 +1040,7 @@ async fn serve(cp: Cp, socket: WebSocket, bearer: String) {
                     email: "agent@nanode.test".into(),
                 },
                 git_proxy_url: format!("http://{}/v1/git/github/", cp.addr),
+                harness: inner.harness.clone(),
             },
             restore: next.restore,
         };
@@ -1175,6 +1198,7 @@ async fn serve(cp: Cp, socket: WebSocket, bearer: String) {
                         .expect("json"),
                         None => Res::failure(req.id, ErrorInfo::new("internal", "the store is away")),
                     },
+                    DaemonCall::ClaudePlanGet(_) => Res::success(req.id, &inner.claude_plan).expect("json"),
                     // Never sent (below).
                     DaemonCall::ThreadStart(_) if inner.hold_threads => Res::done(req.id),
                     DaemonCall::ThreadStart(_) => match inner.thread_refusal.clone() {

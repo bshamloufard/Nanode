@@ -242,6 +242,9 @@ pub enum DaemonCmd {
     Notify(ControlCall),
     /// The user's secrets changed: send `secrets.changed`.
     SecretsChanged,
+    /// The user's Claude plan or Anthropic key changed: send
+    /// `claude_plan.changed`.
+    ClaudePlanChanged,
 }
 
 /// The registered daemon connection of a thread.

@@ -137,6 +137,8 @@ check_fake_stack() {
     fi
   fi
 
+  have claude || need "Claude Code (claude), which threads on Anthropic's models run" \
+    "(cd images/sandbox/claude-code && npm ci --ignore-scripts), then put the claude it installs (node_modules/@anthropic-ai/claude-code-linux-*/claude) on PATH"
   have psql || need "psql (the Postgres client)" "sudo apt-get install postgresql-client"
   if ! have pg_ctl && ! ls -d /usr/lib/postgresql/*/bin >/dev/null 2>&1; then
     need "the Postgres server (initdb, pg_ctl), for the development database" "sudo apt-get install postgresql"

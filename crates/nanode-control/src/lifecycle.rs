@@ -1822,6 +1822,7 @@ impl Core {
         // GitHub: old webhook deliveries and linking attempts.
         crate::webhooks::sweep(self).await;
         crate::account::sweep(self).await;
+        crate::model_accounts::sweep(self).await;
         if report.machines_destroyed > 0 || report.rows_cleared > 0 {
             // Each may have held a slot.
             self.promote(None).await?;

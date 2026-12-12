@@ -1193,8 +1193,10 @@ impl Tasks {
     }
 
     /// [`Tasks::settle`], with what it took, to be given back
-    /// ([`Tasks::give_back`]) if the answer cannot be given.
-    async fn settle_taking(&self, hold: bool) -> (String, Taken) {
+    /// ([`Tasks::give_back`]) if the answer cannot be given. Pi's extension
+    /// asks it over the socket (`notes.settle`); under Claude Code the
+    /// core asks it itself at the end of a run.
+    pub async fn settle_taking(&self, hold: bool) -> (String, Taken) {
         let deadline = Instant::now() + self.inner.limits.hold;
         let mut guard: Option<HoldGuard<'_>> = None;
         loop {
@@ -1236,7 +1238,7 @@ impl Tasks {
     /// Notices taken for an answer that could not be given: they wait
     /// again, for the next delivery. A task forgotten meanwhile is counted
     /// as one more dropped.
-    fn give_back(&self, taken: Taken) {
+    pub fn give_back(&self, taken: Taken) {
         if taken.is_empty() {
             return;
         }
@@ -1482,7 +1484,7 @@ fn remove_logs(logs: Vec<PathBuf>) {
 
 /// Notices taken from the tasks, for one delivery.
 #[derive(Default)]
-struct Taken {
+pub struct Taken {
     /// Task id and notice, oldest end first.
     notices: Vec<(String, String)>,
     /// Ended tasks forgotten before their notice was given.

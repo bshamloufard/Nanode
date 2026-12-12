@@ -158,12 +158,28 @@ nonisolated enum Formats {
 
     /// "Updated just now", "Updated 3 days ago".
     static func updated(_ date: Date, now: Date = Date()) -> String {
+        "Updated " + ago(date, now: now)
+    }
+
+    /// "just now", "3 days ago", or the date once it is two months old.
+    static func ago(_ date: Date, now: Date = Date()) -> String {
         let seconds = max(0, Int64(now.timeIntervalSince(date)))
-        if seconds < 60 { return "Updated just now" }
-        if seconds < 3_600 { return "Updated \(plural(seconds / 60, "minute")) ago" }
-        if seconds < 86_400 { return "Updated \(plural(seconds / 3_600, "hour")) ago" }
-        if seconds < 86_400 * 60 { return "Updated \(plural(seconds / 86_400, "day")) ago" }
-        return "Updated " + date.formatted(date: .abbreviated, time: .omitted)
+        if seconds < 60 { return "just now" }
+        if seconds < 3_600 { return "\(plural(seconds / 60, "minute")) ago" }
+        if seconds < 86_400 { return "\(plural(seconds / 3_600, "hour")) ago" }
+        if seconds < 86_400 * 60 { return "\(plural(seconds / 86_400, "day")) ago" }
+        return date.formatted(date: .abbreviated, time: .omitted)
+    }
+
+    /// When a limit lifts: "at 3:45 PM" today, "tomorrow at 9:00 AM", or
+    /// "on Dec 14 at 9:00 AM" further on.
+    static func resets(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
+        let time = date.formatted(date: .omitted, time: .shortened)
+        if calendar.isDate(date, inSameDayAs: now) { return "at \(time)" }
+        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now), calendar.isDate(date, inSameDayAs: tomorrow) {
+            return "tomorrow at \(time)"
+        }
+        return "on \(date.formatted(.dateTime.month(.abbreviated).day())) at \(time)"
     }
 }
 

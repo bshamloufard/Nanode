@@ -293,6 +293,62 @@ public final class APIClient: Sendable {
         _ = try await call("DELETE", "/v1/github/link")
     }
 
+    // MARK: - Model accounts
+
+    /// `GET /v1/model-accounts`, kept in the account cache (no credential is
+    /// in it: the server never returns one).
+    public func modelAccounts() async throws -> [ProviderAccount] {
+        let list: ProviderAccountList = try await typed("GET", "/v1/model-accounts")
+        cache("model_accounts", list)
+        return list.providers
+    }
+
+    /// The last ``modelAccounts()`` answer, from the store.
+    public func cachedModelAccounts() -> [ProviderAccount]? {
+        (cached("model_accounts") as ProviderAccountList?)?.providers
+    }
+
+    /// `PUT /v1/model-accounts/{provider}/api-key`: the server checks the
+    /// key with the provider before it keeps it.
+    public func putAPIKey(provider: ModelProvider, key: Secret) async throws -> ProviderAccount {
+        try await typed(
+            "PUT", "/v1/model-accounts/\(Self.segment(provider.rawValue))/api-key", body: PutAPIKeyRequest(key: key))
+    }
+
+    /// `POST /v1/model-accounts/openai/chatgpt`: where the user signs in to
+    /// ChatGPT (a credential for ten minutes; never stored).
+    public func startChatGPTSignIn(redirectURI: String) async throws -> ChatGPTSignInStart {
+        try await typed("POST", "/v1/model-accounts/openai/chatgpt", body: ChatGPTSignInRequest(redirectURI: redirectURI))
+    }
+
+    /// `POST /v1/model-accounts/openai/chatgpt/finish` with what OpenAI sent back.
+    public func finishChatGPTSignIn(_ finish: ChatGPTSignInFinish) async throws -> ProviderAccount {
+        try await typed("POST", "/v1/model-accounts/openai/chatgpt/finish", body: finish)
+    }
+
+    /// `DELETE /v1/model-accounts/{provider}/api-key`: forgets the user's key.
+    public func deleteAPIKey(provider: ModelProvider) async throws {
+        _ = try await call("DELETE", "/v1/model-accounts/\(Self.segment(provider.rawValue))/api-key")
+    }
+
+    /// `DELETE /v1/model-accounts/openai/chatgpt`: forgets the ChatGPT
+    /// sign-in and asks OpenAI to end it.
+    public func deleteChatGPT() async throws {
+        _ = try await call("DELETE", "/v1/model-accounts/openai/chatgpt")
+    }
+
+    /// `PUT /v1/model-accounts/anthropic/claude-plan`: keeps the token
+    /// `claude setup-token` printed, for Claude Code in the user's own
+    /// machines (decision 0032). The server checks only its shape.
+    public func putClaudePlan(token: Secret) async throws -> ProviderAccount {
+        try await typed("PUT", "/v1/model-accounts/anthropic/claude-plan", body: PutClaudePlanRequest(token: token))
+    }
+
+    /// `DELETE /v1/model-accounts/anthropic/claude-plan`.
+    public func deleteClaudePlan() async throws {
+        _ = try await call("DELETE", "/v1/model-accounts/anthropic/claude-plan")
+    }
+
     // MARK: - Secrets
 
     /// `GET /v1/secrets`: names only.

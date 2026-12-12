@@ -298,7 +298,7 @@ extension GitHubLinker {
 /// made without a scene is deprecated on iOS 26, so the fallback is a window
 /// taken while there was one. No crash on any path: at worst the session
 /// fails to present and ends with an error (`sessionEnded`).
-private final class SheetAnchor: NSObject, ASWebAuthenticationPresentationContextProviding {
+final class SheetAnchor: NSObject, ASWebAuthenticationPresentationContextProviding {
     let fallback: ASPresentationAnchor
 
     init(fallback: ASPresentationAnchor) {

@@ -1,3 +1,4 @@
+import NanodeProto
 import Testing
 
 /// The model chip's words and the effort a request names: one place for
@@ -21,5 +22,22 @@ struct ModelChoiceTests {
         #expect(opus.requestEffort("max") == nil)
         #expect(opus.requestEffort(nil) == nil)
         #expect(plain.requestEffort("high") == nil)
+    }
+
+    /// A thread never changes harness, so its composer offers only the
+    /// models its harness runs: Claude Code, Anthropic's; Pi, the rest.
+    @Test func aThreadOffersOnlyItsHarnessesModels() {
+        let gpt = ModelChoice(id: "gpt-6", name: "GPT-6", provider: .openai)
+        func offered(_ harness: Harness?) -> [String]? {
+            var t = ThreadLogBuilder.thread()
+            t.harness = harness
+            return ThreadMapper.model(thread: t, models: [opus, gpt], change: nil)?.models.map(\.id)
+        }
+        #expect(offered(.claudeCode) == ["claude-opus-5-5"])
+        #expect(offered(.pi) == ["gpt-6"])
+        // A thread from before harnesses runs Pi.
+        #expect(offered(nil) == ["gpt-6"])
+        // The new-thread page has no thread yet: every model.
+        #expect(ThreadMapper.model(thread: nil, models: [opus, gpt], change: ModelChange(model: "gpt-6"))?.models.count == 2)
     }
 }

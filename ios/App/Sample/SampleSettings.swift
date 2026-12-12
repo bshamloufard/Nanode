@@ -10,7 +10,17 @@ enum SampleSettings {
             idleToWarmSecs: 300, warmToColdSecs: 259_200, maxActiveThreads: 3, maxActiveThreadsLimit: 5,
             maxTurnSecs: 7_200, threadBudgetMicros: 5_000_000, monthlyBudgetMicros: 40_000_000, defaultModelID: "claude-opus-5-5",
             notifyTurnDone: true, notifyNeedsInput: true, notifyArtifact: false, deletesSignIn: false)
-        state.models = SampleData.models
+        state.models = SampleData.models + openAIModels
+        state.modelAccounts = ModelAccountsState(providers: providers, known: true)
+        if DemoLaunch.scene == "models-plan" {
+            // Both plans used up: Claude's with the user's key running
+            // meanwhile, ChatGPT's with no key, so its threads wait.
+            state.modelAccounts.providers[0].plan?.status = .limited
+            state.modelAccounts.providers[0].plan?.resets = "Resets at 3:45 PM"
+            state.modelAccounts.providers[1].plan = PlanState(
+                kind: .chatgpt, status: .limited, label: "you@northwind.dev", name: "ChatGPT Plus",
+                connected: "Connected 5 days ago", resets: "Resets tomorrow at 9:10 AM")
+        }
         state.notifications = .allowed
         state.usage = UsageState(
             period: "December 2026",
@@ -32,6 +42,22 @@ enum SampleSettings {
         ], loaded: true)
         return state
     }
+
+    /// OpenAI's models in the demo: not runnable until OpenAI is connected.
+    static let openAIModels: [ModelChoice] = [
+        ModelChoice(id: "gpt-6.2-sol", name: "GPT-6.2 Sol", description: "OpenAI's model for coding",
+                    efforts: ["low", "medium", "high"], defaultEffort: "medium", featured: false,
+                    provider: .openai, available: false),
+    ]
+
+    /// Anthropic on the user's Claude plan, with their key behind it;
+    /// OpenAI not connected, with ChatGPT sign-in turned on.
+    static let providers: [ProviderState] = [
+        ProviderState(id: .anthropic, name: "Anthropic", methods: [.claudePlan, .apiKey],
+                      plan: PlanState(kind: .claudePlan, status: .ok, connected: "Connected 2 days ago"),
+                      key: KeyState(label: "sk-ant-api03…x7Qa", connected: "Connected 3 days ago", needsSignIn: false)),
+        ProviderState(id: .openai, name: "OpenAI", methods: [.chatgpt, .apiKey]),
+    ]
 
     static let installations: [GitHubInstallationState] = [
         GitHubInstallationState(id: "1", account: "northwind", repos: SampleData.repos.filter { $0.owner == "northwind" }),
@@ -115,6 +141,42 @@ extension DemoAppModel {
                 },
                 delete: { [weak self] name in self?.settings.secrets.secrets.removeAll { $0.name == name } }
             ),
+            modelAccounts: ModelAccountActions(
+                load: {},
+                saveKey: { [weak self] provider, key in
+                    try? await Task.sleep(for: .seconds(1))
+                    guard let self else { return nil }
+                    if key.count < 20 { return "\(ProviderCopy.name(provider)) didn't accept that key. Check it and paste it again." }
+                    self.demoKey(provider, KeyState(
+                        label: String(key.prefix(10)) + "…" + String(key.suffix(4)), connected: "Connected just now",
+                        needsSignIn: false))
+                    return nil
+                },
+                signInWithChatGPT: { [weak self] in self?.demoChatGPT() },
+                cancelChatGPT: { [weak self] in self?.settings.modelAccounts.chatgpt = ChatGPTSignInState() },
+                removeKey: { [weak self] provider in
+                    self?.demoKey(provider, nil)
+                    self?.toast = ToastState(text: "Your \(ProviderCopy.name(provider)) key is removed")
+                },
+                removePlan: { [weak self] provider in
+                    self?.demoPlan(provider, nil)
+                    self?.toast = ToastState(text: provider == .openai
+                        ? "Your ChatGPT plan is disconnected" : "Your Claude plan is disconnected")
+                },
+                saveClaudePlan: { [weak self] token in
+                    try? await Task.sleep(for: .seconds(1))
+                    guard let self else { return nil }
+                    if !token.hasPrefix("sk-ant-oat") {
+                        return "That is not what claude setup-token prints. It starts with sk-ant-oat."
+                    }
+                    self.demoPlan(.anthropic, PlanState(kind: .claudePlan, status: .ok, connected: "Connected just now"))
+                    return nil
+                }
+            ),
+            changePassword: { old, new in
+                try? await Task.sleep(for: .seconds(1))
+                return old == new ? "Pick a password you haven't used here." : nil
+            },
             deleteAccount: { [weak self] in
                 try? await Task.sleep(for: .seconds(1))
                 guard let self else { return nil }
@@ -165,6 +227,42 @@ extension DemoAppModel {
         case .notifyArtifact(let v): values.notifyArtifact = v
         }
         settings.values = values
+    }
+
+    private func demoKey(_ provider: ModelProvider, _ key: KeyState?) {
+        guard let i = settings.modelAccounts.providers.firstIndex(where: { $0.id == provider }) else { return }
+        settings.modelAccounts.providers[i].key = key
+        demoModels(provider)
+    }
+
+    private func demoPlan(_ provider: ModelProvider, _ plan: PlanState?) {
+        guard let i = settings.modelAccounts.providers.firstIndex(where: { $0.id == provider }) else { return }
+        settings.modelAccounts.providers[i].plan = plan
+        demoModels(provider)
+    }
+
+    /// A provider's models run when it has a plan or a key.
+    private func demoModels(_ provider: ModelProvider) {
+        guard let p = settings.modelAccounts.providers.first(where: { $0.id == provider }) else { return }
+        for j in settings.models.indices where settings.models[j].provider == provider {
+            settings.models[j].available = p.plan != nil || p.key != nil
+        }
+    }
+
+    private func demoChatGPT() {
+        settings.modelAccounts.chatgpt = ChatGPTSignInState(phase: .starting)
+        Task {
+            try? await Task.sleep(for: .milliseconds(600))
+            settings.modelAccounts.chatgpt = ChatGPTSignInState(phase: .browser)
+            try? await Task.sleep(for: .seconds(2))
+            guard settings.modelAccounts.chatgpt.phase == .browser else { return }
+            settings.modelAccounts.chatgpt = ChatGPTSignInState(phase: .finishing)
+            try? await Task.sleep(for: .milliseconds(800))
+            settings.modelAccounts.chatgpt = ChatGPTSignInState()
+            demoPlan(.openai, PlanState(
+                kind: .chatgpt, status: .ok, label: settings.email, name: "ChatGPT Plus", connected: "Connected just now"))
+            toast = ToastState(text: "ChatGPT is connected")
+        }
     }
 
     private func demoLink() {

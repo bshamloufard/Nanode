@@ -22,11 +22,10 @@ use nanode_control::capsule::{CapsuleLimits, CapsuleThread, Capsules, service};
 use nanode_control::metering::{RateTable, meter_running, meter_running_to};
 use nanode_control::objects::ObjectStore;
 use nanode_control::objects::memory::MemoryStore;
-use nanode_control::seams::{GateError, ModelCall, ModelUsage, ThreadGrant};
+use nanode_control::seams::{GateError, ModelCall, ModelUsage, PaidBy, ThreadGrant};
 use nanode_control::store::{DueThreads, Store};
 use nanode_control::tokens::TokenKind;
 use nanode_fakes::anthropic::{FakeAnthropic, FakeAnthropicConfig, script};
-use nanode_proto::Secret;
 use nanode_proto::capsule::{MANIFEST_SCHEMA, Manifest, Sha256Hex};
 use nanode_proto::daemon::{BlobSize, CapsuleBegin, CapsuleCommit};
 use serde_json::{Value, json};
@@ -147,6 +146,7 @@ fn model_call(thread: Uuid, user: Uuid, cost: i64, at: DateTime<Utc>) -> ModelCa
         started_at: at - secs(2),
         finished_at: at,
         estimated: false,
+        paid_by: PaidBy::UserKey,
     }
 }
 
@@ -450,7 +450,7 @@ async fn the_periodic_write_makes_no_query_when_nothing_runs() {
 async fn a_machine_that_runs_through_the_lifecycle_is_metered() {
     let db = need_db!();
     let (app, _rates) = app(db).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (_d, _) = app.running_daemon(&token, thread).await;
     tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -689,8 +689,8 @@ async fn the_usage_endpoints_sum_the_ledger() {
     let db = need_db!();
     let (app, _rates) = app(db).await;
     let store = app.core.store.clone();
-    let (user, token) = app.user();
-    let (stranger, stranger_token) = app.user();
+    let (user, token) = app.user().await;
+    let (stranger, stranger_token) = app.user().await;
     let one = app.thread(&token).await;
     let two = app.thread(&token).await;
     let theirs = app.thread(&stranger_token).await;
@@ -861,7 +861,7 @@ async fn a_thread_budget_stops_its_thread_once_and_a_raise_lets_it_run() {
     let (app, _rates) = app(db).await;
     let (pool, store) = (app.db.pool.clone(), app.core.store.clone());
     let backend = StoreBackend::new(app.core.clone());
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let thread = app.thread(&token).await;
     let sibling = app.thread(&token).await;
     let now = t("2031-03-03T10:00:00Z");
@@ -919,7 +919,7 @@ async fn a_monthly_budget_counts_the_calendar_month_and_resets() {
     let (app, _rates) = app(db).await;
     let (pool, store) = (app.db.pool.clone(), app.core.store.clone());
     let backend = StoreBackend::new(app.core.clone());
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let thread = app.thread(&token).await;
     let other = app.thread(&token).await;
     let check = |thread: Uuid, now: DateTime<Utc>| {
@@ -981,7 +981,7 @@ async fn a_monthly_budget_counts_sandbox_and_storage_cost() {
     let (app, _rates) = app(db).await;
     let store = app.core.store.clone();
     let backend = StoreBackend::new(app.core.clone());
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let thread = app.thread(&token).await;
     set_budgets(&app, &token, 0, 10_000).await;
     let may = t("2031-05-01T00:00:00Z");
@@ -1141,7 +1141,7 @@ async fn thread_and_month_notices_are_each_posted_once() {
     let (app, _rates) = app(db).await;
     let (pool, store) = (app.db.pool.clone(), app.core.store.clone());
     let backend = StoreBackend::new(app.core.clone());
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let thread = app.thread(&token).await;
     let now = t("2031-03-03T10:00:00Z");
     let check = || {
@@ -1177,7 +1177,7 @@ async fn a_call_refused_after_its_notice_takes_no_lock() {
     let (app, _rates) = app(db).await;
     let (pool, store) = (app.db.pool.clone(), app.core.store.clone());
     let backend = StoreBackend::new(app.core.clone());
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let thread = app.thread(&token).await;
     let now = t("2031-03-03T10:00:00Z");
     set_budgets(&app, &token, 50_000, 0).await;
@@ -1384,12 +1384,14 @@ async fn proxy_app(db: TestDb, calls_per_thread: usize) -> ProxyApp {
         move |c| {
             c.rates_path = Some(path);
             c.anthropic.base_url = base;
-            c.anthropic.api_key = Secret::new(key);
         },
         None,
     )
     .await;
-    let (_, token) = app.user();
+    // The user's own key, which the fake takes: there is no server key.
+    let (user, token) = app.bare_user();
+    app.connect_key(user, &nanode_proto::ModelProvider::Anthropic, &key)
+        .await;
     let thread = app.thread(&token).await;
     let (daemon, _) = app.running_daemon(&token, thread).await;
     ProxyApp {

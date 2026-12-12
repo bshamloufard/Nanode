@@ -125,6 +125,10 @@ change. A new model or effort starts a new prompt cache: the first call
 of that turn reads none of the thread's earlier cache. A model call is
 allowed only the model the thread runs on at that moment, as before; the
 change never lets a thread call a model `GET /v1/models` does not list.
+The new model must run in the thread's `harness`: a `claude_code` thread
+changes only to another of Anthropic's models, a `pi` thread only to a
+model that is not Anthropic's (else 400 `invalid_request`). The user must
+be able to run it (else 400 `model_account_missing`).
 
 `GET /v1/threads/{id}/events` returns events in ascending `seq` order in
 both directions. With `after_seq=s` it returns the first `limit` events with
@@ -239,6 +243,7 @@ route answers `artifact_not_found`.
   "model": "claude-opus-5-5",
   "effort": "high",
   "state": "active",
+  "harness": "pi",
   "rev": 311,
   "last_seq": 118,
   "last_read_seq": 112,
@@ -259,6 +264,13 @@ route answers `artifact_not_found`.
   The model proxy sets it as `output_config.effort` on every model call
   the thread makes, so it is the same on every call of a turn and never
   breaks the prompt cache inside one.
+- `harness` is the agent that runs the thread: `pi`, or `claude_code`
+  (Anthropic's Claude Code; decision 0032). It is chosen by the model's
+  provider when the thread is created and kept for the thread's life:
+  `claude_code` when the model is Anthropic's, `pi` otherwise. Threads
+  made before decision 0032 are `pi`. A response from a
+  server older than the field has none: read it as `pi`. A client shows
+  an unknown value as `pi`.
 - `state` is one of the lifecycle states in [data-model.md](data-model.md).
   A client that wants only the plan's three states maps `waking`, `active`
   and `pausing` to active, `warm` and `archiving` to warm, and `cold` and
@@ -325,12 +337,20 @@ monthly budget only.
 | `DELETE /v1/me` | | 202. Starts deleting the account and everything it holds (Deleting the account). | 202 while it is being deleted, and again afterwards if the sign-in user still exists |
 | `PATCH /v1/me/settings` | any of the settings below; `notify` may hold only some of its flags | `settings` | Sets values; repeating has no further effect |
 | `GET /v1/usage` | query `from?`, `to?` (RFC 3339 timestamps) | `{total: Usage, threads: [{thread_id, title, usage}]}` | Safe |
-| `GET /v1/models` | | `{models: [ModelInfo]}`: the models a thread may use, in the order a picker shows them. `ModelInfo` is `{id, name, description?, efforts?, default_effort?, featured}`: `name` is for people (`Opus 5.5`), `efforts` the values `effort` may take, least first (absent: the model takes none), and `featured` puts it in the picker's first list; the rest go under "More models". A model the server's catalog does not know is listed with its id as its name and nothing else. | Safe |
+| `GET /v1/models` | | `{models: [ModelInfo]}`: the models a thread may use, in the order a picker shows them. `ModelInfo` is `{id, name, provider, available, description?, efforts?, default_effort?, featured}`: `name` is for people (`Opus 5.5`), `provider` is `anthropic` or `openai`, `available` is whether this user can run it now: they have a plan or an API key of their own connected for that provider and not `needs_sign_in` (a `limited` plan counts: it comes back when it resets; the server has no model key of its own, Model accounts), `efforts` the values `effort` may take, least first (absent: the model takes none), and `featured` puts it in the picker's first list; the rest go under "More models". A model the server's catalog does not know is listed with its id as its name and nothing else. | Safe |
 | `PUT /v1/devices/{device_id}` | `apns_token` (hex), `environment` (`sandbox`, `production`; anything else is 400 `invalid_request`), `bundle_id` (one of the apps the service is configured to push to; any other is 400 `invalid_request`. When the service sends no pushes, any bundle id of the right shape is stored: letters, digits, dots and dashes, at most 155 characters) | 204. A `device_id` that is not a UUID is 400 `invalid_request`. Registers the device for push. An APNs token belongs to one device of one user at a time: registering it removes it from any other device row, of any user. A user has at most 10 devices with a token: registering an eleventh is 400 `invalid_request`, while registering a `device_id` the user already has is always allowed. | Upsert; repeating has no further effect |
 | `DELETE /v1/devices/{device_id}` | | 204 | 204 whether or not the device exists |
 | `GET /v1/secrets` | | `{secrets: [{name, updated_at}]}`; values are never returned | Safe |
 | `PUT /v1/secrets/{name}` | `value` (1 byte to 64 KiB, no NUL byte) | 204. `name` matches `[A-Z_][A-Z0-9_]{0,63}` and is not reserved; else 400 `invalid_request`. Reserved are names the machine sets itself and names that would change how the agent's own programs run or where their traffic goes: `PATH`, `HOME`, `USER`, `SHELL`, `TERM`, `ENV`, `BASH_ENV`, `PROMPT_COMMAND`, `PS0`, `PS1`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `NODE_OPTIONS`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `GIT_SSH_COMMAND`, `GIT_PROXY_COMMAND`, `GIT_ASKPASS`, `GIT_TERMINAL_PROMPT`, and any name starting `NANODE_`, `PI_`, `LD_` or `GIT_CONFIG_`. A user has at most 100 secrets, and their values together hold at most 256 KiB (400 `invalid_request` past either): the values travel in a process's environment, which the machine bounds. | Upsert |
 | `DELETE /v1/secrets/{name}` | | 204 | 204 whether or not it exists |
+| `GET /v1/model-accounts` | | `{providers: [ProviderAccount]}`, one per provider the server runs, in the order a page shows them (Model accounts) | Safe |
+| `PUT /v1/model-accounts/{provider}/api-key` | `key`: the provider's API key (1 to 512 bytes, no whitespace) | `ProviderAccount`. The control plane checks the key with the provider (one model-list call) before it stores it; it replaces any key the user had for that provider and leaves their plan as it is. 400 `invalid_api_key` when the provider refuses it, 502 `model_error` when the provider cannot be reached, 404 `not_found` for a provider the server does not run. A user may try 10 times a minute (429 `rate_limited`). | Upsert |
+| `DELETE /v1/model-accounts/{provider}/api-key` | | 204. Forgets the user's key for that provider; their plan stays. Calls that would have fallen back to the key while the plan is used up stop with `usage_limit` (or `model_account_missing` with no plan) until one is connected again. 404 `not_found` for a provider the server does not run. | 204 whether or not it existed |
+| `POST /v1/model-accounts/openai/chatgpt` | `redirect_uri`: `http://127.0.0.1:<port>/auth/callback`, the address the client listens on (anything else is 400 `invalid_request`) | `{authorize_url, expires_at}`: open `authorize_url` in a browser; it is good for ten minutes. 503 `unavailable` when this server does not offer ChatGPT sign-in. 6 a minute (429 `rate_limited`). | Each call starts a new sign-in |
+| `POST /v1/model-accounts/openai/chatgpt/finish` | `state`, `code`, and `client_id` when present: the query of the request the browser sent to `redirect_uri` (a later sign-in, reusing the issued client id, may come back without it) | `ProviderAccount`. The sign-in replaces any ChatGPT sign-in the user had (starting `ok`, not `limited`) and leaves their OpenAI key as it is. 400 `invalid_request` when `state` is unknown, used, older than ten minutes or another user's, or OpenAI refuses the code; 400 `plan_not_eligible` when the ChatGPT account did not grant plan use (`chatgpt.tokens.use.direct`). | A `state` works once |
+| `DELETE /v1/model-accounts/openai/chatgpt` | | 204. Forgets the ChatGPT sign-in and revokes it with OpenAI, as far as OpenAI answers; the user's OpenAI key stays, and runs OpenAI's models from the next call. | 204 whether or not it existed |
+| `PUT /v1/model-accounts/anthropic/claude-plan` | `token`: what `claude setup-token` printed on the user's own computer | `ProviderAccount`. The token is checked for its shape only (it starts `sk-ant-oat`, has no whitespace, and is 1 to 512 bytes; else 400 `invalid_request`): the server never sends it to Anthropic, and the first Claude Code run is the real check. It replaces any plan the user had and starts `ok`. 404 `not_found` for any provider but `anthropic`. Counts toward the 10 a minute of `PUT …/api-key` (429 `rate_limited`). | Upsert |
+| `DELETE /v1/model-accounts/anthropic/claude-plan` | | 204. Forgets the plan. Existing Claude Code threads stay Claude Code and run on the user's own Anthropic API key, if any. 404 `not_found` for any provider but `anthropic`. | 204 whether or not it existed |
 | `GET /v1/github/repos` | | `{github_login?, installations: [{installation_id, account, repos: [{owner, name, default_branch}]}]}`: the repositories the user has linked (see Linking GitHub below). `github_login` is absent when nothing is linked. | Safe |
 | `GET /v1/github/install-url` | | `{url, authorize_url, expires_at}`. `url` is where the user installs Nanode's GitHub App or adds repositories to it; `authorize_url` is where a user whose repositories already have the App lets Nanode read again which of them they can reach. Both are opened in a browser and both end at the linking page below. They are good for ten minutes. A user may ask 6 times a minute (429 `rate_limited`). 503 `unavailable` when the service has no GitHub App configured. | Each call makes new URLs |
 | `POST /v1/github/link` | `code`: the link code the linking page showed | 204: the user's GitHub account and repositories are now what the page listed. 400 `invalid_request` when the code is unknown, used, older than ten minutes, or was made for another user's `install-url` (nothing says which, and such a try does not use the code up). | A code works once |
@@ -347,7 +367,7 @@ Settings, with their defaults and the ranges `PATCH /v1/me/settings` accepts
 | `max_turn_secs` | 7200 | 300 to 86400 |
 | `thread_budget_usd_micros` | 0 | 0 or more; 0 means no budget |
 | `monthly_budget_usd_micros` | 0 | 0 or more; 0 means no budget |
-| `default_model` | the server's default | an `id` from `GET /v1/models` (else 400 `unknown_model`) |
+| `default_model` | the server's default | an `id` from `GET /v1/models` (else 400 `unknown_model`); one the user cannot run is 400 `model_account_missing` |
 | `notify` | all true | `{turn_done, needs_input, artifact}`, booleans |
 
 **Deleting the account.** `DELETE /v1/me` needs a token issued in the
@@ -400,8 +420,98 @@ secret changes gets the new value in terminals opened from then on and in
 the agent when its machine next starts; what the agent prints is scrubbed
 of the new value at once. In events and in streamed text a secret's value
 of 8 characters or more is replaced by `[redacted:<NAME>]`; in a terminal
-it is not (the user is looking at their own shell). When the service has no
-encryption key configured the three routes answer 503 `unavailable`.
+it is not (the user is looking at their own shell).
+
+**Model accounts.** The operator holds no model key (decision 0033):
+every model call is paid by the user who makes it, on their plan or on
+their own API key, which the server stores for them, sealed. For each provider a user may connect a **plan**
+(a subscription: a Claude plan for Anthropic, a ChatGPT sign-in for
+OpenAI) and an **API key**, one of each, both at once. The plan pays
+first; when the provider says it is used up, the user's key takes over
+until the plan resets, and then the plan pays again. A user with neither
+for a provider cannot run its models (`model_account_missing`).
+`ProviderAccount` is:
+
+```json
+{"provider": "openai", "name": "OpenAI",
+ "methods": ["chatgpt", "api_key"],
+ "plan": {"kind": "chatgpt", "label": "maya@example.com", "name": "plus",
+          "connected_at": "2026-12-11T09:00:00.000Z",
+          "status": "limited", "resets_at": "2026-12-11T14:00:00.000Z"},
+ "key":  {"label": "sk-proj-…9f3c", "connected_at": "2026-12-11T09:05:00.000Z",
+          "status": "ok"}}
+```
+
+- `methods`: the ways this server lets the user connect, in the order a
+  page offers them, the plan's way first: for `openai`, `chatgpt` when
+  the server offers ChatGPT sign-in (`NANODE_CHATGPT_SIGN_IN=on`); for
+  `anthropic`, always `claude_plan`; then `api_key`.
+- `plan`: absent when the user has connected none; present whenever one
+  is stored, even when the server no longer offers its method, so the
+  user can see it and remove it. `kind` is `chatgpt` or `claude_plan`.
+  `label` is what a person recognises it by: a ChatGPT sign-in's email,
+  or a Claude plan token's first characters and last four
+  (`sk-ant-oat01…abcd`). `name` is the
+  plan's name as the provider writes it (`plus`), when it says.
+  `status` is `ok`; `limited` when the provider found it used up, with
+  `resets_at` (a plan whose `resets_at` has passed reads `ok`, with no
+  `resets_at`); or `needs_sign_in` when the provider refused it: the user
+  signs in to ChatGPT again, or runs `claude setup-token` again and
+  pastes the new token. A ChatGPT plan's `resets_at` is OpenAI's when it
+  says one, else five hours after the limit was hit (OpenAI's own sign-in
+  docs give no reset time); it is never more than eight days ahead.
+- `key`: absent when the user has connected none. `label` is the key's
+  first characters and last four (`sk-ant-api03…a1b2`). `status` is `ok`,
+  or `needs_sign_in` when the provider refused it (a key revoked): the
+  user connects one again.
+
+Which credential a call runs on:
+
+- **OpenAI** (Pi): the ChatGPT plan when it is connected, `ok`, and not
+  `limited` (or `limited` with `resets_at` passed); else the user's OpenAI
+  key; else the call stops. When OpenAI answers a plan call that the plan
+  is used up, the control plane marks the plan `limited` and makes the
+  same call again on the user's key, before anything of the answer
+  reaches the machine, so the turn goes on without a break; with no key,
+  the turn ends with `usage_limit`, whose message says when the plan
+  resets. Later calls run on the key until then.
+- **Anthropic**: Anthropic's models run in Claude Code
+  (`harness: claude_code`), on the Claude plan first. When the plan is
+  used up, or there is none, they run on the user's own Anthropic API
+  key, and go back to the plan after it resets. Plan calls go from the
+  machine straight to Anthropic, so the server meters none of them. A
+  `pi` thread made before decision 0032 on one of Anthropic's models
+  runs on the key alone.
+
+Calls on a plan cost nothing in Nanode's figures; calls on the user's
+key are metered `paid_by: user_key` at the provider's list price and
+count toward the user's budgets.
+
+A credential is stored encrypted, as a secret is, and is never returned,
+logged or given to a machine; the model proxy adds it to each call. The
+one exception is a Claude plan's token, which only Claude Code itself can
+use: it is given to the user's own Claude Code threads' machines, for the
+`claude` process alone (daemon-protocol.md, Claude plan). The service
+does not start without an encryption key (deploy.md).
+
+**Signing in with ChatGPT.** OpenAI's sign-in returns to a loopback
+address only, so the client listens on one while the user signs in:
+
+1. The client starts listening on `127.0.0.1` at a port of its choosing
+   and calls `POST /v1/model-accounts/openai/chatgpt` with that address.
+   The control plane makes the PKCE verifier, a `state` and a `nonce`
+   for this user and keeps them for ten minutes.
+2. The client opens `authorize_url` in the system's sign-in sheet. The
+   user signs in to ChatGPT and allows Nanode to use their plan. OpenAI
+   sends the browser to `redirect_uri` with `code`, `state` and the
+   `client_id` it issued; the client answers that request with a short
+   page saying to return to the app, and closes the sheet.
+3. The client sends the three values to `…/chatgpt/finish`. The control
+   plane exchanges the code, checks the answer, and stores the tokens.
+   From then on it refreshes them itself.
+
+The tokens never reach the client. Usage of the plan is OpenAI's to
+show: a client links to `https://chatgpt.com/settings/usage`.
 
 **Linking GitHub.** Nanode works on a repository with the rights of its
 GitHub App's installation, which may cover more than the person may touch.
@@ -719,6 +829,9 @@ the op failed for that reason), `turn` for `turn.completed.error.code`, and
 | `invalid_request` | 400 | Malformed JSON, a missing or wrongly typed field, or `after_seq` with `before_seq` |
 | `setting_out_of_range` | 400 | A setting outside its range |
 | `unknown_model` | 400 | A model that `GET /v1/models` does not list |
+| `model_account_missing` | 400; turn | The user has neither a plan nor an API key connected for the model's provider, or the provider refused what they have (Model accounts). As a turn error: it was disconnected, or the provider stopped accepting it |
+| `invalid_api_key` | 400 | The provider refused the API key given |
+| `plan_not_eligible` | 400 | The ChatGPT sign-in did not grant use of the plan, or the plan is not one other apps may use (Plus and Pro are) |
 | `repo_not_accessible` | 400 | The repository is not one the user has linked, or their GitHub account can no longer push to it (Linking GitHub) |
 | `unauthorized` | 401 | Token missing, invalid or expired |
 | `thread_not_found` | 404 | No such thread, or another user's |
@@ -748,7 +861,8 @@ the op failed for that reason), `turn` for `turn.completed.error.code`, and
 | `proxy_unauthorized` | turn | The model proxy refused the sandbox's token |
 | `budget_exceeded` | turn; notice | The thread or monthly budget is spent |
 | `overloaded` | turn | The model provider was overloaded |
-| `model_error` | turn | Any other model failure |
+| `usage_limit` | turn | The user's plan reached its usage limit and they have no API key of their own for the provider to go on with; the message says when the plan resets (`https://chatgpt.com/settings/usage` for a ChatGPT plan). Connecting a key lets the next turn go on |
+| `model_error` | 502; turn | Any other model failure. As 502: the provider could not be reached to check a key or finish a ChatGPT sign-in |
 | `model_retry` | notice | A model call failed and is being retried |
 | `model_retry_exhausted` | notice | Retries of a model call ran out |
 | `extension_error` | notice | Nanode's harness extension reported an error |

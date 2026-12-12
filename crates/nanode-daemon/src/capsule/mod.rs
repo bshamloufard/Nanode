@@ -63,7 +63,12 @@ const MAX_OMITTED_BYTES: usize = 1024 * 1024;
 pub struct Ctx {
     pub home: PathBuf,
     pub workspace: PathBuf,
+    /// Where the harness keeps its session: Pi's session directory, or
+    /// Claude Code's `projects` directory (one directory per working
+    /// directory, the transcript `<thread>.jsonl` in it).
     pub sessions_dir: PathBuf,
+    /// The harness whose session the capsule carries.
+    pub harness: nanode_proto::Harness,
     pub notes: PathBuf,
     pub git: git::Git,
     pub thread_id: Uuid,
@@ -561,10 +566,14 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
     .map_err(|e| format!("finding the session: {e:#}"))?;
     let name = found.answer["name"].as_str().map(str::to_owned);
     let (name, log, len) = match name {
-        Some(name) => {
+        Some(found) => {
+            // Archived under its file name alone (a Claude Code transcript
+            // is found in a project directory).
+            let name = found.rsplit('/').next().unwrap_or(&found).to_owned();
+            let found = ctx.sessions_dir.join(&found);
             let read = op(
                 Op::Read {
-                    path: ctx.sessions_dir.join(&name),
+                    path: found,
                     max_bytes: cap,
                     cut: true,
                 },
@@ -695,7 +704,7 @@ pub async fn build(ctx: &Ctx, marks: &Marks, last: &Last, repair: bool) -> Resul
         consumed_input_seqs: marks.consumed_input_seqs.clone(),
         daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
         harness: HarnessPart {
-            name: crate::messages::HARNESS_NAME.to_owned(),
+            name: ctx.harness.as_str().to_owned(),
             version: ctx.harness_version.clone(),
             session,
             session_id: thread,

@@ -50,7 +50,7 @@ where
 /// A new user with `max_active_threads` `cap`, whose idle threads pause as
 /// soon as they are asked to and whose warm ones stay warm for an hour.
 async fn user(app: &TestApp, cap: u32) -> (Uuid, String) {
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let (status, body) = app
         .patch(
             &token,

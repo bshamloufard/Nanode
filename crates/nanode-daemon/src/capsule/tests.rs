@@ -189,6 +189,7 @@ impl World {
             home: root.join("home"),
             workspace: root.join("ws"),
             sessions_dir: root.join("home/pi-sessions"),
+            harness: nanode_proto::Harness::Pi,
             notes: root.join("home/notes.md"),
             git: git::Git {
                 runner: Runner::new(None),

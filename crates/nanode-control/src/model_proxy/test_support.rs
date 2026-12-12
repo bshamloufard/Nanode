@@ -1,16 +1,20 @@
 //! Shared by the proxies' tests: an in-memory `ProxyBackend`, serving a
 //! router on port 0, and an HTTP client that ignores the system proxy.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use async_trait::async_trait;
 use axum::Router;
+use chrono::{DateTime, Utc};
+use nanode_proto::{ModelProvider, Secret};
 use uuid::Uuid;
 
 use crate::seams::{
-    GateError, ModelCall, ProxyBackend, PushedBranch, RefUpdate, RepoAccess, RepoName, ThreadGrant,
+    GateError, ModelCall, ModelCredential, PaidBy, ProxyBackend, PushedBranch, RefUpdate, RepoAccess,
+    RepoName, ThreadGrant, UserCredential,
 };
 use crate::tokens::Claims;
 
@@ -30,7 +34,30 @@ pub(crate) struct MemBackend {
     pub pushed: Mutex<Vec<(Uuid, String, Vec<PushedBranch>)>>,
     /// Approved, unused `push_default_branch` approvals.
     pub approvals: Mutex<Vec<MemApproval>>,
+    /// What `model_credential` answers, by provider; a provider missing
+    /// answers `UserCredential::None`. Anthropic starts with the user's key
+    /// [`USER_KEY`].
+    pub credentials: Mutex<HashMap<String, UserCredential>>,
+    /// What `key_credential` answers, by provider; a provider missing
+    /// answers `UserCredential::None`.
+    pub keys: Mutex<HashMap<String, UserCredential>>,
+    /// `plan_used_up` calls: provider, stored nonce and reset time. As the
+    /// store does, each makes `model_credential` answer the provider's key
+    /// from then on, or `Limited` when there is none.
+    pub used_up: Mutex<Vec<UsedUp>>,
+    /// `credential_refused` calls: provider and stored nonce.
+    pub refused: Mutex<Vec<(String, Vec<u8>)>>,
+    /// `credential_expired` calls: provider and stored nonce.
+    pub expired: Mutex<Vec<(String, Vec<u8>)>>,
 }
+
+/// A `plan_used_up` call: provider, stored nonce, reset time.
+pub(crate) type UsedUp = (String, Vec<u8>, DateTime<Utc>);
+
+/// The user's Anthropic key the backend starts with.
+pub(crate) const USER_KEY: &str = "sk-ant-fake-nanode-tests";
+/// The nonce [`USER_KEY`] was sealed with.
+pub(crate) const USER_KEY_NONCE: [u8; 12] = [1; 12];
 
 /// The details of an approved `push_default_branch` approval.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +90,32 @@ impl MemBackend {
             access_fails: AtomicBool::new(false),
             pushed: Mutex::new(Vec::new()),
             approvals: Mutex::new(Vec::new()),
+            credentials: Mutex::new(HashMap::from([(
+                "anthropic".to_owned(),
+                UserCredential::Usable(ModelCredential {
+                    secret: Secret::new(USER_KEY),
+                    paid_by: PaidBy::UserKey,
+                    stored: Some(USER_KEY_NONCE.to_vec()),
+                }),
+            )])),
+            keys: Mutex::new(HashMap::new()),
+            used_up: Mutex::new(Vec::new()),
+            refused: Mutex::new(Vec::new()),
+            expired: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Answer `key` for `provider`'s `key_credential` from now on.
+    pub(crate) fn set_key(&self, provider: &str, key: UserCredential) {
+        self.keys.lock().unwrap().insert(provider.to_owned(), key);
+    }
+
+    /// Answer `credential` for `provider` from now on.
+    pub(crate) fn set_credential(&self, provider: &str, credential: UserCredential) {
+        self.credentials
+            .lock()
+            .unwrap()
+            .insert(provider.to_owned(), credential);
     }
 
     pub(crate) fn calls(&self) -> Vec<ModelCall> {
@@ -96,6 +148,66 @@ impl ProxyBackend for MemBackend {
     async fn record_model_call(&self, call: ModelCall) -> Result<(), GateError> {
         self.calls.lock().unwrap().push(call);
         Ok(())
+    }
+
+    async fn model_credential(
+        &self,
+        _user_id: Uuid,
+        provider: &ModelProvider,
+    ) -> Result<UserCredential, GateError> {
+        Ok(self
+            .credentials
+            .lock()
+            .unwrap()
+            .get(provider.as_str())
+            .cloned()
+            .unwrap_or(UserCredential::None))
+    }
+
+    async fn key_credential(
+        &self,
+        _user_id: Uuid,
+        provider: &ModelProvider,
+    ) -> Result<UserCredential, GateError> {
+        Ok(self
+            .keys
+            .lock()
+            .unwrap()
+            .get(provider.as_str())
+            .cloned()
+            .unwrap_or(UserCredential::None))
+    }
+
+    async fn plan_used_up(
+        &self,
+        _user_id: Uuid,
+        provider: &ModelProvider,
+        stored: &[u8],
+        resets_at: DateTime<Utc>,
+    ) {
+        self.used_up
+            .lock()
+            .unwrap()
+            .push((provider.as_str().to_owned(), stored.to_vec(), resets_at));
+        let next = match self.keys.lock().unwrap().get(provider.as_str()) {
+            Some(key @ UserCredential::Usable(_)) => key.clone(),
+            _ => UserCredential::Limited { resets_at },
+        };
+        self.set_credential(provider.as_str(), next);
+    }
+
+    async fn credential_refused(&self, _user_id: Uuid, provider: &ModelProvider, stored: &[u8]) {
+        self.refused
+            .lock()
+            .unwrap()
+            .push((provider.as_str().to_owned(), stored.to_vec()));
+    }
+
+    async fn credential_expired(&self, _user_id: Uuid, provider: &ModelProvider, stored: &[u8]) {
+        self.expired
+            .lock()
+            .unwrap()
+            .push((provider.as_str().to_owned(), stored.to_vec()));
     }
 
     async fn repo_access(&self, user_id: Uuid, repo: &RepoName) -> Result<RepoAccess, GateError> {

@@ -70,9 +70,14 @@ pub enum Op {
     /// that hold a `.git`, repositories inside repositories included, not
     /// looking in `.git` directories, cache directories or `skip_abs`.
     FindRepos { root: PathBuf, skip_abs: Vec<PathBuf> },
-    /// Answers `{"name": ...}`: the session file in `dir` whose header
-    /// names `id`, or `null`.
+    /// Answers `{"name": ...}`: the session file of `id` in `dir`, as a
+    /// path relative to `dir`, or `null`. Claude Code's transcript is
+    /// `<id>.jsonl` in `dir` or in one of its directories (its project
+    /// directories); Pi's is the file in `dir` whose header names `id`.
     FindSession { dir: PathBuf, id: String },
+    /// Creates a directory and those on its way, private to the agent
+    /// user; nothing when it is there.
+    MakeDir { path: PathBuf },
     /// `fs.read` (`workspace.rs`): answers a listing or a file's contents,
     /// or `{"not_found": true}`.
     ReadWorkspace(crate::workspace::ReadRequest),
@@ -396,7 +401,18 @@ pub fn perform(op: &Op, input: &mut impl Read, out: &mut impl Write) -> io::Resu
             repos.sort();
             answer(out, &json!({ "repos": repos }))
         }
-        Op::FindSession { dir, id } => answer(out, &json!({ "name": find_session(dir, id) })),
+        Op::FindSession { dir, id } => answer(
+            out,
+            &json!({ "name": find_transcript(dir, id).or_else(|| find_session(dir, id)) }),
+        ),
+        Op::MakeDir { path } => {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)?;
+            answer(out, &json!({}))
+        }
         Op::ReadWorkspace(request) => answer(out, &crate::workspace::read(request)),
     }
 }
@@ -461,6 +477,25 @@ fn find_repos(root: &Path, rel: &str, skip_abs: &[PathBuf], found: &mut Vec<Stri
             find_repos(root, &path, skip_abs, found);
         }
     }
+}
+
+/// Claude Code's transcript of session `id`: `<id>.jsonl` in `dir` or in
+/// one of its directories, relative to `dir`.
+fn find_transcript(dir: &Path, id: &str) -> Option<String> {
+    let name = format!("{id}.jsonl");
+    if dir.join(&name).is_file() {
+        return Some(name);
+    }
+    let mut subs: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+        .collect();
+    subs.sort();
+    subs.into_iter()
+        .find(|sub| dir.join(sub).join(&name).is_file())
+        .map(|sub| format!("{sub}/{name}"))
 }
 
 /// The name of the session file in `dir` whose header has this `id`: Pi
@@ -694,5 +729,13 @@ mod tests {
         .expect("write");
         assert_eq!(find_session(&sessions, "t-1").as_deref(), Some("2026_t.jsonl"));
         assert_eq!(find_session(&sessions, "t-2"), None);
+        // Claude Code's transcripts, by name, in a project directory.
+        std::fs::create_dir_all(sessions.join("-workspace-repo")).expect("dir");
+        std::fs::write(sessions.join("-workspace-repo/t-3.jsonl"), "{}\n").expect("write");
+        assert_eq!(
+            find_transcript(&sessions, "t-3").as_deref(),
+            Some("-workspace-repo/t-3.jsonl")
+        );
+        assert_eq!(find_transcript(&sessions, "t-1"), None);
     }
 }

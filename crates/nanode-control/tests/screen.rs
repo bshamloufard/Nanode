@@ -162,7 +162,7 @@ fn url_path(thread: Uuid, artifact: Uuid) -> String {
 async fn a_video_is_begun_uploaded_and_committed() {
     let db = need_db!();
     let app = start(db).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
 
@@ -259,7 +259,7 @@ async fn a_video_is_begun_uploaded_and_committed() {
 async fn begin_and_commit_refusals() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
 
@@ -341,7 +341,7 @@ async fn begin_and_commit_refusals() {
 async fn a_storage_fault_answers_internal() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
 
@@ -386,7 +386,7 @@ async fn begun_ago(app: &TestApp, artifact: Uuid, secs: i64) {
 async fn an_upload_url_ends_before_its_pending_artifact_is_dropped() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let limits = app.core.tunables.artifacts.clone();
@@ -421,7 +421,7 @@ async fn an_upload_url_ends_before_its_pending_artifact_is_dropped() {
 async fn deleting_a_thread_destroys_its_machine_before_its_artifact_objects() {
     let db = need_db!();
     let app = start(db).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let (_, key) = stored_video(&app, &mut d, 30).await;
@@ -452,8 +452,8 @@ async fn deleting_a_thread_destroys_its_machine_before_its_artifact_objects() {
 async fn the_url_is_for_the_owner_of_a_stored_artifact_until_it_expires() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
-    let (_, stranger) = app.user();
+    let (_, token) = app.user().await;
+    let (_, stranger) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let (id, _) = stored_video(&app, &mut d, 100).await;
@@ -493,7 +493,7 @@ async fn the_url_is_for_the_owner_of_a_stored_artifact_until_it_expires() {
 async fn the_sweep_deletes_expired_bytes_once_and_drops_abandoned_uploads() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let (old, old_key) = stored_video(&app, &mut d, 700).await;
@@ -574,7 +574,7 @@ async fn the_sweep_deletes_expired_bytes_once_and_drops_abandoned_uploads() {
 async fn deleting_a_thread_leaves_no_artifact_object() {
     let db = need_db!();
     let app = start(db).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     stored_video(&app, &mut d, 300).await;
@@ -618,7 +618,7 @@ async fn storage_rows(app: &TestApp, user: Uuid) -> Vec<i64> {
 async fn the_storage_meter_during_a_deletion() {
     let db = need_db!();
     let app = start(db).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let (old, _) = stored_video(&app, &mut d, 100).await;
@@ -676,7 +676,7 @@ async fn the_storage_meter_during_a_deletion() {
 async fn a_recount_owed_is_done_by_a_later_sweep() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let (old, _) = stored_video(&app, &mut d, 100).await;
@@ -780,7 +780,7 @@ async fn next_input(d: &mut DaemonConn) -> i64 {
 async fn a_live_view_starts_the_desktop_once_signs_a_url_and_is_revoked_when_it_stops() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     sqlx::query("UPDATE threads SET last_used_at = now() - interval '1 hour' WHERE id = $1")
@@ -861,7 +861,7 @@ async fn a_live_view_starts_the_desktop_once_signs_a_url_and_is_revoked_when_it_
 async fn live_views_are_revoked_on_pause_and_on_delete_and_keep_nothing_awake() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 60, 3600).await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
@@ -918,8 +918,8 @@ async fn live_view_refusals() {
         t.live_view_requests_per_minute = 100;
     })
     .await;
-    let (_, token) = app.user();
-    let (_, stranger) = app.user();
+    let (_, token) = app.user().await;
+    let (_, stranger) = app.user().await;
     let thread = app.thread(&token).await;
 
     let (status, body) = app.post(&token, &live_view_path(thread), json!({})).await;
@@ -1051,7 +1051,7 @@ fn ask_live_view(app: &TestApp, token: &str, thread: Uuid) -> tokio::task::JoinH
 async fn a_desktop_that_stops_while_its_live_view_is_made_has_it_revoked() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
 
@@ -1108,7 +1108,7 @@ async fn a_desktop_that_stops_while_its_live_view_is_made_has_it_revoked() {
 async fn a_thread_keeps_two_live_views_and_a_third_revokes_the_oldest() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
 
@@ -1132,8 +1132,8 @@ async fn a_thread_keeps_two_live_views_and_a_third_revokes_the_oldest() {
 async fn live_view_requests_are_limited_per_user() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
-    let (_, other) = app.user();
+    let (_, token) = app.user().await;
+    let (_, other) = app.user().await;
     let thread = app.thread(&token).await;
     let second = app.thread(&token).await;
     let others = app.thread(&other).await;
@@ -1172,7 +1172,7 @@ async fn live_view_requests_are_limited_per_user() {
 async fn a_live_view_nobody_waits_for_is_still_remembered_and_then_revoked() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
 
@@ -1203,7 +1203,7 @@ async fn a_live_view_nobody_waits_for_is_still_remembered_and_then_revoked() {
 async fn a_daemon_that_disconnects_leaves_no_desktop_running_in_caught_up() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     // A subscriber keeps the thread in the hub.
@@ -1290,7 +1290,7 @@ async fn control_goes_back_to_the_agent_when_the_last_live_view_ends() {
         t.live_view_ttl = Duration::from_secs(2);
     })
     .await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
 
@@ -1336,7 +1336,7 @@ async fn control_goes_back_to_the_agent_when_the_last_live_view_ends() {
 async fn control_reaches_the_daemon_and_the_state_reaches_clients() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let mut c = ClientConn::open(&app, &token).await;
@@ -1436,7 +1436,7 @@ async fn control_reaches_the_daemon_and_the_state_reaches_clients() {
 async fn a_keepalive_moves_the_idle_clock_only_while_the_user_drives_the_desktop() {
     let db = need_db!();
     let app = start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     app.intervals(&token, 300, 3600).await;
     let keepalive = |thread: Uuid| format!("/v1/threads/{thread}/desktop/keepalive");
     let refusal = |(status, body): (u16, Value)| (status, body["error"]["code"].clone());

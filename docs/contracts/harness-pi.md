@@ -29,15 +29,25 @@ $NANODE_WORKSPACE/                 default /workspace; one directory per reposit
 cd $NANODE_WORKSPACE/<repo or .>
 PI_CODING_AGENT_DIR=$NANODE_HOME/pi-agent PI_OFFLINE=1 \
   pi --mode rpc --session-dir $NANODE_HOME/pi-sessions --session-id <thread_id> \
-     --provider nanode --model <model> \
+     --provider <nanode or nanode-openai> --model <model> \
      --no-approve --no-extensions -e <extensions dir>/index.ts
 ```
 
-- `models.json` declares one provider, `nanode`, with
-  `"api": "anthropic-messages"`, `"baseUrl": "http://127.0.0.1:<forwarder port>"`
-  (no `/v1`) and the literal dummy key `nanode-dummy-key`. The model entry
-  sets `"reasoning": true` and `"compat": {"forceAdaptiveThinking": true}`
-  and declares no `promptCache`, so Pi's cache warming stays off.
+- `models.json` declares Anthropic's models, when there are any (a
+  thread made before decision 0032), under the provider `nanode`,
+  with `"api": "anthropic-messages"`,
+  `"baseUrl": "http://127.0.0.1:<forwarder port>"` (no `/v1`) and the
+  literal dummy key `nanode-dummy-key`. Each model entry sets
+  `"reasoning": true` and `"compat": {"forceAdaptiveThinking": true}` and
+  declares no `promptCache`, so Pi's cache warming stays off.
+- OpenAI's models, when there are any, are declared under a second
+  provider, `nanode-openai`, with `"api": "openai-responses"`,
+  `"baseUrl": "http://127.0.0.1:<forwarder port>/v1"` (the OpenAI SDK posts
+  to `{baseUrl}/responses`) and the same dummy key. Not `openai`: Pi
+  would merge a provider of that name with its built-in one. Which provider
+  a model is under comes from `welcome.config.model_providers`
+  (daemon-protocol.md, Handshake), never from the model's id. See OpenAI
+  models, below.
 - `models.json` declares the thread's model and every other model in
   `welcome.config.models`, the ones the thread may be changed to: Pi's
   `set_model` takes only a model it loaded at start. `settings.json`'s
@@ -74,6 +84,33 @@ When a session is restored into a directory that differs from the one in the
 session header, the daemon rewrites the header's `cwd` before starting Pi.
 Pi refuses to start otherwise.
 
+**OpenAI models.** A ChatGPT plan takes only some of the Responses API
+(client-protocol.md, Signing in with ChatGPT): `store: false`, a stream,
+the whole history in `input`, no system-role item, and none of
+`max_output_tokens`, `temperature`, `top_p`, `metadata`, `user`,
+`truncation` or `prompt_cache_retention`. Pi shapes a request that way
+only for what it takes to be a ChatGPT sign-in (the provider `openai` on
+`https://api.openai.com/v1` with a key that does not start with `sk-`),
+which no request through the forwarder is. Two things make the request
+right instead, for a plan or a key alike:
+
+- each OpenAI model in `models.json` sets the `compat` flags Pi 1.7.0
+  reads for this: `supportsDeveloperRole` (instructions as a developer
+  item, never a system one), `supportsMidConvoSystemMessages`,
+  `supportsAdditionalTools`, `supportsStrictMode`,
+  `supportsOpenAIGrammarTools` true; `supportsToolSearch`,
+  `supportsExplicitPromptCacheMode`, `supportsLongCacheRetention`,
+  `supportsMaxOutputTokens` and `supportsMidConvoEffort` false. Its
+  `thinkingLevelMap`, context window (272,000) and output limit (128,000)
+  are Pi's own for these models. Pi already sends `store: false`, a stream
+  and the whole history, and no `previous_response_id`;
+- the model proxy, for a call paid by a plan, removes the fields a plan
+  refuses and sets `store: false` and `stream: true` (daemon-protocol.md,
+  Model proxy). This catches anything a later Pi adds.
+
+Pi names the provider in its own error messages (`nanode-openai API error
+(429): …`); the turn's error code is read from them as below.
+
 **Changing model.** When the thread's model changes (daemon-protocol.md,
 Model changes), the daemon sends Pi's own RPC command before the next
 input's `prompt`, once Pi is idle (no run open, no command in flight, no
@@ -82,6 +119,11 @@ input handed to it):
 ```json
 { "type": "set_model", "id": "c7", "provider": "nanode", "modelId": "claude-sonnet-5-5" }
 ```
+
+`provider` is the one that declares the model (`nanode-openai` for an
+OpenAI model). Pi keeps the session across providers: it drops thinking
+blocks of the other provider's and rewrites tool-call ids the new one would
+refuse.
 
 Pi switches the running session and records a `model_change` entry in
 it; the same process and the same session go on. The `prompt` follows
@@ -152,9 +194,16 @@ Retries, compaction and queued messages all happen inside it.
   the reason of the abort the daemon sent (omitted if Pi aborted on its
   own);
 - `failed` when the last assistant message of the run has
-  `stopReason: "error"`. The error code comes from the leading HTTP status in
-  `errorMessage`: 401 `proxy_unauthorized`, 402 `budget_exceeded`, 429
-  `rate_limited`, 529 `overloaded`, other `model_error`;
+  `stopReason: "error"`. The error code comes from `errorMessage`: when
+  it names `model_account_missing` (the model proxy's refusal), that code;
+  when it names `subscription_sharing_usage_limit_exceeded` or
+  `subscription_sharing_workplace_individual_usage_limit_exceeded` (a
+  ChatGPT plan's limit, before the answer or in a `response.failed`
+  during it), `usage_limit`; otherwise from the HTTP status, which Pi puts
+  at the start for Anthropic (`429 {…}`) and after the provider's name for
+  OpenAI (`… API error (429): …`): 401 `proxy_unauthorized`, 402
+  `budget_exceeded`, 429 `rate_limited`, 529 `overloaded`, other
+  `model_error`;
 - `completed` otherwise.
 
 `harness_usage` is the sum of the `usage` of the run's assistant
@@ -810,6 +859,14 @@ verification, at most one edits files at a time, and their results, a
 final message only, are checked by the agent where it matters.
 
 ## Not yet verified against the real API
+
+OpenAI's models through Pi (decision 0031) were checked only against the
+fake OpenAI in `nanode-fakes`, never with a real key or a real ChatGPT
+plan: that a plan accepts the request Pi sends with the `compat` flags
+above (in particular `include: ["reasoning.encrypted_content"]`,
+`prompt_cache_key`, and function tools passed as `additional_tools`), and
+that Pi replays its own reasoning items under the provider name
+`nanode-openai`.
 
 These were checked only against a fake model server and need one run with a
 real key before they are trusted: the adaptive-thinking request shape Pi

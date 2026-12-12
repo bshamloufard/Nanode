@@ -76,7 +76,12 @@ impl Feature {
     pub fn required(self) -> bool {
         matches!(
             self,
-            Feature::Service | Feature::Database | Feature::SignIn | Feature::Model | Feature::Sandbox
+            Feature::Service
+                | Feature::Database
+                | Feature::SignIn
+                | Feature::Model
+                | Feature::Sandbox
+                | Feature::Secrets
         )
     }
 
@@ -93,7 +98,7 @@ impl Feature {
                 "Supabase Auth, which signs users in; no request can be authenticated without it."
             }
             Feature::Model => {
-                "The model provider's key, used by the model proxy and never given to a sandbox; no agent can run without it."
+                "The model providers: Anthropic's and OpenAI's addresses and the models offered. The operator holds no model key: every call runs on a user's own plan or API key (Settings), sealed with the secrets key, which the service cannot start without."
             }
             Feature::Sandbox => {
                 "The provider threads' machines run on (Daytona; NANODE_SANDBOX_PROVIDER=local is for development only); no thread can start without it."
@@ -106,7 +111,7 @@ impl Feature {
             }
             Feature::Push => "Apple push notifications to the phone. Off without it: no push is sent.",
             Feature::Secrets => {
-                "The key users' secrets are sealed with. Off without it: the secrets routes answer unavailable and daemons get no secrets."
+                "The key users' secrets are sealed with: their secrets, and their model plans and API keys. The operator holds no model key (decision 0033), so without it no model can run, and the service does not start."
             }
             Feature::Cron => {
                 "The bearer (32 bytes or more) Supabase Cron calls /internal/cron/tick and /internal/cron/sweep with. Off without it: the cron routes are refused, so the reaper and the hourly sweep run only on the service's own timers, and not while the service sleeps."
@@ -266,12 +271,13 @@ pub const VARS: &[Var] = &[
     var("SUPABASE_SECRET_KEY", F::AccountDeletion, Required).secret(),
     // Model
     var("ANTHROPIC_BASE_URL", F::Model, Optional),
-    var("ANTHROPIC_API_KEY", F::Model, Required)
-        .secret()
-        .stand_in("sk-ant-fake-stand-in"),
     var("ANTHROPIC_VERSION_DEFAULT", F::Model, Optional),
     var("ANTHROPIC_ALLOWED_MODELS", F::Model, Optional),
     var("ANTHROPIC_ALLOWED_BETAS", F::Model, Optional),
+    var("OPENAI_BASE_URL", F::Model, Optional),
+    var("OPENAI_AUTH_URL", F::Model, Optional),
+    var("OPENAI_ALLOWED_MODELS", F::Model, Optional),
+    var("NANODE_CHATGPT_SIGN_IN", F::Model, Optional).plain(),
     var("NANODE_DEFAULT_MODEL", F::Model, Optional),
     var("PRICING_TABLE_PATH", F::Model, Optional),
     // Sandbox
@@ -309,6 +315,7 @@ pub const VARS: &[Var] = &[
     var("NANODE_LOCAL_SANDBOX_ROOT", F::Sandbox, Optional).stand_in("/nonexistent/nanode-sandboxes"),
     var("NANODE_LOCAL_DAEMON_BIN", F::Sandbox, Optional).stand_in("/nonexistent/nanoded"),
     var("NANODE_LOCAL_PI_BIN", F::Sandbox, Optional),
+    var("NANODE_LOCAL_CLAUDE_BIN", F::Sandbox, Optional),
     var("NANODE_LOCAL_EXTENSION_DIR", F::Sandbox, Optional),
     var("NANODE_LOCAL_AGENT_USER", F::Sandbox, Optional),
     var("NANODE_LOCAL_CHROMIUM_BIN", F::Sandbox, Optional),
@@ -342,8 +349,10 @@ pub const VARS: &[Var] = &[
     var("APNS_TOPICS", F::Push, Required).stand_in("dev.nanode.app"),
     var("APNS_BASE_URL", F::Push, Optional),
     var("APNS_SANDBOX_BASE_URL", F::Push, Optional),
-    // Secrets: a wrong key is checked again unset, which turns the feature off.
-    var("SECRETS_ENCRYPTION_KEY", F::Secrets, Required).secret(),
+    // Secrets: "nanode-dummy-secrets-key-32bytes" in base64.
+    var("SECRETS_ENCRYPTION_KEY", F::Secrets, Required)
+        .secret()
+        .stand_in("bmFub2RlLWR1bW15LXNlY3JldHMta2V5LTMyYnl0ZXM="),
     var("SECRETS_ENCRYPTION_KEYS", F::Secrets, Optional).secret(),
     // Cron: a short secret is checked again unset, which turns the feature off.
     var("CRON_SHARED_SECRET", F::Cron, Required).secret(),
@@ -436,8 +445,13 @@ mod tests {
             if v.secret
                 && let Some(s) = v.stand_in
             {
+                use base64::Engine as _;
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(s)
+                    .unwrap_or_default();
                 assert!(
                     s.starts_with("nanode-dummy-")
+                        || decoded.starts_with(b"nanode-dummy-")
                         || s.starts_with("sk-ant-fake-")
                         || s.starts_with("postgres://"),
                     "{}'s stand-in must say it is fake",
@@ -455,7 +469,6 @@ mod tests {
             Feature::Storage => config.s3.is_some(),
             Feature::GitHub => config.github_app.is_some(),
             Feature::Push => config.apns.is_some(),
-            Feature::Secrets => config.secrets_keys.is_some(),
             Feature::Cron => config.cron_shared_secret.is_some(),
             Feature::AccountDeletion => config.sign_in_admin.is_some(),
             other => unreachable!("{other:?} is required"),
@@ -465,11 +478,6 @@ mod tests {
             .filter(|v| v.feature.required() && v.read_by == ReadBy::Config)
             .filter_map(|v| v.stand_in.map(|s| (v.name, s.to_owned())))
             .collect();
-        // A key for the one feature whose stand-in is "unset", made here.
-        let sealing_key = {
-            use base64::Engine as _;
-            base64::engine::general_purpose::STANDARD.encode([7u8; 32])
-        };
         for feature in Feature::ALL.into_iter().filter(|f| !f.required()) {
             let off = Config::from_lookup(|n| base.get(n).cloned()).expect("base config");
             assert!(!on(&off, feature), "{feature:?} is on with nothing set");
@@ -478,7 +486,6 @@ mod tests {
                 let v = find(name).expect("listed");
                 let value = match v.stand_in {
                     Some(s) => s.to_owned(),
-                    None if name == "SECRETS_ENCRYPTION_KEY" => sealing_key.clone(),
                     None => "nanode-dummy-value-as-long-as-a-signing-key".to_owned(),
                 };
                 values.insert(name, value);

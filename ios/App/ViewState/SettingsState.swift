@@ -1,7 +1,24 @@
 import Foundation
+import NanodeProto
 
-// The settings sheet and its pages: the account's settings, usage, GitHub,
-// secrets and deleting the account. Values in, closures out, like the rest.
+// The settings sheet and its pages: models and the accounts that run them,
+// machines, secrets, plugins, spending, notifications, password and
+// security. Values in, closures out, like the rest.
+
+/// The pages Settings opens, from its first page or from elsewhere (the
+/// new-thread screen's "Link GitHub", a model the user cannot run yet).
+nonisolated enum SettingsPage: Hashable, Sendable {
+    case models
+    case machines
+    case secrets
+    case plugins
+    case github
+    case spending
+    case usage
+    case notifications
+    case security
+    case deleteAccount
+}
 
 /// The settings sheet.
 nonisolated struct SettingsState: Sendable, Equatable {
@@ -23,6 +40,8 @@ nonisolated struct SettingsState: Sendable, Equatable {
     var usage: UsageState
     var github: GitHubState
     var secrets: SecretsState
+    /// The providers and the user's accounts with them.
+    var modelAccounts: ModelAccountsState
 
     init(email: String, server: String, version: String) {
         self.email = email
@@ -36,6 +55,14 @@ nonisolated struct SettingsState: Sendable, Equatable {
         usage = UsageState()
         github = GitHubState()
         secrets = SecretsState()
+        modelAccounts = ModelAccountsState()
+    }
+
+    /// The default model as the first page names it, when it can run.
+    var defaultModelName: String? {
+        guard let id = values?.defaultModelID, let model = models.first(where: { $0.id == id }), model.available
+        else { return nil }
+        return model.name
     }
 }
 
@@ -237,6 +264,86 @@ nonisolated struct SecretRowState: Identifiable, Sendable, Equatable {
     var id: String { name }
 }
 
+// MARK: Model accounts
+
+/// The Models page's providers (client-protocol.md, Model accounts).
+nonisolated struct ModelAccountsState: Sendable, Equatable {
+    var providers: [ProviderState] = []
+    /// Whether any answer (fresh or cached) is known.
+    var known = false
+    var isLoading = false
+    /// The last read failed (the list shown, if any, is the cached one).
+    var error: String?
+    var chatgpt = ChatGPTSignInState()
+
+    /// How many providers the user can run: a plan or a key connected.
+    var connectedCount: Int { providers.filter { $0.plan != nil || $0.key != nil }.count }
+}
+
+/// One provider on the Models page: its plan first, then the user's key,
+/// which runs while the plan is used up (decision 0033).
+nonisolated struct ProviderState: Identifiable, Sendable, Equatable {
+    var id: ModelProvider
+    /// "Anthropic", "OpenAI".
+    var name: String
+    /// The ways the server lets the user connect, in the order to offer them.
+    var methods: [ModelAccountKind]
+    var plan: PlanState?
+    var key: KeyState?
+    /// A key being checked, or a disconnect on its way.
+    var busy = false
+
+    /// The plan this provider takes: a ChatGPT sign-in or a Claude plan.
+    var planKind: ModelAccountKind? { methods.first { $0 == .chatgpt || $0 == .claudePlan } ?? plan?.kind }
+    var offersAPIKey: Bool { methods.contains(.apiKey) }
+    /// A key the provider still accepts.
+    var hasKey: Bool { key.map { !$0.needsSignIn } ?? false }
+}
+
+/// A plan as the page names it.
+nonisolated struct PlanState: Sendable, Equatable {
+    var kind: ModelAccountKind
+    var status: PlanStatus
+    /// "maya@example.com" for a ChatGPT sign-in.
+    var label: String?
+    /// "ChatGPT Plus", when the provider names the plan.
+    var name: String?
+    /// "Connected 3 days ago".
+    var connected: String
+    /// "Resets at 3:45 PM", while the plan is used up.
+    var resets: String?
+}
+
+/// The user's own key, as the page names it.
+nonisolated struct KeyState: Sendable, Equatable {
+    /// "sk-ant-api03…a1b2".
+    var label: String
+    /// "Connected 3 days ago".
+    var connected: String
+    /// The provider stopped accepting it: connect again.
+    var needsSignIn: Bool
+}
+
+/// A ChatGPT sign-in the app started.
+nonisolated struct ChatGPTSignInState: Sendable, Equatable {
+    var phase: ChatGPTSignInPhase = .idle
+    /// A line under the OpenAI card: what went wrong, or what to do next.
+    var message: String?
+    var messageIsError = false
+    /// A 429's wait: the button comes back after it.
+    var waitUntil: Date?
+}
+
+nonisolated enum ChatGPTSignInPhase: Sendable, Hashable {
+    case idle
+    /// Asking the server where to sign in.
+    case starting
+    /// The system's sign-in sheet is open on ChatGPT.
+    case browser
+    /// OpenAI handed the code back; the server is finishing.
+    case finishing
+}
+
 /// The settings' actions.
 struct SettingsActions {
     /// One setting changed: sent alone, shown at once, put back on refusal.
@@ -249,13 +356,42 @@ struct SettingsActions {
     var refreshNotifications: @MainActor () -> Void
     var github: GitHubActions
     var secrets: SecretsActions
+    var modelAccounts: ModelAccountActions
+    /// Checks the old password, then sets the new one. Answers an error to
+    /// show, or nil when changed.
+    var changePassword: @MainActor (_ old: String, _ new: String) async -> String?
     /// `DELETE /v1/me` after a fresh sign-in token, then sign out here.
     /// Answers an error to show, or nil when the deletion started.
     var deleteAccount: @MainActor () async -> String?
 
     static let none = SettingsActions(
         change: { _ in }, refreshUsage: {}, requestNotifications: {}, refreshNotifications: {},
-        github: .none, secrets: .none, deleteAccount: { nil })
+        github: .none, secrets: .none, modelAccounts: .none, changePassword: { _, _ in nil },
+        deleteAccount: { nil })
+}
+
+struct ModelAccountActions {
+    /// Read the providers again (the cached list stays meanwhile).
+    var load: @MainActor () -> Void
+    /// Sends the key once for the server to check and keep. Answers an
+    /// error to show, or nil when connected.
+    var saveKey: @MainActor (_ provider: ModelProvider, _ key: String) async -> String?
+    /// Start a ChatGPT sign-in: only ever from a tap.
+    var signInWithChatGPT: @MainActor () -> Void
+    /// Give up the sign-in in progress.
+    var cancelChatGPT: @MainActor () -> Void
+    /// Forget the user's key (asked first by the UI).
+    var removeKey: @MainActor (ModelProvider) -> Void
+    /// Forget the provider's plan: the ChatGPT sign-in or the Claude plan
+    /// (asked first by the UI).
+    var removePlan: @MainActor (ModelProvider) -> Void
+    /// Sends the token `claude setup-token` printed, once, to keep. Answers
+    /// an error to show, or nil when connected.
+    var saveClaudePlan: @MainActor (_ token: String) async -> String?
+
+    static let none = ModelAccountActions(
+        load: {}, saveKey: { _, _ in nil }, signInWithChatGPT: {}, cancelChatGPT: {}, removeKey: { _ in },
+        removePlan: { _ in }, saveClaudePlan: { _ in nil })
 }
 
 struct GitHubActions {

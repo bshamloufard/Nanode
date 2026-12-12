@@ -279,6 +279,34 @@ string_enum! {
     }
 }
 
+string_enum! {
+    /// A model provider: who runs a model, and whose account pays for it
+    /// (client-protocol.md, Model accounts).
+    pub enum ModelProvider {
+        /// Anthropic's Messages API.
+        Anthropic => "anthropic",
+        /// OpenAI's Responses API.
+        Openai => "openai",
+    }
+}
+
+string_enum! {
+    /// The program that runs a thread's agent (decision 0032). Fixed when
+    /// the thread is created and kept for its life: transcripts of the two
+    /// do not convert.
+    #[derive(Default)]
+    pub enum Harness {
+        /// Pi, Nanode's own harness: every provider's models but
+        /// Anthropic's, and every thread made before decision 0032. What an
+        /// absent field reads as.
+        #[default]
+        Pi => "pi",
+        /// The unmodified `claude` binary, on the user's Claude plan or
+        /// their own Anthropic API key.
+        ClaudeCode => "claude_code",
+    }
+}
+
 /// The id of the terminal the agent's shell commands run in.
 pub const AGENT_TERMINAL_ID: &str = "agent";
 

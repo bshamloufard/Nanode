@@ -445,6 +445,19 @@ async fn steps_follow_the_assistant_count_and_close() {
 }
 
 #[tokio::test]
+async fn a_tool_takes_claude_codes_name_when_only_that_is_offered() {
+    let api = Api::start().await;
+    let prompt = script(&["bash: echo one\ntool: open_pull_request {}\ntool: Read {}"]);
+    let mut b = body(vec![user(&prompt)]);
+    b["tools"] = json!([{"name": "Bash"}, {"name": "mcp__nanode__open_pull_request"}, {"name": "Read"}]);
+    let (_, m) = api.post(&b).await;
+    let names: Vec<&str> = (0..3)
+        .map(|i| m["content"][i]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Bash", "mcp__nanode__open_pull_request", "Read"]);
+}
+
+#[tokio::test]
 async fn think_tool_echo_and_recall() {
     let api = Api::start().await;
     let prompt = format!(

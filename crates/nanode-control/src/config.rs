@@ -10,7 +10,7 @@ pub mod vars;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use nanode_proto::Secret;
+use nanode_proto::{Harness, ModelProvider, Secret};
 use url::Url;
 
 /// What went wrong reading the settings. Names the variable, never a value.
@@ -50,6 +50,9 @@ pub struct LocalSandboxConfig {
     /// The `pi` executable (`NANODE_LOCAL_PI_BIN`), handed to the daemon as
     /// `NANODE_PI_BIN`.
     pub pi_bin: Option<PathBuf>,
+    /// The `claude` executable (`NANODE_LOCAL_CLAUDE_BIN`), handed to the
+    /// daemon as `NANODE_CLAUDE_BIN`.
+    pub claude_bin: Option<PathBuf>,
     /// Nanode's Pi extension directory (`NANODE_LOCAL_EXTENSION_DIR`),
     /// handed to the daemon as `NANODE_EXTENSION_DIR`.
     pub extension_dir: Option<PathBuf>,
@@ -110,23 +113,41 @@ pub struct SignInAdminConfig {
 pub struct AnthropicConfig {
     /// Base URL without `/v1` (`ANTHROPIC_BASE_URL`).
     pub base_url: Url,
-    /// The model key. It is used by the model proxy and nowhere else, and it
-    /// never enters a sandbox (`ANTHROPIC_API_KEY`).
-    pub api_key: Secret,
     /// `anthropic-version` when the caller sends none
     /// (`ANTHROPIC_VERSION_DEFAULT`).
     pub version_default: String,
-    /// Models a thread may use (`ANTHROPIC_ALLOWED_MODELS`, comma-separated;
-    /// when unset, the catalog's featured models, `crate::models`).
+    /// Anthropic models a thread may use (`ANTHROPIC_ALLOWED_MODELS`,
+    /// comma-separated; when unset, the catalog's featured ones,
+    /// `crate::models`).
     pub allowed_models: Vec<String>,
-    /// The model of a thread that names none (`NANODE_DEFAULT_MODEL`).
-    pub default_model: String,
     /// `anthropic-beta` values the model proxy passes on
     /// (`ANTHROPIC_ALLOWED_BETAS`, comma-separated); others are dropped.
-    /// Default: what the pinned harness sends.
+    /// Default: [`DEFAULT_BETAS`].
     pub allowed_betas: Vec<String>,
+    /// The harness Anthropic's models run in: Claude Code (decision 0032).
+    /// Not a setting; only the system tests set Pi.
+    pub harness: Harness,
     /// Optional price-table override (`PRICING_TABLE_PATH`).
     pub pricing_table_path: Option<PathBuf>,
+}
+
+/// OpenAI, which runs only on users' own accounts (decision 0031).
+#[derive(Debug, Clone)]
+pub struct OpenAiConfig {
+    /// The API's base URL, with `/v1` (`OPENAI_BASE_URL`): keys are checked
+    /// at `{base}/models`, calls go to `{base}/responses`.
+    pub base_url: Url,
+    /// OpenAI's sign-in server (`OPENAI_AUTH_URL`).
+    pub auth_url: Url,
+    /// OpenAI models a thread may use (`OPENAI_ALLOWED_MODELS`,
+    /// comma-separated; when unset, the catalog's featured ones; `none`
+    /// offers no OpenAI model, and then the server does not run OpenAI).
+    pub allowed_models: Vec<String>,
+    /// Whether users may connect OpenAI by signing in with ChatGPT
+    /// (`NANODE_CHATGPT_SIGN_IN`, `on` or `off`, default `off`). Only for a
+    /// server run for its owner, unless OpenAI has approved the integration
+    /// (docs/deploy.md).
+    pub chatgpt_sign_in: bool,
 }
 
 /// The S3-compatible bucket capsules are kept in. With Supabase Storage the
@@ -188,8 +209,13 @@ pub struct Config {
     pub database_idle_timeout: Duration,
     /// Supabase Auth.
     pub auth: AuthConfig,
-    /// The model provider.
+    /// Anthropic.
     pub anthropic: AnthropicConfig,
+    /// OpenAI.
+    pub openai: OpenAiConfig,
+    /// The model of a thread that names none (`NANODE_DEFAULT_MODEL`), one
+    /// of the allowed models of either provider.
+    pub default_model: String,
     /// Signs boot and session tokens (`DAEMON_TOKEN_SIGNING_KEY`).
     pub daemon_token_key: Secret,
     /// Signs proxy and git tokens (`PROXY_TOKEN_SIGNING_KEY`).
@@ -242,10 +268,10 @@ pub struct Config {
     /// Apple's push service. `None` when `APNS_TEAM_ID` is unset: no push
     /// is sent.
     pub apns: Option<ApnsConfig>,
-    /// The keys users' secrets are sealed with (`SECRETS_ENCRYPTION_KEY`,
-    /// or `SECRETS_ENCRYPTION_KEYS` = `version:key,…`). `None` when neither
-    /// is set: the secrets routes answer `unavailable`.
-    pub secrets_keys: Option<crate::secrets::KeyRing>,
+    /// The keys users' secrets, model plans and API keys are sealed with
+    /// (`SECRETS_ENCRYPTION_KEY`, or `SECRETS_ENCRYPTION_KEYS` =
+    /// `version:key,…`; required).
+    pub secrets_keys: crate::secrets::KeyRing,
     /// Supabase Auth's admin API (`SUPABASE_SECRET_KEY`). `None` when unset:
     /// deleting an account leaves the sign-in user, and `limits` says so.
     pub sign_in_admin: Option<SignInAdminConfig>,
@@ -264,9 +290,38 @@ const DEFAULT_MODEL: &str = "claude-opus-5-5";
 /// at their own limit fits.
 pub const DEFAULT_MAX_SANDBOXES: u32 = 20;
 
-/// The `anthropic-beta` values the pinned harness sends
-/// (`docs/research/pi.md`).
-const DEFAULT_BETAS: &str = "interleaved-thinking-2025-05-14";
+/// `ANTHROPIC_ALLOWED_BETAS` when unset: the `anthropic-beta` values
+/// Claude Code 2.1.346 sends on an API key with
+/// `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` (Pi sends only the first).
+/// Each only changes how Anthropic handles the request, and what it costs
+/// is in the answer's `usage`, which the meter reads:
+///
+/// - `interleaved-thinking-2025-05-14`: thinking between tool calls.
+/// - `context-1m-2025-08-07`: the long context window; its higher prices
+///   are in the price table's long-context tiers.
+/// - `effort-2025-11-24`: `output_config.effort`.
+/// - `extended-cache-ttl-2025-04-11`: one-hour cache writes, metered from
+///   `cache_creation.ephemeral_1h_input_tokens`.
+/// - `context-management-2025-06-27`: clearing old tool results.
+/// - `redact-thinking-2026-02-12`: thinking sent back redacted.
+/// - `output-300k-2026-03-24`: a higher `max_tokens` cap.
+/// - `structured-outputs-2025-12-15`: `output_config.format`.
+/// - `token-counting-2024-11-01`: `count_tokens`.
+///
+/// Left out, among others: `oauth-2025-04-20` (a plan's sign-in; a plan's
+/// calls never reach the proxy); the server-side classifier review
+/// (`dangerous-tool-use-…`, `auto-mode-classifier-…`,
+/// `evaluate-safeguards-…`), the advisor tool (`advisor-tool-…`),
+/// `server-side-fallback-…` and `fallback-credit-…`, `web-search-…`,
+/// `mcp-servers-…`, `files-api-…`, `tool-search-tool-…`, `fast-mode-…`
+/// (priced apart) and `task-budgets-…`: each runs a model or a tool on
+/// Anthropic's side, another model than the thread's, or a price the meter
+/// does not know. Claude Code retries without a value the provider refuses
+/// for want of its header.
+const DEFAULT_BETAS: &str = "interleaved-thinking-2025-05-14,context-1m-2025-08-07,effort-2025-11-24,\
+                             extended-cache-ttl-2025-04-11,context-management-2025-06-27,\
+                             redact-thinking-2026-02-12,output-300k-2026-03-24,\
+                             structured-outputs-2025-12-15,token-counting-2024-11-01";
 
 impl ConfigError {
     /// The variable the error is about.
@@ -326,18 +381,45 @@ impl Config {
         )?;
 
         let default_model = opt("NANODE_DEFAULT_MODEL").unwrap_or_else(|| DEFAULT_MODEL.to_owned());
-        let mut allowed_models: Vec<String> = opt("ANTHROPIC_ALLOWED_MODELS")
-            .map(|v| {
-                v.split(',')
+        let models = |name: &'static str, provider: ModelProvider| -> Vec<String> {
+            match opt(name) {
+                Some(v) if v == "none" => Vec::new(),
+                Some(v) => v
+                    .split(',')
                     .map(|m| m.trim().to_owned())
                     .filter(|m| !m.is_empty())
-                    .collect()
-            })
-            // Unset: the models the catalog features (crate::models).
-            .unwrap_or_else(crate::models::default_allowed);
-        if !allowed_models.contains(&default_model) {
-            allowed_models.push(default_model.clone());
+                    .collect(),
+                // Unset: the models the catalog features (crate::models).
+                None => crate::models::default_allowed(&provider),
+            }
+        };
+        let mut allowed_models = models("ANTHROPIC_ALLOWED_MODELS", ModelProvider::Anthropic);
+        let mut openai_models = models("OPENAI_ALLOWED_MODELS", ModelProvider::Openai);
+        if let Some(both) = allowed_models.iter().find(|m| openai_models.contains(m)) {
+            return Err(ConfigError::Invalid {
+                name: "OPENAI_ALLOWED_MODELS",
+                why: format!("{both} is also in ANTHROPIC_ALLOWED_MODELS; a model has one provider"),
+            });
         }
+        // The default model is offered whatever the lists say, by the
+        // provider the catalog gives it (Anthropic for a model it does not
+        // know).
+        if !allowed_models.contains(&default_model) && !openai_models.contains(&default_model) {
+            match crate::models::catalog_provider(&default_model) {
+                Some(ModelProvider::Openai) => openai_models.push(default_model.clone()),
+                _ => allowed_models.push(default_model.clone()),
+            }
+        }
+        let chatgpt_sign_in = match opt("NANODE_CHATGPT_SIGN_IN").as_deref() {
+            None | Some("off") => false,
+            Some("on") => true,
+            Some(_) => {
+                return Err(ConfigError::Invalid {
+                    name: "NANODE_CHATGPT_SIGN_IN",
+                    why: "use on or off".to_owned(),
+                });
+            }
+        };
         let allowed_betas: Vec<String> = opt("ANTHROPIC_ALLOWED_BETAS")
             .unwrap_or_else(|| DEFAULT_BETAS.to_owned())
             .split(',')
@@ -401,6 +483,7 @@ impl Config {
                     root: req("NANODE_LOCAL_SANDBOX_ROOT")?.into(),
                     daemon_bin: req("NANODE_LOCAL_DAEMON_BIN")?.into(),
                     pi_bin: opt("NANODE_LOCAL_PI_BIN").map(Into::into),
+                    claude_bin: opt("NANODE_LOCAL_CLAUDE_BIN").map(Into::into),
                     extension_dir: opt("NANODE_LOCAL_EXTENSION_DIR").map(Into::into),
                     agent_user: opt("NANODE_LOCAL_AGENT_USER"),
                     chromium_bin: opt("NANODE_LOCAL_CHROMIUM_BIN").map(Into::into),
@@ -465,13 +548,25 @@ impl Config {
                     "ANTHROPIC_BASE_URL",
                     opt("ANTHROPIC_BASE_URL").unwrap_or_else(|| "https://api.anthropic.com".to_owned()),
                 )?,
-                api_key: Secret::new(req("ANTHROPIC_API_KEY")?),
                 version_default: opt("ANTHROPIC_VERSION_DEFAULT").unwrap_or_else(|| "2023-06-01".to_owned()),
                 allowed_models,
-                default_model,
                 allowed_betas,
+                harness: Harness::ClaudeCode,
                 pricing_table_path: opt("PRICING_TABLE_PATH").map(Into::into),
             },
+            openai: OpenAiConfig {
+                base_url: url(
+                    "OPENAI_BASE_URL",
+                    opt("OPENAI_BASE_URL").unwrap_or_else(|| "https://api.openai.com/v1".to_owned()),
+                )?,
+                auth_url: url(
+                    "OPENAI_AUTH_URL",
+                    opt("OPENAI_AUTH_URL").unwrap_or_else(|| "https://auth.openai.com".to_owned()),
+                )?,
+                allowed_models: openai_models,
+                chatgpt_sign_in,
+            },
+            default_model,
             daemon_token_key: key("DAEMON_TOKEN_SIGNING_KEY")?,
             proxy_token_key: key("PROXY_TOKEN_SIGNING_KEY")?,
             // When set, as long as a signing key: it is a bearer anyone may
@@ -522,13 +617,14 @@ impl Config {
                     "DATABASE_URL" => "postgres://postgres@127.0.0.1:1/nanode",
                     "SUPABASE_URL" => "http://127.0.0.1:1",
                     "ANTHROPIC_BASE_URL" => "http://127.0.0.1:1",
-                    "ANTHROPIC_API_KEY" => "sk-ant-fake-nanode-tests",
                     "DAEMON_TOKEN_SIGNING_KEY" => "nanode-dummy-daemon-signing-key-0123456789",
                     "PROXY_TOKEN_SIGNING_KEY" => "nanode-dummy-proxy-signing-key-0123456789",
                     "GITHUB_API_URL" => "http://127.0.0.1:1",
                     "GITHUB_GIT_URL" => "http://127.0.0.1:1",
                     "NANODE_ENV" => "test",
                     "NANODE_ALLOWED_USERS" => "*",
+                    // "nanode-dummy-secrets-key-32bytes"
+                    "SECRETS_ENCRYPTION_KEY" => "bmFub2RlLWR1bW15LXNlY3JldHMta2V5LTMyYnl0ZXM=",
                     _ => return None,
                 }
                 .to_owned(),
@@ -536,6 +632,44 @@ impl Config {
         };
         // The lookup above supplies every required variable.
         Self::from_lookup(lookup).unwrap_or_else(|e| unreachable!("test configuration: {e}"))
+    }
+
+    /// The models a thread may use and each one's provider: Anthropic's,
+    /// then OpenAI's, each in its configured order.
+    pub fn models(&self) -> impl Iterator<Item = (&str, ModelProvider)> {
+        fn of(list: &[String], p: ModelProvider) -> impl Iterator<Item = (&str, ModelProvider)> {
+            list.iter().map(move |m| (m.as_str(), p.clone()))
+        }
+        of(&self.anthropic.allowed_models, ModelProvider::Anthropic)
+            .chain(of(&self.openai.allowed_models, ModelProvider::Openai))
+    }
+
+    /// The provider of `model`, when a thread may use it.
+    pub fn model_provider(&self, model: &str) -> Option<ModelProvider> {
+        self.models().find(|(m, _)| *m == model).map(|(_, p)| p)
+    }
+
+    /// The harness a thread on `model` runs in, fixed at its creation
+    /// (decision 0032): Anthropic's models run in Claude Code, every other
+    /// provider's in Pi.
+    pub fn harness(&self, model: &str) -> Harness {
+        match self.model_provider(model) {
+            Some(ModelProvider::Anthropic) => self.anthropic.harness.clone(),
+            _ => Harness::Pi,
+        }
+    }
+
+    /// The providers the server runs: those with a model a thread may use,
+    /// Anthropic first.
+    pub fn providers(&self) -> Vec<ModelProvider> {
+        let mut out = Vec::new();
+        if !self.anthropic.allowed_models.is_empty() {
+            out.push(ModelProvider::Anthropic);
+        }
+        if !self.openai.allowed_models.is_empty() {
+            out.push(ModelProvider::Openai);
+        }
+        out
     }
 
     /// The URL prefix sandboxes use in place of `https://github.com/`
@@ -629,15 +763,19 @@ fn app_link_url(value: &str) -> Result<Url, ConfigError> {
 mod tests {
     use super::*;
 
+    /// "nanode-dummy-secrets-key-32bytes" in base64.
+    const SEALING_KEY: &str = "bmFub2RlLWR1bW15LXNlY3JldHMta2V5LTMyYnl0ZXM=";
+
     #[test]
     fn the_app_link_url_is_checked() {
         let with = |value: &'static str| {
             move |name: &str| match name {
                 "NANODE_APP_LINK_URL" => Some(value.to_owned()),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
-                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
                 _ => None,
             }
         };
@@ -671,10 +809,23 @@ mod tests {
     #[test]
     fn test_configuration_is_complete_and_names_no_real_host() {
         let c = Config::for_tests();
-        assert_eq!(c.anthropic.default_model, DEFAULT_MODEL);
-        assert_eq!(c.anthropic.allowed_models, crate::models::default_allowed());
-        assert!(c.anthropic.allowed_models.contains(&c.anthropic.default_model));
-        assert_eq!(c.anthropic.allowed_betas, ["interleaved-thinking-2025-05-14"]);
+        assert_eq!(c.default_model, DEFAULT_MODEL);
+        assert_eq!(
+            c.anthropic.allowed_models,
+            crate::models::default_allowed(&ModelProvider::Anthropic)
+        );
+        assert!(c.anthropic.allowed_models.contains(&c.default_model));
+        assert_eq!(
+            c.openai.allowed_models,
+            crate::models::default_allowed(&ModelProvider::Openai)
+        );
+        assert_eq!(c.openai.base_url.as_str(), "https://api.openai.com/v1");
+        assert!(!c.openai.chatgpt_sign_in);
+        assert_eq!(c.providers(), [ModelProvider::Anthropic, ModelProvider::Openai]);
+        assert_eq!(c.anthropic.allowed_betas.len(), 9);
+        assert_eq!(c.anthropic.allowed_betas.join(","), DEFAULT_BETAS);
+        assert_eq!(c.harness("claude-opus-5-5"), Harness::ClaudeCode);
+        assert_eq!(c.harness("gpt-6.2-sol"), Harness::Pi);
         assert_eq!(c.auth.issuer, "http://127.0.0.1:1/auth/v1");
         assert_eq!(
             c.auth.jwks_url.as_str(),
@@ -686,6 +837,58 @@ mod tests {
         assert!(c.token_signer().is_ok());
     }
 
+    #[test]
+    fn model_accounts_settings() {
+        let with = |extra: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                if let Some((_, v)) = extra.iter().find(|(n, _)| *n == name) {
+                    return Some((*v).to_owned());
+                }
+                match name {
+                    "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
+                    "DATABASE_URL" => Some("x".to_owned()),
+                    "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
+                    "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                    "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
+                    _ => None,
+                }
+            }
+        };
+        // The server runs Anthropic's models, on users' own accounts.
+        let c = Config::from_lookup(with(&[])).unwrap();
+        assert_eq!(
+            c.model_provider("claude-opus-5-5"),
+            Some(ModelProvider::Anthropic)
+        );
+        assert_eq!(c.model_provider("gpt-6.2-sol"), Some(ModelProvider::Openai));
+        assert_eq!(c.model_provider("gpt-1"), None);
+
+        let c = Config::from_lookup(with(&[
+            ("OPENAI_ALLOWED_MODELS", "gpt-6.2-sol, gpt-x"),
+            ("OPENAI_BASE_URL", "http://127.0.0.1:9/v1/"),
+            ("NANODE_CHATGPT_SIGN_IN", "on"),
+            ("NANODE_DEFAULT_MODEL", "gpt-6-luna"),
+        ]))
+        .unwrap();
+        assert_eq!(c.openai.allowed_models, ["gpt-6.2-sol", "gpt-x", "gpt-6-luna"]);
+        assert_eq!(c.openai.base_url.as_str(), "http://127.0.0.1:9/v1");
+        assert!(c.openai.chatgpt_sign_in);
+        assert!(!c.anthropic.allowed_models.contains(&"gpt-6-luna".to_owned()));
+
+        let c = Config::from_lookup(with(&[("OPENAI_ALLOWED_MODELS", "none")])).unwrap();
+        assert_eq!(c.providers(), [ModelProvider::Anthropic]);
+
+        for bad in [
+            &[("NANODE_CHATGPT_SIGN_IN", "yes")][..],
+            &[("OPENAI_ALLOWED_MODELS", "m"), ("ANTHROPIC_ALLOWED_MODELS", "m")][..],
+        ] {
+            assert!(matches!(
+                Config::from_lookup(with(bad)),
+                Err(ConfigError::Invalid { .. })
+            ));
+        }
+    }
+
     /// H1: unset, the service caps its machines; 0 still says "no cap".
     #[test]
     fn the_machines_are_capped_unless_told_otherwise() {
@@ -693,9 +896,10 @@ mod tests {
             move |name: &str| match name {
                 "NANODE_MAX_SANDBOXES" => cap.map(str::to_owned),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
-                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
                 _ => None,
             }
         };
@@ -711,8 +915,9 @@ mod tests {
             move |name: &str| match name {
                 "NANODE_ALLOWED_USERS" => list.map(str::to_owned),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
-                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DATABASE_URL" => Some("x".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
                 _ => None,
             }
         };
@@ -762,9 +967,10 @@ mod tests {
             move |name: &str| match name {
                 "PUBLIC_BASE_URL" => Some(public.to_owned()),
                 "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
-                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
                 _ => None,
             }
         };
@@ -787,9 +993,10 @@ mod tests {
             move |name: &str| match name {
                 "NANODE_APP_LINK_URL" => Some(link.to_owned()),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
-                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
                 _ => None,
             }
         };
@@ -820,7 +1027,7 @@ mod tests {
         let short_key = |name: &str| match name {
             "DAEMON_TOKEN_SIGNING_KEY" => Some("short".to_owned()),
             "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
-            "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+            "DATABASE_URL" => Some("x".to_owned()),
             "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
             _ => None,
         };
@@ -840,9 +1047,10 @@ mod tests {
                 "NANODE_BIND_ADDR" => addr.map(str::to_owned),
                 "PORT" => Some("0".to_owned()),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
-                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
                 _ => None,
             }
         };
@@ -898,9 +1106,10 @@ mod tests {
             move |name: &str| match name {
                 "CRON_SHARED_SECRET" => secret.clone(),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
-                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
                 _ => None,
             }
         };
@@ -932,9 +1141,10 @@ mod tests {
         let base = |name: &str| match name {
             "NANODE_SANDBOX_PROVIDER" => Some("local".to_owned()),
             "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
-            "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+            "DATABASE_URL" => Some("x".to_owned()),
             "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
             "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+            "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
             _ => None,
         };
         assert!(matches!(
@@ -955,9 +1165,10 @@ mod tests {
                 "APNS_PRIVATE_KEY" => Some("pem".to_owned()),
                 "APNS_TOPICS" => topics.map(str::to_owned),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
-                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
                 _ => None,
             }
         };
@@ -994,9 +1205,10 @@ mod tests {
                 "NANODE_TRUSTED_PROXY_HOPS" => hops.map(str::to_owned),
                 "PUBLIC_BASE_URL" => Some("http://127.0.0.1:1".to_owned()),
                 "SUPABASE_URL" => Some("http://127.0.0.1:2/".to_owned()),
-                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
                 _ => None,
             }
         };
@@ -1028,9 +1240,10 @@ mod tests {
                 "NANODE_LOCAL_DAEMON_BIN" => Some("/usr/local/bin/nanoded".to_owned()),
                 "NANODE_LOCAL_AGENT_USER" => agent_user.map(str::to_owned),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
-                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
                 _ => None,
             }
         };

@@ -447,7 +447,7 @@ async fn linking_links_exactly_the_pushable_repositories_once_the_client_sends_t
     // The user can push to acme/web, only read acme/api, and has no role
     // on other/site, whose installation they therefore cannot reach.
     let octo = gh.octo("octo");
-    let (_, token) = gh.app.user();
+    let (_, token) = gh.app.user().await;
     let user = gh.app.user_of(&token).await;
 
     let (state, to) = gh.start_link(&token, &octo).await;
@@ -506,7 +506,7 @@ async fn linking_links_exactly_the_pushable_repositories_once_the_client_sends_t
         json!([{ "owner": "acme", "name": "web", "default_branch": "main" }])
     );
     // And nobody else's.
-    let (_, stranger) = gh.app.user();
+    let (_, stranger) = gh.app.user().await;
     let (s, theirs) = gh.app.get(&stranger, "/v1/github/repos").await;
     assert_eq!(s, 200);
     assert_eq!(theirs["installations"], json!([]));
@@ -543,7 +543,7 @@ async fn refused_callbacks_and_link_codes_link_nothing() {
     let db = need_db!();
     let gh = Gh::start(db).await;
     let octo = gh.octo("octo");
-    let (_, token) = gh.app.user();
+    let (_, token) = gh.app.user().await;
     let user = gh.app.user_of(&token).await;
     let cb = |q: &str| gh.app.url(&format!("/v1/github/callback?{q}"));
 
@@ -652,9 +652,9 @@ async fn a_link_sent_to_someone_else_gives_a_code_their_client_cannot_use() {
     let gh = Gh::start(db).await;
     // The attacker asks for the install URL as themselves and sends it to
     // the victim, who opens it signed in to GitHub as themselves.
-    let (_, attacker) = gh.app.user();
+    let (_, attacker) = gh.app.user().await;
     let attacker_id = gh.app.user_of(&attacker).await;
-    let (_, victim) = gh.app.user();
+    let (_, victim) = gh.app.user().await;
     let victim_id = gh.app.user_of(&victim).await;
     let victims_github = gh.octo("octo");
     let (_, to) = gh.start_link(&attacker, &victims_github).await;
@@ -698,7 +698,7 @@ async fn with_an_app_link_url_the_page_links_to_the_app_with_the_code() {
     )
     .await;
     let octo = gh.octo("octo");
-    let (_, token) = gh.app.user();
+    let (_, token) = gh.app.user().await;
     let (_, to) = gh.start_link(&token, &octo).await;
     let page = gh.callback(&to).await;
     assert_eq!(page.status, 200, "{}", page.body);
@@ -722,7 +722,7 @@ async fn with_an_app_link_url_the_page_links_to_the_app_with_the_code() {
 async fn linking_again_replaces_the_set_and_hostile_names_are_escaped() {
     let db = need_db!();
     let gh = Gh::start(db).await;
-    let (_, token) = gh.app.user();
+    let (_, token) = gh.app.user().await;
     let user = gh.app.user_of(&token).await;
     let first = gh.octo("octo");
     gh.link(&token, &first).await;
@@ -806,7 +806,7 @@ async fn losing_push_on_github_is_refused_within_the_cache_time() {
     let db = need_db!();
     let mut gh = Gh::start(db).await;
     let octo = gh.octo("octo");
-    let (_, token) = gh.app.user();
+    let (_, token) = gh.app.user().await;
     gh.link(&token, &octo).await;
     let thread = gh.thread_on_web(&token).await;
     let (mut d, welcome) = gh.app.running_daemon(&token, thread).await;
@@ -871,7 +871,7 @@ async fn githubs_refusal_is_kept_for_less_time_than_an_allowance() {
     .await;
     // An allowance is kept: a permission taken away is not seen at once.
     let octo = gh.octo("octo");
-    let (_, token) = gh.app.user();
+    let (_, token) = gh.app.user().await;
     gh.link(&token, &octo).await;
     assert_eq!(gh.new_thread(&token, "acme", "web").await.0, 201);
     gh.fake.set_role("acme", "web", octo.id, Some("read")).unwrap();
@@ -880,7 +880,7 @@ async fn githubs_refusal_is_kept_for_less_time_than_an_allowance() {
 
     // A refusal is kept for its shorter time.
     let other = gh.octo("hubot");
-    let (_, token) = gh.app.user();
+    let (_, token) = gh.app.user().await;
     gh.link(&token, &other).await;
     gh.fake.set_role("acme", "web", other.id, Some("read")).unwrap();
     assert_eq!(gh.new_thread(&token, "acme", "web").await.0, 400);
@@ -896,11 +896,11 @@ async fn a_taken_thread_id_is_refused_before_github_is_asked() {
     let db = need_db!();
     let mut gh = Gh::start(db).await;
     let octo = gh.octo("octo");
-    let (_, owner) = gh.app.user();
+    let (_, owner) = gh.app.user().await;
     let id = Uuid::new_v4();
     let (s, body) = gh.app.post(&owner, "/v1/threads", json!({ "id": id })).await;
     assert_eq!(s, 201, "{body}");
-    let (_, token) = gh.app.user();
+    let (_, token) = gh.app.user().await;
     gh.link(&token, &octo).await;
     // GitHub stops answering: asking it would be 502.
     let unused = FakeGitHub::start(FakeGitHubConfig::default()).await.unwrap();
@@ -934,7 +934,7 @@ async fn install_url_is_limited_per_user_and_minute() {
             (status, retry, body["error"]["code"].clone())
         }
     };
-    let (_, token) = gh.app.user();
+    let (_, token) = gh.app.user().await;
     for _ in 0..6 {
         assert_eq!(ask(token.clone()).await.0, 200);
     }
@@ -942,7 +942,7 @@ async fn install_url_is_limited_per_user_and_minute() {
     assert_eq!((s, code), (429, json!("rate_limited")));
     assert!(retry.is_some_and(|r| (1..=60).contains(&r)), "{retry:?}");
     // Per user.
-    let (_, other) = gh.app.user();
+    let (_, other) = gh.app.user().await;
     assert_eq!(ask(other).await.0, 200);
     gh.fake.shutdown().await;
 }
@@ -1031,7 +1031,7 @@ async fn installations_and_repositories_removed_on_github_are_unlinked() {
     let gh = Gh::start(db).await;
     let octo = gh.octo("octo");
     gh.fake.set_role("acme", "api", octo.id, Some("write")).unwrap();
-    let (_, token) = gh.app.user();
+    let (_, token) = gh.app.user().await;
     let user = gh.app.user_of(&token).await;
     gh.link(&token, &octo).await;
     assert_eq!(linked_repos(&gh.app, user).await, ["acme/api", "acme/web"]);
@@ -1121,7 +1121,7 @@ async fn a_watch_holds_the_repository_name_as_github_spells_it() {
     let db = need_db!();
     let gh = Gh::start(db).await;
     let octo = gh.octo("octo");
-    let (_, token) = gh.app.user();
+    let (_, token) = gh.app.user().await;
     gh.link(&token, &octo).await;
     let thread = gh.thread_on_web(&token).await;
     let store = &gh.app.core.store;
@@ -1176,7 +1176,7 @@ async fn a_watch_moves_only_in_the_order_github_answered_the_pushes() {
     let db = need_db!();
     let gh = Gh::start(db).await;
     let octo = gh.octo("octo");
-    let (_, token) = gh.app.user();
+    let (_, token) = gh.app.user().await;
     gh.link(&token, &octo).await;
     let thread = gh.thread_on_web(&token).await;
     let store = &gh.app.core.store;
@@ -1229,7 +1229,7 @@ async fn pushes_and_pull_requests_make_watches_that_follow_and_drop() {
     let db = need_db!();
     let gh = Gh::start(db).await;
     let octo = gh.octo("octo");
-    let (_, token) = gh.app.user();
+    let (_, token) = gh.app.user().await;
     gh.link(&token, &octo).await;
     let thread = gh.thread_on_web(&token).await;
     let (mut d, welcome) = gh.app.running_daemon(&token, thread).await;
@@ -1331,7 +1331,7 @@ async fn a_failing_run_on_the_watched_head_triggers_the_thread() {
     let db = need_db!();
     let gh = Gh::start(db).await;
     let octo = gh.octo("octo");
-    let (_, token) = gh.app.user();
+    let (_, token) = gh.app.user().await;
     gh.link(&token, &octo).await;
     let thread = gh.thread_on_web(&token).await;
     assert_eq!(gh.app.state(thread).await, "cold");
@@ -1551,7 +1551,7 @@ async fn a_passing_run_between_failures_does_not_lift_the_limit() {
     let db = need_db!();
     let gh = Gh::start(db).await;
     let octo = gh.octo("octo");
-    let (_, token) = gh.app.user();
+    let (_, token) = gh.app.user().await;
     gh.link(&token, &octo).await;
     let thread = gh.thread_on_web(&token).await;
     for round in 0..6 {
@@ -1613,7 +1613,7 @@ async fn a_long_log_is_quoted_from_its_end() {
     let db = need_db!();
     let gh = Gh::start(db).await;
     let octo = gh.octo("octo");
-    let (_, token) = gh.app.user();
+    let (_, token) = gh.app.user().await;
     gh.link(&token, &octo).await;
     let thread = gh.thread_on_web(&token).await;
     let head = gh
@@ -1651,7 +1651,7 @@ async fn an_archived_thread_is_not_woken_by_ci() {
     let db = need_db!();
     let gh = Gh::start(db).await;
     let octo = gh.octo("octo");
-    let (_, token) = gh.app.user();
+    let (_, token) = gh.app.user().await;
     gh.link(&token, &octo).await;
     let thread = gh.thread_on_web(&token).await;
     let head = gh
@@ -1722,7 +1722,7 @@ async fn a_thread_of_an_account_being_deleted_is_not_woken_by_ci() {
     let db = need_db!();
     let gh = Gh::start(db).await;
     let octo = gh.octo("octo");
-    let (user, token) = gh.app.user();
+    let (user, token) = gh.app.user().await;
     gh.link(&token, &octo).await;
     let thread = gh.thread_on_web(&token).await;
     let head = gh
@@ -1764,7 +1764,7 @@ async fn a_forks_pull_request_and_a_run_started_by_hand_wake_nothing() {
     let db = need_db!();
     let gh = Gh::start(db).await;
     let octo = gh.octo("octo");
-    let (_, token) = gh.app.user();
+    let (_, token) = gh.app.user().await;
     gh.link(&token, &octo).await;
     let thread = gh.thread_on_web(&token).await;
     let head = gh
@@ -1815,7 +1815,7 @@ async fn two_copies_of_a_failing_run_trigger_once_and_the_tick_finishes_left_wor
     let db = need_db!();
     let gh = Gh::start(db).await;
     let octo = gh.octo("octo");
-    let (_, token) = gh.app.user();
+    let (_, token) = gh.app.user().await;
     gh.link(&token, &octo).await;
     let thread = gh.thread_on_web(&token).await;
     let head = gh
@@ -1885,7 +1885,7 @@ async fn a_trigger_waits_in_the_queue_like_a_message() {
     let db = need_db!();
     let gh = Gh::start_with(db, |t| t.min_idle_to_warm_secs = 0).await;
     let octo = gh.octo("octo");
-    let (user, token) = gh.app.user();
+    let (user, token) = gh.app.user().await;
     let (s, body) = gh
         .app
         .patch(&token, "/v1/me/settings", json!({ "max_active_threads": 1 }))
@@ -1933,7 +1933,7 @@ async fn unlinking_waits_for_a_link_being_written() {
     let db = need_db!();
     let gh = Gh::start(db).await;
     let octo = gh.octo("octo");
-    let (_, token) = gh.app.user();
+    let (_, token) = gh.app.user().await;
     let user = gh.app.user_of(&token).await;
     gh.link(&token, &octo).await;
 
@@ -1966,7 +1966,7 @@ async fn deleting_the_user_removes_every_row_linking_made() {
     let db = need_db!();
     let gh = Gh::start(db).await;
     let octo = gh.octo("octo");
-    let (_, token) = gh.app.user();
+    let (_, token) = gh.app.user().await;
     let user = gh.app.user_of(&token).await;
     gh.link(&token, &octo).await;
     // An attempt left open, and a watch.

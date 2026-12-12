@@ -2,9 +2,16 @@
 //! calls it with the dummy key; it calls the control plane's model proxy
 //! with the proxy token, streaming the answer back unchanged.
 //!
-//! - only `POST /v1/messages`; every other path or method is 404;
+//! - only `POST /v1/messages` (Anthropic, to the proxy's
+//!   `/v1/proxy/anthropic/v1/messages`), `POST /v1/messages/count_tokens`
+//!   (Claude Code counts tokens before some calls; to
+//!   `/v1/proxy/anthropic/v1/messages/count_tokens`) and `POST
+//!   /v1/responses` (OpenAI, to `/v1/proxy/openai/v1/responses`), each with
+//!   its query string (`?beta=true`) passed on; every other path or method
+//!   is 404;
 //! - a request with an `Origin` header is refused with 403;
-//! - the proxy token replaces whatever key the caller sent, and
+//! - the proxy token replaces whatever key the caller sent (`x-api-key`
+//!   from Pi, `Authorization: Bearer` from Claude Code), and
 //!   `x-nanode-turn` names the open turn;
 //! - a call that arrives while a turn is about to open (the core handed Pi
 //!   a prompt and has not yet read Pi's `agent_start`) waits up to two
@@ -91,6 +98,11 @@ async fn start_with(
     };
     let app = Router::new()
         .route("/v1/messages", post(messages).fallback(not_found))
+        .route(
+            "/v1/messages/count_tokens",
+            post(count_tokens).fallback(not_found),
+        )
+        .route("/v1/responses", post(responses).fallback(not_found))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(shared);
@@ -108,7 +120,7 @@ async fn start_with(
 /// A loopback listener on a port the OS picks, not one of `avoid`. The
 /// refused listeners stay open until one is found, so the OS does not hand
 /// the same port back.
-async fn bind_loopback(avoid: &[u16]) -> std::io::Result<tokio::net::TcpListener> {
+pub(crate) async fn bind_loopback(avoid: &[u16]) -> std::io::Result<tokio::net::TcpListener> {
     let mut refused = Vec::new();
     loop {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -126,6 +138,13 @@ async fn not_found() -> Response {
     (StatusCode::NOT_FOUND, "not found").into_response()
 }
 
+/// The model proxy's Anthropic route.
+const ANTHROPIC_PROXY_PATH: &str = "/v1/proxy/anthropic/v1/messages";
+/// The model proxy's Anthropic token-counting route.
+const ANTHROPIC_COUNT_PATH: &str = "/v1/proxy/anthropic/v1/messages/count_tokens";
+/// The model proxy's OpenAI route.
+const OPENAI_PROXY_PATH: &str = "/v1/proxy/openai/v1/responses";
+
 async fn messages(
     State(s): State<Shared>,
     method: Method,
@@ -134,6 +153,34 @@ async fn messages(
     body: Bytes,
 ) -> Response {
     debug_assert_eq!(method, Method::POST);
+    relay(&s, ANTHROPIC_PROXY_PATH, &uri, &headers, body).await
+}
+
+async fn count_tokens(
+    State(s): State<Shared>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    debug_assert_eq!(method, Method::POST);
+    relay(&s, ANTHROPIC_COUNT_PATH, &uri, &headers, body).await
+}
+
+async fn responses(
+    State(s): State<Shared>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    debug_assert_eq!(method, Method::POST);
+    relay(&s, OPENAI_PROXY_PATH, &uri, &headers, body).await
+}
+
+/// One call to the model proxy at `proxy_path`, retried once after a 401
+/// with a fresh proxy token.
+async fn relay(s: &Shared, proxy_path: &str, uri: &Uri, headers: &HeaderMap, body: Bytes) -> Response {
     if headers.contains_key(header::ORIGIN) {
         return (
             StatusCode::FORBIDDEN,
@@ -142,7 +189,7 @@ async fn messages(
             .into_response();
     }
     let token = s.target.borrow().proxy_token.clone();
-    let first = match forward(&s, &uri, &headers, body.clone()).await {
+    let first = match forward(s, proxy_path, uri, headers, body.clone()).await {
         Ok(response) => response,
         Err(response) => return response,
     };
@@ -160,7 +207,7 @@ async fn messages(
     if !fresh {
         return pass_back(first);
     }
-    match forward(&s, &uri, &headers, body).await {
+    match forward(s, proxy_path, uri, headers, body).await {
         Ok(response) => pass_back(response),
         Err(response) => response,
     }
@@ -169,6 +216,7 @@ async fn messages(
 /// Sends the request to the model proxy.
 async fn forward(
     s: &Shared,
+    proxy_path: &str,
     uri: &Uri,
     headers: &HeaderMap,
     body: Bytes,
@@ -178,10 +226,7 @@ async fn forward(
         return Err((StatusCode::SERVICE_UNAVAILABLE, "the daemon is not connected yet").into_response());
     };
     let mut url = base;
-    let path = format!(
-        "{}/v1/proxy/anthropic/v1/messages",
-        url.path().trim_end_matches('/')
-    );
+    let path = format!("{}{proxy_path}", url.path().trim_end_matches('/'));
     url.set_path(&path);
     url.set_query(uri.query());
 
@@ -386,6 +431,72 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), 403);
         assert_eq!(seen.lock().unwrap().requests.len(), 1);
+
+        // Claude Code's token count, with its bearer dummy, to its own route.
+        let res = c
+            .post(format!("http://{addr}/v1/messages/count_tokens?beta=true"))
+            .header("authorization", "Bearer nanode-dummy-key")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        {
+            let mut seen = seen.lock().unwrap();
+            let (uri, headers) = seen.requests.remove(1);
+            assert_eq!(uri, "/base/v1/proxy/anthropic/v1/messages/count_tokens?beta=true");
+            assert_eq!(headers["authorization"], "Bearer nanode-dummy-proxy-good");
+            assert_eq!(headers[TURN_HEADER], turn.to_string().as_str());
+        }
+        let res = c
+            .post(format!("http://{addr}/v1/messages/count_tokens"))
+            .header("origin", "http://evil.example")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 403);
+        assert_eq!(
+            c.get(format!("http://{addr}/v1/messages/count_tokens"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+
+        // OpenAI's Responses go to the proxy's OpenAI route, the same way.
+        let res = c
+            .post(format!("http://{addr}/v1/responses"))
+            .header("authorization", "Bearer nanode-dummy-key")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        {
+            let seen = seen.lock().unwrap();
+            let (uri, headers) = &seen.requests[1];
+            assert_eq!(uri, "/base/v1/proxy/openai/v1/responses");
+            assert_eq!(headers["authorization"], "Bearer nanode-dummy-proxy-good");
+            assert_eq!(headers[TURN_HEADER], turn.to_string().as_str());
+        }
+        let res = c
+            .post(format!("http://{addr}/v1/responses"))
+            .header("origin", "http://evil.example")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 403);
+        assert_eq!(
+            c.get(format!("http://{addr}/v1/responses"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
     }
 
     #[tokio::test]

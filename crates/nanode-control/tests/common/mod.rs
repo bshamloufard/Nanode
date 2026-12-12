@@ -78,6 +78,11 @@ macro_rules! need_db {
     };
 }
 
+/// The Anthropic key [`TestApp::user`] connects, a dummy. A test that calls
+/// a fake Anthropic connects the fake's key instead
+/// ([`TestApp::connect_key`]).
+pub const USER_ANTHROPIC_KEY: &str = "sk-ant-fake-nanode-tests";
+
 // ---- Database ---------------------------------------------------------------
 
 /// A fresh database with the local auth schema and the migrations,
@@ -1191,10 +1196,51 @@ impl TestApp {
         format!("ws://{}{path}", self.addr)
     }
 
-    /// A new user and an access token for them.
-    pub fn user(&self) -> (Uuid, String) {
+    /// A new user who has connected an Anthropic API key of their own, as
+    /// a user who runs a model must (the operator holds no model key;
+    /// decision 0033), and an access token for them.
+    pub async fn user(&self) -> (Uuid, String) {
+        let (user, token) = self.bare_user();
+        self.connect_key(user, &nanode_proto::ModelProvider::Anthropic, USER_ANTHROPIC_KEY)
+            .await;
+        (user, token)
+    }
+
+    /// A new user with no model plan or key, and an access token for them.
+    pub fn bare_user(&self) -> (Uuid, String) {
         let user = Uuid::new_v4();
         (user, self.jwks.token(user))
+    }
+
+    /// Store `key` as `user`'s API key for `provider`, as connecting it in
+    /// Settings does once the provider has taken it.
+    pub async fn connect_key(&self, user: Uuid, provider: &nanode_proto::ModelProvider, key: &str) {
+        assert!(self.core.ensure_user(user).await.unwrap(), "the user exists");
+        let sealed = nanode_control::model_accounts::seal_credential(
+            &self.core.config.secrets_keys,
+            user,
+            provider,
+            &nanode_proto::client::ModelAccountKind::ApiKey,
+            key,
+        )
+        .unwrap();
+        self.core
+            .store
+            .put_model_account(
+                user,
+                &nanode_control::store::NewModelAccount {
+                    provider: provider.as_str(),
+                    kind: "api_key",
+                    label: "…test",
+                    plan: None,
+                    sealed,
+                    client_id: None,
+                    access_expires_at: None,
+                    refresh_not_before: None,
+                },
+            )
+            .await
+            .unwrap();
     }
 
     pub async fn post(&self, token: &str, path: &str, body: Value) -> (u16, Value) {

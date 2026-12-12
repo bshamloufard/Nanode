@@ -1,0 +1,17 @@
+{
+  "provider": "openai",
+  "name": "OpenAI",
+  "methods": ["chatgpt", "api_key"],
+  "plan": {
+    "kind": "chatgpt",
+    "label": "maya@example.com",
+    "name": "plus",
+    "connected_at": "2026-12-11T09:00:00.000Z",
+    "status": "ok"
+  },
+  "key": {
+    "label": "sk-proj-…9f3c",
+    "connected_at": "2026-12-11T09:05:00.000Z",
+    "status": "ok"
+  }
+}

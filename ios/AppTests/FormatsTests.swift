@@ -119,3 +119,30 @@ struct FormatsTests {
         }
     }
 }
+
+@Suite("When a limit lifts")
+struct ResetsTests {
+    private let calendar: Calendar = {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone(identifier: "UTC")!
+        return c
+    }()
+
+    private func date(_ day: Int, _ hour: Int) -> Date {
+        calendar.date(from: DateComponents(year: 2026, month: 12, day: day, hour: hour))!
+    }
+
+    @Test func todayNamesOnlyTheTime() {
+        #expect(Formats.resets(date(11, 15), now: date(11, 9), calendar: calendar).hasPrefix("at "))
+    }
+
+    @Test func tomorrowSaysSo() {
+        #expect(Formats.resets(date(12, 9), now: date(11, 20), calendar: calendar).hasPrefix("tomorrow at "))
+    }
+
+    @Test func laterNamesTheDay() {
+        let text = Formats.resets(date(14, 9), now: date(11, 20), calendar: calendar)
+        #expect(text.hasPrefix("on "))
+        #expect(text.contains(" at "))
+    }
+}

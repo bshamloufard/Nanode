@@ -309,8 +309,8 @@ async fn walk(sys: &System) -> Uuid {
     );
     assert_eq!(rebuild(&deltas, id), first_text["text"].as_str().unwrap_or(""));
 
-    // The model key: the fake saw it on every call, and never a Nanode
-    // token or the user's access token.
+    // The user's own model key: the fake saw it on every call, and never a
+    // Nanode token or the user's access token.
     let session = std::fs::read_to_string(device.dir.join("session.json")).expect("session");
     let access: Value = serde_json::from_str(&session).expect("session JSON");
     let access = access["access_token"].as_str().expect("access token").to_owned();

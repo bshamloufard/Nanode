@@ -3,6 +3,7 @@
   "title": "Scratch: try the new date parser",
   "model": "claude-opus-5-5",
   "state": "cold",
+  "harness": "pi",
   "rev": 18,
   "last_seq": 9,
   "last_read_seq": 9,

@@ -203,6 +203,16 @@ final class LiveAppModel: AppModel {
                 save: { name, value in await account.saveSecret(name: name, value: value) },
                 delete: { name in account.deleteSecret(name) }
             ),
+            modelAccounts: ModelAccountActions(
+                load: { account.loadModelAccounts() },
+                saveKey: { provider, key in await account.saveKey(provider: provider, key: key) },
+                signInWithChatGPT: { account.chatgpt.start() },
+                cancelChatGPT: { account.chatgpt.cancel() },
+                removeKey: { provider in account.removeKey(provider) },
+                removePlan: { provider in account.removePlan(provider) },
+                saveClaudePlan: { token in await account.saveClaudePlan(token: token) }
+            ),
+            changePassword: { [weak self] old, new in await self?.changePassword(from: old, to: new) },
             deleteAccount: { [weak self] in await self?.deleteAccount() }
         )
     }
@@ -910,6 +920,25 @@ final class LiveAppModel: AppModel {
             return nil
         }
         return min(1, Double(spent) / Double(budget))
+    }
+
+    // MARK: Password
+
+    /// Nil when changed. The old password is checked by signing in with it
+    /// (`AuthSession.changePassword`), so a wrong one changes nothing.
+    private func changePassword(from old: String, to new: String) async -> String? {
+        guard let nano else { return "Not signed in." }
+        if new.count < 8 { return "Use at least 8 characters." }
+        if new == old { return "The new password is the same as the current one." }
+        do {
+            try await nano.auth.changePassword(from: old, to: new)
+            show("Your password is changed")
+            return nil
+        } catch AuthError.rejected(let status, let message) where status == 400 && message.lowercased().contains("invalid") {
+            return "The current password is wrong."
+        } catch {
+            return Self.message(error)
+        }
     }
 
     // MARK: Deleting the account

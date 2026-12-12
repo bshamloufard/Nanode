@@ -144,6 +144,10 @@ fn local_config(local: &crate::config::LocalSandboxConfig) -> nanode_sandbox::lo
         cfg.daemon_env
             .push(("NANODE_PI_BIN".to_owned(), pi.display().to_string()));
     }
+    if let Some(claude) = &local.claude_bin {
+        cfg.daemon_env
+            .push(("NANODE_CLAUDE_BIN".to_owned(), claude.display().to_string()));
+    }
     if let Some(dir) = &local.extension_dir {
         cfg.daemon_env
             .push(("NANODE_EXTENSION_DIR".to_owned(), dir.display().to_string()));
@@ -217,7 +221,6 @@ pub async fn verified_daytona(
 /// background tick. Nothing listens until [`Service::serve`].
 pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
     let config = Arc::new(config);
-    crate::secrets::warn_if_unconfigured(&config);
     let http = match deps.http {
         Some(http) => http,
         None => http_client()?,
@@ -312,6 +315,7 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         push,
         in_flight: in_flight.clone(),
         github_state: crate::github::access::GitHubState::new(http.clone()),
+        model_accounts: crate::model_accounts::ModelAccounts::new(http.clone()),
     });
     let backend: Arc<dyn ProxyBackend> = Arc::new(StoreBackend::new(core.clone()));
     let prices = PriceTable::load(config.anthropic.pricing_table_path.as_deref())
@@ -437,6 +441,7 @@ mod tests {
             root: "/tmp/sandboxes".into(),
             daemon_bin: "/usr/local/bin/nanoded".into(),
             pi_bin: None,
+            claude_bin: None,
             extension_dir: None,
             agent_user: None,
             chromium_bin: None,
@@ -455,6 +460,7 @@ mod tests {
             root: "/tmp/sandboxes".into(),
             daemon_bin: "/usr/local/bin/nanoded".into(),
             pi_bin: None,
+            claude_bin: None,
             extension_dir: None,
             agent_user: Some("agent".to_owned()),
             chromium_bin: None,
@@ -476,6 +482,7 @@ mod tests {
             root: "/tmp/sandboxes".into(),
             daemon_bin: "/usr/local/bin/nanoded".into(),
             pi_bin: None,
+            claude_bin: None,
             extension_dir: None,
             agent_user: None,
             chromium_bin: Some("/opt/browsers/chrome".into()),

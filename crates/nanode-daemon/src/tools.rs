@@ -82,6 +82,13 @@ pub fn serves(method: &str) -> bool {
     method.starts_with("browser.") || method.starts_with("screen.") || method.starts_with("record.")
 }
 
+/// Whether the agent's tool `tool` is one of the screen tools (a
+/// recording's note is not given with their results: they are the
+/// daemon's own).
+pub fn is_screen_tool(tool: &str) -> bool {
+    tool.starts_with("browser_") || tool.starts_with("screen_") || tool == "record_screen"
+}
+
 /// The screen tools. Cheap to clone.
 #[derive(Clone)]
 pub struct Tools {

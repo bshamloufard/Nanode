@@ -37,7 +37,7 @@ use crate::agentfs;
 use crate::capsule::{self, schedule::Schedule};
 use crate::forwarder::Target;
 use crate::gitsetup::{self, GitContext};
-use crate::harness::{self, Launch, Output, Pi};
+use crate::harness::{self, Launch, Output, Process, Running};
 use crate::items::{Items, Out};
 use crate::messages::{self, HelloState};
 use crate::outbox::Outbox;
@@ -48,6 +48,8 @@ use crate::settings::Settings;
 use crate::socket::{self, LocalReply};
 use crate::state::{InputMark, Outcome};
 use crate::users::{Resolution, Runner};
+
+mod claude_code;
 
 /// Messages from the connection to the core.
 pub enum Msg {
@@ -115,6 +117,25 @@ enum Internal {
     /// The firewall's rules went away and could not be put back: the
     /// owner's notice.
     FirewallLost(String),
+    /// Claude Code's permission request was checked (`bash.check`'s rule):
+    /// `block` is the reason to refuse it.
+    ClaudePermission {
+        generation: u64,
+        request_id: String,
+        input: Value,
+        block: Option<String>,
+    },
+    /// Notices for a Claude Code run, taken after one of its tool calls.
+    ClaudeNotes {
+        generation: u64,
+        text: String,
+    },
+    /// The end of a Claude Code run waited for its background tasks.
+    ClaudeSettled {
+        generation: u64,
+        text: String,
+        taken: crate::tasks::Taken,
+    },
 }
 
 /// What the last `status` said, to send one on every change.
@@ -201,6 +222,14 @@ pub const THREAD_START_UNKNOWN: &str = "the control plane did not answer in time
                                         been started. Do not start it again in this turn; tell the user that it \
                                         may not have started";
 
+/// The loopback servers the harness reaches, started before the core.
+pub struct Servers {
+    /// The forwarder to the model proxy (`forwarder.rs`).
+    pub forwarder: std::net::SocketAddr,
+    /// Nanode's tools for Claude Code (`mcp.rs`).
+    pub mcp: crate::mcp::Server,
+}
+
 /// Starts the core. Returns where the connection sends its messages, and
 /// the terminals, whose requests and frames the connection hands them
 /// directly.
@@ -211,12 +240,13 @@ pub fn start(
     boot_id: Uuid,
     stop: watch::Sender<bool>,
     target: watch::Sender<Target>,
-    forwarder: std::net::SocketAddr,
+    servers: Servers,
 ) -> (
     mpsc::UnboundedSender<Msg>,
     tokio::task::JoinHandle<()>,
     crate::term::Terminals,
 ) {
+    let Servers { forwarder, mcp } = servers;
     let (tx, rx) = mpsc::unbounded_channel();
     let (pi_tx, pi_rx) = mpsc::channel(PI_OUTPUT_QUEUE);
     let (local_tx, local_rx) = mpsc::unbounded_channel();
@@ -360,6 +390,7 @@ pub fn start(
         stop,
         target,
         forwarder,
+        mcp,
         pi_tx,
         local_tx,
         internal_tx,
@@ -391,6 +422,7 @@ pub fn start(
         cwd: None,
         pi: None,
         pi_generation: 0,
+        claude: claude_code::ClaudeState::default(),
         pi_ready: false,
         pi_model: None,
         model_failed: None,
@@ -524,6 +556,9 @@ struct Turn {
     usage: HarnessUsage,
     /// `errorMessage` of the run's last assistant message, when it failed.
     last_error: Option<String>,
+    /// The turn's failure as the daemon names it (Claude Code: the plan's
+    /// limit, a refused token), before `last_error`.
+    failure: Option<ErrorInfo>,
     /// The control plane closed it (`welcome.closed_turn_id`): its events
     /// are not sent.
     closed_by_control: bool,
@@ -589,6 +624,10 @@ enum Purpose {
     Secrets,
     /// `thread.start` for the agent's `start_thread` call.
     ThreadStart(oneshot::Sender<LocalReply>),
+    /// `claude_plan.get` (`core/claude_code.rs`).
+    ClaudePlanGet,
+    /// `claude_plan.report`: nobody waits for its answer.
+    ClaudePlanReport,
 }
 
 /// A request the capsule writer makes of the control plane.
@@ -638,6 +677,8 @@ struct Core {
     stop: watch::Sender<bool>,
     target: watch::Sender<Target>,
     forwarder: std::net::SocketAddr,
+    /// Nanode's tools for Claude Code (`mcp.rs`).
+    mcp: crate::mcp::Server,
     pi_tx: mpsc::Sender<(u64, Output)>,
     local_tx: mpsc::UnboundedSender<socket::Incoming>,
     internal_tx: mpsc::UnboundedSender<Internal>,
@@ -671,8 +712,11 @@ struct Core {
     setup_started: bool,
     /// Pi's working directory, once set-up is done.
     cwd: Option<PathBuf>,
-    pi: Option<Pi>,
+    /// The harness: Pi, or Claude Code behind its translator.
+    pi: Option<Running>,
     pi_generation: u64,
+    /// What is Claude Code's alone (`core/claude_code.rs`).
+    claude: claude_code::ClaudeState,
     /// `get_state` was answered.
     pi_ready: bool,
     /// The model Pi runs on, and is started on. The thread's model
@@ -802,8 +846,18 @@ impl Core {
                 // Saying hello again, the machine runs: after a pause it
                 // was resumed, so the desktop may start again.
                 self.desktop.release();
+                let claude = self.is_claude();
                 let _ = reply.send(HelloState {
-                    harness_version: self.harness_version.clone(),
+                    harness: if claude {
+                        nanode_proto::Harness::ClaudeCode
+                    } else {
+                        nanode_proto::Harness::Pi
+                    },
+                    harness_version: if claude {
+                        harness::version(&self.settings.claude_bin)
+                    } else {
+                        self.harness_version.clone()
+                    },
                     last_input_seq: self.mark.mark(),
                     next_event_n: self.outbox.next_n(),
                     turn_id: self.visible_turn(),
@@ -978,6 +1032,7 @@ impl Core {
             ControlToDaemon::ApprovalResolved(resolution) => self.on_resolved(&resolution),
             ControlToDaemon::Token(tokens) => self.set_tokens(&tokens.proxy_token, &tokens.git_token),
             ControlToDaemon::SecretsChanged(_) => self.ask_secrets(true),
+            ControlToDaemon::ClaudePlanChanged(_) => self.on_plan_changed(),
             ControlToDaemon::Req(req) => self.on_control_request(req),
             ControlToDaemon::Res(res) => self.on_response(res),
             ControlToDaemon::Welcome(_) => tracing::warn!("a second welcome on one connection ignored"),
@@ -1203,7 +1258,11 @@ impl Core {
     /// same run once the wait ends; an abort, a harness that is gone or a
     /// daemon that stops end the run.
     fn hold_allowed(&self) -> bool {
-        self.deliver_allowed() && !self.handed.iter().any(|h| !h.started)
+        // Under Claude Code an input that waits is not handed while the
+        // run waits (`claude_holds_run`): it ends the wait and runs next.
+        self.deliver_allowed()
+            && !self.handed.iter().any(|h| !h.started)
+            && !(self.is_claude() && !self.waiting.is_empty())
     }
 
     /// Before an abort reaches Pi: a wait at the end of the run ends first
@@ -1508,6 +1567,13 @@ impl Core {
     /// its queues (cancelling what they held), then aborts.
     fn abort_run(&mut self, by: Option<AbortReason>, reason: CancelReason) {
         let running = self.turn.is_some() || !self.pending_starts.is_empty() || self.prompt_in_flight();
+        if running && self.pi.is_none() && self.is_claude() {
+            if self.run_abort.is_none() {
+                self.run_abort = by;
+            }
+            self.abort_claude_between();
+            return;
+        }
         if !running || self.pi.is_none() {
             return;
         }
@@ -1630,15 +1696,28 @@ impl Core {
         env
     }
 
-    fn launch(&self) -> Launch {
-        let mut env = self.machine_env();
-        // The user's secrets, under every name the daemon does not set
-        // itself: a secret never replaces the machine's own settings.
+    /// The Pi provider that declares `model` (`piconfig.rs`), from what the
+    /// control plane said of it.
+    fn pi_provider(&self, model: &str) -> &'static str {
+        self.config
+            .as_ref()
+            .and_then(|c| crate::piconfig::provider_of(model, &c.model_providers))
+            .unwrap_or(crate::piconfig::PROVIDER)
+    }
+
+    /// The user's secrets, under every name the daemon does not set
+    /// itself: a secret never replaces the machine's own settings.
+    fn add_secrets(&self, env: &mut Vec<(String, String)>) {
         for (name, value) in self.secrets.pairs() {
             if !env.iter().any(|(n, _)| *n == name) {
                 env.push((name, value));
             }
         }
+    }
+
+    fn launch(&self) -> Launch {
+        let mut env = self.machine_env();
+        self.add_secrets(&mut env);
         let thread = self.thread_id.map(|t| t.to_string()).unwrap_or_default();
         Launch {
             program: self.settings.pi_bin.clone(),
@@ -1652,7 +1731,8 @@ impl Core {
                 // Pi would otherwise resume the session on the model it
                 // last ran, which a refused change may have left it off.
                 "--provider".into(),
-                crate::piconfig::PROVIDER.into(),
+                self.pi_provider(self.pi_model.as_deref().unwrap_or_default())
+                    .into(),
                 "--model".into(),
                 self.pi_model.clone().unwrap_or_default(),
                 "--no-approve".into(),
@@ -1665,6 +1745,7 @@ impl Core {
                 .clone()
                 .unwrap_or_else(|| self.settings.workspace.clone()),
             env,
+            fds: Vec::new(),
         }
     }
 
@@ -1681,6 +1762,10 @@ impl Core {
             self.pi_waits_for_secrets = true;
             return;
         }
+        if self.is_claude() {
+            self.start_claude();
+            return;
+        }
         if !self.settings.extension_entry().exists() {
             let message = format!(
                 "Nanode's extension is missing: {} does not exist",
@@ -1693,44 +1778,55 @@ impl Core {
             self.pi_model = self.config.as_ref().map(|c| c.model.clone());
         }
         self.pi_generation += 1;
-        match Pi::spawn(
+        match Process::spawn(
             &self.runner,
             &self.launch(),
             self.pi_generation,
             self.pi_tx.clone(),
         ) {
-            Ok(pi) => {
-                if let Some(pgid) = pi.pgid() {
-                    harness::record(&self.settings.home, pgid);
-                }
-                // Its pid is its group's: the socket's methods are its alone
-                // (`socket.rs`). Set before its extension can connect.
-                self.calls.set_main_pid(pi.pgid());
-                self.pi = Some(pi);
-                self.pi_ready = false;
-                self.cmd_queue.push_front(Cmd::GetState);
-            }
-            Err(e) => {
-                self.harness_blocked = true;
-                self.harness = HarnessStatus::Unavailable;
-                let message = format!("the harness could not be started: {e:#}; inputs are held");
-                tracing::error!(%message);
-                self.notice(NoticeLevel::Error, codes::HARNESS_UNAVAILABLE, &message);
-            }
+            Ok(process) => self.spawned(Running::pi(process)),
+            Err(e) => self.spawn_failed(&e),
         }
+    }
+
+    /// The harness started: it is asked `get_state` first.
+    fn spawned(&mut self, running: Running) {
+        if let Some(pgid) = running.pgid() {
+            harness::record(&self.settings.home, pgid);
+        }
+        // Its pid is its group's: the socket's methods are its alone
+        // (`socket.rs`). Set before its extension can connect.
+        self.calls.set_main_pid(running.pgid());
+        self.pi = Some(running);
+        self.pi_ready = false;
+        self.cmd_queue.push_front(Cmd::GetState);
+    }
+
+    fn spawn_failed(&mut self, e: &anyhow::Error) {
+        self.claude.switching = None;
+        self.harness_blocked = true;
+        self.harness = HarnessStatus::Unavailable;
+        let message = format!("the harness could not be started: {e:#}; inputs are held");
+        tracing::error!(%message);
+        self.notice(NoticeLevel::Error, codes::HARNESS_UNAVAILABLE, &message);
     }
 
     /// Whether Pi's binary is there; when it is not, says so once and
     /// marks the harness unavailable.
     fn harness_installed(&mut self) -> bool {
-        if self.settings.pi_bin.exists() {
+        let program = if self.is_claude() {
+            self.settings.claude_bin.clone()
+        } else {
+            self.settings.pi_bin.clone()
+        };
+        if program.exists() {
             return true;
         }
         self.harness_blocked = true;
         self.harness = HarnessStatus::Unavailable;
         let message = format!(
             "The harness is not installed: {} does not exist. Inputs are held.",
-            self.settings.pi_bin.display()
+            program.display()
         );
         tracing::error!(%message);
         self.notice(NoticeLevel::Error, codes::HARNESS_UNAVAILABLE, &message);
@@ -1769,13 +1865,25 @@ impl Core {
                 {
                     return;
                 }
-                match self.model_due() {
-                    Some(model) if !self.waiting.is_empty() => Cmd::SetModel(model),
-                    _ => {
-                        let Some((_, input)) = self.waiting.pop_first() else {
-                            return;
-                        };
-                        Cmd::Prompt(input)
+                if self.is_claude() {
+                    // Claude Code changes model and credential by a restart,
+                    // between runs (harness-claude-code.md, Credentials).
+                    if self.waiting.is_empty() || self.claude_holds_run() {
+                        return;
+                    }
+                    let Some((_, input)) = self.waiting.pop_first() else {
+                        return;
+                    };
+                    Cmd::Prompt(input)
+                } else {
+                    match self.model_due() {
+                        Some(model) if !self.waiting.is_empty() => Cmd::SetModel(model),
+                        _ => {
+                            let Some((_, input)) = self.waiting.pop_first() else {
+                                return;
+                            };
+                            Cmd::Prompt(input)
+                        }
                     }
                 }
             }
@@ -1790,14 +1898,23 @@ impl Core {
                 changed
             });
         }
-        if let Some(id) = self.write_cmd(&cmd) {
+        if let Some((id, records)) = self.write_cmd(&cmd) {
             self.in_flight = Some((id, cmd));
+            self.on_records(records);
         }
     }
 
-    /// Writes a command to Pi with a new id. Returns the id.
-    fn write_cmd(&mut self, cmd: &Cmd) -> Option<String> {
-        let pi = self.pi.as_ref()?;
+    /// Records the harness answered with at once (Claude Code's translator).
+    fn on_records(&mut self, records: Vec<Value>) {
+        for record in records {
+            self.on_record(&record);
+        }
+    }
+
+    /// Writes a command to the harness with a new id. Returns the id, and
+    /// the records the harness answered with at once.
+    fn write_cmd(&mut self, cmd: &Cmd) -> Option<(String, Vec<Value>)> {
+        self.pi.as_ref()?;
         self.next_cmd += 1;
         let id = format!("c{}", self.next_cmd);
         let body = match cmd {
@@ -1805,23 +1922,34 @@ impl Core {
             Cmd::SetModel(model) => json!({
                 "type": "set_model",
                 "id": id,
-                "provider": crate::piconfig::PROVIDER,
+                "provider": self.pi_provider(model),
                 "modelId": model,
             }),
             Cmd::ClearQueue(_) => json!({"type": "clear_queue", "id": id}),
             Cmd::Abort => json!({"type": "abort", "id": id}),
-            Cmd::Prompt(input) => json!({
-                "type": "prompt",
-                "id": id,
-                "message": prompt_text(&input.text),
-                "streamingBehavior": match input.mode {
-                    MessageMode::Steer => "steer",
-                    _ => "followUp",
-                },
-            }),
+            Cmd::Prompt(input) => {
+                let mut body = json!({
+                    "type": "prompt",
+                    "id": id,
+                    "message": prompt_text(&input.text),
+                    "streamingBehavior": match input.mode {
+                        MessageMode::Steer => "steer",
+                        _ => "followUp",
+                    },
+                });
+                // A prompt that starts a Claude Code run carries what Pi's
+                // extension adds at `before_agent_start`.
+                if self.is_claude() && !self.pi.as_ref().is_some_and(Running::claude_busy) {
+                    let notes = self.claude_start_notes();
+                    if !notes.is_empty() {
+                        body["notes"] = Value::String(notes);
+                    }
+                }
+                body
+            }
         };
-        pi.send(&body);
-        Some(id)
+        let records = self.pi.as_mut()?.send(&body);
+        Some((id, records))
     }
 
     fn on_pi(&mut self, generation: u64, output: Output) {
@@ -1831,7 +1959,17 @@ impl Core {
         match output {
             Output::Record(record) => {
                 self.last_activity = Utc::now();
-                self.on_record(&record);
+                let claude = self.is_claude();
+                let heard = match self.pi.as_mut() {
+                    Some(running) => running.output(record),
+                    // A Claude Code process being stopped: nothing it says
+                    // now counts, and it has no translator left.
+                    None if claude => return,
+                    None => vec![crate::claude::Heard::Record(record)],
+                };
+                for heard in heard {
+                    self.on_heard(heard);
+                }
             }
             Output::Exited(how) => self.on_pi_exit(&how),
         }
@@ -1877,17 +2015,21 @@ impl Core {
                 self.emit_outs(outs);
             }
             "tool_execution_end" => {
+                let tool = r.get("toolName").and_then(Value::as_str).unwrap_or("");
                 if let Some(id) = r.get("toolCallId").and_then(Value::as_str) {
                     self.calls.ended(id);
                     // A subagent's items close before its call does, as
                     // they would have had it ended first: an aborted call
                     // ends at once, its child some time later.
-                    if r.get("toolName").and_then(Value::as_str) == Some("run_subagent") {
+                    if crate::items::starts_subagent(tool) {
                         self.end_child(&crate::items::item_id(id));
                     }
                 }
                 let outs = self.items.tool_end(r, &self.redactor);
                 self.emit_outs(outs);
+                if self.is_claude() && self.turn.is_some() {
+                    self.claude_tool_ended(tool);
+                }
             }
             "compaction_end" => {
                 if !r.get("aborted").and_then(Value::as_bool).unwrap_or(false)
@@ -1965,6 +2107,9 @@ impl Core {
                     self.pi_ready = true;
                     self.harness = HarnessStatus::Running;
                     tracing::info!("the harness is running");
+                    if self.is_claude() {
+                        self.on_claude_ready();
+                    }
                 } else {
                     tracing::warn!("get_state failed");
                 }
@@ -2078,6 +2223,7 @@ impl Core {
             started: Instant::now(),
             usage: HarnessUsage::default(),
             last_error: None,
+            failure: None,
             closed_by_control: false,
             started_tag: None,
             started_dropped: false,
@@ -2207,6 +2353,8 @@ impl Core {
         };
         let (status, error, aborted_by) = if aborted {
             (TurnStatus::Aborted, None, by)
+        } else if let Some(error) = &turn.failure {
+            (TurnStatus::Failed, Some(error.clone()), None)
         } else if let Some(message) = &turn.last_error {
             (TurnStatus::Failed, Some(model_error(message)), None)
         } else {
@@ -2239,8 +2387,14 @@ impl Core {
     }
 
     fn on_pi_exit(&mut self, how: &str) {
+        if self.is_claude() && self.on_planned_exit() {
+            return;
+        }
         tracing::warn!(%how, "the harness exited");
         self.pi = None;
+        self.mcp.revoke();
+        // A turn being carried on into this process ends with it.
+        self.claude.switching = None;
         self.calls.set_main_pid(None);
         self.aborting = false;
         self.hold_aborted = false;
@@ -2390,7 +2544,7 @@ impl Core {
             if let (Some(body), Some(answer)) = (body.as_object_mut(), answer.as_object()) {
                 body.extend(answer.clone());
             }
-            pi.send(&body);
+            pi.write(&body);
         }
     }
 
@@ -2450,7 +2604,7 @@ impl Core {
             match waiter {
                 Waiter::Pi(id) => {
                     if let Some(pi) = &self.pi {
-                        pi.send(&json!({"type": "extension_ui_response", "id": id, "cancelled": true}));
+                        pi.write(&json!({"type": "extension_ui_response", "id": id, "cancelled": true}));
                     }
                 }
                 Waiter::Socket(reply) => {
@@ -2578,6 +2732,12 @@ impl Core {
                 let _ = reply.send(outcome);
             }
             Purpose::Secrets => self.on_secrets(outcome),
+            Purpose::ClaudePlanGet => self.on_plan_answer(outcome),
+            Purpose::ClaudePlanReport => {
+                if let Err(e) = outcome {
+                    tracing::warn!(code = %e.code, "claude_plan.report failed");
+                }
+            }
             Purpose::ThreadStart(reply) => {
                 let result = outcome.and_then(|v| {
                     serde_json::from_value::<nanode_proto::daemon::ThreadStartResult>(v)
@@ -2900,22 +3060,29 @@ impl Core {
                 turn,
                 agent_id,
                 record,
-            } if Some(turn) == open && !self.ended_children.contains(&agent_id) => {
-                let items = self
-                    .child_items
-                    .entry(agent_id.clone())
-                    .or_insert_with(|| Items::for_agent(&agent_id));
-                let outs = match record.get("type").and_then(Value::as_str) {
-                    Some("tool_execution_start") => items.tool_start(&record, &self.redactor),
-                    Some("tool_execution_update") => items.tool_update(&record, &self.redactor),
-                    Some("tool_execution_end") => items.tool_end(&record, &self.redactor),
-                    _ => Vec::new(),
-                };
-                self.emit_outs(outs);
-            }
+            } if Some(turn) == open => self.on_child_tool(agent_id, &record),
             Report::Ended { turn, agent_id } if Some(turn) == open => self.end_child(&agent_id),
             Report::Tool { .. } | Report::Ended { .. } => {}
         }
+    }
+
+    /// A tool record of the open turn's subagent `agent_id` (the item id of
+    /// the call that started it): its items. Dropped once that call ended.
+    fn on_child_tool(&mut self, agent_id: String, record: &Value) {
+        if self.turn.is_none() || self.ended_children.contains(&agent_id) {
+            return;
+        }
+        let items = self
+            .child_items
+            .entry(agent_id.clone())
+            .or_insert_with(|| Items::for_agent(&agent_id));
+        let outs = match record.get("type").and_then(Value::as_str) {
+            Some("tool_execution_start") => items.tool_start(record, &self.redactor),
+            Some("tool_execution_update") => items.tool_update(record, &self.redactor),
+            Some("tool_execution_end") => items.tool_end(record, &self.redactor),
+            _ => Vec::new(),
+        };
+        self.emit_outs(outs);
     }
 
     /// A subagent's call ended, or the child did: its items still open are
@@ -3042,6 +3209,18 @@ impl Core {
                 self.add_request_until(key, *call, Purpose::Tool(reply), deadline);
             }
             Internal::FirewallLost(message) => self.on_firewall_lost(&message),
+            Internal::ClaudePermission {
+                generation,
+                request_id,
+                input,
+                block,
+            } => self.on_permission_checked(generation, &request_id, &input, block),
+            Internal::ClaudeNotes { generation, text } => self.on_claude_notes(generation, text),
+            Internal::ClaudeSettled {
+                generation,
+                text,
+                taken,
+            } => self.on_claude_settled(generation, text, taken),
             Internal::Terminal(report) => {
                 // `status` follows from the run loop, which sees the change.
                 let data = match report {
@@ -3095,10 +3274,16 @@ impl Core {
         let (blob_cap, capsule_cap) = capsule::quota_caps(&config.limits);
         let mut env = self.base_env();
         env.extend(gitsetup::git_env(&self.settings.git_config()));
+        let claude = config.harness == nanode_proto::Harness::ClaudeCode;
         Some(capsule::Ctx {
             home: self.settings.home.clone(),
             workspace: self.settings.workspace.clone(),
-            sessions_dir: self.settings.pi_sessions_dir(),
+            sessions_dir: if claude {
+                self.claude_config_dir().join("projects")
+            } else {
+                self.settings.pi_sessions_dir()
+            },
+            harness: config.harness.clone(),
             notes: self.settings.notes(),
             git: capsule::git::Git {
                 runner: self.runner.clone(),
@@ -3106,7 +3291,11 @@ impl Core {
                 exe: self.settings.exe.clone(),
             },
             thread_id,
-            harness_version: self.harness_version.clone(),
+            harness_version: if claude {
+                harness::version(&self.settings.claude_bin)
+            } else {
+                self.harness_version.clone()
+            },
             redactor: self.redactor.clone(),
             file_cap,
             total_cap,
@@ -3388,8 +3577,9 @@ impl Core {
         // Written now, beside whatever command is in flight: its response
         // is not read until the outbox has room.
         for cmd in [Cmd::ClearQueue(CancelReason::Offline), Cmd::Abort] {
-            if let Some(id) = self.write_cmd(&cmd) {
+            if let Some((id, records)) = self.write_cmd(&cmd) {
                 self.direct.push((id, cmd));
+                self.on_records(records);
             }
         }
     }
@@ -3605,18 +3795,47 @@ fn first_line(s: &str) -> String {
     nanode_proto::text::cut_to_chars(s.lines().next().unwrap_or(""), 500).to_owned()
 }
 
-/// `turn.completed.error` for a run whose last model call failed, from the
-/// HTTP status at the start of Pi's `errorMessage`.
+/// `turn.completed.error` for a run whose last model call failed, from
+/// Pi's `errorMessage`: the codes the model proxy and a ChatGPT plan answer
+/// with first, then the HTTP status. Pi's Anthropic errors start with the
+/// status (`429 {…}`); its OpenAI ones name it as `… API error (429): …`, or
+/// carry no status when the stream failed (`<code>: <message>`).
 fn model_error(message: &str) -> ErrorInfo {
-    let status: String = message.chars().take_while(char::is_ascii_digit).collect();
-    let code = match status.as_str() {
-        "401" => codes::PROXY_UNAUTHORIZED,
-        "402" => codes::BUDGET_EXCEEDED,
-        "429" => codes::RATE_LIMITED,
-        "529" => codes::OVERLOADED,
-        _ => codes::MODEL_ERROR,
+    let code = if message.contains(codes::MODEL_ACCOUNT_MISSING) {
+        codes::MODEL_ACCOUNT_MISSING
+    } else if USAGE_LIMIT_CODES.iter().any(|c| message.contains(c)) {
+        codes::USAGE_LIMIT
+    } else {
+        match error_status(message) {
+            Some("401") => codes::PROXY_UNAUTHORIZED,
+            Some("402") => codes::BUDGET_EXCEEDED,
+            Some("429") => codes::RATE_LIMITED,
+            Some("529") => codes::OVERLOADED,
+            _ => codes::MODEL_ERROR,
+        }
     };
     ErrorInfo::new(code, nanode_proto::text::cut_to_chars(message, 1000))
+}
+
+/// The codes OpenAI answers with when a ChatGPT plan's usage limit (or a
+/// workspace's limit for the user) is reached.
+const USAGE_LIMIT_CODES: [&str; 2] = [
+    "subscription_sharing_usage_limit_exceeded",
+    "subscription_sharing_workplace_individual_usage_limit_exceeded",
+];
+
+/// The HTTP status in one of Pi's error messages: three digits at the
+/// start, or in `(NNN):` after the provider's name.
+fn error_status(message: &str) -> Option<&str> {
+    let three = |s: &str| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit());
+    if let Some(lead) = message.get(..3).filter(|s| three(s))
+        && !message[3..].starts_with(|c: char| c.is_ascii_digit())
+    {
+        return Some(lead);
+    }
+    let start = message.find(" API error (")? + " API error (".len();
+    let status = message.get(start..start + 3)?;
+    (three(status) && message[start + 3..].starts_with("):")).then_some(status)
 }
 
 /// The branch `origin/HEAD` names (the remote's default branch, recorded
@@ -3799,6 +4018,7 @@ async fn setup(
         forwarder,
         model: &config.model,
         models: &config.models,
+        providers: &config.model_providers,
         socket: &socket_path,
         notes: &settings.notes(),
         agents_dir: &settings.pi_agents_dir(),
@@ -3917,6 +4137,29 @@ mod tests {
         assert_eq!(model_error("529 {}").code, codes::OVERLOADED.into());
         assert_eq!(model_error("500 {}").code, codes::MODEL_ERROR.into());
         assert_eq!(model_error("Connection error.").code, codes::MODEL_ERROR.into());
+        assert_eq!(
+            model_error("nanode-openai API error (529): 529 overloaded").code,
+            codes::OVERLOADED.into()
+        );
+        assert_eq!(
+            model_error("nanode-openai API error (429): 429 slow").code,
+            codes::RATE_LIMITED.into()
+        );
+        assert_eq!(model_error("4290 x").code, codes::MODEL_ERROR.into());
+    }
+
+    #[test]
+    fn model_errors_name_a_missing_account_and_a_plan_limit() {
+        let missing = "403 {\"type\":\"error\",\"error\":{\"type\":\"permission_error\",\
+                       \"code\":\"model_account_missing\",\"message\":\"…\"}}";
+        assert_eq!(model_error(missing).code, codes::MODEL_ACCOUNT_MISSING.into());
+        let openai = "nanode-openai API error (403): 403 {\"error\":{\"code\":\"model_account_missing\"}}";
+        assert_eq!(model_error(openai).code, codes::MODEL_ACCOUNT_MISSING.into());
+        let limit = "nanode-openai API error (429): 429 {\"error\":{\"code\":\
+                     \"subscription_sharing_usage_limit_exceeded\"}}";
+        assert_eq!(model_error(limit).code, codes::USAGE_LIMIT.into());
+        let mid_stream = "subscription_sharing_usage_limit_exceeded: You have hit your usage limit.";
+        assert_eq!(model_error(mid_stream).code, codes::USAGE_LIMIT.into());
     }
 
     fn pending(key: &str, purpose: Purpose, deadline: Instant) -> PendingRequest {
@@ -4010,6 +4253,7 @@ mod tests {
             home: dir.path().join("home"),
             workspace: dir.path().join("workspace"),
             pi_bin: dir.path().join("no-pi"),
+            claude_bin: dir.path().join("no-claude"),
             extension_dir: dir.path().join("no-extension"),
             agent_user: None,
             allow_root_agent: true,
@@ -4022,6 +4266,9 @@ mod tests {
         let (stop, mut stopped) = watch::channel(false);
         let (target, _target) = watch::channel(Target::default());
         let forwarder = "127.0.0.1:9".parse().expect("address");
+        let mcp = rt
+            .block_on(crate::mcp::Server::start(dir.path().join("no-socket"), &[]))
+            .expect("mcp");
         let (core, _task, _terms) = {
             let _rt = rt.enter();
             start(
@@ -4031,7 +4278,7 @@ mod tests {
                 Uuid::new_v4(),
                 stop,
                 target,
-                forwarder,
+                Servers { forwarder, mcp },
             )
         };
         let welcome: Welcome = serde_json::from_value(json!({
@@ -4119,6 +4366,7 @@ mod tests {
             home,
             workspace,
             pi_bin: dir.path().join("no-pi"),
+            claude_bin: dir.path().join("no-claude"),
             extension_dir: dir.path().join("no-extension"),
             agent_user: None,
             allow_root_agent: true,
@@ -4142,6 +4390,9 @@ mod tests {
         let (stop, _stopped) = watch::channel(false);
         let (target, _target) = watch::channel(Target::default());
         let forwarder = "127.0.0.1:9".parse().expect("address");
+        let mcp = rt
+            .block_on(crate::mcp::Server::start(dir.path().join("no-socket"), &[]))
+            .expect("mcp");
         let (core, _task, terms) = {
             let _rt = rt.enter();
             start(
@@ -4151,7 +4402,7 @@ mod tests {
                 Uuid::new_v4(),
                 stop,
                 target,
-                forwarder,
+                Servers { forwarder, mcp },
             )
         };
         let welcome: Welcome = serde_json::from_value(json!({

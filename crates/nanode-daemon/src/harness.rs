@@ -1,11 +1,18 @@
-//! Pi as a child process (harness-pi.md, Launch): its own process group, a
+//! The agent's harness as a child process: Pi (harness-pi.md, Launch) or
+//! Claude Code (harness-claude-code.md, Launch). Its own process group, a
 //! scrubbed environment, JSON lines on stdin and stdout split on LF only
 //! with no length limit, stderr to the log and never parsed.
+//!
+//! [`Running`] is the seam the core drives: it speaks Pi's RPC records and
+//! commands, as Pi does natively, and for Claude Code translates through
+//! [`crate::claude::Translator`].
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use command_fds::{CommandFdExt, FdMapping};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use serde_json::Value;
@@ -14,13 +21,19 @@ use tokio::sync::mpsc;
 
 use crate::users::Runner;
 
-/// How to start Pi.
+/// How to start the harness.
 #[derive(Clone)]
 pub struct Launch {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
+    /// What the child reads on its own descriptors, `(descriptor,
+    /// content)`: each is a pipe holding the content, its write end closed
+    /// before the child starts. A credential given so is in no
+    /// environment, argument or file, and once read, in no descriptor
+    /// either.
+    pub fds: Vec<(i32, nanode_proto::Secret)>,
 }
 
 /// The environment's names only: it holds the user's secrets.
@@ -31,11 +44,12 @@ impl std::fmt::Debug for Launch {
             .field("args", &self.args)
             .field("cwd", &self.cwd)
             .field("env", &self.env.iter().map(|(k, _)| k).collect::<Vec<_>>())
+            .field("fds", &self.fds.iter().map(|(fd, _)| fd).collect::<Vec<_>>())
             .finish()
     }
 }
 
-/// What a running Pi says, tagged with the generation of the process.
+/// What a running harness says, tagged with the generation of the process.
 #[derive(Debug)]
 pub enum Output {
     /// One JSON record from stdout.
@@ -44,15 +58,15 @@ pub enum Output {
     Exited(String),
 }
 
-/// A running Pi.
-pub struct Pi {
+/// A running harness process.
+pub struct Process {
     stdin: mpsc::UnboundedSender<String>,
     pgid: Option<i32>,
     exited: tokio::sync::watch::Receiver<bool>,
 }
 
-impl Pi {
-    /// Starts Pi. Its records and its exit arrive on `out` as
+impl Process {
+    /// Starts the harness. Its records and its exit arrive on `out` as
     /// `(generation, Output)`.
     pub fn spawn(
         runner: &Runner,
@@ -68,6 +82,18 @@ impl Pi {
             .stderr(Stdio::piped())
             .process_group(0)
             .kill_on_drop(false);
+        let mut mappings = Vec::new();
+        for (fd, content) in &launch.fds {
+            // Small: the pipe's buffer holds it, so the write does not wait.
+            let (read, mut write) = std::io::pipe()?;
+            write.write_all(content.expose().as_bytes())?;
+            drop(write);
+            mappings.push(FdMapping {
+                parent_fd: read.into(),
+                child_fd: *fd,
+            });
+        }
+        cmd.fd_mappings(mappings)?;
         let mut child = cmd
             .spawn()
             .map_err(|e| anyhow::anyhow!("starting {}: {e}", launch.program.display()))?;
@@ -91,7 +117,7 @@ impl Pi {
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                tracing::info!(target: "pi", generation, "{line}");
+                tracing::info!(target: "harness", generation, "{line}");
             }
         });
 
@@ -149,7 +175,7 @@ impl Pi {
         })
     }
 
-    /// Its process group (Pi's own pid).
+    /// Its process group (the harness's own pid).
     pub fn pgid(&self) -> Option<i32> {
         self.pgid
     }
@@ -159,7 +185,7 @@ impl Pi {
         let _ = self.stdin.send(command.to_string());
     }
 
-    /// Stops Pi: closes stdin, then `SIGTERM` and `SIGKILL` to its process
+    /// Stops it: closes stdin, then `SIGTERM` and `SIGKILL` to its process
     /// group if it has not gone within `grace`.
     pub async fn stop(self, grace: Duration) {
         let Self {
@@ -180,6 +206,82 @@ impl Pi {
             let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
             let _ = tokio::time::timeout(grace, exited.wait_for(|e| *e)).await;
         }
+    }
+}
+
+/// The harness the core drives: Pi as it is, or Claude Code behind its
+/// translator. Commands and records are Pi's (harness-pi.md).
+pub struct Running {
+    process: Process,
+    claude: Option<crate::claude::Translator>,
+}
+
+impl Running {
+    /// Pi, which speaks the core's vocabulary itself.
+    pub fn pi(process: Process) -> Self {
+        Self {
+            process,
+            claude: None,
+        }
+    }
+
+    /// Claude Code, translated.
+    pub fn claude(process: Process, translator: crate::claude::Translator) -> Self {
+        Self {
+            process,
+            claude: Some(translator),
+        }
+    }
+
+    /// Whether Claude Code has a run open (always false for Pi).
+    pub fn claude_busy(&self) -> bool {
+        self.claude.as_ref().is_some_and(crate::claude::Translator::busy)
+    }
+
+    /// Its process group.
+    pub fn pgid(&self) -> Option<i32> {
+        self.process.pgid()
+    }
+
+    /// Writes one of the core's commands. Returns the records the harness
+    /// answers with at once (Claude Code's translator answers some
+    /// commands itself); Pi's answers come on its stdout.
+    pub fn send(&mut self, command: &Value) -> Vec<Value> {
+        match self.claude.as_mut() {
+            None => {
+                self.process.send(command);
+                Vec::new()
+            }
+            Some(translator) => {
+                let out = translator.command(command);
+                for line in &out.lines {
+                    self.process.send(line);
+                }
+                out.records
+            }
+        }
+    }
+
+    /// Writes a line as it is (Claude Code's control answers).
+    pub fn write(&self, line: &Value) {
+        self.process.send(line);
+    }
+
+    /// What one record of the harness's output means for the core.
+    pub fn output(&mut self, record: Value) -> Vec<crate::claude::Heard> {
+        match self.claude.as_mut() {
+            None => vec![crate::claude::Heard::Record(record)],
+            Some(translator) => translator.output(&record),
+        }
+    }
+
+    /// Stops it. Claude Code is interrupted first: closing its stdin alone
+    /// may lose the end of a run.
+    pub async fn stop(self, grace: Duration) {
+        if self.claude.is_some() {
+            self.process.send(&crate::claude::interrupt("nanode-stop"));
+        }
+        self.process.stop(grace).await;
     }
 }
 
@@ -303,8 +405,9 @@ fn descendants(root: i32) -> Vec<i32> {
     out
 }
 
-/// Pi's version, from the `package.json` of the package its binary belongs
-/// to; empty when it cannot be found.
+/// The harness's version, from the `package.json` of the package its
+/// binary belongs to (Pi's, or Claude Code's native package); empty when it
+/// cannot be found.
 pub fn version(program: &std::path::Path) -> String {
     let Ok(real) = std::fs::canonicalize(program) else {
         return String::new();
@@ -316,7 +419,8 @@ pub fn version(program: &std::path::Path) -> String {
         let Ok(pkg) = serde_json::from_str::<Value>(&text) else {
             continue;
         };
-        if pkg.get("name").and_then(Value::as_str) == Some("@earendil-works/pi-coding-agent") {
+        let name = pkg.get("name").and_then(Value::as_str).unwrap_or("");
+        if name == "@earendil-works/pi-coding-agent" || name.starts_with("@anthropic-ai/claude-code") {
             return pkg
                 .get("version")
                 .and_then(Value::as_str)
