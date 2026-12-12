@@ -253,10 +253,13 @@ final class SecretFieldHandle {
 }
 
 /// A secure text field kept out of autocorrect, keyboard learning,
-/// suggestions and the password manager's prompts.
-private struct SecretValueField: UIViewRepresentable {
+/// suggestions and the password manager's prompts: a secret's value, a
+/// model provider's key.
+struct SecretValueField: UIViewRepresentable {
     let handle: SecretFieldHandle
     @Binding var hasText: Bool
+    var placeholder = "Value"
+    var label = "Secret value"
 
     func makeUIView(context: Context) -> UITextField {
         let field = UITextField()
@@ -276,8 +279,8 @@ private struct SecretValueField: UIViewRepresentable {
         field.tintColor = UIColor(Palette.text)
         field.font = .monospacedSystemFont(ofSize: TypeStyle.mono.size, weight: .regular)
         field.attributedPlaceholder = NSAttributedString(
-            string: "Value", attributes: [.foregroundColor: UIColor(Palette.textFaint)])
-        field.accessibilityLabel = "Secret value"
+            string: placeholder, attributes: [.foregroundColor: UIColor(Palette.textFaint)])
+        field.accessibilityLabel = label
         field.addTarget(context.coordinator, action: #selector(Coordinator.changed(_:)), for: .editingChanged)
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)

@@ -101,6 +101,34 @@ struct SettingsLinkRow<Value: Hashable>: View {
     }
 }
 
+/// A row that acts on a tap: a glyph, its name, and a spinner while it works.
+struct SettingsButtonRow: View {
+    let label: String
+    var systemImage: String?
+    /// It removes or ends something: name and glyph in the failed colour.
+    var destructive = false
+    var busy = false
+    let action: () -> Void
+
+    var body: some View {
+        let color = destructive ? Tone.failed.color : Palette.text
+        Button(action: action) {
+            HStack(spacing: Spacing.m) {
+                if let systemImage {
+                    Glyph(systemImage, color: color).frame(width: 22)
+                }
+                RowLabel(label, color: color)
+                Spacer(minLength: Spacing.m)
+                if busy { Spinner(.mini) }
+            }
+            .listRow()
+            .contentShape(.rect)
+        }
+        .buttonStyle(.press(.row))
+        .disabled(busy)
+    }
+}
+
 /// A switch.
 struct SettingsToggleRow: View {
     let label: String

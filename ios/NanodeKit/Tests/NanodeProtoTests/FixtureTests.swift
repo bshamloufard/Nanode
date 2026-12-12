@@ -50,6 +50,12 @@ let httpBodies: [String: @Sendable (Data) throws -> Void] = [
     "github.repos.response": { try roundtrip(GitHubRepos.self, $0) },
     "github.install_url.response": { try roundtrip(InstallURL.self, $0) },
     "github.link.request": { try roundtrip(GitHubLinkRequest.self, $0) },
+    "model_accounts.list.response": { try roundtrip(ProviderAccountList.self, $0) },
+    "model_accounts.account": { try roundtrip(ProviderAccount.self, $0) },
+    "model_accounts.api_key.request": { try roundtrip(PutAPIKeyRequest.self, $0) },
+    "model_accounts.chatgpt.start.request": { try roundtrip(ChatGPTSignInRequest.self, $0) },
+    "model_accounts.chatgpt.start.response": { try roundtrip(ChatGPTSignInStart.self, $0) },
+    "model_accounts.chatgpt.finish.request": { try roundtrip(ChatGPTSignInFinish.self, $0) },
     "healthz.response": { try roundtrip(Health.self, $0) },
     "push.payload": { try roundtrip(PushPayload.self, $0) },
 ]

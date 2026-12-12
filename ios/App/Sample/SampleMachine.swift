@@ -18,7 +18,8 @@ enum DemoLaunch {
         #endif
     }
 
-    /// `-demoScene settings | github | secrets | delete-account` (or, live,
+    /// `-demoScene settings | models | machines | spending | notifications |
+    /// plugins | security | github | secrets | delete-account` (or, live,
     /// `-devSettings` with the same names) open Settings at launch.
     static var settings: (open: Bool, page: SettingsPage?) {
         #if DEBUG
@@ -27,6 +28,12 @@ enum DemoLaunch {
         let dev = arguments.firstIndex(of: "-devSettings").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
         switch dev ?? scene {
         case "settings": return (true, nil)
+        case "models": return (true, .models)
+        case "machines": return (true, .machines)
+        case "spending": return (true, .spending)
+        case "notifications": return (true, .notifications)
+        case "plugins": return (true, .plugins)
+        case "security": return (true, .security)
         case "github": return (true, .github)
         case "secrets": return (true, .secrets)
         case "delete-account": return (true, .deleteAccount)

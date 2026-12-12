@@ -14,20 +14,29 @@ nonisolated struct ModelChoice: Identifiable, Hashable, Sendable {
     var defaultEffort: String? = nil
     /// In the picker's first list; the rest are under "More models".
     var featured: Bool = true
+    /// Who runs it.
+    var provider: ModelProvider = .anthropic
+    /// The user can run it now (Settings, Models: an account for its
+    /// provider, or the server's own key). Pickers offer only these.
+    var available: Bool = true
 
     init(id: String, name: String, description: String? = nil, efforts: [String] = [],
-         defaultEffort: String? = nil, featured: Bool = true) {
+         defaultEffort: String? = nil, featured: Bool = true, provider: ModelProvider = .anthropic,
+         available: Bool = true) {
         self.id = id
         self.name = name
         self.description = description
         self.efforts = efforts
         self.defaultEffort = defaultEffort
         self.featured = featured
+        self.provider = provider
+        self.available = available
     }
 
     init(_ info: ModelInfo) {
         self.init(id: info.id, name: info.name, description: info.description, efforts: info.efforts,
-                  defaultEffort: info.defaultEffort, featured: info.featured)
+                  defaultEffort: info.defaultEffort, featured: info.featured, provider: info.provider,
+                  available: info.available)
     }
 
     /// The effort a thread runs at when `chosen` is what was picked: the

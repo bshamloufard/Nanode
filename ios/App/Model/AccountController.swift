@@ -31,8 +31,12 @@ final class AccountController {
     private(set) var loadingRepos = false
     private var usage: UsageReport?
     private var secrets: [SecretInfo]?
+    private var providers: [ProviderAccount]?
+    /// Providers with a key check or a disconnect on its way.
+    private var busyProviders: Set<ModelProvider> = []
     private var api: APIClient?
     let linker = GitHubLinker()
+    let chatgpt = ChatGPTSignIn()
 
     init(email: String, server: String, version: String) {
         state = SettingsState(email: email, server: server, version: version)
@@ -42,6 +46,12 @@ final class AccountController {
             self?.refreshRepos()
         }
         linker.onRefused = { [weak self] error in self?.refused(error) }
+        chatgpt.onChange = { [weak self] signIn in self?.state.modelAccounts.chatgpt = signIn }
+        chatgpt.onConnected = { [weak self] account in
+            self?.onMessage("ChatGPT is connected")
+            self?.connected(account)
+        }
+        chatgpt.onRefused = { [weak self] error in self?.refused(error) }
     }
 
     // MARK: Session
@@ -49,12 +59,15 @@ final class AccountController {
     func attach(api: APIClient?, email: String, server: String, version: String) {
         self.api = api
         linker.attach(api: api)
+        chatgpt.attach(api: api)
         confirmed = nil
         pending = [:]
         models = []
         repos = nil
         usage = nil
         secrets = nil
+        providers = nil
+        busyProviders = []
         loadingRepos = false
         state = SettingsState(email: email, server: server, version: version)
         guard let api else { return }
@@ -62,6 +75,7 @@ final class AccountController {
         models = api.cachedModels() ?? []
         repos = api.cachedGitHubRepos()
         usage = api.cachedUsage()
+        providers = api.cachedModelAccounts()
         publish()
     }
 
@@ -99,6 +113,7 @@ final class AccountController {
             do { confirmed = try await api.me() } catch { if refused(error) { return } }
             if let value = try? await api.models() { models = value }
             publish()
+            await readModelAccounts()
             await readUsage()
         }
     }
@@ -260,6 +275,121 @@ final class AccountController {
         }
     }
 
+    // MARK: Model accounts
+
+    func loadModelAccounts() {
+        Task { await readModelAccounts() }
+    }
+
+    private func readModelAccounts() async {
+        guard let api, !state.modelAccounts.isLoading else { return }
+        state.modelAccounts.isLoading = true
+        do {
+            providers = try await api.modelAccounts()
+            state.modelAccounts.unavailable = false
+            state.modelAccounts.error = nil
+        } catch {
+            state.modelAccounts.isLoading = false
+            if refused(error) { return }
+            if let api = error as? APIError, api.code == .unavailable {
+                state.modelAccounts.unavailable = true
+            } else {
+                state.modelAccounts.error = (error as? APIError)?.isNetwork == true
+                    ? "Can't reach the server." : "The model accounts could not be read."
+            }
+        }
+        state.modelAccounts.isLoading = false
+        publish()
+    }
+
+    /// Sends the key once for the server to check with the provider and
+    /// keep. Nil when connected.
+    func saveKey(provider: ModelProvider, key raw: String) async -> String? {
+        guard let api else { return "Not signed in." }
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if key.isEmpty { return "Paste a key." }
+        if key.contains(where: \.isWhitespace) || key.utf8.count > 512 { return "That is not an API key." }
+        busyProviders.insert(provider)
+        publish()
+        defer {
+            busyProviders.remove(provider)
+            publish()
+        }
+        do {
+            let account = try await api.putAPIKey(provider: provider, key: Secret(key))
+            onMessage("\(account.name) is connected")
+            connected(account)
+            return nil
+        } catch {
+            if refused(error) { return "This account is being deleted." }
+            guard let api = error as? APIError else { return "Not saved. Try again." }
+            if api.isNetwork { return "Not saved: can't reach the server." }
+            switch api.code {
+            case .invalidAPIKey: return "\(providerName(provider)) did not accept that key."
+            case .modelError: return "\(providerName(provider)) could not be reached to check the key. Try again."
+            case .rateLimited: return "Too many tries. Wait a minute and try again."
+            case .unavailable:
+                state.modelAccounts.unavailable = true
+                return "This server cannot keep keys: it has no encryption key."
+            default: return api.message.isEmpty ? "The server refused it." : api.message
+            }
+        }
+    }
+
+    func disconnect(_ provider: ModelProvider) {
+        guard let api else { return }
+        busyProviders.insert(provider)
+        publish()
+        Task {
+            do {
+                try await api.deleteModelAccount(provider: provider)
+                self.onMessage("\(self.providerName(provider)) is disconnected")
+                self.providers = self.providers?.map { p in
+                    var p = p
+                    if p.provider == provider { p.account = nil }
+                    return p
+                }
+                await self.readModels()
+            } catch {
+                if self.refused(error) { return }
+                self.onMessage("Not disconnected. Try again.")
+            }
+            self.busyProviders.remove(provider)
+            self.publish()
+            await self.readModelAccounts()
+        }
+    }
+
+    /// The server's answer for one provider after a connect: kept, and the
+    /// models read again, since what the user can run has changed.
+    private func connected(_ account: ProviderAccount) {
+        var list = providers ?? []
+        if let i = list.firstIndex(where: { $0.provider == account.provider }) {
+            list[i] = account
+        } else {
+            list.append(account)
+        }
+        providers = list
+        publish()
+        Task { await readModels() }
+    }
+
+    private func readModels() async {
+        guard let api, let value = try? await api.models() else { return }
+        models = value
+        publish()
+    }
+
+    /// The server's name for the provider, or its own until the list is read.
+    private func providerName(_ provider: ModelProvider) -> String {
+        if let name = providers?.first(where: { $0.provider == provider })?.name { return name }
+        switch provider {
+        case .anthropic: return "Anthropic"
+        case .openai: return "OpenAI"
+        default: return provider.rawValue
+        }
+    }
+
     // MARK: Secrets
 
     func loadSecrets() {
@@ -352,6 +482,7 @@ final class AccountController {
     // MARK: State
 
     private func publish() {
+        let now = Date()
         var next = state
         if let me {
             next.values = SettingsValues(
@@ -365,6 +496,13 @@ final class AccountController {
             next.values = nil
         }
         next.models = models.map(ModelChoice.init)
+        next.modelAccounts.known = providers != nil
+        next.modelAccounts.providers = (providers ?? []).map { p in
+            ProviderState(
+                id: p.provider, name: p.name, methods: p.methods, serverKey: p.serverKey,
+                account: p.account.map { Self.accountState($0, now: now) },
+                busy: busyProviders.contains(p.provider))
+        }
         next.saving = Set(pending.keys)
         next.usage = Self.usageState(usage, loading: state.usage.isLoading, failed: state.usage.failed)
         next.github.login = repos?.githubLogin
@@ -374,12 +512,19 @@ final class AccountController {
                 id: String(installation.installationID), account: installation.account,
                 repos: installation.repos.map { RepoChoice(owner: $0.owner, name: $0.name, defaultBranch: $0.defaultBranch) })
         }
-        let now = Date()
         next.secrets.secrets = (secrets ?? [])
             .sorted { $0.name < $1.name }
             .map { SecretRowState(name: $0.name, updated: Formats.updated($0.updatedAt.date, now: now)) }
         state = next
         onListsChanged()
+    }
+
+    private static func accountState(_ account: ModelAccount, now: Date) -> ProviderAccountState {
+        ProviderAccountState(
+            kind: account.kind, label: account.label,
+            plan: account.plan.map { "ChatGPT " + $0.prefix(1).uppercased() + $0.dropFirst() },
+            connected: "Connected " + Formats.ago(account.connectedAt.date, now: now),
+            needsSignIn: account.status == .needsSignIn)
     }
 
     private static func usageState(_ report: UsageReport?, loading: Bool, failed: Bool) -> UsageState {

@@ -131,6 +131,36 @@ public actor AuthSession {
         return session.user
     }
 
+    /// Change the password. The old one is checked first by signing in
+    /// with it, so a phone left unlocked is not enough to take the account;
+    /// that fresh session (kept, as ``signIn(email:password:)`` keeps one)
+    /// then sets the new one with Supabase's `PUT /auth/v1/user`.
+    public func changePassword(from old: String, to new: String) async throws {
+        guard let email = current?.email, !email.isEmpty else { throw AuthError.notSignedIn }
+        try await signIn(email: email, password: old)
+        guard let token = current?.accessToken else { throw AuthError.notSignedIn }
+        var request = URLRequest(url: ServerConfig.join(config.supabaseURL, "/auth/v1/user"))
+        request.httpMethod = "PUT"
+        request.timeoutInterval = 30
+        request.setValue(config.publishableKey, forHTTPHeaderField: "apikey")
+        request.setValue("Bearer \(token.value)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONValue.object(["password": .string(new)]).jsonData()
+        let data: Data
+        let response: HTTPURLResponse
+        do {
+            (data, response) = try await http.send(request)
+        } catch {
+            throw AuthError.network(APIError.network(error).message)
+        }
+        guard (200..<300).contains(response.statusCode) else {
+            let object = ((try? JSONValue(data: data)) ?? .null).objectValue ?? [:]
+            var why = object["msg"]?.stringValue ?? object["message"]?.stringValue ?? "no reason given"
+            if why.contains(new) || why.contains(old) { why = "no reason given" }
+            throw AuthError.rejected(status: response.statusCode, message: String(why.prefix(200)))
+        }
+    }
+
     /// An access token with more than a minute left, refreshed first when
     /// it has less.
     public func accessToken() async throws -> Secret {
