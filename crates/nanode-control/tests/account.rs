@@ -196,7 +196,7 @@ async fn start_odd(
 fn configure(admin_url: Option<(String, String)>) -> impl FnOnce(&mut nanode_control::config::Config) {
     let ring = KeyRing::new(vec![(1, random_key())]).unwrap();
     move |c| {
-        c.secrets_keys = Some(ring);
+        c.secrets_keys = ring;
         c.sign_in_admin = admin_url.map(|(url, key)| SignInAdminConfig {
             auth_url: url.parse().unwrap(),
             secret_key: Secret::new(key),

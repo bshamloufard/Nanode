@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
-use super::{CredentialError, PROVIDER_TIMEOUT, answer_account, open_credential, ring, seal_credential};
+use super::{CredentialError, PROVIDER_TIMEOUT, answer_account, open_credential, seal_credential};
 use crate::api::{Body, User};
 use crate::core::Core;
 use crate::error::{ApiError, ApiResult};
@@ -154,8 +154,8 @@ fn sign_in_refused() -> ApiError {
     ApiError::invalid("The sign-in is unknown, used, expired or was refused. Sign in with ChatGPT again.")
 }
 
-/// The sign-in routes' common checks: the server runs OpenAI, offers the
-/// sign-in, and has a key ring.
+/// The sign-in routes' common checks: the server runs OpenAI and offers the
+/// sign-in.
 fn sign_in_ring(core: &Core) -> ApiResult<&KeyRing> {
     super::provider(core, ModelProvider::Openai.as_str())?;
     if !core.config.openai.chatgpt_sign_in {
@@ -164,7 +164,7 @@ fn sign_in_ring(core: &Core) -> ApiResult<&KeyRing> {
             "This server does not offer signing in with ChatGPT.",
         ));
     }
-    ring(core)
+    Ok(&core.config.secrets_keys)
 }
 
 /// `redirect_uri` as the contract allows it: `http://127.0.0.1:<port>/auth/callback`.
@@ -380,8 +380,7 @@ pub(super) async fn finish(
 
 /// `DELETE /v1/model-accounts/openai/chatgpt`: forget the sign-in and
 /// revoke it with OpenAI, as far as OpenAI answers. 204 whether or not
-/// there was one; the user's OpenAI key stays. Works without a key ring,
-/// which only means the sign-in cannot be opened to revoke it.
+/// there was one; the user's OpenAI key stays.
 pub(super) async fn disconnect(State(core): State<Core>, User(user_id): User) -> ApiResult<Response> {
     let provider = ModelProvider::Openai;
     let Some(row) = core
@@ -392,15 +391,14 @@ pub(super) async fn disconnect(State(core): State<Core>, User(user_id): User) ->
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
     tracing::info!(%user_id, "ChatGPT sign-in disconnected");
-    if let Some(ring) = core.config.secrets_keys.as_ref()
-        && let Some(tokens) = open_credential(
-            ring,
-            user_id,
-            &provider,
-            ModelAccountKind::Chatgpt.as_str(),
-            &row.sealed,
-        )
-        .and_then(|s| Tokens::parse(&s))
+    if let Some(tokens) = open_credential(
+        &core.config.secrets_keys,
+        user_id,
+        &provider,
+        ModelAccountKind::Chatgpt.as_str(),
+        &row.sealed,
+    )
+    .and_then(|s| Tokens::parse(&s))
         && let Some(client_id) = row.client_id
     {
         // Best effort, after the answer: the account is already gone here.

@@ -56,7 +56,7 @@ async fn start_with(db: TestDb, claude_code: bool) -> World {
         db,
         |_| {},
         move |c| {
-            c.secrets_keys = Some(keys);
+            c.secrets_keys = keys;
             c.anthropic.base_url = a_url;
             c.anthropic.claude_code = claude_code;
         },

@@ -150,16 +150,6 @@ pub(crate) fn open_credential(
     }
 }
 
-/// The key ring, or 503 `unavailable`.
-pub(crate) fn ring(core: &Core) -> ApiResult<&KeyRing> {
-    core.config.secrets_keys.as_ref().ok_or_else(|| {
-        ApiError::new(
-            ErrorCode::Unavailable,
-            "Model accounts are not available on this service: it has no encryption key.",
-        )
-    })
-}
-
 /// A provider the server runs, from a path segment, or 404 `not_found`.
 pub(crate) fn provider(core: &Core, name: &str) -> ApiResult<ModelProvider> {
     let p = ModelProvider::from(name);
@@ -245,13 +235,11 @@ fn account_of<'a>(
 /// they have a ChatGPT plan or an API key of their own for it that the
 /// provider has not refused. A `limited` plan counts: it comes back when it
 /// resets, and the model proxy says so until then. There is no server key
-/// (decision 0033), and without a key ring nothing stored can be opened.
-/// The model proxy decides the same way ([`credential`]).
-pub fn can_run(core: &Core, accounts: &[ModelAccountRow], provider: &ModelProvider) -> bool {
-    core.config.secrets_keys.is_some()
-        && accounts
-            .iter()
-            .any(|a| a.provider == provider.as_str() && !a.refused())
+/// (decision 0033). The model proxy decides the same way ([`credential`]).
+pub fn can_run(accounts: &[ModelAccountRow], provider: &ModelProvider) -> bool {
+    accounts
+        .iter()
+        .any(|a| a.provider == provider.as_str() && !a.refused())
 }
 
 /// Whether a new thread on `provider`'s model can run now: as [`can_run`]
@@ -263,8 +251,7 @@ pub fn can_start(
     plan: Option<&ClaudePlanRow>,
     provider: &ModelProvider,
 ) -> bool {
-    can_run(core, accounts, provider)
-        || (*provider == ModelProvider::Anthropic && claude_plan::usable(core, plan))
+    can_run(accounts, provider) || (*provider == ModelProvider::Anthropic && claude_plan::usable(core, plan))
 }
 
 /// Who asks whether a model can run.
@@ -292,7 +279,7 @@ pub async fn can_run_model(core: &Core, user_id: Uuid, model: &str, run_for: Run
                 claude_plan::claude_code_can_run(core, &accounts, plan.as_ref())
             }
         }
-        RunFor::Thread(_) => can_run(core, &accounts, &provider),
+        RunFor::Thread(_) => can_run(&accounts, &provider),
         RunFor::NewThread => {
             let plan = core.store.claude_plan(user_id).await?;
             can_start(core, &accounts, plan.as_ref(), &provider)
@@ -349,7 +336,7 @@ async fn put_api_key(
     Body(body): Body<PutModelApiKey>,
 ) -> ApiResult<Response> {
     let provider = provider(&core, &name)?;
-    let ring = ring(&core)?;
+    let ring = &core.config.secrets_keys;
     let key = body.key.expose();
     if key.is_empty() || key.len() > MAX_KEY || key.chars().any(char::is_whitespace) {
         return Err(ApiError::invalid(
@@ -469,7 +456,7 @@ async fn check_key(core: &Core, provider: &ModelProvider, key: &str) -> ApiResul
 }
 
 /// `DELETE /v1/model-accounts/{provider}/api-key`: 204 whether or not
-/// there was one. The user's plan stays. Works without a key ring.
+/// there was one. The user's plan stays.
 async fn delete_api_key(
     State(core): State<Core>,
     User(user_id): User,
@@ -502,10 +489,7 @@ pub async fn credential(
     user_id: Uuid,
     provider: &ModelProvider,
 ) -> Result<UserCredential, CredentialError> {
-    let Some(ring) = core.config.secrets_keys.as_ref() else {
-        // No account can have been stored without a key ring.
-        return Ok(UserCredential::None);
-    };
+    let ring = &core.config.secrets_keys;
     let accounts = core.store.model_accounts(user_id).await?;
     let mut limited: Option<DateTime<Utc>> = None;
     let mut refused = false;
@@ -560,14 +544,11 @@ pub async fn key_credential(
     user_id: Uuid,
     provider: &ModelProvider,
 ) -> Result<UserCredential, CredentialError> {
-    let Some(ring) = core.config.secrets_keys.as_ref() else {
-        return Ok(UserCredential::None);
-    };
     let row = core
         .store
         .model_account(user_id, provider.as_str(), ModelAccountKind::ApiKey.as_str())
         .await?;
-    key_of(ring, user_id, provider, row.as_ref())
+    key_of(&core.config.secrets_keys, user_id, provider, row.as_ref())
 }
 
 /// A stored key as a call's credential.
@@ -615,23 +596,13 @@ async fn plan_credential(
     user_id: Uuid,
     row: ModelAccountRow,
 ) -> Result<UserCredential, CredentialError> {
-    let ring = core
-        .config
-        .secrets_keys
-        .as_ref()
-        .ok_or(CredentialError::Refresh)?;
-    let secret = opened(ring, user_id, &ModelProvider::Openai, &row)?;
+    let secret = opened(&core.config.secrets_keys, user_id, &ModelProvider::Openai, &row)?;
     // Detached: a refresh rotates the refresh token, so once it starts it
     // must reach its commit even if the call that asked for it goes away;
     // dropped halfway, the new token would be lost and the old one spent.
     let core = core.clone();
     tokio::spawn(async move {
-        let ring = core
-            .config
-            .secrets_keys
-            .as_ref()
-            .ok_or(CredentialError::Refresh)?;
-        chatgpt::usable_token(&core, ring, user_id, row, secret).await
+        chatgpt::usable_token(&core, &core.config.secrets_keys, user_id, row, secret).await
     })
     .await
     .unwrap_or(Err(CredentialError::Refresh))
@@ -658,7 +629,7 @@ mod tests {
     #[test]
     fn a_credential_opens_only_as_the_kind_it_was_sealed_as() {
         let config = crate::config::Config::for_tests();
-        let ring = config.secrets_keys.as_ref().unwrap();
+        let ring = &config.secrets_keys;
         let user = Uuid::new_v4();
         let openai = ModelProvider::Openai;
         let sealed =

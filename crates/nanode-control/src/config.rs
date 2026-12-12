@@ -267,10 +267,10 @@ pub struct Config {
     /// Apple's push service. `None` when `APNS_TEAM_ID` is unset: no push
     /// is sent.
     pub apns: Option<ApnsConfig>,
-    /// The keys users' secrets are sealed with (`SECRETS_ENCRYPTION_KEY`,
-    /// or `SECRETS_ENCRYPTION_KEYS` = `version:key,…`). `None` when neither
-    /// is set: the secrets routes answer `unavailable`.
-    pub secrets_keys: Option<crate::secrets::KeyRing>,
+    /// The keys users' secrets, model plans and API keys are sealed with
+    /// (`SECRETS_ENCRYPTION_KEY`, or `SECRETS_ENCRYPTION_KEYS` =
+    /// `version:key,…`; required).
+    pub secrets_keys: crate::secrets::KeyRing,
     /// Supabase Auth's admin API (`SUPABASE_SECRET_KEY`). `None` when unset:
     /// deleting an account leaves the sign-in user, and `limits` says so.
     pub sign_in_admin: Option<SignInAdminConfig>,
@@ -602,8 +602,7 @@ impl Config {
                     "GITHUB_GIT_URL" => "http://127.0.0.1:1",
                     "NANODE_ENV" => "test",
                     "NANODE_ALLOWED_USERS" => "*",
-                    // "nanode-dummy-secrets-key-32bytes": no model runs
-                    // without a secrets key (decision 0033).
+                    // "nanode-dummy-secrets-key-32bytes"
                     "SECRETS_ENCRYPTION_KEY" => "bmFub2RlLWR1bW15LXNlY3JldHMta2V5LTMyYnl0ZXM=",
                     _ => return None,
                 }
@@ -627,18 +626,6 @@ impl Config {
     /// The provider of `model`, when a thread may use it.
     pub fn model_provider(&self, model: &str) -> Option<ModelProvider> {
         self.models().find(|(m, _)| *m == model).map(|(_, p)| p)
-    }
-
-    /// Whether anyone can run a model. The operator holds no model key
-    /// (decision 0033): every call runs on a user's own plan or key, sealed
-    /// with the secrets key, so without one nobody can, and the service
-    /// does not start (`Missing("SECRETS_ENCRYPTION_KEY")`).
-    pub fn model_access(&self) -> Result<(), ConfigError> {
-        if self.secrets_keys.is_none() {
-            Err(ConfigError::Missing("SECRETS_ENCRYPTION_KEY"))
-        } else {
-            Ok(())
-        }
     }
 
     /// The providers the server runs: those with a model a thread may use,
@@ -745,6 +732,9 @@ fn app_link_url(value: &str) -> Result<Url, ConfigError> {
 mod tests {
     use super::*;
 
+    /// "nanode-dummy-secrets-key-32bytes" in base64.
+    const SEALING_KEY: &str = "bmFub2RlLWR1bW15LXNlY3JldHMta2V5LTMyYnl0ZXM=";
+
     #[test]
     fn the_app_link_url_is_checked() {
         let with = |value: &'static str| {
@@ -754,6 +744,7 @@ mod tests {
                 "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
                 _ => None,
             }
         };
@@ -824,6 +815,7 @@ mod tests {
                     "DATABASE_URL" => Some("x".to_owned()),
                     "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                     "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                    "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
                     _ => None,
                 }
             }
@@ -878,6 +870,7 @@ mod tests {
                 "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
                 _ => None,
             }
         };
@@ -895,6 +888,7 @@ mod tests {
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
                 "DATABASE_URL" => Some("x".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
                 _ => None,
             }
         };
@@ -947,6 +941,7 @@ mod tests {
                 "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
                 _ => None,
             }
         };
@@ -972,6 +967,7 @@ mod tests {
                 "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
                 _ => None,
             }
         };
@@ -1025,6 +1021,7 @@ mod tests {
                 "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
                 _ => None,
             }
         };
@@ -1083,6 +1080,7 @@ mod tests {
                 "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
                 _ => None,
             }
         };
@@ -1117,6 +1115,7 @@ mod tests {
             "DATABASE_URL" => Some("x".to_owned()),
             "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
             "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+            "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
             _ => None,
         };
         assert!(matches!(
@@ -1140,6 +1139,7 @@ mod tests {
                 "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
                 _ => None,
             }
         };
@@ -1179,6 +1179,7 @@ mod tests {
                 "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
                 _ => None,
             }
         };
@@ -1213,6 +1214,7 @@ mod tests {
                 "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
+                "SECRETS_ENCRYPTION_KEY" => Some(SEALING_KEY.to_owned()),
                 _ => None,
             }
         };

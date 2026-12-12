@@ -271,9 +271,6 @@ fn whole_config_checks(
                 .map(drop)
                 .map_err(|e| invalid("PRICING_TABLE_PATH", e.to_string())),
         ),
-        // No model runs without it: the operator holds no model key, and
-        // users' plans and keys are sealed with it (decision 0033).
-        (Feature::Secrets, config.model_access()),
     ];
 
     // The sandbox: rates for the configured machine, and a size the
@@ -475,7 +472,6 @@ fn detail(feature: Feature, config: &Config, get: &dyn Fn(&str) -> Option<String
         Feature::Secrets => {
             let versions: Vec<String> = config
                 .secrets_keys
-                .as_ref()?
                 .versions()
                 .iter()
                 .map(i32::to_string)

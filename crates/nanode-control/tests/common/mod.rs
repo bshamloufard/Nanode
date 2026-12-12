@@ -1216,14 +1216,8 @@ impl TestApp {
     /// Settings does once the provider has taken it.
     pub async fn connect_key(&self, user: Uuid, provider: &nanode_proto::ModelProvider, key: &str) {
         assert!(self.core.ensure_user(user).await.unwrap(), "the user exists");
-        let ring = self
-            .core
-            .config
-            .secrets_keys
-            .as_ref()
-            .expect("no model runs without a secrets key");
         let sealed = nanode_control::model_accounts::seal_credential(
-            ring,
+            &self.core.config.secrets_keys,
             user,
             provider,
             &nanode_proto::client::ModelAccountKind::ApiKey,

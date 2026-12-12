@@ -51,7 +51,7 @@ async fn start_with(
         db,
         |_| {},
         move |c| {
-            c.secrets_keys = Some(ring);
+            c.secrets_keys = ring;
             c.anthropic.base_url = a_url;
             c.openai.base_url = o_api.parse().unwrap();
             c.openai.auth_url = o_auth.parse().unwrap();

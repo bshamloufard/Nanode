@@ -216,13 +216,7 @@ pub async fn verified_daytona(
 /// Build the service: database, providers, the core, every route, and the
 /// background tick. Nothing listens until [`Service::serve`].
 pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
-    config.model_access().map_err(|e| {
-        anyhow::anyhow!(
-            "{e}: the operator holds no model key, so users connect their own plans and keys, sealed with it"
-        )
-    })?;
     let config = Arc::new(config);
-    crate::secrets::warn_if_unconfigured(&config);
     let http = match deps.http {
         Some(http) => http,
         None => http_client()?,

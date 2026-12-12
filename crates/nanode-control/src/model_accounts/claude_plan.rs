@@ -44,10 +44,9 @@ pub fn token_shape_ok(token: &str) -> bool {
     token.len() <= MAX_TOKEN && token.starts_with(TOKEN_PREFIX) && !token.chars().any(char::is_whitespace)
 }
 
-/// Whether this server offers Claude Code: it is on and a plan can be
-/// sealed.
+/// Whether this server offers Claude Code.
 pub fn offered(core: &Core) -> bool {
-    core.config.anthropic.claude_code && core.config.secrets_keys.is_some()
+    core.config.anthropic.claude_code
 }
 
 /// Whether a new Anthropic thread of the user would run on Claude Code:
@@ -163,7 +162,7 @@ pub(super) async fn put(
             "This service does not run Claude Code.",
         ));
     }
-    let ring = super::ring(&core)?;
+    let ring = &core.config.secrets_keys;
     let token = body.token.expose();
     if !token_shape_ok(token) {
         return Err(ApiError::invalid(
@@ -231,9 +230,7 @@ pub async fn for_daemon(
     if !claude_code || !offered(core) {
         return Ok(answer);
     }
-    let Some(ring) = core.config.secrets_keys.as_ref() else {
-        return Ok(answer);
-    };
+    let ring = &core.config.secrets_keys;
     let Some(plan) = core.store.claude_plan(user_id).await? else {
         return Ok(answer);
     };

@@ -28,7 +28,7 @@ async fn start(db: TestDb, keys: Vec<(i32, [u8; KEY_BYTES])>) -> TestApp {
     TestApp::start_full(
         db,
         |_| {},
-        move |c| c.secrets_keys = Some(KeyRing::new(keys).unwrap()),
+        move |c| c.secrets_keys = KeyRing::new(keys).unwrap(),
         None,
     )
     .await

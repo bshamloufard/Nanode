@@ -514,7 +514,7 @@ impl System {
             webhook_secret: Some(Secret::new(webhook_secret.clone())),
         });
         config.github_client_secret = Some(Secret::new(app.client_secret.clone()));
-        config.secrets_keys = Some(secrets_key_ring()?);
+        config.secrets_keys = secrets_key_ring()?;
         config.sandbox = SandboxProviderConfig::Local(LocalSandboxConfig {
             root: sandbox_root.clone(),
             daemon_bin: options.daemon_bin.clone().unwrap_or_else(|| bins.nanoded.clone()),
