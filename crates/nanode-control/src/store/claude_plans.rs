@@ -28,8 +28,9 @@ impl ClaudePlanRow {
     pub fn standing(&self, now: DateTime<Utc>) -> (ClaudePlanStatus, Option<DateTime<Utc>>) {
         let status = ClaudePlanStatus::from(self.status.as_str());
         match (&status, self.resets_at) {
-            (ClaudePlanStatus::Limited, Some(at)) if at <= now => (ClaudePlanStatus::Ok, None),
-            (ClaudePlanStatus::Limited, at) => (status, at),
+            (ClaudePlanStatus::Limited, Some(at)) if at > now => (status, Some(at)),
+            // Reset, or with no reset time to wait for: usable again.
+            (ClaudePlanStatus::Limited, _) => (ClaudePlanStatus::Ok, None),
             _ => (status, None),
         }
     }
@@ -49,13 +50,14 @@ impl Store {
     }
 
     /// Store a plan's sealed token, replacing the user's plan: `ok`, with
-    /// no reset time.
+    /// no reset time. Its `connected_at` is kept to the millisecond, as the
+    /// wire writes it, since reports name the plan by it.
     pub async fn put_claude_plan(&self, user_id: Uuid, sealed: &SealedSecret) -> StoreResult<ClaudePlanRow> {
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO claude_plans (user_id, status, resets_at, connected_at, ciphertext, nonce, key_version)
-             VALUES ($1, 'ok', NULL, now(), $2, $3, $4)
+             VALUES ($1, 'ok', NULL, date_trunc('milliseconds', now()), $2, $3, $4)
              ON CONFLICT (user_id) DO UPDATE SET
-               status = 'ok', resets_at = NULL, connected_at = now(), ciphertext = excluded.ciphertext,
+               status = 'ok', resets_at = NULL, connected_at = date_trunc('milliseconds', now()), ciphertext = excluded.ciphertext,
                nonce = excluded.nonce, key_version = excluded.key_version, updated_at = now()
              RETURNING {COLUMNS}"
         )))
@@ -77,20 +79,23 @@ impl Store {
         Ok(n == 1)
     }
 
-    /// Set the plan's status and reset time, as Claude Code reported them.
-    /// `None` when the user has no plan.
+    /// Set the status and reset time of the plan connected at
+    /// `connected_at`, as Claude Code reported them. `None` when the user
+    /// has no plan, or a newer one.
     pub async fn set_claude_plan_status(
         &self,
         user_id: Uuid,
+        connected_at: DateTime<Utc>,
         status: &ClaudePlanStatus,
         resets_at: Option<DateTime<Utc>>,
     ) -> StoreResult<Option<ClaudePlanRow>> {
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "UPDATE claude_plans SET status = $2, resets_at = $3, updated_at = now()
-             WHERE user_id = $1
+            "UPDATE claude_plans SET status = $3, resets_at = $4, updated_at = now()
+             WHERE user_id = $1 AND connected_at = $2
              RETURNING {COLUMNS}"
         )))
         .bind(user_id)
+        .bind(connected_at)
         .bind(status.as_str())
         .bind(resets_at)
         .fetch_optional(&self.pool)
@@ -128,10 +133,8 @@ mod tests {
             row("limited", Some(earlier)).standing(now),
             (ClaudePlanStatus::Ok, None)
         );
-        assert_eq!(
-            row("limited", None).standing(now),
-            (ClaudePlanStatus::Limited, None)
-        );
+        // No reset time to wait for: as the daemon reads it, usable.
+        assert_eq!(row("limited", None).standing(now), (ClaudePlanStatus::Ok, None));
         assert_eq!(
             row("needs_sign_in", Some(later)).standing(now),
             (ClaudePlanStatus::NeedsSignIn, None)

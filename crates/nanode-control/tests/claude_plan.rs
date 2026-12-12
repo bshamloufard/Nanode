@@ -154,18 +154,30 @@ async fn ask(d: &mut DaemonConn, id: u64, call: DaemonCall) -> Response {
     .await
 }
 
+/// `claude_plan.get`'s answer, its `connected_at` checked (there exactly
+/// when a token is) and taken out.
 async fn plan_get(d: &mut DaemonConn, id: u64) -> Value {
     let res = ask(d, id, DaemonCall::ClaudePlanGet(Empty {})).await;
     assert!(res.ok, "{:?}", res.error);
-    res.result.unwrap()
+    let mut v = res.result.unwrap();
+    let at = v.as_object_mut().unwrap().remove("connected_at");
+    assert_eq!(at.is_some(), v.get("token").is_some(), "{v}");
+    v
 }
 
-async fn report(d: &mut DaemonConn, id: u64, status: &str, resets_at: Option<&str>) -> Response {
+/// A report about the plan connected at `at` (the page's `connected_at`).
+async fn report(d: &mut DaemonConn, id: u64, at: &str, status: &str, resets_at: Option<&str>) -> Response {
     let params = ClaudePlanReportParams {
         status: ClaudePlanReportStatus::from(status),
+        connected_at: nanode_proto::time::parse_ts(at).unwrap(),
         resets_at: resets_at.map(|t| nanode_proto::time::parse_ts(t).unwrap()),
     };
     ask(d, id, DaemonCall::ClaudePlanReport(params)).await
+}
+
+/// A time `hours` from now, as the wire writes it.
+fn hence(hours: i64) -> String {
+    nanode_proto::time::format_ts(&(chrono::Utc::now() + chrono::Duration::hours(hours)))
 }
 
 fn changes(m: &[ControlToDaemon]) -> usize {
@@ -425,6 +437,16 @@ async fn with_claude_code_off_every_thread_runs_pi() {
     let a = w.anthropic(&token).await;
     assert_eq!(a["methods"], json!(["api_key"]));
     assert_eq!(a["claude_plan"]["status"], "ok");
+    // A Claude Code thread from when it was on gets no token now: it goes
+    // on on the user's own key.
+    let id: Uuid = thread["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query("UPDATE threads SET harness = 'claude_code' WHERE id = $1")
+        .bind(id)
+        .execute(&w.app.db.pool)
+        .await
+        .unwrap();
+    let (mut d, _) = w.app.running_daemon(&token, id).await;
+    assert_eq!(plan_get(&mut d, 1).await, json!({ "user_key": true }));
 }
 
 #[tokio::test]
@@ -501,13 +523,17 @@ async fn reports_move_the_plans_status() {
     let (_, cc) = w.thread_on(&token, OPUS).await;
     let thread = cc["id"].as_str().unwrap().parse().unwrap();
     let (mut d, _) = w.app.running_daemon(&token, thread).await;
+    let at = w.anthropic(&token).await["claude_plan"]["connected_at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
-    let resets = "2099-12-11T14:00:00.000Z";
-    assert!(report(&mut d, 1, "limited", Some(resets)).await.ok);
+    let resets = hence(3);
+    assert!(report(&mut d, 1, &at, "limited", Some(&resets)).await.ok);
     let p = &w.anthropic(&token).await["claude_plan"];
     assert_eq!(
         (p["status"].as_str(), p["resets_at"].as_str()),
-        (Some("limited"), Some(resets))
+        (Some("limited"), Some(resets.as_str()))
     );
     // Still given out while limited: the daemon goes back to it at reset.
     assert_eq!(
@@ -517,24 +543,34 @@ async fn reports_move_the_plans_status() {
     // A limited plan still makes Claude Code threads.
     assert_eq!(w.thread_on(&token, OPUS).await.1["harness"], "claude_code");
 
-    assert!(report(&mut d, 3, "ok", None).await.ok);
+    assert!(report(&mut d, 3, &at, "ok", None).await.ok);
     let p = &w.anthropic(&token).await["claude_plan"];
     assert_eq!((p["status"].as_str(), p.get("resets_at")), (Some("ok"), None));
 
-    // A reset time that has passed reads as `ok`.
+    // `limited` takes a reset time to come: none, or one gone, is refused.
+    for (id, resets_at) in [(4, None), (5, Some("2020-01-01T00:00:00.000Z"))] {
+        let res = report(&mut d, id, &at, "limited", resets_at).await;
+        assert_eq!(
+            res.error.map(|e| e.code.as_str().to_owned()).as_deref(),
+            Some("invalid_request")
+        );
+    }
+    // One past any plan's window is cut to eight days.
     assert!(
-        report(&mut d, 4, "limited", Some("2020-01-01T00:00:00.000Z"))
+        report(&mut d, 6, &at, "limited", Some("2999-01-01T00:00:00.000Z"))
             .await
             .ok
     );
     let p = &w.anthropic(&token).await["claude_plan"];
-    assert_eq!((p["status"].as_str(), p.get("resets_at")), (Some("ok"), None));
+    let until = nanode_proto::time::parse_ts(p["resets_at"].as_str().unwrap()).unwrap();
+    assert!(until <= chrono::Utc::now() + chrono::Duration::days(8), "{p}");
+    assert!(report(&mut d, 7, &at, "ok", None).await.ok);
     assert_eq!(
-        plan_get(&mut d, 5).await,
+        plan_get(&mut d, 8).await,
         json!({ "token": plan, "user_key": false })
     );
 
-    assert!(report(&mut d, 6, "refused", None).await.ok);
+    assert!(report(&mut d, 9, &at, "refused", None).await.ok);
     assert_eq!(
         w.anthropic(&token).await["claude_plan"]["status"],
         "needs_sign_in"
@@ -552,6 +588,34 @@ async fn reports_move_the_plans_status() {
 }
 
 #[tokio::test]
+async fn a_report_about_a_replaced_token_changes_nothing() {
+    let db = need_db!();
+    let w = start(db).await;
+    let (_, token) = w.app.user();
+    w.connected(&token).await;
+    let (_, cc) = w.thread_on(&token, OPUS).await;
+    let thread = cc["id"].as_str().unwrap().parse().unwrap();
+    let (mut d, _) = w.app.running_daemon(&token, thread).await;
+    let old = w.anthropic(&token).await["claude_plan"]["connected_at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The user pastes a new token while a run on the old one goes on.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let new = w.connected(&token).await;
+    let now = w.anthropic(&token).await["claude_plan"]["connected_at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(old, now);
+    // The old run's refusal is taken and does not touch the new plan.
+    assert!(report(&mut d, 1, &old, "refused", None).await.ok);
+    assert!(report(&mut d, 2, &old, "limited", Some(&hence(2))).await.ok);
+    assert_eq!(w.anthropic(&token).await["claude_plan"]["status"], "ok");
+    assert_eq!(plan_get(&mut d, 3).await["token"], json!(new));
+}
+
+#[tokio::test]
 async fn only_a_claude_code_thread_reports() {
     let db = need_db!();
     let w = start(db).await;
@@ -565,7 +629,11 @@ async fn only_a_claude_code_thread_reports() {
         .app
         .running_daemon(&token, pi["id"].as_str().unwrap().parse().unwrap())
         .await;
-    let res = report(&mut d, 1, "refused", None).await;
+    let at = w.anthropic(&token).await["claude_plan"]["connected_at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let res = report(&mut d, 1, &at, "refused", None).await;
     assert!(!res.ok);
     assert_eq!(res.error.unwrap().code.as_str(), "invalid_request");
     assert_eq!(w.anthropic(&token).await["claude_plan"]["status"], "ok");
@@ -590,6 +658,12 @@ async fn claude_plan_changed_reaches_the_users_claude_code_daemons_only() {
     let (mut pd, _) = w.app.running_daemon(&alice, id(&pi)).await;
     let (mut bd, _) = w.app.running_daemon(&bob, id(&bob_cc)).await;
     let quiet = Duration::from_millis(300);
+    let bob_at = nanode_proto::time::parse_ts(
+        w.anthropic(&bob).await["claude_plan"]["connected_at"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
     for d in [&mut ad, &mut pd, &mut bd] {
         d.drain(quiet).await;
     }
@@ -631,6 +705,7 @@ async fn claude_plan_changed_reaches_the_users_claude_code_daemons_only() {
             key: format!("cp-{id}-{}", Uuid::new_v4().simple()),
             call: DaemonCall::ClaudePlanReport(ClaudePlanReportParams {
                 status: ClaudePlanReportStatus::from(status),
+                connected_at: bob_at,
                 resets_at: resets_at.map(|t| nanode_proto::time::parse_ts(t).unwrap()),
             }),
         })
@@ -643,8 +718,7 @@ async fn claude_plan_changed_reaches_the_users_claude_code_daemons_only() {
     let got = bd.drain(quiet).await;
     assert!(answered(&got, 1));
     assert_eq!(changes(&got), 0);
-    bd.send(&send(2, "limited", Some("2099-01-01T00:00:00.000Z")))
-        .await;
+    bd.send(&send(2, "limited", Some(&hence(4)))).await;
     let got = bd.drain(quiet).await;
     assert!(answered(&got, 2));
     assert_eq!(changes(&got), 1);

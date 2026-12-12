@@ -5,6 +5,7 @@
   "result": {
     "token": "sk-ant-oat01-nanode-dummy-fixture-token",
     "resets_at": "2026-12-11T14:00:00.000Z",
+    "connected_at": "2026-12-09T10:00:00.000Z",
     "user_key": false
   }
 }

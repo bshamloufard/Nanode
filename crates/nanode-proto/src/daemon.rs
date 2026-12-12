@@ -912,6 +912,14 @@ pub struct ClaudePlanGetResult {
         with = "crate::time::ts_opt"
     )]
     pub resets_at: Option<DateTime<Utc>>,
+    /// Which plan `token` is: when it was connected. Present with `token`;
+    /// a report about this token echoes it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::time::ts_opt"
+    )]
+    pub connected_at: Option<DateTime<Utc>>,
     /// Whether the user has an Anthropic API key of their own, so a run can
     /// go on on it through the model proxy when the plan is used up.
     pub user_key: bool,
@@ -934,7 +942,11 @@ string_enum! {
 pub struct ClaudePlanReportParams {
     /// What happened.
     pub status: ClaudePlanReportStatus,
-    /// For `limited`: when the plan resets, when Claude Code said.
+    /// The `connected_at` of the `claude_plan.get` answer whose token the
+    /// run used: a report about a plan since replaced is ignored.
+    #[serde(with = "crate::time::ts")]
+    pub connected_at: DateTime<Utc>,
+    /// For `limited`, required: when the plan resets, as Claude Code said.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1484,6 +1496,7 @@ mod tests {
         let result = ClaudePlanGetResult {
             token: Some(Secret::new(token)),
             resets_at: None,
+            connected_at: Some(Utc::now()),
             user_key: true,
         };
         let res = Response::success(3, &result).unwrap();

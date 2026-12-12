@@ -223,7 +223,12 @@ impl ProxyBackend for StoreBackend {
             .await
         {
             Ok(true) => {
-                tracing::info!(%user_id, provider = provider.as_str(), "the provider refused a model account")
+                tracing::info!(%user_id, provider = provider.as_str(), "the provider refused a model account");
+                // Claude Code threads fall back to this key: they learn it
+                // is gone before they reach for it.
+                if *provider == nanode_proto::ModelProvider::Anthropic {
+                    crate::model_accounts::claude_plan::tell_daemons(&self.core, user_id).await;
+                }
             }
             Ok(false) => {}
             Err(e) => tracing::warn!(%user_id, error = %e, "marking a refused model account failed"),

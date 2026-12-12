@@ -457,8 +457,8 @@ connection at a time; a second waits for the first to be answered.
 | `approval.request` | `kind`, `summary`, `details`, `item_id?` | `approval_id`. The decision arrives later as `approval.resolved`. No `expires_at`: the control plane sets that on `approval.requested` (never, in phase 1). |
 | `approval.cancel` | `approval_id` | none. The control plane resolves the approval `cancelled`, by `daemon`. Cancelling an approval already resolved does nothing. |
 | `secrets.list` | none | `secrets: [{name, value}]`: the user's secrets, for injection into the harness environment. Never logged, never in a capsule. |
-| `claude_plan.get` | none | `token?`, `resets_at?`, `user_key`. See [Claude plan](#claude-plan). |
-| `claude_plan.report` | `status` (`limited`, `refused`, `ok`), `resets_at?` | none. See [Claude plan](#claude-plan). |
+| `claude_plan.get` | none | `token?`, `resets_at?`, `connected_at?`, `user_key`. See [Claude plan](#claude-plan). |
+| `claude_plan.report` | `status` (`limited`, `refused`, `ok`), `connected_at`, `resets_at?` | none. See [Claude plan](#claude-plan). |
 | `thread.start` | `title`, `prompt`, `base_branch?`, `item_id?` (the `start_thread` tool call) | `thread_id`. See [Starting a thread](#starting-a-thread). |
 
 ## Control plane to daemon
@@ -880,20 +880,29 @@ and on their own Anthropic API key when the plan is used up.
 - `token`: the plan's setup token, for `CLAUDE_CODE_OAUTH_TOKEN` in the
   environment of the `claude` process alone (not terminals, not the
   secrets list, not a capsule, not a log). Given only to a daemon whose
-  thread is `claude_code` and its user's, when the server has the
-  encryption key and the plan is not `needs_sign_in`; absent otherwise.
+  thread is `claude_code` and its user's, while the server offers Claude
+  Code (`NANODE_CLAUDE_CODE` on, with the encryption key) and the plan is
+  not `needs_sign_in`; absent otherwise. A server that stops offering it
+  gives no token: its Claude Code threads go on on the user's own key.
   The daemon scrubs it as it does a secret's value.
 - `resets_at`: when a `limited` plan resets; absent when the plan is not
   limited. A limit whose time has passed reads as no limit.
+- `connected_at`: when the plan whose token this is was connected (to
+  the millisecond); present with `token`. It names the plan in a report.
 - `user_key`: whether the user has an Anthropic API key of their own
   that the provider accepts, so the daemon knows whether it can go on
   through the model proxy when the plan is used up.
 
 Never logged, and, like `secrets.list`, never stored under its `key`.
 
-`claude_plan.report` tells the control plane what Claude Code found:
-`limited` (the plan is used up; `resets_at` when Anthropic said) sets the
-plan `limited`; `refused` (Anthropic refused the token) sets it
+`claude_plan.report` tells the control plane what Claude Code found about
+the plan named by `connected_at` (the `claude_plan.get` answer whose token
+the run used). A report about a plan since replaced is answered and
+changes nothing: the new token has not been tried. `limited` (the plan is
+used up) needs a `resets_at` to come, as Claude Code gave it, and sets
+the plan `limited` until then, kept to eight days ahead at most (a
+plan's longest window is a week); one without a reset time to come is
+refused (`invalid_request`), and the daemon falls back without reporting; `refused` (Anthropic refused the token) sets it
 `needs_sign_in`, and new threads run Pi until the user connects again;
 `ok` sets it `ok` and clears `resets_at`. Only a `claude_code` thread may
 report (else `invalid_request`). A report that changes the plan's status
@@ -902,8 +911,8 @@ daemons.
 
 The control plane sends `claude_plan.changed` to each of the user's
 running Claude Code threads' daemons when the plan is connected or
-removed, when the user's Anthropic API key is connected or removed, and
-on such a report. The daemon asks `claude_plan.get` again before its
+removed, when the user's Anthropic API key is connected or removed or
+the provider refuses it, and on such a report. The daemon asks `claude_plan.get` again before its
 next run.
 
 ## Quotas

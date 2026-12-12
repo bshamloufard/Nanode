@@ -488,7 +488,9 @@ async fn call_credential(
         UserCredential::Usable(c) => c,
         UserCredential::None | UserCredential::Refused => return Err(account_missing(provider)),
     };
-    if grant.harness == Harness::ClaudeCode && credential.paid_by != PaidBy::UserKey {
+    // Anything but Pi is held to the user's own key: a harness this build
+    // does not know fails closed.
+    if grant.harness != Harness::Pi && credential.paid_by != PaidBy::UserKey {
         return Err(refuse(
             StatusCode::FORBIDDEN,
             codes::MODEL_ACCOUNT_MISSING,

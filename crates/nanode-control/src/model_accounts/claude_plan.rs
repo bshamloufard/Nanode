@@ -210,8 +210,10 @@ pub(super) async fn delete(
 }
 
 /// The daemon's `claude_plan.get` for `thread_id` of `user_id`: the token
-/// only to a `claude_code` thread of the plan's user whose plan is not
-/// refused; `user_key` either way.
+/// only to a `claude_code` thread of the plan's user, while the server
+/// offers Claude Code and the plan is not refused; `user_key` either way.
+/// A server that stopped offering it gives no token: its existing threads
+/// go on on the user's own key, or wait.
 pub async fn for_daemon(
     core: &Core,
     user_id: Uuid,
@@ -223,9 +225,10 @@ pub async fn for_daemon(
     let mut answer = ClaudePlanGetResult {
         token: None,
         resets_at: None,
+        connected_at: None,
         user_key: user_key(&accounts),
     };
-    if !claude_code {
+    if !claude_code || !offered(core) {
         return Ok(answer);
     }
     let Some(ring) = core.config.secrets_keys.as_ref() else {
@@ -240,12 +243,20 @@ pub async fn for_daemon(
     }
     answer.token = open(ring, user_id, &plan.sealed);
     answer.resets_at = resets_at;
+    answer.connected_at = answer.token.as_ref().map(|_| plan.connected_at);
     Ok(answer)
 }
 
+/// The longest a plan stays `limited` on one report: Claude plans' windows
+/// are at most weekly, so a later reset time is a misread one.
+const MAX_LIMITED: chrono::Duration = chrono::Duration::days(8);
+
 /// The daemon's `claude_plan.report`: `limited` with its reset time,
 /// `refused` as `needs_sign_in`, `ok` clears both. Only from a
-/// `claude_code` thread of the user; `false` for any other.
+/// `claude_code` thread of the user, and `limited` only with a reset time
+/// to come (kept to [`MAX_LIMITED`] ahead); `false` for any other. A report
+/// about a plan since replaced (`connected_at` not the plan's) is taken and
+/// changes nothing: the new token has not been tried.
 pub async fn report(
     core: &Core,
     user_id: Uuid,
@@ -256,8 +267,12 @@ pub async fn report(
     if !thread.is_some_and(|t| t.user_id == user_id && t.harness() == Harness::ClaudeCode) {
         return Ok(false);
     }
+    let now = Utc::now();
     let (status, resets_at): (ClaudePlanStatus, Option<DateTime<Utc>>) = match &params.status {
-        ClaudePlanReportStatus::Limited => (ClaudePlanStatus::Limited, params.resets_at),
+        ClaudePlanReportStatus::Limited => match params.resets_at {
+            Some(at) if at > now => (ClaudePlanStatus::Limited, Some(at.min(now + MAX_LIMITED))),
+            _ => return Ok(false),
+        },
         ClaudePlanReportStatus::Refused => (ClaudePlanStatus::NeedsSignIn, None),
         ClaudePlanReportStatus::Ok => (ClaudePlanStatus::Ok, None),
         ClaudePlanReportStatus::Unknown(_) => return Ok(false),
@@ -265,7 +280,7 @@ pub async fn report(
     let before = core.store.claude_plan(user_id).await?;
     let Some(after) = core
         .store
-        .set_claude_plan_status(user_id, &status, resets_at)
+        .set_claude_plan_status(user_id, params.connected_at, &status, resets_at)
         .await?
     else {
         return Ok(true);
