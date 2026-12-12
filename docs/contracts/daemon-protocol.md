@@ -125,20 +125,28 @@ Both routes check the same things: the proxy token; at most 4 calls of
 the thread in flight; the thread is `waking`, `active` or `pausing`; the
 budget; the credential; and the request's `model`, which must be the
 thread's and one of the route's provider's allowed models
-(`ANTHROPIC_ALLOWED_MODELS`, `OPENAI_ALLOWED_MODELS`). The credential
-(decision 0031; client-protocol.md, Model accounts) is the user's own
-account with the provider when they have one connected, else the server's
-key (Anthropic only, `ANTHROPIC_API_KEY`). With neither, or with an
-account that needs signing in again, the call is refused with 403
-`model_account_missing` before anything reaches the provider.
+(`ANTHROPIC_ALLOWED_MODELS`, `OPENAI_ALLOWED_MODELS`). The credential is
+always the user's own (decisions 0031 and 0033; client-protocol.md, Model
+accounts): the server holds no model key. In order:
+
+1. For OpenAI, the user's ChatGPT plan, when it is connected, accepted
+   and not `limited` (or `limited` with its `resets_at` passed).
+2. The user's own API key for the provider.
+3. Neither: 403 `model_account_missing`, before anything reaches the
+   provider. Also when every account the user has for it needs
+   connecting again.
+
+While the ChatGPT plan is `limited` and the user has no OpenAI key, a
+call is answered with the final usage-limit refusal below, without
+reaching OpenAI.
 
 A Claude Code thread (`welcome.config.harness: claude_code`; decision
 0032) is held to more:
 
-- Its only credential is the user's own Anthropic API key. The server's
-  key is never used for it, in any case, even when the user has no key:
-  Anthropic's terms forbid the operator to pay for a user's Claude Code
-  usage. Without the user's key the call is 403 `model_account_missing`.
+- Its only credential is the user's own Anthropic API key (Anthropic's
+  terms forbid the operator to pay for a user's Claude Code usage, and
+  there is no server key). Without the user's key the call is 403
+  `model_account_missing`.
   Calls on the Claude plan go from the machine to Anthropic and never
   reach the proxy, so the proxy meters none of them.
 - Its `anthropic-beta` values are held to a fixed list (not
@@ -191,8 +199,7 @@ account as for a call.
   `model_account_missing`. A 401 to a plan's access token marks only that
   token as expired and is answered 503 `unavailable` with `Retry-After: 1`:
   the harness retries, and the retry refreshes the token (a refresh OpenAI
-  refuses is what ends the sign-in). The server key's refusals pass
-  through.
+  refuses is what ends the sign-in).
 - An account sealed with a key the server no longer has is left as it is
   (it opens again once the key is back) and the call is answered 503
   `unavailable`, logged as an error for the operator.
@@ -204,11 +211,52 @@ account as for a call.
   `response.incomplete` or `response.failed` event (or the JSON answer):
   input tokens less the cached ones, the cached ones as cache reads, and
   output tokens. A call paid by a plan costs 0; one paid by the user's key
-  is priced as the server's would be and counts toward the budgets.
-- A plan's usage limit (429 `subscription_sharing_usage_limit_exceeded`,
-  before the answer or as a `response.failed` during it) passes through;
-  the daemon reports the turn's error as `usage_limit` (harness-pi.md,
-  Turns).
+  is priced at the provider's list price and counts toward the budgets.
+  A plan's call made again on the key (below) writes two rows, the
+  plan's (its status, cost 0) and then the key's, both before the call
+  stops counting as in flight.
+
+A ChatGPT plan's call whose plan is used up (decision 0033) goes on on
+the user's OpenAI key when it can:
+
+- **Recognised** by a 429 whose `error.code` is
+  `subscription_sharing_usage_limit_exceeded` or
+  `subscription_sharing_workplace_individual_usage_limit_exceeded`, or
+  whose `error.type` or `error.code` is `usage_limit_reached` (Codex's);
+  or by a `response.failed` event whose `response.error` says the same.
+  Any other 429 is a rate limit and passes through unchanged.
+- **When it resets:** `error.resets_at` (Unix seconds), else
+  `error.resets_in_seconds`, else the latest `x-codex-primary-reset-at` /
+  `x-codex-secondary-reset-at` of a window at 100% used, else five hours
+  from now; kept between one minute and eight days ahead. The plan is
+  marked `limited` until then (only if it is still the sign-in the call
+  ran on).
+- **Before anything is sent.** A plan's streamed answer is held back
+  until its first event other than `response.created`,
+  `response.in_progress` and `response.queued`, or 64 KiB. If the 429
+  or that first event says the plan is used up, nothing of it reaches
+  the sandbox: the proxy makes the same call again with the user's key
+  (the body as a key call sends it, without the plan's changes) and
+  answers with that call's answer, metered `paid_by: user_key`. Later
+  calls go straight to the key until the plan's reset time.
+- **No key: a final answer.** 429 with `x-should-retry: false` and no
+  `Retry-After`, and the body `{"type": "error", "error": {"type":
+  "api_error", "code": "usage_limit", "message": "The ChatGPT plan's
+  usage limit is reached (subscription_sharing_usage_limit_exceeded)
+  until <RFC 3339>, and no OpenAI API key of yours is connected …"}}`.
+  Neither of Pi's retries takes it again (pi-ai 1.7.0): its request
+  retry (`isRetryableProviderError`) reads `x-should-retry: false`
+  before it looks at the 429, and its turn retry
+  (`isRetryableAssistantError`) checks its list of limits not to retry,
+  which names `subscription_sharing_usage_limit_exceeded`, before its
+  list of retryable errors (which matches 429). The daemon reports the
+  turn's error as `usage_limit` from the same code (harness-pi.md,
+  Turns), with no change of its own.
+- **Found after output began** (a `response.failed` after the first
+  output event): too late to call again. The answer passes through as
+  sent; the plan is marked `limited` for five hours (no reset time is
+  read from the event) when the call's row is written, so the next call
+  takes the key.
 
 ## Git
 
