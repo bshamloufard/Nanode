@@ -324,9 +324,11 @@ nonisolated enum ThreadMapper {
 
     /// What the next turn runs on: a change picked here until the thread
     /// holds its answer, else the thread's. A model the list lacks shows
-    /// its id.
+    /// its id. A thread offers only the models of its own harness: Claude
+    /// Code runs Anthropic's, Pi the rest (decision 0032).
     static func model(thread: NanodeThread?, models: [ModelChoice], change: ModelChange?) -> ThreadModelState? {
         var change = change
+        let models = thread.map { t in models.filter { ($0.provider == .anthropic) == (t.runsOn == .claudeCode) } } ?? models
         if let answered = change?.answeredRev, let thread, thread.rev >= answered { change = nil }
         guard !models.isEmpty, let id = change?.model ?? thread?.model else { return nil }
         let current = models.first { $0.id == id } ?? ModelChoice(id: id, name: id)

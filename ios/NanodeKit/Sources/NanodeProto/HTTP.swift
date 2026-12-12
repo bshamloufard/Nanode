@@ -865,8 +865,8 @@ public struct ModelInfo: Codable, Hashable, Sendable, Identifiable {
     public var featured: Bool
     /// Who runs it. A server older than model accounts names none: Anthropic.
     public var provider: ModelProvider
-    /// Whether this user can run it now: an account of theirs for its
-    /// provider is connected, or the server has a key of its own for it.
+    /// Whether this user can run it now: a plan or key of theirs for its
+    /// provider is connected.
     /// A server older than model accounts says nothing: every model it
     /// lists runs.
     public var available: Bool
@@ -975,7 +975,7 @@ public struct PlanStatus: OpenEnum {
 public struct Plan: Codable, Hashable, Sendable {
     /// ``ModelAccountKind/claudePlan`` or ``ModelAccountKind/chatgpt``.
     public var kind: ModelAccountKind
-    /// What a person recognises it by, when there is one: a ChatGPT email.
+    /// What a person recognises it by: a ChatGPT email, a Claude token's ends.
     public var label: String?
     /// The plan's name as the provider writes it ("plus"), when it says.
     public var name: String?

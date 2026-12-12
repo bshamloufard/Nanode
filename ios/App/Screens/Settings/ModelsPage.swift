@@ -396,14 +396,10 @@ enum ProviderCopy {
     /// The line under the key card: when the key runs, and who pays.
     static func keyCaption(_ provider: ProviderState) -> String {
         let billed = provider.id == .anthropic ? "your Claude Console account" : "your \(provider.name) account"
-        switch (provider.id, provider.planKind) {
-        case (.anthropic, nil):
-            return "Claude plans run only in Claude Code, which this server doesn't offer. Your key runs Claude's models, billed to \(billed)."
-        case (.openai, nil):
+        if provider.id == .openai, provider.planKind == nil {
             return "ChatGPT sign-in is turned on by whoever runs the server. Your key runs OpenAI's models, billed to \(billed)."
-        default:
-            return "Your key runs threads while your plan is used up, or when you have no plan. It is billed to \(billed)."
         }
+        return "Your key runs threads while your plan is used up, or when you have no plan. It is billed to \(billed)."
     }
 
     static func removeKeyMessage(_ provider: ProviderState) -> String {
