@@ -6,6 +6,11 @@ binary if a user chooses to connect their account, and once that usage
 is out, back to API credit". Researched the same day from Anthropic's
 own pages, quoted below.
 
+Since [0033](0033-plans-first-then-the-users-keys.md) (2026-12-12) there
+is no server key at all: rule 4's "the server's key is never used" holds
+for every thread, and a ChatGPT plan now falls back to the user's OpenAI
+key the same way.
+
 ## What Anthropic allows (2026-12-11)
 
 Claude Code's legal page (code.claude.com/docs/en/legal-and-compliance)

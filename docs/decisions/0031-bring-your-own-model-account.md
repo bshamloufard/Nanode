@@ -3,6 +3,13 @@
 Date: 2026-12-11. Status: provisional. Researched the same day from the
 providers' own pages, quoted below.
 
+Changed by [0033](0033-plans-first-then-the-users-keys.md) (2026-12-12):
+there is no server key, so rule 2 below no longer holds and `paid_by` is
+never `server` for a new call (rule 9); and an OpenAI user may hold a
+ChatGPT sign-in and an API key at once, the plan first and the key once
+the plan is used up, so rule 1's "at most one per provider" holds per
+kind.
+
 Until now every model call was paid for with one key the operator set
 (`ANTHROPIC_API_KEY`), and only Anthropic's models could run. The owner
 asked for what Nanode was always meant to be: an open-source platform
