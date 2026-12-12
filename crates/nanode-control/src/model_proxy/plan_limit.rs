@@ -17,10 +17,11 @@
 //! give none: then the plan is taken to reset [`DEFAULT_RESET`] later. Any
 //! reset time is kept between [`MIN_RESET`] and [`MAX_RESET`] ahead.
 //!
-//! [`peek`] holds a plan's stream back until its first event past the
-//! preamble, so a `response.failed` that ends the plan before any output
-//! is caught before a byte reaches the machine and the call can be made
-//! again on the user's key.
+//! [`peek`] holds an OpenAI stream back until its first event past the
+//! preamble, so a `response.failed` or `error` event that ends the plan
+//! before any output is caught before a byte reaches the machine and the
+//! call can be made again on the user's key. An `error` event is read as
+//! an error answer is: one that names the plan's end is its end.
 
 use bytes::Bytes;
 use chrono::{DateTime, Duration, Utc};
@@ -43,9 +44,13 @@ const MIN_RESET: Duration = Duration::minutes(1);
 /// The farthest reset time kept: ChatGPT's windows are at most weekly, so
 /// a later one is a misread one.
 pub(super) const MAX_RESET: Duration = Duration::days(8);
-/// The most of a stream held back while looking for the plan's end.
+/// The most of a stream past its preamble held back while looking for a
+/// failure before its output.
 const MAX_PEEK: usize = 64 << 10;
-/// The events that come before a response's output.
+/// The most of a stream held back in all: the preamble echoes the
+/// request's instructions and tools, which may run to hundreds of KiB.
+const MAX_HELD: usize = 4 << 20;
+/// The events that come before a response's output and echo the request.
 const PREAMBLE: &[&str] = &["response.created", "response.in_progress", "response.queued"];
 
 /// `resets_at` kept between a minute and eight days after `now`; five
@@ -91,36 +96,53 @@ fn header_reset(headers: &HeaderMap) -> Option<DateTime<Utc>> {
 pub(super) fn from_answer(headers: &HeaderMap, body: &[u8], now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let json: Value = serde_json::from_slice(body).ok()?;
     let error = json.get("error")?;
-    if !used_up(error) {
-        return None;
-    }
-    Some(bounded(
-        now,
-        error_reset(error, now).or_else(|| header_reset(headers)),
-    ))
+    used_up(error).then(|| reset_of(error, headers, now))
 }
 
-/// What [`peek`] found.
-pub(super) enum Peeked {
-    /// The plan is used up, before any output: retry or refuse. With what
-    /// was read, for the meter.
-    UsedUp(DateTime<Utc>, Vec<Bytes>),
-    /// Anything else: send these chunks, then the rest of the stream.
-    Pass(Vec<Bytes>),
+/// When an error object that says the plan is used up says it resets,
+/// bounded: its own `resets_at` or `resets_in_seconds`, else Codex's
+/// headers, else [`DEFAULT_RESET`].
+pub(super) fn reset_of(error: &Value, headers: &HeaderMap, now: DateTime<Utc>) -> DateTime<Utc> {
+    bounded(now, error_reset(error, now).or_else(|| header_reset(headers)))
 }
 
-/// Read `stream` until its first event past the preamble (or its end, an
-/// error, or [`MAX_PEEK`] bytes), holding every chunk back.
-pub(super) async fn peek(stream: &mut IdleTimeout, headers: &HeaderMap, now: DateTime<Utc>) -> Peeked {
+/// What [`peek`] read.
+pub(super) struct Peeked {
+    /// Every chunk read, held back.
+    pub held: Vec<Bytes>,
+    /// The error object of the first event past the preamble when that
+    /// event is a failure: an `error` event, or `response.failed`.
+    pub failed: Option<Value>,
+    /// The read error or idle timeout that ended the stream while it was
+    /// held: the client must see the body cut short, not ended.
+    pub cut: Option<std::io::Error>,
+}
+
+/// Read `stream` until its first event past the preamble, holding every
+/// chunk back, so that a failure there (the plan used up, or the replayed
+/// reasoning refused) is known before a byte reaches the sandbox.
+///
+/// The preamble is `response.created`, `response.in_progress` and
+/// `response.queued`, which echo the whole request's instructions and
+/// tools, so they do not count against [`MAX_PEEK`]. Events not named
+/// `response.*` (none carries output) are read past too, and do count.
+/// All held bytes count against [`MAX_HELD`]. Past either, at the stream's
+/// end, at a read error, or at a line that is not JSON, the hold ends with
+/// nothing found: a plan's end found later is still caught by the meter,
+/// for the next call.
+pub(super) async fn peek(stream: &mut IdleTimeout) -> Peeked {
     let mut held: Vec<Bytes> = Vec::new();
-    let mut size = 0usize;
+    let mut total = 0usize;
+    let mut counted = 0usize;
     let mut line: Vec<u8> = Vec::new();
+    let done = |held, failed, cut| Peeked { held, failed, cut };
     loop {
-        let Some(Ok(chunk)) = stream.next().await else {
-            // The end or an error: the rest of the stream says which.
-            return Peeked::Pass(held);
+        let chunk = match stream.next().await {
+            Some(Ok(chunk)) => chunk,
+            Some(Err(e)) => return done(held, None, Some(e)),
+            None => return done(held, None, None),
         };
-        size += chunk.len();
+        total += chunk.len();
         held.push(chunk.clone());
         for &b in chunk.iter() {
             if b != b'\n' {
@@ -130,28 +152,35 @@ pub(super) async fn peek(stream: &mut IdleTimeout, headers: &HeaderMap, now: Dat
             let text = std::mem::take(&mut line);
             let text = text.strip_suffix(b"\r").unwrap_or(&text);
             let Some(data) = text.strip_prefix(b"data:") else {
+                counted += text.len() + 1;
                 continue;
             };
             let Ok(event) = serde_json::from_slice::<Value>(data.trim_ascii_start()) else {
-                return Peeked::Pass(held);
+                return done(held, None, None);
             };
             let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
             if PREAMBLE.contains(&kind) {
                 continue;
             }
-            let failed = (kind == "response.failed")
-                .then(|| event.pointer("/response/error"))
-                .flatten();
-            return match failed {
-                Some(error) if used_up(error) => {
-                    let at = bounded(now, error_reset(error, now).or_else(|| header_reset(headers)));
-                    Peeked::UsedUp(at, held)
-                }
-                _ => Peeked::Pass(held),
+            counted += text.len() + 1;
+            let failed = match kind {
+                // The Responses stream's `error` event carries its code and
+                // message itself; some servers nest them under `error`.
+                "error" => Some(
+                    event
+                        .get("error")
+                        .filter(|e| e.is_object())
+                        .unwrap_or(&event)
+                        .clone(),
+                ),
+                "response.failed" => Some(event.pointer("/response/error").cloned().unwrap_or(Value::Null)),
+                kind if !kind.starts_with("response.") => continue,
+                _ => None,
             };
+            return done(held, failed, None);
         }
-        if size > MAX_PEEK {
-            return Peeked::Pass(held);
+        if counted > MAX_PEEK || total > MAX_HELD {
+            return done(held, None, None);
         }
     }
 }

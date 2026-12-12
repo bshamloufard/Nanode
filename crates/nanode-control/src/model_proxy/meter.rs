@@ -637,6 +637,19 @@ impl Meter {
         p.plan_stored = None;
     }
 
+    /// The same call is sent again on the same credential, changed only so
+    /// the provider takes it (the reasoning it refused removed): the refused
+    /// attempt cost nothing and leaves no row, so the call is metered once.
+    pub(super) fn again(&mut self, request_bytes: usize) {
+        let Some(p) = &mut self.inner else {
+            return;
+        };
+        p.status = 0;
+        p.request_id = None;
+        p.reader = UsageReader::reading(BodyKind::None, p.dialect);
+        p.request_bytes = request_bytes;
+    }
+
     /// Write the row now (in the background). Later calls do nothing.
     pub(super) fn finish(&mut self) {
         let Some(mut p) = self.inner.take() else {

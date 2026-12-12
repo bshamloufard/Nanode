@@ -13,11 +13,18 @@
 //! `docs/contracts/daemon-protocol.md`).
 //!
 //! When OpenAI answers a plan call that the plan is used up, before any of
-//! the answer has gone to the sandbox (a 429, or a `response.failed` before
-//! any output, [`plan_limit`]), the plan is marked `limited` and the same
-//! call is made again on the user's OpenAI key, metered `user_key`; with no
-//! key the call is answered with the final usage-limit refusal
-//! ([`plan_used_up`]), which the harness does not retry.
+//! the answer has gone to the sandbox (a 429, or a `response.failed` or
+//! `error` event before any output, [`plan_limit`]), the plan is marked
+//! `limited` and the same call is made again on the user's OpenAI key,
+//! metered `user_key`; with no key the call is answered with the final
+//! usage-limit refusal ([`plan_used_up`]), which the harness does not
+//! retry. A plan OpenAI refuses (`subscription_sharing_user_not_eligible`)
+//! is marked `needs_sign_in` and the call goes on on the key the same way.
+//! Neither happens once the client has gone.
+//!
+//! When OpenAI refuses the encrypted reasoning a call sends back, made
+//! under the other of the user's two OpenAI accounts, the call is sent once
+//! more without it ([`reasoning`]), metered once.
 //!
 //! What crosses the boundary, and nothing else:
 //!
@@ -47,7 +54,8 @@
 //! `model_account_missing` (or, while a plan is used up and there is no key,
 //! the usage-limit refusal). When the provider refuses a user's credential
 //! (401, or a plan's `subscription_sharing_user_not_eligible`), the account
-//! is marked `needs_sign_in` and the call answers the same 403.
+//! is marked `needs_sign_in` and the call answers the same 403 (a plan's
+//! call goes on on the user's key first, when there is one).
 //!
 //! A thread may have `calls_per_thread` calls in flight; more are refused
 //! with 429 `rate_limited` before any database work. A call the client
@@ -58,6 +66,7 @@
 //! layer, nor under a body-size layer (it has its own 32 MiB limit).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -80,6 +89,7 @@ use crate::tokens::{TokenKind, TokenSigner};
 
 mod meter;
 mod plan_limit;
+mod reasoning;
 mod request;
 pub(crate) mod stream;
 
@@ -201,7 +211,7 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Everything the model proxy needs.
 #[derive(Clone)]
 pub struct ModelProxyState {
-    /// Settings (the model key, the provider's URL, allowed models).
+    /// Settings (the providers' URLs, allowed models).
     pub config: Arc<Config>,
     /// Verifies proxy tokens.
     pub signer: TokenSigner,
@@ -496,7 +506,14 @@ async fn call_credential(
         .map_err(|e| gate_refusal(&e))?
     {
         UserCredential::Usable(c) => c,
-        UserCredential::Limited { resets_at } => return Err(plan_used_up(resets_at)),
+        UserCredential::Limited { resets_at } => {
+            // Rare, so the second look is cheap: say why the key is no help.
+            let key = match s.backend.key_credential(grant.user_id, provider).await {
+                Ok(UserCredential::Refused) => NoKey::Refused,
+                _ => NoKey::None,
+            };
+            return Err(plan_used_up(resets_at, key));
+        }
         UserCredential::None | UserCredential::Refused => return Err(account_missing(provider)),
     };
     // Anything but Pi is held to the user's own key: a harness this build
@@ -511,6 +528,15 @@ async fn call_credential(
     Ok(credential)
 }
 
+/// Why a used-up plan's call has no key to go on with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoKey {
+    /// None is connected.
+    None,
+    /// The one connected is no longer accepted.
+    Refused,
+}
+
 /// The final answer to a call whose plan is used up when the user has no
 /// key of their own to go on with: 429 `usage_limit`, saying when the plan
 /// resets. Neither the harness nor its SDK may retry it, since it will not
@@ -519,14 +545,19 @@ async fn call_credential(
 /// `subscription_sharing_usage_limit_exceeded`, which Pi counts as a limit
 /// that is not retried, and which the daemon reports as the turn's
 /// `usage_limit` (harness-pi.md, Turns).
-fn plan_used_up(resets_at: chrono::DateTime<Utc>) -> Response {
+fn plan_used_up(resets_at: chrono::DateTime<Utc>, key: NoKey) -> Response {
+    let key = match key {
+        NoKey::None => "no OpenAI API key of yours is connected to go on with: connect one in Settings",
+        NoKey::Refused => {
+            "OpenAI no longer accepts your OpenAI API key to go on with: connect it again in Settings"
+        }
+    };
     let mut r = refuse(
         StatusCode::TOO_MANY_REQUESTS,
         codes::USAGE_LIMIT,
         format!(
             "The ChatGPT plan's usage limit is reached (subscription_sharing_usage_limit_exceeded) until {}, \
-             and no OpenAI API key of yours is connected to go on with: connect one in Settings, or wait for \
-             the plan to reset (https://chatgpt.com/settings/usage).",
+             and {key}, or wait for the plan to reset (https://chatgpt.com/settings/usage).",
             resets_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
         ),
     );
@@ -626,7 +657,6 @@ async fn handle(shared: &Shared, req: Request, wire: Wire) -> Result<Response, R
         )
         .map_err(|r| refuse(StatusCode::BAD_REQUEST, r.code, r.message))?;
         Some(OnKey {
-            state: s.clone(),
             body: key_body.body,
             rewritten: key_body.rewritten,
             max_tokens: key_body.max_tokens,
@@ -671,17 +701,20 @@ async fn handle(shared: &Shared, req: Request, wire: Wire) -> Result<Response, R
     // The call runs in its own task, so a client that goes away before the
     // provider answers does not cancel it half sent: the answer is then
     // dropped as it arrives (a stream stops; a JSON answer is read for its
-    // usage), and metered either way.
-    let upstream = match wire {
-        Wire::Anthropic => anthropic_request(
+    // usage), and metered either way. It is not made again, on the user's
+    // key or otherwise, once the client has gone.
+    let client = Client::default();
+    let _waiting = client.waiting();
+    let outgoing = match wire {
+        Wire::Anthropic => Outgoing::Built(anthropic_request(
             s,
             "/v1/messages",
             &parts.headers,
             &grant.harness,
             &credential,
             checked.body,
-        ),
-        Wire::OpenAi => openai_request(s, &credential, checked.body),
+        )),
+        Wire::OpenAi => Outgoing::Responses(checked.body),
     };
     let call = Call {
         idle: shared.limits.idle,
@@ -689,14 +722,15 @@ async fn handle(shared: &Shared, req: Request, wire: Wire) -> Result<Response, R
         user_id: grant.user_id,
         rewritten: checked.rewritten,
         wire,
-        backend: Arc::clone(&s.backend),
+        state: s.clone(),
         credential,
+        client,
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let answer = match forward(upstream, meter, call).await {
+        let answer = match forward(outgoing, meter, call).await {
             Forwarded::Answer(answer) => answer,
-            Forwarded::PlanUsedUp(used_up) => on_the_key(*used_up, on_key).await,
+            Forwarded::OffPlan(off) => on_the_key(*off, on_key).await,
         };
         // A client gone drops the answer here.
         let _ = tx.send(answer);
@@ -725,74 +759,142 @@ fn too_many_calls() -> Response {
     r
 }
 
+/// Whether the client still waits for a call's answer.
+#[derive(Clone, Default)]
+struct Client(Arc<AtomicBool>);
+
+impl Client {
+    fn gone(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Held by the request's own future, which is dropped when the client
+    /// goes away; dropped, it marks the client gone.
+    fn waiting(&self) -> Waiting {
+        Waiting(Arc::clone(&self.0))
+    }
+}
+
+/// See [`Client::waiting`].
+struct Waiting(Arc<AtomicBool>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// What a plan's call is made again with, on the user's key.
 struct OnKey {
-    state: ModelProxyState,
     /// The body as a key call sends it.
     body: Bytes,
     rewritten: bool,
     max_tokens: Option<i64>,
 }
 
-/// A plan's call found the plan used up before anything of the answer went
-/// to the sandbox: mark it `limited`, and make the same call again on the
-/// user's own key, metered `user_key`; with no key, answer
-/// [`plan_used_up`].
-async fn on_the_key(used_up: UsedUp, on_key: Option<OnKey>) -> Result<Response, Response> {
-    let UsedUp {
-        mut meter,
-        call,
-        resets_at,
-    } = used_up;
+/// A plan's call that cannot go on on the plan, found before anything of
+/// the answer went to the sandbox: make the same call again on the user's
+/// own key, metered `user_key` (decision 0033). The plan is marked
+/// `limited` when it is used up; a plan OpenAI refused is already marked.
+/// With no key, or once the client has gone, the call ends with the plan's
+/// own answer: [`plan_used_up`], or 403 `model_account_missing`.
+async fn on_the_key(off: OffPlan, on_key: Option<OnKey>) -> Result<Response, Response> {
+    let OffPlan { mut meter, call, why } = off;
     let provider = call.wire.provider();
     let thread_id = call.thread_id;
+    let backend = Arc::clone(&call.state.backend);
     meter.forget_plan();
-    if let Some(stored) = &call.credential.stored {
-        call.backend
+    if let (OffPlanWhy::UsedUp(resets_at), Some(stored)) = (why, &call.credential.stored) {
+        backend
             .plan_used_up(call.user_id, &provider, stored, resets_at)
             .await;
     }
-    let key = match call.backend.key_credential(call.user_id, &provider).await {
+    let ended = |key: NoKey| match why {
+        OffPlanWhy::UsedUp(resets_at) => plan_used_up(resets_at, key),
+        OffPlanWhy::Refused => account_missing(&provider),
+    };
+    let key = match backend.key_credential(call.user_id, &provider).await {
         Ok(UserCredential::Usable(key)) if key.paid_by == PaidBy::UserKey => key,
+        Ok(UserCredential::Refused) => {
+            tracing::info!(%thread_id, "model proxy: the plan cannot go on and the user's key is refused");
+            return Err(ended(NoKey::Refused));
+        }
         Ok(_) => {
-            tracing::info!(%thread_id, "model proxy: the plan is used up and there is no key to go on with");
-            return Err(plan_used_up(resets_at));
+            tracing::info!(%thread_id, "model proxy: the plan cannot go on and there is no key to go on with");
+            return Err(ended(NoKey::None));
         }
         Err(e) => return Err(gate_refusal(&e)),
     };
     let Some(on_key) = on_key else {
-        return Err(plan_used_up(resets_at));
+        return Err(ended(NoKey::None));
     };
-    tracing::info!(%thread_id, "model proxy: the plan is used up; the call goes on on the user's key");
+    if call.client.gone() {
+        // Nobody would read the answer, and the key's calls cost the user.
+        tracing::info!(%thread_id, "model proxy: the client has gone; the call is not made on the user's key");
+        return Err(ended(NoKey::None));
+    }
+    tracing::info!(%thread_id, "model proxy: the call goes on on the user's key");
     meter.retry(PaidBy::UserKey, on_key.body.len(), on_key.max_tokens);
-    let upstream = openai_request(&on_key.state, &key, on_key.body);
     let call = Call {
         rewritten: on_key.rewritten,
         credential: key,
         ..call
     };
-    match forward(upstream, meter, call).await {
+    match forward(Outgoing::Responses(on_key.body), meter, call).await {
         Forwarded::Answer(answer) => answer,
         // A key's call is never a plan's: not reached.
-        Forwarded::PlanUsedUp(used_up) => Err(plan_used_up(used_up.resets_at)),
+        Forwarded::OffPlan(_) => Err(ended(NoKey::None)),
     }
+}
+
+/// What is sent to the provider.
+enum Outgoing {
+    /// A request built once (Anthropic's).
+    Built(reqwest::RequestBuilder),
+    /// A Responses body, sent on the call's credential, and once more
+    /// without its encrypted reasoning if OpenAI refuses that
+    /// ([`reasoning`]).
+    Responses(Bytes),
 }
 
 /// What [`forward`] came to.
 enum Forwarded {
     /// The answer for the client.
     Answer(Result<Response, Response>),
-    /// A plan's call found the plan used up before any byte of the answer
-    /// went to the client.
-    PlanUsedUp(Box<UsedUp>),
+    /// A plan's call cannot go on on the plan, found before any byte of the
+    /// answer went to the client.
+    OffPlan(Box<OffPlan>),
 }
 
-/// A plan's call that found the plan used up: its meter and call, to go on
-/// on the user's key, and when the plan resets.
-struct UsedUp {
+/// A plan's call that cannot go on on the plan: its meter and call, to go
+/// on on the user's key, and why.
+struct OffPlan {
     meter: Meter,
     call: Call,
-    resets_at: chrono::DateTime<Utc>,
+    why: OffPlanWhy,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum OffPlanWhy {
+    /// The plan is used up until then.
+    UsedUp(chrono::DateTime<Utc>),
+    /// OpenAI no longer takes the plan (`subscription_sharing_user_not_eligible`).
+    Refused,
+}
+
+/// What [`send`] came to.
+enum Sent {
+    Forwarded(Forwarded),
+    /// OpenAI refused the encrypted reasoning the call replays, before any
+    /// byte of the answer went to the client: send `body` instead.
+    Again(Box<Again>),
+}
+
+struct Again {
+    meter: Meter,
+    call: Call,
+    /// The call's body without its encrypted reasoning.
+    body: Bytes,
 }
 
 /// What [`forward`] needs to know about the call.
@@ -802,8 +904,9 @@ struct Call {
     user_id: Uuid,
     rewritten: bool,
     wire: Wire,
-    backend: Arc<dyn ProxyBackend>,
+    state: ModelProxyState,
     credential: ModelCredential,
+    client: Client,
 }
 
 /// What an error answer says about the user's credential.
@@ -863,10 +966,70 @@ async fn error_body(resp: reqwest::Response, idle: Duration) -> Bytes {
     buf.freeze()
 }
 
+/// An answer read whole, passed on as the provider gave it.
+fn passed_on(status: StatusCode, headers: HeaderMap, body: Bytes) -> Response {
+    let mut out = Response::new(Body::from(body));
+    *out.status_mut() = status;
+    *out.headers_mut() = headers;
+    out
+}
+
 /// Send the call to the provider and turn its answer into the response for
-/// the client, metered. A plan's call that finds the plan used up before
-/// anything of the answer is sent comes back as [`Forwarded::PlanUsedUp`].
-async fn forward(upstream: reqwest::RequestBuilder, mut meter: Meter, call: Call) -> Forwarded {
+/// the client, metered. An OpenAI call whose replayed reasoning OpenAI
+/// refuses is sent once more without it, metered as one call. A plan's
+/// call that cannot go on on the plan, found before anything of the answer
+/// is sent, comes back as [`Forwarded::OffPlan`].
+async fn forward(outgoing: Outgoing, meter: Meter, call: Call) -> Forwarded {
+    let (upstream, body) = match outgoing {
+        Outgoing::Built(upstream) => (upstream, None),
+        Outgoing::Responses(body) => (
+            openai_request(&call.state, &call.credential, body.clone()),
+            Some(body),
+        ),
+    };
+    let again = match send(upstream, meter, call, body.as_deref()).await {
+        Sent::Forwarded(forwarded) => return forwarded,
+        Sent::Again(again) => again,
+    };
+    let Again {
+        mut meter,
+        call,
+        body,
+    } = *again;
+    let thread_id = call.thread_id;
+    if call.client.gone() {
+        tracing::info!(%thread_id, "model proxy: the client has gone; the call is not sent again");
+        return Forwarded::Answer(Err(reasoning_refused()));
+    }
+    tracing::info!(%thread_id, "model proxy: OpenAI refused the call's earlier reasoning; sending it again without");
+    meter.again(body.len());
+    let upstream = openai_request(&call.state, &call.credential, body);
+    match send(upstream, meter, call, None).await {
+        Sent::Forwarded(forwarded) => forwarded,
+        // Sent with nothing to take out, so not reached; were it, the
+        // refusal stands.
+        Sent::Again(_) => Forwarded::Answer(Err(reasoning_refused())),
+    }
+}
+
+/// 502 `model_error`: OpenAI refused the call's replayed reasoning.
+fn reasoning_refused() -> Response {
+    refuse(
+        StatusCode::BAD_GATEWAY,
+        codes::MODEL_ERROR,
+        "OpenAI refused the earlier reasoning the call sent back.",
+    )
+}
+
+/// One attempt at the call. `resend` is the body of an OpenAI call that
+/// may be sent again without its encrypted reasoning.
+async fn send(
+    upstream: reqwest::RequestBuilder,
+    mut meter: Meter,
+    call: Call,
+    resend: Option<&[u8]>,
+) -> Sent {
+    let done = |answer| Sent::Forwarded(Forwarded::Answer(answer));
     let (idle, thread_id, rewritten) = (call.idle, call.thread_id, call.rewritten);
     let sent = tokio::time::timeout(idle, upstream.send()).await;
     let resp = match sent {
@@ -875,7 +1038,7 @@ async fn forward(upstream: reqwest::RequestBuilder, mut meter: Meter, call: Call
             // The error names the provider's URL, which holds no credential.
             tracing::warn!(%thread_id, error = %e, "model proxy: provider unreachable");
             drop(meter);
-            return Forwarded::Answer(Err(refuse(
+            return done(Err(refuse(
                 StatusCode::BAD_GATEWAY,
                 codes::MODEL_ERROR,
                 "The model provider could not be reached.",
@@ -884,7 +1047,7 @@ async fn forward(upstream: reqwest::RequestBuilder, mut meter: Meter, call: Call
         Err(_) => {
             tracing::warn!(%thread_id, "model proxy: provider sent no answer in time");
             drop(meter);
-            return Forwarded::Answer(Err(refuse(
+            return done(Err(refuse(
                 StatusCode::GATEWAY_TIMEOUT,
                 codes::MODEL_ERROR,
                 "The model provider did not answer in time.",
@@ -910,7 +1073,7 @@ async fn forward(upstream: reqwest::RequestBuilder, mut meter: Meter, call: Call
         // Redirects are never followed or handed to the sandbox.
         meter.answered(status.as_u16(), request_id, BodyKind::None);
         drop(meter);
-        return Forwarded::Answer(Err(refuse(
+        return done(Err(refuse(
             StatusCode::BAD_GATEWAY,
             codes::MODEL_ERROR,
             "The model provider answered with a redirect.",
@@ -936,89 +1099,101 @@ async fn forward(upstream: reqwest::RequestBuilder, mut meter: Meter, call: Call
     meter.answered(status.as_u16(), request_id, kind);
 
     let headers = response_headers(resp.headers());
+    let upstream_headers = resp.headers().clone();
     let plan = call.credential.paid_by == PaidBy::Plan;
+    let off_plan =
+        |meter, call, why| Sent::Forwarded(Forwarded::OffPlan(Box::new(OffPlan { meter, call, why })));
     if plan && status == StatusCode::TOO_MANY_REQUESTS {
         // Read, to tell the plan's end from a rate limit.
-        let upstream_headers = resp.headers().clone();
         let body = error_body(resp, idle).await;
         if let Some(resets_at) = plan_limit::from_answer(&upstream_headers, &body, Utc::now()) {
             tracing::info!(%thread_id, %resets_at, "model proxy: the plan is used up");
-            return Forwarded::PlanUsedUp(Box::new(UsedUp {
-                meter,
-                call,
-                resets_at,
-            }));
+            return off_plan(meter, call, OffPlanWhy::UsedUp(resets_at));
         }
         drop(meter);
-        let mut out = Response::new(Body::from(body));
-        *out.status_mut() = status;
-        *out.headers_mut() = headers;
-        return Forwarded::Answer(Ok(out));
+        return done(Ok(passed_on(status, headers, body)));
+    }
+    if status == StatusCode::BAD_REQUEST
+        && let Some(resend) = resend
+    {
+        // Read, to tell refused reasoning from other errors.
+        let body = error_body(resp, idle).await;
+        if reasoning::refused_answer(&body)
+            && let Some(body) = reasoning::without(resend)
+        {
+            return Sent::Again(Box::new(Again { meter, call, body }));
+        }
+        drop(meter);
+        return done(Ok(passed_on(status, headers, body)));
     }
     if (status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN)
         && call.credential.stored.is_some()
     {
         // Read, to tell a refused credential from other errors.
         let body = error_body(resp, idle).await;
-        drop(meter);
         let provider = call.wire.provider();
         if let Some(refusal) = credential_refused(status, &call.credential, &body)
             && let Some(stored) = &call.credential.stored
         {
             tracing::info!(%thread_id, status = status.as_u16(), ?refusal, "model proxy: the provider refused the user's credential");
-            return Forwarded::Answer(Err(match refusal {
+            let backend = &call.state.backend;
+            match refusal {
                 Refusal::Account => {
-                    call.backend
-                        .credential_refused(call.user_id, &provider, stored)
-                        .await;
-                    account_missing(&provider)
+                    backend.credential_refused(call.user_id, &provider, stored).await;
+                    if plan {
+                        // The plan is gone, the user's key may not be.
+                        return off_plan(meter, call, OffPlanWhy::Refused);
+                    }
+                    drop(meter);
+                    return done(Err(account_missing(&provider)));
                 }
                 Refusal::Token => {
-                    call.backend
-                        .credential_expired(call.user_id, &provider, stored)
-                        .await;
-                    token_lapsed()
+                    backend.credential_expired(call.user_id, &provider, stored).await;
+                    drop(meter);
+                    return done(Err(token_lapsed()));
                 }
-            }));
+            }
         }
-        let mut out = Response::new(Body::from(body));
-        *out.status_mut() = status;
-        *out.headers_mut() = headers;
-        return Forwarded::Answer(Ok(out));
+        drop(meter);
+        return done(Ok(passed_on(status, headers, body)));
     }
-    let upstream_headers = resp.headers().clone();
     let mut stream = IdleTimeout::new(resp.bytes_stream(), idle);
-    let held = if plan && kind == BodyKind::Sse {
-        // Held back until the first event past the preamble, so the plan's
-        // end before any output is caught while the call can still go on
-        // on the user's key.
-        match plan_limit::peek(&mut stream, &upstream_headers, Utc::now()).await {
-            plan_limit::Peeked::UsedUp(resets_at, read) => {
-                for chunk in &read {
+    let (held, cut) = if kind == BodyKind::Sse && (plan || resend.is_some()) {
+        // Held back until the first event past the preamble, so a failure
+        // before any output (the plan's end, or the replayed reasoning
+        // refused) is caught while the call can still go on.
+        let peeked = plan_limit::peek(&mut stream).await;
+        if let Some(error) = &peeked.failed {
+            if plan && plan_limit::used_up(error) {
+                let resets_at = plan_limit::reset_of(error, &upstream_headers, Utc::now());
+                for chunk in &peeked.held {
                     meter.observe(chunk);
                 }
                 tracing::info!(%thread_id, %resets_at, "model proxy: the plan is used up");
-                return Forwarded::PlanUsedUp(Box::new(UsedUp {
-                    meter,
-                    call,
-                    resets_at,
-                }));
+                return off_plan(meter, call, OffPlanWhy::UsedUp(resets_at));
             }
-            plan_limit::Peeked::Pass(held) => held,
+            if reasoning::refused(error)
+                && let Some(body) = resend.and_then(reasoning::without)
+            {
+                return Sent::Again(Box::new(Again { meter, call, body }));
+            }
         }
+        (peeked.held, peeked.cut)
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
-    let body = if held.is_empty() {
+    let body = if held.is_empty() && cut.is_none() {
         Metered::new(stream, meter)
     } else {
-        let chunks = futures_util::stream::iter(held.into_iter().map(Ok::<_, std::io::Error>)).chain(stream);
+        // What was held, then the read error that cut it if one did (so
+        // the client sees the body cut short, not ended), then the rest.
+        let chunks = futures_util::stream::iter(held.into_iter().map(Ok).chain(cut.map(Err))).chain(stream);
         Metered::new(IdleTimeout::new(chunks, idle), meter)
     };
     let mut out = Response::new(Body::from_stream(body));
     *out.status_mut() = status;
     *out.headers_mut() = headers;
-    Forwarded::Answer(Ok(out))
+    done(Ok(out))
 }
 
 fn anthropic_request(
