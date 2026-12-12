@@ -8,6 +8,8 @@ What a user message does depends on its text:
            as Claude Code reports it; on a key: an ordinary answer
   NORESET  on the plan: the limit with no reset time, and from then on
            every message on the plan meets it
+  REFUSED  on the plan: Anthropic refuses the token (authentication_failed);
+           on a key: an ordinary answer
   OVERAGE  on the plan: a rejected rate_limit_event, then an ordinary
            answer (the run goes on, on usage credits)
   CRASHKEY on the key: the first process on the key exits at once
@@ -157,6 +159,11 @@ for line in lines:
         out({"type": "rate_limit_event", "rate_limit_info": info, "session_id": SESSION})
         out({"type": "assistant", "message": {"id": str(uuid.uuid4()), "model": "<synthetic>", "role": "assistant", "content": [{"type": "text", "text": line}]}, "parent_tool_use_id": None, "error": "rate_limit", "is_api_error_message": True, "api_error_status": 429, "api_error": "usage_limit_reached", "api_error_params": {"rate_limit_info": info, "plan_limit_line": line}})
         result(True, line, api_error_status=429, api_error="usage_limit_reached")
+        continue
+    if PLAN and "REFUSED" in text:
+        line = "Invalid API key · Please run /login"
+        out({"type": "assistant", "message": {"id": str(uuid.uuid4()), "model": "<synthetic>", "role": "assistant", "content": [{"type": "text", "text": line}]}, "parent_tool_use_id": None, "error": "authentication_failed", "is_api_error_message": True, "api_error_status": 401})
+        result(True, line, api_error_status=401)
         continue
     if "OVERAGE" in text and PLAN:
         out({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": int(time.time()) + 3600, "rateLimitType": "five_hour", "isUsingOverage": True}, "session_id": SESSION})

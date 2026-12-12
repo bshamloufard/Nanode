@@ -75,7 +75,7 @@ credential, never the operator's key.
    list, in a capsule or in a log. The control plane checks only its
    shape (`sk-ant-oat`, no whitespace, at most 512 bytes); the first
    run in a machine is the real check, and a token Anthropic refuses
-   marks the plan `needs_sign_in`.
+   marks the plan `needs_sign_in`; the turn goes on on the user's key.
 
 3. **The binary is the published one, unmodified,** pinned to a version
    in the sandbox image with updates off. Nanode removes and restricts

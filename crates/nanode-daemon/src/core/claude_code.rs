@@ -11,7 +11,7 @@ use nanode_proto::Harness;
 use nanode_proto::daemon::{ClaudePlanGetResult, ClaudePlanReportParams};
 
 use super::*;
-use crate::claude::{self, BeforeRun, Heard, Permission, RunEnd, Translator};
+use crate::claude::{self, BeforeRun, Heard, Permission, RunEnd, Translator, Why};
 use crate::harness::{Process, Running};
 
 /// What a subagent gets from the tools that are the main agent's alone.
@@ -48,9 +48,9 @@ pub(super) struct ClaudeState {
     /// The running process is being stopped on purpose: its exit starts
     /// the next one, and is no crash.
     restarting: bool,
-    /// The open turn goes on in the next process (the plan ran out and the
-    /// user has a key): once it is ready it is told to carry on.
-    pub(super) switching: bool,
+    /// The open turn goes on in the next process on the user's key, and
+    /// why it left the plan: once it is ready it is told to carry on.
+    pub(super) switching: Option<Why>,
     /// The end of a run waits for its background tasks.
     settling: bool,
     /// Background-task notices taken within a run that ended before they
@@ -187,9 +187,9 @@ impl Core {
         });
         // Only a turn still open is carried on.
         if self.turn.is_none() {
-            self.claude.switching = false;
+            self.claude.switching = None;
         }
-        let translator = if self.claude.switching {
+        let translator = if self.claude.switching.is_some() {
             Translator::resuming()
         } else {
             Translator::default()
@@ -207,11 +207,11 @@ impl Core {
 
     /// Stops the running `claude` on purpose; its exit starts the next one
     /// (with `--resume`). With `switching`, the open turn goes on in it.
-    fn restart_claude(&mut self, switching: bool) {
+    fn restart_claude(&mut self, switching: Option<Why>) {
         let Some(running) = self.pi.take() else {
             return;
         };
-        tracing::info!(switching, "restarting Claude Code");
+        tracing::info!(?switching, "restarting Claude Code");
         self.claude.restarting = true;
         self.claude.switching = switching;
         self.calls.set_main_pid(None);
@@ -234,7 +234,7 @@ impl Core {
         tracing::info!("Claude Code stopped for a restart");
         if self.stopping || self.harness_blocked {
             // The turn it was to carry on ends as a crash would end it.
-            self.claude.switching = false;
+            self.claude.switching = None;
             return false;
         }
         self.start_pi();
@@ -259,7 +259,7 @@ impl Core {
                 true
             }
             BeforeRun::Restart => {
-                self.restart_claude(false);
+                self.restart_claude(None);
                 true
             }
             BeforeRun::Go if model_changed => {
@@ -269,7 +269,7 @@ impl Core {
                 } else if let Some(model) = self.model_due() {
                     tracing::info!(from = ?self.pi_model, to = %model, "Claude Code restarts on the thread's new model");
                     self.pi_model = Some(model);
-                    self.restart_claude(false);
+                    self.restart_claude(None);
                 }
                 true
             }
@@ -284,16 +284,20 @@ impl Core {
     /// `get_state` was answered: a process that carries on a turn is told
     /// to.
     pub(super) fn on_claude_ready(&mut self) {
-        if !std::mem::take(&mut self.claude.switching) {
+        let Some(why) = self.claude.switching.take() else {
             return;
-        }
+        };
         // An abort that came meanwhile ends the run (the translator is
         // idle once Claude Code answers the interrupt): nothing new starts.
         if self.turn.is_none() || self.aborting {
             return;
         }
         if let Some(running) = self.pi.as_mut() {
-            let records = running.send(&json!({"type": "continue", "message": claude::CONTINUE_ON_KEY}));
+            let message = match why {
+                Why::Limited => claude::CONTINUE_ON_KEY,
+                Why::Refused => claude::CONTINUE_ON_KEY_REFUSED,
+            };
+            let records = running.send(&json!({"type": "continue", "message": message}));
             self.on_records(records);
         }
     }
@@ -470,24 +474,32 @@ impl Core {
             self.report_plan(report);
         }
         match end {
-            RunEnd::SwitchToKey => {
-                let resets_at = self.claude.plan.resets_at();
-                let when = resets_at
-                    .map(|r| format!(" until {}", r.format("%Y-%m-%d %H:%M UTC")))
-                    .unwrap_or_default();
-                self.notice(
-                    NoticeLevel::Warning,
-                    codes::MODEL_RETRY,
-                    &format!(
-                        "The Claude plan's usage limit is reached{when}; this run goes on on your own Anthropic API key"
-                    ),
-                );
+            RunEnd::SwitchToKey(why) => {
+                let message = match why {
+                    Why::Limited => {
+                        let when = self
+                            .claude
+                            .plan
+                            .resets_at()
+                            .map(|r| format!(" until {}", r.format("%Y-%m-%d %H:%M UTC")))
+                            .unwrap_or_default();
+                        format!(
+                            "The Claude plan's usage limit is reached{when}; this run goes on on your own Anthropic API key"
+                        )
+                    }
+                    Why::Refused => {
+                        "Anthropic refused the Claude plan's sign-in; this run goes on on your own \
+                                     Anthropic API key. Connect the plan again on the Models page"
+                            .to_owned()
+                    }
+                };
+                self.notice(NoticeLevel::Warning, codes::MODEL_RETRY, &message);
                 // What ran in the run so far is over; the turn stays open.
                 self.cancel_approvals();
                 self.end_children("the harness switched credentials");
                 let outs = self.items.close_all(&self.redactor);
                 self.emit_outs(outs);
-                self.restart_claude(true);
+                self.restart_claude(Some(why));
             }
             RunEnd::Finish(failure) => {
                 if let Some(turn) = self.turn.as_mut() {
@@ -553,8 +565,8 @@ impl Core {
         if self.turn.is_none() {
             return false;
         }
-        if self.claude.switching && self.pi.is_none() {
-            self.claude.switching = false;
+        if self.claude.switching.is_some() && self.pi.is_none() {
+            self.claude.switching = None;
             self.on_settled(true);
             return true;
         }

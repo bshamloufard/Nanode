@@ -218,10 +218,13 @@ reports `ok`.
 ### A refused token
 
 An assistant message with `error: "authentication_failed"` on the plan
-reports `refused` and ends the turn `failed` with
-`model_account_missing`; the plan is asked again before the next run (the
-control plane marks it `needs_sign_in` and stops giving the token, so
-the next process starts on the key if there is one).
+reports `refused`; the control plane marks the plan `needs_sign_in` and
+stops giving the token, and the daemon does not use that token again
+(the plan's `connected_at`) until the user connects another. When the run ends,
+a user with a key goes on in the same turn on the key, as for the
+plan's limit (above), with the notice and the message saying the plan's
+sign-in was refused; the turn still switches once. With no key, the
+turn ends `failed` with `model_account_missing`.
 
 ## Inputs
 

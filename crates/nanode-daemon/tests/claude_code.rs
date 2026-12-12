@@ -175,6 +175,37 @@ async fn a_plan_used_up_goes_on_on_the_key_in_the_same_turn() {
 }
 
 #[tokio::test]
+async fn a_refused_plan_token_goes_on_on_the_key_in_the_same_turn() {
+    let (cp, _sb, _daemon, claude) = start(true).await;
+    cp.input(1, MessageMode::Queue, "REFUSED now");
+    let done = cp.wait_event("turn.completed", |_| true).await;
+    assert_eq!(done.data["status"], "completed", "{:?}", done.data);
+    let reported = reports(&cp);
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    assert_eq!(reported[0].status, ClaudePlanReportStatus::Refused);
+    cp.wait_event("notice", |e| e.data["code"] == "model_retry").await;
+    let s = starts(&claude);
+    assert_eq!(s.len(), 2, "{s:?}");
+    assert_eq!(s[1]["plan"], false, "the second start is on the key");
+    let log = fake_log(&claude);
+    let told: Vec<&str> = log.iter().filter_map(|e| e["user"].as_str()).collect();
+    assert!(
+        told.last().is_some_and(|t| t.contains("refused")),
+        "the new process was told to carry on: {told:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_plan_token_with_no_key_fails_the_turn() {
+    let (cp, _sb, _daemon, claude) = start(false).await;
+    cp.input(1, MessageMode::Queue, "REFUSED now");
+    let done = cp.wait_event("turn.completed", |_| true).await;
+    assert_eq!(done.data["status"], "failed");
+    assert_eq!(done.data["error"]["code"], "model_account_missing");
+    assert_eq!(starts(&claude).len(), 1, "no restart without a key");
+}
+
+#[tokio::test]
 async fn without_a_key_the_turn_fails_naming_the_reset() {
     let (cp, _sb, _daemon, claude) = start(false).await;
     cp.input(1, MessageMode::Queue, "LIMIT now");

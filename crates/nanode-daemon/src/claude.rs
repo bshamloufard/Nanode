@@ -88,6 +88,10 @@ pub const DISALLOWED_ON_KEY: &[&str] = &["WebSearch"];
 pub const CONTINUE_ON_KEY: &str = "[Nanode: the user's Claude plan reached its usage limit, so this run goes on \
      on the user's own Anthropic API key. Nothing was lost. Carry on with the task from where you stopped.]";
 
+/// The same, when Anthropic refused the plan's token.
+pub const CONTINUE_ON_KEY_REFUSED: &str = "[Nanode: Anthropic refused the user's Claude plan sign-in, so this run \
+     goes on on the user's own Anthropic API key. Nothing was lost. Carry on with the task from where you stopped.]";
+
 // ---- Launch ---------------------------------------------------------------
 
 /// Which credential a `claude` process runs on.
@@ -999,9 +1003,16 @@ pub enum BeforeRun {
 pub enum RunEnd {
     /// The turn ends; with this failure when set.
     Finish(Option<ErrorInfo>),
-    /// The plan ran out and the user has a key: the same turn goes on in
-    /// a new process on the key.
-    SwitchToKey,
+    /// The plan ran out, or its token was refused, and the user has a
+    /// key: the same turn goes on in a new process on the key.
+    SwitchToKey(Why),
+}
+
+/// Why a turn left the plan for the key.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Why {
+    Limited,
+    Refused,
 }
 
 /// How long a plan found used up is taken to stay used up when Claude Code
@@ -1031,6 +1042,10 @@ pub struct Plan {
     /// or [`ASSUMED_RESET`] from when it found it): the plan is not used
     /// again before, whatever an answer says, unless a change clears it.
     used_up_until: Option<DateTime<Utc>>,
+    /// When the plan Anthropic refused was connected: its token is not
+    /// used again, whatever an answer says, until the user connects
+    /// another (a new `connected_at`).
+    refused: Option<DateTime<Utc>>,
     /// The reset Claude Code last gave, when it was ahead: the one a
     /// message names (an assumed one is not named).
     told_reset: Option<DateTime<Utc>>,
@@ -1082,7 +1097,8 @@ impl Plan {
     pub fn wanted(&self, now: DateTime<Utc>, forwarder: SocketAddr) -> Credential {
         let answer = self.answer.as_ref();
         let key = Credential::Key { forwarder };
-        let Some(token) = answer.and_then(|a| a.token.clone()) else {
+        let refused = |a: &&ClaudePlanGetResult| a.connected_at.is_some() && a.connected_at == self.refused;
+        let Some(token) = answer.filter(|a| !refused(a)).and_then(|a| a.token.clone()) else {
             return key;
         };
         let user_key = answer.is_some_and(|a| a.user_key);
@@ -1167,6 +1183,7 @@ impl Plan {
             return None;
         }
         self.refused_in_run = true;
+        self.refused = self.connected_at;
         self.bad_known = true;
         self.stale = true;
         self.report(ClaudePlanReportStatus::Refused, None)
@@ -1178,6 +1195,9 @@ impl Plan {
         let limited = std::mem::take(&mut self.limited_in_run);
         let refused = std::mem::take(&mut self.refused_in_run);
         if refused {
+            if !aborted && self.may_switch() {
+                return (RunEnd::SwitchToKey(Why::Refused), None);
+            }
             let error = ErrorInfo::new(
                 codes::MODEL_ACCOUNT_MISSING,
                 "Anthropic refused the Claude plan's token; connect the plan again on the Models page",
@@ -1188,10 +1208,8 @@ impl Plan {
             if aborted {
                 return (RunEnd::Finish(None), None);
             }
-            // Once a turn: a key that cannot go on either ends it.
-            if self.answer.as_ref().is_some_and(|a| a.user_key) && !self.switched_in_turn {
-                self.switched_in_turn = true;
-                return (RunEnd::SwitchToKey, None);
+            if self.may_switch() {
+                return (RunEnd::SwitchToKey(Why::Limited), None);
             }
             let told = self
                 .answer
@@ -1213,6 +1231,14 @@ impl Plan {
             );
         }
         (RunEnd::Finish(None), None)
+    }
+
+    /// Whether the turn may leave the plan for the key, which it then
+    /// does: once a turn, so that a key that cannot go on either ends it.
+    fn may_switch(&mut self) -> bool {
+        let may = self.answer.as_ref().is_some_and(|a| a.user_key) && !self.switched_in_turn;
+        self.switched_in_turn |= may;
+        may
     }
 
     /// When the plan resets, as last known: the control plane's or this
@@ -1734,7 +1760,10 @@ mod tests {
             })
         );
         assert_eq!(plan.on_limited(Some(reset), now), None);
-        assert_eq!(plan.on_run_end(false, true), (RunEnd::SwitchToKey, None));
+        assert_eq!(
+            plan.on_run_end(false, true),
+            (RunEnd::SwitchToKey(Why::Limited), None)
+        );
         assert_eq!(plan.wanted(now, fwd()), Credential::Key { forwarder: fwd() });
         // Asked again before the start, even if the control plane has not
         // taken the report yet: the reset Claude Code gave stands.
@@ -1809,7 +1838,10 @@ mod tests {
             plan.limited_in_run = false;
         }
         plan.on_limited(None, now);
-        assert_eq!(plan.on_run_end(false, true), (RunEnd::SwitchToKey, None));
+        assert_eq!(
+            plan.on_run_end(false, true),
+            (RunEnd::SwitchToKey(Why::Limited), None)
+        );
         let key = Credential::Key { forwarder: fwd() };
         assert_eq!(plan.wanted(now, fwd()), key);
         // An answer that knows of no limit does not bring the plan back...
@@ -1835,7 +1867,10 @@ mod tests {
         plan.turn_started();
         plan.started(Credential::Plan(Secret::new("sk-ant-oat01-fake-dummy")));
         plan.on_limited(None, now);
-        assert_eq!(plan.on_run_end(false, true), (RunEnd::SwitchToKey, None));
+        assert_eq!(
+            plan.on_run_end(false, true),
+            (RunEnd::SwitchToKey(Why::Limited), None)
+        );
 
         // After the assumed reset, the plan again.
         let later = now + ASSUMED_RESET + chrono::TimeDelta::minutes(1);
@@ -1861,10 +1896,27 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_token_ends_the_turn_and_asks_again() {
+    fn a_refused_token_goes_on_on_the_key_in_the_same_turn() {
         let now = Utc::now();
         let mut plan = Plan::default();
         plan.on_answer(Some(answer(true, None, true)));
+        plan.started(plan.wanted(now, fwd()));
+        assert!(plan.on_auth_failed().is_some());
+        assert_eq!(
+            plan.on_run_end(false, true),
+            (RunEnd::SwitchToKey(Why::Refused), None)
+        );
+        // The new process starts on the key, without asking first.
+        assert_eq!(plan.wanted(now, fwd()), Credential::Key { forwarder: fwd() });
+        plan.started(plan.wanted(now, fwd()));
+        assert_eq!(plan.mode(), Some(Mode::Key));
+    }
+
+    #[test]
+    fn a_refused_token_with_no_key_ends_the_turn_and_asks_again() {
+        let now = Utc::now();
+        let mut plan = Plan::default();
+        plan.on_answer(Some(answer(true, None, false)));
         plan.started(plan.wanted(now, fwd()));
         assert_eq!(
             plan.on_auth_failed().map(|r| r.status),
