@@ -8,6 +8,8 @@
 //! - `POST /v1/model-accounts/openai/chatgpt` and `…/finish`: OpenAI's
 //!   sign-in ([`chatgpt`]).
 //! - `DELETE /v1/model-accounts/{provider}`.
+//! - `PUT` and `DELETE /v1/model-accounts/anthropic/claude-plan`: a Claude
+//!   plan, for Claude Code threads ([`claude_plan`]; decision 0032).
 //!
 //! [`credential`] is what the model proxy asks for each call: the user's
 //! key or access token, a ChatGPT sign-in refreshed first when its access
@@ -16,6 +18,7 @@
 //! leave the control plane but to the provider.
 
 pub mod chatgpt;
+pub mod claude_plan;
 
 use std::time::Duration;
 
@@ -35,7 +38,7 @@ use crate::core::Core;
 use crate::error::{ApiError, ApiResult};
 use crate::seams::{ModelCredential, PaidBy, UserCredential};
 use crate::secrets::KeyRing;
-use crate::store::{ModelAccountRow, NewModelAccount, SealedSecret};
+use crate::store::{ClaudePlanRow, ModelAccountRow, NewModelAccount, SealedSecret};
 
 /// The associated data's prefix for a sealed model-account credential;
 /// with the user's id and the provider.
@@ -53,6 +56,8 @@ pub struct ModelAccounts {
     key_checks: crate::rate::PerMinute,
     /// Each user's ChatGPT sign-ins started in the last minute.
     sign_ins: crate::rate::PerMinute,
+    /// Each user's Claude plan tokens put in the last minute.
+    plan_puts: crate::rate::PerMinute,
 }
 
 impl std::fmt::Debug for ModelAccounts {
@@ -68,6 +73,7 @@ impl ModelAccounts {
             http,
             key_checks: crate::rate::PerMinute::default(),
             sign_ins: crate::rate::PerMinute::default(),
+            plan_puts: crate::rate::PerMinute::default(),
         }
     }
 }
@@ -78,6 +84,10 @@ pub fn routes() -> Router<Core> {
         .route("/v1/model-accounts", get(list))
         .route("/v1/model-accounts/{provider}", delete(disconnect))
         .route("/v1/model-accounts/{provider}/api-key", put(put_api_key))
+        .route(
+            "/v1/model-accounts/{provider}/claude-plan",
+            put(claude_plan::put).delete(claude_plan::delete),
+        )
         .route("/v1/model-accounts/openai/chatgpt", post(chatgpt::start))
         .route("/v1/model-accounts/openai/chatgpt/finish", post(chatgpt::finish))
 }
@@ -155,17 +165,23 @@ fn provider_name(p: &ModelProvider) -> &str {
     }
 }
 
-/// The page's view of one provider and the user's account with it.
+/// The page's view of one provider, the user's account with it, and for
+/// Anthropic the user's Claude plan.
 pub(crate) fn provider_account(
     core: &Core,
     provider: &ModelProvider,
     row: Option<&ModelAccountRow>,
+    plan: Option<&ClaudePlanRow>,
 ) -> ProviderAccount {
     let mut methods = Vec::new();
     if *provider == ModelProvider::Openai && core.config.openai.chatgpt_sign_in {
         methods.push(ModelAccountKind::Chatgpt);
     }
     methods.push(ModelAccountKind::ApiKey);
+    let anthropic = *provider == ModelProvider::Anthropic;
+    if anthropic && claude_plan::offered(core) {
+        methods.push(ModelAccountKind::ClaudePlan);
+    }
     ProviderAccount {
         provider: provider.clone(),
         name: provider_name(provider).to_owned(),
@@ -178,7 +194,9 @@ pub(crate) fn provider_account(
             connected_at: r.connected_at,
             status: ModelAccountStatus::from(r.status.as_str()),
         }),
-        claude_plan: None,
+        // Shown while it exists, also when the server stopped offering
+        // Claude Code, so the user can see it and remove it.
+        claude_plan: plan.filter(|_| anthropic).map(claude_plan::view),
     }
 }
 
@@ -202,14 +220,50 @@ pub fn can_run(core: &Core, accounts: &[ModelAccountRow], provider: &ModelProvid
     }
 }
 
+/// Whether a new thread on `provider`'s model can run now: as [`can_run`]
+/// says, or for Anthropic on the user's Claude plan, which makes it a
+/// Claude Code thread ([`claude_plan::harness_for`]).
+pub fn can_start(
+    core: &Core,
+    accounts: &[ModelAccountRow],
+    plan: Option<&ClaudePlanRow>,
+    provider: &ModelProvider,
+) -> bool {
+    can_run(core, accounts, provider)
+        || (*provider == ModelProvider::Anthropic && claude_plan::usable(core, plan))
+}
+
+/// Who asks whether a model can run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunFor<'a> {
+    /// A thread being created ([`can_start`]).
+    NewThread,
+    /// A thread that exists, run by this harness.
+    Thread(&'a nanode_proto::Harness),
+}
+
 /// Whether `user_id` can run `model` now (an allowed model whose provider
-/// [`can_run`]).
-pub async fn can_run_model(core: &Core, user_id: Uuid, model: &str) -> ApiResult<bool> {
+/// [`can_start`], or for an existing thread, its harness can run). A
+/// `claude_code` thread runs Anthropic's models only, on the plan or the
+/// user's own key.
+pub async fn can_run_model(core: &Core, user_id: Uuid, model: &str, run_for: RunFor<'_>) -> ApiResult<bool> {
     let Some(provider) = core.config.model_provider(model) else {
         return Ok(false);
     };
     let accounts = core.store.model_accounts(user_id).await?;
-    Ok(can_run(core, &accounts, &provider))
+    Ok(match run_for {
+        RunFor::Thread(nanode_proto::Harness::ClaudeCode) => {
+            provider == ModelProvider::Anthropic && {
+                let plan = core.store.claude_plan(user_id).await?;
+                claude_plan::claude_code_can_run(core, &accounts, plan.as_ref())
+            }
+        }
+        RunFor::Thread(_) => can_run(core, &accounts, &provider),
+        RunFor::NewThread => {
+            let plan = core.store.claude_plan(user_id).await?;
+            can_start(core, &accounts, plan.as_ref(), &provider)
+        }
+    })
 }
 
 /// The model of a thread made with none: the user's default model, else
@@ -218,12 +272,15 @@ pub async fn can_run_model(core: &Core, user_id: Uuid, model: &str) -> ApiResult
 pub async fn default_model(core: &Core, user_id: Uuid) -> Result<Option<String>, crate::store::StoreError> {
     let chosen = core.store.settings(user_id).await?.and_then(|s| s.default_model);
     let accounts = core.store.model_accounts(user_id).await?;
+    let plan = core.store.claude_plan(user_id).await?;
     let runnable = |m: &str| {
         core.config
             .model_provider(m)
-            .is_some_and(|p| can_run(core, &accounts, &p))
+            .is_some_and(|p| can_start(core, &accounts, plan.as_ref(), &p))
     };
-    let listed = crate::models::list(core.config.models(), |p| can_run(core, &accounts, p));
+    let listed = crate::models::list(core.config.models(), |p| {
+        can_start(core, &accounts, plan.as_ref(), p)
+    });
     Ok(chosen
         .into_iter()
         .chain([core.config.default_model.clone()])
@@ -241,11 +298,19 @@ pub fn account_missing(model: &str) -> ApiError {
 
 async fn list(State(core): State<Core>, User(user_id): User) -> ApiResult<Response> {
     let rows = core.store.model_accounts(user_id).await?;
+    let plan = core.store.claude_plan(user_id).await?;
     let providers = core
         .config
         .providers()
         .iter()
-        .map(|p| provider_account(&core, p, rows.iter().find(|r| r.provider == p.as_str())))
+        .map(|p| {
+            provider_account(
+                &core,
+                p,
+                rows.iter().find(|r| r.provider == p.as_str()),
+                plan.as_ref(),
+            )
+        })
         .collect();
     Ok(axum::Json(ModelAccountList { providers }).into_response())
 }
@@ -294,7 +359,15 @@ async fn put_api_key(
         )
         .await?;
     tracing::info!(%user_id, provider = provider.as_str(), "model account connected with a key");
-    Ok(axum::Json(provider_account(&core, &provider, Some(&row))).into_response())
+    let plan = if provider == ModelProvider::Anthropic {
+        // A Claude Code thread falls back to this key when its plan is
+        // used up: its daemon asks `claude_plan.get` again.
+        claude_plan::tell_daemons(&core, user_id).await;
+        core.store.claude_plan(user_id).await?
+    } else {
+        None
+    };
+    Ok(axum::Json(provider_account(&core, &provider, Some(&row), plan.as_ref())).into_response())
 }
 
 /// What a person recognises a key by: its first characters and last four,
@@ -374,6 +447,9 @@ async fn disconnect(
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
     tracing::info!(%user_id, provider = provider.as_str(), kind = %row.kind, "model account disconnected");
+    if provider == ModelProvider::Anthropic {
+        claude_plan::tell_daemons(&core, user_id).await;
+    }
     if row.kind == ModelAccountKind::Chatgpt.as_str()
         && let Some(ring) = ring
         && let Some(tokens) =

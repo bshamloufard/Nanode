@@ -13,6 +13,7 @@ mod accounts;
 mod approvals;
 mod artifacts;
 mod capsules;
+mod claude_plans;
 mod devices;
 mod events;
 pub(crate) mod installations;
@@ -33,7 +34,7 @@ use std::time::Duration;
 use chrono::{DateTime, TimeDelta, Utc};
 use nanode_proto::Event;
 use nanode_proto::client::Thread;
-use nanode_proto::common::{RepoRef, ThreadState, Usage};
+use nanode_proto::common::{Harness, RepoRef, ThreadState, Usage};
 use serde_json::Value;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -42,6 +43,7 @@ use uuid::Uuid;
 pub use approvals::{ApprovalRow, DecideOutcome, NewApproval};
 pub use artifacts::{ArtifactRow, NewStoredArtifact};
 pub use capsules::{CapsuleRecord, CapsuleRecorded, CapsuleThreadRow, CapsuleTx};
+pub use claude_plans::ClaudePlanRow;
 pub use devices::PushDevice;
 pub use events::{DaemonAppend, NewEvent, Origin};
 pub use installations::{
@@ -181,7 +183,7 @@ pub(crate) const THREAD_COLS: &str = "id, user_id, title, repo, model, effort, n
      abort_requested_at, recovery_turn_id, daemon_boot_id, acked_event_n, wake_attempts, archived_at, \
      created_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, model_calls, \
      model_cost_usd_micros, sandbox_secs, sandbox_cost_usd_micros, stored_bytes, capsule_stale, capsule_n, \
-     woken_for, restore_n, restore_fallback_n, capsule_incomplete_n, parent_thread_id, spawned, spawn_count, \
+     woken_for, restore_n, restore_fallback_n, capsule_incomplete_n, parent_thread_id, spawned, spawn_count, harness, \
      public.user_idle_to_warm_secs(user_id) AS idle_to_warm_secs, \
      public.user_warm_to_cold_secs(user_id) AS warm_to_cold_secs";
 
@@ -292,6 +294,8 @@ pub struct ThreadRow {
     /// Threads this one started with `thread.start` since its user's last
     /// message.
     pub spawn_count: i32,
+    /// `pi` or `claude_code`, fixed at creation (decision 0032).
+    pub harness: String,
     /// Its user's `idle_to_warm_secs`, as the reaper reads it.
     pub idle_to_warm_secs: i32,
     /// Its user's `warm_to_cold_secs`, as the reaper reads it.
@@ -372,6 +376,11 @@ impl ThreadRow {
         }
     }
 
+    /// The program that runs its agent.
+    pub fn harness(&self) -> Harness {
+        Harness::from(self.harness.as_str())
+    }
+
     /// The client protocol's `Thread`.
     pub fn to_api(&self) -> Thread {
         Thread {
@@ -381,7 +390,7 @@ impl ThreadRow {
             model: self.chosen_model().to_owned(),
             effort: self.chosen_effort().map(str::to_owned),
             state: self.state(),
-            harness: Default::default(),
+            harness: self.harness(),
             rev: self.rev,
             last_seq: self.last_seq,
             last_read_seq: self.last_read_seq,

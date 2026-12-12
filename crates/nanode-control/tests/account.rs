@@ -216,12 +216,14 @@ async fn put_secret(app: &TestApp, token: &str, name: &str, value: &str) {
     assert_eq!(r.status().as_u16(), 204, "{:?}", r.text().await);
 }
 
-/// A model account, a ChatGPT host and a pending sign-in for `user`, as
-/// stored (decision 0031); the values are dummies.
+/// A model account, a Claude plan, a ChatGPT host and a pending sign-in for
+/// `user`, as stored (decisions 0031 and 0032); the values are dummies.
 async fn put_model_rows(app: &TestApp, user: Uuid) {
     for sql in [
         "INSERT INTO model_accounts (user_id, provider, kind, label, ciphertext, nonce, key_version)
          VALUES ($1, 'anthropic', 'api_key', '…dumy', decode(repeat('00', 17), 'hex'), decode(repeat('00', 12), 'hex'), 1)",
+        "INSERT INTO claude_plans (user_id, ciphertext, nonce, key_version)
+         VALUES ($1, decode(repeat('00', 17), 'hex'), decode(repeat('00', 12), 'hex'), 1)",
         "INSERT INTO chatgpt_hosts (user_id, host_id) VALUES ($1, 'urn:uuid:' || gen_random_uuid())",
         "INSERT INTO chatgpt_sign_ins (state_hash, user_id, verifier_nonce, verifier_ciphertext, key_version,
            oidc_nonce, redirect_uri, client_id, expires_at)
@@ -262,6 +264,7 @@ async fn rows_of(app: &TestApp, user: Uuid) -> Vec<(&'static str, i64)> {
         "github_link_attempts",
         "usage_ledger",
         "model_accounts",
+        "claude_plans",
         "chatgpt_hosts",
         "chatgpt_sign_ins",
     ] {
@@ -368,6 +371,7 @@ async fn the_request_removes_secrets_link_and_devices_at_once_and_refuses_the_re
         "github_links",
         "user_settings",
         "model_accounts",
+        "claude_plans",
         "chatgpt_hosts",
         "chatgpt_sign_ins",
     ] {
@@ -386,6 +390,7 @@ async fn the_request_removes_secrets_link_and_devices_at_once_and_refuses_the_re
         "github_installations",
         "github_installation_repos",
         "model_accounts",
+        "claude_plans",
         "chatgpt_hosts",
         "chatgpt_sign_ins",
     ] {
@@ -1013,6 +1018,7 @@ async fn write_late_rows(app: &TestApp, user: Uuid) {
     let rows = rows_of(app, user).await;
     for table in [
         "model_accounts",
+        "claude_plans",
         "chatgpt_hosts",
         "chatgpt_sign_ins",
         "user_settings",

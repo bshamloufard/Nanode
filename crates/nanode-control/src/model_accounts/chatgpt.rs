@@ -367,7 +367,7 @@ pub(super) async fn finish(
         )
         .await?;
     tracing::info!(%user_id, "model account connected with ChatGPT");
-    Ok(axum::Json(provider_account(&core, &provider, Some(&row))).into_response())
+    Ok(axum::Json(provider_account(&core, &provider, Some(&row), None)).into_response())
 }
 
 /// What the ID token says about the account.

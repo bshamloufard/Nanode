@@ -126,6 +126,11 @@ pub struct AnthropicConfig {
     /// (`ANTHROPIC_ALLOWED_BETAS`, comma-separated); others are dropped.
     /// Default: what the pinned harness sends.
     pub allowed_betas: Vec<String>,
+    /// Whether users may connect a Claude plan, which Anthropic threads
+    /// then run on through the real Claude Code (`NANODE_CLAUDE_CODE`, `on`
+    /// or `off`, default `off`; decision 0032). A hosted operator must have
+    /// accepted Anthropic's Commercial Terms (docs/deploy.md).
+    pub claude_code: bool,
     /// Optional price-table override (`PRICING_TABLE_PATH`).
     pub pricing_table_path: Option<PathBuf>,
 }
@@ -390,6 +395,16 @@ impl Config {
                 });
             }
         };
+        let claude_code = match opt("NANODE_CLAUDE_CODE").as_deref() {
+            None | Some("off") => false,
+            Some("on") => true,
+            Some(_) => {
+                return Err(ConfigError::Invalid {
+                    name: "NANODE_CLAUDE_CODE",
+                    why: "use on or off".to_owned(),
+                });
+            }
+        };
         let allowed_betas: Vec<String> = opt("ANTHROPIC_ALLOWED_BETAS")
             .unwrap_or_else(|| DEFAULT_BETAS.to_owned())
             .split(',')
@@ -521,6 +536,7 @@ impl Config {
                 version_default: opt("ANTHROPIC_VERSION_DEFAULT").unwrap_or_else(|| "2023-06-01".to_owned()),
                 allowed_models,
                 allowed_betas,
+                claude_code,
                 pricing_table_path: opt("PRICING_TABLE_PATH").map(Into::into),
             },
             openai: OpenAiConfig {
@@ -836,13 +852,18 @@ mod tests {
         assert_eq!(c.openai.allowed_models, ["gpt-6.2-sol", "gpt-x", "gpt-6-luna"]);
         assert_eq!(c.openai.base_url.as_str(), "http://127.0.0.1:9/v1");
         assert!(c.openai.chatgpt_sign_in);
+        assert!(!c.anthropic.claude_code);
         assert!(!c.anthropic.allowed_models.contains(&"gpt-6-luna".to_owned()));
+
+        let c = Config::from_lookup(with(&[("NANODE_CLAUDE_CODE", "on")])).unwrap();
+        assert!(c.anthropic.claude_code);
 
         let c = Config::from_lookup(with(&[("OPENAI_ALLOWED_MODELS", "none")])).unwrap();
         assert_eq!(c.providers(), [ModelProvider::Anthropic]);
 
         for bad in [
             &[("NANODE_CHATGPT_SIGN_IN", "yes")][..],
+            &[("NANODE_CLAUDE_CODE", "true")][..],
             &[("OPENAI_ALLOWED_MODELS", "m"), ("ANTHROPIC_ALLOWED_MODELS", "m")][..],
         ] {
             assert!(matches!(

@@ -1302,6 +1302,7 @@ async fn create_thread_takes_a_parent() {
                 message: None,
                 parent_thread_id: Some(gone),
                 spawned: false,
+                harness: nanode_proto::Harness::Pi,
             })
             .await
             .unwrap();

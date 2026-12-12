@@ -415,6 +415,13 @@ fn detail(feature: Feature, config: &Config, get: &dyn Fn(&str) -> Option<String
             if config.openai.chatgpt_sign_in {
                 said.push("ChatGPT sign-in on");
             }
+            if config.anthropic.claude_code {
+                said.push(if config.secrets_keys.is_some() {
+                    "Claude Code on: users may connect a Claude plan"
+                } else {
+                    "Claude Code on, but without a secrets key no Claude plan can be connected"
+                });
+            }
             said.join("; ")
         }
         Feature::SignIn => {

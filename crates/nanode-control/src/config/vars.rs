@@ -276,6 +276,7 @@ pub const VARS: &[Var] = &[
     var("OPENAI_AUTH_URL", F::Model, Optional),
     var("OPENAI_ALLOWED_MODELS", F::Model, Optional),
     var("NANODE_CHATGPT_SIGN_IN", F::Model, Optional).plain(),
+    var("NANODE_CLAUDE_CODE", F::Model, Optional).plain(),
     var("NANODE_DEFAULT_MODEL", F::Model, Optional),
     var("PRICING_TABLE_PATH", F::Model, Optional),
     // Sandbox

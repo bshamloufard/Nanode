@@ -12,19 +12,20 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use nanode_proto::ErrorCode;
 use nanode_proto::client::{
     CreateThread, DecideApproval, EventsPage, EventsQuery, Health, Limits, ListThreadsQuery, MarkRead, Me,
     MessageAccepted, ModelList, NewMessage, PatchThread, Settings, SettingsPatch, Thread, ThreadList,
 };
 use nanode_proto::common::{ThreadState, ThreadStateReason};
 use nanode_proto::text::cut_to_chars;
+use nanode_proto::{ErrorCode, Harness, ModelProvider};
 use serde::de::DeserializeOwned;
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use crate::core::Core;
 use crate::error::{ApiError, ApiResult};
+use crate::model_accounts::RunFor;
 use crate::ops;
 use crate::seams::{GitHubError, RepoAccess, RepoName};
 use crate::store::{CreateOutcome, NewThread, ThreadRow};
@@ -217,12 +218,19 @@ fn check_branch(name: &str) -> ApiResult<()> {
 }
 
 /// `model` when `GET /v1/models` lists it (a thread may run on no other)
-/// and the user can run it now (400 `model_account_missing` when not).
-async fn listed_model(core: &Core, user: Uuid, model: &str) -> ApiResult<String> {
-    if core.config.model_provider(model).is_none() {
+/// and the user can run it now (400 `model_account_missing` when not). A
+/// Claude Code thread may change only to another of Anthropic's models
+/// (400 `invalid_request`; decision 0032).
+async fn listed_model(core: &Core, user: Uuid, model: &str, run_for: RunFor<'_>) -> ApiResult<String> {
+    let Some(provider) = core.config.model_provider(model) else {
         return Err(ApiError::new(ErrorCode::UnknownModel, "No such model."));
+    };
+    if run_for == RunFor::Thread(&Harness::ClaudeCode) && provider != ModelProvider::Anthropic {
+        return Err(ApiError::invalid(
+            "This thread runs Claude Code, which runs only Anthropic's models.",
+        ));
     }
-    if !crate::model_accounts::can_run_model(core, user, model).await? {
+    if !crate::model_accounts::can_run_model(core, user, model, run_for).await? {
         return Err(crate::model_accounts::account_missing(model));
     }
     Ok(model.to_owned())
@@ -286,9 +294,10 @@ async fn create_thread(
         ops::check_message(&m.client_msg_id, &m.text)?;
     }
     let model = match &create.model {
-        Some(m) => listed_model(&core, user, m).await?,
+        Some(m) => listed_model(&core, user, m, RunFor::NewThread).await?,
         None => user_default_model(&core, user).await?,
     };
+    let harness = crate::model_accounts::claude_plan::harness_for(&core, user, &model).await?;
     let effort = model_effort(&model, create.effort.as_deref())?;
     // A parent is one of the user's threads that has none itself and was
     // not started by an agent (daemon-protocol.md, Starting a thread:
@@ -344,6 +353,7 @@ async fn create_thread(
             .map(|m: &NewMessage| (m.client_msg_id.clone(), m.text.clone(), m.mode_or_default())),
         parent_thread_id: create.parent_thread_id,
         spawned: false,
+        harness,
     };
     let has_message = new.message.is_some();
     let thread_id = new.id;
@@ -506,7 +516,7 @@ async fn patch_thread(
         (None, None) => None,
         (model, effort) => {
             let model = match model {
-                Some(m) => listed_model(&core, user, m).await?,
+                Some(m) => listed_model(&core, user, m, RunFor::Thread(&current.harness())).await?,
                 None => current.chosen_model().to_owned(),
             };
             let effort = model_effort(&model, effort.as_deref())?;
@@ -701,7 +711,7 @@ async fn patch_settings(
     rest.check_ranges(&limits(&core))
         .map_err(|code| ApiError::new(code, "A setting is out of its range."))?;
     if let Some(model) = &patch.default_model {
-        listed_model(&core, user, model).await?;
+        listed_model(&core, user, model, RunFor::NewThread).await?;
     }
     let row = core.store.settings(user).await?.ok_or_else(ApiError::internal)?;
     let mut settings = row.to_api(&core.config.default_model);
@@ -724,9 +734,10 @@ async fn patch_settings(
 
 async fn models(State(core): State<Core>, User(user): User) -> ApiResult<Json<ModelList>> {
     let accounts = core.store.model_accounts(user).await?;
+    let plan = core.store.claude_plan(user).await?;
     Ok(Json(ModelList {
         models: crate::models::list(core.config.models(), |p| {
-            crate::model_accounts::can_run(&core, &accounts, p)
+            crate::model_accounts::can_start(&core, &accounts, plan.as_ref(), p)
         }),
     }))
 }

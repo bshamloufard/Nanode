@@ -543,7 +543,7 @@ fn markers_that_read() -> Vec<(String, String)> {
             "GITHUB_APP_ID" => "12345".to_owned(),
             "APNS_TEAM_ID" => "TEAM000001".to_owned(),
             "APNS_KEY_ID" => "KEY0000001".to_owned(),
-            "NANODE_CHATGPT_SIGN_IN" => "on".to_owned(),
+            "NANODE_CHATGPT_SIGN_IN" | "NANODE_CLAUDE_CODE" => "on".to_owned(),
             // Two forms of one setting; one is set.
             "SECRETS_ENCRYPTION_KEYS" => continue,
             "SECRETS_ENCRYPTION_KEY" => sealing.clone(),

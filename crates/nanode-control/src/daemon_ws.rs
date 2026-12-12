@@ -611,6 +611,12 @@ impl Session {
             .await?;
         self.unconfirmed_session = Some(session.jti);
         let tokens = self.fresh_tokens();
+        let harness = thread.harness();
+        // A Claude Code thread runs only Anthropic's models (decision 0032),
+        // so it is told of no other.
+        let offered = |p: &nanode_proto::ModelProvider| {
+            harness != nanode_proto::Harness::ClaudeCode || *p == nanode_proto::ModelProvider::Anthropic
+        };
         Ok(Welcome {
             protocol: PROTOCOL_VERSION,
             thread_id,
@@ -622,19 +628,24 @@ impl Session {
             resolved_approvals,
             abort,
             config: DaemonConfig {
-                harness: Default::default(),
                 model: self.told_model.insert(thread.model.clone()).clone(),
-                models: core.config.models().map(|(m, _)| m.to_owned()).collect(),
+                models: core
+                    .config
+                    .models()
+                    .filter(|(_, p)| offered(p))
+                    .map(|(m, _)| m.to_owned())
+                    .collect(),
                 model_providers: core
                     .config
                     .models()
-                    .filter(|(_, p)| *p != nanode_proto::ModelProvider::Anthropic)
+                    .filter(|(_, p)| offered(p) && *p != nanode_proto::ModelProvider::Anthropic)
                     .map(|(m, p)| (m.to_owned(), p))
                     .collect(),
                 repo: thread.repo(),
                 limits: self.limits(),
                 git_user: core.tunables.git_user.clone(),
                 git_proxy_url: core.config.git_proxy_url(),
+                harness,
             },
             restore,
         })
@@ -893,6 +904,9 @@ impl Session {
             DaemonCmd::Notify(call) => self.notify(sink, call).await,
             DaemonCmd::SecretsChanged => {
                 send(sink, &ControlToDaemon::SecretsChanged(nanode_proto::Empty {})).await
+            }
+            DaemonCmd::ClaudePlanChanged => {
+                send(sink, &ControlToDaemon::ClaudePlanChanged(nanode_proto::Empty {})).await
             }
             DaemonCmd::Abort(abort) => send(sink, &ControlToDaemon::Abort(abort)).await,
             DaemonCmd::Approval(r) => send(sink, &ControlToDaemon::ApprovalResolved(r)).await,
@@ -1460,6 +1474,38 @@ impl RequestCtx {
                     internal(id)
                 }
             };
+        }
+        // The same for the plan's token. Its report only sets the plan's
+        // state, so a repeat does what the first did.
+        match &req.call {
+            DaemonCall::ClaudePlanGet(_) => {
+                let plan = &crate::model_accounts::claude_plan::for_daemon;
+                return match plan(&self.core, self.user_id, self.thread_id).await {
+                    Ok(answer) => Response::success(id, &answer).unwrap_or_else(|_| internal(id)),
+                    Err(e) => {
+                        tracing::warn!(thread_id = %self.thread_id, error = %e, "claude_plan.get failed");
+                        internal(id)
+                    }
+                };
+            }
+            DaemonCall::ClaudePlanReport(params) => {
+                let report = &crate::model_accounts::claude_plan::report;
+                return match report(&self.core, self.user_id, self.thread_id, params).await {
+                    Ok(true) => Response::done(id),
+                    Ok(false) => Response::failure(
+                        id,
+                        ErrorInfo::new(
+                            ErrorCode::InvalidRequest,
+                            "Only a Claude Code thread reports on the Claude plan.",
+                        ),
+                    ),
+                    Err(e) => {
+                        tracing::warn!(thread_id = %self.thread_id, error = %e, "claude_plan.report failed");
+                        internal(id)
+                    }
+                };
+            }
+            _ => {}
         }
         let guard = key_lock(self.thread_id, &req.key);
         guard.acquire().await;
@@ -2128,6 +2174,8 @@ impl RequestCtx {
             },
         };
         let (model, effort) = self.spawn_model(&parent).await?;
+        let harness =
+            crate::model_accounts::claude_plan::harness_for(&self.core, self.user_id, &model).await?;
         let title = spawned_title(&t.title, &prompt);
         let parent_title = crate::triggers::one_line(&parent.title);
         let mut reference = Map::new();
@@ -2146,6 +2194,7 @@ impl RequestCtx {
                 message: None,
                 parent_thread_id: Some(parent.id),
                 spawned: true,
+                harness,
             },
             trigger: TriggerReceived {
                 trigger_id: spawn_trigger_id(parent.id, key),
