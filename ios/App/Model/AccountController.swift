@@ -286,17 +286,12 @@ final class AccountController {
         state.modelAccounts.isLoading = true
         do {
             providers = try await api.modelAccounts()
-            state.modelAccounts.unavailable = false
             state.modelAccounts.error = nil
         } catch {
             state.modelAccounts.isLoading = false
             if refused(error) { return }
-            if let api = error as? APIError, api.code == .unavailable {
-                state.modelAccounts.unavailable = true
-            } else {
-                state.modelAccounts.error = (error as? APIError)?.isNetwork == true
-                    ? "Can't reach the server." : "The model accounts could not be read."
-            }
+            state.modelAccounts.error = (error as? APIError)?.isNetwork == true
+                ? "Can't reach the server." : "The model accounts could not be read."
         }
         state.modelAccounts.isLoading = false
         publish()
@@ -328,9 +323,6 @@ final class AccountController {
             case .invalidAPIKey: return "\(providerName(provider)) did not accept that key."
             case .modelError: return "\(providerName(provider)) could not be reached to check the key. Try again."
             case .rateLimited: return "Too many tries. Wait a minute and try again."
-            case .unavailable:
-                state.modelAccounts.unavailable = true
-                return "This server cannot keep keys: it has no encryption key."
             default: return api.message.isEmpty ? "The server refused it." : api.message
             }
         }
@@ -403,7 +395,6 @@ final class AccountController {
             switch api.code {
             case .invalidRequest: return "That is not what claude setup-token prints. It starts with sk-ant-oat."
             case .rateLimited: return "Too many tries. Wait a minute and try again."
-            case .unavailable: return "This server does not run Claude Code."
             default: return api.message.isEmpty ? "The server refused it." : api.message
             }
         }

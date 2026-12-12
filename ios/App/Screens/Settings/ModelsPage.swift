@@ -22,9 +22,7 @@ struct ModelsPage: View {
                 if let values = state.values {
                     defaultModel(values)
                 }
-                if accounts.unavailable {
-                    note("This server can't keep plans or keys: it has no encryption key. Ask whoever runs it to set one.")
-                } else if !accounts.known {
+                if !accounts.known {
                     if let error = accounts.error {
                         note(error)
                     } else {

@@ -272,8 +272,6 @@ nonisolated struct ModelAccountsState: Sendable, Equatable {
     /// Whether any answer (fresh or cached) is known.
     var known = false
     var isLoading = false
-    /// The server has no encryption key: no plan or key can be kept.
-    var unavailable = false
     /// The last read failed (the list shown, if any, is the cached one).
     var error: String?
     var chatgpt = ChatGPTSignInState()
