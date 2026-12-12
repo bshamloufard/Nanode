@@ -4,7 +4,8 @@ How the daemon drives Claude Code and turns what it says into Nanode
 events, for threads whose `welcome.config.harness` is `claude_code`
 (decision [0032](../decisions/0032-claude-plan-through-claude-code.md)).
 This is the only place Claude Code's protocol is known; nothing outside
-the daemon depends on it. Every other thread runs Pi
+the daemon depends on it. Threads on other providers' models, and
+threads made before decision 0032, run Pi
 ([harness-pi.md](harness-pi.md)), and everything this page does not
 mention is as there: inputs and their outcomes, turns, items, approvals,
 background tasks, the shared shell's rules, liveness, the outbox.
@@ -140,8 +141,7 @@ whether there was a token, whether the user has a key, and `resets_at`.
   (*seen*), and `POST /v1/messages/count_tokens`; the forwarder replaces
   the dummy with the proxy token as it does Pi's `x-api-key`, and relays
   to `/v1/proxy/anthropic/v1/messages[/count_tokens]` (daemon-protocol.md,
-  Forwarder). The control plane's proxy uses only the user's own key for
-  a Claude Code thread, never the server's.
+  Forwarder). The control plane's proxy uses only the user's own key.
 
 Which one a process starts on (`Plan::wanted`): the plan when
 `claude_plan.get` gave a token and the plan is not used up: neither the

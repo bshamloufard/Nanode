@@ -140,20 +140,17 @@ While the ChatGPT plan is `limited` and the user has no OpenAI key, a
 call is answered with the final usage-limit refusal below, without
 reaching OpenAI.
 
-A Claude Code thread (`welcome.config.harness: claude_code`; decision
-0032) is held to more:
+The Anthropic route:
 
-- Its only credential is the user's own Anthropic API key (Anthropic's
-  terms forbid the operator to pay for a user's Claude Code usage, and
-  there is no server key). Without the user's key the call is 403
-  `model_account_missing`.
-  Calls on the Claude plan go from the machine to Anthropic and never
-  reach the proxy, so the proxy meters none of them.
-- Its `anthropic-beta` values are held to a fixed list (not
-  `ANTHROPIC_ALLOWED_BETAS`) of betas that only change how Anthropic
-  handles the request, whose cost is in the answer's `usage`:
-  `interleaved-thinking-2025-05-14`, `context-1m-2025-08-07`,
-  `effort-2025-11-24`, `extended-cache-ttl-2025-04-11`,
+- Its only credential is the user's own Anthropic API key. Calls on the
+  Claude plan go from the machine to Anthropic and never reach the proxy
+  (decision 0032), so the proxy meters none of them. Without the user's
+  key the call is 403 `model_account_missing`.
+- Its `anthropic-beta` values are held to `ANTHROPIC_ALLOWED_BETAS`. By
+  default that is the betas that only change how Anthropic handles the
+  request, whose cost is in the answer's `usage`:
+  `interleaved-thinking-2025-05-14` (the one Pi sends),
+  `context-1m-2025-08-07`, `effort-2025-11-24`, `extended-cache-ttl-2025-04-11`,
   `context-management-2025-06-27`, `redact-thinking-2026-02-12`,
   `output-300k-2026-03-24`, `structured-outputs-2025-12-15` and
   `token-counting-2024-11-01`. Every other value is dropped, among them
@@ -164,8 +161,8 @@ A Claude Code thread (`welcome.config.harness: claude_code`; decision
   `web-search-…`, `mcp-servers-…`, `files-api-…`, `tool-search-tool-…`,
   `fast-mode-…`, `task-budgets-…`). The daemon also runs Claude Code with
   `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`.
-- The thread's-own-model rule holds as for Pi: the daemon sets every
-  Claude Code model slot to the thread's model.
+- The thread's-own-model rule holds for Claude Code as for Pi: the
+  daemon sets every Claude Code model slot to the thread's model.
 
 `count_tokens` is checked as a call is (proxy token, thread running,
 credential with the rules above, the thread's model) and forwarded on the
@@ -445,8 +442,11 @@ seconds to 10 seconds, with jitter, forever.
   it before it accepts input, and report the result with `restore.done`.
 - `config.harness` is the thread's harness, `pi` or `claude_code`
   (client-protocol.md, `Thread.harness`), fixed for the thread's life;
-  absent reads as `pi`. For a `claude_code` thread, `config.models` lists
-  only Anthropic's models and `config.model_providers` is omitted.
+  absent reads as `pi`. `config.models` and `config.model_providers`
+  name only models whose provider runs in that harness: Anthropic's for
+  `claude_code`, the others' for `pi`. A `pi` thread made before
+  decision 0032 on one of Anthropic's models still has it in
+  `config.model`.
 - `config.model` is the thread's model. `config.models` lists every model
   the thread may be changed to (the server's list, `GET /v1/models`), so
   the harness can be set up for them when it starts; it may be omitted,
@@ -952,18 +952,17 @@ afresh.
 ## Claude plan
 
 A Claude Code thread (decision 0032) runs on the user's Claude plan first
-and on their own Anthropic API key when the plan is used up.
+and on their own Anthropic API key when the plan is used up or there is
+none.
 
 `claude_plan.get` answers:
 
-- `token`: the plan's setup token, for `CLAUDE_CODE_OAUTH_TOKEN` in the
-  environment of the `claude` process alone (not terminals, not the
-  secrets list, not a capsule, not a log). Given only to a daemon whose
-  thread is `claude_code` and its user's, while the server offers Claude
-  Code (`NANODE_CLAUDE_CODE` on, with the encryption key) and the plan is
-  not `needs_sign_in`; absent otherwise. A server that stops offering it
-  gives no token: its Claude Code threads go on on the user's own key.
-  The daemon scrubs it as it does a secret's value.
+- `token`: the plan's setup token, for the `claude` process alone
+  (harness-claude-code.md, Credentials; not terminals, not the secrets
+  list, not a capsule, not a log). Given only to a daemon whose thread
+  is `claude_code` and its user's, while the plan is not
+  `needs_sign_in`; absent otherwise. The daemon scrubs it as it does a
+  secret's value.
 - `resets_at`: when a `limited` plan resets; absent when the plan is not
   limited. A limit whose time has passed reads as no limit.
 - `connected_at`: when the plan whose token this is was connected (to
@@ -981,9 +980,9 @@ changes nothing: the new token has not been tried. `limited` (the plan is
 used up) needs a `resets_at` to come, as Claude Code gave it, and sets
 the plan `limited` until then, kept to eight days ahead at most (a
 plan's longest window is a week); one without a reset time to come is
-refused (`invalid_request`), and the daemon falls back without reporting; `refused` (Anthropic refused the token) sets it
-`needs_sign_in`, and new threads run Pi until the user connects again;
-`ok` sets it `ok` and clears `resets_at`. Only a `claude_code` thread may
+refused (`invalid_request`), and the daemon falls back without
+reporting; `refused` (Anthropic refused the token) sets it
+`needs_sign_in`; `ok` sets it `ok` and clears `resets_at`. Only a `claude_code` thread may
 report (else `invalid_request`). A report that changes the plan's status
 or reset time sends `claude_plan.changed` to the user's other Claude Code
 daemons.
@@ -1034,7 +1033,7 @@ Per-thread limits. Defaults are configuration of the control plane.
 | `unauthorized` | git proxy 401 | Missing or invalid git token |
 | `thread_not_running` | model and git proxy 403; `res` to `capsule.begin`, `capsule.commit`, `artifact.begin`, `artifact.commit` | The thread is not `waking`, `active` or `pausing`. For a capsule or artifact request also: the daemon's generation is no longer the thread's. For a capsule request also: the thread is `waking` with its restore not yet done |
 | `proxy_unauthorized` | model proxy 401 | Missing, invalid or expired proxy token |
-| `model_account_missing` | model proxy 403 | The user has no usable plan or key for the model's provider, or a Claude Code thread's user has no Anthropic API key of their own ([Model proxy](#model-proxy)) |
+| `model_account_missing` | model proxy 403 | The user has no usable plan or key for the model's provider; for Anthropic, no API key of their own, since a Claude plan's calls never reach the proxy ([Model proxy](#model-proxy)) |
 | `rate_limited` | model proxy 429 | A thread's `count_tokens` calls are over 120 a minute |
 | `budget_exceeded` | model proxy 402 | The thread or monthly budget is spent |
 | `approval_required` | git proxy `report-status` | A push to the default branch without a matching approval |

@@ -33,7 +33,8 @@ PI_CODING_AGENT_DIR=$NANODE_HOME/pi-agent PI_OFFLINE=1 \
      --no-approve --no-extensions -e <extensions dir>/index.ts
 ```
 
-- `models.json` declares Anthropic's models under the provider `nanode`,
+- `models.json` declares Anthropic's models, when there are any (a
+  thread made before decision 0032), under the provider `nanode`,
   with `"api": "anthropic-messages"`,
   `"baseUrl": "http://127.0.0.1:<forwarder port>"` (no `/v1`) and the
   literal dummy key `nanode-dummy-key`. Each model entry sets
