@@ -25,8 +25,8 @@ role as Supabase's Data API does and proves all of this for every table.
 Deleting a user deletes their rows in every table, except `usage_ledger`,
 which keeps the rows, so spend is kept, and sets their `user_id` to null.
 The `user_id` of `user_settings`, `devices`, `user_secrets`,
-`model_accounts`, `chatgpt_hosts`, `chatgpt_sign_ins`, `github_links`,
-`github_installations`, `github_installation_repos`,
+`model_accounts`, `claude_plans`, `chatgpt_hosts`, `chatgpt_sign_ins`,
+`github_links`, `github_installations`, `github_installation_repos`,
 `github_link_attempts` and `usage_ledger` is a foreign key to `auth.users`.
 `threads.user_id` is not: a trigger checks it names a user when a thread is
 made. When a user is deleted in `auth.users` by anything other than the
@@ -47,7 +47,7 @@ append) and so locked the user's row.
 | Table | One row per | Key columns |
 |---|---|---|
 | `user_settings` | user | `user_id`, `idle_to_warm_secs` (300), `warm_to_cold_secs` (259200), `max_active_threads` (5), `max_turn_secs` (7200), `thread_budget_usd_micros` (0), `monthly_budget_usd_micros` (0), `default_model`, `notify` |
-| `threads` | thread | `id` (chosen by the client), `user_id`, `title`, `repo` (json), `model`, `effort` (null for the model's default), `next_model`, `next_effort` (a change of model asked while the thread was busy; see Model changes), `state`, `state_since`, `state_deadline`, `rev`, `generation`, `waiting_for_slot_at`, `capsule_stale`, `capsule_failures`, `capsule_retry_at`, `capsule_incomplete_n`, `resume_failures`, `resume_retry_at`, `capacity_failures`, `capacity_retry_at`, `capacity_since`, `busy_noticed`, `budget_notice`, `budget_notice_month`, `last_seq`, `last_read_seq`, `delivered_input_seq`, `last_activity_at`, `last_used_at`, `open_turn_id`, `open_turn_for_input`, `turn_started_at`, `last_daemon_output_at`, `pending_abort`, `daemon_boot_id`, `acked_event_n`, `sandbox_id`, `capsule_n`, `archived_at`, `created_at`, `parent_thread_id` (null, or the thread whose agent started this one), `spawned` (made by `thread.start`; never cleared), `spawn_count` (threads this one started since its last user message), usage totals (the `Usage` fields of client-protocol.md) |
+| `threads` | thread | `id` (chosen by the client), `user_id`, `title`, `repo` (json), `model`, `harness` (`pi` or `claude_code`, default `pi`; chosen at creation and never changed; client-protocol.md, `Thread.harness`), `effort` (null for the model's default), `next_model`, `next_effort` (a change of model asked while the thread was busy; see Model changes), `state`, `state_since`, `state_deadline`, `rev`, `generation`, `waiting_for_slot_at`, `capsule_stale`, `capsule_failures`, `capsule_retry_at`, `capsule_incomplete_n`, `resume_failures`, `resume_retry_at`, `capacity_failures`, `capacity_retry_at`, `capacity_since`, `busy_noticed`, `budget_notice`, `budget_notice_month`, `last_seq`, `last_read_seq`, `delivered_input_seq`, `last_activity_at`, `last_used_at`, `open_turn_id`, `open_turn_for_input`, `turn_started_at`, `last_daemon_output_at`, `pending_abort`, `daemon_boot_id`, `acked_event_n`, `sandbox_id`, `capsule_n`, `archived_at`, `created_at`, `parent_thread_id` (null, or the thread whose agent started this one), `spawned` (made by `thread.start`; never cleared), `spawn_count` (threads this one started since its last user message), usage totals (the `Usage` fields of client-protocol.md) |
 | `events` | durable event | `(thread_id, seq)` primary key, `user_id`, `ts`, `type`, `turn_id`, `data` (json), `boot_id`, `boot_n`; unique `(thread_id, boot_id, boot_n)` when `boot_id` is set |
 | `client_messages` | accepted client message | `(user_id, client_msg_id)` primary key, `thread_id`, `seq`. Makes resends idempotent. |
 | `daemon_requests` | daemon request answered | `(thread_id, key)` primary key, `method`, `result` (json), `created_at`. Makes daemon requests idempotent; rows older than 24 hours are deleted by the sweep. |
@@ -62,6 +62,7 @@ append) and so locked the user's row.
 | `devices` | client device | `(user_id, device_id)` primary key, `apns_token` (unique across all rows, empty when none), `environment`, `bundle_id`, `updated_at`, `disabled_at` |
 | `user_secrets` | user secret | `(user_id, name)` primary key, `ciphertext`, `nonce`, `key_version`, `updated_at`. The value is encrypted with AES-256-GCM under the key `key_version` names, with a nonce made for each write and the user id and name as associated data, so a row copied to another user or name does not decrypt. |
 | `model_accounts` | user's own account with a model provider (decision 0031; client-protocol.md, Model accounts) | `(user_id, provider)` primary key, `provider` (`anthropic`, `openai`), `kind` (`api_key`, or `chatgpt` for OpenAI only), `label` (a key's first characters and last four, or the ChatGPT account's email), `plan`, `status` (`ok`, `needs_sign_in`), `connected_at`, `ciphertext`, `nonce`, `key_version`, and for `chatgpt`: `client_id` (the one OpenAI issued, which the tokens belong to), `access_expires_at`, `refresh_not_before`. The credential (the key, or a JSON object with the access and refresh tokens) is sealed as `user_secrets` values are, with associated data that starts `nanode/model_accounts/v1` and names the user and provider. A ChatGPT refresh takes the row's lock (`FOR UPDATE`) and reads the row again under it, so one user's refresh token is used once: OpenAI rotates it and refuses one used twice. |
+| `claude_plans` | user's Claude plan, for Claude Code threads (decision 0032; client-protocol.md, Model accounts) | `user_id` primary key, `status` (`ok`, `limited`, `needs_sign_in`), `resets_at` (when a `limited` plan resets; a past one reads as `ok`), `connected_at`, `updated_at`, `ciphertext`, `nonce`, `key_version`. The token from `claude setup-token` is sealed as `user_secrets` values are, with associated data that starts `nanode/claude_plans/v1` and names the user. Opened only for `claude_plan.get` from the user's own Claude Code thread (daemon-protocol.md, Claude plan). |
 | `chatgpt_hosts` | user's control plane as OpenAI's "agent host" | `user_id` primary key, `host_id` (`urn:uuid:` and a version-4 UUID, made before the first sign-in), `client_id` (the one OpenAI issued at the first sign-in). Kept when the user disconnects, so a later sign-in names the same host and client. |
 | `chatgpt_sign_ins` | ChatGPT sign-in waiting for its finish | `state_hash` (SHA-256 of `state`) primary key, `user_id`, `verifier_ciphertext`, `verifier_nonce`, `key_version` (the PKCE verifier, sealed), `oidc_nonce`, `redirect_uri`, `client_id` (the one the authorization request named), `expires_at` (10 minutes), `used_at`. Used at most once, by its own user, before it expires; the sweep deletes rows an hour past `expires_at`. |
 | `github_links` | user who linked a GitHub account | `user_id` primary key, `github_user_id`, `github_login`, `linked_at`. One GitHub account per user. |
@@ -419,8 +420,8 @@ order, each step idempotent:
 `account_deletions` (or, when a completed one is there, starts it again
 by clearing `completed_at` and setting `requested_at`; an unfinished one
 is left as it is); deletes their rows in `user_secrets`,
-`model_accounts`, `chatgpt_sign_ins`, `chatgpt_hosts`, `github_links`,
-`github_installations`, `github_installation_repos`,
+`model_accounts`, `claude_plans`, `chatgpt_sign_ins`, `chatgpt_hosts`,
+`github_links`, `github_installations`, `github_installation_repos`,
 `github_link_attempts` and `devices`; and moves every thread of theirs
 that is not `deleting` to `deleting`. Then it answers.
 

@@ -125,6 +125,10 @@ change. A new model or effort starts a new prompt cache: the first call
 of that turn reads none of the thread's earlier cache. A model call is
 allowed only the model the thread runs on at that moment, as before; the
 change never lets a thread call a model `GET /v1/models` does not list.
+A Claude Code thread (`harness: claude_code`) may change only to another
+of Anthropic's models (any other is 400 `invalid_request`), and only while
+the user's Claude plan or their own Anthropic API key can run it (else 400
+`model_account_missing`): such a thread never runs on the server's key.
 
 `GET /v1/threads/{id}/events` returns events in ascending `seq` order in
 both directions. With `after_seq=s` it returns the first `limit` events with
@@ -239,6 +243,7 @@ route answers `artifact_not_found`.
   "model": "claude-opus-5-5",
   "effort": "high",
   "state": "active",
+  "harness": "pi",
   "rev": 311,
   "last_seq": 118,
   "last_read_seq": 112,
@@ -259,6 +264,14 @@ route answers `artifact_not_found`.
   The model proxy sets it as `output_config.effort` on every model call
   the thread makes, so it is the same on every call of a turn and never
   breaks the prompt cache inside one.
+- `harness` is the agent that runs the thread: `pi`, or `claude_code`
+  (Anthropic's Claude Code, on the user's Claude plan; decision 0032). It
+  is chosen when the thread is created and kept for the thread's life:
+  `claude_code` when the server offers it, the thread's model is
+  Anthropic's, and the user's Claude plan is connected and not
+  `needs_sign_in` (Model accounts); `pi` otherwise. A response from a
+  server older than the field has none: read it as `pi`. A client shows
+  an unknown value as `pi`.
 - `state` is one of the lifecycle states in [data-model.md](data-model.md).
   A client that wants only the plan's three states maps `waking`, `active`
   and `pausing` to active, `warm` and `archiving` to warm, and `cold` and
@@ -325,7 +338,7 @@ monthly budget only.
 | `DELETE /v1/me` | | 202. Starts deleting the account and everything it holds (Deleting the account). | 202 while it is being deleted, and again afterwards if the sign-in user still exists |
 | `PATCH /v1/me/settings` | any of the settings below; `notify` may hold only some of its flags | `settings` | Sets values; repeating has no further effect |
 | `GET /v1/usage` | query `from?`, `to?` (RFC 3339 timestamps) | `{total: Usage, threads: [{thread_id, title, usage}]}` | Safe |
-| `GET /v1/models` | | `{models: [ModelInfo]}`: the models a thread may use, in the order a picker shows them. `ModelInfo` is `{id, name, provider, available, description?, efforts?, default_effort?, featured}`: `name` is for people (`Opus 5.5`), `provider` is `anthropic` or `openai`, `available` is whether this user can run it now (their own model account for that provider is connected, or, for `anthropic`, the server has a key of its own; Model accounts), `efforts` the values `effort` may take, least first (absent: the model takes none), and `featured` puts it in the picker's first list; the rest go under "More models". A model the server's catalog does not know is listed with its id as its name and nothing else. | Safe |
+| `GET /v1/models` | | `{models: [ModelInfo]}`: the models a thread may use, in the order a picker shows them. `ModelInfo` is `{id, name, provider, available, description?, efforts?, default_effort?, featured}`: `name` is for people (`Opus 5.5`), `provider` is `anthropic` or `openai`, `available` is whether this user can run it now (their own model account for that provider is connected, or, for `anthropic`, the server has a key of its own or the user's Claude plan can start Claude Code threads; Model accounts), `efforts` the values `effort` may take, least first (absent: the model takes none), and `featured` puts it in the picker's first list; the rest go under "More models". A model the server's catalog does not know is listed with its id as its name and nothing else. | Safe |
 | `PUT /v1/devices/{device_id}` | `apns_token` (hex), `environment` (`sandbox`, `production`; anything else is 400 `invalid_request`), `bundle_id` (one of the apps the service is configured to push to; any other is 400 `invalid_request`. When the service sends no pushes, any bundle id of the right shape is stored: letters, digits, dots and dashes, at most 155 characters) | 204. A `device_id` that is not a UUID is 400 `invalid_request`. Registers the device for push. An APNs token belongs to one device of one user at a time: registering it removes it from any other device row, of any user. A user has at most 10 devices with a token: registering an eleventh is 400 `invalid_request`, while registering a `device_id` the user already has is always allowed. | Upsert; repeating has no further effect |
 | `DELETE /v1/devices/{device_id}` | | 204 | 204 whether or not the device exists |
 | `GET /v1/secrets` | | `{secrets: [{name, updated_at}]}`; values are never returned | Safe |
@@ -335,6 +348,8 @@ monthly budget only.
 | `PUT /v1/model-accounts/{provider}/api-key` | `key`: the provider's API key (1 to 512 bytes, no whitespace) | `ProviderAccount`. The control plane checks the key with the provider (one model-list call) before it stores it; the key replaces any account the user had for that provider. 400 `invalid_api_key` when the provider refuses it, 502 `model_error` when the provider cannot be reached, 404 `not_found` for a provider the server does not run. A user may try 10 times a minute (429 `rate_limited`). | Upsert |
 | `POST /v1/model-accounts/openai/chatgpt` | `redirect_uri`: `http://127.0.0.1:<port>/auth/callback`, the address the client listens on (anything else is 400 `invalid_request`) | `{authorize_url, expires_at}`: open `authorize_url` in a browser; it is good for ten minutes. 503 `unavailable` when this server does not offer ChatGPT sign-in. 6 a minute (429 `rate_limited`). | Each call starts a new sign-in |
 | `POST /v1/model-accounts/openai/chatgpt/finish` | `state`, `code`, and `client_id` when present: the query of the request the browser sent to `redirect_uri` (a later sign-in, reusing the issued client id, may come back without it) | `ProviderAccount`. 400 `invalid_request` when `state` is unknown, used, older than ten minutes or another user's, or OpenAI refuses the code; 400 `plan_not_eligible` when the ChatGPT account did not grant plan use (`chatgpt.tokens.use.direct`). | A `state` works once |
+| `PUT /v1/model-accounts/anthropic/claude-plan` | `token`: what `claude setup-token` printed on the user's own computer | `ProviderAccount`. The token is checked for its shape only (it starts `sk-ant-oat`, has no whitespace, and is 1 to 512 bytes; else 400 `invalid_request`): the server never sends it to Anthropic, and the first Claude Code run is the real check. It replaces any plan the user had and starts `ok`. 404 `not_found` for any provider but `anthropic`; 503 `unavailable` when the server does not offer Claude Code or has no encryption key. 10 a minute (429 `rate_limited`). | Upsert |
+| `DELETE /v1/model-accounts/anthropic/claude-plan` | | 204. Forgets the plan; works without an encryption key. Existing Claude Code threads stay Claude Code and run on the user's own Anthropic API key, if any. 404 `not_found` for any provider but `anthropic`. | 204 whether or not it existed |
 | `DELETE /v1/model-accounts/{provider}` | | 204. Forgets the account (a ChatGPT sign-in is also revoked with OpenAI, as far as OpenAI answers). Threads on that provider's models stop at their next model call with `model_account_missing` until an account is connected again. | 204 whether or not it existed |
 | `GET /v1/github/repos` | | `{github_login?, installations: [{installation_id, account, repos: [{owner, name, default_branch}]}]}`: the repositories the user has linked (see Linking GitHub below). `github_login` is absent when nothing is linked. | Safe |
 | `GET /v1/github/install-url` | | `{url, authorize_url, expires_at}`. `url` is where the user installs Nanode's GitHub App or adds repositories to it; `authorize_url` is where a user whose repositories already have the App lets Nanode read again which of them they can reach. Both are opened in a browser and both end at the linking page below. They are good for ten minutes. A user may ask 6 times a minute (429 `rate_limited`). 503 `unavailable` when the service has no GitHub App configured. | Each call makes new URLs |
@@ -423,9 +438,12 @@ replaces it. `ProviderAccount` is:
 ```
 
 - `methods`: the ways this server lets the user connect, in the order a
-  page offers them: `api_key`, and for `openai` `chatgpt` when the server
-  offers ChatGPT sign-in. Anthropic offers no plan sign-in: Anthropic
-  does not allow a Claude plan to be used through another product.
+  page offers them: `api_key`; for `openai`, `chatgpt` first when the
+  server offers ChatGPT sign-in; for `anthropic`, `claude_plan` after
+  `api_key` when the server offers Claude Code (`NANODE_CLAUDE_CODE=on`)
+  and has an encryption key. `claude_plan` is a method only, never an
+  `account.kind`: a plan is not a model account but the credential of
+  Claude Code threads (`claude_plan` below), and Pi threads never use it.
 - `server_key`: the server runs this provider's models on a key of its
   own for users with no account (only ever `anthropic`).
 - `account`: absent when the user has none. `kind` is `api_key` or
@@ -435,9 +453,34 @@ replaces it. `ProviderAccount` is:
   is the plan's name as OpenAI writes it. `status` is `ok`, or
   `needs_sign_in` when the provider no longer accepts it (a key revoked,
   a sign-in ended): the user connects again.
+- `claude_plan` (`anthropic` only): absent when the user has connected
+  no Claude plan; present whenever one is stored, even when the server
+  no longer offers it, so the user can remove it. `{connected_at,
+  status, resets_at?}`. `status` is `ok`; `limited` when Claude Code
+  found the plan used up, with `resets_at` when Anthropic said it resets
+  (a plan whose `resets_at` has passed reads `ok`); or `needs_sign_in`
+  when Anthropic refused the token: the user runs `claude setup-token`
+  again and pastes the new one. The token is never returned.
+
+  ```json
+  {"provider": "anthropic", "name": "Anthropic",
+   "methods": ["api_key", "claude_plan"], "server_key": true,
+   "claude_plan": {"connected_at": "2026-12-11T09:00:00.000Z",
+                   "status": "limited", "resets_at": "2026-12-11T14:00:00.000Z"}}
+  ```
+
+  A Claude Code thread runs on the plan first. When the plan is used up
+  it goes on with the user's own Anthropic API key (`account`), if they
+  have one, and goes back to the plan after it resets; it never runs on
+  the server's key. Plan calls go from the machine straight to Anthropic,
+  so the server meters none of them; calls on the user's key are metered
+  `paid_by: user_key` like any other.
 
 A credential is stored encrypted, as a secret is, and is never returned,
-logged or given to a machine; the model proxy adds it to each call. When
+logged or given to a machine; the model proxy adds it to each call. The
+one exception is a Claude plan's token, which only Claude Code itself can
+use: it is given to the user's own Claude Code threads' machines, for the
+`claude` process alone (daemon-protocol.md, Claude plan). When
 the service has no encryption key configured, connecting answers 503
 `unavailable`; the list and disconnecting still work, and no stored
 account is used (models run on the server's key alone).
