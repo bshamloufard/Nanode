@@ -553,7 +553,15 @@ fn result_text(result: &Value) -> String {
         .join("\n")
 }
 
-/// The channel and title for a tool, from the table in harness-pi.md.
+/// Whether a call of `tool` runs a subagent whose tool calls are its
+/// children: Pi's `run_subagent`, Claude Code's `Task` (`Agent` in newer
+/// releases).
+pub fn starts_subagent(tool: &str) -> bool {
+    matches!(tool, "run_subagent" | "Task" | "Agent")
+}
+
+/// The channel and title for a tool, from the tables in harness-pi.md and
+/// harness-claude-code.md.
 fn channel_and_title(tool: &str, args: &Value) -> (ToolChannel, String) {
     let arg = |name: &str| args.get(name).and_then(Value::as_str).map(str::to_owned);
     match tool {
@@ -576,6 +584,31 @@ fn channel_and_title(tool: &str, args: &Value) -> (ToolChannel, String) {
         "task_stop" => (
             ToolChannel::Shell,
             arg("task_id").map_or_else(|| "Stop a task".to_owned(), |id| format!("Stop task {id}")),
+        ),
+        // Claude Code's own tools (harness-claude-code.md, Items).
+        "Bash" => (
+            ToolChannel::Shell,
+            arg("command").unwrap_or_else(|| tool.to_owned()),
+        ),
+        "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => (
+            ToolChannel::Files,
+            arg("file_path")
+                .or_else(|| arg("notebook_path"))
+                .unwrap_or_else(|| tool.to_owned()),
+        ),
+        "Glob" | "Grep" => (
+            ToolChannel::Files,
+            arg("pattern").unwrap_or_else(|| tool.to_owned()),
+        ),
+        "Task" | "Agent" => (
+            ToolChannel::Agent,
+            arg("description")
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| "Subagent".to_owned()),
+        ),
+        "WebFetch" => (
+            ToolChannel::Other,
+            arg("url").map_or_else(|| tool.to_owned(), |u| format!("Fetch {u}")),
         ),
         "read" | "edit" | "write" | "grep" | "find" | "ls" => (
             ToolChannel::Files,
@@ -1094,6 +1127,39 @@ mod tests {
             let (c, t) = channel_and_title(tool, &args);
             assert_eq!((c.as_str(), t.as_str()), ("shell", title), "{tool}");
         }
+    }
+
+    #[test]
+    fn claude_codes_tools_have_their_channels() {
+        let cases = [
+            ("Bash", json!({"command": "make test"}), "shell", "make test"),
+            ("Read", json!({"file_path": "/w/a.rs"}), "files", "/w/a.rs"),
+            (
+                "NotebookEdit",
+                json!({"notebook_path": "/w/n.ipynb"}),
+                "files",
+                "/w/n.ipynb",
+            ),
+            ("Grep", json!({"pattern": "fn main"}), "files", "fn main"),
+            (
+                "Task",
+                json!({"description": "Find the parser"}),
+                "agent",
+                "Find the parser",
+            ),
+            (
+                "WebFetch",
+                json!({"url": "https://example.com"}),
+                "other",
+                "Fetch https://example.com",
+            ),
+            ("TodoWrite", json!({}), "other", "TodoWrite"),
+        ];
+        for (tool, args, channel, title) in cases {
+            let (c, t) = channel_and_title(tool, &args);
+            assert_eq!((c.as_str(), t.as_str()), (channel, title), "{tool}");
+        }
+        assert!(starts_subagent("Task") && starts_subagent("run_subagent") && !starts_subagent("bash"));
     }
 
     #[test]

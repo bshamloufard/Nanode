@@ -8,6 +8,7 @@ mod agents;
 mod browser;
 mod calls;
 mod capsule;
+mod claude;
 mod conn;
 mod core;
 mod desktop;
@@ -17,6 +18,7 @@ mod forwarder;
 mod gitsetup;
 mod harness;
 mod items;
+mod mcp;
 mod messages;
 mod outbox;
 mod piconfig;
@@ -48,8 +50,8 @@ use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
 use crate::settings::{
-    DEFAULT_EXTENSION_DIR, DEFAULT_HOME, DEFAULT_PI_BIN, DEFAULT_WORKSPACE, Settings, TestLimits,
-    path_setting,
+    DEFAULT_CLAUDE_BIN, DEFAULT_EXTENSION_DIR, DEFAULT_HOME, DEFAULT_PI_BIN, DEFAULT_WORKSPACE, Settings,
+    TestLimits, path_setting,
 };
 
 /// Prefix of the variables the daemon removes from its own environment.
@@ -76,6 +78,8 @@ struct Args {
     workspace: Option<PathBuf>,
     #[arg(long, hide = true)]
     pi_bin: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    claude_bin: Option<PathBuf>,
     #[arg(long, hide = true)]
     extension_dir: Option<PathBuf>,
     #[arg(long, hide = true)]
@@ -144,6 +148,14 @@ enum Command {
     /// image's checks.
     #[command(hide = true)]
     Firewall,
+    /// Nanode's tools for Claude Code: an MCP server on stdio that forwards
+    /// to the daemon's socket. The main `claude` starts it.
+    #[command(hide = true)]
+    Mcp {
+        /// The daemon's local socket.
+        #[arg(long)]
+        socket: PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -156,6 +168,7 @@ fn main() -> ExitCode {
             return desktop::bridge_command(*vnc_port, web.clone());
         }
         Some(Command::Firewall) => return firewall::command(),
+        Some(Command::Mcp { socket }) => return mcp_command(socket),
         None => {}
     }
     let Some(boot_file) = args.boot_file.clone() else {
@@ -170,6 +183,7 @@ fn main() -> ExitCode {
         home: path_setting(args.home.clone(), "NANODE_HOME", DEFAULT_HOME),
         workspace: path_setting(args.workspace.clone(), "NANODE_WORKSPACE", DEFAULT_WORKSPACE),
         pi_bin: path_setting(args.pi_bin.clone(), "NANODE_PI_BIN", DEFAULT_PI_BIN),
+        claude_bin: path_setting(args.claude_bin.clone(), "NANODE_CLAUDE_BIN", DEFAULT_CLAUDE_BIN),
         extension_dir: path_setting(
             args.extension_dir.clone(),
             "NANODE_EXTENSION_DIR",
@@ -248,6 +262,21 @@ fn git_credential(socket: &Path, action: &str) -> ExitCode {
         }
     };
     runtime.block_on(socket::git_credential(socket, action))
+}
+
+fn mcp_command(socket: &Path) -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("nanoded mcp: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(mcp::run(socket.to_path_buf()))
 }
 
 fn run(boot_file: PathBuf, settings: Settings) -> anyhow::Result<()> {
@@ -360,6 +389,8 @@ fn scrub_environment(boot_file: &Path, settings: &Settings) -> Option<String> {
         .arg(&settings.workspace)
         .arg("--pi-bin")
         .arg(&settings.pi_bin)
+        .arg("--claude-bin")
+        .arg(&settings.claude_bin)
         .arg("--extension-dir")
         .arg(&settings.extension_dir);
     if let Some(user) = &settings.agent_user {

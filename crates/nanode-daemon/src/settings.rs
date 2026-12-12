@@ -9,6 +9,9 @@ pub const DEFAULT_HOME: &str = "/var/lib/nanode";
 pub const DEFAULT_WORKSPACE: &str = "/workspace";
 /// Pi's binary when `NANODE_PI_BIN` is not set.
 pub const DEFAULT_PI_BIN: &str = "/opt/nanode/pi/node_modules/.bin/pi";
+/// Claude Code's binary when `NANODE_CLAUDE_BIN` is not set (the pinned
+/// release the sandbox image installs).
+pub const DEFAULT_CLAUDE_BIN: &str = "/opt/nanode/claude/claude";
 /// Nanode's extension when `NANODE_EXTENSION_DIR` is not set.
 pub const DEFAULT_EXTENSION_DIR: &str = "/opt/nanode/extensions/nanode";
 
@@ -18,6 +21,9 @@ pub struct Settings {
     pub home: PathBuf,
     pub workspace: PathBuf,
     pub pi_bin: PathBuf,
+    /// `NANODE_CLAUDE_BIN`: Claude Code, for threads whose harness is
+    /// `claude_code` (decision 0032).
+    pub claude_bin: PathBuf,
     pub extension_dir: PathBuf,
     /// `NANODE_AGENT_USER`.
     pub agent_user: Option<String>,
@@ -83,6 +89,12 @@ impl Settings {
     /// capsule saves the thread's one session from there.
     pub fn pi_agents_dir(&self) -> PathBuf {
         self.home.join("pi-agents")
+    }
+
+    /// The `--mcp-config` Claude Code is started with (root's, readable by
+    /// the agent user): it starts `nanoded mcp`.
+    pub fn claude_mcp_config(&self) -> PathBuf {
+        self.home.join("claude-mcp.json")
     }
 
     /// The agent's private global git configuration (`GIT_CONFIG_GLOBAL`).
