@@ -7,10 +7,12 @@
 //! commands, as Pi does natively, and for Claude Code translates through
 //! [`crate::claude::Translator`].
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use command_fds::{CommandFdExt, FdMapping};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use serde_json::Value;
@@ -26,11 +28,12 @@ pub struct Launch {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
-    /// Written as the first line of the child's standard input, before
-    /// anything else: a credential the program's shim moves to a descriptor
-    /// of its own ([`crate::claude::TOKEN_SHIM`]), so that it is in no
-    /// environment, file or argument.
-    pub first_line: Option<nanode_proto::Secret>,
+    /// What the child reads on its own descriptors, `(descriptor,
+    /// content)`: each is a pipe holding the content, its write end closed
+    /// before the child starts. A credential given so is in no
+    /// environment, argument or file, and once read, in no descriptor
+    /// either.
+    pub fds: Vec<(i32, nanode_proto::Secret)>,
 }
 
 /// The environment's names only: it holds the user's secrets.
@@ -41,7 +44,7 @@ impl std::fmt::Debug for Launch {
             .field("args", &self.args)
             .field("cwd", &self.cwd)
             .field("env", &self.env.iter().map(|(k, _)| k).collect::<Vec<_>>())
-            .field("first_line", &self.first_line.is_some())
+            .field("fds", &self.fds.iter().map(|(fd, _)| fd).collect::<Vec<_>>())
             .finish()
     }
 }
@@ -79,6 +82,18 @@ impl Process {
             .stderr(Stdio::piped())
             .process_group(0)
             .kill_on_drop(false);
+        let mut mappings = Vec::new();
+        for (fd, content) in &launch.fds {
+            // Small: the pipe's buffer holds it, so the write does not wait.
+            let (read, mut write) = std::io::pipe()?;
+            write.write_all(content.expose().as_bytes())?;
+            drop(write);
+            mappings.push(FdMapping {
+                parent_fd: read.into(),
+                child_fd: *fd,
+            });
+        }
+        cmd.fd_mappings(mappings)?;
         let mut child = cmd
             .spawn()
             .map_err(|e| anyhow::anyhow!("starting {}: {e}", launch.program.display()))?;
@@ -89,14 +104,7 @@ impl Process {
         tracing::info!(generation, ?pgid, "harness started");
 
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
-        let first_line = launch.first_line.clone();
         tokio::spawn(async move {
-            if let Some(line) = first_line
-                && (stdin.write_all(line.expose().as_bytes()).await.is_err()
-                    || stdin.write_all(b"\n").await.is_err())
-            {
-                return;
-            }
             while let Some(line) = stdin_rx.recv().await {
                 if stdin.write_all(line.as_bytes()).await.is_err() || stdin.write_all(b"\n").await.is_err() {
                     break;

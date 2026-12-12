@@ -120,7 +120,7 @@ async fn start_with(
 /// A loopback listener on a port the OS picks, not one of `avoid`. The
 /// refused listeners stay open until one is found, so the OS does not hand
 /// the same port back.
-async fn bind_loopback(avoid: &[u16]) -> std::io::Result<tokio::net::TcpListener> {
+pub(crate) async fn bind_loopback(avoid: &[u16]) -> std::io::Result<tokio::net::TcpListener> {
     let mut refused = Vec::new();
     loop {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

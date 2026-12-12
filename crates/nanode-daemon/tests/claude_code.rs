@@ -83,13 +83,18 @@ async fn a_run_on_the_plan_streams_its_text_and_asks_permission() {
             .any(|w| w[0] == "--session-id" && w[1] == cp.thread_id().to_string())
     );
     assert!(args.iter().any(|a| a == "--replay-user-messages"));
-    let mcp = args
-        .windows(2)
-        .find(|w| w[0] == "--mcp-config")
-        .map(|w| w[1].clone())
-        .expect("--mcp-config");
-    let mcp: Value = serde_json::from_str(&std::fs::read_to_string(mcp).expect("mcp config")).expect("json");
-    assert_eq!(mcp["mcpServers"]["nanode"]["args"][0], "mcp");
+    assert!(
+        args.windows(2)
+            .any(|w| w[0] == "--mcp-config" && w[1] == "/dev/fd/4"),
+        "{args:?}"
+    );
+    assert!(args.iter().any(|a| a == "--setting-sources="), "{args:?}");
+    assert!(
+        first["mcp_url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("http://127.0.0.1:")),
+        "{first:?}"
+    );
     assert!(
         log.iter().any(|e| e["permission"]["behavior"] == "allow"),
         "the Bash call was allowed: {log:?}"
@@ -188,4 +193,29 @@ async fn without_a_key_the_turn_fails_naming_the_reset() {
         .filter(|e| e.get("start").is_some())
         .count();
     assert_eq!(starts, 1, "no restart without a key");
+}
+
+#[tokio::test]
+async fn nanodes_tools_answer_the_running_claude_only() {
+    let (cp, sb, _daemon, claude) = start(true).await;
+    cp.input(1, MessageMode::Queue, "MCP please");
+    let done = cp.wait_event("turn.completed", |_| true).await;
+    assert_eq!(done.data["status"], "completed", "{:?}", done.data);
+    let log = fake_log(&claude);
+    let call = log
+        .iter()
+        .find(|e| e.get("mcp_status").is_some())
+        .expect("an MCP call");
+    assert_eq!(call["mcp_refused"], 401, "without the token: {call:?}");
+    assert_eq!(call["mcp_status"], 200);
+    assert_eq!(call["mcp_answer"]["result"]["isError"], false, "{call:?}");
+    assert_eq!(
+        call["mcp_answer"]["result"]["content"][0]["text"],
+        "Recorded: apt-get install -y jq"
+    );
+    // The server's token is in no log.
+    assert!(
+        !sb.log(1).contains("nanode-mcp-"),
+        "the MCP token reached the log"
+    );
 }

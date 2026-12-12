@@ -24,7 +24,9 @@
 //! runs), and none of them may use the user's shared terminal, take the
 //! main agent's notices, stop its tasks, ask approvals or the screen. A
 //! caller that is not the agent user (root's tools) is outside the agent's
-//! reach and is taken; when the agent runs as the daemon's own user
+//! reach and is taken, and so is the daemon's own process (its MCP server
+//! for Claude Code, `mcp.rs`, which has checked its caller's token); when
+//! the agent runs as the daemon's own user
 //! (allowed in development only) nothing tells the callers apart, and every
 //! one is taken.
 //!
@@ -249,6 +251,7 @@ fn may_ask(method: &str, peer: Option<(u32, Option<i32>)>, agent_uid: Option<u32
     };
     match peer {
         Some((uid, _)) if uid != agent_uid => true,
+        Some((_, Some(pid))) if u32::try_from(pid).is_ok_and(|p| p == std::process::id()) => true,
         Some((_, pid)) => calls.is_main(pid),
         None => false,
     }
@@ -386,6 +389,9 @@ mod tests {
         }
         // Root's own tools, outside the agent's reach.
         assert!(may_ask("notes.take", Some((0, Some(5))), agent, &calls));
+        // The daemon's own process (its MCP server), whatever its user.
+        let own = Some(std::process::id() as i32);
+        assert!(may_ask("approval.request", Some((1000, own)), agent, &calls));
         // No Pi runs: nobody of the agent user is the main agent.
         calls.set_main_pid(None);
         assert!(!may_ask("notes.take", Some((1000, Some(100))), agent, &calls));

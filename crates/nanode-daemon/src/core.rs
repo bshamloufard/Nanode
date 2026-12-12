@@ -222,6 +222,14 @@ pub const THREAD_START_UNKNOWN: &str = "the control plane did not answer in time
                                         been started. Do not start it again in this turn; tell the user that it \
                                         may not have started";
 
+/// The loopback servers the harness reaches, started before the core.
+pub struct Servers {
+    /// The forwarder to the model proxy (`forwarder.rs`).
+    pub forwarder: std::net::SocketAddr,
+    /// Nanode's tools for Claude Code (`mcp.rs`).
+    pub mcp: crate::mcp::Server,
+}
+
 /// Starts the core. Returns where the connection sends its messages, and
 /// the terminals, whose requests and frames the connection hands them
 /// directly.
@@ -232,12 +240,13 @@ pub fn start(
     boot_id: Uuid,
     stop: watch::Sender<bool>,
     target: watch::Sender<Target>,
-    forwarder: std::net::SocketAddr,
+    servers: Servers,
 ) -> (
     mpsc::UnboundedSender<Msg>,
     tokio::task::JoinHandle<()>,
     crate::term::Terminals,
 ) {
+    let Servers { forwarder, mcp } = servers;
     let (tx, rx) = mpsc::unbounded_channel();
     let (pi_tx, pi_rx) = mpsc::channel(PI_OUTPUT_QUEUE);
     let (local_tx, local_rx) = mpsc::unbounded_channel();
@@ -381,6 +390,7 @@ pub fn start(
         stop,
         target,
         forwarder,
+        mcp,
         pi_tx,
         local_tx,
         internal_tx,
@@ -667,6 +677,8 @@ struct Core {
     stop: watch::Sender<bool>,
     target: watch::Sender<Target>,
     forwarder: std::net::SocketAddr,
+    /// Nanode's tools for Claude Code (`mcp.rs`).
+    mcp: crate::mcp::Server,
     pi_tx: mpsc::Sender<(u64, Output)>,
     local_tx: mpsc::UnboundedSender<socket::Incoming>,
     internal_tx: mpsc::UnboundedSender<Internal>,
@@ -834,8 +846,18 @@ impl Core {
                 // Saying hello again, the machine runs: after a pause it
                 // was resumed, so the desktop may start again.
                 self.desktop.release();
+                let claude = self.is_claude();
                 let _ = reply.send(HelloState {
-                    harness_version: self.harness_version.clone(),
+                    harness: if claude {
+                        nanode_proto::Harness::ClaudeCode
+                    } else {
+                        nanode_proto::Harness::Pi
+                    },
+                    harness_version: if claude {
+                        harness::version(&self.settings.claude_bin)
+                    } else {
+                        self.harness_version.clone()
+                    },
                     last_input_seq: self.mark.mark(),
                     next_event_n: self.outbox.next_n(),
                     turn_id: self.visible_turn(),
@@ -1723,7 +1745,7 @@ impl Core {
                 .clone()
                 .unwrap_or_else(|| self.settings.workspace.clone()),
             env,
-            first_line: None,
+            fds: Vec::new(),
         }
     }
 
@@ -3978,16 +4000,6 @@ async fn setup(
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => report(format!("creating {}: {e}", settings.notes().display())),
     }
-    if config.harness == nanode_proto::Harness::ClaudeCode {
-        // Root's, readable by the agent: `claude` starts Nanode's tools
-        // from it (harness-claude-code.md, Nanode's tools).
-        let mcp = crate::claude::mcp_config(&settings.exe, &socket::path(&settings.home));
-        if let Err(e) =
-            crate::files::write_atomic(&settings.claude_mcp_config(), mcp.to_string().as_bytes(), 0o644)
-        {
-            report(format!("writing {}: {e}", settings.claude_mcp_config().display()));
-        }
-    }
     let helper = gitsetup::helper_command(&settings.exe, &socket::path(&settings.home));
     let git_config = gitsetup::config_text(&config.git_user, &config.git_proxy_url, &helper);
     if let Err(e) = crate::files::write_atomic(&settings.git_config(), git_config.as_bytes(), 0o644)
@@ -4250,6 +4262,9 @@ mod tests {
         let (stop, mut stopped) = watch::channel(false);
         let (target, _target) = watch::channel(Target::default());
         let forwarder = "127.0.0.1:9".parse().expect("address");
+        let mcp = rt
+            .block_on(crate::mcp::Server::start(dir.path().join("no-socket"), &[]))
+            .expect("mcp");
         let (core, _task, _terms) = {
             let _rt = rt.enter();
             start(
@@ -4259,7 +4274,7 @@ mod tests {
                 Uuid::new_v4(),
                 stop,
                 target,
-                forwarder,
+                Servers { forwarder, mcp },
             )
         };
         let welcome: Welcome = serde_json::from_value(json!({
@@ -4371,6 +4386,9 @@ mod tests {
         let (stop, _stopped) = watch::channel(false);
         let (target, _target) = watch::channel(Target::default());
         let forwarder = "127.0.0.1:9".parse().expect("address");
+        let mcp = rt
+            .block_on(crate::mcp::Server::start(dir.path().join("no-socket"), &[]))
+            .expect("mcp");
         let (core, _task, terms) = {
             let _rt = rt.enter();
             start(
@@ -4380,7 +4398,7 @@ mod tests {
                 Uuid::new_v4(),
                 stop,
                 target,
-                forwarder,
+                Servers { forwarder, mcp },
             )
         };
         let welcome: Welcome = serde_json::from_value(json!({

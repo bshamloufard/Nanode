@@ -15,8 +15,9 @@
 //!   the end of what it was given.
 //! - [`Plan`] decides which credential a `claude` process starts with and
 //!   what the end of a run on the plan means (decision 0032, rule 4).
-//! - [`launch`] builds the command line and environment; [`mcp_config`]
-//!   the MCP configuration that starts `nanoded mcp` (`mcp.rs`).
+//! - [`launch`] builds the command line, the environment and what
+//!   `claude` reads on its descriptors: the plan's token and the MCP
+//!   configuration of Nanode's tools (`mcp.rs`).
 //!
 //! Nothing here does I/O but [`find_transcript`]; nothing here logs.
 
@@ -32,18 +33,22 @@ use uuid::Uuid;
 
 use crate::harness::Launch;
 
-/// Starts Claude Code on the plan with the token on descriptor 3: the
-/// shell reads the first line of standard input (the daemon writes the
-/// token there, then the stream-json lines), and gives it to Claude Code as
-/// a here-document, which `dash` and `bash` pass through a pipe. The token
-/// is then in no environment (`/proc/<pid>/environ` is readable by the
-/// agent's own commands, which run as the same user), no argument and no
-/// file; Claude Code reads it from `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`
-/// and gives its commands neither the variable nor the token.
-pub const TOKEN_SHIM: &str = "IFS= read -r token || exit 1\nexec \"$0\" \"$@\" 3<<EOF\n$token\nEOF\n";
+/// The descriptor on which `claude` reads the plan's token
+/// (`CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`): a pipe, so that the token
+/// is in no environment (`/proc/<pid>/environ` is readable by the agent's
+/// own commands, which run as the same user), no argument and no file.
+/// Claude Code reads it to the end at its start and gives its commands
+/// neither the variable nor the token.
+pub const TOKEN_FD: i32 = 3;
 
-/// The shell that runs [`TOKEN_SHIM`].
-const SHELL: &str = "/bin/sh";
+/// The descriptor on which `claude` reads its MCP configuration
+/// (`--mcp-config /dev/fd/4`): it holds the bearer token of Nanode's MCP
+/// server, which must reach no other process (`mcp.rs`).
+pub const MCP_FD: i32 = 4;
+
+/// What `claude` is given in place of its settings files: no hooks, no
+/// way into `bypassPermissions` (harness-claude-code.md, Settings).
+const SETTINGS: &str = r#"{"disableAllHooks":true,"permissions":{"disableBypassPermissionsMode":"disable"}}"#;
 
 /// The credential `claude` sends to the forwarder in key mode. The
 /// forwarder replaces it with the proxy token; it is not a key.
@@ -88,8 +93,8 @@ pub const CONTINUE_ON_KEY: &str = "[Nanode: the user's Claude plan reached its u
 /// Which credential a `claude` process runs on.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Credential {
-    /// The user's Claude plan: its OAuth token, on descriptor 3
-    /// ([`TOKEN_SHIM`]), straight to Anthropic.
+    /// The user's Claude plan: its OAuth token, on [`TOKEN_FD`], straight
+    /// to Anthropic.
     Plan(Secret),
     /// The user's own API key, through the forwarder and the model proxy:
     /// `ANTHROPIC_BASE_URL` at the forwarder, [`DUMMY_KEY`] as the bearer.
@@ -116,7 +121,8 @@ pub struct Start<'a> {
     pub env: Vec<(String, String)>,
     /// `CLAUDE_CONFIG_DIR`, in the agent's home.
     pub config_dir: &'a Path,
-    pub mcp_config: &'a Path,
+    /// The MCP configuration (`mcp.rs`, [`crate::mcp::Server::config`]).
+    pub mcp_config: &'a Secret,
     pub model: &'a str,
     /// The session: the thread's id.
     pub session: Uuid,
@@ -151,8 +157,7 @@ pub fn launch(s: &Start<'_>) -> Launch {
         set(name, s.model);
     }
     match s.credential {
-        // Read from descriptor 3, where the shim puts it.
-        Credential::Plan(_) => set("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "3"),
+        Credential::Plan(_) => set("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", &TOKEN_FD.to_string()),
         Credential::Key { forwarder } => {
             set("ANTHROPIC_BASE_URL", &format!("http://{forwarder}"));
             set("ANTHROPIC_AUTH_TOKEN", DUMMY_KEY);
@@ -170,12 +175,19 @@ pub fn launch(s: &Start<'_>) -> Launch {
         "--permission-prompt-tool",
         "stdio",
         "--strict-mcp-config",
+        // No settings file is read: the repository's and the config
+        // directory's are the agent's to write, and could allow tools
+        // without asking, add hooks, or send the plan's token elsewhere
+        // through an `env` block. The daemon's own take their place.
+        "--setting-sources=",
+        "--settings",
+        SETTINGS,
     ]
     .iter()
     .map(|a| (*a).to_owned())
     .collect();
     args.push("--mcp-config".into());
-    args.push(s.mcp_config.to_string_lossy().into_owned());
+    args.push(format!("/dev/fd/{MCP_FD}"));
     args.push("--model".into());
     args.push(s.model.to_owned());
     let mut disallowed = DISALLOWED_TOOLS.to_vec();
@@ -196,41 +208,17 @@ pub fn launch(s: &Start<'_>) -> Launch {
             args.push(s.session.to_string());
         }
     }
-    match s.credential {
-        Credential::Plan(token) => {
-            let mut shim = vec!["-c".to_owned(), TOKEN_SHIM.to_owned()];
-            shim.push(s.program.to_string_lossy().into_owned());
-            shim.extend(args);
-            Launch {
-                program: PathBuf::from(SHELL),
-                args: shim,
-                cwd: s.cwd.clone(),
-                env,
-                first_line: Some(token.clone()),
-            }
-        }
-        Credential::Key { .. } => Launch {
-            program: s.program.to_path_buf(),
-            args,
-            cwd: s.cwd.clone(),
-            env,
-            first_line: None,
-        },
+    let mut fds = vec![(MCP_FD, s.mcp_config.clone())];
+    if let Credential::Plan(token) = s.credential {
+        fds.push((TOKEN_FD, token.clone()));
     }
-}
-
-/// The `--mcp-config` that starts Nanode's tools: `nanoded mcp`, which
-/// forwards to the daemon's socket.
-pub fn mcp_config(exe: &Path, socket: &Path) -> Value {
-    json!({
-        "mcpServers": {
-            MCP_SERVER: {
-                "type": "stdio",
-                "command": exe.to_string_lossy(),
-                "args": ["mcp", "--socket", socket.to_string_lossy()],
-            }
-        }
-    })
+    Launch {
+        program: s.program.to_path_buf(),
+        args,
+        cwd: s.cwd.clone(),
+        env,
+        fds,
+    }
 }
 
 /// The name of Claude Code's project directory for `cwd`, in
@@ -1679,12 +1667,15 @@ mod tests {
             ("CLAUDE_CODE_USE_BEDROCK".to_owned(), "1".to_owned()),
         ];
         let plan = Credential::Plan(Secret::new("sk-ant-oat01-fake-dummy"));
+        let mcp = Secret::new(
+            r#"{"mcpServers":{"nanode":{"headers":{"Authorization":"Bearer nanode-mcp-dummy"}}}}"#,
+        );
         let start = Start {
             program: Path::new("/opt/nanode/claude/claude"),
             cwd: PathBuf::from("/workspace/repo"),
             env: env.clone(),
             config_dir: dir,
-            mcp_config: Path::new("/var/lib/nanode/claude-mcp.json"),
+            mcp_config: &mcp,
             model: "claude-x",
             session: Uuid::nil(),
             resume: None,
@@ -1692,22 +1683,33 @@ mod tests {
         };
         let l = launch(&start);
         let get = |n: &str| l.env.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
-        // The token is the first line of stdin only, moved to descriptor 3.
-        assert_eq!(
-            l.first_line.as_ref().map(Secret::expose),
-            Some("sk-ant-oat01-fake-dummy")
+        // The token and the MCP configuration are on descriptors only.
+        let fd = |n: i32| l.fds.iter().find(|(f, _)| *f == n).map(|(_, c)| c.expose());
+        assert_eq!(fd(TOKEN_FD), Some("sk-ant-oat01-fake-dummy"));
+        assert!(fd(MCP_FD).is_some_and(|c| c.contains("nanode-mcp-dummy")));
+        assert!(
+            l.args
+                .windows(2)
+                .any(|w| w[0] == "--mcp-config" && w[1] == "/dev/fd/4")
+        );
+        // No settings file is read; the daemon's settings stand.
+        assert!(l.args.iter().any(|a| a == "--setting-sources="));
+        assert!(
+            l.args
+                .windows(2)
+                .any(|w| w[0] == "--settings" && w[1].contains("disableBypassPermissionsMode"))
         );
         assert_eq!(get("CLAUDE_CODE_OAUTH_TOKEN"), None);
         assert_eq!(get("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"), Some("3"));
         assert!(!format!("{l:?}").contains("sk-ant"));
+        assert!(!format!("{l:?}").contains("nanode-mcp-dummy"));
         assert!(
             !l.args
                 .iter()
                 .chain(l.env.iter().map(|(_, v)| v))
-                .any(|a| a.contains("sk-ant"))
+                .any(|a| a.contains("sk-ant") || a.contains("nanode-mcp-dummy"))
         );
-        assert_eq!(l.program, PathBuf::from("/bin/sh"));
-        assert_eq!(l.args[2], "/opt/nanode/claude/claude");
+        assert_eq!(l.program, PathBuf::from("/opt/nanode/claude/claude"));
         assert_eq!(get("ANTHROPIC_API_KEY"), None);
         assert_eq!(get("CLAUDE_CODE_USE_BEDROCK"), None);
         assert_eq!(get("ANTHROPIC_BASE_URL"), None);
@@ -1735,7 +1737,7 @@ mod tests {
         };
         let l = launch(&resumed);
         let get = |n: &str| l.env.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
-        assert!(l.first_line.is_none());
+        assert_eq!(l.fds.iter().map(|(fd, _)| *fd).collect::<Vec<_>>(), [MCP_FD]);
         assert_eq!(l.program, PathBuf::from("/opt/nanode/claude/claude"));
         assert_eq!(get("ANTHROPIC_BASE_URL"), Some("http://127.0.0.1:4100"));
         assert_eq!(get("ANTHROPIC_AUTH_TOKEN"), Some(DUMMY_KEY));

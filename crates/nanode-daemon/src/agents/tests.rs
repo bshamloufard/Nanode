@@ -358,7 +358,7 @@ impl Place {
                 args: main_args(),
                 cwd: PathBuf::from("/"),
                 env,
-                first_line: None,
+                fds: Vec::new(),
             },
         );
         (agents, reports)

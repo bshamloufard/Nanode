@@ -4,10 +4,18 @@ daemon's tests (tests/claude_code.rs). It speaks the stream-json lines
 Claude Code 2.1.346 wrote in recorded runs, and never calls a network.
 
 What a user message does depends on its text:
-  LIMIT  on the plan (a token on the descriptor): the plan's usage limit,
-         as Claude Code reports it; on a key: an ordinary answer
-  BASH   asks permission for a Bash call, then reports the answer
-  else   answers "echo: <text>", streamed
+  LIMIT    on the plan (a token on the descriptor): the plan's usage limit,
+           as Claude Code reports it; on a key: an ordinary answer
+  NORESET  on the plan: the limit with no reset time, and from then on
+           every message on the plan meets it
+  OVERAGE  on the plan: a rejected rate_limit_event, then an ordinary
+           answer (the run goes on, on usage credits)
+  CRASHKEY on the key: the first process on the key exits at once
+  BASH     asks permission for a Bash call, then reports the answer
+  MCP      calls Nanode's record_setup_step through the MCP server in
+           its --mcp-config, as Claude Code does (and once without the
+           server's token, which must be refused)
+  else     answers "echo: <text>", streamed
 
 Every start and every message is appended to `log.jsonl` beside this
 script (the daemon gives `claude` its own environment, not the test's).
@@ -16,6 +24,8 @@ import json
 import os
 import sys
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "log.jsonl")
@@ -32,8 +42,42 @@ def plan_token():
         return f.read().strip()
 
 
+def mcp_config():
+    """The MCP configuration, read from the path --mcp-config names (a
+    descriptor of the daemon's)."""
+    args = sys.argv[1:]
+    if "--mcp-config" not in args:
+        return None
+    with open(args[args.index("--mcp-config") + 1]) as f:
+        return json.load(f)
+
+
 TOKEN = plan_token()
 PLAN = bool(TOKEN)
+MCP = mcp_config()
+
+
+def logged(word):
+    try:
+        with open(LOG) as f:
+            return word in f.read()
+    except FileNotFoundError:
+        return False
+
+
+def mcp_post(body, auth=True):
+    """Posts one JSON-RPC message to Nanode's MCP server: (status, reply)."""
+    server = MCP["mcpServers"]["nanode"]
+    headers = {"content-type": "application/json", "accept": "application/json, text/event-stream"}
+    if auth:
+        headers.update(server.get("headers", {}))
+    request = urllib.request.Request(server["url"], data=json.dumps(body).encode(), headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=30) as r:
+            data = r.read()
+            return r.status, json.loads(data) if data else None
+    except urllib.error.HTTPError as e:
+        return e.code, None
 
 
 def log(entry):
@@ -81,7 +125,11 @@ def write_transcript():
 
 
 write_transcript()
-log({"start": sys.argv[1:], "env": env_names(), "plan": PLAN, "token": TOKEN, "base_url": os.environ.get("ANTHROPIC_BASE_URL"), "auth": os.environ.get("ANTHROPIC_AUTH_TOKEN")})
+if not PLAN and logged("CRASHKEY") and not logged('"crashed"'):
+    log({"crashed": True, "start": sys.argv[1:], "plan": PLAN})
+    sys.exit(1)
+mcp_url = MCP and MCP["mcpServers"]["nanode"].get("url")
+log({"start": sys.argv[1:], "env": env_names(), "plan": PLAN, "token": TOKEN, "base_url": os.environ.get("ANTHROPIC_BASE_URL"), "auth": os.environ.get("ANTHROPIC_AUTH_TOKEN"), "mcp_url": mcp_url})
 out({"type": "system", "subtype": "init", "session_id": SESSION, "apiKeySource": "none", "tools": ["Bash"]})
 n = 0
 lines = iter(sys.stdin.readline, "")
@@ -101,13 +149,33 @@ for line in lines:
     log({"user": text, "priority": msg.get("priority")})
     out({"type": "user", "message": msg["message"], "parent_tool_use_id": None, "session_id": SESSION, "uuid": msg["uuid"], "isReplay": True})
     n += 1
-    if "LIMIT" in text and PLAN:
-        info = {"status": "rejected", "resetsAt": int(time.time()) + 3600, "rateLimitType": "five_hour"}
+    if PLAN and ("LIMIT" in text or "NORESET" in text or logged("NORESET")):
+        info = {"status": "rejected", "rateLimitType": "five_hour"}
+        if not ("NORESET" in text or logged("NORESET")):
+            info["resetsAt"] = int(time.time()) + 3600
         line = "You've hit your 5-hour limit · resets 4am (UTC)"
         out({"type": "rate_limit_event", "rate_limit_info": info, "session_id": SESSION})
         out({"type": "assistant", "message": {"id": str(uuid.uuid4()), "model": "<synthetic>", "role": "assistant", "content": [{"type": "text", "text": line}]}, "parent_tool_use_id": None, "error": "rate_limit", "is_api_error_message": True, "api_error_status": 429, "api_error": "usage_limit_reached", "api_error_params": {"rate_limit_info": info, "plan_limit_line": line}})
         result(True, line, api_error_status=429, api_error="usage_limit_reached")
         continue
+    if "OVERAGE" in text and PLAN:
+        out({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": int(time.time()) + 3600, "rateLimitType": "five_hour", "isUsingOverage": True}, "session_id": SESSION})
+    if "MCP" in text:
+        tid = "toolu_mcp_%d" % n
+        name = "mcp__nanode__record_setup_step"
+        args = {"command": "apt-get install -y jq"}
+        out({"type": "assistant", "message": {"id": "msg_m%d" % n, "role": "assistant", "content": [{"type": "tool_use", "id": tid, "name": name, "input": args}]}, "parent_tool_use_id": None})
+        out({"type": "control_request", "request_id": "perm-%d" % n, "request": {"subtype": "can_use_tool", "tool_name": name, "input": args, "tool_use_id": tid}})
+        for reply in lines:
+            reply = json.loads(reply)
+            if reply.get("type") == "control_response" and reply["response"].get("request_id") == "perm-%d" % n:
+                break
+        call = {"jsonrpc": "2.0", "id": n, "method": "tools/call", "params": {"name": "record_setup_step", "arguments": args, "_meta": {"claudecode/toolUseId": tid}}}
+        refused, _ = mcp_post(call, auth=False)
+        status, answer = mcp_post(call)
+        log({"mcp_refused": refused, "mcp_status": status, "mcp_answer": answer})
+        text_out = answer["result"]["content"][0]["text"] if answer else "no answer"
+        out({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": text_out, "is_error": bool(answer and answer["result"].get("isError"))}]}, "parent_tool_use_id": None})
     if "BASH" in text:
         tid = "toolu_bash_%d" % n
         out({"type": "assistant", "message": {"id": "msg_t%d" % n, "role": "assistant", "content": [{"type": "tool_use", "id": tid, "name": "Bash", "input": {"command": "echo hi"}}]}, "parent_tool_use_id": None})

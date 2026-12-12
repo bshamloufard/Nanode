@@ -1,27 +1,43 @@
-//! `nanoded mcp --socket <path>`: Nanode's tools for Claude Code, as an MCP
-//! server on stdio (harness-claude-code.md, Nanode's tools). The main
-//! `claude` starts it from the `--mcp-config` the daemon writes. Like Pi's
-//! extension (`extensions/nanode/index.ts`) it declares the tools and
-//! forwards each call to the daemon's socket; the logic lives in the
-//! daemon.
+//! Nanode's tools for Claude Code: an MCP server over HTTP on `127.0.0.1`,
+//! served by the daemon itself (harness-claude-code.md, Nanode's tools).
+//! Like Pi's extension (`extensions/nanode/index.ts`) it declares the tools
+//! and forwards each call to the daemon's socket; the logic lives there.
 //!
-//! The protocol is MCP's (JSON-RPC 2.0, one message per line): `initialize`,
-//! `ping`, `tools/list` and `tools/call`; notifications are read and
-//! dropped; any other request gets "method not found". Calls run
+//! Only the running main `claude` may call it. Each `claude` process gets a
+//! new random bearer token in its MCP configuration, which reaches it on a
+//! pipe (`--mcp-config /dev/fd/4`) that it reads to the end: the token is
+//! in no file, argument or environment, only in the memory of the daemon
+//! and of that process. A request without it is refused (401). Calls that
+//! carry it are the main agent's: the server asks the socket as root, which
+//! the socket takes from anyone who is not the agent user. A call that
+//! names its tool call (`task.start`, `thread.start`, `approval.request`)
+//! uses the id Claude Code passes in `_meta` (`claudecode/toolUseId`): the
+//! same id as the `tool_use` the core read, so the socket's `item_id` rule
+//! holds.
+//!
+//! The protocol is MCP's streamable HTTP, without sessions or server
+//! streams: each `POST /mcp` holds one JSON-RPC message and is answered
+//! with one JSON body (202 and no body for a notification). `initialize`,
+//! `ping`, `tools/list` and `tools/call` are served; any other request gets
+//! "method not found"; `GET` (a server stream) is 405. Calls run
 //! concurrently: an approval waits for the user while other tools run.
-//!
-//! The socket takes this process as the main agent's because its parent is
-//! the main `claude` and its program is the daemon's (`calls.rs`). A call
-//! that only the main agent may make names its tool call by the id Claude
-//! Code passes in `_meta` (`claudecode/toolUseId`): the same id as the
-//! `tool_use` the core read, so the socket's `item_id` rule holds.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
+use axum::Router;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use nanode_proto::Secret;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::mpsc;
+
+/// The path Claude Code posts to.
+pub const PATH: &str = "/mcp";
 
 /// The longest job a new thread takes, in bytes (as in Pi's extension).
 const MAX_PROMPT: usize = 32 * 1024;
@@ -516,49 +532,110 @@ async fn answer(socket: &Path, msg: &Value) -> Option<Value> {
     })
 }
 
-/// Serves MCP on `input` and `output` until `input` ends.
-async fn serve<R, W>(socket: PathBuf, input: R, mut output: W)
-where
-    R: tokio::io::AsyncRead + Unpin,
-    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
-    let writer = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if output.write_all(format!("{msg}\n").as_bytes()).await.is_err() || output.flush().await.is_err()
-            {
-                break;
-            }
-        }
-    });
-    let mut lines = BufReader::new(input).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let msg: Value = match serde_json::from_str(&line) {
-            Ok(msg) => msg,
-            Err(_) => {
-                let _ = tx.send(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}}));
-                continue;
-            }
-        };
-        let tx = tx.clone();
-        let socket = socket.clone();
-        tokio::spawn(async move {
-            if let Some(reply) = answer(&socket, &msg).await {
-                let _ = tx.send(reply);
-            }
-        });
-    }
-    drop(tx);
-    let _ = writer.await;
+/// The MCP server: where it listens, and the bearer token the running
+/// `claude` presents.
+#[derive(Clone)]
+pub struct Server {
+    addr: SocketAddr,
+    token: Arc<Mutex<Option<Secret>>>,
 }
 
-/// `nanoded mcp --socket <path>`.
-pub async fn run(socket: PathBuf) -> std::process::ExitCode {
-    serve(socket, tokio::io::stdin(), tokio::io::stdout()).await;
-    std::process::ExitCode::SUCCESS
+impl Server {
+    /// Starts serving on a loopback port the OS picks, not one of `avoid`
+    /// (the ports the firewall closes to the agent). Calls go to the
+    /// daemon's socket at `socket`.
+    pub async fn start(socket: PathBuf, avoid: &[u16]) -> std::io::Result<Self> {
+        let listener = crate::forwarder::bind_loopback(avoid).await?;
+        let server = Self {
+            addr: listener.local_addr()?,
+            token: Arc::new(Mutex::new(None)),
+        };
+        let app = Router::new()
+            .route(PATH, post(post_message).fallback(not_allowed))
+            .fallback(not_found)
+            .with_state((server.clone(), socket));
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, app).await {
+                tracing::error!(error = %e, "the MCP server stopped");
+            }
+        });
+        tracing::info!(addr = %server.addr, "MCP server listening");
+        Ok(server)
+    }
+
+    /// A new token for the `claude` about to start; the last one is no
+    /// longer taken.
+    pub fn new_token(&self) -> Secret {
+        let bytes: [u8; 32] = rand::random();
+        let token = Secret::new(format!("nanode-mcp-{}", hex::encode(bytes)));
+        if let Ok(mut held) = self.token.lock() {
+            *held = Some(token.clone());
+        }
+        token
+    }
+
+    /// No token is taken: the `claude` that held the last one is gone.
+    pub fn revoke(&self) {
+        if let Ok(mut held) = self.token.lock() {
+            *held = None;
+        }
+    }
+
+    /// The `--mcp-config` for a `claude` holding `token`.
+    pub fn config(&self, token: &Secret) -> Value {
+        json!({"mcpServers": {crate::claude::MCP_SERVER: {
+            "type": "http",
+            "url": format!("http://{}{PATH}", self.addr),
+            "headers": {"Authorization": format!("Bearer {}", token.expose())},
+        }}})
+    }
+
+    fn admits(&self, headers: &HeaderMap) -> bool {
+        let given = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "));
+        let Ok(held) = self.token.lock() else {
+            return false;
+        };
+        match (given, held.as_ref()) {
+            (Some(given), Some(held)) => same(given.as_bytes(), held.expose().as_bytes()),
+            _ => false,
+        }
+    }
+}
+
+/// Equal, in a time that does not depend on where they differ.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+async fn post_message(
+    State((server, socket)): State<(Server, PathBuf)>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if !server.admits(&headers) {
+        tracing::warn!("refused an MCP request without the running claude's token");
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Ok(msg) = serde_json::from_str::<Value>(&body) else {
+        let error =
+            json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}});
+        return (StatusCode::BAD_REQUEST, axum::Json(error)).into_response();
+    };
+    match answer(&socket, &msg).await {
+        Some(reply) => axum::Json(reply).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+async fn not_allowed() -> StatusCode {
+    StatusCode::METHOD_NOT_ALLOWED
+}
+
+async fn not_found() -> StatusCode {
+    StatusCode::NOT_FOUND
 }
 
 #[cfg(test)]
@@ -593,24 +670,38 @@ mod tests {
         (path, seen)
     }
 
+    /// Posts each message to a server on `socket` with the token it gave,
+    /// all at once; the replies, by id (none for a notification).
     async fn exchange(socket: PathBuf, messages: &[Value]) -> Vec<Value> {
-        let input: String = messages.iter().map(|m| format!("{m}\n")).collect();
-        let (client, server) = tokio::io::duplex(1 << 20);
-        let (mut client_read, mut client_write) = tokio::io::split(client);
-        let (server_read, server_write) = tokio::io::split(server);
-        let served = tokio::spawn(serve(socket, server_read, server_write));
-        client_write.write_all(input.as_bytes()).await.expect("write");
-        // The end of input: a split half dropped alone does not close it.
-        client_write.shutdown().await.expect("shutdown");
-        let mut out = String::new();
-        tokio::io::AsyncReadExt::read_to_string(&mut client_read, &mut out)
-            .await
-            .expect("read");
-        served.await.expect("served");
-        let mut replies: Vec<Value> = out
-            .lines()
-            .map(|l| serde_json::from_str(l).expect("json"))
-            .collect();
+        let server = Server::start(socket, &[]).await.expect("server");
+        let token = server.new_token();
+        let config = server.config(&token);
+        let url = config["mcpServers"]["nanode"]["url"]
+            .as_str()
+            .expect("url")
+            .to_owned();
+        let auth = config["mcpServers"]["nanode"]["headers"]["Authorization"]
+            .as_str()
+            .expect("auth")
+            .to_owned();
+        let client = reqwest::Client::new();
+        let posts = messages.iter().map(|m| {
+            client
+                .post(&url)
+                .header("authorization", &auth)
+                .header("accept", "application/json, text/event-stream")
+                .json(m)
+                .send()
+        });
+        let mut replies = Vec::new();
+        for response in futures_util::future::join_all(posts).await {
+            let response = response.expect("post");
+            if response.status() == reqwest::StatusCode::ACCEPTED {
+                continue;
+            }
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            replies.push(response.json::<Value>().await.expect("json"));
+        }
         replies.sort_by_key(|r| r["id"].to_string());
         replies
     }
@@ -695,6 +786,68 @@ mod tests {
             !seen.iter().any(|r| r["method"] == "thread.start"),
             "an empty prompt is refused here"
         );
+    }
+
+    #[tokio::test]
+    async fn only_the_running_claudes_token_is_taken() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (socket, seen) = fake_daemon(dir.path(), reply);
+        let server = Server::start(socket, &[]).await.expect("server");
+        let url = format!("http://{}{PATH}", server.addr);
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": "request_approval", "arguments": {"kind": "k", "summary": "s"}}});
+        let client = reqwest::Client::new();
+        let post = |auth: Option<String>| {
+            let mut request = client.post(&url).json(&call);
+            if let Some(auth) = auth {
+                request = request.header("authorization", auth);
+            }
+            request.send()
+        };
+        // Before any `claude` started, nothing is taken.
+        assert_eq!(post(Some("Bearer ".into())).await.expect("post").status(), 401);
+        let old = server.new_token();
+        let new = server.new_token();
+        assert_eq!(post(None).await.expect("post").status(), 401);
+        assert_eq!(
+            post(Some(format!("Bearer {}", old.expose())))
+                .await
+                .expect("post")
+                .status(),
+            401,
+            "a token of a process before is no longer taken"
+        );
+        assert_eq!(
+            post(Some(format!("Bearer {}x", new.expose())))
+                .await
+                .expect("post")
+                .status(),
+            401
+        );
+        assert!(seen.lock().expect("lock").is_empty());
+        let ok = post(Some(format!("Bearer {}", new.expose())))
+            .await
+            .expect("post");
+        assert_eq!(ok.status(), 200);
+        assert_eq!(seen.lock().expect("lock").len(), 1);
+        // A server stream is not offered; a revoked token is refused.
+        let get = client
+            .get(&url)
+            .header("authorization", format!("Bearer {}", new.expose()))
+            .send()
+            .await
+            .expect("get");
+        assert_eq!(get.status(), 405);
+        server.revoke();
+        assert_eq!(
+            post(Some(format!("Bearer {}", new.expose())))
+                .await
+                .expect("post")
+                .status(),
+            401
+        );
+        assert!(new.expose().len() > 64);
+        assert!(!server.config(&new).to_string().is_empty());
     }
 
     #[tokio::test]

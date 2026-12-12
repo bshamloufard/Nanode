@@ -161,7 +161,11 @@ impl Core {
         let config_dir = self.claude_config_dir();
         let resume = claude::find_transcript(&config_dir, thread);
         let model = self.pi_model.clone().unwrap_or_default();
-        let mcp = self.settings.claude_mcp_config();
+        // A new token for this process alone (`mcp.rs`): the last one's
+        // process is gone.
+        let mcp_token = self.mcp.new_token();
+        self.redactor.add("mcp_token", mcp_token.expose());
+        let mcp = Secret::new(self.mcp.config(&mcp_token).to_string());
         let mut env = self.terminal_env();
         self.add_secrets(&mut env);
         let launch = claude::launch(&claude::Start {
@@ -188,8 +192,6 @@ impl Core {
         match Process::spawn(&self.runner, &launch, self.pi_generation, self.pi_tx.clone()) {
             Ok(process) => {
                 self.claude.plan.started(credential);
-                // Its tools come from `nanoded mcp`, its child (`calls.rs`).
-                self.calls.set_bridge(Some(self.settings.exe.clone()));
                 self.spawned(Running::claude(process, translator));
             }
             Err(e) => self.spawn_failed(&e),
@@ -206,6 +208,7 @@ impl Core {
         self.claude.restarting = true;
         self.claude.switching = switching;
         self.calls.set_main_pid(None);
+        self.mcp.revoke();
         self.pi_ready = false;
         if let Some((_, Cmd::Prompt(input))) = self.in_flight.take() {
             self.waiting.insert(input.seq, input);

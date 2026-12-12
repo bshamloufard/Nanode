@@ -148,14 +148,6 @@ enum Command {
     /// image's checks.
     #[command(hide = true)]
     Firewall,
-    /// Nanode's tools for Claude Code: an MCP server on stdio that forwards
-    /// to the daemon's socket. The main `claude` starts it.
-    #[command(hide = true)]
-    Mcp {
-        /// The daemon's local socket.
-        #[arg(long)]
-        socket: PathBuf,
-    },
 }
 
 fn main() -> ExitCode {
@@ -168,7 +160,6 @@ fn main() -> ExitCode {
             return desktop::bridge_command(*vnc_port, web.clone());
         }
         Some(Command::Firewall) => return firewall::command(),
-        Some(Command::Mcp { socket }) => return mcp_command(socket),
         None => {}
     }
     let Some(boot_file) = args.boot_file.clone() else {
@@ -264,21 +255,6 @@ fn git_credential(socket: &Path, action: &str) -> ExitCode {
     runtime.block_on(socket::git_credential(socket, action))
 }
 
-fn mcp_command(socket: &Path) -> ExitCode {
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(e) => {
-            eprintln!("nanoded mcp: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    runtime.block_on(mcp::run(socket.to_path_buf()))
-}
-
 fn run(boot_file: PathBuf, settings: Settings) -> anyhow::Result<()> {
     let home = settings.home.clone();
     files::ensure_run_dir(&home)?;
@@ -339,10 +315,22 @@ fn run(boot_file: PathBuf, settings: Settings) -> anyhow::Result<()> {
             .await
             .context("starting the forwarder")?;
         tracing::info!(%forwarder, "forwarder listening");
+        // Nanode's tools for Claude Code, reached by `claude` as the agent
+        // user too.
+        let mcp = mcp::Server::start(socket::path(&settings.home), &closed)
+            .await
+            .context("starting the MCP server")?;
 
         let boot_id = Uuid::new_v4();
-        let (core_tx, core_task, terminals) =
-            core::start(settings, users, firewall, boot_id, stop_tx, target_tx, forwarder);
+        let (core_tx, core_task, terminals) = core::start(
+            settings,
+            users,
+            firewall,
+            boot_id,
+            stop_tx,
+            target_tx,
+            core::Servers { forwarder, mcp },
+        );
         let daemon = conn::Daemon::start(
             boot_file,
             home,

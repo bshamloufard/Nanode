@@ -91,12 +91,6 @@ impl Settings {
         self.home.join("pi-agents")
     }
 
-    /// The `--mcp-config` Claude Code is started with (root's, readable by
-    /// the agent user): it starts `nanoded mcp`.
-    pub fn claude_mcp_config(&self) -> PathBuf {
-        self.home.join("claude-mcp.json")
-    }
-
     /// The agent's private global git configuration (`GIT_CONFIG_GLOBAL`).
     pub fn git_config(&self) -> PathBuf {
         self.home.join("gitconfig")

@@ -12,17 +12,14 @@
 //! call makes one such request. A subagent's own tool calls are never here:
 //! the core records the main Pi's alone.
 //!
-//! Under Claude Code (harness-claude-code.md, Nanode's tools) the tools are
-//! not in the harness's process but in `nanoded mcp`, which the main
-//! `claude` starts as its own child: a connection is the main agent's when
-//! it comes from that pid, or from a process whose parent it is and whose
-//! program is this daemon's binary ([`Calls::set_bridge`]). Claude Code's
-//! subagents run in the main process and use the same bridge; the core
-//! refuses them the main agent's tools when Claude Code asks permission,
-//! and their tool calls are never recorded here, so they cannot claim one.
+//! Under Claude Code (harness-claude-code.md, Nanode's tools) Nanode's
+//! tools are an MCP server in the daemon itself (`mcp.rs`), which takes
+//! only the running main `claude`'s bearer token and asks the socket as
+//! root. The calls it makes name `claude`'s own tool call ids, recorded
+//! here as the core reads them; Claude Code's subagents' are never
+//! recorded, so they cannot claim one.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -48,9 +45,6 @@ struct Inner {
     changed: Notify,
     /// The running main Pi's pid; `None` while none runs.
     main_pid: Mutex<Option<i32>>,
-    /// The program of the bridge a main `claude` starts (`nanoded mcp`);
-    /// `None` under Pi.
-    bridge: Mutex<Option<PathBuf>>,
 }
 
 struct Running {
@@ -67,30 +61,6 @@ enum Refused {
     Used,
 }
 
-/// Whether process `pid` (as `proc` shows it) is a child of `parent`
-/// running `exe`. Read as root: the agent user cannot make its processes'
-/// entries say otherwise. A process that exits and whose pid is reused in
-/// between is a child of whoever started it, so the check holds for it too.
-fn is_bridge(proc: &Path, pid: i32, parent: i32, exe: &Path) -> bool {
-    let dir = proc.join(pid.to_string());
-    let Ok(stat) = std::fs::read_to_string(dir.join("stat")) else {
-        return false;
-    };
-    // `pid (comm) state ppid ...`: comm may hold spaces and parentheses.
-    let Some(ppid) = stat
-        .rsplit_once(')')
-        .and_then(|(_, rest)| rest.split_whitespace().nth(1))
-        .and_then(|p| p.parse::<i32>().ok())
-    else {
-        return false;
-    };
-    if ppid != parent {
-        return false;
-    }
-    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    std::fs::read_link(dir.join("exe")).is_ok_and(|running| canonical(&running) == canonical(exe))
-}
-
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -105,23 +75,7 @@ impl Calls {
     /// connections come from it (Pi is started through `setpriv` and
     /// `env`, which exec, so it keeps the pid the daemon started).
     pub fn is_main(&self, pid: Option<i32>) -> bool {
-        let Some(pid) = pid else {
-            return false;
-        };
-        let Some(main) = *lock(&self.inner.main_pid) else {
-            return false;
-        };
-        if pid == main {
-            return true;
-        }
-        let bridge = lock(&self.inner.bridge).clone();
-        bridge.is_some_and(|exe| is_bridge(Path::new("/proc"), pid, main, &exe))
-    }
-
-    /// Claude Code is the harness: its bridge, a child of the main process
-    /// running `exe`, speaks for it (`None` under Pi).
-    pub fn set_bridge(&self, exe: Option<PathBuf>) {
-        *lock(&self.inner.bridge) = exe;
+        pid.is_some() && *lock(&self.inner.main_pid) == pid
     }
 
     /// The main Pi started tool call `id` of `tool`.
@@ -202,41 +156,6 @@ impl Calls {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_bridge_is_a_child_of_the_main_process_running_the_daemon() {
-        let dir = tempfile::tempdir().expect("tmp");
-        let exe = dir.path().join("nanoded");
-        std::fs::write(&exe, "").expect("exe");
-        let other = dir.path().join("bash");
-        std::fs::write(&other, "").expect("other");
-        let proc_entry = |pid: i32, ppid: i32, program: &Path| {
-            let d = dir.path().join("proc").join(pid.to_string());
-            std::fs::create_dir_all(&d).expect("dir");
-            std::fs::write(d.join("stat"), format!("{pid} (odd ) name) S {ppid} {pid} 0")).expect("stat");
-            std::os::unix::fs::symlink(program, d.join("exe")).expect("link");
-        };
-        proc_entry(20, 10, &exe);
-        proc_entry(21, 10, &other);
-        proc_entry(22, 11, &exe);
-        let proc = dir.path().join("proc");
-        assert!(is_bridge(&proc, 20, 10, &exe));
-        assert!(!is_bridge(&proc, 21, 10, &exe), "another program");
-        assert!(!is_bridge(&proc, 22, 10, &exe), "another parent");
-        assert!(!is_bridge(&proc, 23, 10, &exe), "gone");
-    }
-
-    #[test]
-    fn without_a_bridge_only_the_main_pid_is_main() {
-        let calls = Calls::default();
-        assert!(!calls.is_main(Some(1)));
-        calls.set_main_pid(Some(std::process::id() as i32));
-        assert!(calls.is_main(Some(std::process::id() as i32)));
-        assert!(!calls.is_main(None));
-        // This test's own process is no child of itself.
-        calls.set_bridge(Some(PathBuf::from("/proc/self/exe")));
-        assert!(!calls.is_main(Some(1)));
-    }
 
     #[tokio::test]
     async fn a_running_call_of_the_right_tool_is_claimed_once() {

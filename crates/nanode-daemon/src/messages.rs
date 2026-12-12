@@ -13,12 +13,12 @@ use uuid::Uuid;
 /// Protocol version spoken here.
 pub const PROTOCOL: u32 = 1;
 
-/// The harness this daemon drives.
-pub const HARNESS_NAME: &str = "pi";
-
 /// What `hello` reports of the daemon's state; the core fills it in.
 #[derive(Clone, Debug, Default)]
 pub struct HelloState {
+    /// The harness the thread's configuration names (`pi` until a
+    /// `welcome` said), and its version.
+    pub harness: nanode_proto::Harness,
     pub harness_version: String,
     pub last_input_seq: i64,
     pub next_event_n: i64,
@@ -35,7 +35,7 @@ pub fn hello(boot_id: Uuid, start: StartKind, state: HelloState) -> DaemonToCont
         daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
         boot_id,
         harness: HarnessInfo {
-            name: HARNESS_NAME.to_owned(),
+            name: state.harness.as_str().to_owned(),
             version: state.harness_version,
         },
         start,
@@ -111,6 +111,7 @@ mod tests {
         // Timestamps travel with millisecond precision.
         let at = DateTime::from_timestamp_millis(1_796_000_000_123).expect("time");
         let state = HelloState {
+            harness: nanode_proto::Harness::Pi,
             harness_version: "1.7.0".into(),
             last_input_seq: 7,
             next_event_n: 3,
