@@ -4,6 +4,7 @@
   "repo": { "provider": "github", "owner": "acme", "name": "web", "base_branch": "main" },
   "model": "claude-opus-5-5",
   "state": "warm",
+  "harness": "pi",
   "rev": 315,
   "last_seq": 120,
   "last_read_seq": 120,

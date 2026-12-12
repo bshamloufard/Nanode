@@ -622,6 +622,7 @@ impl Session {
             resolved_approvals,
             abort,
             config: DaemonConfig {
+                harness: Default::default(),
                 model: self.told_model.insert(thread.model.clone()).clone(),
                 models: core.config.models().map(|(m, _)| m.to_owned()).collect(),
                 model_providers: core

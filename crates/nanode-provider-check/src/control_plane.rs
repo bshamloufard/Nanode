@@ -333,6 +333,7 @@ fn welcome(shared: &Shared, session_token: &str) -> ControlToDaemon {
         resolved_approvals: Vec::new(),
         abort: None,
         config: DaemonConfig {
+            harness: Default::default(),
             model: "none".to_owned(),
             models: Vec::new(),
             model_providers: Default::default(),

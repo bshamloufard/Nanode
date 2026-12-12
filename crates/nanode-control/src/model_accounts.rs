@@ -178,6 +178,7 @@ pub(crate) fn provider_account(
             connected_at: r.connected_at,
             status: ModelAccountStatus::from(r.status.as_str()),
         }),
+        claude_plan: None,
     }
 }
 

@@ -7,8 +7,8 @@ use uuid::Uuid;
 
 use crate::codes::ErrorCode;
 use crate::common::{
-    ApprovalDecision, ControlHolder, ErrorInfo, MessageMode, ModelProvider, RepoRef, TaskInfo, TaskState,
-    ThreadState, Usage,
+    ApprovalDecision, ControlHolder, ErrorInfo, Harness, MessageMode, ModelProvider, RepoRef, TaskInfo,
+    TaskState, ThreadState, Usage,
 };
 use crate::events::Event;
 use crate::secret::Secret;
@@ -56,6 +56,10 @@ pub struct Thread {
     pub effort: Option<String>,
     /// Its lifecycle state.
     pub state: ThreadState,
+    /// The program that runs its agent, fixed at creation (decision 0032).
+    /// Always written; absent (an older server) reads as `pi`.
+    #[serde(default)]
+    pub harness: Harness,
     /// Increases on every change; a client keeps the highest it has seen.
     pub rev: i64,
     /// The newest event's `seq`.
@@ -706,6 +710,12 @@ pub struct ProviderAccount {
     /// The user's account; absent when they have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<ModelAccount>,
+    /// The user's Claude plan, connected for Claude Code (decision 0032);
+    /// only Anthropic's has one, and absent when none is connected. It is
+    /// kept beside `account`, not in it: a plan pays only for Claude Code
+    /// threads, and the API key takes over when the plan is used up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_plan: Option<ClaudePlan>,
 }
 
 string_enum! {
@@ -715,7 +725,41 @@ string_enum! {
         ApiKey => "api_key",
         /// A ChatGPT sign-in, whose plan pays.
         Chatgpt => "chatgpt",
+        /// A Claude plan's setup token, for Claude Code threads (decision
+        /// 0032). Only ever in `ProviderAccount.methods`; a connected plan
+        /// is `ProviderAccount.claude_plan`, never `account`.
+        ClaudePlan => "claude_plan",
     }
+}
+
+string_enum! {
+    /// Where a connected Claude plan stands.
+    pub enum ClaudePlanStatus {
+        /// Usable, as far as the server knows.
+        Ok => "ok",
+        /// Anthropic refused the token: run `claude setup-token` again.
+        NeedsSignIn => "needs_sign_in",
+        /// Used up until `resets_at`; the user's own API key, if any, pays
+        /// meanwhile.
+        Limited => "limited",
+    }
+}
+
+/// A user's Claude plan, connected for Claude Code. The token is never sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudePlan {
+    /// When it was connected.
+    #[serde(with = "crate::time::ts")]
+    pub connected_at: DateTime<Utc>,
+    /// Where it stands.
+    pub status: ClaudePlanStatus,
+    /// When a `limited` plan is usable again, when Claude Code said.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::time::ts_opt"
+    )]
+    pub resets_at: Option<DateTime<Utc>>,
 }
 
 string_enum! {
@@ -751,6 +795,14 @@ pub struct ModelAccount {
 pub struct PutModelApiKey {
     /// The provider's API key: 1 to 512 bytes, no whitespace.
     pub key: Secret,
+}
+
+/// `PUT /v1/model-accounts/anthropic/claude-plan`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutClaudePlan {
+    /// What `claude setup-token` printed: starts `sk-ant-oat`, 1 to 512
+    /// bytes, no whitespace. The server checks only that shape.
+    pub token: Secret,
 }
 
 /// `POST /v1/model-accounts/openai/chatgpt`.
@@ -1005,6 +1057,15 @@ mod tests {
             limit: None,
         };
         assert_eq!(q.resolve(), Err(ErrorCode::InvalidRequest));
+    }
+
+    #[test]
+    fn a_thread_from_an_older_server_runs_pi() {
+        let mut json: serde_json::Value =
+            serde_json::from_str(include_str!("../../fixtures/client/http/thread.json")).unwrap();
+        json.as_object_mut().unwrap().remove("harness");
+        let thread: Thread = serde_json::from_value(json).unwrap();
+        assert_eq!(thread.harness, Harness::Pi);
     }
 
     #[test]

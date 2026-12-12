@@ -15,7 +15,7 @@ use crate::client::{DiffResult, FilesResult, TaskList, TaskOutput, TaskStopped};
 use crate::codes::ErrorCode;
 use crate::common::{
     AbortReason, ApprovalDecision, ApprovalKind, ArtifactKind, ControlHolder, DeltaKind, DesktopInfo,
-    ErrorInfo, MessageMode, ModelProvider, RepoRef, TaskInfo, TaskState, TerminalInfo,
+    ErrorInfo, Harness, MessageMode, ModelProvider, RepoRef, TaskInfo, TaskState, TerminalInfo,
 };
 use crate::events::{Event, EventData, TriggerSource, empty_object, object_or_empty};
 use crate::frame::{FrameError, FrameKind};
@@ -84,6 +84,9 @@ tagged_union! {
         "token" => Token(Tokens),
         /// The user's secrets changed: ask `secrets.list` again.
         "secrets.changed" => SecretsChanged(Empty),
+        /// The user's Claude plan or Anthropic API key changed: ask
+        /// `claude_plan.get` again before the next run.
+        "claude_plan.changed" => ClaudePlanChanged(Empty),
         /// A request to the daemon.
         "req" => Req(ControlRequest),
         /// The answer to a daemon request.
@@ -221,6 +224,10 @@ pub struct Welcome {
 /// `welcome.config`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonConfig {
+    /// The program that runs the thread's agent, fixed for its life
+    /// (decision 0032). Absent reads as `pi`.
+    #[serde(default)]
+    pub harness: Harness,
     /// The thread's model.
     pub model: String,
     /// Every model the thread may change to (`GET /v1/models`), `model`
@@ -657,6 +664,11 @@ tagged_union! {
         "secrets.list" => SecretsList(Empty),
         /// Start a new thread from this one. Result [`ThreadStartResult`].
         "thread.start" => ThreadStart(ThreadStart),
+        /// The user's Claude plan token, for a `claude_code` thread. Result
+        /// [`ClaudePlanGetResult`]; never logged.
+        "claude_plan.get" => ClaudePlanGet(Empty),
+        /// What Claude Code said of the plan. No result.
+        "claude_plan.report" => ClaudePlanReport(ClaudePlanReportParams),
     }
 }
 
@@ -884,6 +896,53 @@ pub struct ThreadStartResult {
     pub thread_id: Uuid,
 }
 
+/// `claude_plan.get` result. Never logged, never in a capsule. The token
+/// goes only into the environment of the `claude` process.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudePlanGetResult {
+    /// The plan's setup token, for `CLAUDE_CODE_OAUTH_TOKEN`; absent when
+    /// the user has no plan, or its status is `needs_sign_in`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<Secret>,
+    /// When a plan reported used up is usable again; absent when it is not
+    /// known to be used up.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::time::ts_opt"
+    )]
+    pub resets_at: Option<DateTime<Utc>>,
+    /// Whether the user has an Anthropic API key of their own, so a run can
+    /// go on on it through the model proxy when the plan is used up.
+    pub user_key: bool,
+}
+
+string_enum! {
+    /// What Claude Code said of the plan (`claude_plan.report`).
+    pub enum ClaudePlanReportStatus {
+        /// Used up until `resets_at`.
+        Limited => "limited",
+        /// Anthropic refused the token.
+        Refused => "refused",
+        /// A run on the plan worked.
+        Ok => "ok",
+    }
+}
+
+/// `claude_plan.report` params.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudePlanReportParams {
+    /// What happened.
+    pub status: ClaudePlanReportStatus,
+    /// For `limited`: when the plan resets, when Claude Code said.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::time::ts_opt"
+    )]
+    pub resets_at: Option<DateTime<Utc>>,
+}
+
 /// `capsule.write` params.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapsuleWrite {
@@ -1073,6 +1132,7 @@ pub const METHODS_WITH_RESULT: &[&str] = &[
     "approval.request",
     "secrets.list",
     "thread.start",
+    "claude_plan.get",
     "capsule.write",
     "term.open",
     "fs.read",
@@ -1099,6 +1159,7 @@ pub fn check_result(method: &str, result: &Value) -> Result<Value, serde_json::E
         "approval.request" => re::<ApprovalRequestResult>(result),
         "secrets.list" => re::<SecretsListResult>(result),
         "thread.start" => re::<ThreadStartResult>(result),
+        "claude_plan.get" => re::<ClaudePlanGetResult>(result),
         "capsule.write" => re::<CapsuleWriteResult>(result),
         "term.open" => re::<TermOpenResult>(result),
         "fs.read" => re::<FilesResult>(result),
@@ -1402,6 +1463,37 @@ mod tests {
         );
         assert!(printed[6].contains("telemetry"), "{}", printed[6]);
         assert!(printed[7].contains("future.event"), "{}", printed[7]);
+    }
+
+    #[test]
+    fn a_welcome_without_harness_reads_pi() {
+        let config: DaemonConfig = serde_json::from_value(json!({
+            "model": "claude-opus-5-5",
+            "limits": {},
+            "git_user": {"name": "N", "email": "n@example"},
+            "git_proxy_url": "https://cp.example/v1/git/github/"
+        }))
+        .unwrap();
+        assert_eq!(config.harness, Harness::Pi);
+        assert_eq!(serde_json::to_value(&config).unwrap()["harness"], json!("pi"));
+    }
+
+    #[test]
+    fn the_plan_token_is_never_printed() {
+        let token = "sk-ant-oat01-nanode-dummy-printed";
+        let result = ClaudePlanGetResult {
+            token: Some(Secret::new(token)),
+            resets_at: None,
+            user_key: true,
+        };
+        let res = Response::success(3, &result).unwrap();
+        for p in [
+            format!("{result:?}"),
+            format!("{res:?}"),
+            format!("{:?}", ControlToDaemon::Res(res.clone())),
+        ] {
+            assert!(!p.contains("nanode-dummy-printed"), "{p}");
+        }
     }
 
     #[test]

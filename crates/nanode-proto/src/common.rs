@@ -290,6 +290,22 @@ string_enum! {
     }
 }
 
+string_enum! {
+    /// The program that runs a thread's agent (decision 0032). Fixed when
+    /// the thread is created and kept for its life: transcripts of the two
+    /// do not convert.
+    #[derive(Default)]
+    pub enum Harness {
+        /// Pi, Nanode's own harness. Every thread before decision 0032, and
+        /// what an absent field reads as.
+        #[default]
+        Pi => "pi",
+        /// The unmodified `claude` binary, on the user's Claude plan or
+        /// their own Anthropic API key.
+        ClaudeCode => "claude_code",
+    }
+}
+
 /// The id of the terminal the agent's shell commands run in.
 pub const AGENT_TERMINAL_ID: &str = "agent";
 

@@ -1,0 +1,7 @@
+{
+  "t": "req",
+  "id": 13,
+  "key": "claude-plan-report-0193a6c3-2",
+  "method": "claude_plan.report",
+  "params": { "status": "limited", "resets_at": "2026-12-11T14:00:00.000Z" }
+}

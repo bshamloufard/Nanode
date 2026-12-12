@@ -381,6 +381,7 @@ impl ThreadRow {
             model: self.chosen_model().to_owned(),
             effort: self.chosen_effort().map(str::to_owned),
             state: self.state(),
+            harness: Default::default(),
             rev: self.rev,
             last_seq: self.last_seq,
             last_read_seq: self.last_read_seq,
