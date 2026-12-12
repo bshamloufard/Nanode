@@ -110,11 +110,6 @@ pub struct SignInAdminConfig {
 pub struct AnthropicConfig {
     /// Base URL without `/v1` (`ANTHROPIC_BASE_URL`).
     pub base_url: Url,
-    /// The server's own key, for users with no Anthropic account of their
-    /// own (`ANTHROPIC_API_KEY`; decision 0031). It is used by the model
-    /// proxy and nowhere else, and it never enters a sandbox. `None`: a user
-    /// runs Anthropic's models only on their own account.
-    pub api_key: Option<Secret>,
     /// `anthropic-version` when the caller sends none
     /// (`ANTHROPIC_VERSION_DEFAULT`).
     pub version_default: String,
@@ -532,7 +527,6 @@ impl Config {
                     "ANTHROPIC_BASE_URL",
                     opt("ANTHROPIC_BASE_URL").unwrap_or_else(|| "https://api.anthropic.com".to_owned()),
                 )?,
-                api_key: opt("ANTHROPIC_API_KEY").map(Secret::new),
                 version_default: opt("ANTHROPIC_VERSION_DEFAULT").unwrap_or_else(|| "2023-06-01".to_owned()),
                 allowed_models,
                 allowed_betas,
@@ -602,13 +596,15 @@ impl Config {
                     "DATABASE_URL" => "postgres://postgres@127.0.0.1:1/nanode",
                     "SUPABASE_URL" => "http://127.0.0.1:1",
                     "ANTHROPIC_BASE_URL" => "http://127.0.0.1:1",
-                    "ANTHROPIC_API_KEY" => "sk-ant-fake-nanode-tests",
                     "DAEMON_TOKEN_SIGNING_KEY" => "nanode-dummy-daemon-signing-key-0123456789",
                     "PROXY_TOKEN_SIGNING_KEY" => "nanode-dummy-proxy-signing-key-0123456789",
                     "GITHUB_API_URL" => "http://127.0.0.1:1",
                     "GITHUB_GIT_URL" => "http://127.0.0.1:1",
                     "NANODE_ENV" => "test",
                     "NANODE_ALLOWED_USERS" => "*",
+                    // "nanode-dummy-secrets-key-32bytes": no model runs
+                    // without a secrets key (decision 0033).
+                    "SECRETS_ENCRYPTION_KEY" => "bmFub2RlLWR1bW15LXNlY3JldHMta2V5LTMyYnl0ZXM=",
                     _ => return None,
                 }
                 .to_owned(),
@@ -633,12 +629,13 @@ impl Config {
         self.models().find(|(m, _)| *m == model).map(|(_, p)| p)
     }
 
-    /// Whether anyone can run a model: with neither a server Anthropic key
-    /// nor a secrets key (which seals users' own accounts) nobody can, and
-    /// the service does not start (`Missing("ANTHROPIC_API_KEY")`).
+    /// Whether anyone can run a model. The operator holds no model key
+    /// (decision 0033): every call runs on a user's own plan or key, sealed
+    /// with the secrets key, so without one nobody can, and the service
+    /// does not start (`Missing("SECRETS_ENCRYPTION_KEY")`).
     pub fn model_access(&self) -> Result<(), ConfigError> {
-        if self.anthropic.api_key.is_none() && self.secrets_keys.is_none() {
-            Err(ConfigError::Missing("ANTHROPIC_API_KEY"))
+        if self.secrets_keys.is_none() {
+            Err(ConfigError::Missing("SECRETS_ENCRYPTION_KEY"))
         } else {
             Ok(())
         }
@@ -754,7 +751,7 @@ mod tests {
             move |name: &str| match name {
                 "NANODE_APP_LINK_URL" => Some(value.to_owned()),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
-                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
                 _ => None,
@@ -831,10 +828,8 @@ mod tests {
                 }
             }
         };
-        // No Anthropic key: the server still runs Anthropic's models, on
-        // users' own accounts.
+        // The server runs Anthropic's models, on users' own accounts.
         let c = Config::from_lookup(with(&[])).unwrap();
-        assert!(c.anthropic.api_key.is_none());
         assert_eq!(
             c.model_provider("claude-opus-5-5"),
             Some(ModelProvider::Anthropic)
@@ -880,7 +875,7 @@ mod tests {
             move |name: &str| match name {
                 "NANODE_MAX_SANDBOXES" => cap.map(str::to_owned),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
-                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
                 _ => None,
@@ -898,7 +893,7 @@ mod tests {
             move |name: &str| match name {
                 "NANODE_ALLOWED_USERS" => list.map(str::to_owned),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
-                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DATABASE_URL" => Some("x".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
                 _ => None,
             }
@@ -949,7 +944,7 @@ mod tests {
             move |name: &str| match name {
                 "PUBLIC_BASE_URL" => Some(public.to_owned()),
                 "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
-                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
                 _ => None,
@@ -974,7 +969,7 @@ mod tests {
             move |name: &str| match name {
                 "NANODE_APP_LINK_URL" => Some(link.to_owned()),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
-                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
                 _ => None,
@@ -1007,7 +1002,7 @@ mod tests {
         let short_key = |name: &str| match name {
             "DAEMON_TOKEN_SIGNING_KEY" => Some("short".to_owned()),
             "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
-            "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+            "DATABASE_URL" => Some("x".to_owned()),
             "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
             _ => None,
         };
@@ -1027,7 +1022,7 @@ mod tests {
                 "NANODE_BIND_ADDR" => addr.map(str::to_owned),
                 "PORT" => Some("0".to_owned()),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
-                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
                 _ => None,
@@ -1085,7 +1080,7 @@ mod tests {
             move |name: &str| match name {
                 "CRON_SHARED_SECRET" => secret.clone(),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
-                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
                 _ => None,
@@ -1119,7 +1114,7 @@ mod tests {
         let base = |name: &str| match name {
             "NANODE_SANDBOX_PROVIDER" => Some("local".to_owned()),
             "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
-            "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+            "DATABASE_URL" => Some("x".to_owned()),
             "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
             "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
             _ => None,
@@ -1142,7 +1137,7 @@ mod tests {
                 "APNS_PRIVATE_KEY" => Some("pem".to_owned()),
                 "APNS_TOPICS" => topics.map(str::to_owned),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
-                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
                 _ => None,
@@ -1181,7 +1176,7 @@ mod tests {
                 "NANODE_TRUSTED_PROXY_HOPS" => hops.map(str::to_owned),
                 "PUBLIC_BASE_URL" => Some("http://127.0.0.1:1".to_owned()),
                 "SUPABASE_URL" => Some("http://127.0.0.1:2/".to_owned()),
-                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
                 _ => None,
@@ -1215,7 +1210,7 @@ mod tests {
                 "NANODE_LOCAL_DAEMON_BIN" => Some("/usr/local/bin/nanoded".to_owned()),
                 "NANODE_LOCAL_AGENT_USER" => agent_user.map(str::to_owned),
                 "PUBLIC_BASE_URL" | "SUPABASE_URL" => Some("http://127.0.0.1:1".to_owned()),
-                "DATABASE_URL" | "ANTHROPIC_API_KEY" => Some("x".to_owned()),
+                "DATABASE_URL" => Some("x".to_owned()),
                 "NANODE_ALLOWED_USERS" => Some("*".to_owned()),
                 "DAEMON_TOKEN_SIGNING_KEY" | "PROXY_TOKEN_SIGNING_KEY" => Some("k".repeat(32)),
                 _ => None,

@@ -3,7 +3,7 @@
 //! [`crate::model_accounts::claude_plan`]'s.
 
 use chrono::{DateTime, Utc};
-use nanode_proto::client::ClaudePlanStatus;
+use nanode_proto::client::PlanStatus;
 use uuid::Uuid;
 
 use super::{SealedSecret, Store, StoreResult};
@@ -25,12 +25,12 @@ pub struct ClaudePlanRow {
 impl ClaudePlanRow {
     /// Its status and reset time as at `now`: a `limited` plan whose
     /// `resets_at` has passed reads as `ok`, with no reset time.
-    pub fn standing(&self, now: DateTime<Utc>) -> (ClaudePlanStatus, Option<DateTime<Utc>>) {
-        let status = ClaudePlanStatus::from(self.status.as_str());
+    pub fn standing(&self, now: DateTime<Utc>) -> (PlanStatus, Option<DateTime<Utc>>) {
+        let status = PlanStatus::from(self.status.as_str());
         match (&status, self.resets_at) {
-            (ClaudePlanStatus::Limited, Some(at)) if at > now => (status, Some(at)),
+            (PlanStatus::Limited, Some(at)) if at > now => (status, Some(at)),
             // Reset, or with no reset time to wait for: usable again.
-            (ClaudePlanStatus::Limited, _) => (ClaudePlanStatus::Ok, None),
+            (PlanStatus::Limited, _) => (PlanStatus::Ok, None),
             _ => (status, None),
         }
     }
@@ -86,7 +86,7 @@ impl Store {
         &self,
         user_id: Uuid,
         connected_at: DateTime<Utc>,
-        status: &ClaudePlanStatus,
+        status: &PlanStatus,
         resets_at: Option<DateTime<Utc>>,
     ) -> StoreResult<Option<ClaudePlanRow>> {
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -127,18 +127,18 @@ mod tests {
         let earlier = now - chrono::Duration::seconds(1);
         assert_eq!(
             row("limited", Some(later)).standing(now),
-            (ClaudePlanStatus::Limited, Some(later))
+            (PlanStatus::Limited, Some(later))
         );
         assert_eq!(
             row("limited", Some(earlier)).standing(now),
-            (ClaudePlanStatus::Ok, None)
+            (PlanStatus::Ok, None)
         );
         // No reset time to wait for: as the daemon reads it, usable.
-        assert_eq!(row("limited", None).standing(now), (ClaudePlanStatus::Ok, None));
+        assert_eq!(row("limited", None).standing(now), (PlanStatus::Ok, None));
         assert_eq!(
             row("needs_sign_in", Some(later)).standing(now),
-            (ClaudePlanStatus::NeedsSignIn, None)
+            (PlanStatus::NeedsSignIn, None)
         );
-        assert_eq!(row("ok", None).standing(now), (ClaudePlanStatus::Ok, None));
+        assert_eq!(row("ok", None).standing(now), (PlanStatus::Ok, None));
     }
 }

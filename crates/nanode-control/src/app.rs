@@ -218,7 +218,7 @@ pub async fn verified_daytona(
 pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
     config.model_access().map_err(|e| {
         anyhow::anyhow!(
-            "{e}: set it, or SECRETS_ENCRYPTION_KEY so users can connect model accounts of their own"
+            "{e}: the operator holds no model key, so users connect their own plans and keys, sealed with it"
         )
     })?;
     let config = Arc::new(config);

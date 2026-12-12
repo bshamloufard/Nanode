@@ -17,7 +17,7 @@ use uuid::Uuid;
 async fn http_api_basics() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let r = app.http.get(app.url("/healthz")).send().await.unwrap();
     assert_eq!(r.status(), 200);
     assert_eq!(r.json::<serde_json::Value>().await.unwrap()["ok"], true);
@@ -81,7 +81,7 @@ async fn http_api_basics() {
         .await;
     assert_eq!(status, 200);
     assert_eq!(again["title"], "Fix the login test");
-    let (_, other) = app.user();
+    let (_, other) = app.user().await;
     let (status, body) = app.post(&other, "/v1/threads", json!({ "id": id })).await;
     assert_eq!(
         (status, body["error"]["code"].as_str()),
@@ -220,8 +220,8 @@ async fn http_api_basics() {
 async fn a_repository_needs_an_installation_linked_to_the_user() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, owner) = app.user();
-    let (_, other) = app.user();
+    let (_, owner) = app.user().await;
+    let (_, other) = app.user().await;
     // A's organisation has the App installed, and A has linked it.
     app.github.install("a-org/private", Some(7));
     app.link(&owner, 7).await;
@@ -257,7 +257,7 @@ async fn a_repository_needs_an_installation_linked_to_the_user() {
 async fn marking_a_deleting_thread_read_answers_thread_deleting() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     sqlx::query("UPDATE threads SET state = 'deleting' WHERE id = $1")
         .bind(thread)
@@ -283,7 +283,7 @@ async fn marking_a_deleting_thread_read_answers_thread_deleting() {
 async fn a_new_thread_with_a_used_client_msg_id_is_refused() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let message = json!({ "client_msg_id": "c-1", "text": "first" });
     let (status, body) = app
         .post(
@@ -310,7 +310,7 @@ async fn a_new_thread_with_a_used_client_msg_id_is_refused() {
 async fn negative_numbers_are_out_of_range_not_malformed() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     // A negative page size is clamped like a too large one.
     let (status, page) = app
@@ -358,7 +358,7 @@ async fn negative_numbers_are_out_of_range_not_malformed() {
 async fn a_settings_patch_keeps_following_the_server_default_model() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let r = app
         .http
         .patch(app.url("/v1/me/settings"))
@@ -398,7 +398,7 @@ async fn a_settings_patch_keeps_following_the_server_default_model() {
 async fn deleting_a_user_removes_their_rows_and_keeps_their_spend() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let user = app.user_of(&token).await;
     let thread = app.thread(&token).await;
     app.message(&token, thread, "c-1", "hello").await;
@@ -472,7 +472,7 @@ async fn deleting_a_user_removes_their_rows_and_keeps_their_spend() {
 async fn deleting_a_user_between_two_updates_of_their_thread_does_not_deadlock() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let user = app.user_of(&token).await;
     let thread = app.thread(&token).await;
     let pool = app.db.pool.clone();
@@ -522,7 +522,7 @@ async fn deleting_a_user_between_two_updates_of_their_thread_does_not_deadlock()
 async fn messages_are_idempotent_by_client_msg_id() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let first = app.message(&token, thread, "same", "one").await;
     let again = app.message(&token, thread, "same", "one, resent").await;
@@ -556,8 +556,8 @@ async fn messages_are_idempotent_by_client_msg_id() {
 async fn another_users_thread_does_not_exist() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, owner) = app.user();
-    let (_, other) = app.user();
+    let (_, owner) = app.user().await;
+    let (_, other) = app.user().await;
     let thread = app.thread(&owner).await;
     for path in [
         format!("/v1/threads/{thread}"),
@@ -605,7 +605,7 @@ async fn another_users_thread_does_not_exist() {
 async fn subscribing_during_appends_misses_nothing() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let total = 60;
     let writers: Vec<_> = (0..total)
@@ -682,7 +682,7 @@ async fn subscribing_during_appends_misses_nothing() {
 async fn caught_up_waits_for_a_commit_not_yet_published() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     // Nobody watches the thread, so the hub forgets it.
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -742,7 +742,7 @@ async fn caught_up_waits_for_a_commit_not_yet_published() {
 async fn more_than_2000_missing_events_get_resync() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let notice = EventData::Notice(Notice {
         level: NoticeLevel::Info,
@@ -804,7 +804,7 @@ async fn more_than_2000_missing_events_get_resync() {
 async fn deltas_are_gated_and_caught_up_carries_the_text() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let input = app
@@ -889,7 +889,7 @@ async fn deltas_are_gated_and_caught_up_carries_the_text() {
 async fn a_client_that_falls_behind_is_closed_with_4408() {
     let db = need_db!();
     let app = TestApp::start_with(db, |t| t.client_queue = 8).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let mut c = ClientConn::open(&app, &token).await;
     c.send(&ClientOp::Subscribe(Subscribe {
@@ -921,8 +921,8 @@ async fn a_client_that_falls_behind_is_closed_with_4408() {
 async fn client_socket_close_codes_and_ops() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (user, token) = app.user();
-    let (_, other) = app.user();
+    let (user, token) = app.user().await;
+    let (_, other) = app.user().await;
     // No token: 4401. No device: 4400.
     let mut c = ClientConn::connect(&app, None, Some(Uuid::new_v4())).await;
     assert_eq!(c.closed().await, close::UNAUTHORIZED);
@@ -977,7 +977,7 @@ async fn client_socket_close_codes_and_ops() {
 async fn thread_patches_reach_every_socket_of_the_user() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let mut c = ClientConn::open(&app, &token).await;
     let thread = app.thread(&token).await;
     let patched = c
@@ -996,7 +996,7 @@ async fn thread_patches_reach_every_socket_of_the_user() {
 async fn ready_comes_first_while_threads_change() {
     let db = need_db!();
     let app = std::sync::Arc::new(TestApp::start(db).await);
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut storm = Vec::new();
     for _ in 0..3 {
@@ -1024,7 +1024,7 @@ async fn ready_comes_first_while_threads_change() {
 async fn shutdown_closes_client_sockets_with_1012() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let mut c = ClientConn::open(&app, &token).await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;

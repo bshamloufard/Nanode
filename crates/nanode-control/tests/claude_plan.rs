@@ -43,27 +43,21 @@ struct World {
     anthropic: FakeAnthropic,
 }
 
-/// The service with Claude Code `on` (or not), a key ring (or not), the
-/// server's Anthropic key (or not; always, with no key ring, for the
-/// service to start), and Anthropic at the fake.
-async fn start_with(db: TestDb, claude_code: bool, ring: bool) -> World {
-    start_keyed(db, claude_code, ring, !ring).await
-}
-
-async fn start_keyed(db: TestDb, claude_code: bool, ring: bool, server_key: bool) -> World {
+/// The service with Claude Code `on` (or not), a key ring of its own, no
+/// model key of its own (there is none; decision 0033), and Anthropic at
+/// the fake.
+async fn start_with(db: TestDb, claude_code: bool) -> World {
     let anthropic = FakeAnthropic::start(FakeAnthropicConfig::default())
         .await
         .unwrap();
     let a_url = anthropic.base_url().clone();
-    let a_key = anthropic.api_key().to_owned();
-    let keys = ring.then(|| KeyRing::new(vec![(1, random_key())]).unwrap());
+    let keys = KeyRing::new(vec![(1, random_key())]).unwrap();
     let app = TestApp::start_full(
         db,
         |_| {},
         move |c| {
-            c.secrets_keys = keys;
+            c.secrets_keys = Some(keys);
             c.anthropic.base_url = a_url;
-            c.anthropic.api_key = server_key.then(|| nanode_proto::Secret::new(a_key));
             c.anthropic.claude_code = claude_code;
         },
         None,
@@ -73,7 +67,7 @@ async fn start_keyed(db: TestDb, claude_code: bool, ring: bool, server_key: bool
 }
 
 async fn start(db: TestDb) -> World {
-    start_with(db, true, true).await
+    start_with(db, true).await
 }
 
 impl World {
@@ -187,10 +181,10 @@ fn changes(m: &[ControlToDaemon]) -> usize {
 }
 
 #[tokio::test]
-async fn the_plan_is_offered_only_when_on_with_a_key_ring() {
+async fn the_plan_is_offered_only_when_on() {
     let db = need_db!();
-    let w = start_with(db, false, true).await;
-    let (_, token) = w.app.user();
+    let w = start_with(db, false).await;
+    let (_, token) = w.app.bare_user();
     assert_eq!(w.anthropic(&token).await["methods"], json!(["api_key"]));
     let (s, body) = w.put_plan(&token, "anthropic", &plan_token()).await;
     assert_eq!(
@@ -198,30 +192,13 @@ async fn the_plan_is_offered_only_when_on_with_a_key_ring() {
         (503, Some("unavailable")),
         "{body}"
     );
-
-    let db = need_db!();
-    let w = start_with(db, true, false).await;
-    let (_, token) = w.app.user();
-    assert_eq!(w.anthropic(&token).await["methods"], json!(["api_key"]));
-    let (s, body) = w.put_plan(&token, "anthropic", &plan_token()).await;
-    assert_eq!(
-        (s, body["error"]["code"].as_str()),
-        (503, Some("unavailable")),
-        "{body}"
-    );
-    // Removing works without a key ring.
-    let (s, _) = w
-        .app
-        .delete(&token, "/v1/model-accounts/anthropic/claude-plan")
-        .await;
-    assert_eq!(s, 204);
 
     let db = need_db!();
     let w = start(db).await;
-    let (_, token) = w.app.user();
+    let (_, token) = w.app.bare_user();
     assert_eq!(
         w.anthropic(&token).await,
-        json!({"provider": "anthropic", "name": "Anthropic", "methods": ["api_key", "claude_plan"], "server_key": false})
+        json!({"provider": "anthropic", "name": "Anthropic", "methods": ["claude_plan", "api_key"]})
     );
 }
 
@@ -230,7 +207,7 @@ async fn only_the_tokens_shape_is_checked_and_it_is_kept_sealed() {
     let log = capture_log();
     let db = need_db!();
     let w = start(db).await;
-    let (user, token) = w.app.user();
+    let (user, token) = w.app.bare_user();
     for bad in [
         "",
         "sk-ant-api03-nanode-dummy",
@@ -262,16 +239,17 @@ async fn only_the_tokens_shape_is_checked_and_it_is_kept_sealed() {
     let (s, body) = w.put_plan(&token, "anthropic", &plan).await;
     assert_eq!(s, 200, "{body}");
     assert_eq!(body["provider"], "anthropic");
-    assert_eq!(body["claude_plan"]["status"], "ok");
-    assert!(body["claude_plan"]["connected_at"].is_string());
-    assert!(body.get("account").is_none(), "{body}");
+    assert_eq!(body["plan"]["kind"], "claude_plan");
+    assert_eq!(body["plan"]["status"], "ok");
+    assert!(body["plan"]["connected_at"].is_string());
+    assert!(body.get("key").is_none(), "{body}");
     assert!(!body.to_string().contains(&plan), "the token is never returned");
     assert_eq!(
         w.anthropic.calls().len(),
         calls_before,
         "Anthropic is never called with it"
     );
-    assert_eq!(w.anthropic(&token).await["claude_plan"]["status"], "ok");
+    assert_eq!(w.anthropic(&token).await["plan"]["status"], "ok");
     assert!(
         rows_holding(&w.app.db.pool, &plan).await.is_empty(),
         "stored in the clear"
@@ -298,7 +276,7 @@ async fn only_the_tokens_shape_is_checked_and_it_is_kept_sealed() {
             .0,
         204
     );
-    assert_eq!(w.anthropic(&token).await.get("claude_plan"), None);
+    assert_eq!(w.anthropic(&token).await.get("plan"), None);
     assert_eq!(
         w.app
             .delete(&token, "/v1/model-accounts/openai/claude-plan")
@@ -312,7 +290,7 @@ async fn only_the_tokens_shape_is_checked_and_it_is_kept_sealed() {
 async fn plan_tokens_are_limited_to_ten_a_minute() {
     let db = need_db!();
     let w = start(db).await;
-    let (_, token) = w.app.user();
+    let (_, token) = w.app.bare_user();
     for _ in 0..10 {
         assert_eq!(w.put_plan(&token, "anthropic", &plan_token()).await.0, 200);
     }
@@ -328,7 +306,7 @@ async fn plan_tokens_are_limited_to_ten_a_minute() {
 async fn an_anthropic_thread_of_a_user_with_a_plan_runs_claude_code_for_life() {
     let db = need_db!();
     let w = start(db).await;
-    let (_, token) = w.app.user();
+    let (_, token) = w.app.bare_user();
     // No plan, no key, no server key: nothing runs Anthropic's models.
     let (s, body) = w.thread_on(&token, OPUS).await;
     assert_eq!(
@@ -417,8 +395,8 @@ async fn an_anthropic_thread_of_a_user_with_a_plan_runs_claude_code_for_life() {
 #[tokio::test]
 async fn with_claude_code_off_every_thread_runs_pi() {
     let db = need_db!();
-    let w = start_with(db, false, true).await;
-    let (user, token) = w.app.user();
+    let w = start_with(db, false).await;
+    let (user, token) = w.app.bare_user();
     let key = format!("sk-ant-api03-fake-{}", Uuid::new_v4().simple());
     w.anthropic.accept_key(&key);
     assert_eq!(w.put_key(&token, &key).await.0, 200);
@@ -436,7 +414,7 @@ async fn with_claude_code_off_every_thread_runs_pi() {
     // Still shown, so the user can remove it.
     let a = w.anthropic(&token).await;
     assert_eq!(a["methods"], json!(["api_key"]));
-    assert_eq!(a["claude_plan"]["status"], "ok");
+    assert_eq!(a["plan"]["status"], "ok");
     // A Claude Code thread from when it was on gets no token now: it goes
     // on on the user's own key.
     let id: Uuid = thread["id"].as_str().unwrap().parse().unwrap();
@@ -454,8 +432,8 @@ async fn the_plan_token_goes_only_to_the_owners_claude_code_threads() {
     let log = capture_log();
     let db = need_db!();
     let w = start(db).await;
-    let (_, alice) = w.app.user();
-    let (_, bob) = w.app.user();
+    let (_, alice) = w.app.bare_user();
+    let (_, bob) = w.app.bare_user();
     let key = format!("sk-ant-api03-fake-{}", Uuid::new_v4().simple());
     w.anthropic.accept_key(&key);
     // Alice's Pi thread, on her key, from before her plan.
@@ -518,19 +496,19 @@ async fn the_plan_token_goes_only_to_the_owners_claude_code_threads() {
 async fn reports_move_the_plans_status() {
     let db = need_db!();
     let w = start(db).await;
-    let (_, token) = w.app.user();
+    let (_, token) = w.app.bare_user();
     let plan = w.connected(&token).await;
     let (_, cc) = w.thread_on(&token, OPUS).await;
     let thread = cc["id"].as_str().unwrap().parse().unwrap();
     let (mut d, _) = w.app.running_daemon(&token, thread).await;
-    let at = w.anthropic(&token).await["claude_plan"]["connected_at"]
+    let at = w.anthropic(&token).await["plan"]["connected_at"]
         .as_str()
         .unwrap()
         .to_owned();
 
     let resets = hence(3);
     assert!(report(&mut d, 1, &at, "limited", Some(&resets)).await.ok);
-    let p = &w.anthropic(&token).await["claude_plan"];
+    let p = &w.anthropic(&token).await["plan"];
     assert_eq!(
         (p["status"].as_str(), p["resets_at"].as_str()),
         (Some("limited"), Some(resets.as_str()))
@@ -544,7 +522,7 @@ async fn reports_move_the_plans_status() {
     assert_eq!(w.thread_on(&token, OPUS).await.1["harness"], "claude_code");
 
     assert!(report(&mut d, 3, &at, "ok", None).await.ok);
-    let p = &w.anthropic(&token).await["claude_plan"];
+    let p = &w.anthropic(&token).await["plan"];
     assert_eq!((p["status"].as_str(), p.get("resets_at")), (Some("ok"), None));
 
     // `limited` takes a reset time to come: none, or one gone, is refused.
@@ -561,7 +539,7 @@ async fn reports_move_the_plans_status() {
             .await
             .ok
     );
-    let p = &w.anthropic(&token).await["claude_plan"];
+    let p = &w.anthropic(&token).await["plan"];
     let until = nanode_proto::time::parse_ts(p["resets_at"].as_str().unwrap()).unwrap();
     assert!(until <= chrono::Utc::now() + chrono::Duration::days(8), "{p}");
     assert!(report(&mut d, 7, &at, "ok", None).await.ok);
@@ -571,10 +549,7 @@ async fn reports_move_the_plans_status() {
     );
 
     assert!(report(&mut d, 9, &at, "refused", None).await.ok);
-    assert_eq!(
-        w.anthropic(&token).await["claude_plan"]["status"],
-        "needs_sign_in"
-    );
+    assert_eq!(w.anthropic(&token).await["plan"]["status"], "needs_sign_in");
     // New threads no longer run Claude Code.
     let (s, body) = w.thread_on(&token, OPUS).await;
     assert_eq!(
@@ -584,26 +559,26 @@ async fn reports_move_the_plans_status() {
     );
     // Connecting again starts over.
     w.connected(&token).await;
-    assert_eq!(w.anthropic(&token).await["claude_plan"]["status"], "ok");
+    assert_eq!(w.anthropic(&token).await["plan"]["status"], "ok");
 }
 
 #[tokio::test]
 async fn a_report_about_a_replaced_token_changes_nothing() {
     let db = need_db!();
     let w = start(db).await;
-    let (_, token) = w.app.user();
+    let (_, token) = w.app.bare_user();
     w.connected(&token).await;
     let (_, cc) = w.thread_on(&token, OPUS).await;
     let thread = cc["id"].as_str().unwrap().parse().unwrap();
     let (mut d, _) = w.app.running_daemon(&token, thread).await;
-    let old = w.anthropic(&token).await["claude_plan"]["connected_at"]
+    let old = w.anthropic(&token).await["plan"]["connected_at"]
         .as_str()
         .unwrap()
         .to_owned();
     // The user pastes a new token while a run on the old one goes on.
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     let new = w.connected(&token).await;
-    let now = w.anthropic(&token).await["claude_plan"]["connected_at"]
+    let now = w.anthropic(&token).await["plan"]["connected_at"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -611,7 +586,7 @@ async fn a_report_about_a_replaced_token_changes_nothing() {
     // The old run's refusal is taken and does not touch the new plan.
     assert!(report(&mut d, 1, &old, "refused", None).await.ok);
     assert!(report(&mut d, 2, &old, "limited", Some(&hence(2))).await.ok);
-    assert_eq!(w.anthropic(&token).await["claude_plan"]["status"], "ok");
+    assert_eq!(w.anthropic(&token).await["plan"]["status"], "ok");
     assert_eq!(plan_get(&mut d, 3).await["token"], json!(new));
 }
 
@@ -619,7 +594,7 @@ async fn a_report_about_a_replaced_token_changes_nothing() {
 async fn only_a_claude_code_thread_reports() {
     let db = need_db!();
     let w = start(db).await;
-    let (_, token) = w.app.user();
+    let (_, token) = w.app.bare_user();
     let key = format!("sk-ant-api03-fake-{}", Uuid::new_v4().simple());
     w.anthropic.accept_key(&key);
     assert_eq!(w.put_key(&token, &key).await.0, 200);
@@ -629,22 +604,22 @@ async fn only_a_claude_code_thread_reports() {
         .app
         .running_daemon(&token, pi["id"].as_str().unwrap().parse().unwrap())
         .await;
-    let at = w.anthropic(&token).await["claude_plan"]["connected_at"]
+    let at = w.anthropic(&token).await["plan"]["connected_at"]
         .as_str()
         .unwrap()
         .to_owned();
     let res = report(&mut d, 1, &at, "refused", None).await;
     assert!(!res.ok);
     assert_eq!(res.error.unwrap().code.as_str(), "invalid_request");
-    assert_eq!(w.anthropic(&token).await["claude_plan"]["status"], "ok");
+    assert_eq!(w.anthropic(&token).await["plan"]["status"], "ok");
 }
 
 #[tokio::test]
 async fn claude_plan_changed_reaches_the_users_claude_code_daemons_only() {
     let db = need_db!();
     let w = start(db).await;
-    let (_, alice) = w.app.user();
-    let (_, bob) = w.app.user();
+    let (_, alice) = w.app.bare_user();
+    let (_, bob) = w.app.bare_user();
     let key = format!("sk-ant-api03-fake-{}", Uuid::new_v4().simple());
     w.anthropic.accept_key(&key);
     assert_eq!(w.put_key(&alice, &key).await.0, 200);
@@ -658,12 +633,9 @@ async fn claude_plan_changed_reaches_the_users_claude_code_daemons_only() {
     let (mut pd, _) = w.app.running_daemon(&alice, id(&pi)).await;
     let (mut bd, _) = w.app.running_daemon(&bob, id(&bob_cc)).await;
     let quiet = Duration::from_millis(300);
-    let bob_at = nanode_proto::time::parse_ts(
-        w.anthropic(&bob).await["claude_plan"]["connected_at"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    let bob_at =
+        nanode_proto::time::parse_ts(w.anthropic(&bob).await["plan"]["connected_at"].as_str().unwrap())
+            .unwrap();
     for d in [&mut ad, &mut pd, &mut bd] {
         d.drain(quiet).await;
     }
@@ -682,7 +654,13 @@ async fn claude_plan_changed_reaches_the_users_claude_code_daemons_only() {
     assert_eq!(changes(&ad.drain(quiet).await), 1);
     assert_eq!(w.put_key(&alice, &key).await.0, 200);
     assert_eq!(changes(&ad.drain(quiet).await), 1);
-    assert_eq!(w.app.delete(&alice, "/v1/model-accounts/anthropic").await.0, 204);
+    assert_eq!(
+        w.app
+            .delete(&alice, "/v1/model-accounts/anthropic/api-key")
+            .await
+            .0,
+        204
+    );
     assert_eq!(changes(&ad.drain(quiet).await), 1);
     // Nothing removed, nothing sent.
     assert_eq!(
@@ -728,7 +706,7 @@ async fn claude_plan_changed_reaches_the_users_claude_code_daemons_only() {
 async fn deleting_the_user_removes_the_plan() {
     let db = need_db!();
     let w = start(db).await;
-    let (user, token) = w.app.user();
+    let (user, token) = w.app.bare_user();
     w.connected(&token).await;
     sqlx::query("DELETE FROM auth.users WHERE id = $1")
         .bind(user)
@@ -747,8 +725,8 @@ async fn deleting_the_user_removes_the_plan() {
 async fn the_tables_refuse_what_is_not_a_plan_or_a_harness() {
     let db = need_db!();
     let w = start(db).await;
-    let (user, _) = w.app.user();
-    let (_, other) = w.app.user();
+    let (user, _) = w.app.bare_user();
+    let (_, other) = w.app.bare_user();
     w.connected(&other).await;
     for sql in [
         "INSERT INTO claude_plans (user_id, status, ciphertext, nonce, key_version)
@@ -770,12 +748,12 @@ async fn the_tables_refuse_what_is_not_a_plan_or_a_harness() {
 }
 
 /// Decision 0032, rule 4: a Claude Code thread's calls through the proxy
-/// run on the user's own key, never the server's, though the server has one.
+/// run on the user's own key alone; with none they are refused.
 #[tokio::test]
-async fn a_claude_code_threads_calls_never_run_on_the_servers_key() {
+async fn a_claude_code_threads_calls_run_on_the_users_key_alone() {
     let db = need_db!();
-    let w = start_keyed(db, true, true, true).await;
-    let (user, token) = w.app.user();
+    let w = start(db).await;
+    let (user, token) = w.app.bare_user();
     w.connected(&token).await;
     let (_, cc) = w.thread_on(&token, OPUS).await;
     assert_eq!(cc["harness"], "claude_code");

@@ -260,7 +260,7 @@ async fn bytes_round_trip_between_clients_and_numbers() {
     let log = capture_log();
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     // Bytes made at run time, to look for afterwards.
@@ -384,8 +384,8 @@ async fn bytes_round_trip_between_clients_and_numbers() {
 async fn only_the_owner_may_open() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
-    let (_, other) = app.user();
+    let (_, token) = app.user().await;
+    let (_, other) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let mut c = ClientConn::open(&app, &other).await;
@@ -412,7 +412,7 @@ async fn only_the_owner_may_open() {
 async fn open_on_a_cold_thread_wakes_it_and_counts_as_use() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let mut c = ClientConn::open(&app, &token).await;
     term_open(&mut c, thread, Some("agent"), "r-1").await;
@@ -460,7 +460,7 @@ async fn open_on_a_cold_thread_wakes_it_and_counts_as_use() {
 async fn an_open_without_waking_leaves_a_sleeping_thread_asleep() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let before = app.state(thread).await;
     let mut c = ClientConn::open(&app, &token).await;
@@ -493,7 +493,7 @@ async fn an_open_without_waking_leaves_a_sleeping_thread_asleep() {
 async fn a_thread_that_cannot_run_is_refused_at_once() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     sqlx::query("UPDATE threads SET state = 'failed' WHERE id = $1")
         .bind(thread)
@@ -527,7 +527,7 @@ async fn a_thread_that_cannot_run_is_refused_at_once() {
 async fn the_wait_for_the_daemons_answer_counts_against_the_one_limit() {
     let db = need_db!();
     let app = TestApp::start_with(db, |t| t.terminal_open_wait = Duration::from_secs(1)).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let mut c = ClientConn::open(&app, &token).await;
@@ -550,7 +550,7 @@ async fn an_open_waits_on_notices_not_by_asking_the_database_again_and_again() {
     let log = capture_log();
     let db = need_db!();
     let app = TestApp::start_with(db, |t| t.terminal_open_wait = Duration::from_millis(1500)).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let mut c = ClientConn::open(&app, &token).await;
     term_open(&mut c, thread, None, "r-1").await;
@@ -574,7 +574,7 @@ async fn an_open_waits_on_notices_not_by_asking_the_database_again_and_again() {
 async fn with_no_daemon_after_the_wait_it_is_unavailable() {
     let db = need_db!();
     let app = TestApp::start_with(db, |t| t.terminal_open_wait = Duration::from_secs(1)).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let mut c = ClientConn::open(&app, &token).await;
     let started = std::time::Instant::now();
@@ -603,7 +603,7 @@ async fn with_no_daemon_after_the_wait_it_is_unavailable() {
 async fn a_daemon_that_goes_ends_its_channels_and_the_client_attaches_again() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, welcome) = app.running_daemon(&token, thread).await;
     let mut c = ClientConn::open(&app, &token).await;
@@ -660,7 +660,7 @@ async fn a_daemon_that_goes_ends_its_channels_and_the_client_attaches_again() {
 async fn caught_up_lists_the_terminals_of_the_last_status() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let mut s = status(None, 0);
@@ -692,7 +692,7 @@ async fn caught_up_lists_the_terminals_of_the_last_status() {
 async fn an_open_answered_after_the_socket_closed_is_detached() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let mut c = ClientConn::open(&app, &token).await;
@@ -717,7 +717,7 @@ async fn an_open_answered_after_the_socket_closed_is_detached() {
 async fn a_socket_that_closes_while_the_thread_wakes_opens_nothing() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let thread = app.thread(&token).await;
     let mut c = ClientConn::open(&app, &token).await;
     term_open(&mut c, thread, None, "r-1").await;
@@ -740,7 +740,7 @@ async fn a_socket_that_closes_while_the_thread_wakes_opens_nothing() {
 async fn a_reconnect_before_the_answer_retries_a_named_terminal_only() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d1, welcome) = app.running_daemon(&token, thread).await;
     let mut c = ClientConn::open(&app, &token).await;
@@ -792,7 +792,7 @@ async fn a_reconnect_before_the_answer_retries_a_named_terminal_only() {
 async fn channel_and_attach_limits() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let mut c1 = ClientConn::open(&app, &token).await;
@@ -827,7 +827,7 @@ async fn channel_and_attach_limits() {
 async fn an_input_frame_over_64_kib_closes_the_socket_with_1009() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let mut c = ClientConn::open(&app, &token).await;
@@ -844,7 +844,7 @@ async fn an_input_frame_over_64_kib_closes_the_socket_with_1009() {
 async fn a_frame_over_the_sockets_message_cap_closes_with_1009_too() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let mut c = ClientConn::open(&app, &token).await;
     c.send_binary(input(1, &vec![b'a'; 2 * 1024 * 1024])).await;
     assert_eq!(c.closed().await, 1009);
@@ -854,7 +854,7 @@ async fn a_frame_over_the_sockets_message_cap_closes_with_1009_too() {
 async fn a_flood_while_the_daemon_stalls_is_held_back_not_buffered() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let mut c = ClientConn::open(&app, &token).await;

@@ -144,6 +144,7 @@ struct Bystander {
 impl Bystander {
     async fn new(sys: &System) -> Self {
         let user = sys.create_user();
+        sys.connect_model_key(&user).await.expect("the bystander's key");
         let device = sys.new_device("bystander");
         let login = sys.login(&device, &user).await;
         assert!(login.status.success(), "login: {}", login.stderr);

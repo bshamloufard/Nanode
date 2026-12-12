@@ -271,7 +271,9 @@ fn whole_config_checks(
                 .map(drop)
                 .map_err(|e| invalid("PRICING_TABLE_PATH", e.to_string())),
         ),
-        (Feature::Model, config.model_access()),
+        // No model runs without it: the operator holds no model key, and
+        // users' plans and keys are sealed with it (decision 0033).
+        (Feature::Secrets, config.model_access()),
     ];
 
     // The sandbox: rates for the configured machine, and a size the
@@ -406,21 +408,14 @@ fn detail(feature: Feature, config: &Config, get: &dyn Fn(&str) -> Option<String
         Feature::Service | Feature::Database => String::new(),
         Feature::Model => {
             let mut said = Vec::new();
-            if config.anthropic.api_key.is_none() {
-                said.push("no server Anthropic key: users run models on their own accounts only");
-            }
-            if config.secrets_keys.is_none() {
-                said.push("no secrets key: users cannot connect model accounts");
+            if get("ANTHROPIC_API_KEY").is_some() {
+                said.push("ANTHROPIC_API_KEY is set and ignored: the operator holds no model key; unset it");
             }
             if config.openai.chatgpt_sign_in {
                 said.push("ChatGPT sign-in on");
             }
             if config.anthropic.claude_code {
-                said.push(if config.secrets_keys.is_some() {
-                    "Claude Code on: users may connect a Claude plan"
-                } else {
-                    "Claude Code on, but without a secrets key no Claude plan can be connected"
-                });
+                said.push("Claude Code on: users may connect a Claude plan");
             }
             said.join("; ")
         }

@@ -26,7 +26,11 @@ const MINIMUM: &[(&str, &str)] = &[
         "postgres://postgres@db.example.test:5432/postgres",
     ),
     ("SUPABASE_URL", "https://project.supabase.example.test"),
-    ("ANTHROPIC_API_KEY", "sk-ant-fake-check-tests"),
+    (
+        "SECRETS_ENCRYPTION_KEY",
+        // "nanode-dummy-secrets-key-32bytes"
+        "bmFub2RlLWR1bW15LXNlY3JldHMta2V5LTMyYnl0ZXM=",
+    ),
     ("DAYTONA_API_KEY", "nanode-dummy-daytona-key"),
     ("DAYTONA_SNAPSHOTS", r#"{"default": {"medium": "nanode-vm-1"}}"#),
     ("NANODE_ALLOWED_USERS", "owner@example.test"),
@@ -70,7 +74,10 @@ fn an_empty_environment_names_every_variable_of_every_feature() {
     for v in VARS.iter().filter(|v| v.need != Need::Optional) {
         assert!(text.contains(v.name), "{} is not named:\n{text}", v.name);
     }
-    for feature in Feature::ALL {
+    // The model feature has no required variable of its own: what it needs
+    // is the secrets key (decision 0033).
+    assert!(line(&report, Feature::Model).starts_with("model (required): ok"));
+    for feature in Feature::ALL.into_iter().filter(|f| *f != Feature::Model) {
         let line = line(&report, feature);
         let kind = if feature.required() {
             "required"
@@ -93,7 +100,7 @@ fn an_empty_environment_names_every_variable_of_every_feature() {
     );
     assert_eq!(
         text.lines().last(),
-        Some("nanode-control would not start: fix service, database, sign-in, model, sandbox.")
+        Some("nanode-control would not start: fix service, database, sign-in, sandbox, secrets.")
     );
 }
 
@@ -144,9 +151,7 @@ fn the_minimum_starts_with_the_optional_features_off() {
     assert!(report.would_start(), "{text}");
     assert_eq!(
         text.lines().last(),
-        Some(
-            "nanode-control would start, with these off: storage, github, push, secrets, cron, account deletion."
-        )
+        Some("nanode-control would start, with these off: storage, github, push, cron, account deletion.")
     );
     assert_eq!(line(&report, Feature::Database), "database (required): ok");
     assert_eq!(
@@ -201,7 +206,7 @@ fn every_optional_feature_on() {
     );
     assert_eq!(
         line(&report, Feature::Secrets),
-        "secrets (optional): ok (key versions 1)"
+        "secrets (required): ok (key versions 1)"
     );
     assert_eq!(line(&report, Feature::Cron), "cron (optional): ok");
     assert_eq!(line(&report, Feature::Push), "push (optional): ok");
@@ -593,8 +598,8 @@ fn no_value_is_printed_when_variables_are_missing() {
     let report = check(&lookup(&vars));
     let text = report.render();
     assert!(!report.would_start());
-    // The model feature has no required variable: ANTHROPIC_API_KEY, kept
-    // here, is optional (decision 0031).
+    // The model feature has no required variable of its own: it needs the
+    // secrets key, which is the secrets feature's (decision 0033).
     for feature in [
         Feature::Service,
         Feature::Database,
@@ -727,4 +732,18 @@ fn a_url_without_a_scheme_is_said_plainly() {
     );
     let report = check(&env(&with(&[("SUPABASE_JWKS_URL", "jwks.example.test")])));
     assert!(!report.render().contains("relative URL"), "{}", report.render());
+}
+
+#[test]
+fn a_leftover_server_model_key_is_named_ignored_and_never_shown() {
+    // The operator holds no model key (decision 0033): one still set from
+    // before is said to be ignored, and its value is not printed.
+    let key = "sk-ant-fake-leftover-server-key-0123456789";
+    let mut vars = MINIMUM.to_vec();
+    vars.push(("ANTHROPIC_API_KEY", key));
+    let report = check(&env(&vars));
+    assert!(report.would_start());
+    let model = line(&report, Feature::Model);
+    assert!(model.contains("ANTHROPIC_API_KEY is set and ignored"), "{model}");
+    assert!(!report.render().contains(key));
 }

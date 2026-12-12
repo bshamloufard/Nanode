@@ -89,6 +89,9 @@ struct OpenAiEvent {
 struct OpenAiBody {
     #[serde(default)]
     usage: Option<OpenAiUsage>,
+    /// A failed response's error.
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 /// Longest SSE line parsed for usage. Longer lines (large content blocks)
@@ -272,6 +275,9 @@ pub(super) struct UsageReader {
     saw_final: bool,
     /// The provider ended the stream with an `error` event.
     saw_error: bool,
+    /// The stream ended on a `response.failed` that says a ChatGPT plan is
+    /// used up ([`super::plan_limit`]).
+    saw_plan_used_up: bool,
     /// Bytes of generated content seen (SSE), or of the body (JSON). Lines
     /// too long to parse count whole.
     content_bytes: u64,
@@ -308,6 +314,7 @@ impl UsageReader {
             saw_start: false,
             saw_final: false,
             saw_error: false,
+            saw_plan_used_up: false,
             content_bytes: 0,
         }
     }
@@ -315,6 +322,11 @@ impl UsageReader {
     /// The body kind it reads.
     pub(super) fn kind(&self) -> BodyKind {
         self.kind
+    }
+
+    /// Whether the answer ended on a used-up ChatGPT plan.
+    pub(super) fn saw_plan_used_up(&self) -> bool {
+        self.saw_plan_used_up
     }
 
     pub(super) fn observe(&mut self, chunk: &[u8]) {
@@ -415,7 +427,15 @@ impl UsageReader {
                 if event.kind == "response.failed" {
                     self.saw_error = true;
                 }
-                if let Some(u) = event.response.and_then(|r| r.usage) {
+                let response = event.response;
+                if response
+                    .as_ref()
+                    .and_then(|r| r.error.as_ref())
+                    .is_some_and(super::plan_limit::used_up)
+                {
+                    self.saw_plan_used_up = true;
+                }
+                if let Some(u) = response.and_then(|r| r.usage) {
                     self.saw_start = true;
                     self.running.merge(u.into_usage());
                 }
@@ -508,6 +528,10 @@ struct Pending {
     reader: UsageReader,
     dialect: Dialect,
     paid_by: PaidBy,
+    plan_stored: Option<Vec<u8>>,
+    /// The rows of earlier attempts at this call ([`Meter::retry`]),
+    /// written first.
+    earlier: Vec<ModelCall>,
 }
 
 /// Who and what a call is for.
@@ -528,6 +552,9 @@ pub(super) struct CallInfo {
     pub dialect: Dialect,
     /// Who pays: a plan's call costs nothing in Nanode's figures.
     pub paid_by: PaidBy,
+    /// A plan's call: the nonce its credential was sealed with, to mark
+    /// the plan `limited` when the answer ends on its usage limit.
+    pub plan_stored: Option<Vec<u8>>,
 }
 
 impl Meter {
@@ -555,6 +582,8 @@ impl Meter {
                 reader: UsageReader::reading(BodyKind::None, info.dialect),
                 dialect: info.dialect,
                 paid_by: info.paid_by,
+                plan_stored: info.plan_stored,
+                earlier: Vec::new(),
             }),
         }
     }
@@ -580,44 +609,63 @@ impl Meter {
         }
     }
 
+    /// The plan's end is being dealt with by the caller: do not mark it
+    /// again when the row is written.
+    pub(super) fn forget_plan(&mut self) {
+        if let Some(p) = &mut self.inner {
+            p.plan_stored = None;
+        }
+    }
+
+    /// The same call is made again on another credential (a used-up plan's
+    /// call on the user's key): keep this attempt's row, written before the
+    /// next one's, and meter the next one from nothing. The call counts as
+    /// in flight until both are written.
+    pub(super) fn retry(&mut self, paid_by: PaidBy, request_bytes: usize, max_tokens: Option<i64>) {
+        let Some(p) = &mut self.inner else {
+            return;
+        };
+        let call = row(p);
+        p.earlier.push(call);
+        p.started_at = Utc::now();
+        p.status = 0;
+        p.request_id = None;
+        p.reader = UsageReader::reading(BodyKind::None, p.dialect);
+        p.paid_by = paid_by;
+        p.request_bytes = request_bytes;
+        p.max_tokens = max_tokens;
+        p.plan_stored = None;
+    }
+
     /// Write the row now (in the background). Later calls do nothing.
     pub(super) fn finish(&mut self) {
         let Some(mut p) = self.inner.take() else {
             return;
         };
-        let Charged { usage, estimated } = p.reader.charge(p.request_bytes, p.max_tokens);
-        if estimated {
-            tracing::info!(
-                thread_id = %p.thread_id,
-                output_tokens = usage.output_tokens,
-                "model call cut short; its usage is estimated"
-            );
-        }
-        let call = ModelCall {
-            thread_id: p.thread_id,
-            user_id: p.user_id,
-            turn_id: p.turn_id,
-            cost_usd_micros: match p.paid_by {
-                PaidBy::Plan => 0,
-                PaidBy::Server | PaidBy::UserKey => p.prices.cost_of(&p.model, &usage),
-            },
-            model: p.model,
-            usage: usage.model_usage(),
-            status: p.status,
-            provider_request_id: p.request_id,
-            started_at: p.started_at,
-            finished_at: Utc::now(),
-            estimated,
-            paid_by: p.paid_by,
-        };
+        let call = row(&mut p);
+        let used_up = (p.paid_by == PaidBy::Plan && p.reader.saw_plan_used_up())
+            .then_some(p.plan_stored)
+            .flatten();
         let backend = p.backend;
         let guard = p.guard;
+        let user_id = p.user_id;
+        let earlier = p.earlier;
         let record = async move {
             let thread_id = call.thread_id;
-            if let Err(e) = backend.record_model_call(call).await {
-                tracing::warn!(%thread_id, error = %e, "model call not recorded");
+            if let Some(stored) = used_up {
+                // Found once the answer had begun: too late to go on on the
+                // user's key, but the next call does (decision 0033).
+                let resets_at = super::plan_limit::bounded(Utc::now(), None);
+                backend
+                    .plan_used_up(user_id, &nanode_proto::ModelProvider::Openai, &stored, resets_at)
+                    .await;
             }
-            // The call stops counting as in flight only once its row is written.
+            for call in earlier.into_iter().chain([call]) {
+                if let Err(e) = backend.record_model_call(call).await {
+                    tracing::warn!(%thread_id, error = %e, "model call not recorded");
+                }
+            }
+            // The call stops counting as in flight only once its rows are written.
             drop(guard);
         };
         match tokio::runtime::Handle::try_current() {
@@ -626,6 +674,35 @@ impl Meter {
             }
             Err(_) => tracing::warn!(thread_id = %p.thread_id, "model call not recorded: no runtime"),
         }
+    }
+}
+
+/// The ledger row of the call `p` describes, as it stands.
+fn row(p: &mut Pending) -> ModelCall {
+    let Charged { usage, estimated } = p.reader.charge(p.request_bytes, p.max_tokens);
+    if estimated {
+        tracing::info!(
+            thread_id = %p.thread_id,
+            output_tokens = usage.output_tokens,
+            "model call cut short; its usage is estimated"
+        );
+    }
+    ModelCall {
+        thread_id: p.thread_id,
+        user_id: p.user_id,
+        turn_id: p.turn_id,
+        cost_usd_micros: match p.paid_by {
+            PaidBy::Plan => 0,
+            PaidBy::UserKey => p.prices.cost_of(&p.model, &usage),
+        },
+        model: p.model.clone(),
+        usage: usage.model_usage(),
+        status: p.status,
+        provider_request_id: p.request_id.clone(),
+        started_at: p.started_at,
+        finished_at: Utc::now(),
+        estimated,
+        paid_by: p.paid_by,
     }
 }
 

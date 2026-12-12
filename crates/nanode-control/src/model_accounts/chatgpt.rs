@@ -19,17 +19,20 @@
 //! Neither `state`, `code`, verifier nor any token is logged.
 
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration as Span, Utc};
-use nanode_proto::client::{ChatgptSignInUrl, FinishChatgptSignIn, ModelAccountKind, StartChatgptSignIn};
+use nanode_proto::client::{
+    ChatgptSignInUrl, FinishChatgptSignIn, ModelAccountKind, PlanStatus, StartChatgptSignIn,
+};
 use nanode_proto::{ErrorCode, ModelProvider, Secret};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
-use super::{CredentialError, PROVIDER_TIMEOUT, open_credential, provider_account, ring, seal_credential};
+use super::{CredentialError, PROVIDER_TIMEOUT, answer_account, open_credential, ring, seal_credential};
 use crate::api::{Body, User};
 use crate::core::Core;
 use crate::error::{ApiError, ApiResult};
@@ -350,8 +353,7 @@ pub(super) async fn finish(
     };
     let provider = ModelProvider::Openai;
     let sealed = seal_credential(ring, user_id, &provider, tokens.to_secret().expose())?;
-    let row = core
-        .store
+    core.store
         .put_model_account(
             user_id,
             &NewModelAccount {
@@ -367,7 +369,33 @@ pub(super) async fn finish(
         )
         .await?;
     tracing::info!(%user_id, "model account connected with ChatGPT");
-    Ok(axum::Json(provider_account(&core, &provider, Some(&row), None)).into_response())
+    answer_account(&core, user_id, &provider).await
+}
+
+/// `DELETE /v1/model-accounts/openai/chatgpt`: forget the sign-in and
+/// revoke it with OpenAI, as far as OpenAI answers. 204 whether or not
+/// there was one; the user's OpenAI key stays. Works without a key ring,
+/// which only means the sign-in cannot be opened to revoke it.
+pub(super) async fn disconnect(State(core): State<Core>, User(user_id): User) -> ApiResult<Response> {
+    let provider = ModelProvider::Openai;
+    let Some(row) = core
+        .store
+        .delete_model_account(user_id, provider.as_str(), ModelAccountKind::Chatgpt.as_str())
+        .await?
+    else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
+    tracing::info!(%user_id, "ChatGPT sign-in disconnected");
+    if let Some(ring) = core.config.secrets_keys.as_ref()
+        && let Some(tokens) =
+            open_credential(ring, user_id, &provider, &row.sealed).and_then(|s| Tokens::parse(&s))
+        && let Some(client_id) = row.client_id
+    {
+        // Best effort, after the answer: the account is already gone here.
+        let core = core.clone();
+        tokio::spawn(async move { revoke(&core, &client_id, &tokens.refresh_token).await });
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// What the ID token says about the account.
@@ -502,10 +530,19 @@ pub(super) async fn usable_token(
     }
     let outcome = core
         .store
-        .with_model_account_locked(user_id, ModelProvider::Openai.as_str(), |row| async move {
+        .with_model_account_locked(
+            user_id,
+            ModelProvider::Openai.as_str(),
+            ModelAccountKind::Chatgpt.as_str(),
+            |row| async move {
             let provider = ModelProvider::Openai;
-            if row.kind != ModelAccountKind::Chatgpt.as_str() || row.status != "ok" {
-                return (AccountUpdate::Keep, Ok(UserCredential::Refused));
+            match row.standing(Utc::now()) {
+                (PlanStatus::NeedsSignIn, _) => return (AccountUpdate::Keep, Ok(UserCredential::Refused)),
+                // Found used up by another call while this one waited.
+                (PlanStatus::Limited, Some(resets_at)) => {
+                    return (AccountUpdate::Keep, Ok(UserCredential::Limited { resets_at }));
+                }
+                _ => {}
             }
             let Some(tokens) =
                 open_credential(ring, user_id, &provider, &row.sealed).and_then(|s| Tokens::parse(&s))
@@ -564,7 +601,8 @@ pub(super) async fn usable_token(
                 }
                 Refreshed::Failed => (AccountUpdate::Keep, Err(CredentialError::Refresh)),
             }
-        })
+        },
+        )
         .await?;
     match outcome {
         Some(result) => result,
@@ -575,7 +613,7 @@ pub(super) async fn usable_token(
 
 /// Revoke a sign-in's refresh token with OpenAI, as far as OpenAI answers:
 /// the revocation endpoint is read from OpenAI's OpenID configuration.
-pub(super) async fn revoke(core: &Core, client_id: &str, refresh_token: &str) {
+async fn revoke(core: &Core, client_id: &str, refresh_token: &str) {
     #[derive(Deserialize)]
     struct Discovery {
         revocation_endpoint: Option<String>,

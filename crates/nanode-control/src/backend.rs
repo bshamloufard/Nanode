@@ -215,6 +215,40 @@ impl ProxyBackend for StoreBackend {
             })
     }
 
+    async fn key_credential(
+        &self,
+        user_id: Uuid,
+        provider: &nanode_proto::ModelProvider,
+    ) -> Result<UserCredential, GateError> {
+        crate::model_accounts::key_credential(&self.core, user_id, provider)
+            .await
+            .map_err(|e| {
+                tracing::warn!(%user_id, provider = provider.as_str(), error = %e, "proxy backend: no model key");
+                GateError::Unavailable
+            })
+    }
+
+    async fn plan_used_up(
+        &self,
+        user_id: Uuid,
+        provider: &nanode_proto::ModelProvider,
+        stored: &[u8],
+        resets_at: DateTime<Utc>,
+    ) {
+        match self
+            .core
+            .store
+            .model_plan_limited(user_id, provider.as_str(), stored, resets_at)
+            .await
+        {
+            Ok(true) => {
+                tracing::info!(%user_id, provider = provider.as_str(), %resets_at, "a plan is used up")
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(%user_id, error = %e, "marking a used-up plan failed"),
+        }
+    }
+
     async fn credential_refused(&self, user_id: Uuid, provider: &nanode_proto::ModelProvider, stored: &[u8]) {
         match self
             .core

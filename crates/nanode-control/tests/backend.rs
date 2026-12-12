@@ -66,7 +66,7 @@ async fn a_push_approval_authorises_exactly_its_update_once() {
     let db = need_db!();
     let app = TestApp::start(db).await;
     let backend = StoreBackend::new(app.core.clone());
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread_with_repo(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
 
@@ -163,7 +163,7 @@ async fn an_accepted_push_is_written_as_git_pushed_events() {
     let db = need_db!();
     let app = TestApp::start(db).await;
     let backend = StoreBackend::new(app.core.clone());
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread_with_repo(&token).await;
     let mut socket = common::ClientConn::open(&app, &token).await;
     socket
@@ -244,7 +244,7 @@ async fn the_proxy_token_check_reads_the_thread() {
     let db = need_db!();
     let app = TestApp::start(db).await;
     let backend = StoreBackend::new(app.core.clone());
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let user = app.user_of(&token).await;
     let thread = app.thread_with_repo(&token).await;
     let claims = |thread_id, user_id, generation| Claims {
@@ -287,8 +287,8 @@ async fn a_linked_repository_is_its_users_alone() {
     let db = need_db!();
     let app = TestApp::start(db).await;
     let backend = StoreBackend::new(app.core.clone());
-    let (_, a) = app.user();
-    let (_, b) = app.user();
+    let (_, a) = app.user().await;
+    let (_, b) = app.user().await;
     app.link(&a, DEFAULT_INSTALLATION).await;
     let (ua, ub) = (app.user_of(&a).await, app.user_of(&b).await);
     let web = RepoName {

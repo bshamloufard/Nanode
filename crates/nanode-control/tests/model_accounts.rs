@@ -1,19 +1,22 @@
 //! Model accounts (client-protocol.md, Model accounts and Signing in with
-//! ChatGPT; decision 0031) against the fake Anthropic and the fake OpenAI:
-//! connecting a key, signing in with ChatGPT, refreshing, disconnecting,
-//! and which models a user can run. These pass against fakes only; the
-//! fakes follow OpenAI's and Anthropic's published shapes.
+//! ChatGPT; decisions 0031 and 0033) against the fake Anthropic and the
+//! fake OpenAI: connecting a key, signing in with ChatGPT, both at once,
+//! the plan first and the key once it is used up, refreshing,
+//! disconnecting each, and which models a user can run. There is no server
+//! key. These pass against fakes only; the fakes follow OpenAI's and
+//! Anthropic's published shapes, and where those say nothing, a guess.
 
 mod common;
 
 use std::time::Duration;
 
 use common::*;
-use nanode_control::model_accounts::credential;
+use nanode_control::model_accounts::{credential, key_credential};
 use nanode_control::seams::{PaidBy, UserCredential};
 use nanode_control::secrets::{KEY_BYTES, KeyRing};
+use nanode_control::tokens::TokenKind;
 use nanode_fakes::anthropic::{FakeAnthropic, FakeAnthropicConfig};
-use nanode_fakes::openai::{ChatgptUser, FakeOpenAi, FakeOpenAiConfig};
+use nanode_fakes::openai::{ChatgptUser, FakeOpenAi, FakeOpenAiConfig, PlanLimit};
 use nanode_proto::ModelProvider;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -41,7 +44,7 @@ async fn start_with(
         .await
         .unwrap();
     let openai = FakeOpenAi::start(openai).await.unwrap();
-    let (a_url, a_key) = (anthropic.base_url().clone(), anthropic.api_key().to_owned());
+    let a_url = anthropic.base_url().clone();
     let (o_api, o_auth) = (openai.api_url(), openai.auth_url());
     let ring = KeyRing::new(vec![(1, random_key())]).unwrap();
     let app = TestApp::start_full(
@@ -50,7 +53,6 @@ async fn start_with(
         move |c| {
             c.secrets_keys = Some(ring);
             c.anthropic.base_url = a_url;
-            c.anthropic.api_key = Some(nanode_proto::Secret::new(a_key));
             c.openai.base_url = o_api.parse().unwrap();
             c.openai.auth_url = o_auth.parse().unwrap();
             c.openai.chatgpt_sign_in = true;
@@ -147,6 +149,95 @@ impl World {
         credential(&self.app.core, user, &provider).await.unwrap()
     }
 
+    /// Connect an OpenAI key the fake takes; the key.
+    async fn openai_key(&self, token: &str) -> String {
+        let key = format!("sk-proj-fake-{}", Uuid::new_v4().simple());
+        self.openai.accept_key(&key);
+        let (s, body) = self.put_key(token, "openai", &key).await;
+        assert_eq!(s, 200, "{body}");
+        key
+    }
+
+    /// The stored nonce of `user`'s ChatGPT plan, as a call made on it
+    /// carries it.
+    async fn plan_nonce(&self, user: Uuid) -> Vec<u8> {
+        match self.credential(user, ModelProvider::Openai).await {
+            UserCredential::Usable(c) => {
+                assert_eq!(c.paid_by, PaidBy::Plan);
+                c.stored.unwrap()
+            }
+            other => panic!("not the plan: {other:?}"),
+        }
+    }
+
+    /// The plan's reset time moved to the past, as if it had reset.
+    async fn plan_resets(&self, user: Uuid) {
+        sqlx::query(
+            "UPDATE model_accounts SET resets_at = now() - interval '1 second'
+             WHERE user_id = $1 AND provider = 'openai' AND kind = 'chatgpt'",
+        )
+        .bind(user)
+        .execute(&self.app.db.pool)
+        .await
+        .unwrap();
+    }
+
+    /// Wait until the user's thread has no model call in flight (its rows
+    /// written).
+    async fn idle(&self, thread: Uuid) {
+        assert!(
+            self.app
+                .core
+                .in_flight
+                .wait_idle(thread, Duration::from_secs(10))
+                .await,
+            "a call stayed in flight"
+        );
+    }
+
+    /// One Responses call through the model proxy for `thread`, streamed.
+    async fn respond(&self, thread: Uuid) -> reqwest::Response {
+        let row = self.app.core.store.thread(thread).await.unwrap().unwrap();
+        let proxy_token = self
+            .app
+            .core
+            .signer
+            .mint(
+                TokenKind::Proxy,
+                thread,
+                row.user_id,
+                row.generation,
+                chrono::Utc::now(),
+            )
+            .0;
+        self.app
+            .http
+            .post(self.app.url(nanode_control::model_proxy::OPENAI_PATH))
+            .bearer_auth(proxy_token)
+            .json(&json!({
+                "model": row.model,
+                "input": [{"role": "user", "content": "hi"}],
+                "stream": true,
+                "store": false,
+                "temperature": 0.2,
+            }))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    /// `(paid_by, status)` of the thread's model rows, oldest first.
+    async fn ledger(&self, thread: Uuid) -> Vec<(String, i32)> {
+        sqlx::query_as(
+            "SELECT paid_by, (meta->>'status')::int FROM usage_ledger
+             WHERE thread_id = $1 AND kind = 'model' ORDER BY ts, paid_by",
+        )
+        .bind(thread)
+        .fetch_all(&self.app.db.pool)
+        .await
+        .unwrap()
+    }
+
     /// Make the stored access token of `user`'s sign-in about to expire.
     async fn expire_soon(&self, user: Uuid) {
         sqlx::query(
@@ -171,19 +262,22 @@ fn usable(c: &UserCredential) -> (&str, PaidBy) {
 async fn the_list_names_each_provider_and_the_ways_to_connect_it() {
     let db = need_db!();
     let w = start(db).await;
-    let (_, token) = w.app.user();
+    let (user, token) = w.app.bare_user();
     let (s, body) = w.app.get(&token, "/v1/model-accounts").await;
     assert_eq!(s, 200, "{body}");
     assert_eq!(
         body,
         json!({"providers": [
-            {"provider": "anthropic", "name": "Anthropic", "methods": ["api_key"], "server_key": true},
-            {"provider": "openai", "name": "OpenAI", "methods": ["chatgpt", "api_key"], "server_key": false},
+            {"provider": "anthropic", "name": "Anthropic", "methods": ["api_key"]},
+            {"provider": "openai", "name": "OpenAI", "methods": ["chatgpt", "api_key"]},
         ]})
     );
-    // Anthropic's models run on the server's key; OpenAI's need an account.
-    assert!(w.available(&token, "claude-opus-5-5").await);
+    // No server key: with nothing connected, no model runs.
+    assert!(!w.available(&token, "claude-opus-5-5").await);
     assert!(!w.available(&token, "gpt-6.2-sol").await);
+    for provider in [ModelProvider::Anthropic, ModelProvider::Openai] {
+        assert!(matches!(w.credential(user, provider).await, UserCredential::None));
+    }
     let (s, models) = w.app.get(&token, "/v1/models").await;
     assert_eq!(s, 200);
     let sol = models["models"]
@@ -196,13 +290,17 @@ async fn the_list_names_each_provider_and_the_ways_to_connect_it() {
     // An unknown provider is not found.
     let (s, body) = w.put_key(&token, "mistral", "k").await;
     assert_eq!((s, body["error"]["code"].as_str()), (404, Some("not_found")));
+    assert_eq!(
+        w.app.delete(&token, "/v1/model-accounts/mistral/api-key").await.0,
+        404
+    );
 }
 
 #[tokio::test]
 async fn a_key_is_checked_with_the_provider_then_kept_sealed() {
     let db = need_db!();
     let w = start(db).await;
-    let (user, token) = w.app.user();
+    let (user, token) = w.app.bare_user();
     let good = format!("sk-ant-api03-fake-{}", Uuid::new_v4().simple());
     w.anthropic.accept_key(&good);
 
@@ -220,14 +318,16 @@ async fn a_key_is_checked_with_the_provider_then_kept_sealed() {
         (400, Some("invalid_request")),
         "{body}"
     );
-    assert_eq!(w.account(&token, "anthropic").await.get("account"), None);
+    assert_eq!(w.account(&token, "anthropic").await.get("key"), None);
 
     let (s, body) = w.put_key(&token, "anthropic", &good).await;
     assert_eq!(s, 200, "{body}");
-    let account = &body["account"];
-    assert_eq!(account["kind"], "api_key");
-    assert_eq!(account["status"], "ok");
-    let label = account["label"].as_str().unwrap();
+    assert_eq!(body["provider"], "anthropic");
+    assert_eq!(body.get("plan"), None);
+    let key = &body["key"];
+    assert_eq!(key["status"], "ok");
+    assert!(key["connected_at"].is_string());
+    let label = key["label"].as_str().unwrap();
     assert!(
         label.starts_with("sk-ant-api03") && label.ends_with(&good[good.len() - 4..]),
         "{label}"
@@ -244,6 +344,7 @@ async fn a_key_is_checked_with_the_provider_then_kept_sealed() {
     // The proxy now uses the user's key, at list price.
     let c = w.credential(user, ModelProvider::Anthropic).await;
     assert_eq!(usable(&c), (good.as_str(), PaidBy::UserKey));
+    assert!(w.available(&token, "claude-opus-5-5").await);
 
     // An OpenAI key, likewise; OpenAI's models become available.
     let okey = format!("sk-proj-fake-{}", Uuid::new_v4().simple());
@@ -261,17 +362,18 @@ async fn a_key_is_checked_with_the_provider_then_kept_sealed() {
         (okey.as_str(), PaidBy::UserKey)
     );
 
-    // Disconnecting goes back to the server's key for Anthropic, and to
-    // nothing for OpenAI.
-    assert_eq!(w.app.delete(&token, "/v1/model-accounts/anthropic").await.0, 204);
-    assert_eq!(w.app.delete(&token, "/v1/model-accounts/anthropic").await.0, 204);
-    assert_eq!(w.app.delete(&token, "/v1/model-accounts/openai").await.0, 204);
-    let c = w.credential(user, ModelProvider::Anthropic).await;
-    assert_eq!(usable(&c).1, PaidBy::Server);
-    assert!(matches!(
-        w.credential(user, ModelProvider::Openai).await,
-        UserCredential::None
-    ));
+    // Disconnecting leaves nothing to run on: there is no server key.
+    let anthropic_key = "/v1/model-accounts/anthropic/api-key";
+    assert_eq!(w.app.delete(&token, anthropic_key).await.0, 204);
+    assert_eq!(w.app.delete(&token, anthropic_key).await.0, 204);
+    assert_eq!(
+        w.app.delete(&token, "/v1/model-accounts/openai/api-key").await.0,
+        204
+    );
+    for provider in [ModelProvider::Anthropic, ModelProvider::Openai] {
+        assert!(matches!(w.credential(user, provider).await, UserCredential::None));
+    }
+    assert!(!w.available(&token, "claude-opus-5-5").await);
     assert!(!w.available(&token, "gpt-6.2-sol").await);
 }
 
@@ -279,7 +381,7 @@ async fn a_key_is_checked_with_the_provider_then_kept_sealed() {
 async fn key_checks_are_limited_to_ten_a_minute() {
     let db = need_db!();
     let w = start(db).await;
-    let (_, token) = w.app.user();
+    let (_, token) = w.app.bare_user();
     for _ in 0..10 {
         assert_eq!(w.put_key(&token, "anthropic", "sk-ant-refused-0000").await.0, 400);
     }
@@ -292,32 +394,11 @@ async fn key_checks_are_limited_to_ten_a_minute() {
 }
 
 #[tokio::test]
-async fn without_an_encryption_key_only_listing_and_disconnecting_answer() {
-    let db = need_db!();
-    let w = start_with(db, FakeOpenAiConfig::default(), |c| c.secrets_keys = None).await;
-    let (_, token) = w.app.user();
-    assert_eq!(w.app.get(&token, "/v1/model-accounts").await.0, 200);
-    let (s, body) = w.put_key(&token, "anthropic", "sk-ant-x-0000").await;
-    assert_eq!((s, body["error"]["code"].as_str()), (503, Some("unavailable")));
-    let (s, _) = w
-        .app
-        .post(
-            &token,
-            "/v1/model-accounts/openai/chatgpt",
-            json!({ "redirect_uri": REDIRECT }),
-        )
-        .await;
-    assert_eq!(s, 503);
-    // An account the user wants gone is not kept for want of a key.
-    assert_eq!(w.app.delete(&token, "/v1/model-accounts/openai").await.0, 204);
-}
-
-#[tokio::test]
 async fn signing_in_with_chatgpt_stores_the_plan_and_refuses_bad_finishes() {
     let db = need_db!();
     let w = start(db).await;
-    let (user, token) = w.app.user();
-    let (_, other_token) = w.app.user();
+    let (user, token) = w.app.bare_user();
+    let (_, other_token) = w.app.bare_user();
     let maya = ChatgptUser::plus("maya@example.com");
 
     // A redirect that is not a loopback callback.
@@ -352,13 +433,13 @@ async fn signing_in_with_chatgpt_stores_the_plan_and_refuses_bad_finishes() {
     let (s, body) = w.finish(&token, &cb).await;
     assert_eq!(s, 200, "{body}");
     assert_eq!(body["provider"], "openai");
-    let account = &body["account"];
+    let plan = &body["plan"];
     assert_eq!(
         (
-            account["kind"].as_str(),
-            account["label"].as_str(),
-            account["plan"].as_str(),
-            account["status"].as_str()
+            plan["kind"].as_str(),
+            plan["label"].as_str(),
+            plan["name"].as_str(),
+            plan["status"].as_str()
         ),
         (
             Some("chatgpt"),
@@ -367,6 +448,8 @@ async fn signing_in_with_chatgpt_stores_the_plan_and_refuses_bad_finishes() {
             Some("ok")
         )
     );
+    assert_eq!(plan.get("resets_at"), None);
+    assert_eq!(body.get("key"), None);
     // A state works once.
     assert_eq!(w.finish(&token, &cb).await.0, 400);
     assert!(w.available(&token, "gpt-6.2-sol").await);
@@ -392,7 +475,7 @@ async fn signing_in_with_chatgpt_stores_the_plan_and_refuses_bad_finishes() {
     assert_eq!(w.finish(&token, &cb).await.0, 400);
 
     // No plan scope granted.
-    let (user2, token2) = w.app.user();
+    let (user2, token2) = w.app.bare_user();
     let mut no_plan = ChatgptUser::plus("noplan@example.com");
     no_plan.grant_plan = false;
     let cb = w.sign_in_at_openai(&token2, &no_plan).await;
@@ -416,7 +499,7 @@ async fn chatgpt_sign_in_off_answers_unavailable() {
         c.openai.chatgpt_sign_in = false
     })
     .await;
-    let (_, token) = w.app.user();
+    let (_, token) = w.app.bare_user();
     assert_eq!(w.account(&token, "openai").await["methods"], json!(["api_key"]));
     let (s, body) = w
         .app
@@ -437,7 +520,7 @@ async fn a_sign_in_is_refreshed_once_at_a_time_and_rotates() {
         ..FakeOpenAiConfig::default()
     };
     let w = start_with(db, cfg, |_| {}).await;
-    let (user, token) = w.app.user();
+    let (user, token) = w.app.bare_user();
     w.sign_in(&token, &ChatgptUser::plus("maya@example.com")).await;
     let first = w.openai.access_token_of("maya@example.com").unwrap();
 
@@ -467,14 +550,14 @@ async fn a_sign_in_is_refreshed_once_at_a_time_and_rotates() {
         usable(&third).0,
         w.openai.access_token_of("maya@example.com").unwrap()
     );
-    assert_eq!(w.account(&token, "openai").await["account"]["status"], "ok");
+    assert_eq!(w.account(&token, "openai").await["plan"]["status"], "ok");
 }
 
 #[tokio::test]
 async fn an_ended_sign_in_needs_signing_in_again_and_disconnect_revokes() {
     let db = need_db!();
     let w = start(db).await;
-    let (user, token) = w.app.user();
+    let (user, token) = w.app.bare_user();
     w.sign_in(&token, &ChatgptUser::plus("maya@example.com")).await;
 
     w.openai.end_sign_ins("maya@example.com");
@@ -484,7 +567,7 @@ async fn an_ended_sign_in_needs_signing_in_again_and_disconnect_revokes() {
         UserCredential::Refused
     ));
     assert_eq!(
-        w.account(&token, "openai").await["account"]["status"],
+        w.account(&token, "openai").await["plan"]["status"],
         "needs_sign_in"
     );
     assert!(!w.available(&token, "gpt-6.2-sol").await);
@@ -505,7 +588,7 @@ async fn an_ended_sign_in_needs_signing_in_again_and_disconnect_revokes() {
 
     // Signing in again replaces it.
     w.sign_in(&token, &ChatgptUser::plus("maya@example.com")).await;
-    assert_eq!(w.account(&token, "openai").await["account"]["status"], "ok");
+    assert_eq!(w.account(&token, "openai").await["plan"]["status"], "ok");
     let (s, body) = w
         .app
         .patch(
@@ -517,8 +600,11 @@ async fn an_ended_sign_in_needs_signing_in_again_and_disconnect_revokes() {
     assert_eq!(s, 200, "{body}");
 
     // Disconnecting forgets it and revokes the refresh token with OpenAI.
-    assert_eq!(w.app.delete(&token, "/v1/model-accounts/openai").await.0, 204);
-    assert_eq!(w.account(&token, "openai").await.get("account"), None);
+    assert_eq!(
+        w.app.delete(&token, "/v1/model-accounts/openai/chatgpt").await.0,
+        204
+    );
+    assert_eq!(w.account(&token, "openai").await.get("plan"), None);
     let revoked = tokio::time::timeout(WAIT, async {
         loop {
             if !w.openai.revoked().is_empty() {
@@ -541,9 +627,9 @@ async fn an_ended_sign_in_needs_signing_in_again_and_disconnect_revokes() {
 #[tokio::test]
 async fn a_thread_needs_a_model_the_user_can_run() {
     let db = need_db!();
-    let w = start_with(db, FakeOpenAiConfig::default(), |c| c.anthropic.api_key = None).await;
-    let (user, token) = w.app.user();
-    // No server key, no account: nothing runs.
+    let w = start(db).await;
+    let (user, token) = w.app.bare_user();
+    // No plan, no key: nothing runs.
     assert!(!w.available(&token, "claude-opus-5-5").await);
     let (s, body) = w
         .app
@@ -574,11 +660,275 @@ async fn a_thread_needs_a_model_the_user_can_run() {
 
     // With an OpenAI key, a thread made without a model runs on OpenAI's
     // first model, since the server's default (Anthropic's) cannot run.
-    let okey = format!("sk-proj-fake-{}", Uuid::new_v4().simple());
-    w.openai.accept_key(&okey);
-    assert_eq!(w.put_key(&token, "openai", &okey).await.0, 200);
+    w.openai_key(&token).await;
     let model = nanode_control::model_accounts::default_model(&w.app.core, user)
         .await
         .unwrap();
     assert_eq!(model.as_deref(), Some("gpt-6.2-astra"));
+}
+
+/// Decision 0033: a ChatGPT sign-in and an OpenAI key side by side, the
+/// plan first, the key while the plan is used up, the plan again once it
+/// resets; each disconnected on its own.
+#[tokio::test]
+async fn a_chatgpt_plan_and_an_openai_key_at_once_plan_first() {
+    let db = need_db!();
+    let w = start(db).await;
+    let (user, token) = w.app.bare_user();
+
+    // A key first, then a sign-in: neither replaces the other.
+    let key = w.openai_key(&token).await;
+    let body = w.sign_in(&token, &ChatgptUser::plus("maya@example.com")).await;
+    assert_eq!(body["plan"]["kind"], "chatgpt");
+    assert_eq!(body["key"]["status"], "ok", "{body}");
+    let account = w.account(&token, "openai").await;
+    assert_eq!(account["methods"], json!(["chatgpt", "api_key"]));
+    assert_eq!(account["plan"]["status"], "ok");
+    assert!(
+        account["key"]["label"]
+            .as_str()
+            .unwrap()
+            .ends_with(&key[key.len() - 4..])
+    );
+    // And a key put again keeps the sign-in.
+    let (s, body) = w.put_key(&token, "openai", &key).await;
+    assert_eq!(s, 200);
+    assert_eq!(body["plan"]["status"], "ok", "{body}");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM model_accounts WHERE user_id = $1")
+        .bind(user)
+        .fetch_one(&w.app.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 2);
+
+    // The plan first.
+    let token_now = w.openai.access_token_of("maya@example.com").unwrap();
+    assert_eq!(
+        usable(&w.credential(user, ModelProvider::Openai).await),
+        (token_now.as_str(), PaidBy::Plan)
+    );
+    assert_eq!(
+        usable(
+            &key_credential(&w.app.core, user, &ModelProvider::Openai)
+                .await
+                .unwrap()
+        ),
+        (key.as_str(), PaidBy::UserKey)
+    );
+
+    // Used up: a mark with another write's nonce changes nothing.
+    let nonce = w.plan_nonce(user).await;
+    let resets_at = chrono::Utc::now() + chrono::Duration::hours(3);
+    let store = &w.app.core.store;
+    assert!(
+        !store
+            .model_plan_limited(user, "openai", &[0u8; 12], resets_at)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .model_plan_limited(user, "openai", &nonce, resets_at)
+            .await
+            .unwrap()
+    );
+    let plan = &w.account(&token, "openai").await["plan"];
+    assert_eq!(plan["status"], "limited");
+    let shown: chrono::DateTime<chrono::Utc> = plan["resets_at"].as_str().unwrap().parse().unwrap();
+    assert!(
+        (shown - resets_at).num_seconds().abs() <= 1,
+        "{shown} {resets_at}"
+    );
+    // Until it resets, calls run on the key, and OpenAI's models stay
+    // available.
+    assert_eq!(
+        usable(&w.credential(user, ModelProvider::Openai).await),
+        (key.as_str(), PaidBy::UserKey)
+    );
+    assert!(w.available(&token, "gpt-6.2-sol").await);
+    // A refresh while it is used up leaves it used up.
+    w.expire_soon(user).await;
+    assert_eq!(
+        usable(&w.credential(user, ModelProvider::Openai).await).1,
+        PaidBy::UserKey
+    );
+    assert_eq!(w.account(&token, "openai").await["plan"]["status"], "limited");
+
+    // With no key: the reset time, and still available (it comes back).
+    assert_eq!(
+        w.app.delete(&token, "/v1/model-accounts/openai/api-key").await.0,
+        204
+    );
+    match w.credential(user, ModelProvider::Openai).await {
+        UserCredential::Limited { resets_at: at } => assert!((at - resets_at).num_seconds().abs() <= 1),
+        other => panic!("not limited: {other:?}"),
+    }
+    assert!(w.available(&token, "gpt-6.2-sol").await);
+    let account = w.account(&token, "openai").await;
+    assert_eq!(account.get("key"), None);
+    assert_eq!(account["plan"]["status"], "limited");
+
+    // Reset: the plan again.
+    w.plan_resets(user).await;
+    let plan = &w.account(&token, "openai").await["plan"];
+    assert_eq!(plan["status"], "ok");
+    assert_eq!(plan.get("resets_at"), None);
+    assert_eq!(
+        usable(&w.credential(user, ModelProvider::Openai).await).1,
+        PaidBy::Plan
+    );
+
+    // Disconnecting the sign-in leaves the key.
+    let key = w.openai_key(&token).await;
+    assert_eq!(
+        w.app.delete(&token, "/v1/model-accounts/openai/chatgpt").await.0,
+        204
+    );
+    assert_eq!(
+        w.app.delete(&token, "/v1/model-accounts/openai/chatgpt").await.0,
+        204
+    );
+    let account = w.account(&token, "openai").await;
+    assert_eq!(account.get("plan"), None);
+    assert_eq!(account["key"]["status"], "ok");
+    assert_eq!(
+        usable(&w.credential(user, ModelProvider::Openai).await),
+        (key.as_str(), PaidBy::UserKey)
+    );
+}
+
+/// An OpenAI thread through the model proxy (daemon-protocol.md, Model
+/// proxy): the plan used up before its answer, then the same call on the
+/// user's key; the next call straight to the key; the plan again once it
+/// resets. Then, with no key, the final answer.
+#[tokio::test]
+async fn a_used_up_plan_goes_on_on_the_users_key_through_the_proxy() {
+    let db = need_db!();
+    let w = start(db).await;
+    let (user, token) = w.app.bare_user();
+    w.sign_in(&token, &ChatgptUser::plus("maya@example.com")).await;
+    let key = w.openai_key(&token).await;
+    let (s, body) = w
+        .app
+        .post(
+            &token,
+            "/v1/threads",
+            json!({ "id": Uuid::new_v4(), "model": "gpt-6.2-sol" }),
+        )
+        .await;
+    assert_eq!(s, 201, "{body}");
+    let thread: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+    let (_daemon, _) = w.app.running_daemon(&token, thread).await;
+
+    // On the plan.
+    let r = w.respond(thread).await;
+    assert_eq!(r.status(), 200);
+    assert!(r.text().await.unwrap().contains("response.completed"));
+    w.idle(thread).await;
+    assert_eq!(w.ledger(thread).await, [("plan".to_owned(), 200)]);
+
+    // Used up before the answer: the same call goes on on the key.
+    w.openai.set_plan_limit(PlanLimit::Before);
+    let r = w.respond(thread).await;
+    assert_eq!(r.status(), 200);
+    let text = r.text().await.unwrap();
+    assert!(text.contains("response.completed"), "{text}");
+    assert!(!text.contains("usage_limit"), "{text}");
+    w.idle(thread).await;
+    let calls = w.openai.calls();
+    let (plan_call, key_call) = (&calls[calls.len() - 2], &calls[calls.len() - 1]);
+    assert!(plan_call.plan && plan_call.status == 429);
+    assert_eq!((key_call.plan, key_call.status), (false, 200));
+    assert_eq!(key_call.bearer, key);
+    assert_eq!(key_call.body["temperature"], 0.2, "the key's call is a key call");
+    let ledger = w.ledger(thread).await;
+    assert_eq!(ledger.len(), 3);
+    assert!(ledger.contains(&("plan".to_owned(), 429)) && ledger.contains(&("user_key".to_owned(), 200)));
+    let plan = &w.account(&token, "openai").await["plan"];
+    assert_eq!(plan["status"], "limited");
+    let resets: chrono::DateTime<chrono::Utc> = plan["resets_at"].as_str().unwrap().parse().unwrap();
+    let five = chrono::Utc::now() + chrono::Duration::hours(5);
+    assert!(
+        (resets - five).num_minutes().abs() <= 1,
+        "five hours when OpenAI gives none: {resets}"
+    );
+
+    // The next call goes straight to the key.
+    let before = w.openai.calls().len();
+    let r = w.respond(thread).await;
+    assert_eq!(r.status(), 200);
+    r.text().await.unwrap();
+    let calls = w.openai.calls();
+    assert_eq!(calls.len(), before + 1);
+    assert!(!calls[before].plan);
+
+    // Reset: the plan again (still used up at OpenAI, so on to the key).
+    w.plan_resets(user).await;
+    let before = w.openai.calls().len();
+    let r = w.respond(thread).await;
+    assert_eq!(r.status(), 200);
+    r.text().await.unwrap();
+    let calls = w.openai.calls();
+    assert_eq!(calls.len(), before + 2);
+    assert!(calls[before].plan && !calls[before + 1].plan);
+
+    // No key: the final answer, which is not to be retried.
+    w.idle(thread).await;
+    w.plan_resets(user).await;
+    assert_eq!(
+        w.app.delete(&token, "/v1/model-accounts/openai/api-key").await.0,
+        204
+    );
+    for _ in 0..2 {
+        let r = w.respond(thread).await;
+        assert_eq!(r.status(), 429);
+        assert_eq!(r.headers()["x-should-retry"], "false");
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "usage_limit");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("subscription_sharing_usage_limit_exceeded"),
+            "{v}"
+        );
+    }
+    // The first reached OpenAI; the second did not.
+    assert_eq!(w.openai.calls().len(), before + 3);
+}
+
+/// The plan used up once its stream has begun, after some output: too late
+/// to go on on the key; the answer passes through, the plan is marked, and
+/// the next call takes the key.
+#[tokio::test]
+async fn a_plan_used_up_mid_answer_passes_through_and_is_marked() {
+    let db = need_db!();
+    let w = start(db).await;
+    let (_, token) = w.app.bare_user();
+    w.sign_in(&token, &ChatgptUser::plus("maya@example.com")).await;
+    w.openai_key(&token).await;
+    let (s, body) = w
+        .app
+        .post(
+            &token,
+            "/v1/threads",
+            json!({ "id": Uuid::new_v4(), "model": "gpt-6.2-sol" }),
+        )
+        .await;
+    assert_eq!(s, 201, "{body}");
+    let thread: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+    let (_daemon, _) = w.app.running_daemon(&token, thread).await;
+
+    w.openai.set_plan_limit(PlanLimit::MidStream);
+    let r = w.respond(thread).await;
+    assert_eq!(r.status(), 200);
+    let text = r.text().await.unwrap();
+    assert!(text.contains("response.failed") && text.contains("subscription_sharing_usage_limit_exceeded"));
+    w.idle(thread).await;
+    assert_eq!(w.account(&token, "openai").await["plan"]["status"], "limited");
+    let before = w.openai.calls().len();
+    let r = w.respond(thread).await;
+    assert_eq!(r.status(), 200);
+    r.text().await.unwrap();
+    assert!(!w.openai.calls()[before].plan);
 }

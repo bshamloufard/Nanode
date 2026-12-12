@@ -76,7 +76,12 @@ impl Feature {
     pub fn required(self) -> bool {
         matches!(
             self,
-            Feature::Service | Feature::Database | Feature::SignIn | Feature::Model | Feature::Sandbox
+            Feature::Service
+                | Feature::Database
+                | Feature::SignIn
+                | Feature::Model
+                | Feature::Sandbox
+                | Feature::Secrets
         )
     }
 
@@ -93,7 +98,7 @@ impl Feature {
                 "Supabase Auth, which signs users in; no request can be authenticated without it."
             }
             Feature::Model => {
-                "The model providers: Anthropic's and OpenAI's addresses and the models offered, and the server's own Anthropic key, used by the model proxy and never given to a sandbox. Without that key a user runs models only on a model account of their own (Settings), sealed with the secrets key."
+                "The model providers: Anthropic's and OpenAI's addresses and the models offered. The operator holds no model key: every call runs on a user's own plan or API key (Settings), sealed with the secrets key, which the service cannot start without."
             }
             Feature::Sandbox => {
                 "The provider threads' machines run on (Daytona; NANODE_SANDBOX_PROVIDER=local is for development only); no thread can start without it."
@@ -106,7 +111,7 @@ impl Feature {
             }
             Feature::Push => "Apple push notifications to the phone. Off without it: no push is sent.",
             Feature::Secrets => {
-                "The key users' secrets are sealed with. Off without it: the secrets routes answer unavailable and daemons get no secrets."
+                "The key users' secrets are sealed with: their secrets, and their model plans and API keys. The operator holds no model key (decision 0033), so without it no model can run, and the service does not start."
             }
             Feature::Cron => {
                 "The bearer (32 bytes or more) Supabase Cron calls /internal/cron/tick and /internal/cron/sweep with. Off without it: the cron routes are refused, so the reaper and the hourly sweep run only on the service's own timers, and not while the service sleeps."
@@ -266,9 +271,6 @@ pub const VARS: &[Var] = &[
     var("SUPABASE_SECRET_KEY", F::AccountDeletion, Required).secret(),
     // Model
     var("ANTHROPIC_BASE_URL", F::Model, Optional),
-    // Optional: without it, users run Anthropic's models on their own
-    // accounts only (decision 0031).
-    var("ANTHROPIC_API_KEY", F::Model, Optional).secret(),
     var("ANTHROPIC_VERSION_DEFAULT", F::Model, Optional),
     var("ANTHROPIC_ALLOWED_MODELS", F::Model, Optional),
     var("ANTHROPIC_ALLOWED_BETAS", F::Model, Optional),

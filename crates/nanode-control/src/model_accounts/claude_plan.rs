@@ -15,7 +15,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
-use nanode_proto::client::{ClaudePlan, ClaudePlanStatus, PutClaudePlan};
+use nanode_proto::client::{ModelAccountKind, Plan, PlanStatus, PutClaudePlan};
 use nanode_proto::daemon::{ClaudePlanGetResult, ClaudePlanReportParams, ClaudePlanReportStatus};
 use nanode_proto::{ErrorCode, Harness, ModelProvider, Secret};
 use uuid::Uuid;
@@ -53,13 +53,16 @@ pub fn offered(core: &Core) -> bool {
 /// Whether a new Anthropic thread of the user would run on Claude Code:
 /// the server offers it and the plan is connected and not refused.
 pub fn usable(core: &Core, plan: Option<&ClaudePlanRow>) -> bool {
-    offered(core) && plan.is_some_and(|p| p.standing(Utc::now()).0 != ClaudePlanStatus::NeedsSignIn)
+    offered(core) && plan.is_some_and(|p| p.standing(Utc::now()).0 != PlanStatus::NeedsSignIn)
 }
 
 /// The page's view of a plan.
-pub fn view(plan: &ClaudePlanRow) -> ClaudePlan {
+pub fn view(plan: &ClaudePlanRow) -> Plan {
     let (status, resets_at) = plan.standing(Utc::now());
-    ClaudePlan {
+    Plan {
+        kind: ModelAccountKind::ClaudePlan,
+        label: None,
+        name: None,
         connected_at: plan.connected_at,
         status,
         resets_at,
@@ -82,8 +85,8 @@ pub async fn harness_for(core: &Core, user_id: Uuid, model: &str) -> Result<Harn
 }
 
 /// Whether a `claude_code` thread of a user with `accounts` and `plan` can
-/// run now: on the plan, or on the user's own Anthropic key. Never the
-/// server's key (decision 0032, rule 4).
+/// run now: on the plan, or on the user's own Anthropic key (decision
+/// 0032, rule 4; there is no server key, decision 0033).
 pub fn claude_code_can_run(core: &Core, accounts: &[ModelAccountRow], plan: Option<&ClaudePlanRow>) -> bool {
     usable(core, plan) || user_key(accounts)
 }
@@ -181,14 +184,11 @@ pub(super) async fn put(
     let plan = core.store.put_claude_plan(user_id, &sealed).await?;
     tracing::info!(%user_id, "Claude plan connected");
     tell_daemons(&core, user_id).await;
-    let account = core
-        .store
-        .model_account(user_id, ModelProvider::Anthropic.as_str())
-        .await?;
+    let accounts = core.store.model_accounts(user_id).await?;
     Ok(axum::Json(super::provider_account(
         &core,
         &ModelProvider::Anthropic,
-        account.as_ref(),
+        &accounts,
         Some(&plan),
     ))
     .into_response())
@@ -238,7 +238,7 @@ pub async fn for_daemon(
         return Ok(answer);
     };
     let (status, resets_at) = plan.standing(Utc::now());
-    if status == ClaudePlanStatus::NeedsSignIn {
+    if status == PlanStatus::NeedsSignIn {
         return Ok(answer);
     }
     answer.token = open(ring, user_id, &plan.sealed);
@@ -268,13 +268,13 @@ pub async fn report(
         return Ok(false);
     }
     let now = Utc::now();
-    let (status, resets_at): (ClaudePlanStatus, Option<DateTime<Utc>>) = match &params.status {
+    let (status, resets_at): (PlanStatus, Option<DateTime<Utc>>) = match &params.status {
         ClaudePlanReportStatus::Limited => match params.resets_at {
-            Some(at) if at > now => (ClaudePlanStatus::Limited, Some(at.min(now + MAX_LIMITED))),
+            Some(at) if at > now => (PlanStatus::Limited, Some(at.min(now + MAX_LIMITED))),
             _ => return Ok(false),
         },
-        ClaudePlanReportStatus::Refused => (ClaudePlanStatus::NeedsSignIn, None),
-        ClaudePlanReportStatus::Ok => (ClaudePlanStatus::Ok, None),
+        ClaudePlanReportStatus::Refused => (PlanStatus::NeedsSignIn, None),
+        ClaudePlanReportStatus::Ok => (PlanStatus::Ok, None),
         ClaudePlanReportStatus::Unknown(_) => return Ok(false),
     };
     let before = core.store.claude_plan(user_id).await?;

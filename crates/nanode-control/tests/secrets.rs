@@ -95,7 +95,7 @@ async fn set_list_overwrite_delete_and_the_row_is_not_the_value() {
     let log = capture_log();
     let db = need_db!();
     let app = start(db, vec![(1, random_key())]).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let (first, second) = (value(), value());
 
     assert_eq!(put(&app, &token, "NPM_TOKEN", &first).await.0, 204);
@@ -150,7 +150,7 @@ async fn set_list_overwrite_delete_and_the_row_is_not_the_value() {
 async fn names_sizes_and_counts_are_checked() {
     let db = need_db!();
     let app = start(db, vec![(1, random_key())]).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let v = value();
     for bad in ["lower", "1ABC", "A-B", "", &"A".repeat(65)] {
         let (status, body) = put(&app, &token, bad, &v).await;
@@ -209,7 +209,7 @@ async fn names_sizes_and_counts_are_checked() {
     assert_eq!(names(&app, &token).await.len(), 100);
 
     // Another user's count is their own.
-    let (_, other) = app.user();
+    let (_, other) = app.user().await;
     assert_eq!(put(&app, &other, "ONE_MORE", "v").await.0, 204);
 }
 
@@ -217,7 +217,7 @@ async fn names_sizes_and_counts_are_checked() {
 async fn a_users_values_together_hold_at_most_256_kib() {
     let db = need_db!();
     let app = start(db, vec![(1, random_key())]).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let full = "x".repeat(64 * 1024);
     for i in 0..4 {
         assert_eq!(put(&app, &token, &format!("BIG_{i}"), &full).await.0, 204, "{i}");
@@ -234,7 +234,7 @@ async fn a_users_values_together_hold_at_most_256_kib() {
     let (status, _) = put(&app, &token, "BIG_0", &full).await;
     assert_eq!(status, 400, "5 bytes over");
     // Concurrent writes cannot pass the total together.
-    let (_, other) = app.user();
+    let (_, other) = app.user().await;
     for i in 0..3 {
         assert_eq!(put(&app, &other, &format!("BIG_{i}"), &full).await.0, 204);
     }
@@ -250,7 +250,7 @@ async fn a_users_values_together_hold_at_most_256_kib() {
 async fn the_count_holds_under_concurrent_writes() {
     let db = need_db!();
     let app = start(db, vec![(1, random_key())]).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     for i in 0..95 {
         assert_eq!(put(&app, &token, &format!("S_{i}"), "v").await.0, 204);
     }
@@ -264,31 +264,12 @@ async fn the_count_holds_under_concurrent_writes() {
 }
 
 #[tokio::test]
-async fn with_no_key_the_routes_are_unavailable_and_daemons_get_none() {
-    let db = need_db!();
-    let app = TestApp::start(db).await;
-    let (_, token) = app.user();
-    let (status, body) = app.get(&token, "/v1/secrets").await;
-    assert_eq!(status, 503, "{body}");
-    assert_eq!(body["error"]["code"], "unavailable");
-    assert_eq!(put(&app, &token, "NPM_TOKEN", "v").await.0, 503);
-    assert_eq!(app.delete(&token, "/v1/secrets/NPM_TOKEN").await.0, 503);
-    let thread = app.thread(&token).await;
-    let (mut d, _) = app.running_daemon(&token, thread).await;
-    let res = daemon_list(&mut d, 1, "sl-1").await;
-    assert!(listed(&res).is_empty());
-    // Without a token, still 401 first.
-    let r = app.http.get(app.url("/v1/secrets")).send().await.unwrap();
-    assert_eq!(r.status().as_u16(), 401);
-}
-
-#[tokio::test]
 async fn a_row_moved_to_another_user_or_name_does_not_open() {
     let log = capture_log();
     let db = need_db!();
     let app = start(db, vec![(1, random_key())]).await;
-    let (alice, alice_token) = app.user();
-    let (bob, bob_token) = app.user();
+    let (alice, alice_token) = app.user().await;
+    let (bob, bob_token) = app.user().await;
     let secret = value();
     // Made at run time, so only the service's log can hold it.
     let moved = format!("MOVED_{}", Uuid::new_v4().simple().to_string().to_uppercase());
@@ -335,7 +316,7 @@ async fn at_start_the_secrets_no_key_opens_are_counted_in_the_log() {
     let db = need_db!();
     let (k1, k2) = (random_key(), random_key());
     let app = start(db, vec![(1, k1)]).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     // Seven, a count no other test of this file leaves unopened.
     for i in 0..7 {
         assert_eq!(put(&app, &token, &format!("S_{i}"), &value()).await.0, 204);
@@ -363,7 +344,7 @@ async fn keys_rotate_and_a_wrong_key_fails_closed() {
     let db = need_db!();
     let (k1, k2) = (random_key(), random_key());
     let app = start(db, vec![(1, k1)]).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let (one, two) = (value(), value());
     assert_eq!(put(&app, &token, "ONE", &one).await.0, 204);
 
@@ -426,8 +407,8 @@ async fn secrets_list_is_the_owners_and_is_never_stored() {
     let log = capture_log();
     let db = need_db!();
     let app = start(db, vec![(1, random_key())]).await;
-    let (_, alice_token) = app.user();
-    let (_, bob_token) = app.user();
+    let (_, alice_token) = app.user().await;
+    let (_, bob_token) = app.user().await;
     let (a, b) = (value(), value());
     assert_eq!(put(&app, &alice_token, "SHARED_NAME", &a).await.0, 204);
     assert_eq!(put(&app, &bob_token, "SHARED_NAME", &b).await.0, 204);
@@ -469,8 +450,8 @@ async fn secrets_list_is_the_owners_and_is_never_stored() {
 async fn secrets_changed_reaches_the_users_daemons_only() {
     let db = need_db!();
     let app = start(db, vec![(1, random_key())]).await;
-    let (_, alice_token) = app.user();
-    let (_, bob_token) = app.user();
+    let (_, alice_token) = app.user().await;
+    let (_, bob_token) = app.user().await;
     let (t1, t2) = (app.thread(&alice_token).await, app.thread(&alice_token).await);
     let bob_thread = app.thread(&bob_token).await;
     let (mut a1, _) = app.running_daemon(&alice_token, t1).await;
@@ -514,7 +495,7 @@ async fn secrets_changed_reaches_the_users_daemons_only() {
 async fn deleting_the_user_removes_the_rows() {
     let db = need_db!();
     let app = start(db, vec![(1, random_key())]).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     assert_eq!(put(&app, &token, "A", "v").await.0, 204);
     assert_eq!(put(&app, &token, "B", "v").await.0, 204);
     sqlx::query("DELETE FROM auth.users WHERE id = $1")
@@ -534,7 +515,7 @@ async fn deleting_the_user_removes_the_rows() {
 async fn the_table_refuses_rows_that_are_not_sealed_values() {
     let db = need_db!();
     let app = start(db, vec![(1, random_key())]).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     assert!(names(&app, &token).await.is_empty());
     for (name, ciphertext_len, nonce_len, version) in [
         ("lower", 20, 12, 1),

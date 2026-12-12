@@ -504,7 +504,6 @@ impl System {
         // knows. The list itself is tested in nanode-control's client tests.
         config.auth.allowed_users = nanode_control::auth::AllowedUsers::Anyone;
         config.anthropic.base_url = anthropic.base_url().clone();
-        config.anthropic.api_key = Some(Secret::new(anthropic.api_key()));
         config.github_api_url = github.api_url().clone();
         config.github_git_url = github.git_url().clone();
         config.github_app = Some(GitHubAppConfig {
@@ -626,6 +625,10 @@ impl System {
             .link_github(&user, &github_user)
             .await
             .context("linking the user's GitHub account")?;
+        system
+            .connect_model_key(&user)
+            .await
+            .context("connecting the user's Anthropic key")?;
         if !options.sign_in {
             return Ok(system);
         }
@@ -735,6 +738,26 @@ impl System {
             email,
             password,
         }
+    }
+
+    /// Connects the fake Anthropic's key as `user`'s own, the way a person
+    /// does on the Models page (client-protocol.md, Model accounts): the
+    /// operator holds no model key (decision 0033), so a user runs no model
+    /// without one.
+    pub async fn connect_model_key(&self, user: &TestUser) -> anyhow::Result<()> {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .context("building an HTTP client")?;
+        let answer = http
+            .put(format!("{}/v1/model-accounts/anthropic/api-key", self.url()))
+            .bearer_auth(self.access_token(user))
+            .json(&serde_json::json!({ "key": self.anthropic.api_key() }))
+            .send()
+            .await
+            .context("putting the key")?;
+        anyhow::ensure!(answer.status() == 200, "the key answered {}", answer.status());
+        Ok(())
     }
 
     /// Links `user`'s GitHub account, `github_user`, the way a person does

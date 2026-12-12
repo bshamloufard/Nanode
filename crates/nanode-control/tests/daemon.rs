@@ -20,7 +20,7 @@ async fn too_many_events_close_with_4429() {
         t.rate_window = std::time::Duration::from_secs(1);
     })
     .await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     // n = 0 is a resend of nothing: acknowledged, and counted.
@@ -42,7 +42,7 @@ async fn a_flood_of_delta_bytes_closes_with_4429() {
         t.rate_window = std::time::Duration::from_secs(1);
     })
     .await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let chunk = "x".repeat(16 * 1024);
@@ -62,7 +62,7 @@ async fn a_flood_of_delta_bytes_closes_with_4429() {
 async fn boot_token_is_single_use() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (d, _) = app.running_daemon(&token, thread).await;
     drop(d);
@@ -89,7 +89,7 @@ async fn boot_token_is_single_use() {
 async fn tokens_are_refused_while_the_thread_is_not_running() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let thread = app.thread(&token).await; // cold, never woken
     for kind in [TokenKind::Session, TokenKind::Boot] {
         let (t, _) = app.core.signer.mint(kind, thread, user, 0, Utc::now());
@@ -104,7 +104,7 @@ async fn tokens_are_refused_while_the_thread_is_not_running() {
 async fn a_token_of_an_older_generation_is_refused() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (_d, _) = app.running_daemon(&token, thread).await;
     let generation = app.core.store.thread(thread).await.unwrap().unwrap().generation;
@@ -122,7 +122,7 @@ async fn a_token_of_an_older_generation_is_refused() {
 async fn session_token_rotates_and_a_revoked_one_bumps_the_generation() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let boot_id = Uuid::new_v4();
     let boots = app.provider.with(|s| s.boots.len());
@@ -192,7 +192,7 @@ async fn session_token_rotates_and_a_revoked_one_bumps_the_generation() {
 async fn a_saved_token_stays_valid_when_its_successor_is_lost() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (d, w1) = app.running_daemon(&token, thread).await;
     drop(d);
@@ -227,7 +227,7 @@ async fn a_saved_token_stays_valid_when_its_successor_is_lost() {
 async fn a_newer_connection_replaces_the_older() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d1, w) = app.running_daemon(&token, thread).await;
     let mut d2 = DaemonConn::connect(&app, Some(w.session_token.expose()))
@@ -241,7 +241,7 @@ async fn a_newer_connection_replaces_the_older() {
 async fn inputs_above_the_mark_are_delivered_once_per_connection() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let boot_id = Uuid::new_v4();
     let s1 = app.message(&token, thread, "m-1", "first").await;
@@ -286,7 +286,7 @@ async fn inputs_above_the_mark_are_delivered_once_per_connection() {
 async fn a_resent_event_is_neither_duplicated_nor_reordered() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, w) = app.running_daemon(&token, thread).await;
     let input = app
@@ -340,7 +340,7 @@ async fn a_resent_event_is_neither_duplicated_nor_reordered() {
 async fn the_write_allowlist_closes_with_4400() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     for (event_type, data) in [
         (
@@ -372,7 +372,7 @@ async fn the_write_allowlist_closes_with_4400() {
 async fn a_new_boot_id_closes_the_open_turn() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, w) = app.running_daemon(&token, thread).await;
     let input = app
@@ -431,7 +431,7 @@ async fn a_new_boot_id_closes_the_open_turn() {
 async fn turn_completed_carries_usage_from_the_ledger() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let input = app
@@ -463,7 +463,7 @@ async fn turn_completed_carries_usage_from_the_ledger() {
             started_at: Utc::now(),
             finished_at: Utc::now(),
             estimated: false,
-            paid_by: nanode_control::seams::PaidBy::Server,
+            paid_by: nanode_control::seams::PaidBy::UserKey,
         })
         .await
         .unwrap();
@@ -485,7 +485,7 @@ async fn turn_completed_carries_usage_from_the_ledger() {
 async fn an_abort_reaches_the_daemon_now_or_in_the_next_welcome() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, w) = app.running_daemon(&token, thread).await;
     let input = app
@@ -544,7 +544,7 @@ async fn an_abort_reaches_the_daemon_now_or_in_the_next_welcome() {
 async fn an_abort_that_arrives_after_its_turn_ended_touches_no_later_turn() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let input = app
@@ -592,7 +592,7 @@ async fn the_abort_clock_starts_when_the_abort_reaches_the_daemon() {
     let db = need_db!();
     let grace = std::time::Duration::from_millis(300);
     let app = TestApp::start_with(db, |t| t.abort_grace = grace).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, w) = app.running_daemon(&token, thread).await;
     let input = app
@@ -654,7 +654,7 @@ async fn the_abort_clock_starts_when_the_abort_reaches_the_daemon() {
 async fn turn_completed_and_the_cancel_of_its_approvals_commit_together() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, w) = app.running_daemon(&token, thread).await;
     let input = app
@@ -732,7 +732,7 @@ async fn turn_completed_and_the_cancel_of_its_approvals_commit_together() {
 async fn an_event_after_the_generation_moved_on_is_refused() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let input = app
@@ -762,7 +762,7 @@ async fn an_event_after_the_generation_moved_on_is_refused() {
 async fn an_old_daemon_of_a_failed_thread_is_told_its_generation_is_stale() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (d, welcome) = app.running_daemon(&token, thread).await;
     drop(d);
@@ -784,7 +784,7 @@ async fn an_old_daemon_of_a_failed_thread_is_told_its_generation_is_stale() {
 async fn a_reconnecting_daemon_gets_fresh_tokens_of_fifteen_minutes() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let boot_id = Uuid::new_v4();
     let boots = app.provider.with(|s| s.boots.len());
@@ -827,7 +827,7 @@ async fn the_daemon_gets_fresh_proxy_and_git_tokens_on_a_timer() {
         t.token_refresh_interval = std::time::Duration::from_millis(200);
     })
     .await;
-    let (user, token) = app.user();
+    let (user, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let generation = app.core.store.thread(thread).await.unwrap().unwrap().generation;
@@ -862,7 +862,7 @@ async fn the_daemon_gets_fresh_proxy_and_git_tokens_on_a_timer() {
 async fn an_input_keeps_its_first_outcome() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let first = app
@@ -924,7 +924,7 @@ async fn an_input_keeps_its_first_outcome() {
 async fn pr_open_with_one_key_opens_one_pull_request() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread_with_repo(&token).await;
     let (mut d, w) = app.running_daemon(&token, thread).await;
     let req = json!({ "t": "req", "id": 1, "key": "pr-1", "method": "pr.open",
@@ -1023,7 +1023,7 @@ async fn pr_open_with_one_key_opens_one_pull_request() {
 async fn artifact_link_takes_https_and_never_makes_a_pull_request() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     let cases = [
@@ -1068,7 +1068,7 @@ async fn artifact_link_takes_https_and_never_makes_a_pull_request() {
 async fn approvals_go_from_daemon_to_user_and_back() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, _) = app.running_daemon(&token, thread).await;
     d.send_raw(
@@ -1175,7 +1175,7 @@ async fn models_once(
 async fn a_model_change_waits_for_the_thread_to_be_idle() {
     let db = need_db!();
     let app = TestApp::start(db).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let thread = app.thread(&token).await;
     let (mut d, welcome) = app.running_daemon(&token, thread).await;
     assert_eq!(welcome.config.model, "claude-opus-5-5");

@@ -1,11 +1,14 @@
 //! Users' model accounts and ChatGPT sign-ins (data-model.md,
-//! `model_accounts`, `chatgpt_hosts`, `chatgpt_sign_ins`; decision 0031).
-//! Rows hold only sealed credentials; sealing, opening and talking to the
-//! providers are [`crate::model_accounts`]'s.
+//! `model_accounts`, `chatgpt_hosts`, `chatgpt_sign_ins`; decisions 0031
+//! and 0033). A user has at most one account per provider and kind: an API
+//! key, and for OpenAI a ChatGPT sign-in beside it. Rows hold only sealed
+//! credentials; sealing, opening and talking to the providers are
+//! [`crate::model_accounts`]'s.
 
 use std::future::Future;
 
 use chrono::{DateTime, Utc};
+use nanode_proto::client::PlanStatus;
 use uuid::Uuid;
 
 use super::{SealedSecret, Store, StoreResult};
@@ -21,8 +24,10 @@ pub struct ModelAccountRow {
     pub label: String,
     /// The ChatGPT plan, when OpenAI said.
     pub plan: Option<String>,
-    /// `ok` or `needs_sign_in`.
+    /// `ok` or `needs_sign_in`; for a ChatGPT sign-in also `limited`.
     pub status: String,
+    /// When a `limited` ChatGPT plan resets.
+    pub resets_at: Option<DateTime<Utc>>,
     /// When it was connected.
     pub connected_at: DateTime<Utc>,
     /// The credential, sealed.
@@ -36,7 +41,27 @@ pub struct ModelAccountRow {
     pub refresh_not_before: Option<DateTime<Utc>>,
 }
 
-/// A model account to store, replacing any the user has for the provider.
+impl ModelAccountRow {
+    /// Its status and reset time as at `now`: a `limited` plan whose
+    /// `resets_at` has passed reads as `ok`, with no reset time. A key is
+    /// `ok` or `needs_sign_in`.
+    pub fn standing(&self, now: DateTime<Utc>) -> (PlanStatus, Option<DateTime<Utc>>) {
+        let status = PlanStatus::from(self.status.as_str());
+        match (&status, self.resets_at) {
+            (PlanStatus::Limited, Some(at)) if at > now => (status, Some(at)),
+            (PlanStatus::Limited, _) => (PlanStatus::Ok, None),
+            _ => (status, None),
+        }
+    }
+
+    /// Whether the provider has refused it.
+    pub fn refused(&self) -> bool {
+        self.status == PlanStatus::NeedsSignIn.as_str()
+    }
+}
+
+/// A model account to store, replacing the user's account of the same
+/// provider and kind.
 #[derive(Debug, Clone)]
 pub struct NewModelAccount<'a> {
     /// `anthropic` or `openai`.
@@ -90,32 +115,39 @@ pub struct ChatgptSignInRow {
     pub client_id: String,
 }
 
-const COLUMNS: &str = "provider, kind, label, plan, status, connected_at, ciphertext, nonce, key_version, \
-                       client_id, access_expires_at, refresh_not_before";
+const COLUMNS: &str = "provider, kind, label, plan, status, resets_at, connected_at, ciphertext, nonce, \
+                       key_version, client_id, access_expires_at, refresh_not_before";
 
 impl Store {
     /// The user's model accounts.
     pub async fn model_accounts(&self, user_id: Uuid) -> StoreResult<Vec<ModelAccountRow>> {
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {COLUMNS} FROM model_accounts WHERE user_id = $1 ORDER BY provider"
+            "SELECT {COLUMNS} FROM model_accounts WHERE user_id = $1 ORDER BY provider, kind"
         )))
         .bind(user_id)
         .fetch_all(&self.pool)
         .await?)
     }
 
-    /// The user's account with one provider.
-    pub async fn model_account(&self, user_id: Uuid, provider: &str) -> StoreResult<Option<ModelAccountRow>> {
+    /// The user's account of one provider and kind.
+    pub async fn model_account(
+        &self,
+        user_id: Uuid,
+        provider: &str,
+        kind: &str,
+    ) -> StoreResult<Option<ModelAccountRow>> {
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {COLUMNS} FROM model_accounts WHERE user_id = $1 AND provider = $2"
+            "SELECT {COLUMNS} FROM model_accounts WHERE user_id = $1 AND provider = $2 AND kind = $3"
         )))
         .bind(user_id)
         .bind(provider)
+        .bind(kind)
         .fetch_optional(&self.pool)
         .await?)
     }
 
-    /// Store an account, replacing the user's account with the provider.
+    /// Store an account, replacing the user's account of the same provider
+    /// and kind: `ok`, not `limited`. The user's other kind is left alone.
     pub async fn put_model_account(
         &self,
         user_id: Uuid,
@@ -123,11 +155,11 @@ impl Store {
     ) -> StoreResult<ModelAccountRow> {
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO model_accounts
-               (user_id, provider, kind, label, plan, status, connected_at, ciphertext, nonce, key_version,
-                client_id, access_expires_at, refresh_not_before, updated_at)
-             VALUES ($1, $2, $3, $4, $5, 'ok', now(), $6, $7, $8, $9, $10, $11, now())
-             ON CONFLICT (user_id, provider) DO UPDATE SET
-               kind = excluded.kind, label = excluded.label, plan = excluded.plan, status = 'ok',
+               (user_id, provider, kind, label, plan, status, resets_at, connected_at, ciphertext, nonce,
+                key_version, client_id, access_expires_at, refresh_not_before, updated_at)
+             VALUES ($1, $2, $3, $4, $5, 'ok', NULL, now(), $6, $7, $8, $9, $10, $11, now())
+             ON CONFLICT (user_id, provider, kind) DO UPDATE SET
+               label = excluded.label, plan = excluded.plan, status = 'ok', resets_at = NULL,
                connected_at = now(), ciphertext = excluded.ciphertext, nonce = excluded.nonce,
                key_version = excluded.key_version, client_id = excluded.client_id,
                access_expires_at = excluded.access_expires_at,
@@ -149,17 +181,20 @@ impl Store {
         .await?)
     }
 
-    /// Forget the user's account with a provider, handing back what it was.
+    /// Forget the user's account of a provider and kind, handing back what
+    /// it was.
     pub async fn delete_model_account(
         &self,
         user_id: Uuid,
         provider: &str,
+        kind: &str,
     ) -> StoreResult<Option<ModelAccountRow>> {
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "DELETE FROM model_accounts WHERE user_id = $1 AND provider = $2 RETURNING {COLUMNS}"
+            "DELETE FROM model_accounts WHERE user_id = $1 AND provider = $2 AND kind = $3 RETURNING {COLUMNS}"
         )))
         .bind(user_id)
         .bind(provider)
+        .bind(kind)
         .fetch_optional(&self.pool)
         .await?)
     }
@@ -174,12 +209,37 @@ impl Store {
         nonce: &[u8],
     ) -> StoreResult<bool> {
         let n = sqlx::query(
-            "UPDATE model_accounts SET status = 'needs_sign_in', updated_at = now()
-             WHERE user_id = $1 AND provider = $2 AND nonce = $3 AND status = 'ok'",
+            "UPDATE model_accounts SET status = 'needs_sign_in', resets_at = NULL, updated_at = now()
+             WHERE user_id = $1 AND provider = $2 AND nonce = $3 AND status <> 'needs_sign_in'",
         )
         .bind(user_id)
         .bind(provider)
         .bind(nonce)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n == 1)
+    }
+
+    /// OpenAI found the ChatGPT plan whose tokens are sealed with `nonce`
+    /// used up: mark it `limited` until `resets_at`, unless it has been
+    /// replaced or refreshed since, or refused. `true` when it was marked.
+    pub async fn model_plan_limited(
+        &self,
+        user_id: Uuid,
+        provider: &str,
+        nonce: &[u8],
+        resets_at: DateTime<Utc>,
+    ) -> StoreResult<bool> {
+        let n = sqlx::query(
+            "UPDATE model_accounts SET status = 'limited', resets_at = $4, updated_at = now()
+             WHERE user_id = $1 AND provider = $2 AND nonce = $3 AND kind = 'chatgpt'
+               AND status <> 'needs_sign_in'",
+        )
+        .bind(user_id)
+        .bind(provider)
+        .bind(nonce)
+        .bind(resets_at)
         .execute(&self.pool)
         .await?
         .rows_affected();
@@ -209,15 +269,16 @@ impl Store {
         Ok(n == 1)
     }
 
-    /// Run `f` on the user's account with `provider` while holding its row
-    /// (`SELECT … FOR UPDATE`), and write what it decides, so that only one
-    /// refresh of the account runs at a time: a second caller waits for the
-    /// first and then reads what the first wrote. `None` when the user has
-    /// no such account.
+    /// Run `f` on the user's account of `provider` and `kind` while
+    /// holding its row (`SELECT … FOR UPDATE`), and write what it decides,
+    /// so that only one refresh of the account runs at a time: a second
+    /// caller waits for the first and then reads what the first wrote.
+    /// `None` when the user has no such account.
     pub async fn with_model_account_locked<T, F, Fut>(
         &self,
         user_id: Uuid,
         provider: &str,
+        kind: &str,
         f: F,
     ) -> StoreResult<Option<T>>
     where
@@ -226,10 +287,11 @@ impl Store {
     {
         let mut tx = self.pool.begin().await?;
         let row: Option<ModelAccountRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {COLUMNS} FROM model_accounts WHERE user_id = $1 AND provider = $2 FOR UPDATE"
+            "SELECT {COLUMNS} FROM model_accounts WHERE user_id = $1 AND provider = $2 AND kind = $3 FOR UPDATE"
         )))
         .bind(user_id)
         .bind(provider)
+        .bind(kind)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row else {
@@ -244,10 +306,12 @@ impl Store {
                 access_expires_at,
                 refresh_not_before,
             } => {
+                // The status is left as it is: a plan refreshed while
+                // `limited` stays so until it resets.
                 sqlx::query(
                     "UPDATE model_accounts SET ciphertext = $3, nonce = $4, key_version = $5,
-                       access_expires_at = $6, refresh_not_before = $7, status = 'ok', updated_at = now()
-                     WHERE user_id = $1 AND provider = $2",
+                       access_expires_at = $6, refresh_not_before = $7, updated_at = now()
+                     WHERE user_id = $1 AND provider = $2 AND kind = $8",
                 )
                 .bind(user_id)
                 .bind(provider)
@@ -256,16 +320,18 @@ impl Store {
                 .bind(sealed.key_version)
                 .bind(access_expires_at)
                 .bind(refresh_not_before)
+                .bind(kind)
                 .execute(&mut *tx)
                 .await?;
             }
             AccountUpdate::NeedsSignIn => {
                 sqlx::query(
-                    "UPDATE model_accounts SET status = 'needs_sign_in', updated_at = now()
-                     WHERE user_id = $1 AND provider = $2",
+                    "UPDATE model_accounts SET status = 'needs_sign_in', resets_at = NULL, updated_at = now()
+                     WHERE user_id = $1 AND provider = $2 AND kind = $3",
                 )
                 .bind(user_id)
                 .bind(provider)
+                .bind(kind)
                 .execute(&mut *tx)
                 .await?;
             }

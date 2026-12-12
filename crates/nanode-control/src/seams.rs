@@ -91,11 +91,11 @@ pub struct ModelUsage {
 }
 
 /// Who paid for a model call (data-model.md, `usage_ledger.paid_by`;
-/// decision 0031, rule 9).
+/// decision 0031, rule 9). Always the user: Nanode holds no model key of
+/// its own (decision 0033). The ledger's `server`, from rows written while
+/// an operator's key ran calls, is never written now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaidBy {
-    /// The server's own key.
-    Server,
     /// The user's own API key: priced at list price, counted toward the
     /// user's budgets.
     UserKey,
@@ -107,7 +107,6 @@ impl PaidBy {
     /// The ledger's value.
     pub fn as_str(self) -> &'static str {
         match self {
-            PaidBy::Server => "server",
             PaidBy::UserKey => "user_key",
             PaidBy::Plan => "plan",
         }
@@ -129,14 +128,20 @@ pub struct ModelCredential {
 /// What a user has for one provider, as the model proxy asks it.
 #[derive(Debug, Clone)]
 pub enum UserCredential {
-    /// No account of theirs (or none that can be opened): the server's key,
-    /// if any, runs the call.
+    /// Nothing of theirs: refuse the call with `model_account_missing`.
     None,
-    /// Their account, ready to use.
+    /// Their plan or key, ready to use.
     Usable(ModelCredential),
-    /// Their account, which the provider no longer accepts: refuse the call
-    /// with `model_account_missing`.
+    /// What they have the provider no longer accepts: refuse the call with
+    /// `model_account_missing`.
     Refused,
+    /// Their plan is used up until `resets_at`, and they have no key of
+    /// their own to go on with: refuse the call with the final usage-limit
+    /// answer (daemon-protocol.md, Model proxy).
+    Limited {
+        /// When the plan is usable again.
+        resets_at: DateTime<Utc>,
+    },
 }
 
 /// One finished model call, for the usage ledger.
@@ -182,13 +187,33 @@ pub trait ProxyBackend: Send + Sync {
     /// Write one model call to the ledger and the thread's totals.
     async fn record_model_call(&self, call: ModelCall) -> Result<(), GateError>;
 
-    /// The user's credential for `provider`, refreshed first when it is a
-    /// ChatGPT sign-in about to expire (decision 0031).
+    /// The user's credential for `provider`: their plan while it is usable
+    /// (a ChatGPT sign-in refreshed first when about to expire), else their
+    /// own key (decision 0033).
     async fn model_credential(
         &self,
         user_id: Uuid,
         provider: &nanode_proto::ModelProvider,
     ) -> Result<UserCredential, GateError>;
+
+    /// The user's own API key for `provider` alone, for the call a used-up
+    /// plan hands over.
+    async fn key_credential(
+        &self,
+        user_id: Uuid,
+        provider: &nanode_proto::ModelProvider,
+    ) -> Result<UserCredential, GateError>;
+
+    /// The provider found the user's plan, whose credential is sealed with
+    /// `stored`, used up until `resets_at` (already bounded): mark it
+    /// `limited`, unless it was replaced since.
+    async fn plan_used_up(
+        &self,
+        user_id: Uuid,
+        provider: &nanode_proto::ModelProvider,
+        stored: &[u8],
+        resets_at: DateTime<Utc>,
+    );
 
     /// The provider refused the user's stored credential sealed with
     /// `stored` (a [`ModelCredential::stored`]): the account needs signing

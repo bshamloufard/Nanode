@@ -1,21 +1,25 @@
 //! Users' model accounts (client-protocol.md, Model accounts and Signing in
-//! with ChatGPT; decision 0031).
+//! with ChatGPT; decisions 0031 and 0033).
+//!
+//! Nanode holds no model key of its own: a call runs on the user's plan,
+//! else on the user's own API key, else not at all. A user may have both
+//! for a provider at once.
 //!
 //! - `GET /v1/model-accounts`: each provider the server runs, the ways to
-//!   connect it, and the user's account.
-//! - `PUT /v1/model-accounts/{provider}/api-key`: check a key with the
-//!   provider, then keep it sealed.
-//! - `POST /v1/model-accounts/openai/chatgpt` and `…/finish`: OpenAI's
-//!   sign-in ([`chatgpt`]).
-//! - `DELETE /v1/model-accounts/{provider}`.
+//!   connect it, and the user's plan and key.
+//! - `PUT` and `DELETE /v1/model-accounts/{provider}/api-key`: check a key
+//!   with the provider, then keep it sealed; or forget it.
+//! - `POST /v1/model-accounts/openai/chatgpt` and `…/finish`, and `DELETE
+//!   /v1/model-accounts/openai/chatgpt`: OpenAI's sign-in ([`chatgpt`]).
 //! - `PUT` and `DELETE /v1/model-accounts/anthropic/claude-plan`: a Claude
 //!   plan, for Claude Code threads ([`claude_plan`]; decision 0032).
 //!
-//! [`credential`] is what the model proxy asks for each call: the user's
-//! key or access token, a ChatGPT sign-in refreshed first when its access
-//! token is about to expire. Credentials are sealed under the secrets'
-//! key ring with associated data of their own, never logged, and never
-//! leave the control plane but to the provider.
+//! [`credential`] is what the model proxy asks for each call: the ChatGPT
+//! plan while it is usable (refreshed first when its access token is about
+//! to expire), else the user's key. [`key_credential`] is the key alone,
+//! for the call a used-up plan hands over. Credentials are sealed under
+//! the secrets' key ring with associated data of their own, never logged,
+//! and never leave the control plane but to the provider.
 
 pub mod chatgpt;
 pub mod claude_plan;
@@ -26,9 +30,11 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post, put};
+use chrono::{DateTime, Utc};
 use nanode_proto::client::{
-    ModelAccount, ModelAccountKind, ModelAccountList, ModelAccountStatus, ProviderAccount, PutModelApiKey,
+    ApiKey, ModelAccountKind, ModelAccountList, ModelAccountStatus, Plan, PlanStatus, ProviderAccount,
+    PutModelApiKey,
 };
 use nanode_proto::{ErrorCode, ModelProvider, Secret};
 use uuid::Uuid;
@@ -82,13 +88,18 @@ impl ModelAccounts {
 pub fn routes() -> Router<Core> {
     Router::new()
         .route("/v1/model-accounts", get(list))
-        .route("/v1/model-accounts/{provider}", delete(disconnect))
-        .route("/v1/model-accounts/{provider}/api-key", put(put_api_key))
+        .route(
+            "/v1/model-accounts/{provider}/api-key",
+            put(put_api_key).delete(delete_api_key),
+        )
         .route(
             "/v1/model-accounts/{provider}/claude-plan",
             put(claude_plan::put).delete(claude_plan::delete),
         )
-        .route("/v1/model-accounts/openai/chatgpt", post(chatgpt::start))
+        .route(
+            "/v1/model-accounts/openai/chatgpt",
+            post(chatgpt::start).delete(chatgpt::disconnect),
+        )
         .route("/v1/model-accounts/openai/chatgpt/finish", post(chatgpt::finish))
 }
 
@@ -105,7 +116,7 @@ fn account_aad(user_id: Uuid, provider: &ModelProvider) -> Vec<u8> {
 }
 
 /// Seal a credential for the user's account with `provider`.
-pub(crate) fn seal_credential(
+pub fn seal_credential(
     ring: &KeyRing,
     user_id: Uuid,
     provider: &ModelProvider,
@@ -165,59 +176,77 @@ fn provider_name(p: &ModelProvider) -> &str {
     }
 }
 
-/// The page's view of one provider, the user's account with it, and for
-/// Anthropic the user's Claude plan.
+/// The page's view of one provider: its ways to connect, and of the
+/// user's `accounts` (any provider's) and Claude plan, the plan and key it
+/// has.
 pub(crate) fn provider_account(
     core: &Core,
     provider: &ModelProvider,
-    row: Option<&ModelAccountRow>,
-    plan: Option<&ClaudePlanRow>,
+    accounts: &[ModelAccountRow],
+    claude: Option<&ClaudePlanRow>,
 ) -> ProviderAccount {
     let mut methods = Vec::new();
-    if *provider == ModelProvider::Openai && core.config.openai.chatgpt_sign_in {
-        methods.push(ModelAccountKind::Chatgpt);
+    match provider {
+        ModelProvider::Openai if core.config.openai.chatgpt_sign_in => {
+            methods.push(ModelAccountKind::Chatgpt)
+        }
+        ModelProvider::Anthropic if claude_plan::offered(core) => methods.push(ModelAccountKind::ClaudePlan),
+        _ => {}
     }
     methods.push(ModelAccountKind::ApiKey);
-    let anthropic = *provider == ModelProvider::Anthropic;
-    if anthropic && claude_plan::offered(core) {
-        methods.push(ModelAccountKind::ClaudePlan);
-    }
+    let now = Utc::now();
+    let plan = match provider {
+        ModelProvider::Openai => account_of(accounts, provider, &ModelAccountKind::Chatgpt).map(|r| {
+            let (status, resets_at) = r.standing(now);
+            Plan {
+                kind: ModelAccountKind::Chatgpt,
+                label: Some(r.label.clone()),
+                name: r.plan.clone(),
+                connected_at: r.connected_at,
+                status,
+                resets_at,
+            }
+        }),
+        // Shown while it exists, also when the server stopped offering
+        // Claude Code, so the user can see it and remove it.
+        ModelProvider::Anthropic => claude.map(claude_plan::view),
+        ModelProvider::Unknown(_) => None,
+    };
     ProviderAccount {
         provider: provider.clone(),
         name: provider_name(provider).to_owned(),
         methods,
-        server_key: server_key(core, provider),
-        account: row.map(|r| ModelAccount {
-            kind: ModelAccountKind::from(r.kind.as_str()),
+        plan,
+        key: account_of(accounts, provider, &ModelAccountKind::ApiKey).map(|r| ApiKey {
             label: r.label.clone(),
-            plan: r.plan.clone(),
             connected_at: r.connected_at,
             status: ModelAccountStatus::from(r.status.as_str()),
         }),
-        // Shown while it exists, also when the server stopped offering
-        // Claude Code, so the user can see it and remove it.
-        claude_plan: plan.filter(|_| anthropic).map(claude_plan::view),
     }
 }
 
-/// Whether the server runs `provider`'s models on a key of its own.
-pub fn server_key(core: &Core, provider: &ModelProvider) -> bool {
-    *provider == ModelProvider::Anthropic && core.config.anthropic.api_key.is_some()
+/// The user's account of `provider` and `kind` among `accounts`.
+fn account_of<'a>(
+    accounts: &'a [ModelAccountRow],
+    provider: &ModelProvider,
+    kind: &ModelAccountKind,
+) -> Option<&'a ModelAccountRow> {
+    accounts
+        .iter()
+        .find(|a| a.provider == provider.as_str() && a.kind == kind.as_str())
 }
 
-/// Whether a user with `accounts` can run `provider`'s models now: their
-/// account is connected and accepted, or they have none and the server has
-/// a key. The model proxy decides the same way ([`credential`]).
+/// Whether a user with `accounts` can run `provider`'s models on Pi now:
+/// they have a ChatGPT plan or an API key of their own for it that the
+/// provider has not refused. A `limited` plan counts: it comes back when it
+/// resets, and the model proxy says so until then. There is no server key
+/// (decision 0033), and without a key ring nothing stored can be opened.
+/// The model proxy decides the same way ([`credential`]).
 pub fn can_run(core: &Core, accounts: &[ModelAccountRow], provider: &ModelProvider) -> bool {
-    // Without a key ring no account can be opened, and `credential` uses
-    // the server's key alone.
-    if core.config.secrets_keys.is_none() {
-        return server_key(core, provider);
-    }
-    match accounts.iter().find(|a| a.provider == provider.as_str()) {
-        Some(a) => a.status == "ok",
-        None => server_key(core, provider),
-    }
+    core.config.secrets_keys.is_some()
+        && accounts
+            .iter()
+            .any(|a| a.provider == provider.as_str() && !a.refused())
 }
 
 /// Whether a new thread on `provider`'s model can run now: as [`can_run`]
@@ -303,14 +332,7 @@ async fn list(State(core): State<Core>, User(user_id): User) -> ApiResult<Respon
         .config
         .providers()
         .iter()
-        .map(|p| {
-            provider_account(
-                &core,
-                p,
-                rows.iter().find(|r| r.provider == p.as_str()),
-                plan.as_ref(),
-            )
-        })
+        .map(|p| provider_account(&core, p, &rows, plan.as_ref()))
         .collect();
     Ok(axum::Json(ModelAccountList { providers }).into_response())
 }
@@ -342,8 +364,7 @@ async fn put_api_key(
     check_key(&core, &provider, key).await?;
     let sealed = seal_credential(ring, user_id, &provider, key)?;
     let label = key_label(key);
-    let row = core
-        .store
+    core.store
         .put_model_account(
             user_id,
             &NewModelAccount {
@@ -359,15 +380,27 @@ async fn put_api_key(
         )
         .await?;
     tracing::info!(%user_id, provider = provider.as_str(), "model account connected with a key");
-    let plan = if provider == ModelProvider::Anthropic {
+    if provider == ModelProvider::Anthropic {
         // A Claude Code thread falls back to this key when its plan is
         // used up: its daemon asks `claude_plan.get` again.
         claude_plan::tell_daemons(&core, user_id).await;
+    }
+    answer_account(&core, user_id, &provider).await
+}
+
+/// The provider's [`ProviderAccount`] as the user's rows now stand.
+pub(crate) async fn answer_account(
+    core: &Core,
+    user_id: Uuid,
+    provider: &ModelProvider,
+) -> ApiResult<Response> {
+    let accounts = core.store.model_accounts(user_id).await?;
+    let claude = if *provider == ModelProvider::Anthropic {
         core.store.claude_plan(user_id).await?
     } else {
         None
     };
-    Ok(axum::Json(provider_account(&core, &provider, Some(&row), plan.as_ref())).into_response())
+    Ok(axum::Json(provider_account(core, provider, &accounts, claude.as_ref())).into_response())
 }
 
 /// What a person recognises a key by: its first characters and last four,
@@ -430,84 +463,145 @@ async fn check_key(core: &Core, provider: &ModelProvider, key: &str) -> ApiResul
     }
 }
 
-async fn disconnect(
+/// `DELETE /v1/model-accounts/{provider}/api-key`: 204 whether or not
+/// there was one. The user's plan stays. Works without a key ring.
+async fn delete_api_key(
     State(core): State<Core>,
     User(user_id): User,
     P(name): P<String>,
 ) -> ApiResult<Response> {
     let provider = provider(&core, &name)?;
-    // No key ring is no reason to keep an account the user wants gone; it
-    // only means the sign-in can't be opened to revoke it.
-    let ring = core.config.secrets_keys.as_ref();
-    let Some(row) = core
+    if core
         .store
-        .delete_model_account(user_id, provider.as_str())
+        .delete_model_account(user_id, provider.as_str(), ModelAccountKind::ApiKey.as_str())
         .await?
-    else {
-        return Ok(StatusCode::NO_CONTENT.into_response());
-    };
-    tracing::info!(%user_id, provider = provider.as_str(), kind = %row.kind, "model account disconnected");
-    if provider == ModelProvider::Anthropic {
-        claude_plan::tell_daemons(&core, user_id).await;
-    }
-    if row.kind == ModelAccountKind::Chatgpt.as_str()
-        && let Some(ring) = ring
-        && let Some(tokens) =
-            open_credential(ring, user_id, &provider, &row.sealed).and_then(|s| chatgpt::Tokens::parse(&s))
-        && let Some(client_id) = row.client_id
+        .is_some()
     {
-        // Best effort, after the answer: the account is already gone here.
-        let core = core.clone();
-        tokio::spawn(async move { chatgpt::revoke(&core, &client_id, &tokens.refresh_token).await });
+        tracing::info!(%user_id, provider = provider.as_str(), "model key disconnected");
+        if provider == ModelProvider::Anthropic {
+            claude_plan::tell_daemons(&core, user_id).await;
+        }
     }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// The credential the model proxy adds to a call of `user_id`'s to
-/// `provider` (decision 0031): their account when they have one (a ChatGPT
-/// sign-in refreshed first when its access token has less than five minutes
-/// left), else the server's key for Anthropic.
+/// `provider` (decision 0033): for OpenAI the ChatGPT plan while it is
+/// connected, accepted and not used up (its access token refreshed first
+/// when less than five minutes are left), else the user's own API key.
+/// [`UserCredential::Limited`] when the plan is used up and there is no key
+/// to go on with. There is no server key.
 pub async fn credential(
     core: &Core,
     user_id: Uuid,
     provider: &ModelProvider,
 ) -> Result<UserCredential, CredentialError> {
-    let server = || match provider {
-        ModelProvider::Anthropic => match &core.config.anthropic.api_key {
-            Some(key) => UserCredential::Usable(ModelCredential {
-                secret: key.clone(),
-                paid_by: PaidBy::Server,
-                stored: None,
-            }),
-            None => UserCredential::None,
-        },
-        _ => UserCredential::None,
-    };
     let Some(ring) = core.config.secrets_keys.as_ref() else {
         // No account can have been stored without a key ring.
-        return Ok(server());
+        return Ok(UserCredential::None);
     };
-    let Some(row) = core.store.model_account(user_id, provider.as_str()).await? else {
-        return Ok(server());
+    let accounts = core.store.model_accounts(user_id).await?;
+    let mut limited: Option<DateTime<Utc>> = None;
+    let mut refused = false;
+    if *provider == ModelProvider::Openai
+        && let Some(plan) = account_of(&accounts, provider, &ModelAccountKind::Chatgpt)
+    {
+        match plan.standing(Utc::now()) {
+            (PlanStatus::Limited, at) => limited = at,
+            (PlanStatus::NeedsSignIn, _) => refused = true,
+            _ => match plan_credential(core, user_id, plan.clone()).await? {
+                UserCredential::Usable(c) => return Ok(UserCredential::Usable(c)),
+                UserCredential::Limited { resets_at } => limited = Some(resets_at),
+                UserCredential::Refused => refused = true,
+                UserCredential::None => {}
+            },
+        }
+    }
+    match key_of(
+        ring,
+        user_id,
+        provider,
+        account_of(&accounts, provider, &ModelAccountKind::ApiKey),
+    )? {
+        UserCredential::Usable(c) => return Ok(UserCredential::Usable(c)),
+        UserCredential::Refused => refused = true,
+        UserCredential::None | UserCredential::Limited { .. } => {}
+    }
+    Ok(match limited {
+        Some(resets_at) => UserCredential::Limited { resets_at },
+        None if refused => UserCredential::Refused,
+        None => UserCredential::None,
+    })
+}
+
+/// The user's own API key for `provider` alone: what a call goes on with
+/// when the plan it ran on is used up.
+pub async fn key_credential(
+    core: &Core,
+    user_id: Uuid,
+    provider: &ModelProvider,
+) -> Result<UserCredential, CredentialError> {
+    let Some(ring) = core.config.secrets_keys.as_ref() else {
+        return Ok(UserCredential::None);
     };
-    if row.status != ModelAccountStatus::Ok.as_str() {
+    let row = core
+        .store
+        .model_account(user_id, provider.as_str(), ModelAccountKind::ApiKey.as_str())
+        .await?;
+    key_of(ring, user_id, provider, row.as_ref())
+}
+
+/// A stored key as a call's credential.
+fn key_of(
+    ring: &KeyRing,
+    user_id: Uuid,
+    provider: &ModelProvider,
+    row: Option<&ModelAccountRow>,
+) -> Result<UserCredential, CredentialError> {
+    let Some(row) = row else {
+        return Ok(UserCredential::None);
+    };
+    if row.refused() {
         return Ok(UserCredential::Refused);
     }
-    let Some(secret) = open_credential(ring, user_id, provider, &row.sealed) else {
+    let secret = opened(ring, user_id, provider, row)?;
+    Ok(UserCredential::Usable(ModelCredential {
+        secret,
+        paid_by: PaidBy::UserKey,
+        stored: Some(row.sealed.nonce.clone()),
+    }))
+}
+
+/// A stored account's credential, or [`CredentialError::Unreadable`].
+fn opened(
+    ring: &KeyRing,
+    user_id: Uuid,
+    provider: &ModelProvider,
+    row: &ModelAccountRow,
+) -> Result<Secret, CredentialError> {
+    open_credential(ring, user_id, provider, &row.sealed).ok_or_else(|| {
         // The server's key ring lacks the key it was sealed with: the
         // operator's to fix (SECRETS_ENCRYPTION_KEYS), not the user's. The
         // account is left as it is, so it works again once the key is back.
-        tracing::error!(%user_id, provider = provider.as_str(), key_version = row.sealed.key_version,
-            "a model account does not open with this server's keys");
-        return Err(CredentialError::Unreadable);
-    };
-    if row.kind == ModelAccountKind::ApiKey.as_str() {
-        return Ok(UserCredential::Usable(ModelCredential {
-            secret,
-            paid_by: PaidBy::UserKey,
-            stored: Some(row.sealed.nonce),
-        }));
-    }
+        tracing::error!(%user_id, provider = provider.as_str(), kind = %row.kind,
+            key_version = row.sealed.key_version, "a model account does not open with this server's keys");
+        CredentialError::Unreadable
+    })
+}
+
+/// A ChatGPT plan's credential: its access token, refreshed first when
+/// it is about to expire.
+async fn plan_credential(
+    core: &Core,
+    user_id: Uuid,
+    row: ModelAccountRow,
+) -> Result<UserCredential, CredentialError> {
+    let ring = core
+        .config
+        .secrets_keys
+        .as_ref()
+        .ok_or(CredentialError::Refresh)?;
+    let secret = opened(ring, user_id, &ModelProvider::Openai, &row)?;
     // Detached: a refresh rotates the refresh token, so once it starts it
     // must reach its commit even if the call that asked for it goes away;
     // dropped halfway, the new token would be lost and the old one spent.

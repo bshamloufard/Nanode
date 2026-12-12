@@ -257,8 +257,8 @@ async fn socket(app: &TestApp, token: &str, device: Uuid, presence: Value) -> Cl
 async fn device_routes_register_move_and_forget_tokens() {
     let db = need_db!();
     let w = World::start(db).await;
-    let (a, token_a) = w.app.user();
-    let (b, token_b) = w.app.user();
+    let (a, token_a) = w.app.user().await;
+    let (b, token_b) = w.app.user().await;
     let device_a = Uuid::new_v4();
     let body = |t: &str| json!({ "apns_token": t, "environment": "production", "bundle_id": TOPIC });
 
@@ -347,7 +347,7 @@ async fn device_routes_register_move_and_forget_tokens() {
 async fn a_user_has_at_most_ten_devices() {
     let db = need_db!();
     let w = World::start(db).await;
-    let (_, token) = w.app.user();
+    let (_, token) = w.app.user().await;
     let body = |t: &str| json!({ "apns_token": t, "environment": "production", "bundle_id": TOPIC });
     let mut devices = Vec::new();
     for n in 1..=10 {
@@ -380,7 +380,7 @@ async fn a_user_has_at_most_ten_devices() {
     assert_eq!(w.put_device(&token, eleventh, body(&tok(2))).await, 204);
     assert_eq!(w.stored_token(devices[1]).await, None);
     // Another user is not counted against this one.
-    let (_, other) = w.app.user();
+    let (_, other) = w.app.user().await;
     w.device(&other, &tok(13), "production").await;
     // Removing a device makes room.
     let (status, _) = w.app.delete(&token, &format!("/v1/devices/{}", devices[2])).await;
@@ -389,7 +389,7 @@ async fn a_user_has_at_most_ten_devices() {
     assert_eq!(w.put_device(&token, Uuid::new_v4(), body(&tok(15))).await, 400);
 
     // Ten new devices at once: no more than the cap gets in.
-    let (user, token) = w.app.user();
+    let (user, token) = w.app.user().await;
     w.device(&token, &tok(20), "production").await;
     let puts = (0..20u8).map(|n| {
         let (w, token) = (&w, token.clone());
@@ -409,7 +409,7 @@ async fn a_user_has_at_most_ten_devices() {
 async fn with_push_off_any_bundle_id_is_accepted() {
     let db = need_db!();
     let app = start_with_pusher(db, None, |_| {}).await;
-    let (_, token) = app.user();
+    let (_, token) = app.user().await;
     let r = app
         .http
         .put(app.url(&format!("/v1/devices/{}", Uuid::new_v4())))
@@ -433,7 +433,7 @@ async fn each_reason_pushes_once_to_each_device() {
     let config = apns_config(&apns);
     let app = start_with_pusher(db, None, move |c| c.apns = Some(config)).await;
     let w = World { app, apns };
-    let (_, token) = w.app.user();
+    let (_, token) = w.app.user().await;
     let phone = w.device(&token, &tok(1), "production").await;
     let dev_phone = w.device(&token, &tok(2), "sandbox").await;
     let thread = w.app.thread_with_repo(&token).await;
@@ -507,7 +507,7 @@ async fn each_reason_pushes_once_to_each_device() {
 async fn a_flag_that_is_off_sends_nothing_for_its_reason() {
     let db = need_db!();
     let w = World::start(db).await;
-    let (_, token) = w.app.user();
+    let (_, token) = w.app.user().await;
     w.device(&token, &tok(1), "production").await;
     let (status, body) = w
         .app
@@ -538,7 +538,7 @@ async fn a_flag_that_is_off_sends_nothing_for_its_reason() {
 async fn presence_decides_per_device() {
     let db = need_db!();
     let w = World::start(db).await;
-    let (_, token) = w.app.user();
+    let (_, token) = w.app.user().await;
     let watching = w.device(&token, &tok(1), "production").await;
     let elsewhere = w.device(&token, &tok(2), "production").await;
     let gone = w.device(&token, &tok(3), "production").await;
@@ -600,8 +600,8 @@ async fn presence_decides_per_device() {
 async fn presence_is_per_user() {
     let db = need_db!();
     let w = World::start(db).await;
-    let (a, token_a) = w.app.user();
-    let (b, token_b) = w.app.user();
+    let (a, token_a) = w.app.user().await;
+    let (b, token_b) = w.app.user().await;
     let device = w.device(&token_a, &tok(1), "production").await;
     let thread = w.app.thread(&token_a).await;
     let (mut d, _) = w.app.running_daemon(&token_a, thread).await;
@@ -626,7 +626,7 @@ async fn presence_is_per_user() {
 async fn a_dead_token_is_removed_and_not_tried_again() {
     let db = need_db!();
     let w = World::start(db).await;
-    let (_, token) = w.app.user();
+    let (_, token) = w.app.user().await;
     let fine = w.device(&token, &tok(9), "production").await;
     // Each answer that says the token is of no use for its row.
     let dead = [
@@ -674,7 +674,7 @@ async fn a_dead_token_is_removed_and_not_tried_again() {
 async fn a_device_registered_again_during_a_failing_send_keeps_its_token() {
     let db = need_db!();
     let w = World::start(db).await;
-    let (_, token) = w.app.user();
+    let (_, token) = w.app.user().await;
     let answers = [(400, "BadDeviceToken"), (410, "Unregistered")];
     let mut devices = Vec::new();
     for (n, (status, reason)) in (1u8..).zip(answers) {
@@ -717,7 +717,7 @@ async fn a_device_registered_again_during_a_failing_send_keeps_its_token() {
 async fn a_device_outside_the_topics_is_not_pushed() {
     let db = need_db!();
     let w = World::start(db).await;
-    let (user, token) = w.app.user();
+    let (user, token) = w.app.user().await;
     w.device(&token, &tok(1), "production").await;
     sqlx::query(
         "INSERT INTO devices (user_id, device_id, apns_token, environment, bundle_id)
@@ -751,8 +751,8 @@ async fn a_device_answering_429_holds_up_no_one_else() {
         s.retry_backoff = Duration::from_millis(400);
     })
     .await;
-    let (_, token_a) = w.app.user();
-    let (_, token_b) = w.app.user();
+    let (_, token_a) = w.app.user().await;
+    let (_, token_b) = w.app.user().await;
     w.device(&token_a, &tok(1), "production").await;
     w.device(&token_a, &tok(2), "production").await;
     w.device(&token_b, &tok(3), "production").await;
@@ -797,8 +797,8 @@ async fn a_user_who_floods_delays_no_one_else() {
         s.retry_backoff = Duration::from_millis(300);
     })
     .await;
-    let (_, token_a) = w.app.user();
-    let (_, token_b) = w.app.user();
+    let (_, token_a) = w.app.user().await;
+    let (_, token_b) = w.app.user().await;
     // Every push to the flooder's phone is slow: 429, then two retries.
     w.device(&token_a, &tok(1), "production").await;
     w.apns.answer(&tok(1), Answer::error(429, "TooManyRequests"));
@@ -854,7 +854,7 @@ async fn many_devices_of_one_user_are_sent_to_a_few_at_a_time() {
         s.request_timeout = Duration::from_secs(60);
     })
     .await;
-    let (_, token) = w.app.user();
+    let (_, token) = w.app.user().await;
     for n in 1..=10 {
         w.device(&token, &tok(n), "production").await;
         w.apns.answer(&tok(n), Answer::Hang);
@@ -873,7 +873,7 @@ async fn many_devices_of_one_user_are_sent_to_a_few_at_a_time() {
 async fn an_expired_provider_token_is_renewed_once() {
     let db = need_db!();
     let w = World::start(db).await;
-    let (_, token) = w.app.user();
+    let (_, token) = w.app.user().await;
     w.device(&token, &tok(1), "production").await;
     let thread = w.app.thread(&token).await;
     let (mut d, _) = w.app.running_daemon(&token, thread).await;
@@ -907,7 +907,7 @@ async fn an_expired_provider_token_is_renewed_once() {
 async fn server_errors_are_retried_then_dropped_without_touching_the_thread() {
     let db = need_db!();
     let w = World::start(db).await;
-    let (_, token) = w.app.user();
+    let (_, token) = w.app.user().await;
     let device = w.device(&token, &tok(1), "production").await;
     let thread = w.app.thread(&token).await;
     let (mut d, _) = w.app.running_daemon(&token, thread).await;
@@ -950,7 +950,7 @@ async fn a_fake_that_never_answers_slows_no_commit_and_no_shutdown() {
         s.request_timeout = Duration::from_secs(60);
     })
     .await;
-    let (_, token) = w.app.user();
+    let (_, token) = w.app.user().await;
     for n in 1..=3 {
         w.device(&token, &tok(n), "production").await;
         w.apns.answer(&tok(n), Answer::Hang);
@@ -989,7 +989,7 @@ async fn a_fake_that_never_answers_slows_no_commit_and_no_shutdown() {
 async fn a_committed_video_sends_a_push() {
     let db = need_db!();
     let w = World::start(db).await;
-    let (_, token) = w.app.user();
+    let (_, token) = w.app.user().await;
     w.device(&token, &tok(1), "production").await;
     let thread = w.app.thread(&token).await;
     let (mut d, _) = w.app.running_daemon(&token, thread).await;
