@@ -9,7 +9,7 @@
 # decisions 0015 and 0032):
 #   /opt/nanode/bin/nanoded              the daemon; started as root by the adapter
 #   /opt/nanode/pi/node_modules/.bin/pi  the pinned harness
-#   /opt/nanode/claude/claude            the pinned Claude Code, for Claude plans
+#   /opt/nanode/claude/claude            the pinned Claude Code, for Anthropic's models
 #   /opt/nanode/extensions/nanode        Nanode's harness extension
 #   /opt/nanode/base                     the image's package lists (capsule recipe)
 #   /etc/nanode/agent-user               the name of the unprivileged agent user

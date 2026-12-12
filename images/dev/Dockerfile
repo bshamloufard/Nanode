@@ -5,7 +5,8 @@
 # harness's packages (harness/node_modules) live in volumes over it, so the
 # host's own target/ and node_modules are never touched.
 #
-#   docker build -t nanode-dev:local images/dev
+#   docker build -t nanode-dev:local \
+#     --build-context claude-code=images/sandbox/claude-code images/dev
 #
 # Debian rather than Ubuntu: on arm64 Chrome for Testing has no build and
 # Ubuntu's chromium is a snap, while Debian's chromium package is a plain
@@ -44,6 +45,15 @@ RUN set -eu; \
     tar -xJf "node-v${NODE_VERSION}-linux-${n}.tar.xz" -C /usr/local --strip-components=1 --no-same-owner; \
     rm -f node-v*.tar.xz SHASUMS256.txt; \
     node --version; npm --version
+
+# The pinned Claude Code, from the sandbox image's lockfile, in this
+# machine's build; the stack's threads on Anthropic's models run it.
+COPY --from=claude-code package.json package-lock.json /opt/nanode/claude/
+RUN cd /opt/nanode/claude && npm ci --ignore-scripts --no-audit --no-fund \
+ && npm cache clean --force \
+ && ln -s node_modules/@anthropic-ai/claude-code-linux-*/claude claude \
+ && DISABLE_UPDATES=1 ./claude --version
+ENV PATH=/opt/nanode/claude:$PATH
 
 # rust-toolchain.toml's components, so nothing is downloaded at run time
 # by a user who may not write to rustup's directory.

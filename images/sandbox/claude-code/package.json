@@ -1,9 +1,10 @@
 {
   "name": "nanode-claude-code",
   "private": true,
-  "description": "The pinned Claude Code Nanode runs inside each sandbox for threads on a Claude plan (decision 0032): its native Linux x64 build, no Node at run time. Install with: npm ci --ignore-scripts",
+  "description": "The pinned Claude Code Nanode runs for threads on Anthropic's models (decision 0032): its native Linux build, no Node at run time. npm installs the one for the machine: x64 in the sandbox image, the machine's own in the dev image. Install with: npm ci --ignore-scripts",
   "license": "MIT",
-  "dependencies": {
+  "optionalDependencies": {
+    "@anthropic-ai/claude-code-linux-arm64": "2.1.346",
     "@anthropic-ai/claude-code-linux-x64": "2.1.346"
   }
 }

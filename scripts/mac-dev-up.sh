@@ -77,7 +77,7 @@ fi
 
 # Cached layers make this quick after the first time.
 echo "building the image $IMAGE (images/dev)" >&2
-docker build -q -t "$IMAGE" images/dev >/dev/null
+docker build -q -t "$IMAGE" --build-context claude-code=images/sandbox/claude-code images/dev >/dev/null
 
 # The settings of a stack that is gone are useless: a new one makes new
 # users and keys.
