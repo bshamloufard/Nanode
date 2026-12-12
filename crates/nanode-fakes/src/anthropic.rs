@@ -60,7 +60,10 @@
 //! | `recall: <needle>` | text: `recall "<needle>": yes` or `… no`, whether the needle occurs anywhere in the system prompt or messages, with every script removed first |
 //!
 //! A step with any `tool_use` block stops with `stop_reason` `tool_use`;
-//! otherwise `end_turn`. Tool-use ids are generated (`toolu_…`).
+//! otherwise `end_turn`. Tool-use ids are generated (`toolu_…`). A tool
+//! the request does not offer by its name gets Claude Code's name for it
+//! when the request offers that: `Bash` for `bash`, `mcp__nanode__<name>`
+//! for Nanode's tools.
 //!
 //! Directives that shape the answer:
 //!
@@ -1001,6 +1004,26 @@ fn rate_limit_headers(h: &mut HeaderMap, remaining: u64) {
     }
 }
 
+/// The tool of the request's `tools` a script's `name` means: that name,
+/// else Claude Code's for it, else `name` as it is.
+fn offered_tool(tools: Option<&Value>, name: &str) -> String {
+    let offered = |n: &str| {
+        tools
+            .and_then(Value::as_array)
+            .is_some_and(|t| t.iter().any(|t| t["name"] == n))
+    };
+    let claude_code = if name == "bash" {
+        "Bash".to_owned()
+    } else {
+        format!("mcp__nanode__{name}")
+    };
+    if !offered(name) && offered(&claude_code) {
+        claude_code
+    } else {
+        name.to_owned()
+    }
+}
+
 fn failure_error(f: Failure) -> ApiError {
     let message = match f.status {
         429 if f.spend_cap => "You have reached your usage tier's monthly spend cap.",
@@ -1055,6 +1078,11 @@ async fn messages(
         Ok(p) => p,
         Err(e) => return fail(&mut call, ApiError::invalid(e.to_string())),
     };
+    for b in &mut plan.blocks {
+        if let Block::ToolUse { name, .. } = b {
+            *name = offered_tool(parsed.get("tools"), name);
+        }
+    }
     call.step = plan.step;
     if let Some(f) = plan.failure {
         return fail(&mut call, failure_error(f));
