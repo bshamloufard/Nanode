@@ -976,6 +976,10 @@ Close codes are listed under [Handshake](#handshake).
 
 ## Harness mapping
 
-The daemon translates the harness's own events into Nanode's. The mapping
-for Pi is in [harness-pi.md](harness-pi.md). Nothing outside the daemon
-depends on it.
+The daemon translates the harness's own events into Nanode's. Which
+harness a thread runs is `welcome.config.harness`, fixed for the
+thread's life. The mapping for Pi is in [harness-pi.md](harness-pi.md);
+for Claude Code, on the user's Claude plan and then the user's own key
+(decision 0032), in [harness-claude-code.md](harness-claude-code.md). The
+client sees the same events either way. Nothing outside the daemon
+depends on either mapping.
