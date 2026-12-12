@@ -1222,7 +1222,14 @@ impl TestApp {
             .secrets_keys
             .as_ref()
             .expect("no model runs without a secrets key");
-        let sealed = nanode_control::model_accounts::seal_credential(ring, user, provider, key).unwrap();
+        let sealed = nanode_control::model_accounts::seal_credential(
+            ring,
+            user,
+            provider,
+            &nanode_proto::client::ModelAccountKind::ApiKey,
+            key,
+        )
+        .unwrap();
         self.core
             .store
             .put_model_account(

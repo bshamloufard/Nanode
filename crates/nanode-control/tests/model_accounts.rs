@@ -932,3 +932,137 @@ async fn a_plan_used_up_mid_answer_passes_through_and_is_marked() {
     r.text().await.unwrap();
     assert!(!w.openai.calls()[before].plan);
 }
+
+/// A plan once used up keeps the `limited` status after its reset (only
+/// the reading takes it as usable again): a token OpenAI refuses then is
+/// still refreshed at the next call, and a refresh OpenAI refuses still
+/// ends the sign-in.
+#[tokio::test]
+async fn a_plan_past_its_reset_still_has_a_refused_token_refreshed() {
+    let db = need_db!();
+    let w = start(db).await;
+    let (user, token) = w.app.bare_user();
+    w.sign_in(&token, &ChatgptUser::plus("maya@example.com")).await;
+    let store = &w.app.core.store;
+    let nonce = w.plan_nonce(user).await;
+    let resets_at = chrono::Utc::now() + chrono::Duration::hours(1);
+    assert!(
+        store
+            .model_plan_limited(user, "openai", &nonce, resets_at)
+            .await
+            .unwrap()
+    );
+    w.plan_resets(user).await;
+
+    // OpenAI refuses the access token (a 401 to a call on it).
+    let nonce = w.plan_nonce(user).await;
+    assert!(
+        store
+            .model_account_token_expired(user, "openai", &nonce)
+            .await
+            .unwrap(),
+        "a plan past its reset is marked for refreshing"
+    );
+    let before = w.openai.refreshes();
+    let c = w.credential(user, ModelProvider::Openai).await;
+    assert_eq!(w.openai.refreshes(), before + 1);
+    assert_eq!(
+        usable(&c),
+        (
+            w.openai.access_token_of("maya@example.com").unwrap().as_str(),
+            PaidBy::Plan
+        )
+    );
+
+    // Refused again, and OpenAI ended the sign-in meanwhile.
+    let nonce = w.plan_nonce(user).await;
+    assert!(
+        store
+            .model_account_token_expired(user, "openai", &nonce)
+            .await
+            .unwrap()
+    );
+    w.openai.end_sign_ins("maya@example.com");
+    assert!(matches!(
+        w.credential(user, ModelProvider::Openai).await,
+        UserCredential::Refused
+    ));
+    assert_eq!(
+        w.account(&token, "openai").await["plan"]["status"],
+        "needs_sign_in"
+    );
+}
+
+/// Two calls find the plan used up with different windows: the later reset
+/// is kept, whichever is marked last.
+#[tokio::test]
+async fn a_plan_marked_used_up_twice_keeps_the_later_reset() {
+    let db = need_db!();
+    let w = start(db).await;
+    let (user, token) = w.app.bare_user();
+    w.sign_in(&token, &ChatgptUser::plus("maya@example.com")).await;
+    let store = &w.app.core.store;
+    let nonce = w.plan_nonce(user).await;
+    let now = chrono::Utc::now();
+    let weekly = now + chrono::Duration::days(3);
+    let five_hours = now + chrono::Duration::hours(5);
+    assert!(
+        store
+            .model_plan_limited(user, "openai", &nonce, weekly)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .model_plan_limited(user, "openai", &nonce, five_hours)
+            .await
+            .unwrap()
+    );
+    let shown = |plan: &Value| -> chrono::DateTime<chrono::Utc> {
+        plan["resets_at"].as_str().unwrap().parse().unwrap()
+    };
+    let plan = &w.account(&token, "openai").await["plan"];
+    assert_eq!(plan["status"], "limited");
+    assert!((shown(plan) - weekly).num_seconds().abs() <= 1, "{plan}");
+
+    // Once that reset has passed, a new mark sets its own.
+    w.plan_resets(user).await;
+    assert!(
+        store
+            .model_plan_limited(user, "openai", &nonce, five_hours)
+            .await
+            .unwrap()
+    );
+    let plan = &w.account(&token, "openai").await["plan"];
+    assert!((shown(plan) - five_hours).num_seconds().abs() <= 1, "{plan}");
+}
+
+/// A plan that cannot be used just now (here: sealed with a key the server
+/// no longer has) does not keep a working key from running the call; with
+/// no key, the error stands.
+#[tokio::test]
+async fn a_plan_that_cannot_be_opened_falls_back_to_the_users_key() {
+    let db = need_db!();
+    let w = start(db).await;
+    let (user, token) = w.app.bare_user();
+    w.sign_in(&token, &ChatgptUser::plus("maya@example.com")).await;
+    let key = w.openai_key(&token).await;
+    sqlx::query("UPDATE model_accounts SET key_version = 99 WHERE user_id = $1 AND kind = 'chatgpt'")
+        .bind(user)
+        .execute(&w.app.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        usable(&w.credential(user, ModelProvider::Openai).await),
+        (key.as_str(), PaidBy::UserKey)
+    );
+
+    assert_eq!(
+        w.app.delete(&token, "/v1/model-accounts/openai/api-key").await.0,
+        204
+    );
+    assert!(matches!(
+        credential(&w.app.core, user, &ModelProvider::Openai).await,
+        Err(nanode_control::model_accounts::CredentialError::Unreadable)
+    ));
+}

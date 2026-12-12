@@ -110,19 +110,23 @@ pub async fn sweep(core: &Core) {
     }
 }
 
-/// The associated data of `user_id`'s credential for `provider`.
-fn account_aad(user_id: Uuid, provider: &ModelProvider) -> Vec<u8> {
-    crate::secrets::aad_for(ACCOUNT_AAD, user_id, provider.as_str().as_bytes())
+/// The associated data of `user_id`'s `kind` of credential for
+/// `provider`. The kind is bound too: a user may hold a ChatGPT sign-in and
+/// an OpenAI key at once, and one must not open as the other.
+fn account_aad(user_id: Uuid, provider: &ModelProvider, kind: &str) -> Vec<u8> {
+    let name = [provider.as_str().as_bytes(), b"\0", kind.as_bytes()].concat();
+    crate::secrets::aad_for(ACCOUNT_AAD, user_id, &name)
 }
 
-/// Seal a credential for the user's account with `provider`.
+/// Seal a credential for the user's `kind` of account with `provider`.
 pub fn seal_credential(
     ring: &KeyRing,
     user_id: Uuid,
     provider: &ModelProvider,
+    kind: &ModelAccountKind,
     value: &str,
 ) -> ApiResult<SealedSecret> {
-    ring.seal_with(&account_aad(user_id, provider), value)
+    ring.seal_with(&account_aad(user_id, provider, kind.as_str()), value)
         .map_err(|e| {
             tracing::error!(%user_id, error = %e, "sealing a model account failed");
             ApiError::internal()
@@ -134,9 +138,10 @@ pub(crate) fn open_credential(
     ring: &KeyRing,
     user_id: Uuid,
     provider: &ModelProvider,
+    kind: &str,
     sealed: &SealedSecret,
 ) -> Option<Secret> {
-    match ring.open_with(&account_aad(user_id, provider), sealed) {
+    match ring.open_with(&account_aad(user_id, provider, kind), sealed) {
         Ok(s) => Some(s),
         Err(e) => {
             tracing::warn!(%user_id, provider = provider.as_str(), error = %e, "a model account does not open");
@@ -362,7 +367,7 @@ async fn put_api_key(
         ));
     }
     check_key(&core, &provider, key).await?;
-    let sealed = seal_credential(ring, user_id, &provider, key)?;
+    let sealed = seal_credential(ring, user_id, &provider, &ModelAccountKind::ApiKey, key)?;
     let label = key_label(key);
     core.store
         .put_model_account(
@@ -488,7 +493,8 @@ async fn delete_api_key(
 /// The credential the model proxy adds to a call of `user_id`'s to
 /// `provider` (decision 0033): for OpenAI the ChatGPT plan while it is
 /// connected, accepted and not used up (its access token refreshed first
-/// when less than five minutes are left), else the user's own API key.
+/// when less than five minutes are left), else the user's own API key,
+/// which also goes on while the plan cannot be refreshed or opened.
 /// [`UserCredential::Limited`] when the plan is used up and there is no key
 /// to go on with. There is no server key.
 pub async fn credential(
@@ -503,17 +509,27 @@ pub async fn credential(
     let accounts = core.store.model_accounts(user_id).await?;
     let mut limited: Option<DateTime<Utc>> = None;
     let mut refused = false;
+    let mut plan_error: Option<CredentialError> = None;
     if *provider == ModelProvider::Openai
         && let Some(plan) = account_of(&accounts, provider, &ModelAccountKind::Chatgpt)
     {
         match plan.standing(Utc::now()) {
             (PlanStatus::Limited, at) => limited = at,
             (PlanStatus::NeedsSignIn, _) => refused = true,
-            _ => match plan_credential(core, user_id, plan.clone()).await? {
-                UserCredential::Usable(c) => return Ok(UserCredential::Usable(c)),
-                UserCredential::Limited { resets_at } => limited = Some(resets_at),
-                UserCredential::Refused => refused = true,
-                UserCredential::None => {}
+            _ => match plan_credential(core, user_id, plan.clone()).await {
+                Ok(UserCredential::Usable(c)) => return Ok(UserCredential::Usable(c)),
+                Ok(UserCredential::Limited { resets_at }) => limited = Some(resets_at),
+                Ok(UserCredential::Refused) => refused = true,
+                Ok(UserCredential::None) => {}
+                // The plan cannot be used just now (OpenAI's sign-in server
+                // is down, or the server lacks the key it was sealed with):
+                // a working key of the user's goes on meanwhile. With none,
+                // the error stands, since the plan may work at the retry.
+                Err(e @ (CredentialError::Refresh | CredentialError::Unreadable)) => {
+                    tracing::warn!(%user_id, error = %e, "model proxy: the ChatGPT plan cannot be used now; trying the user's key");
+                    plan_error = Some(e);
+                }
+                Err(e) => return Err(e),
             },
         }
     }
@@ -526,6 +542,9 @@ pub async fn credential(
         UserCredential::Usable(c) => return Ok(UserCredential::Usable(c)),
         UserCredential::Refused => refused = true,
         UserCredential::None | UserCredential::Limited { .. } => {}
+    }
+    if let Some(e) = plan_error {
+        return Err(e);
     }
     Ok(match limited {
         Some(resets_at) => UserCredential::Limited { resets_at },
@@ -579,7 +598,7 @@ fn opened(
     provider: &ModelProvider,
     row: &ModelAccountRow,
 ) -> Result<Secret, CredentialError> {
-    open_credential(ring, user_id, provider, &row.sealed).ok_or_else(|| {
+    open_credential(ring, user_id, provider, &row.kind, &row.sealed).ok_or_else(|| {
         // The server's key ring lacks the key it was sealed with: the
         // operator's to fix (SECRETS_ENCRYPTION_KEYS), not the user's. The
         // account is left as it is, so it works again once the key is back.
@@ -635,6 +654,25 @@ pub enum CredentialError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_credential_opens_only_as_the_kind_it_was_sealed_as() {
+        let config = crate::config::Config::for_tests();
+        let ring = config.secrets_keys.as_ref().unwrap();
+        let user = Uuid::new_v4();
+        let openai = ModelProvider::Openai;
+        let sealed =
+            seal_credential(ring, user, &openai, &ModelAccountKind::ApiKey, "sk-proj-dummy").unwrap();
+        assert_eq!(
+            open_credential(ring, user, &openai, "api_key", &sealed)
+                .unwrap()
+                .expose(),
+            "sk-proj-dummy"
+        );
+        assert!(open_credential(ring, user, &openai, "chatgpt", &sealed).is_none());
+        assert!(open_credential(ring, user, &ModelProvider::Anthropic, "api_key", &sealed).is_none());
+        assert!(open_credential(ring, Uuid::new_v4(), &openai, "api_key", &sealed).is_none());
+    }
 
     #[test]
     fn labels_show_only_the_ends_of_a_key() {

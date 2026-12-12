@@ -223,7 +223,10 @@ impl Store {
 
     /// OpenAI found the ChatGPT plan whose tokens are sealed with `nonce`
     /// used up: mark it `limited` until `resets_at`, unless it has been
-    /// replaced or refreshed since, or refused. `true` when it was marked.
+    /// replaced or refreshed since, or refused. A later reset already
+    /// recorded is kept: two calls can find the plan used up with different
+    /// windows (the 5-hour one and the weekly one), and the plan is not
+    /// usable until both have passed. `true` when it was marked.
     pub async fn model_plan_limited(
         &self,
         user_id: Uuid,
@@ -232,7 +235,8 @@ impl Store {
         resets_at: DateTime<Utc>,
     ) -> StoreResult<bool> {
         let n = sqlx::query(
-            "UPDATE model_accounts SET status = 'limited', resets_at = $4, updated_at = now()
+            "UPDATE model_accounts SET status = 'limited', updated_at = now(),
+                 resets_at = CASE WHEN status = 'limited' AND resets_at > $4 THEN resets_at ELSE $4 END
              WHERE user_id = $1 AND provider = $2 AND nonce = $3 AND kind = 'chatgpt'
                AND status <> 'needs_sign_in'",
         )
@@ -250,6 +254,10 @@ impl Store {
     /// treat it as expired, so the next call refreshes it, unless it has
     /// been refreshed or replaced since. A refresh that fails then is what
     /// marks the account `needs_sign_in`. `true` when it was marked.
+    ///
+    /// Any status but `needs_sign_in` qualifies: a `limited` row keeps that
+    /// status after its reset passes (only `standing` reads it as usable
+    /// again), and its token can lapse like any other.
     pub async fn model_account_token_expired(
         &self,
         user_id: Uuid,
@@ -258,7 +266,7 @@ impl Store {
     ) -> StoreResult<bool> {
         let n = sqlx::query(
             "UPDATE model_accounts SET access_expires_at = now(), refresh_not_before = NULL, updated_at = now()
-             WHERE user_id = $1 AND provider = $2 AND nonce = $3 AND status = 'ok' AND kind = 'chatgpt'",
+             WHERE user_id = $1 AND provider = $2 AND nonce = $3 AND status <> 'needs_sign_in' AND kind = 'chatgpt'",
         )
         .bind(user_id)
         .bind(provider)

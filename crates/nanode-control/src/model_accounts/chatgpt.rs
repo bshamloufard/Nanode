@@ -352,7 +352,13 @@ pub(super) async fn finish(
         refresh_token,
     };
     let provider = ModelProvider::Openai;
-    let sealed = seal_credential(ring, user_id, &provider, tokens.to_secret().expose())?;
+    let sealed = seal_credential(
+        ring,
+        user_id,
+        &provider,
+        &ModelAccountKind::Chatgpt,
+        tokens.to_secret().expose(),
+    )?;
     core.store
         .put_model_account(
             user_id,
@@ -387,8 +393,14 @@ pub(super) async fn disconnect(State(core): State<Core>, User(user_id): User) ->
     };
     tracing::info!(%user_id, "ChatGPT sign-in disconnected");
     if let Some(ring) = core.config.secrets_keys.as_ref()
-        && let Some(tokens) =
-            open_credential(ring, user_id, &provider, &row.sealed).and_then(|s| Tokens::parse(&s))
+        && let Some(tokens) = open_credential(
+            ring,
+            user_id,
+            &provider,
+            ModelAccountKind::Chatgpt.as_str(),
+            &row.sealed,
+        )
+        .and_then(|s| Tokens::parse(&s))
         && let Some(client_id) = row.client_id
     {
         // Best effort, after the answer: the account is already gone here.
@@ -545,7 +557,7 @@ pub(super) async fn usable_token(
                 _ => {}
             }
             let Some(tokens) =
-                open_credential(ring, user_id, &provider, &row.sealed).and_then(|s| Tokens::parse(&s))
+                open_credential(ring, user_id, &provider, ModelAccountKind::Chatgpt.as_str(), &row.sealed).and_then(|s| Tokens::parse(&s))
             else {
                 return (AccountUpdate::NeedsSignIn, Ok(UserCredential::Refused));
             };
@@ -568,7 +580,10 @@ pub(super) async fn usable_token(
                         refresh_token: answer.refresh_token.clone().unwrap_or(tokens.refresh_token),
                     };
                     let sealed = match ring
-                        .seal_with(&super::account_aad(user_id, &provider), new.to_secret().expose())
+                        .seal_with(
+                            &super::account_aad(user_id, &provider, ModelAccountKind::Chatgpt.as_str()),
+                            new.to_secret().expose(),
+                        )
                     {
                         Ok(s) => s,
                         Err(e) => {
