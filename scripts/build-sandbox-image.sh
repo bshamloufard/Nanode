@@ -46,6 +46,8 @@ check() { # check <description> <command...>   passes when the command succeeds
 }
 check "the daemon runs"                       '/opt/nanode/bin/nanoded --version'
 check "the harness runs"                      '/opt/nanode/pi/node_modules/.bin/pi --version'
+check "Claude Code runs, at its pinned version" 'DISABLE_UPDATES=1 /opt/nanode/claude/claude --version | grep -q "^2\.1\.346 "'
+check "the agent cannot write Claude Code"    '! sudo -n -u agent test -w /opt/nanode/claude/node_modules/@anthropic-ai/claude-code-linux-x64/claude'
 check "the extension is there"                'test -f /opt/nanode/extensions/nanode/index.ts'
 check "the agent user is named"               'test "$(cat /etc/nanode/agent-user)" = agent && id agent'
 check "that file is root's and not writable"  'test "$(stat -c %U:%a /etc/nanode/agent-user)" = root:644'
