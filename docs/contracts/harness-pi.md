@@ -382,6 +382,14 @@ The phase 5 tools forward to socket methods of the same names
 `record.stop`, `record.note`). Every answer is `{text}`, and a screenshot
 adds `{image: {data, mime_type, width, height}}`. Their rules:
 
+- `browser.screenshot` and `screen.screenshot` take `share` (default
+  false) and `title`. With `share: true` the daemon also publishes the
+  image the agent is given, byte for byte, as a `screenshot` artifact
+  (`image/png`) titled `title` (default "Screenshot of the page" or
+  "Screenshot"), so the user sees it in the thread. Only during a run.
+  A share that fails does not fail the screenshot: the answer still
+  carries the image and its text says why it was not shared.
+
 - The first call that needs the desktop starts it; nothing runs before.
 - While the user holds control, every method that sends input (the
   browser's included) is refused with `user_has_control` before anything

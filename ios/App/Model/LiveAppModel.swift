@@ -46,6 +46,8 @@ final class LiveAppModel: AppModel {
     @ObservationIgnored private let machine = MachineController()
     /// Stored artifacts opened from their cards.
     @ObservationIgnored private let artifacts = ArtifactOpener()
+    /// The open thread's screenshot and recording thumbnails.
+    @ObservationIgnored private let thumbnails = ArtifactThumbnails()
     @ObservationIgnored private let push = PushCoordinator.shared
     /// The machine panel's terminal (phase D).
     @ObservationIgnored private let terminals = TerminalController()
@@ -117,6 +119,10 @@ final class LiveAppModel: AppModel {
         machine.onMessage = { [weak self] text in self?.show(text) }
         artifacts.onChange = { [weak self] state in self?.artifactViewer = state }
         taskWatcher.onChange = { [weak self] threadID, _ in
+            guard let self, self.open?.id == threadID else { return }
+            self.redrawThread()
+        }
+        thumbnails.onChange = { [weak self] threadID in
             guard let self, self.open?.id == threadID else { return }
             self.redrawThread()
         }
@@ -409,6 +415,7 @@ final class LiveAppModel: AppModel {
         scheduleRedraw(at: nil)
         waitingPush = nil
         artifacts.close()
+        thumbnails.forget()
         ArtifactOpener.wipeCache()
         registeredToken = nil
         updatesTask?.cancel()
@@ -741,6 +748,12 @@ final class LiveAppModel: AppModel {
         }
         terminals.update(threadID: current.id, terminals: nil,
                          thread: threads.first { $0.id == current.id })
+        if let api = nano?.api {
+            let made = current.timeline.entries.compactMap { entry -> ArtifactCreated? in
+                if case .artifact(let artifact) = entry.kind { artifact } else { nil }
+            }
+            thumbnails.want(api: api, threadID: current.id, artifacts: made)
+        }
         let pending = current.outbox.compactMap { row -> PendingSend? in
             guard let text = row.text else { return nil }
             var steer = false
@@ -761,6 +774,7 @@ final class LiveAppModel: AppModel {
             hasOlder: current.hasOlder,
             answeredApprovals: current.answered,
             expiredArtifacts: current.expiredArtifacts,
+            thumbnails: thumbnails.files,
             shutsDownAfterSecs: settings.values?.warmToColdSecs,
             models: models,
             modelChange: current.modelChange,

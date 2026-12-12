@@ -117,11 +117,19 @@ struct PanelNavigator: View {
                 withTransaction(t) { model.machineActions.panelVisible(shown) }
             }
         }
+        // A recording opens in the system player alone; everything else in
+        // the viewer. Never both, so one presentation comes and goes.
         .fullScreenCover(item: Binding(
-            get: { model.artifactViewer },
+            get: { model.artifactViewer.flatMap { $0.opensInPlayer ? nil : $0 } },
             set: { if $0 == nil { model.artifactActions.close() } }
         )) { viewer in
             ArtifactViewer(state: viewer, close: model.artifactActions.close)
+        }
+        .background {
+            ArtifactVideoPlayer(
+                state: { model.artifactViewer.flatMap { $0.opensInPlayer ? $0 : nil } },
+                close: model.artifactActions.close)
+            .accessibilityHidden(true)
         }
         .task {
             // The demo's machine scenes open the panel at launch.

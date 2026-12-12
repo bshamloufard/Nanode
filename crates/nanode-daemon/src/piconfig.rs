@@ -159,6 +159,10 @@ description: How to work inside a Nanode sandbox - which tools to prefer, where 
   the cap it stops and is published by itself, and your next tool result
   says so. Stop it before you finish: a recording still running when the
   run ends is discarded, however the run ends.
+- To show the user a result as a still, take the screenshot with `share:
+  true` and a short `title` (`browser_screenshot` or `screen_screenshot`):
+  that image appears in the thread on the user's phone. Share the few that
+  prove the work (the finished page, the passing state), not every look.
 - While the user has control of the screen, the tools that click or type are
   refused; screenshots still work. Wait for the user to hand it back.
 - Keep `notes.md` (named in your system prompt) current: what you are doing,

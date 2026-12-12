@@ -46,6 +46,9 @@ that carry images.
    screenshot of the display returned to the model as an image at a
    bounded size with its scale stated, and input sent through the
    desktop's input function, in the screenshot's coordinates.
+   `screen_screenshot` and `browser_screenshot` take `share` and `title`:
+   a shared screenshot is also published as a screenshot artifact, the
+   same image the model was given, for the user to see in the thread.
 3. **`record_screen`** (`start`, `stop {title}`): records the display to
    H.264 in MP4 (`yuv420p`, `+faststart`) at a modest frame rate and size,
    as the agent user; `stop` ends it cleanly, publishes it through

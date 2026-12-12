@@ -5,7 +5,17 @@ import Foundation
 nonisolated struct ArtifactViewerState: Sendable, Equatable, Identifiable {
     var id: String
     var title: String
+    /// A recording: it opens in the system's full-screen player, straight
+    /// over the thread, from the tap (its bytes may still be coming).
+    var isVideo: Bool
     var phase: Phase
+
+    /// Shown in the system player rather than the viewer: a recording, or
+    /// bytes that turned out to be one.
+    var opensInPlayer: Bool {
+        if case .ready(.video) = phase { return true }
+        return isVideo
+    }
 
     nonisolated enum Phase: Sendable, Equatable {
         /// Asking for the signed URL and downloading.

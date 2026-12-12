@@ -80,15 +80,47 @@ pub async fn upload_as(
     bytes: u64,
     content_type: Option<&str>,
 ) -> Result<(), String> {
+    put(client, url, bytes, content_type, || async {
+        tokio::fs::File::open(file)
+            .await
+            .map(reqwest::Body::from)
+            .map_err(|e| format!("opening {}: {e}", file.display()))
+    })
+    .await
+}
+
+/// [`upload_as`] from bytes in memory.
+pub async fn upload_bytes_as(
+    client: &reqwest::Client,
+    url: &str,
+    data: &[u8],
+    content_type: Option<&str>,
+) -> Result<(), String> {
+    put(client, url, data.len() as u64, content_type, || async {
+        Ok(reqwest::Body::from(data.to_vec()))
+    })
+    .await
+}
+
+/// PUTs the body `body` makes (afresh for each try) to `url`, retrying a
+/// failure up to [`RETRIES`] times.
+async fn put<F, B>(
+    client: &reqwest::Client,
+    url: &str,
+    bytes: u64,
+    content_type: Option<&str>,
+    body: F,
+) -> Result<(), String>
+where
+    F: Fn() -> B,
+    B: std::future::Future<Output = Result<reqwest::Body, String>>,
+{
     let mut last = String::new();
     for attempt in 0..=RETRIES {
         if attempt > 0 {
             pause(attempt).await;
         }
-        let body = match tokio::fs::File::open(file).await {
-            Ok(f) => reqwest::Body::from(f),
-            Err(e) => return Err(format!("opening {}: {e}", file.display())),
-        };
+        let body = body().await?;
         let mut put = client.put(url).header(reqwest::header::CONTENT_LENGTH, bytes);
         if let Some(content_type) = content_type {
             put = put.header(reqwest::header::CONTENT_TYPE, content_type);

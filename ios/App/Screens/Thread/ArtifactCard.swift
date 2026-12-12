@@ -2,12 +2,21 @@ import SwiftUI
 
 /// Something the agent made: a video, a screenshot, a file, a diff, a pull
 /// request, a preview. Stored artifacts open natively through the model;
-/// linked ones show their URL first and open outside the app.
+/// linked ones show their URL first and open outside the app. A screenshot
+/// or a recording shows its picture (``MediaCard``).
 struct ArtifactCard: View {
     let state: ArtifactState
     let open: () -> Void
 
     var body: some View {
+        if state.isMedia {
+            MediaCard(state: state, kindName: kindName, open: open)
+        } else {
+            row
+        }
+    }
+
+    private var row: some View {
         Button(action: open) {
             HStack(spacing: Spacing.m) {
                 Image(systemName: symbol)
@@ -77,5 +86,97 @@ struct ArtifactCard: View {
         case .preview: "Preview"
         case .other: "Artifact"
         }
+    }
+}
+
+/// A screenshot or a recording as its picture, the width of the timeline,
+/// with its title under it. A recording carries a play mark and its length.
+/// Until the thumbnail is made, and once the bytes are gone, the plate
+/// shows the kind's glyph.
+private struct MediaCard: View {
+    let state: ArtifactState
+    let kindName: String
+    let open: () -> Void
+    @State private var image: UIImage?
+
+    /// A desktop's shape, until the picture says its own.
+    private static let defaultAspect: CGFloat = 16 / 10
+
+    var body: some View {
+        Button(action: open) {
+            VStack(alignment: .leading, spacing: Spacing.s) {
+                plate
+                VStack(alignment: .leading, spacing: Spacing.xxs) {
+                    Text(state.title)
+                        .type(.rowTitle)
+                        .foregroundStyle(state.expired ? Palette.textTertiary : Palette.text)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    Text(state.expired ? "\(kindName) · Expired" : kindName)
+                        .type(.caption)
+                        .foregroundStyle(Palette.textTertiary)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.press(.row, dimsWhenDisabled: false))
+        .disabled(state.expired)
+        .task(id: state.thumbnail) { image = await Self.load(state.thumbnail) }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(kindName): \(state.title)\(state.expired ? ", expired" : state.detail.map { ", \($0)" } ?? "")")
+        .accessibilityHint(state.kind == .video ? "Plays it" : "Opens it")
+        .accessibilityAddTraits(state.kind == .video ? .startsMediaSession : [])
+    }
+
+    private var plate: some View {
+        Palette.raised
+            .aspectRatio(aspect, contentMode: .fit)
+            .overlay {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Glyph(state.kind == .video ? "play.rectangle" : "photo", size: .large, color: Palette.textFaint)
+                }
+            }
+            .overlay {
+                if state.kind == .video, !state.expired, image != nil {
+                    Glyph("play.fill", size: .medium, color: Palette.text)
+                        .frame(width: 52, height: 52)
+                        .background(Palette.background, in: .circle)
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if let length = state.length, !state.expired {
+                    Text(length)
+                        .type(.caption)
+                        .fontDesign(.monospaced)
+                        .foregroundStyle(Palette.text)
+                        .padding(.horizontal, Spacing.s)
+                        .padding(.vertical, Spacing.xxs)
+                        .background(Palette.background, in: .capsule)
+                        .padding(Spacing.s)
+                }
+            }
+            .clipShape(.rounded(Radius.card))
+            .overlay { RoundedRectangle(cornerRadius: Radius.card).strokeBorder(Palette.hairline, lineWidth: 1) }
+    }
+
+    /// The picture's own shape, kept between a portrait phone and a wide
+    /// banner so the card stays a card.
+    private var aspect: CGFloat {
+        guard let size = image?.size, size.height > 0 else { return Self.defaultAspect }
+        return min(max(size.width / size.height, 3 / 4), 2)
+    }
+
+    /// The thumbnail, decoded off the main thread.
+    private static func load(_ file: URL?) async -> UIImage? {
+        guard let file else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            UIImage(contentsOfFile: file.path)?.preparingForDisplay()
+        }.value
     }
 }

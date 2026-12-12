@@ -62,8 +62,8 @@ reference for how it looks and moves.
 A stored artifact (`stored: true`) opens from its card: the app asks
 `GET …/artifacts/{id}/url` at that moment, downloads the bytes with no
 `Authorization` header, and shows them natively by kind and media type,
-as the handoff's table says: a video in the system player (duration
-shown on the card beforehand), a screenshot in a zoomable image view,
+as the handoff's table says: a video in the system's full-screen player
+(`AVPlayerViewController`), a screenshot in a zoomable image view,
 text and diffs in a monospaced text view, a PDF in a PDF view, and
 anything else as its name and size with "Save to Files". Never a web
 view. The URL is used once and forgotten; the bytes may be kept in the
@@ -71,6 +71,14 @@ Caches directory by artifact id and are removed at sign-out. 404
 `artifact_not_found` and a passed `expires_at` read "Expired". A linked
 artifact (`pull_request`, `preview`) already shows its URL and opens
 outside the app on a tap; leave that as it is.
+
+A screenshot's or a recording's card is its picture, the width of the
+timeline, with its title under it; a recording's carries a play mark and
+its length. The thumbnail is made on the phone from the artifact's bytes,
+fetched the same way and kept beside them in the cache under the same
+expiry: a screenshot is shrunk, a recording gives a frame a second in. A
+recording over 32 MiB is not fetched for its picture; its card keeps the
+plate until it is opened.
 
 ### Push
 
