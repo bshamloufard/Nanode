@@ -196,13 +196,18 @@ account as for a call.
 - When the provider refuses the user's own API key (401), or a plan with
   403 `subscription_sharing_user_not_eligible`, the account is marked as
   needing to be connected again and the call is answered 403
-  `model_account_missing`. A 401 to a plan's access token marks only that
+  `model_account_missing`; a plan's call first goes on on the user's key
+  when there is one, as a used-up plan's does (below). A 401 to a plan's access token marks only that
   token as expired and is answered 503 `unavailable` with `Retry-After: 1`:
   the harness retries, and the retry refreshes the token (a refresh OpenAI
   refuses is what ends the sign-in).
 - An account sealed with a key the server no longer has is left as it is
   (it opens again once the key is back) and the call is answered 503
-  `unavailable`, logged as an error for the operator.
+  `unavailable`, logged as an error for the operator. A ChatGPT plan that
+  cannot be used just now, for that reason or because OpenAI's sign-in
+  server does not answer a refresh, does not stop the call: it runs on
+  the user's OpenAI key when that works, and is answered 503 only without
+  one.
 - Only listed headers pass each way. Nothing that names the account goes
   back to the sandbox (`anthropic-organization-id`, `openai-organization`,
   `openai-project`, cookies).
@@ -223,27 +228,37 @@ the user's OpenAI key when it can:
   `subscription_sharing_usage_limit_exceeded` or
   `subscription_sharing_workplace_individual_usage_limit_exceeded`, or
   whose `error.type` or `error.code` is `usage_limit_reached` (Codex's);
-  or by a `response.failed` event whose `response.error` says the same.
+  or by a `response.failed` event whose `response.error` says the same,
+  or an `error` event (its own `code` and `type`, or its `error`'s) that
+  does.
   Any other 429 is a rate limit and passes through unchanged.
 - **When it resets:** `error.resets_at` (Unix seconds), else
   `error.resets_in_seconds`, else the latest `x-codex-primary-reset-at` /
   `x-codex-secondary-reset-at` of a window at 100% used, else five hours
   from now; kept between one minute and eight days ahead. The plan is
   marked `limited` until then (only if it is still the sign-in the call
-  ran on).
+  ran on). A later reset already recorded is kept: two windows may run
+  out at once.
 - **Before anything is sent.** A plan's streamed answer is held back
-  until its first event other than `response.created`,
-  `response.in_progress` and `response.queued`, or 64 KiB. If the 429
+  until its first `response.*` or `error` event other than
+  `response.created`, `response.in_progress` and `response.queued`.
+  Those three echo the request's instructions and tools, so they do not
+  count against the 64 KiB the hold may read past them; the hold stops
+  at 4 MiB in all, and at the stream's end or a read error, which then
+  reaches the sandbox as a cut body. If the 429
   or that first event says the plan is used up, nothing of it reaches
   the sandbox: the proxy makes the same call again with the user's key
   (the body as a key call sends it, without the plan's changes) and
   answers with that call's answer, metered `paid_by: user_key`. Later
-  calls go straight to the key until the plan's reset time.
+  calls go straight to the key until the plan's reset time. A call
+  whose client has gone is not made again.
 - **No key: a final answer.** 429 with `x-should-retry: false` and no
   `Retry-After`, and the body `{"type": "error", "error": {"type":
   "api_error", "code": "usage_limit", "message": "The ChatGPT plan's
   usage limit is reached (subscription_sharing_usage_limit_exceeded)
-  until <RFC 3339>, and no OpenAI API key of yours is connected …"}}`.
+  until <RFC 3339>, and no OpenAI API key of yours is connected …"}}`
+  (or, when the user's key is no longer accepted, "… and OpenAI no
+  longer accepts your OpenAI API key …").
   Neither of Pi's retries takes it again (pi-ai 1.7.0): its request
   retry (`isRetryableProviderError`) reads `x-should-retry: false`
   before it looks at the 429, and its turn retry
@@ -257,6 +272,22 @@ the user's OpenAI key when it can:
   sent; the plan is marked `limited` for five hours (no reset time is
   read from the event) when the call's row is written, so the next call
   takes the key.
+
+Encrypted reasoning made under the user's other OpenAI account (decision
+0033): Pi replays each earlier reasoning item with its
+`encrypted_content`, which OpenAI opens only for the account that made
+it. When OpenAI refuses a call's replayed reasoning — 400, or a first
+`error` or `response.failed` event, whose error has `code:
+invalid_encrypted_content` or a message saying the encrypted content
+"could not be verified" — before anything of the answer has reached the
+sandbox, the proxy sends the same call once more on the same credential
+with every input item of type `reasoning` (or `compaction`) that carries
+`encrypted_content` taken out, and the `id` of each `function_call` and
+`custom_tool_call` removed. The model loses its hidden reasoning from
+earlier turns; the transcript and tool calls stay. The call writes one
+ledger row: the refused attempt cost nothing. A call with no such item
+to take out passes the refusal through. This holds for any OpenAI call,
+plan or key, including a used-up plan's call made again on the key.
 
 ## Git
 
@@ -1003,7 +1034,7 @@ Per-thread limits. Defaults are configuration of the control plane.
 | `unauthorized` | git proxy 401 | Missing or invalid git token |
 | `thread_not_running` | model and git proxy 403; `res` to `capsule.begin`, `capsule.commit`, `artifact.begin`, `artifact.commit` | The thread is not `waking`, `active` or `pausing`. For a capsule or artifact request also: the daemon's generation is no longer the thread's. For a capsule request also: the thread is `waking` with its restore not yet done |
 | `proxy_unauthorized` | model proxy 401 | Missing, invalid or expired proxy token |
-| `model_account_missing` | model proxy 403 | The user has no usable account with the model's provider and the server has no key for it, or a Claude Code thread's user has no Anthropic API key of their own ([Model proxy](#model-proxy)) |
+| `model_account_missing` | model proxy 403 | The user has no usable plan or key for the model's provider, or a Claude Code thread's user has no Anthropic API key of their own ([Model proxy](#model-proxy)) |
 | `rate_limited` | model proxy 429 | A thread's `count_tokens` calls are over 120 a minute |
 | `budget_exceeded` | model proxy 402 | The thread or monthly budget is spent |
 | `approval_required` | git proxy `report-status` | A push to the default branch without a matching approval |
