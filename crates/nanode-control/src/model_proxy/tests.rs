@@ -18,7 +18,9 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::test_support::{MemBackend, client, serve};
-use super::{Limits, ModelProxyState, OPENAI_PATH, PATH, router_with};
+use super::{
+    COUNT_TOKENS_PATH, COUNT_TOKENS_PER_MINUTE, Limits, ModelProxyState, OPENAI_PATH, PATH, router_with,
+};
 use crate::config::Config;
 use crate::pricing::PriceTable;
 use crate::seams::{InFlight, ModelCall, ModelCredential, PaidBy, UserCredential};
@@ -71,12 +73,18 @@ async fn fake_provider(reply: Reply) -> (SocketAddr, Arc<Mutex<Vec<Seen>>>) {
 }
 
 async fn harness_with(limits: Limits, reply: Reply) -> Harness {
+    harness_for(limits, reply, nanode_proto::Harness::Pi).await
+}
+
+async fn harness_for(limits: Limits, reply: Reply, runs: nanode_proto::Harness) -> Harness {
     let (upstream, seen) = fake_provider(reply).await;
     let mut config = Config::for_tests();
     config.anthropic.base_url = format!("http://{upstream}").parse().unwrap();
     config.anthropic.allowed_models = vec![MODEL.to_owned(), "claude-sonnet-5-5".to_owned()];
     let signer = config.token_signer().unwrap();
-    let backend = Arc::new(MemBackend::new(MODEL, None));
+    let mut backend = MemBackend::new(MODEL, None);
+    backend.grant.harness = runs;
+    let backend = Arc::new(backend);
     let in_flight = InFlight::new();
     let state = ModelProxyState {
         config: Arc::new(config),
@@ -1408,4 +1416,149 @@ async fn each_route_takes_only_its_providers_models() {
         .set_credential("openai", user_key("sk-proj-user", PaidBy::UserKey));
     let resp = h.post_openai(&body(true)).await;
     expect_refusal(resp, 400, "invalid_request_error", "unknown_model").await;
+}
+
+async fn claude_code_harness(reply: impl Fn(&Seen) -> Response + Send + Sync + 'static) -> Harness {
+    harness_for(
+        Limits::default(),
+        Arc::new(reply),
+        nanode_proto::Harness::ClaudeCode,
+    )
+    .await
+}
+
+fn counted(_: &Seen) -> Response {
+    Response::builder()
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"input_tokens":2095}"#))
+        .unwrap()
+}
+
+impl Harness {
+    async fn count(&self, body: &str, betas: Option<&str>) -> reqwest::Response {
+        let mut req = client()
+            .post(format!("http://{}{COUNT_TOKENS_PATH}?beta=true", self.proxy))
+            .bearer_auth(self.token())
+            .header("content-type", "application/json");
+        if let Some(b) = betas {
+            req = req.header("anthropic-beta", b);
+        }
+        req.body(body.to_owned()).send().await.unwrap()
+    }
+}
+
+/// Decision 0032, rule 4: never the server's key for Claude Code.
+#[tokio::test]
+async fn a_claude_code_thread_never_runs_on_the_servers_key() {
+    let h = claude_code_harness(whole_sse).await;
+    // The backend answers the server's key, as for a user with no account.
+    let resp = h.post(&body(true)).await;
+    expect_refusal(resp, 403, "permission_error", "model_account_missing").await;
+    let resp = h.count(&body(false), None).await;
+    expect_refusal(resp, 403, "permission_error", "model_account_missing").await;
+    for credential in [UserCredential::None, UserCredential::Refused] {
+        h.backend.set_credential("anthropic", credential);
+        let resp = h.post(&body(true)).await;
+        expect_refusal(resp, 403, "permission_error", "model_account_missing").await;
+    }
+    assert!(h.seen().is_empty(), "nothing reached the provider");
+    assert!(h.recorded().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_claude_code_thread_runs_on_the_users_key_with_only_its_betas() {
+    let h = claude_code_harness(whole_sse).await;
+    h.backend
+        .set_credential("anthropic", user_key("sk-ant-user-own-key", PaidBy::UserKey));
+    let resp = client()
+        .post(format!("{}?beta=true", h.url()))
+        .bearer_auth(h.token())
+        .header("content-type", "application/json")
+        .header(
+            "anthropic-beta",
+            "oauth-2025-04-20,interleaved-thinking-2025-05-14,dangerous-tool-use-2026-09-03",
+        )
+        .header("anthropic-beta", "context-1m-2025-08-07,advisor-tool-2026-03-01")
+        .body(body(true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.bytes().await.unwrap();
+    let seen = h.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].path_and_query, "/v1/messages",
+        "no query string goes upstream"
+    );
+    assert_eq!(seen[0].headers["x-api-key"], "sk-ant-user-own-key");
+    assert_eq!(
+        seen[0].headers["anthropic-beta"],
+        "interleaved-thinking-2025-05-14,context-1m-2025-08-07"
+    );
+    let calls = h.recorded().await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].paid_by, PaidBy::UserKey);
+
+    // The thread's own model and no other.
+    let other = body(true).replace(MODEL, "claude-sonnet-5-5");
+    let resp = h.post(&other).await;
+    expect_refusal(resp, 400, "invalid_request_error", "invalid_request").await;
+}
+
+#[tokio::test]
+async fn count_tokens_is_forwarded_and_never_metered() {
+    let h = claude_code_harness(counted).await;
+    h.backend
+        .set_credential("anthropic", user_key("sk-ant-user-own-key", PaidBy::UserKey));
+    // Not held to a budget either: counting costs nothing.
+    h.backend.over_budget.store(true, Ordering::SeqCst);
+    let resp = h
+        .count(
+            &body(false),
+            Some("token-counting-2024-11-01,fast-mode-2026-02-01"),
+        )
+        .await;
+    assert_eq!(resp.status(), 200);
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(v["input_tokens"], 2095);
+    let seen = h.seen();
+    assert_eq!(seen[0].path_and_query, "/v1/messages/count_tokens");
+    assert_eq!(seen[0].headers["x-api-key"], "sk-ant-user-own-key");
+    assert_eq!(seen[0].headers["anthropic-beta"], "token-counting-2024-11-01");
+    assert!(h.recorded().await.is_empty(), "count_tokens is not a model call");
+
+    // The thread's model rule holds.
+    let other = body(false).replace(MODEL, "claude-sonnet-5-5");
+    let resp = h.count(&other, None).await;
+    expect_refusal(resp, 400, "invalid_request_error", "invalid_request").await;
+}
+
+#[tokio::test]
+async fn count_tokens_on_a_pi_thread_uses_the_threads_credential() {
+    let h = harness(counted).await;
+    let resp = h.count(&body(false), None).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(h.seen()[0].headers["x-api-key"], KEY);
+}
+
+#[tokio::test]
+async fn count_tokens_is_rate_limited_per_thread() {
+    let h = harness(counted).await;
+    for _ in 0..COUNT_TOKENS_PER_MINUTE {
+        assert_eq!(h.count(&body(false), None).await.status(), 200);
+    }
+    let resp = h.count(&body(false), None).await;
+    assert!(resp.headers().contains_key("retry-after"));
+    expect_refusal(resp, 429, "api_error", "rate_limited").await;
+}
+
+#[tokio::test]
+async fn a_refused_user_key_on_count_tokens_marks_the_account() {
+    let h = claude_code_harness(|_| provider_error(401, None)).await;
+    h.backend
+        .set_credential("anthropic", user_key("sk-ant-revoked", PaidBy::UserKey));
+    let resp = h.count(&body(false), None).await;
+    expect_refusal(resp, 403, "permission_error", "model_account_missing").await;
+    assert_eq!(h.backend.refused.lock().unwrap().len(), 1);
 }

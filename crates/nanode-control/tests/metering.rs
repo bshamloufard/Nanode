@@ -853,6 +853,7 @@ fn grant(thread: Uuid, user: Uuid) -> ThreadGrant {
         model: "m".to_owned(),
         effort: None,
         repo: None,
+        harness: nanode_proto::Harness::Pi,
     }
 }
 

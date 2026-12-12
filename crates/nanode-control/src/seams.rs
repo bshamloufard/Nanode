@@ -52,6 +52,9 @@ pub struct ThreadGrant {
     pub effort: Option<String>,
     /// The thread's repository, if it has one.
     pub repo: Option<RepoName>,
+    /// The program that runs the thread's agent. A `claude_code` thread's
+    /// calls run only on the user's own key (decision 0032).
+    pub harness: nanode_proto::Harness,
 }
 
 /// Why a proxy call was refused.

@@ -1,5 +1,7 @@
-//! The model proxy: `POST /v1/proxy/anthropic/v1/messages` and
-//! `POST /v1/proxy/openai/v1/responses`.
+//! The model proxy: `POST /v1/proxy/anthropic/v1/messages` (with or
+//! without a query string, which is not forwarded), `POST
+//! /v1/proxy/anthropic/v1/messages/count_tokens` and `POST
+//! /v1/proxy/openai/v1/responses`.
 //!
 //! The sandbox's forwarder calls these with a proxy token. The proxy checks
 //! the token, the thread and the budget, checks the body's model, adds the
@@ -21,6 +23,17 @@
 //! - No other client header, and not the query string.
 //! - back: the provider's status, body and headers, less hop-by-hop headers,
 //!   cookies and the headers that name the account.
+//!
+//! A Claude Code thread (decision 0032) runs only on the user's own
+//! Anthropic API key, never the server's: Anthropic's terms forbid the
+//! operator to pay for a user's Claude Code usage. Its `anthropic-beta`
+//! values are held to [`CLAUDE_CODE_BETAS`] instead of
+//! `ANTHROPIC_ALLOWED_BETAS`. Its plan's calls never come here.
+//!
+//! `count_tokens` is checked as a call is (token, thread, credential,
+//! model) but costs nothing, so it is neither metered nor held to a budget
+//! or the cap on calls in flight; a thread may make
+//! [`COUNT_TOKENS_PER_MINUTE`] of them a minute.
 //!
 //! With no usable credential the call is refused with 403
 //! `model_account_missing`. When the provider refuses a user's credential
@@ -48,12 +61,12 @@ use chrono::Utc;
 use futures_util::StreamExt as _;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use nanode_proto::daemon::ModelProxyError;
-use nanode_proto::{ModelProvider, codes};
+use nanode_proto::{Harness, ModelProvider, codes};
 use uuid::Uuid;
 
 use crate::config::Config;
 use crate::pricing::PriceTable;
-use crate::seams::{GateError, InFlight, ModelCredential, PaidBy, ProxyBackend, UserCredential};
+use crate::seams::{GateError, InFlight, ModelCredential, PaidBy, ProxyBackend, ThreadGrant, UserCredential};
 use crate::tokens::{TokenKind, TokenSigner};
 
 mod meter;
@@ -70,6 +83,50 @@ use stream::{IdleTimeout, Metered};
 
 /// The Anthropic route.
 pub const PATH: &str = "/v1/proxy/anthropic/v1/messages";
+/// Anthropic's token counting.
+pub const COUNT_TOKENS_PATH: &str = "/v1/proxy/anthropic/v1/messages/count_tokens";
+
+/// `count_tokens` calls a thread may make a minute.
+pub const COUNT_TOKENS_PER_MINUTE: usize = 120;
+
+/// The `anthropic-beta` values a Claude Code thread's calls may carry
+/// (Claude Code 2.1.346, run with `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`
+/// and an API key). Each only changes how Anthropic handles the request,
+/// and what it costs is in the answer's `usage`, which the meter reads:
+///
+/// - `interleaved-thinking-2025-05-14`: thinking between tool calls.
+/// - `context-1m-2025-08-07`: the long context window; its higher prices
+///   are in the price table's long-context tiers.
+/// - `effort-2025-11-24`: `output_config.effort`.
+/// - `extended-cache-ttl-2025-04-11`: one-hour cache writes, metered from
+///   `cache_creation.ephemeral_1h_input_tokens`.
+/// - `context-management-2025-06-27`: clearing old tool results.
+/// - `redact-thinking-2026-02-12`: thinking sent back redacted.
+/// - `output-300k-2026-03-24`: a higher `max_tokens` cap.
+/// - `structured-outputs-2025-12-15`: `output_config.format`.
+/// - `token-counting-2024-11-01`: `count_tokens`.
+///
+/// Dropped, among others: `oauth-2025-04-20` (a plan's sign-in; a plan's
+/// calls never come here); the server-side classifier review
+/// (`dangerous-tool-use-…`, `auto-mode-classifier-…`,
+/// `evaluate-safeguards-…`), the advisor tool (`advisor-tool-…`),
+/// `server-side-fallback-…` and `fallback-credit-…`, `web-search-…`,
+/// `mcp-servers-…`, `files-api-…`, `tool-search-tool-…`, `fast-mode-…`
+/// (priced apart) and `task-budgets-…`: each runs a model or a tool on
+/// Anthropic's side, another model than the thread's, or a price the meter
+/// does not know. Claude Code retries without a value the provider refuses
+/// for want of its header.
+pub const CLAUDE_CODE_BETAS: &[&str] = &[
+    "interleaved-thinking-2025-05-14",
+    "context-1m-2025-08-07",
+    "effort-2025-11-24",
+    "extended-cache-ttl-2025-04-11",
+    "context-management-2025-06-27",
+    "redact-thinking-2026-02-12",
+    "output-300k-2026-03-24",
+    "structured-outputs-2025-12-15",
+    "token-counting-2024-11-01",
+];
 /// The OpenAI route.
 pub const OPENAI_PATH: &str = "/v1/proxy/openai/v1/responses";
 
@@ -191,13 +248,20 @@ impl Default for Limits {
 struct Shared {
     state: ModelProxyState,
     limits: Limits,
+    /// Each thread's `count_tokens` calls of the last minute.
+    counts: crate::rate::PerMinute,
 }
 
 pub(crate) fn router_with(state: ModelProxyState, limits: Limits) -> Router {
     Router::new()
         .route(PATH, post(messages))
+        .route(COUNT_TOKENS_PATH, post(count_tokens))
         .route(OPENAI_PATH, post(responses))
-        .with_state(Arc::new(Shared { state, limits }))
+        .with_state(Arc::new(Shared {
+            state,
+            limits,
+            counts: crate::rate::PerMinute::default(),
+        }))
 }
 
 /// An error the proxy answers itself, in the provider's envelope.
@@ -282,6 +346,158 @@ async fn responses(State(shared): State<Arc<Shared>>, req: Request) -> Response 
     }
 }
 
+async fn count_tokens(State(shared): State<Arc<Shared>>, req: Request) -> Response {
+    match handle_count(&shared, req).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+/// The most of a `count_tokens` answer read.
+const MAX_COUNT_ANSWER: usize = 64 << 10;
+
+/// `count_tokens`: checked as a call is, forwarded on the same credential,
+/// answered whole. Anthropic charges nothing for it, so it is not metered,
+/// not held to a budget and not counted against the calls in flight.
+async fn handle_count(shared: &Shared, req: Request) -> Result<Response, Response> {
+    let s = &shared.state;
+    let (parts, body) = req.into_parts();
+    let unauthorized = || {
+        refuse(
+            StatusCode::UNAUTHORIZED,
+            codes::PROXY_UNAUTHORIZED,
+            "Missing, invalid or expired proxy token.",
+        )
+    };
+    let token = presented_token(&parts.headers).ok_or_else(unauthorized)?;
+    let claims = s
+        .signer
+        .verify(token, TokenKind::Proxy, Utc::now())
+        .map_err(|e| {
+            tracing::info!(reason = %e, "model proxy: token refused");
+            unauthorized()
+        })?;
+    if shared
+        .counts
+        .admit(
+            claims.thread_id,
+            COUNT_TOKENS_PER_MINUTE,
+            std::time::Instant::now(),
+        )
+        .is_err()
+    {
+        let mut r = refuse(
+            StatusCode::TOO_MANY_REQUESTS,
+            codes::RATE_LIMITED,
+            "This thread counts tokens too often; retry in a minute.",
+        );
+        r.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        return Err(r);
+    }
+    let grant = s.backend.authorize(&claims).await.map_err(|e| gate_refusal(&e))?;
+    let provider = ModelProvider::Anthropic;
+    let credential = call_credential(s, &grant, &provider).await?;
+    let raw = read_body(body, shared.limits.max_body).await?;
+    let checked = request::check(
+        raw,
+        &request::Rules {
+            thread_model: &grant.model,
+            allowed_models: &s.config.anthropic.allowed_models,
+            rewrite_thinking: s.prices.rejects_disabled_thinking(&grant.model),
+            effort: None,
+            effort_key: Wire::Anthropic.effort_key(),
+            plan: false,
+            responses: false,
+        },
+    )
+    .map_err(|r| refuse(StatusCode::BAD_REQUEST, r.code, r.message))?;
+    let upstream = anthropic_request(
+        s,
+        "/v1/messages/count_tokens",
+        &parts.headers,
+        &grant.harness,
+        &credential,
+        checked.body,
+    );
+    let thread_id = grant.thread_id;
+    let unreachable = || {
+        refuse(
+            StatusCode::BAD_GATEWAY,
+            codes::MODEL_ERROR,
+            "The model provider could not be reached.",
+        )
+    };
+    let resp = match tokio::time::timeout(shared.limits.idle, upstream.send()).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(e)) => {
+            tracing::warn!(%thread_id, error = %e, "model proxy: count_tokens: provider unreachable");
+            return Err(unreachable());
+        }
+        Err(_) => {
+            tracing::warn!(%thread_id, "model proxy: count_tokens: provider sent no answer in time");
+            return Err(unreachable());
+        }
+    };
+    let status = resp.status();
+    if status.is_redirection() {
+        return Err(refuse(
+            StatusCode::BAD_GATEWAY,
+            codes::MODEL_ERROR,
+            "The model provider answered with a redirect.",
+        ));
+    }
+    let headers = response_headers(resp.headers());
+    let body = error_body(resp, shared.limits.idle).await;
+    if body.len() >= MAX_COUNT_ANSWER {
+        return Err(refuse(
+            StatusCode::BAD_GATEWAY,
+            codes::MODEL_ERROR,
+            "The model provider's token count was too long.",
+        ));
+    }
+    if status == StatusCode::UNAUTHORIZED
+        && let Some(stored) = &credential.stored
+        && credential.paid_by == PaidBy::UserKey
+    {
+        tracing::info!(%thread_id, "model proxy: count_tokens: the provider refused the user's key");
+        s.backend
+            .credential_refused(grant.user_id, &provider, stored)
+            .await;
+        return Err(account_missing(&provider));
+    }
+    let mut out = Response::new(Body::from(body));
+    *out.status_mut() = status;
+    *out.headers_mut() = headers;
+    Ok(out)
+}
+
+/// The credential a call of `grant`'s thread runs on, or the refusal to
+/// answer: the user's account, or the server's key; for a Claude Code
+/// thread the user's own API key alone (decision 0032, rule 4).
+async fn call_credential(
+    s: &ModelProxyState,
+    grant: &ThreadGrant,
+    provider: &ModelProvider,
+) -> Result<ModelCredential, Response> {
+    let credential = match s
+        .backend
+        .model_credential(grant.user_id, provider)
+        .await
+        .map_err(|e| gate_refusal(&e))?
+    {
+        UserCredential::Usable(c) => c,
+        UserCredential::None | UserCredential::Refused => return Err(account_missing(provider)),
+    };
+    if grant.harness == Harness::ClaudeCode && credential.paid_by != PaidBy::UserKey {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            codes::MODEL_ACCOUNT_MISSING,
+            "Claude Code runs on your Claude plan or your own Anthropic API key, never the server's; connect a key in Settings.",
+        ));
+    }
+    Ok(credential)
+}
+
 /// 403 `model_account_missing`: no credential to run the call with.
 fn account_missing(provider: &ModelProvider) -> Response {
     refuse(
@@ -339,15 +555,7 @@ async fn handle(shared: &Shared, req: Request, wire: Wire) -> Result<Response, R
         ));
     }
     let provider = wire.provider();
-    let credential = match s
-        .backend
-        .model_credential(grant.user_id, &provider)
-        .await
-        .map_err(|e| gate_refusal(&e))?
-    {
-        UserCredential::Usable(c) => c,
-        UserCredential::None | UserCredential::Refused => return Err(account_missing(&provider)),
-    };
+    let credential = call_credential(s, &grant, &provider).await?;
     let raw = read_body(body, shared.limits.max_body).await?;
 
     let rewrite_thinking = s.prices.rejects_disabled_thinking(&grant.model);
@@ -400,7 +608,14 @@ async fn handle(shared: &Shared, req: Request, wire: Wire) -> Result<Response, R
     // dropped as it arrives (a stream stops; a JSON answer is read for its
     // usage), and metered either way.
     let upstream = match wire {
-        Wire::Anthropic => anthropic_request(s, &parts.headers, &credential, checked.body),
+        Wire::Anthropic => anthropic_request(
+            s,
+            "/v1/messages",
+            &parts.headers,
+            &grant.harness,
+            &credential,
+            checked.body,
+        ),
         Wire::OpenAi => openai_request(s, &credential, checked.body),
     };
     let call = Call {
@@ -626,12 +841,14 @@ async fn forward(
 
 fn anthropic_request(
     s: &ModelProxyState,
+    path: &str,
     client: &HeaderMap,
+    harness: &Harness,
     credential: &ModelCredential,
     body: Bytes,
 ) -> reqwest::RequestBuilder {
     let url = format!(
-        "{}/v1/messages",
+        "{}{path}",
         s.config.anthropic.base_url.as_str().trim_end_matches('/')
     );
     let mut headers = HeaderMap::new();
@@ -643,7 +860,11 @@ fn anthropic_request(
     if let Some(v) = version {
         headers.insert(HeaderName::from_static("anthropic-version"), v);
     }
-    if let Some(betas) = allowed_betas(client, &s.config.anthropic.allowed_betas) {
+    let betas = match harness {
+        Harness::ClaudeCode => allowed_betas(client, CLAUDE_CODE_BETAS),
+        _ => allowed_betas(client, &s.config.anthropic.allowed_betas),
+    };
+    if let Some(betas) = betas {
         headers.insert(HeaderName::from_static("anthropic-beta"), betas);
     }
     if let Ok(mut key) = HeaderValue::from_str(credential.secret.expose()) {
@@ -671,12 +892,12 @@ fn openai_request(s: &ModelProxyState, credential: &ModelCredential, body: Bytes
 /// order sent, as one comma-separated header. Others are dropped, not
 /// refused: a beta can turn on server-side features whose cost the meter
 /// does not see.
-fn allowed_betas(client: &HeaderMap, allowed: &[String]) -> Option<HeaderValue> {
+fn allowed_betas<S: AsRef<str>>(client: &HeaderMap, allowed: &[S]) -> Option<HeaderValue> {
     let mut kept: Vec<&str> = Vec::new();
     for value in client.get_all("anthropic-beta") {
         let Ok(value) = value.to_str() else { continue };
         for beta in value.split(',').map(str::trim) {
-            if allowed.iter().any(|a| a == beta) && !kept.contains(&beta) {
+            if allowed.iter().any(|a| a.as_ref() == beta) && !kept.contains(&beta) {
                 kept.push(beta);
             }
         }
@@ -741,6 +962,23 @@ mod beta_tests {
         h.append("anthropic-beta", HeaderValue::from_static("b-2 , x-8,a-1"));
         h.append("anthropic-beta", HeaderValue::from_static("a-1"));
         assert_eq!(allowed_betas(&h, &allowed).unwrap(), "b-2,a-1");
-        assert_eq!(allowed_betas(&h, &[]), None);
+        assert_eq!(allowed_betas::<&str>(&h, &[]), None);
+    }
+
+    #[test]
+    fn a_claude_code_thread_keeps_only_betas_that_change_request_handling() {
+        let mut h = HeaderMap::new();
+        h.append(
+            "anthropic-beta",
+            HeaderValue::from_static(
+                "oauth-2025-04-20,interleaved-thinking-2025-05-14,dangerous-tool-use-2026-09-03,\
+                 context-1m-2025-08-07,advisor-tool-2026-03-01,fast-mode-2026-02-01,effort-2025-11-24,\
+                 server-side-fallback-2026-07-01,web-search-2025-03-05",
+            ),
+        );
+        assert_eq!(
+            allowed_betas(&h, CLAUDE_CODE_BETAS).unwrap(),
+            "interleaved-thinking-2025-05-14,context-1m-2025-08-07,effort-2025-11-24"
+        );
     }
 }

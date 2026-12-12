@@ -179,6 +179,7 @@ impl ProxyBackend for StoreBackend {
                 owner: r.owner,
                 name: r.name,
             }),
+            harness: thread.harness(),
         })
     }
 

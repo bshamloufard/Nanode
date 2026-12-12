@@ -68,6 +68,7 @@ impl MemBackend {
                     owner: owner.to_owned(),
                     name: name.to_owned(),
                 }),
+                harness: nanode_proto::Harness::Pi,
             },
             generation: AtomicI64::new(1),
             running: AtomicBool::new(true),
