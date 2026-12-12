@@ -17,6 +17,7 @@ mod devices;
 mod events;
 pub(crate) mod installations;
 mod lifecycle;
+mod model_accounts;
 mod requests;
 mod sandboxes;
 mod secrets;
@@ -50,6 +51,7 @@ pub use lifecycle::{
     ANY_STATE, CapacityTimes, CapacityWait, DeletedThread, DueThreads, Move, PauseAsk, PauseRule,
     RestoreFailed, ResumeRetry, WaitWhy, Waiter, WakeBegin, WakeStep, WakeWay,
 };
+pub use model_accounts::{AccountUpdate, ChatgptSignInRow, ModelAccountRow, NewModelAccount};
 pub use requests::{LinkedArtifact, StoredResponse};
 pub use sandboxes::{SandboxRow, SessionCheck};
 pub use secrets::{PutSecretOutcome, SealedSecret, SecretRow};

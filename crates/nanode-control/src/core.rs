@@ -144,6 +144,10 @@ pub struct Tunables {
     pub install_urls_per_minute: usize,
     /// GitHub: how long `GET /v1/github/repos` is kept per user (1 minute).
     pub github_repos_ttl: Duration,
+    /// Model accounts: API keys one user may have checked a minute (10).
+    pub model_key_checks_per_minute: usize,
+    /// Model accounts: ChatGPT sign-ins one user may start a minute (6).
+    pub chatgpt_sign_ins_per_minute: usize,
     /// GitHub: how long a webhook delivery's work may stay undone before
     /// the tick takes it up (1 minute).
     pub webhook_work_stale: Duration,
@@ -227,6 +231,8 @@ impl Default for Tunables {
             github_refusal_ttl: Duration::from_secs(30),
             install_urls_per_minute: 6,
             github_repos_ttl: Duration::from_secs(60),
+            model_key_checks_per_minute: 10,
+            chatgpt_sign_ins_per_minute: 6,
             webhook_work_stale: Duration::from_secs(60),
             user_requests_per_sec: 20,
             user_request_burst: 200,
@@ -295,6 +301,8 @@ pub struct CoreInner {
     /// GitHub (phase 6): the linking flow's client and the caches of the
     /// check at use and of the repository list.
     pub github_state: crate::github::access::GitHubState,
+    /// Model accounts: the client for providers and the routes' limits.
+    pub model_accounts: crate::model_accounts::ModelAccounts,
     /// Serialises append and fan-out per thread.
     thread_locks: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     /// Users whose settings row is known to exist.
@@ -357,6 +365,8 @@ pub struct CoreParts {
     pub in_flight: InFlight,
     /// GitHub (phase 6): see [`CoreInner::github_state`].
     pub github_state: crate::github::access::GitHubState,
+    /// See [`CoreInner::model_accounts`].
+    pub model_accounts: crate::model_accounts::ModelAccounts,
 }
 
 impl Core {
@@ -378,6 +388,7 @@ impl Core {
             in_flight: parts.in_flight,
             terminals: crate::terminals::Relay::default(),
             github_state: parts.github_state,
+            model_accounts: parts.model_accounts,
             thread_locks: Mutex::new(HashMap::new()),
             seen_users: Mutex::new(std::collections::HashSet::new()),
             requests: crate::rate::RequestLimits::default(),

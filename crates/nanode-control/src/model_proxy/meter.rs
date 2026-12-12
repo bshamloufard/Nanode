@@ -1,8 +1,13 @@
 //! Metering a model call as its answer passes through.
 //!
-//! [`UsageReader`] reads `usage` from a copy of the bytes: from the SSE
-//! events `message_start` and `message_delta` (whose counts are cumulative,
-//! so each overwrites what came before), or from a JSON body at the end.
+//! [`UsageReader`] reads `usage` from a copy of the bytes. Anthropic's: from
+//! the SSE events `message_start` and `message_delta` (whose counts are
+//! cumulative, so each overwrites what came before), or from a JSON body at
+//! the end. OpenAI's Responses: from the `response` of the last event,
+//! `response.completed`, `response.incomplete` or `response.failed`, or from
+//! a JSON body; its `input_tokens` include the cached ones, which are taken
+//! out. A call on a ChatGPT plan is metered the same and costs nothing in
+//! Nanode's figures (decision 0031).
 //! [`Meter`] owns one call's ledger row and writes it exactly once, when the
 //! answer ends, fails, or is dropped because the client went away.
 //!
@@ -23,7 +28,68 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::pricing::{MeteredUsage, PriceTable};
-use crate::seams::{InFlightGuard, ModelCall, ProxyBackend};
+use crate::seams::{InFlightGuard, ModelCall, PaidBy, ProxyBackend};
+
+/// Which provider's answer is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Dialect {
+    /// Anthropic's Messages.
+    Anthropic,
+    /// OpenAI's Responses.
+    OpenAi,
+}
+
+/// OpenAI's `usage`.
+#[derive(Debug, Default, Deserialize)]
+struct OpenAiUsage {
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+    input_tokens_details: Option<OpenAiInputDetails>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OpenAiInputDetails {
+    cached_tokens: Option<i64>,
+    cache_write_tokens: Option<i64>,
+}
+
+impl OpenAiUsage {
+    /// The same counts as Anthropic's fields: uncached input apart from
+    /// cache reads and writes.
+    fn into_usage(self) -> UsageJson {
+        let details = self.input_tokens_details.unwrap_or_default();
+        let read = details.cached_tokens.unwrap_or(0).max(0);
+        let write = details.cache_write_tokens.unwrap_or(0).max(0);
+        UsageJson {
+            input_tokens: self
+                .input_tokens
+                .map(|t| t.saturating_sub(read).saturating_sub(write).max(0)),
+            output_tokens: self.output_tokens,
+            cache_read_input_tokens: details.cached_tokens,
+            cache_creation_input_tokens: details.cache_write_tokens,
+            ..UsageJson::default()
+        }
+    }
+}
+
+/// An OpenAI Responses stream event, as far as metering reads it.
+#[derive(Deserialize)]
+struct OpenAiEvent {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    response: Option<OpenAiBody>,
+    /// A `*.delta` event's text.
+    #[serde(default)]
+    delta: Option<serde_json::Value>,
+}
+
+/// An OpenAI response object (a JSON answer, or an event's `response`).
+#[derive(Deserialize)]
+struct OpenAiBody {
+    #[serde(default)]
+    usage: Option<OpenAiUsage>,
+}
 
 /// Longest SSE line parsed for usage. Longer lines (large content blocks)
 /// pass through unread: usage is never in them.
@@ -193,6 +259,7 @@ pub(super) enum BodyKind {
 #[derive(Debug)]
 pub(super) struct UsageReader {
     kind: BodyKind,
+    dialect: Dialect,
     running: Running,
     line: Vec<u8>,
     skipping_line: bool,
@@ -223,9 +290,16 @@ fn tokens_of(bytes: u64) -> i64 {
 }
 
 impl UsageReader {
+    #[cfg(test)]
     pub(super) fn new(kind: BodyKind) -> Self {
+        Self::reading(kind, Dialect::Anthropic)
+    }
+
+    /// A reader of `dialect`'s answers.
+    pub(super) fn reading(kind: BodyKind, dialect: Dialect) -> Self {
         Self {
             kind,
+            dialect,
             running: Running::default(),
             line: Vec::new(),
             skipping_line: false,
@@ -296,6 +370,10 @@ impl UsageReader {
             return;
         };
         let data = data.strip_prefix(b" ").unwrap_or(data);
+        if self.dialect == Dialect::OpenAi {
+            self.openai_event(data);
+            return;
+        }
         let Ok(event) = serde_json::from_slice::<SseData>(data) else {
             return;
         };
@@ -323,6 +401,31 @@ impl UsageReader {
                 }
             }
             "error" => self.saw_error = true,
+            _ => {}
+        }
+    }
+
+    fn openai_event(&mut self, data: &[u8]) {
+        let Ok(event) = serde_json::from_slice::<OpenAiEvent>(data) else {
+            return;
+        };
+        match event.kind.as_str() {
+            "response.completed" | "response.incomplete" | "response.failed" => {
+                self.saw_final = true;
+                if event.kind == "response.failed" {
+                    self.saw_error = true;
+                }
+                if let Some(u) = event.response.and_then(|r| r.usage) {
+                    self.saw_start = true;
+                    self.running.merge(u.into_usage());
+                }
+            }
+            "error" => self.saw_error = true,
+            kind if kind.ends_with(".delta") => {
+                if let Some(serde_json::Value::String(s)) = event.delta {
+                    self.content_bytes = self.content_bytes.saturating_add(s.len() as u64);
+                }
+            }
             _ => {}
         }
     }
@@ -363,7 +466,16 @@ impl UsageReader {
     /// The usage seen so far, finishing a JSON body if there is one.
     pub(super) fn finish(&mut self) -> MeteredUsage {
         if self.kind == BodyKind::Json && !self.json_too_large && !self.json.is_empty() {
-            if let Ok(JsonBody { usage: Some(u) }) = serde_json::from_slice::<JsonBody>(&self.json) {
+            let usage = match self.dialect {
+                Dialect::Anthropic => serde_json::from_slice::<JsonBody>(&self.json)
+                    .ok()
+                    .and_then(|b| b.usage),
+                Dialect::OpenAi => serde_json::from_slice::<OpenAiBody>(&self.json)
+                    .ok()
+                    .and_then(|b| b.usage)
+                    .map(OpenAiUsage::into_usage),
+            };
+            if let Some(u) = usage {
                 // A whole message: its usage is the provider's final count.
                 self.saw_start = true;
                 self.saw_final = true;
@@ -394,6 +506,8 @@ struct Pending {
     status: u16,
     request_id: Option<String>,
     reader: UsageReader,
+    dialect: Dialect,
+    paid_by: PaidBy,
 }
 
 /// Who and what a call is for.
@@ -410,6 +524,10 @@ pub(super) struct CallInfo {
     pub request_bytes: usize,
     /// The request's `max_tokens`.
     pub max_tokens: Option<i64>,
+    /// Whose answer it reads.
+    pub dialect: Dialect,
+    /// Who pays: a plan's call costs nothing in Nanode's figures.
+    pub paid_by: PaidBy,
 }
 
 impl Meter {
@@ -434,7 +552,9 @@ impl Meter {
                 max_tokens: info.max_tokens,
                 status: 0,
                 request_id: None,
-                reader: UsageReader::new(BodyKind::None),
+                reader: UsageReader::reading(BodyKind::None, info.dialect),
+                dialect: info.dialect,
+                paid_by: info.paid_by,
             }),
         }
     }
@@ -444,7 +564,7 @@ impl Meter {
         if let Some(p) = &mut self.inner {
             p.status = status;
             p.request_id = request_id;
-            p.reader = UsageReader::new(kind);
+            p.reader = UsageReader::reading(kind, p.dialect);
         }
     }
 
@@ -477,7 +597,10 @@ impl Meter {
             thread_id: p.thread_id,
             user_id: p.user_id,
             turn_id: p.turn_id,
-            cost_usd_micros: p.prices.cost_of(&p.model, &usage),
+            cost_usd_micros: match p.paid_by {
+                PaidBy::Plan => 0,
+                PaidBy::Server | PaidBy::UserKey => p.prices.cost_of(&p.model, &usage),
+            },
             model: p.model,
             usage: usage.model_usage(),
             status: p.status,
@@ -485,6 +608,7 @@ impl Meter {
             started_at: p.started_at,
             finished_at: Utc::now(),
             estimated,
+            paid_by: p.paid_by,
         };
         let backend = p.backend;
         let guard = p.guard;
@@ -582,6 +706,60 @@ mod tests {
         assert!(r.line.capacity() <= MAX_LINE + 64 * 1024);
         r.observe(b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4}}\n");
         assert_eq!(r.finish().output_tokens, 4);
+    }
+
+    #[test]
+    fn openai_usage_comes_from_the_last_event_less_the_cached_input() {
+        let mut r = UsageReader::reading(BodyKind::Sse, Dialect::OpenAi);
+        sse(
+            &mut r,
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"usage\":null}}\n\n",
+        );
+        sse(
+            &mut r,
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello there\"}\n\n",
+        );
+        sse(
+            &mut r,
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":100,\
+             \"input_tokens_details\":{\"cached_tokens\":60},\"output_tokens\":7,\
+             \"output_tokens_details\":{\"reasoning_tokens\":3}}}}\n\n",
+        );
+        let c = r.charge(10_000, None);
+        assert!(!c.estimated);
+        assert_eq!(
+            (
+                c.usage.input_tokens,
+                c.usage.cache_read_tokens,
+                c.usage.output_tokens
+            ),
+            (40, 60, 7)
+        );
+
+        // Cut short before the last event: estimated from the bytes.
+        let mut r = UsageReader::reading(BodyKind::Sse, Dialect::OpenAi);
+        sse(
+            &mut r,
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"abcdef\"}\n\n",
+        );
+        let c = r.charge(30, None);
+        assert!(c.estimated);
+        assert_eq!((c.usage.input_tokens, c.usage.output_tokens), (10, 2));
+
+        // Failed mid-stream (a plan's usage limit): what it reported, no estimate.
+        let mut r = UsageReader::reading(BodyKind::Sse, Dialect::OpenAi);
+        sse(
+            &mut r,
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\"},\"usage\":null}}\n\n",
+        );
+        let c = r.charge(30, None);
+        assert!(!c.estimated);
+        assert_eq!(c.usage, MeteredUsage::default());
+
+        // A whole JSON answer.
+        let mut r = UsageReader::reading(BodyKind::Json, Dialect::OpenAi);
+        r.observe(br#"{"id":"r","usage":{"input_tokens":5,"output_tokens":2}}"#);
+        assert_eq!(r.finish().input_tokens, 5);
     }
 
     #[test]

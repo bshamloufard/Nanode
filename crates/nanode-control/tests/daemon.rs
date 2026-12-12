@@ -463,6 +463,7 @@ async fn turn_completed_carries_usage_from_the_ledger() {
             started_at: Utc::now(),
             finished_at: Utc::now(),
             estimated: false,
+            paid_by: nanode_control::seams::PaidBy::Server,
         })
         .await
         .unwrap();

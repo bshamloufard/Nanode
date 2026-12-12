@@ -8,6 +8,7 @@ use uuid::Uuid;
 use crate::core::Core;
 use crate::seams::{
     GateError, ModelCall, ProxyBackend, PushedBranch, RefUpdate, RepoAccess, RepoName, ThreadGrant,
+    UserCredential,
 };
 use crate::store::StoreError;
 use crate::tokens::Claims;
@@ -198,6 +199,34 @@ impl ProxyBackend for StoreBackend {
         }
         tracing::debug!(%thread_id, status = call.status, "model call recorded");
         Ok(())
+    }
+
+    async fn model_credential(
+        &self,
+        user_id: Uuid,
+        provider: &nanode_proto::ModelProvider,
+    ) -> Result<UserCredential, GateError> {
+        crate::model_accounts::credential(&self.core, user_id, provider)
+            .await
+            .map_err(|e| {
+                tracing::warn!(%user_id, provider = provider.as_str(), error = %e, "proxy backend: no model credential");
+                GateError::Unavailable
+            })
+    }
+
+    async fn credential_refused(&self, user_id: Uuid, provider: &nanode_proto::ModelProvider, stored: &[u8]) {
+        match self
+            .core
+            .store
+            .model_account_refused(user_id, provider.as_str(), stored)
+            .await
+        {
+            Ok(true) => {
+                tracing::info!(%user_id, provider = provider.as_str(), "the provider refused a model account")
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(%user_id, error = %e, "marking a refused model account failed"),
+        }
     }
 
     async fn repo_access(&self, user_id: Uuid, repo: &RepoName) -> Result<RepoAccess, GateError> {

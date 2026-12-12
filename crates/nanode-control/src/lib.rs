@@ -40,6 +40,7 @@ pub mod tokens;
 // Security-boundary modules (docs/specs/p1-proxies.md).
 pub mod git_proxy;
 pub mod github;
+pub mod model_accounts;
 pub mod model_proxy;
 pub mod models;
 pub mod pricing;

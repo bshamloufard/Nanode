@@ -250,28 +250,29 @@ fn whole_config_checks(
     daytona: Option<&nanode_sandbox::daytona::DaytonaProvider>,
 ) -> Vec<(Feature, Result<(), ConfigError>)> {
     let invalid = |name: &'static str, why: String| ConfigError::Invalid { name, why };
-    let mut checks = Vec::new();
-
-    checks.push((
-        Feature::Service,
-        config
-            .token_signer()
-            .map(drop)
-            .map_err(|e| invalid("DAEMON_TOKEN_SIGNING_KEY", e.to_string())),
-    ));
-    checks.push((
-        Feature::Database,
-        sqlx::postgres::PgConnectOptions::from_str(config.database_url.expose())
-            .map(drop)
-            // sqlx's message may quote the URL, password and all.
-            .map_err(|_| invalid("DATABASE_URL", "not a Postgres connection URL".to_owned())),
-    ));
-    checks.push((
-        Feature::Model,
-        crate::pricing::PriceTable::load(config.anthropic.pricing_table_path.as_deref())
-            .map(drop)
-            .map_err(|e| invalid("PRICING_TABLE_PATH", e.to_string())),
-    ));
+    let mut checks = vec![
+        (
+            Feature::Service,
+            config
+                .token_signer()
+                .map(drop)
+                .map_err(|e| invalid("DAEMON_TOKEN_SIGNING_KEY", e.to_string())),
+        ),
+        (
+            Feature::Database,
+            sqlx::postgres::PgConnectOptions::from_str(config.database_url.expose())
+                .map(drop)
+                // sqlx's message may quote the URL, password and all.
+                .map_err(|_| invalid("DATABASE_URL", "not a Postgres connection URL".to_owned())),
+        ),
+        (
+            Feature::Model,
+            crate::pricing::PriceTable::load(config.anthropic.pricing_table_path.as_deref())
+                .map(drop)
+                .map_err(|e| invalid("PRICING_TABLE_PATH", e.to_string())),
+        ),
+        (Feature::Model, config.model_access()),
+    ];
 
     // The sandbox: rates for the configured machine, and a size the
     // provider has.
@@ -402,7 +403,20 @@ fn scrubber(get: &dyn Fn(&str) -> Option<String>) -> impl Fn(&str) -> String {
 /// off. Only what is derived, never a value.
 fn detail(feature: Feature, config: &Config, get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     let text = match feature {
-        Feature::Service | Feature::Database | Feature::Model => String::new(),
+        Feature::Service | Feature::Database => String::new(),
+        Feature::Model => {
+            let mut said = Vec::new();
+            if config.anthropic.api_key.is_none() {
+                said.push("no server Anthropic key: users run models on their own accounts only");
+            }
+            if config.secrets_keys.is_none() {
+                said.push("no secrets key: users cannot connect model accounts");
+            }
+            if config.openai.chatgpt_sign_in {
+                said.push("ChatGPT sign-in on");
+            }
+            said.join("; ")
+        }
         Feature::SignIn => {
             if config.auth.legacy_hs256_secret.is_some() {
                 "legacy HS256 secret set".to_owned()

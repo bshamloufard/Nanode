@@ -87,6 +87,55 @@ pub struct ModelUsage {
     pub cache_write_tokens: i64,
 }
 
+/// Who paid for a model call (data-model.md, `usage_ledger.paid_by`;
+/// decision 0031, rule 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaidBy {
+    /// The server's own key.
+    Server,
+    /// The user's own API key: priced at list price, counted toward the
+    /// user's budgets.
+    UserKey,
+    /// The user's ChatGPT plan: costs nothing in Nanode's figures.
+    Plan,
+}
+
+impl PaidBy {
+    /// The ledger's value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PaidBy::Server => "server",
+            PaidBy::UserKey => "user_key",
+            PaidBy::Plan => "plan",
+        }
+    }
+}
+
+/// The credential the model proxy adds to one call.
+#[derive(Debug, Clone)]
+pub struct ModelCredential {
+    /// The key or access token. Never logged.
+    pub secret: nanode_proto::Secret,
+    /// Who pays.
+    pub paid_by: PaidBy,
+    /// For a user's stored credential, the nonce it was sealed with, which
+    /// names this write of it ([`ProxyBackend::credential_refused`]).
+    pub stored: Option<Vec<u8>>,
+}
+
+/// What a user has for one provider, as the model proxy asks it.
+#[derive(Debug, Clone)]
+pub enum UserCredential {
+    /// No account of theirs (or none that can be opened): the server's key,
+    /// if any, runs the call.
+    None,
+    /// Their account, ready to use.
+    Usable(ModelCredential),
+    /// Their account, which the provider no longer accepts: refuse the call
+    /// with `model_account_missing`.
+    Refused,
+}
+
 /// One finished model call, for the usage ledger.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelCall {
@@ -113,6 +162,8 @@ pub struct ModelCall {
     /// Whether the call was cut short before the provider's final usage, so
     /// part of `usage` is the proxy's estimate (data-model.md, Usage).
     pub estimated: bool,
+    /// Who paid for it.
+    pub paid_by: PaidBy,
 }
 
 /// What the proxies need from the rest of the control plane.
@@ -127,6 +178,19 @@ pub trait ProxyBackend: Send + Sync {
 
     /// Write one model call to the ledger and the thread's totals.
     async fn record_model_call(&self, call: ModelCall) -> Result<(), GateError>;
+
+    /// The user's credential for `provider`, refreshed first when it is a
+    /// ChatGPT sign-in about to expire (decision 0031).
+    async fn model_credential(
+        &self,
+        user_id: Uuid,
+        provider: &nanode_proto::ModelProvider,
+    ) -> Result<UserCredential, GateError>;
+
+    /// The provider refused the user's stored credential sealed with
+    /// `stored` (a [`ModelCredential::stored`]): the account needs signing
+    /// in again, unless it was replaced since.
+    async fn credential_refused(&self, user_id: Uuid, provider: &nanode_proto::ModelProvider, stored: &[u8]);
 
     /// Whether the user may use the repository now: it is in the user's
     /// linked set, the installation GitHub reports for it is that link's,

@@ -15,8 +15,11 @@ use super::{Committed, Store, StoreResult};
 /// The user's rows the request deletes at once, in an order no foreign key
 /// objects to. The tick deletes them again, with `user_settings`, for any
 /// that appeared since.
-const FIRST_ROWS: [&str; 6] = [
+const FIRST_ROWS: [&str; 9] = [
     "DELETE FROM user_secrets WHERE user_id = $1",
+    "DELETE FROM model_accounts WHERE user_id = $1",
+    "DELETE FROM chatgpt_sign_ins WHERE user_id = $1",
+    "DELETE FROM chatgpt_hosts WHERE user_id = $1",
     "DELETE FROM github_installation_repos WHERE user_id = $1",
     "DELETE FROM github_installations WHERE user_id = $1",
     "DELETE FROM github_links WHERE user_id = $1",

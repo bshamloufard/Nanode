@@ -216,6 +216,23 @@ async fn put_secret(app: &TestApp, token: &str, name: &str, value: &str) {
     assert_eq!(r.status().as_u16(), 204, "{:?}", r.text().await);
 }
 
+/// A model account, a ChatGPT host and a pending sign-in for `user`, as
+/// stored (decision 0031); the values are dummies.
+async fn put_model_rows(app: &TestApp, user: Uuid) {
+    for sql in [
+        "INSERT INTO model_accounts (user_id, provider, kind, label, ciphertext, nonce, key_version)
+         VALUES ($1, 'anthropic', 'api_key', '…dumy', decode(repeat('00', 17), 'hex'), decode(repeat('00', 12), 'hex'), 1)",
+        "INSERT INTO chatgpt_hosts (user_id, host_id) VALUES ($1, 'urn:uuid:' || gen_random_uuid())",
+        "INSERT INTO chatgpt_sign_ins (state_hash, user_id, verifier_nonce, verifier_ciphertext, key_version,
+           oidc_nonce, redirect_uri, client_id, expires_at)
+         VALUES (sha256(gen_random_uuid()::text::bytea), $1, decode(repeat('00', 12), 'hex'),
+           decode(repeat('00', 17), 'hex'), 1, 'n', 'http://127.0.0.1:1/auth/callback', 'dynamic_agent_client',
+           now() + interval '10 minutes')",
+    ] {
+        sqlx::query(sql).bind(user).execute(&app.db.pool).await.unwrap();
+    }
+}
+
 async fn put_device(app: &TestApp, token: &str) -> Uuid {
     let device = Uuid::new_v4();
     let r = app
@@ -244,6 +261,9 @@ async fn rows_of(app: &TestApp, user: Uuid) -> Vec<(&'static str, i64)> {
         "github_installation_repos",
         "github_link_attempts",
         "usage_ledger",
+        "model_accounts",
+        "chatgpt_hosts",
+        "chatgpt_sign_ins",
     ] {
         let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT count(*) FROM {table} WHERE user_id = $1"
@@ -331,6 +351,7 @@ async fn the_request_removes_secrets_link_and_devices_at_once_and_refuses_the_re
     )
     .await;
     put_device(&app, &token).await;
+    put_model_rows(&app, user).await;
     let running = app.thread_with_repo(&token).await;
     let cold = app.thread(&token).await;
     let others = app.thread(&other_token).await;
@@ -341,7 +362,15 @@ async fn the_request_removes_secrets_link_and_devices_at_once_and_refuses_the_re
     assert_eq!(me["limits"]["deletes_sign_in"], false, "no admin key");
     let before = rows_of(&app, other).await;
     let mine = rows_of(&app, user).await;
-    for table in ["user_secrets", "devices", "github_links", "user_settings"] {
+    for table in [
+        "user_secrets",
+        "devices",
+        "github_links",
+        "user_settings",
+        "model_accounts",
+        "chatgpt_hosts",
+        "chatgpt_sign_ins",
+    ] {
         assert!(mine.iter().any(|(t, _)| *t == table), "{table}: {mine:?}");
     }
 
@@ -356,6 +385,9 @@ async fn the_request_removes_secrets_link_and_devices_at_once_and_refuses_the_re
         "github_links",
         "github_installations",
         "github_installation_repos",
+        "model_accounts",
+        "chatgpt_hosts",
+        "chatgpt_sign_ins",
     ] {
         assert!(!rows.iter().any(|(t, _)| *t == table), "{table}: {rows:?}");
     }
@@ -977,8 +1009,12 @@ async fn write_late_rows(app: &TestApp, user: Uuid) {
         )
         .await
         .unwrap();
+    put_model_rows(app, user).await;
     let rows = rows_of(app, user).await;
     for table in [
+        "model_accounts",
+        "chatgpt_hosts",
+        "chatgpt_sign_ins",
         "user_settings",
         "user_secrets",
         "devices",

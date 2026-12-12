@@ -18,10 +18,10 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::test_support::{MemBackend, client, serve};
-use super::{Limits, ModelProxyState, PATH, router_with};
+use super::{Limits, ModelProxyState, OPENAI_PATH, PATH, router_with};
 use crate::config::Config;
 use crate::pricing::PriceTable;
-use crate::seams::{InFlight, ModelCall};
+use crate::seams::{InFlight, ModelCall, ModelCredential, PaidBy, UserCredential};
 use crate::tokens::{TokenKind, TokenSigner};
 
 const MODEL: &str = "claude-opus-5-5";
@@ -1116,4 +1116,279 @@ async fn upstream_headers_that_are_hop_by_hop_do_not_leak() {
     ] {
         assert!(resp.headers().get(name).is_none(), "{name} leaked");
     }
+}
+
+// ---- Model accounts (decision 0031) -------------------------------------------
+
+fn user_key(key: &str, paid_by: PaidBy) -> UserCredential {
+    UserCredential::Usable(ModelCredential {
+        secret: nanode_proto::Secret::new(key),
+        paid_by,
+        stored: Some(vec![7; 12]),
+    })
+}
+
+#[tokio::test]
+async fn a_users_own_key_replaces_the_servers_and_is_charged_at_list_price() {
+    let h = harness(whole_sse).await;
+    h.backend
+        .set_credential("anthropic", user_key("sk-ant-user-own-key", PaidBy::UserKey));
+    let resp = h.post(&body(true)).await;
+    assert_eq!(resp.status(), 200);
+    resp.text().await.unwrap();
+    assert_eq!(h.seen()[0].headers["x-api-key"], "sk-ant-user-own-key");
+    let calls = h.recorded().await;
+    assert_eq!(calls[0].paid_by, PaidBy::UserKey);
+    assert!(calls[0].cost_usd_micros > 0);
+}
+
+#[tokio::test]
+async fn no_account_and_no_server_key_is_model_account_missing() {
+    let h = harness(whole_sse).await;
+    for credential in [UserCredential::None, UserCredential::Refused] {
+        h.backend.set_credential("anthropic", credential);
+        let resp = h.post(&body(true)).await;
+        expect_refusal(resp, 403, "permission_error", "model_account_missing").await;
+    }
+    assert!(h.seen().is_empty(), "nothing reached the provider");
+}
+
+#[tokio::test]
+async fn a_refused_user_key_marks_the_account_and_a_refused_server_key_passes_through() {
+    let h = harness(|_| provider_error(401, None)).await;
+    h.backend
+        .set_credential("anthropic", user_key("sk-ant-revoked", PaidBy::UserKey));
+    let resp = h.post(&body(true)).await;
+    expect_refusal(resp, 403, "permission_error", "model_account_missing").await;
+    assert_eq!(
+        *h.backend.refused.lock().unwrap(),
+        vec![("anthropic".to_owned(), vec![7; 12])]
+    );
+
+    let h = harness(|_| provider_error(401, None)).await;
+    let resp = h.post(&body(true)).await;
+    assert_eq!(resp.status(), 401);
+    assert!(h.backend.refused.lock().unwrap().is_empty());
+}
+
+const OPENAI_MODEL: &str = "gpt-6.2-sol";
+
+fn openai_sse(_: &Seen) -> Response {
+    let text = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"usage\":null}}\n\n\
+        data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi\"}\n\n\
+        data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1000,\
+        \"input_tokens_details\":{\"cached_tokens\":400},\"output_tokens\":50}}}\n\n";
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .header("x-request-id", "req_openai_1")
+        .header("openai-organization", "org-should-not-leak")
+        .header("openai-project", "proj-should-not-leak")
+        .body(Body::from(text))
+        .unwrap()
+}
+
+async fn openai_harness(
+    reply: impl Fn(&Seen) -> Response + Send + Sync + 'static,
+    effort: Option<&str>,
+) -> Harness {
+    let (upstream, seen) = fake_provider(Arc::new(reply)).await;
+    let mut config = Config::for_tests();
+    config.openai.base_url = format!("http://{upstream}/v1").parse().unwrap();
+    let signer = config.token_signer().unwrap();
+    let mut backend = MemBackend::new(OPENAI_MODEL, None);
+    backend.grant.effort = effort.map(str::to_owned);
+    let backend = Arc::new(backend);
+    let in_flight = InFlight::new();
+    let state = ModelProxyState {
+        config: Arc::new(config),
+        signer: signer.clone(),
+        backend: backend.clone(),
+        in_flight: in_flight.clone(),
+        prices: Arc::new(PriceTable::builtin()),
+        http: client(),
+        calls_per_thread: 4,
+    };
+    let proxy = serve(router_with(state, Limits::default())).await;
+    Harness {
+        proxy,
+        backend,
+        seen,
+        signer,
+        in_flight,
+    }
+}
+
+impl Harness {
+    async fn post_openai(&self, body: &str) -> reqwest::Response {
+        client()
+            .post(format!("http://{}{OPENAI_PATH}", self.proxy))
+            .bearer_auth(self.token())
+            .header("content-type", "application/json")
+            .header("openai-organization", "org-of-the-sandbox")
+            .header("session-id", "s-1")
+            .body(body.to_owned())
+            .send()
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn an_openai_call_needs_the_users_account() {
+    let h = openai_harness(openai_sse, None).await;
+    let body = format!(r#"{{"model":"{OPENAI_MODEL}","input":[],"stream":true,"store":false}}"#);
+    let resp = h.post_openai(&body).await;
+    expect_refusal(resp, 403, "permission_error", "model_account_missing").await;
+    assert!(h.seen().is_empty());
+}
+
+#[tokio::test]
+async fn an_openai_key_call_is_metered_less_its_cached_input() {
+    let h = openai_harness(openai_sse, Some("high")).await;
+    h.backend
+        .set_credential("openai", user_key("sk-proj-user", PaidBy::UserKey));
+    let body = format!(
+        r#"{{"model":"{OPENAI_MODEL}","input":[],"stream":true,"store":false,"temperature":0.5,"reasoning":{{"effort":"low"}}}}"#
+    );
+    let resp = h.post_openai(&body).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-request-id"], "req_openai_1");
+    assert!(resp.headers().get("openai-organization").is_none());
+    assert!(resp.headers().get("openai-project").is_none());
+    resp.text().await.unwrap();
+
+    let s = &h.seen()[0];
+    assert_eq!(s.path_and_query, "/v1/responses");
+    assert_eq!(s.headers["authorization"], "Bearer sk-proj-user");
+    for (name, _) in &s.headers {
+        assert!(
+            [
+                "authorization",
+                "content-type",
+                "content-length",
+                "host",
+                "accept",
+                "user-agent"
+            ]
+            .contains(&name.as_str()),
+            "header {name} reached the provider"
+        );
+    }
+    // A key call keeps its fields; the thread's effort is set.
+    let sent: Value = serde_json::from_slice(&s.body).unwrap();
+    assert_eq!(sent["temperature"], 0.5);
+    assert_eq!(sent["reasoning"]["effort"], "high");
+
+    let calls = h.recorded().await;
+    assert_eq!(calls[0].paid_by, PaidBy::UserKey);
+    assert_eq!(calls[0].provider_request_id.as_deref(), Some("req_openai_1"));
+    assert_eq!(
+        (
+            calls[0].usage.input_tokens,
+            calls[0].usage.cache_read_tokens,
+            calls[0].usage.output_tokens
+        ),
+        (600, 400, 50)
+    );
+    assert!(!calls[0].estimated);
+    assert!(calls[0].cost_usd_micros > 0);
+}
+
+#[tokio::test]
+async fn a_plan_call_is_made_plan_shaped_and_costs_nothing() {
+    let h = openai_harness(openai_sse, None).await;
+    h.backend
+        .set_credential("openai", user_key("fake-access-token", PaidBy::Plan));
+    let body = format!(
+        r#"{{"model":"{OPENAI_MODEL}","input":[],"stream":false,"store":true,"temperature":0.5,"max_output_tokens":10,"previous_response_id":"r1","metadata":{{}}}}"#
+    );
+    let resp = h.post_openai(&body).await;
+    assert_eq!(resp.status(), 200);
+    resp.text().await.unwrap();
+    let s = &h.seen()[0];
+    assert_eq!(s.headers["authorization"], "Bearer fake-access-token");
+    let sent: Value = serde_json::from_slice(&s.body).unwrap();
+    assert_eq!(
+        sent,
+        serde_json::json!({"model": OPENAI_MODEL, "input": [], "stream": true, "store": false})
+    );
+    let calls = h.recorded().await;
+    assert_eq!(calls[0].paid_by, PaidBy::Plan);
+    assert_eq!(calls[0].cost_usd_micros, 0);
+    assert_eq!(calls[0].usage.output_tokens, 50);
+}
+
+#[tokio::test]
+async fn a_plan_that_is_not_eligible_marks_the_account_and_its_usage_limit_passes_through() {
+    let not_eligible = |_: &Seen| {
+        Response::builder()
+            .status(403)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"error":{"code":"subscription_sharing_user_not_eligible","message":"no"}}"#,
+            ))
+            .unwrap()
+    };
+    let h = openai_harness(not_eligible, None).await;
+    h.backend
+        .set_credential("openai", user_key("fake-access-token", PaidBy::Plan));
+    let body = format!(r#"{{"model":"{OPENAI_MODEL}","input":[]}}"#);
+    let resp = h.post_openai(&body).await;
+    expect_refusal(resp, 403, "permission_error", "model_account_missing").await;
+    assert_eq!(h.backend.refused.lock().unwrap().len(), 1);
+
+    // An admission refusal that names nothing of the account passes on.
+    let admission = |_: &Seen| {
+        Response::builder()
+            .status(403)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"detail":"not now"}"#))
+            .unwrap()
+    };
+    let h = openai_harness(admission, None).await;
+    h.backend
+        .set_credential("openai", user_key("fake-access-token", PaidBy::Plan));
+    let resp = h.post_openai(&body).await;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(resp.text().await.unwrap(), r#"{"detail":"not now"}"#);
+    assert!(h.backend.refused.lock().unwrap().is_empty());
+
+    let limited = |_: &Seen| {
+        Response::builder()
+            .status(429)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"limit"}}"#,
+            ))
+            .unwrap()
+    };
+    let h = openai_harness(limited, None).await;
+    h.backend
+        .set_credential("openai", user_key("fake-access-token", PaidBy::Plan));
+    let resp = h.post_openai(&body).await;
+    assert_eq!(resp.status(), 429);
+    assert!(
+        resp.text()
+            .await
+            .unwrap()
+            .contains("subscription_sharing_usage_limit_exceeded")
+    );
+}
+
+#[tokio::test]
+async fn each_route_takes_only_its_providers_models() {
+    // An OpenAI thread on the Anthropic route.
+    let h = openai_harness(openai_sse, None).await;
+    let resp = h
+        .post(&format!(
+            r#"{{"model":"{OPENAI_MODEL}","max_tokens":5,"messages":[]}}"#
+        ))
+        .await;
+    expect_refusal(resp, 400, "invalid_request_error", "unknown_model").await;
+    // An Anthropic thread on the OpenAI route.
+    let h = harness(whole_sse).await;
+    h.backend
+        .set_credential("openai", user_key("sk-proj-user", PaidBy::UserKey));
+    let resp = h.post_openai(&body(true)).await;
+    expect_refusal(resp, 400, "invalid_request_error", "unknown_model").await;
 }

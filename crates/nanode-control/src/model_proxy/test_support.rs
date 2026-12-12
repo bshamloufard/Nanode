@@ -1,16 +1,19 @@
 //! Shared by the proxies' tests: an in-memory `ProxyBackend`, serving a
 //! router on port 0, and an HTTP client that ignores the system proxy.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use async_trait::async_trait;
 use axum::Router;
+use nanode_proto::{ModelProvider, Secret};
 use uuid::Uuid;
 
 use crate::seams::{
-    GateError, ModelCall, ProxyBackend, PushedBranch, RefUpdate, RepoAccess, RepoName, ThreadGrant,
+    GateError, ModelCall, ModelCredential, PaidBy, ProxyBackend, PushedBranch, RefUpdate, RepoAccess,
+    RepoName, ThreadGrant, UserCredential,
 };
 use crate::tokens::Claims;
 
@@ -30,7 +33,16 @@ pub(crate) struct MemBackend {
     pub pushed: Mutex<Vec<(Uuid, String, Vec<PushedBranch>)>>,
     /// Approved, unused `push_default_branch` approvals.
     pub approvals: Mutex<Vec<MemApproval>>,
+    /// What `model_credential` answers, by provider; a provider missing
+    /// answers `UserCredential::None`. Anthropic starts with the test
+    /// configuration's server key.
+    pub credentials: Mutex<HashMap<String, UserCredential>>,
+    /// `credential_refused` calls: provider and stored nonce.
+    pub refused: Mutex<Vec<(String, Vec<u8>)>>,
 }
+
+/// The test configuration's server key.
+pub(crate) const SERVER_KEY: &str = "sk-ant-fake-nanode-tests";
 
 /// The details of an approved `push_default_branch` approval.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +75,24 @@ impl MemBackend {
             access_fails: AtomicBool::new(false),
             pushed: Mutex::new(Vec::new()),
             approvals: Mutex::new(Vec::new()),
+            credentials: Mutex::new(HashMap::from([(
+                "anthropic".to_owned(),
+                UserCredential::Usable(ModelCredential {
+                    secret: Secret::new(SERVER_KEY),
+                    paid_by: PaidBy::Server,
+                    stored: None,
+                }),
+            )])),
+            refused: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Answer `credential` for `provider` from now on.
+    pub(crate) fn set_credential(&self, provider: &str, credential: UserCredential) {
+        self.credentials
+            .lock()
+            .unwrap()
+            .insert(provider.to_owned(), credential);
     }
 
     pub(crate) fn calls(&self) -> Vec<ModelCall> {
@@ -96,6 +125,27 @@ impl ProxyBackend for MemBackend {
     async fn record_model_call(&self, call: ModelCall) -> Result<(), GateError> {
         self.calls.lock().unwrap().push(call);
         Ok(())
+    }
+
+    async fn model_credential(
+        &self,
+        _user_id: Uuid,
+        provider: &ModelProvider,
+    ) -> Result<UserCredential, GateError> {
+        Ok(self
+            .credentials
+            .lock()
+            .unwrap()
+            .get(provider.as_str())
+            .cloned()
+            .unwrap_or(UserCredential::None))
+    }
+
+    async fn credential_refused(&self, _user_id: Uuid, provider: &ModelProvider, stored: &[u8]) {
+        self.refused
+            .lock()
+            .unwrap()
+            .push((provider.as_str().to_owned(), stored.to_vec()));
     }
 
     async fn repo_access(&self, user_id: Uuid, repo: &RepoName) -> Result<RepoAccess, GateError> {

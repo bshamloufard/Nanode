@@ -543,6 +543,7 @@ fn markers_that_read() -> Vec<(String, String)> {
             "GITHUB_APP_ID" => "12345".to_owned(),
             "APNS_TEAM_ID" => "TEAM000001".to_owned(),
             "APNS_KEY_ID" => "KEY0000001".to_owned(),
+            "NANODE_CHATGPT_SIGN_IN" => "on".to_owned(),
             // Two forms of one setting; one is set.
             "SECRETS_ENCRYPTION_KEYS" => continue,
             "SECRETS_ENCRYPTION_KEY" => sealing.clone(),
@@ -592,11 +593,12 @@ fn no_value_is_printed_when_variables_are_missing() {
     let report = check(&lookup(&vars));
     let text = report.render();
     assert!(!report.would_start());
+    // The model feature has no required variable: ANTHROPIC_API_KEY, kept
+    // here, is optional (decision 0031).
     for feature in [
         Feature::Service,
         Feature::Database,
         Feature::SignIn,
-        Feature::Model,
         Feature::Sandbox,
     ] {
         assert!(

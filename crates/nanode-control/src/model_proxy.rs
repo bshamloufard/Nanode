@@ -1,19 +1,31 @@
-//! The model proxy: `POST /v1/proxy/anthropic/v1/messages`.
+//! The model proxy: `POST /v1/proxy/anthropic/v1/messages` and
+//! `POST /v1/proxy/openai/v1/responses`.
 //!
-//! The sandbox's forwarder calls this with a proxy token. The proxy checks
-//! the token, the thread and the budget, checks the body's model, swaps in
-//! the real model key, forwards to the provider, streams the answer back as
-//! it arrives and writes one usage-ledger row per call, however the call
-//! ends (`docs/specs/p1-proxies.md`, `docs/contracts/daemon-protocol.md`).
+//! The sandbox's forwarder calls these with a proxy token. The proxy checks
+//! the token, the thread and the budget, checks the body's model, adds the
+//! user's credential for the provider (their key, their ChatGPT sign-in's
+//! access token, or for Anthropic the server's key when they have no
+//! account; decision 0031), forwards to the provider, streams the answer
+//! back as it arrives and writes one usage-ledger row per call, however the
+//! call ends (`docs/specs/p1-proxies.md`, `docs/contracts/daemon-protocol.md`).
 //!
 //! What crosses the boundary, and nothing else:
 //!
-//! - upstream: the body (changed only by decision 0010's thinking step),
-//!   `anthropic-version`, the `anthropic-beta` values on
-//!   `ANTHROPIC_ALLOWED_BETAS`, the real key, `content-type`.
-//!   No other client header, and not the query string.
+//! - upstream, Anthropic: the body (changed only by decision 0010's thinking
+//!   step and the thread's effort), `anthropic-version`, the
+//!   `anthropic-beta` values on `ANTHROPIC_ALLOWED_BETAS`, the credential as
+//!   `x-api-key`, `content-type`.
+//! - upstream, OpenAI: the body (changed only by the thread's effort and,
+//!   on a ChatGPT plan, the plan's rules), the credential as a bearer token,
+//!   `content-type`.
+//! - No other client header, and not the query string.
 //! - back: the provider's status, body and headers, less hop-by-hop headers,
 //!   cookies and the headers that name the account.
+//!
+//! With no usable credential the call is refused with 403
+//! `model_account_missing`. When the provider refuses a user's credential
+//! (401, or a plan's `subscription_sharing_user_not_eligible`), the account
+//! is marked `needs_sign_in` and the call answers the same 403.
 //!
 //! A thread may have `calls_per_thread` calls in flight; more are refused
 //! with 429 `rate_limited` before any database work. A call the client
@@ -35,13 +47,13 @@ use bytes::{Bytes, BytesMut};
 use chrono::Utc;
 use futures_util::StreamExt as _;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
-use nanode_proto::codes;
 use nanode_proto::daemon::ModelProxyError;
+use nanode_proto::{ModelProvider, codes};
 use uuid::Uuid;
 
 use crate::config::Config;
 use crate::pricing::PriceTable;
-use crate::seams::{GateError, InFlight, ProxyBackend};
+use crate::seams::{GateError, InFlight, ModelCredential, PaidBy, ProxyBackend, UserCredential};
 use crate::tokens::{TokenKind, TokenSigner};
 
 mod meter;
@@ -53,11 +65,62 @@ pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 
-use meter::{BodyKind, CallInfo, Meter};
+use meter::{BodyKind, CallInfo, Dialect, Meter};
 use stream::{IdleTimeout, Metered};
 
-/// The route.
+/// The Anthropic route.
 pub const PATH: &str = "/v1/proxy/anthropic/v1/messages";
+/// The OpenAI route.
+pub const OPENAI_PATH: &str = "/v1/proxy/openai/v1/responses";
+
+/// The most of an error answer read to tell a refused credential from
+/// other errors.
+const MAX_ERROR_READ: usize = 64 << 10;
+
+/// Which provider's API a route speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wire {
+    Anthropic,
+    OpenAi,
+}
+
+impl Wire {
+    fn provider(self) -> ModelProvider {
+        match self {
+            Wire::Anthropic => ModelProvider::Anthropic,
+            Wire::OpenAi => ModelProvider::Openai,
+        }
+    }
+
+    fn allowed_models(self, config: &Config) -> &[String] {
+        match self {
+            Wire::Anthropic => &config.anthropic.allowed_models,
+            Wire::OpenAi => &config.openai.allowed_models,
+        }
+    }
+
+    fn effort_key(self) -> &'static str {
+        match self {
+            Wire::Anthropic => "output_config",
+            Wire::OpenAi => "reasoning",
+        }
+    }
+
+    fn dialect(self) -> Dialect {
+        match self {
+            Wire::Anthropic => Dialect::Anthropic,
+            Wire::OpenAi => Dialect::OpenAi,
+        }
+    }
+
+    /// The header the provider names its request id in.
+    fn request_id_header(self) -> &'static str {
+        match self {
+            Wire::Anthropic => "request-id",
+            Wire::OpenAi => "x-request-id",
+        }
+    }
+}
 
 /// Largest request body accepted.
 pub const MAX_BODY_BYTES: usize = 32 << 20;
@@ -133,6 +196,7 @@ struct Shared {
 pub(crate) fn router_with(state: ModelProxyState, limits: Limits) -> Router {
     Router::new()
         .route(PATH, post(messages))
+        .route(OPENAI_PATH, post(responses))
         .with_state(Arc::new(Shared { state, limits }))
 }
 
@@ -207,12 +271,30 @@ async fn read_body(body: Body, limit: usize) -> Result<Bytes, Response> {
 }
 
 async fn messages(State(shared): State<Arc<Shared>>, req: Request) -> Response {
-    match handle(&shared, req).await {
+    match handle(&shared, req, Wire::Anthropic).await {
         Ok(r) | Err(r) => r,
     }
 }
 
-async fn handle(shared: &Shared, req: Request) -> Result<Response, Response> {
+async fn responses(State(shared): State<Arc<Shared>>, req: Request) -> Response {
+    match handle(&shared, req, Wire::OpenAi).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+/// 403 `model_account_missing`: no credential to run the call with.
+fn account_missing(provider: &ModelProvider) -> Response {
+    refuse(
+        StatusCode::FORBIDDEN,
+        codes::MODEL_ACCOUNT_MISSING,
+        format!(
+            "No {} account is connected for this user, or the provider stopped accepting it; connect one in Settings.",
+            provider.as_str()
+        ),
+    )
+}
+
+async fn handle(shared: &Shared, req: Request, wire: Wire) -> Result<Response, Response> {
     let s = &shared.state;
     let started_at = Utc::now();
     let (parts, body) = req.into_parts();
@@ -256,6 +338,16 @@ async fn handle(shared: &Shared, req: Request) -> Result<Response, Response> {
             format!("The request body is over {} MiB.", shared.limits.max_body >> 20),
         ));
     }
+    let provider = wire.provider();
+    let credential = match s
+        .backend
+        .model_credential(grant.user_id, &provider)
+        .await
+        .map_err(|e| gate_refusal(&e))?
+    {
+        UserCredential::Usable(c) => c,
+        UserCredential::None | UserCredential::Refused => return Err(account_missing(&provider)),
+    };
     let raw = read_body(body, shared.limits.max_body).await?;
 
     let rewrite_thinking = s.prices.rejects_disabled_thinking(&grant.model);
@@ -263,9 +355,11 @@ async fn handle(shared: &Shared, req: Request) -> Result<Response, Response> {
         raw,
         &request::Rules {
             thread_model: &grant.model,
-            allowed_models: &s.config.anthropic.allowed_models,
+            allowed_models: wire.allowed_models(&s.config),
             rewrite_thinking,
             effort: grant.effort.as_deref(),
+            effort_key: wire.effort_key(),
+            plan: credential.paid_by == PaidBy::Plan,
         },
     )
     .map_err(|r| refuse(StatusCode::BAD_REQUEST, r.code, r.message))?;
@@ -296,17 +390,30 @@ async fn handle(shared: &Shared, req: Request) -> Result<Response, Response> {
         started_at,
         request_bytes: checked.body.len(),
         max_tokens: checked.max_tokens,
+        dialect: wire.dialect(),
+        paid_by: credential.paid_by,
     });
 
     // The call runs in its own task, so a client that goes away before the
     // provider answers does not cancel it half sent: the answer is then
     // dropped as it arrives (a stream stops; a JSON answer is read for its
     // usage), and metered either way.
-    let upstream = upstream_request(s, &parts.headers, checked.body);
+    let upstream = match wire {
+        Wire::Anthropic => anthropic_request(s, &parts.headers, &credential, checked.body),
+        Wire::OpenAi => openai_request(s, &credential, checked.body),
+    };
+    let call = Call {
+        idle: shared.limits.idle,
+        thread_id: grant.thread_id,
+        user_id: grant.user_id,
+        rewritten: checked.rewritten,
+        wire,
+        backend: Arc::clone(&s.backend),
+        credential,
+    };
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let (idle, thread_id, rewritten) = (shared.limits.idle, grant.thread_id, checked.rewritten);
     tokio::spawn(async move {
-        let answer = forward(upstream, meter, idle, thread_id, rewritten).await;
+        let answer = forward(upstream, meter, call).await;
         // A client gone drops the answer here.
         let _ = tx.send(answer);
     });
@@ -334,15 +441,56 @@ fn too_many_calls() -> Response {
     r
 }
 
+/// What [`forward`] needs to know about the call.
+struct Call {
+    idle: Duration,
+    thread_id: Uuid,
+    user_id: Uuid,
+    rewritten: bool,
+    wire: Wire,
+    backend: Arc<dyn ProxyBackend>,
+    credential: ModelCredential,
+}
+
+/// Whether an error answer says the provider no longer takes the user's
+/// credential: any 401 to a credential of the user's, or a plan's
+/// `subscription_sharing_user_not_eligible` (403). Other 403s, such as an
+/// admission refusal, are passed on.
+fn credential_refused(status: StatusCode, credential: &ModelCredential, body: &[u8]) -> bool {
+    if credential.stored.is_none() {
+        return false;
+    }
+    status == StatusCode::UNAUTHORIZED
+        || (status == StatusCode::FORBIDDEN
+            && credential.paid_by == PaidBy::Plan
+            && String::from_utf8_lossy(body).contains("subscription_sharing_user_not_eligible"))
+}
+
+/// An error answer's body, up to [`MAX_ERROR_READ`] bytes.
+async fn error_body(resp: reqwest::Response, idle: Duration) -> Bytes {
+    let mut stream = resp.bytes_stream();
+    let mut buf = BytesMut::new();
+    let read = async {
+        while let Some(Ok(chunk)) = stream.next().await {
+            let room = MAX_ERROR_READ.saturating_sub(buf.len());
+            buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            if buf.len() >= MAX_ERROR_READ {
+                break;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(idle, read).await;
+    buf.freeze()
+}
+
 /// Send the call to the provider and turn its answer into the response for
 /// the client, metered.
 async fn forward(
     upstream: reqwest::RequestBuilder,
     mut meter: Meter,
-    idle: Duration,
-    thread_id: Uuid,
-    rewritten: bool,
+    call: Call,
 ) -> Result<Response, Response> {
+    let (idle, thread_id, rewritten) = (call.idle, call.thread_id, call.rewritten);
     let sent = tokio::time::timeout(idle, upstream.send()).await;
     let resp = match sent {
         Ok(Ok(resp)) => resp,
@@ -370,7 +518,7 @@ async fn forward(
     let status = resp.status();
     let request_id = resp
         .headers()
-        .get("request-id")
+        .get(call.wire.request_id_header())
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     tracing::info!(
@@ -378,6 +526,7 @@ async fn forward(
         status = status.as_u16(),
         request_id = request_id.as_deref().unwrap_or(""),
         rewritten,
+        paid_by = call.credential.paid_by.as_str(),
         "model proxy: provider answered"
     );
     if status.is_redirection() {
@@ -410,6 +559,27 @@ async fn forward(
     meter.answered(status.as_u16(), request_id, kind);
 
     let headers = response_headers(resp.headers());
+    if (status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN)
+        && call.credential.stored.is_some()
+    {
+        // Read, to tell a refused credential from other errors.
+        let body = error_body(resp, idle).await;
+        drop(meter);
+        let provider = call.wire.provider();
+        if credential_refused(status, &call.credential, &body) {
+            if let Some(stored) = &call.credential.stored {
+                call.backend
+                    .credential_refused(call.user_id, &provider, stored)
+                    .await;
+            }
+            tracing::info!(%thread_id, status = status.as_u16(), "model proxy: the provider refused the user's credential");
+            return Err(account_missing(&provider));
+        }
+        let mut out = Response::new(Body::from(body));
+        *out.status_mut() = status;
+        *out.headers_mut() = headers;
+        return Ok(out);
+    }
     let body = Metered::new(IdleTimeout::new(resp.bytes_stream(), idle), meter);
     let mut out = Response::new(Body::from_stream(body));
     *out.status_mut() = status;
@@ -417,7 +587,12 @@ async fn forward(
     Ok(out)
 }
 
-fn upstream_request(s: &ModelProxyState, client: &HeaderMap, body: Bytes) -> reqwest::RequestBuilder {
+fn anthropic_request(
+    s: &ModelProxyState,
+    client: &HeaderMap,
+    credential: &ModelCredential,
+    body: Bytes,
+) -> reqwest::RequestBuilder {
     let url = format!(
         "{}/v1/messages",
         s.config.anthropic.base_url.as_str().trim_end_matches('/')
@@ -434,9 +609,23 @@ fn upstream_request(s: &ModelProxyState, client: &HeaderMap, body: Bytes) -> req
     if let Some(betas) = allowed_betas(client, &s.config.anthropic.allowed_betas) {
         headers.insert(HeaderName::from_static("anthropic-beta"), betas);
     }
-    if let Ok(mut key) = HeaderValue::from_str(s.config.anthropic.api_key.expose()) {
+    if let Ok(mut key) = HeaderValue::from_str(credential.secret.expose()) {
         key.set_sensitive(true);
         headers.insert(HeaderName::from_static("x-api-key"), key);
+    }
+    s.http.post(url).headers(headers).body(body)
+}
+
+fn openai_request(s: &ModelProxyState, credential: &ModelCredential, body: Bytes) -> reqwest::RequestBuilder {
+    let url = format!(
+        "{}/responses",
+        s.config.openai.base_url.as_str().trim_end_matches('/')
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if let Ok(mut auth) = HeaderValue::from_str(&format!("Bearer {}", credential.secret.expose())) {
+        auth.set_sensitive(true);
+        headers.insert(header::AUTHORIZATION, auth);
     }
     s.http.post(url).headers(headers).body(body)
 }
@@ -490,6 +679,8 @@ fn response_headers(upstream: &HeaderMap) -> HeaderMap {
                 | "set-cookie"
         ) || n.starts_with("anthropic-organization")
             || n.starts_with("anthropic-workspace")
+            || n.starts_with("openai-organization")
+            || n.starts_with("openai-project")
             || n.starts_with("x-nanode-")
             || named_by_connection.iter().any(|c| c == n);
         if !dropped {

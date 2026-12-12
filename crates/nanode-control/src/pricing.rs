@@ -3,7 +3,11 @@
 //! Prices are kept as integer micro-dollars per million tokens, so a cost is
 //! exact integer arithmetic, rounded up once at the end. The built-in table
 //! holds the first-party list prices read from
-//! <https://platform.claude.com/docs/en/about-claude/pricing> on 2026-12-03;
+//! <https://platform.claude.com/docs/en/about-claude/pricing> on 2026-12-03,
+//! and OpenAI's list prices as Pi 1.7.0's model data records them
+//! (`pi-ai/dist/providers/data/openai.json`, read 2026-12-11; not checked
+//! against OpenAI's pricing page). OpenAI reports one kind of cache write,
+//! priced here as the 5-minute one;
 //! a JSON file named by `PRICING_TABLE_PATH` replaces or adds whole model
 //! entries (format below).
 //!
@@ -234,6 +238,56 @@ fn builtin() -> HashMap<String, ModelPrices> {
     );
     // Older than 4.6: no US-only surcharge.
     m.insert("claude-haiku-4-5".into(), entry(haiku_4_5, None, 1000, false));
+
+    // OpenAI (module docs): one cache-write price, in both columns. A
+    // prompt over 272,000 tokens pays the higher tier.
+    let openai = |input: f64, cache_write: f64, cache_read: f64, output: f64, long: Prices| ModelPrices {
+        long_context: Some(LongContext {
+            above_prompt_tokens: 272_000,
+            prices: long,
+        }),
+        ..entry(
+            prices(
+                usd!(input),
+                usd!(cache_write),
+                usd!(cache_write),
+                usd!(cache_read),
+                usd!(output),
+            ),
+            None,
+            1000,
+            false,
+        )
+    };
+    let long = |input: f64, cache_write: f64, cache_read: f64, output: f64| {
+        prices(
+            usd!(input),
+            usd!(cache_write),
+            usd!(cache_write),
+            usd!(cache_read),
+            usd!(output),
+        )
+    };
+    m.insert(
+        "gpt-6.2-astra".into(),
+        openai(8.0, 10.0, 0.40, 40.0, long(16.0, 20.0, 0.80, 60.0)),
+    );
+    m.insert(
+        "gpt-6.2-sol".into(),
+        openai(2.0, 2.50, 0.10, 10.0, long(4.0, 5.0, 0.20, 15.0)),
+    );
+    m.insert(
+        "gpt-6.1-sol".into(),
+        openai(2.0, 2.50, 0.10, 10.0, long(4.0, 5.0, 0.20, 15.0)),
+    );
+    m.insert(
+        "gpt-6.1-terra".into(),
+        openai(1.0, 1.25, 0.05, 5.0, long(2.0, 2.50, 0.10, 7.50)),
+    );
+    m.insert(
+        "gpt-6-luna".into(),
+        openai(0.10, 0.125, 0.01, 0.50, long(0.20, 0.25, 0.02, 0.75)),
+    );
     m
 }
 

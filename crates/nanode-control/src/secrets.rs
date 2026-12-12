@@ -86,13 +86,21 @@ impl std::fmt::Debug for KeyRing {
     }
 }
 
+/// The associated data of a value sealed for one use: `prefix` names the
+/// use (it ends in a NUL), then the user's id, then what the value is
+/// within that use. A row copied to another user, name or use does not
+/// open.
+pub fn aad_for(prefix: &[u8], user_id: Uuid, name: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(prefix.len() + 16 + name.len());
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(user_id.as_bytes());
+    out.extend_from_slice(name);
+    out
+}
+
 /// The associated data of a user's secret.
 fn aad(user_id: Uuid, name: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(AAD_PREFIX.len() + 16 + name.len());
-    out.extend_from_slice(AAD_PREFIX);
-    out.extend_from_slice(user_id.as_bytes());
-    out.extend_from_slice(name.as_bytes());
-    out
+    aad_for(AAD_PREFIX, user_id, name.as_bytes())
 }
 
 /// One key from its base64 text. The error never holds the text.
@@ -193,10 +201,21 @@ impl KeyRing {
     /// Seal `value` as `name` of `user_id`, under the current key, with a
     /// fresh random nonce.
     pub fn seal(&self, user_id: Uuid, name: &str, value: &str) -> Result<SealedSecret, CipherError> {
+        self.seal_with(&aad(user_id, name), value)
+    }
+
+    /// Open a value stored as `name` of `user_id`.
+    pub fn open(&self, user_id: Uuid, name: &str, sealed: &SealedSecret) -> Result<Secret, CipherError> {
+        self.open_with(&aad(user_id, name), sealed)
+    }
+
+    /// Seal `value` with the associated data `aad` ([`aad_for`]), under
+    /// the current key, with a fresh random nonce.
+    pub fn seal_with(&self, aad: &[u8], value: &str) -> Result<SealedSecret, CipherError> {
         let (&key_version, key) = self.keys.iter().next_back().ok_or(CipherError::SealFailed)?;
         let mut in_out = value.as_bytes().to_vec();
         let nonce = key
-            .seal_in_place_append_tag(Aad::from(aad(user_id, name)), &mut in_out)
+            .seal_in_place_append_tag(Aad::from(aad), &mut in_out)
             .map_err(|_| CipherError::SealFailed)?;
         Ok(SealedSecret {
             ciphertext: in_out,
@@ -205,8 +224,8 @@ impl KeyRing {
         })
     }
 
-    /// Open a value stored as `name` of `user_id`.
-    pub fn open(&self, user_id: Uuid, name: &str, sealed: &SealedSecret) -> Result<Secret, CipherError> {
+    /// Open a value sealed with the associated data `aad`.
+    pub fn open_with(&self, aad: &[u8], sealed: &SealedSecret) -> Result<Secret, CipherError> {
         let key = self
             .keys
             .get(&sealed.key_version)
@@ -218,11 +237,7 @@ impl KeyRing {
             .map_err(|_| CipherError::DoesNotOpen)?;
         let mut in_out = sealed.ciphertext.clone();
         let plain = key
-            .open_in_place(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(aad(user_id, name)),
-                &mut in_out,
-            )
+            .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(aad), &mut in_out)
             .map_err(|_| CipherError::DoesNotOpen)?;
         let len = plain.len();
         in_out.truncate(len);

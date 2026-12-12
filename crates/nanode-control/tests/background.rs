@@ -1195,7 +1195,7 @@ async fn a_started_thread_drops_an_effort_its_model_no_longer_takes() {
     open_turn(&app, &mut d, parent, 1).await;
     let child = started_id(&request(&mut d, 1, "k-1", "thread.start", start_params("t")).await);
     let child = row(&app, child).await;
-    assert_eq!(child.model, app.core.config.anthropic.default_model);
+    assert_eq!(child.model, app.core.config.default_model);
     assert_eq!(child.effort, None);
 }
 
@@ -1297,7 +1297,7 @@ async fn create_thread_takes_a_parent() {
                 user_id: user,
                 title: "t".to_owned(),
                 repo: None,
-                model: app.core.config.anthropic.default_model.clone(),
+                model: app.core.config.default_model.clone(),
                 effort: None,
                 message: None,
                 parent_thread_id: Some(gone),

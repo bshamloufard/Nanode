@@ -504,7 +504,7 @@ impl System {
         // knows. The list itself is tested in nanode-control's client tests.
         config.auth.allowed_users = nanode_control::auth::AllowedUsers::Anyone;
         config.anthropic.base_url = anthropic.base_url().clone();
-        config.anthropic.api_key = Secret::new(anthropic.api_key());
+        config.anthropic.api_key = Some(Secret::new(anthropic.api_key()));
         config.github_api_url = github.api_url().clone();
         config.github_git_url = github.git_url().clone();
         config.github_app = Some(GitHubAppConfig {

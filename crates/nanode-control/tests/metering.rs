@@ -22,7 +22,7 @@ use nanode_control::capsule::{CapsuleLimits, CapsuleThread, Capsules, service};
 use nanode_control::metering::{RateTable, meter_running, meter_running_to};
 use nanode_control::objects::ObjectStore;
 use nanode_control::objects::memory::MemoryStore;
-use nanode_control::seams::{GateError, ModelCall, ModelUsage, ThreadGrant};
+use nanode_control::seams::{GateError, ModelCall, ModelUsage, PaidBy, ThreadGrant};
 use nanode_control::store::{DueThreads, Store};
 use nanode_control::tokens::TokenKind;
 use nanode_fakes::anthropic::{FakeAnthropic, FakeAnthropicConfig, script};
@@ -147,6 +147,7 @@ fn model_call(thread: Uuid, user: Uuid, cost: i64, at: DateTime<Utc>) -> ModelCa
         started_at: at - secs(2),
         finished_at: at,
         estimated: false,
+        paid_by: PaidBy::Server,
     }
 }
 
@@ -1384,7 +1385,7 @@ async fn proxy_app(db: TestDb, calls_per_thread: usize) -> ProxyApp {
         move |c| {
             c.rates_path = Some(path);
             c.anthropic.base_url = base;
-            c.anthropic.api_key = Secret::new(key);
+            c.anthropic.api_key = Some(Secret::new(key));
         },
         None,
     )

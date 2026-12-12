@@ -623,7 +623,13 @@ impl Session {
             abort,
             config: DaemonConfig {
                 model: self.told_model.insert(thread.model.clone()).clone(),
-                models: core.config.anthropic.allowed_models.clone(),
+                models: core.config.models().map(|(m, _)| m.to_owned()).collect(),
+                model_providers: core
+                    .config
+                    .models()
+                    .filter(|(_, p)| *p != nanode_proto::ModelProvider::Anthropic)
+                    .map(|(m, p)| (m.to_owned(), p))
+                    .collect(),
                 repo: thread.repo(),
                 limits: self.limits(),
                 git_user: core.tunables.git_user.clone(),
@@ -2247,24 +2253,18 @@ impl RequestCtx {
     /// the service still offers that model and the model takes that effort;
     /// else the user's default model at its default effort.
     async fn spawn_model(&self, parent: &ThreadRow) -> StoreResult<(String, Option<String>)> {
-        let allowed = &self.core.config.anthropic.allowed_models;
         let model = parent.chosen_model();
         let effort = parent.chosen_effort();
         // The model and its effort, while both are still allowed; else the
         // user's default model at its default effort.
-        if allowed.iter().any(|m| m == model)
+        if self.core.config.model_provider(model).is_some()
             && effort.is_none_or(|e| crate::models::accepts_effort(model, e))
         {
             return Ok((model.to_owned(), effort.map(str::to_owned)));
         }
-        let default = self
-            .core
-            .store
-            .settings(self.user_id)
+        let default = crate::model_accounts::default_model(&self.core, self.user_id)
             .await?
-            .and_then(|s| s.default_model)
-            .filter(|m| allowed.contains(m))
-            .unwrap_or_else(|| self.core.config.anthropic.default_model.clone());
+            .unwrap_or_else(|| self.core.config.default_model.clone());
         Ok((default, None))
     }
 

@@ -146,6 +146,7 @@ pub fn router() -> Router<Core> {
         .merge(crate::push::routes())
         .merge(crate::artifacts::routes())
         .merge(crate::secrets::routes())
+        .merge(crate::model_accounts::routes())
         .merge(crate::files::routes())
         // Phase 6, GitHub: linking, the repository list, webhooks.
         .merge(crate::github::link::routes())
@@ -215,13 +216,16 @@ fn check_branch(name: &str) -> ApiResult<()> {
     }
 }
 
-/// `model` when `GET /v1/models` lists it: a thread may run on no other.
-fn listed_model(core: &Core, model: &str) -> ApiResult<String> {
-    if core.config.anthropic.allowed_models.iter().any(|m| m == model) {
-        Ok(model.to_owned())
-    } else {
-        Err(ApiError::new(ErrorCode::UnknownModel, "No such model."))
+/// `model` when `GET /v1/models` lists it (a thread may run on no other)
+/// and the user can run it now (400 `model_account_missing` when not).
+async fn listed_model(core: &Core, user: Uuid, model: &str) -> ApiResult<String> {
+    if core.config.model_provider(model).is_none() {
+        return Err(ApiError::new(ErrorCode::UnknownModel, "No such model."));
     }
+    if !crate::model_accounts::can_run_model(core, user, model).await? {
+        return Err(crate::model_accounts::account_missing(model));
+    }
+    Ok(model.to_owned())
 }
 
 /// `effort` when `model` takes it; none leaves the model's default.
@@ -236,12 +240,13 @@ fn model_effort(model: &str, effort: Option<&str>) -> ApiResult<Option<String>> 
     }
 }
 
+/// The model of a thread created without one ([`crate::model_accounts::default_model`]),
+/// or 400 `model_account_missing` when the user can run none.
 async fn user_default_model(core: &Core, user: Uuid) -> ApiResult<String> {
-    let settings = core.store.settings(user).await?;
-    Ok(settings
-        .and_then(|s| s.default_model)
-        .filter(|m| core.config.anthropic.allowed_models.contains(m))
-        .unwrap_or_else(|| core.config.anthropic.default_model.clone()))
+    match crate::model_accounts::default_model(core, user).await? {
+        Some(m) => Ok(m),
+        None => Err(crate::model_accounts::account_missing(&core.config.default_model)),
+    }
 }
 
 pub(crate) fn github_failure(e: &GitHubError) -> ApiError {
@@ -281,7 +286,7 @@ async fn create_thread(
         ops::check_message(&m.client_msg_id, &m.text)?;
     }
     let model = match &create.model {
-        Some(m) => listed_model(&core, m)?,
+        Some(m) => listed_model(&core, user, m).await?,
         None => user_default_model(&core, user).await?,
     };
     let effort = model_effort(&model, create.effort.as_deref())?;
@@ -365,7 +370,9 @@ async fn create_thread(
                         }
                     }
                     // The thread exists: the reaper wakes it for its message.
-                    Err(e) => tracing::warn!(thread_id = %thread.id, error = %e, "starting a new thread failed"),
+                    Err(e) => {
+                        tracing::warn!(thread_id = %thread.id, error = %e, "starting a new thread failed")
+                    }
                 }
             }
             Ok((StatusCode::CREATED, Json(thread.to_api())).into_response())
@@ -499,7 +506,7 @@ async fn patch_thread(
         (None, None) => None,
         (model, effort) => {
             let model = match model {
-                Some(m) => listed_model(&core, m)?,
+                Some(m) => listed_model(&core, user, m).await?,
                 None => current.chosen_model().to_owned(),
             };
             let effort = model_effort(&model, effort.as_deref())?;
@@ -652,7 +659,7 @@ fn limits(core: &Core) -> Limits {
 
 async fn settings_of(core: &Core, user: Uuid) -> ApiResult<Settings> {
     let row = core.store.settings(user).await?.ok_or_else(ApiError::internal)?;
-    Ok(row.to_api(&core.config.anthropic.default_model))
+    Ok(row.to_api(&core.config.default_model))
 }
 
 async fn me(State(core): State<Core>, User(user): User) -> ApiResult<Json<Me>> {
@@ -693,13 +700,11 @@ async fn patch_settings(
     }
     rest.check_ranges(&limits(&core))
         .map_err(|code| ApiError::new(code, "A setting is out of its range."))?;
-    if let Some(model) = &patch.default_model
-        && !core.config.anthropic.allowed_models.contains(model)
-    {
-        return Err(ApiError::new(ErrorCode::UnknownModel, "No such model."));
+    if let Some(model) = &patch.default_model {
+        listed_model(&core, user, model).await?;
     }
     let row = core.store.settings(user).await?.ok_or_else(ApiError::internal)?;
-    let mut settings = row.to_api(&core.config.anthropic.default_model);
+    let mut settings = row.to_api(&core.config.default_model);
     patch.apply(&mut settings);
     // A user who never chose a model keeps following the server default.
     let model = patch.default_model.as_deref().or(row.default_model.as_deref());
@@ -714,11 +719,14 @@ async fn patch_settings(
         // A raised cap starts queued threads at once.
         core.slot_freed(user);
     }
-    Ok(Json(saved.to_api(&core.config.anthropic.default_model)))
+    Ok(Json(saved.to_api(&core.config.default_model)))
 }
 
-async fn models(State(core): State<Core>, _user: User) -> Json<ModelList> {
-    Json(ModelList {
-        models: crate::models::list(&core.config.anthropic.allowed_models),
-    })
+async fn models(State(core): State<Core>, User(user): User) -> ApiResult<Json<ModelList>> {
+    let accounts = core.store.model_accounts(user).await?;
+    Ok(Json(ModelList {
+        models: crate::models::list(core.config.models(), |p| {
+            crate::model_accounts::can_run(&core, &accounts, p)
+        }),
+    }))
 }

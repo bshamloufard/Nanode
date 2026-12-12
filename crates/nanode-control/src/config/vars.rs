@@ -93,7 +93,7 @@ impl Feature {
                 "Supabase Auth, which signs users in; no request can be authenticated without it."
             }
             Feature::Model => {
-                "The model provider's key, used by the model proxy and never given to a sandbox; no agent can run without it."
+                "The model providers: Anthropic's and OpenAI's addresses and the models offered, and the server's own Anthropic key, used by the model proxy and never given to a sandbox. Without that key a user runs models only on a model account of their own (Settings), sealed with the secrets key."
             }
             Feature::Sandbox => {
                 "The provider threads' machines run on (Daytona; NANODE_SANDBOX_PROVIDER=local is for development only); no thread can start without it."
@@ -266,12 +266,16 @@ pub const VARS: &[Var] = &[
     var("SUPABASE_SECRET_KEY", F::AccountDeletion, Required).secret(),
     // Model
     var("ANTHROPIC_BASE_URL", F::Model, Optional),
-    var("ANTHROPIC_API_KEY", F::Model, Required)
-        .secret()
-        .stand_in("sk-ant-fake-stand-in"),
+    // Optional: without it, users run Anthropic's models on their own
+    // accounts only (decision 0031).
+    var("ANTHROPIC_API_KEY", F::Model, Optional).secret(),
     var("ANTHROPIC_VERSION_DEFAULT", F::Model, Optional),
     var("ANTHROPIC_ALLOWED_MODELS", F::Model, Optional),
     var("ANTHROPIC_ALLOWED_BETAS", F::Model, Optional),
+    var("OPENAI_BASE_URL", F::Model, Optional),
+    var("OPENAI_AUTH_URL", F::Model, Optional),
+    var("OPENAI_ALLOWED_MODELS", F::Model, Optional),
+    var("NANODE_CHATGPT_SIGN_IN", F::Model, Optional).plain(),
     var("NANODE_DEFAULT_MODEL", F::Model, Optional),
     var("PRICING_TABLE_PATH", F::Model, Optional),
     // Sandbox

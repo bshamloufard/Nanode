@@ -216,6 +216,11 @@ pub async fn verified_daytona(
 /// Build the service: database, providers, the core, every route, and the
 /// background tick. Nothing listens until [`Service::serve`].
 pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
+    config.model_access().map_err(|e| {
+        anyhow::anyhow!(
+            "{e}: set it, or SECRETS_ENCRYPTION_KEY so users can connect model accounts of their own"
+        )
+    })?;
     let config = Arc::new(config);
     crate::secrets::warn_if_unconfigured(&config);
     let http = match deps.http {
@@ -312,6 +317,7 @@ pub async fn build(config: Config, deps: Deps) -> anyhow::Result<Service> {
         push,
         in_flight: in_flight.clone(),
         github_state: crate::github::access::GitHubState::new(http.clone()),
+        model_accounts: crate::model_accounts::ModelAccounts::new(http.clone()),
     });
     let backend: Arc<dyn ProxyBackend> = Arc::new(StoreBackend::new(core.clone()));
     let prices = PriceTable::load(config.anthropic.pricing_table_path.as_deref())
