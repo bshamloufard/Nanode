@@ -335,6 +335,7 @@ fn welcome(shared: &Shared, session_token: &str) -> ControlToDaemon {
         config: DaemonConfig {
             model: "none".to_owned(),
             models: Vec::new(),
+            model_providers: Default::default(),
             repo: None,
             limits: serde_json::Map::new(),
             git_user: GitUser {

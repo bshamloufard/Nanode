@@ -279,6 +279,17 @@ string_enum! {
     }
 }
 
+string_enum! {
+    /// A model provider: who runs a model, and whose account pays for it
+    /// (client-protocol.md, Model accounts).
+    pub enum ModelProvider {
+        /// Anthropic's Messages API.
+        Anthropic => "anthropic",
+        /// OpenAI's Responses API.
+        Openai => "openai",
+    }
+}
+
 /// The id of the terminal the agent's shell commands run in.
 pub const AGENT_TERMINAL_ID: &str = "agent";
 

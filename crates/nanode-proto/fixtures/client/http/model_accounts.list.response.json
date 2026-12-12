@@ -1,0 +1,29 @@
+{
+  "providers": [
+    {
+      "provider": "anthropic",
+      "name": "Anthropic",
+      "methods": ["api_key"],
+      "server_key": true,
+      "account": {
+        "kind": "api_key",
+        "label": "sk-ant-api03…a1b2",
+        "connected_at": "2026-12-10T18:30:00.000Z",
+        "status": "needs_sign_in"
+      }
+    },
+    {
+      "provider": "openai",
+      "name": "OpenAI",
+      "methods": ["chatgpt", "api_key"],
+      "server_key": false,
+      "account": {
+        "kind": "chatgpt",
+        "label": "maya@example.com",
+        "plan": "plus",
+        "connected_at": "2026-12-11T09:00:00.000Z",
+        "status": "ok"
+      }
+    }
+  ]
+}

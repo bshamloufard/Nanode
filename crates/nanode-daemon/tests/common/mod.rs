@@ -1011,6 +1011,7 @@ async fn serve(cp: Cp, socket: WebSocket, bearer: String) {
             config: DaemonConfig {
                 model: MODEL.into(),
                 models: vec![MODEL.into(), OTHER_MODEL.into()],
+                model_providers: Default::default(),
                 repo: inner.repo.clone(),
                 limits: inner.limits.clone(),
                 git_user: GitUser {

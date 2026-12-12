@@ -7,7 +7,8 @@ use uuid::Uuid;
 
 use crate::codes::ErrorCode;
 use crate::common::{
-    ApprovalDecision, ControlHolder, ErrorInfo, MessageMode, RepoRef, TaskInfo, TaskState, ThreadState, Usage,
+    ApprovalDecision, ControlHolder, ErrorInfo, MessageMode, ModelProvider, RepoRef, TaskInfo, TaskState,
+    ThreadState, Usage,
 };
 use crate::events::Event;
 use crate::secret::Secret;
@@ -661,6 +662,11 @@ pub struct ModelInfo {
     pub id: String,
     /// For people.
     pub name: String,
+    /// Who runs it.
+    pub provider: ModelProvider,
+    /// Whether this user can run it now: they have an account of their own
+    /// with its provider connected, or the server has a key for it.
+    pub available: bool,
     /// One line on what it is for; omitted when the server knows none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -674,6 +680,109 @@ pub struct ModelInfo {
     /// Shown first, where a client picks a model; the rest are "more models".
     #[serde(default)]
     pub featured: bool,
+}
+
+/// `GET /v1/model-accounts`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelAccountList {
+    /// One per provider the server runs, in the order a page shows them.
+    pub providers: Vec<ProviderAccount>,
+}
+
+/// A model provider and the user's account with it (client-protocol.md,
+/// Model accounts). What `PUT …/api-key` and `…/chatgpt/finish` return.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderAccount {
+    /// The provider.
+    pub provider: ModelProvider,
+    /// For people: `Anthropic`, `OpenAI`.
+    pub name: String,
+    /// The ways this server lets the user connect, in the order a page
+    /// offers them.
+    pub methods: Vec<ModelAccountKind>,
+    /// Whether the server runs this provider's models on a key of its own
+    /// for users with no account.
+    pub server_key: bool,
+    /// The user's account; absent when they have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<ModelAccount>,
+}
+
+string_enum! {
+    /// How a model account was connected.
+    pub enum ModelAccountKind {
+        /// An API key of the provider's.
+        ApiKey => "api_key",
+        /// A ChatGPT sign-in, whose plan pays.
+        Chatgpt => "chatgpt",
+    }
+}
+
+string_enum! {
+    /// Whether the provider still accepts a model account.
+    pub enum ModelAccountStatus {
+        /// It does, as far as the server knows.
+        Ok => "ok",
+        /// It refused it (a key revoked, a sign-in ended): connect again.
+        NeedsSignIn => "needs_sign_in",
+    }
+}
+
+/// A user's account with a model provider. The credential is never sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelAccount {
+    /// How it was connected.
+    pub kind: ModelAccountKind,
+    /// What a person recognises it by: a key's first characters and last
+    /// four, or a ChatGPT account's email.
+    pub label: String,
+    /// The ChatGPT plan's name as OpenAI writes it, when OpenAI says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// When it was connected.
+    #[serde(with = "crate::time::ts")]
+    pub connected_at: DateTime<Utc>,
+    /// Whether the provider still accepts it.
+    pub status: ModelAccountStatus,
+}
+
+/// `PUT /v1/model-accounts/{provider}/api-key`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutModelApiKey {
+    /// The provider's API key: 1 to 512 bytes, no whitespace.
+    pub key: Secret,
+}
+
+/// `POST /v1/model-accounts/openai/chatgpt`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartChatgptSignIn {
+    /// `http://127.0.0.1:<port>/auth/callback`, where the client listens.
+    pub redirect_uri: String,
+}
+
+/// The answer to `POST /v1/model-accounts/openai/chatgpt`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatgptSignInUrl {
+    /// OpenAI's sign-in page for this attempt. Carries its `state`.
+    pub authorize_url: Secret,
+    /// When the attempt stops working.
+    #[serde(with = "crate::time::ts")]
+    pub expires_at: DateTime<Utc>,
+}
+
+/// `POST /v1/model-accounts/openai/chatgpt/finish`: the query of the
+/// request the browser sent to `redirect_uri`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinishChatgptSignIn {
+    /// The attempt's `state`. Works once.
+    pub state: Secret,
+    /// OpenAI's authorization code.
+    pub code: Secret,
+    /// The client id OpenAI issued, when the query carries one: a first
+    /// sign-in's always does; a later one, which reuses the id issued
+    /// before, may not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
 }
 
 string_enum! {

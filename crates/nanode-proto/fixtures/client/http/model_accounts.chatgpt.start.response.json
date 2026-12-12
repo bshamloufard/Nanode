@@ -1,0 +1,4 @@
+{
+  "authorize_url": "https://auth.openai.com/api/accounts/authorize?client_id=dynamic_agent_client&agent_name_hint=Nanode&ext_agent_host_id=urn%3Auuid%3A6f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e4f&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A54321%2Fauth%2Fcallback&scope=openid+profile+email+offline_access+resource.invoke+chatgpt.tokens.use.direct&resource=https%3A%2F%2Fapi.openai.com%2Fv1&state=nanode-dummy-state&nonce=nanode-dummy-nonce&code_challenge_method=S256&code_challenge=nanode-dummy-challenge",
+  "expires_at": "2026-12-11T09:10:00.000Z"
+}

@@ -1,1 +1,24 @@
-{"models":[{"id":"claude-opus-5-5","name":"Opus 5.5","description":"For complex work and everyday tasks","efforts":["low","medium","high","xhigh","max"],"default_effort":"medium","featured":true},{"id":"claude-opus-4-8","name":"claude-opus-4-8","featured":false}]}
+{
+  "models": [
+    {
+      "id": "claude-opus-5-5",
+      "name": "Opus 5.5",
+      "provider": "anthropic",
+      "available": true,
+      "description": "For complex work and everyday tasks",
+      "efforts": ["low", "medium", "high", "xhigh", "max"],
+      "default_effort": "medium",
+      "featured": true
+    },
+    {
+      "id": "gpt-6.2-sol",
+      "name": "GPT-6.2 Sol",
+      "provider": "openai",
+      "available": false,
+      "efforts": ["low", "medium", "high", "xhigh", "max"],
+      "default_effort": "medium",
+      "featured": true
+    },
+    { "id": "claude-opus-4-8", "name": "claude-opus-4-8", "provider": "anthropic", "available": true, "featured": false }
+  ]
+}

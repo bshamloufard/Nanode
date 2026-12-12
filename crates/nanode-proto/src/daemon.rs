@@ -15,7 +15,7 @@ use crate::client::{DiffResult, FilesResult, TaskList, TaskOutput, TaskStopped};
 use crate::codes::ErrorCode;
 use crate::common::{
     AbortReason, ApprovalDecision, ApprovalKind, ArtifactKind, ControlHolder, DeltaKind, DesktopInfo,
-    ErrorInfo, MessageMode, RepoRef, TaskInfo, TaskState, TerminalInfo,
+    ErrorInfo, MessageMode, ModelProvider, RepoRef, TaskInfo, TaskState, TerminalInfo,
 };
 use crate::events::{Event, EventData, TriggerSource, empty_object, object_or_empty};
 use crate::frame::{FrameError, FrameKind};
@@ -229,6 +229,12 @@ pub struct DaemonConfig {
     /// changes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
+    /// The provider of each model in `model` and `models` that is not
+    /// Anthropic's; a model absent from it is Anthropic's (what a control
+    /// plane before decision 0031 sends). The harness reaches each provider
+    /// through its own forwarder route.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_providers: BTreeMap<String, ModelProvider>,
     /// The thread's repository; omitted for a thread without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<RepoRef>,
