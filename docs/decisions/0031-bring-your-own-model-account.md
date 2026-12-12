@@ -105,14 +105,16 @@ would be impersonating Codex.
 
 ## Considered and not done
 
-- **Pi's "Claude Pro/Max" login, or a pasted `claude setup-token`.**
-  Both put a Claude plan's token in a third party's hands, which
-  Anthropic forbids; the first also impersonates Claude Code.
+- **Pi's "Claude Pro/Max" login, or a pasted `claude setup-token` given
+  to Pi.** Both put a Claude plan's token in a third-party harness,
+  which Anthropic forbids; the first also impersonates Claude Code.
 - **Running the Claude Code program in the sandbox for Claude plans.**
   Anthropic allows it, but it replaces Pi as the harness for those
   threads, and the user's Claude credential would sit inside the
   sandbox, against Nanode's rule that model credentials never enter one.
-  Left as a question for the owner.
+  The owner chose it: decision 0032, where a `claude setup-token` goes
+  only to the unmodified Claude Code in the user's own machines, as an
+  exception to that rule, off unless the deployer turns it on.
 - **Anthropic's linked billing.** It is for Console organizations, not
   plans, needs an OAuth app Anthropic reviews, and client authentication
   through workload identity federation. An API key gives a Console user
