@@ -33,13 +33,13 @@ each item blocks; [.env.example](../.env.example) lists every setting.
 |---|---|---|---|
 | Supabase project | Sign-in, Postgres, Storage for capsules and videos | Free: 1 GB of Storage and **at most 50 MB per file** (Supabase's "File limits" page), while Nanode stores a capsule or a video of up to 512 MiB, so on Free any larger than 50 MB fails to save; a Free project is paused after 7 days of low activity. Pro: $25 a month per organisation, with $10 of compute credits (one Micro instance); 100 GB of Storage included, then $0.021 per GB-month; files up to 500 GB, once the project's file-size limit is raised above 512 MiB (Supabase's "Billing on Supabase" and "File limits" pages) | `SUPABASE_URL`, `DATABASE_URL` (the session pooler, port 5432); for Storage `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` (the service starts without these five, but then nothing is saved: a thread's work lives only as long as its machine, and there are no videos); `SUPABASE_SECRET_KEY` (optional: lets account deletion remove the sign-in too) |
 | Daytona | One machine per thread: a VM (class `linux-vm`, the default), or a container if the account has no VM quota (decision 0021; see [security.md](security.md) for what a container gives up) | $200 of free compute; 2 vCPU and 4 GiB is about $0.17 an hour running ($0.0504 per vCPU-hour, $0.0162 per GiB-hour, Daytona's pricing page; a separate VM price is not published), paused costs disk only. **No spend cap**: Daytona's billing page documents a prepaid wallet with optional automatic top-up, and no cap or budget alert; with automatic top-up off, the balance is the limit (inferred, not stated). Tier 1 (a verified email): 10 vCPU and 10 GiB of memory in the tier table of Daytona's limits page, 20 GiB in the same page's second table; at 4 GiB per machine, 10 GiB runs **two** machines at once. Quotas are counted per sandbox class and per region, and Daytona's troubleshooting page speaks of "a tier upgrade for VM access", so which tier gives VM quota is not stated: the dashboard's Limits page shows it. A custom domain for the control plane needs Tier 3 ($500 top-up) | `DAYTONA_API_KEY`; `DAYTONA_SNAPSHOTS` (required: the snapshot you make from Nanode's sandbox image, see "The sandbox image" below; Daytona's stock snapshots do not contain Nanode's daemon); `DAYTONA_TARGET` (the snapshot's region, `us` or `eu`); `DAYTONA_SANDBOX_CLASS` (`linux-vm`, the default, or `container`; every snapshot must be of that class, and any other value stops the service at start); `NANODE_MAX_SANDBOXES` and `DAYTONA_POOL` set to what the account holds (the default of 20 machines is far above Tier 1). `DAYTONA_ORGANIZATION_ID` is not needed: "An API key belongs to one organization" (Daytona's API keys page); the organisation id is for signing in with a JWT token (Daytona's configuration page) |
-| Anthropic | The model; the key stays in the control plane | Opus 5.5: $4 per million input tokens, $20 per million output | `ANTHROPIC_API_KEY` (optional when `SECRETS_ENCRYPTION_KEY` is set: without it every user connects their own Anthropic key, see "Model accounts" below); `NANODE_CLAUDE_CODE` (Claude Code threads on each user's Claude plan, see "Claude Code" below) |
+| Anthropic | Anthropic's models, on each user's own Claude plan or API key; the server holds no Anthropic key (decision 0033) | Paid by each user (Opus 5.5 on a key: $4 per million input tokens, $20 per million output) | `ANTHROPIC_ALLOWED_MODELS`; `NANODE_CLAUDE_CODE` (Claude Code threads on each user's Claude plan, see "Claude Code" below) |
 | OpenAI (optional) | OpenAI's models, on each user's own key or ChatGPT plan; the server holds no OpenAI key | Paid by each user | `OPENAI_ALLOWED_MODELS`, `NANODE_CHATGPT_SIGN_IN` (see "Model accounts" below); `OPENAI_BASE_URL` and `OPENAI_AUTH_URL` only for tests |
 | GitHub App (yours) | Clone, push, pull requests, CI webhooks | Free | `GITHUB_APP_ID`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET` |
 | Railway | Hosts the control plane | Hobby plan $5 a month, including $5 of usage. The Free plan's services always sleep when idle (Railway's plans page), which stops the control plane's own timers, so it does not suit | `PUBLIC_BASE_URL` (the service's `https://<name>.up.railway.app` address), `PORT` |
 | Apple Developer (optional) | Push notifications | A paid membership | `APNS_TEAM_ID`, `APNS_KEY_ID`, `APNS_PRIVATE_KEY`, `APNS_TOPICS` |
 | None | Who may use the service | Free | `NANODE_ALLOWED_USERS` (see above), `NANODE_MAX_SANDBOXES` |
-| None | Nanode's own keys | Free | `DAEMON_TOKEN_SIGNING_KEY`, `PROXY_TOKEN_SIGNING_KEY`, `CRON_SHARED_SECRET` (each `openssl rand -base64 48`), `SECRETS_ENCRYPTION_KEY` (`openssl rand -base64 32`; keep a copy) |
+| None | Nanode's own keys | Free | `DAEMON_TOKEN_SIGNING_KEY`, `PROXY_TOKEN_SIGNING_KEY`, `CRON_SHARED_SECRET` (each `openssl rand -base64 48`), `SECRETS_ENCRYPTION_KEY` (`openssl rand -base64 32`; keep a copy; required: users' model plans and keys are sealed with it, so no model runs without it) |
 
 Where each value is found (checked against the vendors' documentation
 on 2026-12-04 where a page is named; the dashboard's labels are written
@@ -187,32 +187,34 @@ register it under the account or organisation that owns the repositories.
    webhook secret there and the same value in `GITHUB_WEBHOOK_SECRET`.
    Then install the App on the repositories Nanode may work on.
 
-**Model accounts.** Each user may connect their own account with a model provider in the
-app's settings (decision 0031): an Anthropic or OpenAI API key, or their
-ChatGPT plan. Their calls to that provider then run on it, never on the
-server's key. A user's keys and sign-ins are sealed with
-`SECRETS_ENCRYPTION_KEY`; without it users cannot connect one.
+**Model accounts.** The operator holds no model key (decision 0033):
+every model call runs on the plan or API key of the user who makes it,
+which they connect in the app's settings (decisions 0031 and 0033). For
+each provider a user may connect a plan (a Claude plan, or a ChatGPT
+sign-in) and an API key at once: the plan pays first, and the key takes
+over while the plan is used up. A user with neither for a provider
+cannot run its models. Their plans and keys are sealed with
+`SECRETS_ENCRYPTION_KEY`, which the service does not start without.
 
-- `ANTHROPIC_API_KEY` is the server's key, for users with no Anthropic
-  account of their own. Leave it out and each user must connect one before
-  a Claude model runs. The service refuses to start with neither it nor
-  `SECRETS_ENCRYPTION_KEY`.
+- There is no `ANTHROPIC_API_KEY` any more. One still set is ignored, and
+  `--check-config` says so: unset it. If you ran on it, connect the same
+  key on the Models page as your own; until then your threads stop at
+  their next model call with `model_account_missing`.
 - `OPENAI_ALLOWED_MODELS` lists the OpenAI models users may choose
-  (default `gpt-6.2-astra,gpt-6.2-sol,gpt-6.1-terra,gpt-6-luna`). There is
-  no server OpenAI key: an OpenAI model runs only on a user's own account.
+  (default `gpt-6.2-astra,gpt-6.2-sol,gpt-6.1-terra,gpt-6-luna`).
 - `NANODE_CHATGPT_SIGN_IN` (`on` or `off`, default `off`) offers "Sign in
   with ChatGPT". **Turn it on only for a server you run for yourself.**
   OpenAI's open-source terms for Sign in with ChatGPT cover a host the
   user runs for themselves; a server many people use needs OpenAI's
   approval first (https://openai.com/form/sign-in-with-chatgpt-interest/).
   Calls on a plan count against the plan's own limits
-  (https://chatgpt.com/settings/usage) and cost the ledger nothing.
+  (https://chatgpt.com/settings/usage) and cost the ledger nothing. When
+  OpenAI says the plan is used up, the call goes on on the user's OpenAI
+  key, if they connected one, until the plan resets.
 
 **Claude Code.** `NANODE_CLAUDE_CODE` (`on` or `off`, default `off`)
 lets users connect their Claude plan and run Anthropic-model threads in
-Anthropic's Claude Code (decision 0032). It needs
-`SECRETS_ENCRYPTION_KEY`; `--check-config` says whether a plan can be
-connected. Read before turning it on:
+Anthropic's Claude Code (decision 0032). Read before turning it on:
 
 - **A hosted operator must accept Anthropic's Commercial Terms.**
   Claude Code's legal page says that "preinstalling or running Claude
@@ -223,10 +225,10 @@ connected. Read before turning it on:
 - **The server never pays for Claude Code.** The same page: "Customers
   may not pay for, resell, or intermediate Claude usage on their end
   users' behalf." So a Claude Code thread runs on the user's plan, then
-  on the user's own Anthropic API key, and never on `ANTHROPIC_API_KEY`,
-  even when the user has no key: their turn then ends until the plan
-  resets. A self-hoster who is also the operator connects their own key
-  on the Models page like anyone else.
+  on the user's own Anthropic API key; with no key, their turn ends until
+  the plan resets. The server holds no key of its own to pay with
+  (decision 0033). A self-hoster who is also the operator connects their
+  own key on the Models page like anyone else.
 - **An open question: storing setup tokens.** The user pastes the token
   `claude setup-token` prints, as GitHub Actions keeps it, and the
   server keeps it sealed and gives it only to the user's own machines.
