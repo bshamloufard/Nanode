@@ -61,10 +61,16 @@ credential, never the operator's key.
    user to run `claude setup-token` on their own computer and paste
    what it prints. That is Anthropic's flow; Nanode shows no Claude
    sign-in page of its own and never calls Anthropic with the token. The
-   token is kept sealed like a model key (0031) and goes only into the
-   environment of the `claude` process in that user's own machines, as
-   `CLAUDE_CODE_OAUTH_TOKEN`. It is not in terminals, in Pi, in the
-   secrets list, in a capsule or in a log. The control plane checks only
+   token is kept sealed like a model key (0031) and goes only to the
+   `claude` process in that user's own machines. Not through its
+   environment: the agent's own commands run as the same user and could
+   read `/proc/<pid>/environ`. The daemon writes it on a pipe that
+   `claude` reads through `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`
+   (harness-claude-code.md). That variable is in Claude Code 2.1.346
+   but not in its documentation; if a later version drops it, the
+   documented `CLAUDE_CODE_OAUTH_TOKEN` is the fallback, which Claude
+   Code keeps out of its commands' environment. The token is not in
+   terminals, in Pi, in the secrets list, in a capsule or in a log. The control plane checks only
    its shape (`sk-ant-oat`, no whitespace, at most 512 bytes); the first
    run in a machine is the real check, and a token Anthropic refuses
    marks the plan `needs_sign_in`.
