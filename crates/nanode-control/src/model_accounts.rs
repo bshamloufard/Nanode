@@ -190,6 +190,11 @@ pub fn server_key(core: &Core, provider: &ModelProvider) -> bool {
 /// account is connected and accepted, or they have none and the server has
 /// a key. The model proxy decides the same way ([`credential`]).
 pub fn can_run(core: &Core, accounts: &[ModelAccountRow], provider: &ModelProvider) -> bool {
+    // Without a key ring no account can be opened, and `credential` uses
+    // the server's key alone.
+    if core.config.secrets_keys.is_none() {
+        return server_key(core, provider);
+    }
     match accounts.iter().find(|a| a.provider == provider.as_str()) {
         Some(a) => a.status == "ok",
         None => server_key(core, provider),
@@ -357,7 +362,9 @@ async fn disconnect(
     P(name): P<String>,
 ) -> ApiResult<Response> {
     let provider = provider(&core, &name)?;
-    let ring = ring(&core)?;
+    // No key ring is no reason to keep an account the user wants gone; it
+    // only means the sign-in can't be opened to revoke it.
+    let ring = core.config.secrets_keys.as_ref();
     let Some(row) = core
         .store
         .delete_model_account(user_id, provider.as_str())
@@ -367,6 +374,7 @@ async fn disconnect(
     };
     tracing::info!(%user_id, provider = provider.as_str(), kind = %row.kind, "model account disconnected");
     if row.kind == ModelAccountKind::Chatgpt.as_str()
+        && let Some(ring) = ring
         && let Some(tokens) =
             open_credential(ring, user_id, &provider, &row.sealed).and_then(|s| chatgpt::Tokens::parse(&s))
         && let Some(client_id) = row.client_id
@@ -409,10 +417,12 @@ pub async fn credential(
         return Ok(UserCredential::Refused);
     }
     let Some(secret) = open_credential(ring, user_id, provider, &row.sealed) else {
-        core.store
-            .model_account_refused(user_id, provider.as_str(), &row.sealed.nonce)
-            .await?;
-        return Ok(UserCredential::Refused);
+        // The server's key ring lacks the key it was sealed with: the
+        // operator's to fix (SECRETS_ENCRYPTION_KEYS), not the user's. The
+        // account is left as it is, so it works again once the key is back.
+        tracing::error!(%user_id, provider = provider.as_str(), key_version = row.sealed.key_version,
+            "a model account does not open with this server's keys");
+        return Err(CredentialError::Unreadable);
     };
     if row.kind == ModelAccountKind::ApiKey.as_str() {
         return Ok(UserCredential::Usable(ModelCredential {
@@ -421,7 +431,20 @@ pub async fn credential(
             stored: Some(row.sealed.nonce),
         }));
     }
-    chatgpt::usable_token(core, ring, user_id, row, secret).await
+    // Detached: a refresh rotates the refresh token, so once it starts it
+    // must reach its commit even if the call that asked for it goes away;
+    // dropped halfway, the new token would be lost and the old one spent.
+    let core = core.clone();
+    tokio::spawn(async move {
+        let ring = core
+            .config
+            .secrets_keys
+            .as_ref()
+            .ok_or(CredentialError::Refresh)?;
+        chatgpt::usable_token(&core, ring, user_id, row, secret).await
+    })
+    .await
+    .unwrap_or(Err(CredentialError::Refresh))
 }
 
 /// Why [`credential`] has no answer.
@@ -433,6 +456,9 @@ pub enum CredentialError {
     /// OpenAI's sign-in server did not answer a refresh that was needed.
     #[error("refreshing the ChatGPT sign-in failed")]
     Refresh,
+    /// The account was sealed with a key this server no longer has.
+    #[error("the model account does not open with this server's keys")]
+    Unreadable,
 }
 
 #[cfg(test)]

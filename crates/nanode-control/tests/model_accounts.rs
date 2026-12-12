@@ -292,7 +292,7 @@ async fn key_checks_are_limited_to_ten_a_minute() {
 }
 
 #[tokio::test]
-async fn without_an_encryption_key_only_the_list_answers() {
+async fn without_an_encryption_key_only_listing_and_disconnecting_answer() {
     let db = need_db!();
     let w = start_with(db, FakeOpenAiConfig::default(), |c| c.secrets_keys = None).await;
     let (_, token) = w.app.user();
@@ -308,7 +308,8 @@ async fn without_an_encryption_key_only_the_list_answers() {
         )
         .await;
     assert_eq!(s, 503);
-    assert_eq!(w.app.delete(&token, "/v1/model-accounts/openai").await.0, 503);
+    // An account the user wants gone is not kept for want of a key.
+    assert_eq!(w.app.delete(&token, "/v1/model-accounts/openai").await.0, 204);
 }
 
 #[tokio::test]

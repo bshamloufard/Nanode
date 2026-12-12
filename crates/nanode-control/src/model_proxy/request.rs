@@ -69,7 +69,17 @@ pub(super) struct Rules<'a> {
     pub effort_key: &'static str,
     /// The call runs on a ChatGPT plan: apply its rules ([`PLAN_DROPPED`]).
     pub plan: bool,
+    /// OpenAI's Responses: refuse what OpenAI bills outside the call's
+    /// token usage, which the meter could not see or hold to a budget
+    /// (built-in tools, background runs, stored prompts).
+    pub responses: bool,
 }
+
+/// The tool types a Responses call may declare: the harness's own tools,
+/// run in the sandbox. OpenAI's built-in tools (web search, code
+/// interpreter, file search, image generation, …) bill per use, outside the
+/// usage the meter reads.
+const RESPONSES_TOOL_TYPES: &[&str] = &["function", "custom"];
 
 /// Fields a ChatGPT plan's Responses call refuses, dropped from the body
 /// (OpenAI's rules for using a plan in another app). `service_tier` would
@@ -130,6 +140,26 @@ pub(super) fn check(body: Bytes, rules: &Rules<'_>) -> Result<Checked, Refused> 
             return Err(Refused::invalid(
                 "a tool that names a model is not allowed: a thread calls only its own model.",
             ));
+        }
+        if rules.responses
+            && let Some(kind) = tools
+                .iter()
+                .map(|t| t.kind.as_deref().unwrap_or(""))
+                .find(|k| !RESPONSES_TOOL_TYPES.contains(k))
+        {
+            return Err(Refused::invalid(format!(
+                "tool type {kind:?} is not allowed: only function and custom tools are."
+            )));
+        }
+    }
+    if rules.responses {
+        if top.get("background").is_some_and(|v| v.get().trim() != "false") {
+            return Err(Refused::invalid(
+                "background is not allowed: a call is answered while it runs.",
+            ));
+        }
+        if top.get("prompt").is_some() {
+            return Err(Refused::invalid("prompt (a stored prompt) is not allowed."));
         }
     }
 
@@ -200,6 +230,8 @@ pub(super) fn check(body: Bytes, rules: &Rules<'_>) -> Result<Checked, Refused> 
 struct ToolHead {
     #[serde(default)]
     model: Option<IgnoredAny>,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -313,6 +345,7 @@ mod tests {
                 effort,
                 effort_key: "output_config",
                 plan: false,
+                responses: false,
             },
         )
     }
@@ -331,6 +364,7 @@ mod tests {
                 effort: Some("high"),
                 effort_key: "reasoning",
                 plan: true,
+                responses: true,
             },
         )
         .unwrap();
@@ -353,10 +387,45 @@ mod tests {
                 effort: None,
                 effort_key: "reasoning",
                 plan: true,
+                responses: true,
             },
         )
         .unwrap();
         assert_eq!(out.body, body.as_bytes());
+    }
+
+    #[test]
+    fn a_responses_call_uses_only_what_the_meter_sees() {
+        let allowed = vec!["gpt-6.2-sol".to_owned()];
+        let run = |body: &'static str| {
+            check(
+                Bytes::from_static(body.as_bytes()),
+                &Rules {
+                    thread_model: "gpt-6.2-sol",
+                    allowed_models: &allowed,
+                    rewrite_thinking: false,
+                    effort: None,
+                    effort_key: "reasoning",
+                    plan: false,
+                    responses: true,
+                },
+            )
+        };
+        assert!(run(r#"{"model":"gpt-6.2-sol","tools":[{"type":"function","name":"bash"},{"type":"custom","name":"x"}]}"#).is_ok());
+        assert!(run(r#"{"model":"gpt-6.2-sol","background":false}"#).is_ok());
+        for bad in [
+            r#"{"model":"gpt-6.2-sol","tools":[{"type":"function","name":"bash"},{"type":"web_search"}]}"#,
+            r#"{"model":"gpt-6.2-sol","tools":[{"type":"code_interpreter","container":{"type":"auto"}}]}"#,
+            r#"{"model":"gpt-6.2-sol","tools":[{"name":"untyped"}]}"#,
+            r#"{"model":"gpt-6.2-sol","background":true}"#,
+            r#"{"model":"gpt-6.2-sol","prompt":{"id":"pmpt_1"}}"#,
+        ] {
+            assert_eq!(
+                run(bad).unwrap_err().code,
+                nanode_proto::codes::INVALID_REQUEST,
+                "{bad}"
+            );
+        }
     }
 
     #[test]

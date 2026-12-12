@@ -186,6 +186,29 @@ impl Store {
         Ok(n == 1)
     }
 
+    /// The provider refused the ChatGPT access token sealed with `nonce`:
+    /// treat it as expired, so the next call refreshes it, unless it has
+    /// been refreshed or replaced since. A refresh that fails then is what
+    /// marks the account `needs_sign_in`. `true` when it was marked.
+    pub async fn model_account_token_expired(
+        &self,
+        user_id: Uuid,
+        provider: &str,
+        nonce: &[u8],
+    ) -> StoreResult<bool> {
+        let n = sqlx::query(
+            "UPDATE model_accounts SET access_expires_at = now(), refresh_not_before = NULL, updated_at = now()
+             WHERE user_id = $1 AND provider = $2 AND nonce = $3 AND status = 'ok' AND kind = 'chatgpt'",
+        )
+        .bind(user_id)
+        .bind(provider)
+        .bind(nonce)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n == 1)
+    }
+
     /// Run `f` on the user's account with `provider` while holding its row
     /// (`SELECT … FOR UPDATE`), and write what it decides, so that only one
     /// refresh of the account runs at a time: a second caller waits for the

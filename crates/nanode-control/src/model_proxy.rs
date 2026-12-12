@@ -360,6 +360,7 @@ async fn handle(shared: &Shared, req: Request, wire: Wire) -> Result<Response, R
             effort: grant.effort.as_deref(),
             effort_key: wire.effort_key(),
             plan: credential.paid_by == PaidBy::Plan,
+            responses: wire == Wire::OpenAi,
         },
     )
     .map_err(|r| refuse(StatusCode::BAD_REQUEST, r.code, r.message))?;
@@ -452,18 +453,44 @@ struct Call {
     credential: ModelCredential,
 }
 
-/// Whether an error answer says the provider no longer takes the user's
-/// credential: any 401 to a credential of the user's, or a plan's
-/// `subscription_sharing_user_not_eligible` (403). Other 403s, such as an
-/// admission refusal, are passed on.
-fn credential_refused(status: StatusCode, credential: &ModelCredential, body: &[u8]) -> bool {
-    if credential.stored.is_none() {
-        return false;
+/// What an error answer says about the user's credential.
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    /// The provider no longer takes it: the account needs connecting again.
+    Account,
+    /// A plan's access token lapsed or was refused: refresh it at the next
+    /// call, and have the harness retry.
+    Token,
+}
+
+/// Whether an error answer refuses the user's credential: a 401 to an API
+/// key of theirs, or a plan's `subscription_sharing_user_not_eligible`
+/// (403), ends the account; a 401 to a plan's access token only ends that
+/// token, since a refresh may well fix it. Other 403s, such as an admission
+/// refusal, are passed on.
+fn credential_refused(status: StatusCode, credential: &ModelCredential, body: &[u8]) -> Option<Refusal> {
+    credential.stored.as_ref()?;
+    let plan = credential.paid_by == PaidBy::Plan;
+    if status == StatusCode::UNAUTHORIZED {
+        return Some(if plan { Refusal::Token } else { Refusal::Account });
     }
-    status == StatusCode::UNAUTHORIZED
-        || (status == StatusCode::FORBIDDEN
-            && credential.paid_by == PaidBy::Plan
-            && String::from_utf8_lossy(body).contains("subscription_sharing_user_not_eligible"))
+    (status == StatusCode::FORBIDDEN
+        && plan
+        && String::from_utf8_lossy(body).contains("subscription_sharing_user_not_eligible"))
+    .then_some(Refusal::Account)
+}
+
+/// 503 `unavailable` with a second's `Retry-After`: the plan's access
+/// token is refreshed at the retry.
+fn token_lapsed() -> Response {
+    let mut r = refuse(
+        StatusCode::SERVICE_UNAVAILABLE,
+        codes::UNAVAILABLE,
+        "The ChatGPT sign-in's access token lapsed; retry and it is refreshed.",
+    );
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    r
 }
 
 /// An error answer's body, up to [`MAX_ERROR_READ`] bytes.
@@ -566,14 +593,24 @@ async fn forward(
         let body = error_body(resp, idle).await;
         drop(meter);
         let provider = call.wire.provider();
-        if credential_refused(status, &call.credential, &body) {
-            if let Some(stored) = &call.credential.stored {
-                call.backend
-                    .credential_refused(call.user_id, &provider, stored)
-                    .await;
-            }
-            tracing::info!(%thread_id, status = status.as_u16(), "model proxy: the provider refused the user's credential");
-            return Err(account_missing(&provider));
+        if let Some(refusal) = credential_refused(status, &call.credential, &body)
+            && let Some(stored) = &call.credential.stored
+        {
+            tracing::info!(%thread_id, status = status.as_u16(), ?refusal, "model proxy: the provider refused the user's credential");
+            return Err(match refusal {
+                Refusal::Account => {
+                    call.backend
+                        .credential_refused(call.user_id, &provider, stored)
+                        .await;
+                    account_missing(&provider)
+                }
+                Refusal::Token => {
+                    call.backend
+                        .credential_expired(call.user_id, &provider, stored)
+                        .await;
+                    token_lapsed()
+                }
+            });
         }
         let mut out = Response::new(Body::from(body));
         *out.status_mut() = status;

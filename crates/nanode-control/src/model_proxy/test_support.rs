@@ -39,6 +39,8 @@ pub(crate) struct MemBackend {
     pub credentials: Mutex<HashMap<String, UserCredential>>,
     /// `credential_refused` calls: provider and stored nonce.
     pub refused: Mutex<Vec<(String, Vec<u8>)>>,
+    /// `credential_expired` calls: provider and stored nonce.
+    pub expired: Mutex<Vec<(String, Vec<u8>)>>,
 }
 
 /// The test configuration's server key.
@@ -84,6 +86,7 @@ impl MemBackend {
                 }),
             )])),
             refused: Mutex::new(Vec::new()),
+            expired: Mutex::new(Vec::new()),
         }
     }
 
@@ -143,6 +146,13 @@ impl ProxyBackend for MemBackend {
 
     async fn credential_refused(&self, _user_id: Uuid, provider: &ModelProvider, stored: &[u8]) {
         self.refused
+            .lock()
+            .unwrap()
+            .push((provider.as_str().to_owned(), stored.to_vec()));
+    }
+
+    async fn credential_expired(&self, _user_id: Uuid, provider: &ModelProvider, stored: &[u8]) {
+        self.expired
             .lock()
             .unwrap()
             .push((provider.as_str().to_owned(), stored.to_vec()));

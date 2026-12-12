@@ -229,6 +229,21 @@ impl ProxyBackend for StoreBackend {
         }
     }
 
+    async fn credential_expired(&self, user_id: Uuid, provider: &nanode_proto::ModelProvider, stored: &[u8]) {
+        match self
+            .core
+            .store
+            .model_account_token_expired(user_id, provider.as_str(), stored)
+            .await
+        {
+            Ok(true) => {
+                tracing::info!(%user_id, provider = provider.as_str(), "the provider refused a plan's access token; it is refreshed next")
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(%user_id, error = %e, "marking a plan's access token expired failed"),
+        }
+    }
+
     async fn repo_access(&self, user_id: Uuid, repo: &RepoName) -> Result<RepoAccess, GateError> {
         crate::github::access::repo_access(&self.core, user_id, repo)
             .await

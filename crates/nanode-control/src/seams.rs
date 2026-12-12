@@ -192,6 +192,11 @@ pub trait ProxyBackend: Send + Sync {
     /// in again, unless it was replaced since.
     async fn credential_refused(&self, user_id: Uuid, provider: &nanode_proto::ModelProvider, stored: &[u8]);
 
+    /// The provider refused a ChatGPT plan's access token sealed with
+    /// `stored` (401): the next call refreshes it rather than giving up on
+    /// the sign-in, since a token can lapse between the check and the call.
+    async fn credential_expired(&self, user_id: Uuid, provider: &nanode_proto::ModelProvider, stored: &[u8]);
+
     /// Whether the user may use the repository now: it is in the user's
     /// linked set, the installation GitHub reports for it is that link's,
     /// and GitHub says the linked account can still push to it

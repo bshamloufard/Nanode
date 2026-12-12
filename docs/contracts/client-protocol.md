@@ -438,8 +438,9 @@ replaces it. `ProviderAccount` is:
 
 A credential is stored encrypted, as a secret is, and is never returned,
 logged or given to a machine; the model proxy adds it to each call. When
-the service has no encryption key configured, every route but the list
-answers 503 `unavailable`.
+the service has no encryption key configured, connecting answers 503
+`unavailable`; the list and disconnecting still work, and no stored
+account is used (models run on the server's key alone).
 
 **Signing in with ChatGPT.** OpenAI's sign-in returns to a loopback
 address only, so the client listens on one while the user signs in:

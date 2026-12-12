@@ -1319,6 +1319,23 @@ async fn a_plan_call_is_made_plan_shaped_and_costs_nothing() {
 }
 
 #[tokio::test]
+async fn a_plans_lapsed_token_is_refreshed_next_and_the_call_retried() {
+    let h = openai_harness(|_| provider_error(401, None), None).await;
+    h.backend
+        .set_credential("openai", user_key("fake-access-token", PaidBy::Plan));
+    let body = format!(r#"{{"model":"{OPENAI_MODEL}","input":[]}}"#);
+    let resp = h.post_openai(&body).await;
+    assert_eq!(resp.headers()["retry-after"], "1");
+    expect_refusal(resp, 503, "api_error", "unavailable").await;
+    // The token is marked for refreshing; the sign-in is kept.
+    assert_eq!(
+        *h.backend.expired.lock().unwrap(),
+        vec![("openai".to_owned(), vec![7; 12])]
+    );
+    assert!(h.backend.refused.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_plan_that_is_not_eligible_marks_the_account_and_its_usage_limit_passes_through() {
     let not_eligible = |_: &Seen| {
         Response::builder()

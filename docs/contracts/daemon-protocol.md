@@ -136,6 +136,10 @@ account that needs signing in again, the call is refused with 403
 - The thread's effort is set in the body: `output_config.effort` for
   Anthropic, `reasoning.effort` for OpenAI. Decision 0010's thinking step
   is Anthropic's.
+- An OpenAI call may declare only `function` and `custom` tools, and may
+  not ask for `background: true` or a stored `prompt`: OpenAI bills those
+  outside the call's token usage, where the meter and the budgets cannot
+  see them. Anything else is 400 `invalid_request`.
 - A call paid by a ChatGPT plan is made into what a plan accepts: the
   proxy removes `background`, `conversation`, `max_output_tokens`,
   `max_tool_calls`, `metadata`, `moderation`, `multi_agent`,
@@ -143,10 +147,17 @@ account that needs signing in again, the call is refused with 403
   `safety_identifier`, `service_tier`, `temperature`, `top_logprobs`,
   `top_p`, `truncation` and `user`, and sets `store: false` and
   `stream: true`.
-- When the provider refuses the user's own credential (401, or for a plan
-  403 `subscription_sharing_user_not_eligible`), the account is marked as
+- When the provider refuses the user's own API key (401), or a plan with
+  403 `subscription_sharing_user_not_eligible`, the account is marked as
   needing to be connected again and the call is answered 403
-  `model_account_missing`. The server key's refusals pass through.
+  `model_account_missing`. A 401 to a plan's access token marks only that
+  token as expired and is answered 503 `unavailable` with `Retry-After: 1`:
+  the harness retries, and the retry refreshes the token (a refresh OpenAI
+  refuses is what ends the sign-in). The server key's refusals pass
+  through.
+- An account sealed with a key the server no longer has is left as it is
+  (it opens again once the key is back) and the call is answered 503
+  `unavailable`, logged as an error for the operator.
 - Only listed headers pass each way. Nothing that names the account goes
   back to the sandbox (`anthropic-organization-id`, `openai-organization`,
   `openai-project`, cookies).
