@@ -50,7 +50,7 @@ pub(super) struct ClaudeState {
     restarting: bool,
     /// The open turn goes on in the next process (the plan ran out and the
     /// user has a key): once it is ready it is told to carry on.
-    switching: bool,
+    pub(super) switching: bool,
     /// The end of a run waits for its background tasks.
     settling: bool,
     /// Background-task notices taken within a run that ended before they
@@ -105,8 +105,11 @@ impl Core {
         });
         let answer = match answer {
             Ok(answer) => {
+                // Kept like a secret, for good: not one of the daemon's
+                // rotating tokens, which drop out after a while, and a token
+                // the user replaced may still be valid.
                 if let Some(token) = &answer.token {
-                    self.redactor.add("claude_plan_token", token.expose());
+                    self.redactor.add_secrets([("claude_plan_token", token.expose())]);
                 }
                 tracing::info!(
                     plan = answer.token.is_some(),
@@ -182,6 +185,10 @@ impl Core {
             resume: resume.clone(),
             credential: &credential,
         });
+        // Only a turn still open is carried on.
+        if self.turn.is_none() {
+            self.claude.switching = false;
+        }
         let translator = if self.claude.switching {
             Translator::resuming()
         } else {
@@ -268,6 +275,7 @@ impl Core {
             }
             BeforeRun::Go => {
                 self.claude.fresh = false;
+                self.claude.plan.turn_started();
                 false
             }
         }
@@ -279,7 +287,9 @@ impl Core {
         if !std::mem::take(&mut self.claude.switching) {
             return;
         }
-        if self.turn.is_none() {
+        // An abort that came meanwhile ends the run (the translator is
+        // idle once Claude Code answers the interrupt): nothing new starts.
+        if self.turn.is_none() || self.aborting {
             return;
         }
         if let Some(running) = self.pi.as_mut() {
@@ -420,7 +430,8 @@ impl Core {
     pub(super) fn on_claude_notes(&mut self, generation: u64, text: String) {
         let running = self.pi.as_mut().filter(|r| r.claude_busy());
         match running {
-            Some(running) if generation == self.pi_generation => {
+            // Not while the run is being aborted: no work starts after one.
+            Some(running) if generation == self.pi_generation && !self.aborting => {
                 let records = running.send(&json!({"type": "continue", "message": text}));
                 self.on_records(records);
             }

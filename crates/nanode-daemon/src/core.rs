@@ -1803,6 +1803,7 @@ impl Core {
     }
 
     fn spawn_failed(&mut self, e: &anyhow::Error) {
+        self.claude.switching = false;
         self.harness_blocked = true;
         self.harness = HarnessStatus::Unavailable;
         let message = format!("the harness could not be started: {e:#}; inputs are held");
@@ -2391,6 +2392,9 @@ impl Core {
         }
         tracing::warn!(%how, "the harness exited");
         self.pi = None;
+        self.mcp.revoke();
+        // A turn being carried on into this process ends with it.
+        self.claude.switching = false;
         self.calls.set_main_pid(None);
         self.aborting = false;
         self.hold_aborted = false;

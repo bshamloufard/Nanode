@@ -352,6 +352,14 @@ struct Stream {
 pub struct Translator {
     /// A run is open: something written is not finished.
     busy: bool,
+    /// Claude Code is working on a message now (from its `init`, the
+    /// `command_lifecycle` that starts it or its replay, to its `result`). A run that is open with
+    /// nothing in work and nothing queued is over, though no `result`
+    /// says so: an interrupt answered when nothing runs prints none.
+    in_run: bool,
+    /// A `rate_limit_event` said the plan's limit is reached, with this
+    /// reset. The run ends on it only if Claude Code then says so.
+    rejected: Option<Option<DateTime<Utc>>>,
     sent: Vec<Sent>,
     requests: HashMap<String, Request>,
     /// An interrupt was sent in this run.
@@ -512,17 +520,21 @@ impl Translator {
             "assistant" => self.assistant(r, parent, &mut out),
             "user" => self.user(r, parent, &mut out),
             "rate_limit_event" => {
+                // Not yet the end of the plan: with usage credits, or on a
+                // limit Claude Code waits out, the run goes on. Its reset
+                // is kept for the error that ends the run, if one does.
                 let info = &r["rate_limit_info"];
                 if info["status"].as_str() == Some("rejected") {
-                    out.push(Heard::PlanLimited {
-                        resets_at: epoch(&info["resetsAt"]),
-                    });
+                    self.rejected = Some(epoch(&info["resetsAt"]));
                 }
             }
             "system" => match r["subtype"].as_str().unwrap_or("") {
-                "init" => out.push(Heard::Init {
-                    session_id: r["session_id"].as_str().unwrap_or("").to_owned(),
-                }),
+                "init" => {
+                    self.in_run = true;
+                    out.push(Heard::Init {
+                        session_id: r["session_id"].as_str().unwrap_or("").to_owned(),
+                    });
+                }
                 "api_retry" => {
                     let status = r["error_status"]
                         .as_u64()
@@ -572,15 +584,19 @@ impl Translator {
                 }
             }
             "control_response" => self.control_response(&r["response"], &mut out),
-            "command_lifecycle" => {
+            "command_lifecycle" => match r["state"].as_str() {
+                // Its replay may come only after an interrupt's answer.
+                Some("started") => self.in_run = true,
                 // A queued message Claude Code dropped without running it
                 // will never be replayed.
-                if r["state"].as_str() == Some("cancelled")
-                    && let Some(uuid) = r["command_uuid"].as_str()
-                {
-                    self.sent.retain(|s| s.uuid != uuid);
+                Some("cancelled") => {
+                    if let Some(uuid) = r["command_uuid"].as_str() {
+                        self.sent.retain(|s| s.uuid != uuid);
+                    }
+                    self.idle_if_nothing_left(&mut out);
                 }
-            }
+                _ => {}
+            },
             "result" => self.result(r, &mut out),
             _ => {}
         }
@@ -707,14 +723,15 @@ impl Translator {
     fn assistant(&mut self, r: &Value, parent: Option<String>, out: &mut Vec<Heard>) {
         if parent.is_none() {
             match r["error"].as_str() {
+                // The run ends on the plan's limit (harness-claude-code.md,
+                // The plan used up).
                 Some("rate_limit") => {
                     let info = &r["api_error_params"]["rate_limit_info"];
                     if r["api_error"].as_str() == Some("usage_limit_reached")
                         || info["status"].as_str() == Some("rejected")
                     {
-                        out.push(Heard::PlanLimited {
-                            resets_at: epoch(&info["resetsAt"]),
-                        });
+                        let resets_at = epoch(&info["resetsAt"]).or(self.rejected.take().flatten());
+                        out.push(Heard::PlanLimited { resets_at });
                     }
                 }
                 Some("authentication_failed") => out.push(Heard::AuthFailed),
@@ -753,6 +770,7 @@ impl Translator {
                 return;
             };
             let sent = self.sent.remove(i);
+            self.in_run = true;
             if !self.busy {
                 // Claude Code ran a message after its run had ended.
                 self.start_run();
@@ -806,10 +824,7 @@ impl Translator {
                 record
             }
             Request::ClearQueue(id) => {
-                let cancelled: Vec<&str> = answer["response"]["cancelled"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default();
+                let cancelled = uuids(&answer["response"]["cancelled"]);
                 let mut texts = Vec::new();
                 self.sent.retain(|s| {
                     if cancelled.contains(&s.uuid.as_str()) {
@@ -824,9 +839,29 @@ impl Translator {
             Request::Abort(id) => response(&id, "abort", Value::Null),
         };
         out.push(Heard::Record(record));
+        self.idle_if_nothing_left(out);
+    }
+
+    /// An interrupted run with nothing in work and nothing queued is over:
+    /// an interrupt answered while nothing ran, or a queued message
+    /// cancelled before it started, prints no `result`
+    /// (harness-claude-code.md, Aborts).
+    fn idle_if_nothing_left(&mut self, out: &mut Vec<Heard>) {
+        // Only after an interrupt: a run being resumed (`resuming`) has
+        // nothing written yet and is not over.
+        if !self.busy || !self.interrupted || self.in_run || !self.sent.is_empty() {
+            return;
+        }
+        self.end_main(out, "aborted");
+        self.busy = false;
+        let aborted = std::mem::take(&mut self.interrupted);
+        self.children.clear();
+        out.push(Heard::Idle { aborted, error: None });
     }
 
     fn result(&mut self, r: &Value, out: &mut Vec<Heard>) {
+        self.in_run = false;
+        self.rejected = None;
         self.end_main(out, "aborted");
         if !self.busy || !self.sent.is_empty() {
             // Claude Code has more to do: what was queued runs next, in
@@ -843,6 +878,12 @@ impl Translator {
         self.children.clear();
         out.push(Heard::Idle { aborted, error });
     }
+}
+
+fn uuids(list: &Value) -> Vec<&str> {
+    list.as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
 }
 
 fn response(id: &str, command: &str, data: Value) -> Value {
@@ -963,25 +1004,42 @@ pub enum RunEnd {
     SwitchToKey,
 }
 
+/// How long a plan found used up is taken to stay used up when Claude Code
+/// gives no reset in the future: five hours, the plan's shortest window
+/// and the control plane's own default.
+pub const ASSUMED_RESET: chrono::TimeDelta = chrono::TimeDelta::hours(5);
+
 /// The plan's state machine (decision 0032, rule 4;
 /// harness-claude-code.md, Credentials). The token is kept in memory only.
 #[derive(Default)]
 pub struct Plan {
     answer: Option<ClaudePlanGetResult>,
-    /// `claude_plan.changed` came, or the token was refused: ask again
-    /// before the next run.
+    /// Ask again before the next run: `claude_plan.changed` came, or the
+    /// token was refused.
     stale: bool,
+    /// `claude_plan.changed` came since the last answer: an answer to it
+    /// without a reset clears the limit this daemon found (another thread
+    /// found the plan working, or the user connected another).
+    changed: bool,
     /// The credential the running process was started on.
     started: Option<Credential>,
     /// When the plan whose token the running process uses was connected:
     /// what its reports carry, so that the control plane can tell them
     /// from reports about a token the user has since replaced.
     connected_at: Option<DateTime<Utc>>,
-    /// The latest reset this daemon saw from Claude Code itself.
-    seen_reset: Option<DateTime<Utc>>,
-    /// The plan ran out in the open run, and when it resets.
-    limited_in_run: Option<Option<DateTime<Utc>>>,
+    /// Until when this daemon found the plan used up (Claude Code's reset,
+    /// or [`ASSUMED_RESET`] from when it found it): the plan is not used
+    /// again before, whatever an answer says, unless a change clears it.
+    used_up_until: Option<DateTime<Utc>>,
+    /// The reset Claude Code last gave, when it was ahead: the one a
+    /// message names (an assumed one is not named).
+    told_reset: Option<DateTime<Utc>>,
+    /// The plan ran out in the open run.
+    limited_in_run: bool,
     refused_in_run: bool,
+    /// The open turn switched from the plan to the key already: it does
+    /// not again.
+    switched_in_turn: bool,
     /// `limited` or `refused` was reported (or the control plane knew of a
     /// limit) and no `ok` since.
     bad_known: bool,
@@ -995,6 +1053,13 @@ impl Plan {
             if answer.resets_at.is_some() {
                 self.bad_known = true;
             }
+            let replaced = self
+                .answer
+                .as_ref()
+                .is_some_and(|a| a.connected_at != answer.connected_at);
+            if replaced || (std::mem::take(&mut self.changed) && answer.resets_at.is_none()) {
+                self.used_up_until = None;
+            }
             self.answer = Some(answer);
         }
         self.stale = false;
@@ -1003,6 +1068,12 @@ impl Plan {
     /// `claude_plan.changed`.
     pub fn changed(&mut self) {
         self.stale = true;
+        self.changed = true;
+    }
+
+    /// A turn starts: it may switch to the key once.
+    pub fn turn_started(&mut self) {
+        self.switched_in_turn = false;
     }
 
     /// The credential a process started now should use: the plan when
@@ -1015,10 +1086,9 @@ impl Plan {
             return key;
         };
         let user_key = answer.is_some_and(|a| a.user_key);
-        let resets = answer.and_then(|a| a.resets_at).max(self.seen_reset);
         // A plan used up is still used when there is no key to go on with:
         // Claude Code then says when it resets.
-        if resets.is_none_or(|r| r <= now) || !user_key {
+        if self.resets_at().is_none_or(|r| r <= now) || !user_key {
             Credential::Plan(token)
         } else {
             key
@@ -1032,7 +1102,7 @@ impl Plan {
             Credential::Key { .. } => None,
         };
         self.started = Some(credential);
-        self.limited_in_run = None;
+        self.limited_in_run = false;
         self.refused_in_run = false;
     }
 
@@ -1071,22 +1141,24 @@ impl Plan {
         })
     }
 
-    /// Claude Code said the plan ran out. The report to send, the first
-    /// time in a run: only with a reset in the future, which the control
-    /// plane requires; without one the run still goes on on the key here.
+    /// The run ended on the plan's limit, with Claude Code's reset if it
+    /// gave one. The plan is taken as used up until that reset, or for
+    /// [`ASSUMED_RESET`] when it is absent or past; the report to send, the
+    /// first time in a run, says so.
     pub fn on_limited(
         &mut self,
         resets_at: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Option<ClaudePlanReportParams> {
-        if self.mode() != Some(Mode::Plan) || self.limited_in_run.is_some() {
+        if self.mode() != Some(Mode::Plan) || self.limited_in_run {
             return None;
         }
-        self.limited_in_run = Some(resets_at);
-        self.seen_reset = resets_at.max(self.seen_reset);
+        self.limited_in_run = true;
         self.bad_known = true;
-        let resets_at = resets_at.filter(|r| *r > now)?;
-        self.report(ClaudePlanReportStatus::Limited, Some(resets_at))
+        self.told_reset = resets_at.filter(|r| *r > now);
+        let until = self.told_reset.unwrap_or(now + ASSUMED_RESET);
+        self.used_up_until = Some(until.max(self.used_up_until.unwrap_or(until)));
+        self.report(ClaudePlanReportStatus::Limited, Some(until))
     }
 
     /// Anthropic refused the plan's token. The report to send, once.
@@ -1103,7 +1175,7 @@ impl Plan {
     /// The run ended (Claude Code is idle). What the turn does, and an
     /// `ok` to report when a run on the plan worked after a bad report.
     pub fn on_run_end(&mut self, aborted: bool, failed: bool) -> (RunEnd, Option<ClaudePlanReportParams>) {
-        let limited = self.limited_in_run.take();
+        let limited = std::mem::take(&mut self.limited_in_run);
         let refused = std::mem::take(&mut self.refused_in_run);
         if refused {
             let error = ErrorInfo::new(
@@ -1112,18 +1184,26 @@ impl Plan {
             );
             return (RunEnd::Finish(Some(error)), None);
         }
-        if let Some(resets_at) = limited {
+        if limited {
             if aborted {
                 return (RunEnd::Finish(None), None);
             }
-            if self.answer.as_ref().is_some_and(|a| a.user_key) {
+            // Once a turn: a key that cannot go on either ends it.
+            if self.answer.as_ref().is_some_and(|a| a.user_key) && !self.switched_in_turn {
+                self.switched_in_turn = true;
                 return (RunEnd::SwitchToKey, None);
             }
-            return (RunEnd::Finish(Some(usage_limit(resets_at))), None);
+            let told = self
+                .answer
+                .as_ref()
+                .and_then(|a| a.resets_at)
+                .max(self.told_reset);
+            return (RunEnd::Finish(Some(usage_limit(told))), None);
         }
         if self.mode() == Some(Mode::Plan) && !failed && !aborted && self.bad_known {
             self.bad_known = false;
-            self.seen_reset = None;
+            self.used_up_until = None;
+            self.told_reset = None;
             if let Some(answer) = self.answer.as_mut() {
                 answer.resets_at = None;
             }
@@ -1135,12 +1215,13 @@ impl Plan {
         (RunEnd::Finish(None), None)
     }
 
-    /// When the plan resets, as last seen.
+    /// When the plan resets, as last known: the control plane's or this
+    /// daemon's, whichever is later.
     pub fn resets_at(&self) -> Option<DateTime<Utc>> {
         self.answer
             .as_ref()
             .and_then(|a| a.resets_at)
-            .max(self.seen_reset)
+            .max(self.used_up_until)
     }
 }
 
@@ -1485,14 +1566,18 @@ mod tests {
         prompt(&mut t, "c1", "LIMIT now", "U1");
         let outs: Vec<Heard> = lines(LIMIT).iter().flat_map(|l| t.output(l)).collect();
         let reset = Utc.timestamp_opt(1_797_048_059, 0).single();
-        assert_eq!(outs[0], Heard::PlanLimited { resets_at: reset });
-        assert_eq!(outs[2], Heard::PlanLimited { resets_at: reset });
+        // Said once, by the error that ends the run, not by the event.
+        let limited: Vec<&Heard> = outs
+            .iter()
+            .filter(|h| matches!(h, Heard::PlanLimited { .. }))
+            .collect();
+        assert_eq!(limited, vec![&Heard::PlanLimited { resets_at: reset }]);
         assert_eq!(
-            outs[3],
-            Heard::Idle {
+            outs.last(),
+            Some(&Heard::Idle {
                 aborted: false,
                 error: Some("429 You've hit your 5-hour limit · resets 4am (UTC)".into())
-            }
+            })
         );
         // A transient 429 is a retry notice, not the plan.
         let retry = t.output(
@@ -1511,6 +1596,92 @@ mod tests {
             "message": {"content": [{"type": "text", "text": "Invalid API key"}]}}),
         );
         assert_eq!(auth, vec![Heard::AuthFailed]);
+    }
+
+    #[test]
+    fn a_rejected_event_alone_is_not_the_end_of_the_plan() {
+        let mut t = Translator::default();
+        prompt(&mut t, "c1", "OVERAGE", "U1");
+        let mut outs = t.output(
+            &json!({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 1_797_048_059,
+            "isUsingOverage": true}}),
+        );
+        for line in [
+            json!({"type": "user", "message": {"content": "OVERAGE"}, "uuid": "U1", "isReplay": true}),
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"id": "a", "content": [{"type": "text", "text": "ok"}]}}),
+            json!({"type": "result", "subtype": "success", "is_error": false, "terminal_reason": "completed"}),
+        ] {
+            outs.extend(t.output(&line));
+        }
+        assert!(!records(&outs).contains(&"plan_limited".to_owned()), "{outs:?}");
+        // The error that ends a run takes the event's reset when it has none.
+        prompt(&mut t, "c2", "LIMIT", "U2");
+        t.output(&json!({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 1_797_048_059}}));
+        let outs = t.output(
+            &json!({"type": "assistant", "parent_tool_use_id": null, "error": "rate_limit", "api_error": "usage_limit_reached",
+            "message": {"content": [{"type": "text", "text": "You've hit your limit"}]}}),
+        );
+        assert_eq!(
+            outs,
+            vec![Heard::PlanLimited {
+                resets_at: Utc.timestamp_opt(1_797_048_059, 0).single()
+            }]
+        );
+    }
+
+    #[test]
+    fn an_interrupt_with_nothing_running_ends_the_run() {
+        // A queued message cancelled before it started: no `result` comes.
+        let mut t = Translator::default();
+        prompt(&mut t, "c1", "later", "U1");
+        assert!(t.busy());
+        t.command(&json!({"type": "abort", "id": "c2"}));
+        let mut outs =
+            t.output(&json!({"type": "command_lifecycle", "command_uuid": "U1", "state": "cancelled"}));
+        outs.extend(t.output(
+            &json!({"type": "control_response", "response": {"subtype": "success", "request_id": "c2",
+            "response": {"still_queued": []}}}),
+        ));
+        assert_eq!(
+            outs.iter()
+                .filter(|h| matches!(h, Heard::Idle { .. }))
+                .collect::<Vec<_>>(),
+            vec![&Heard::Idle {
+                aborted: true,
+                error: None
+            }]
+        );
+        assert!(!t.busy());
+
+        // As Claude Code 2.1.346 does it: the running message's replay comes
+        // after the interrupt's answer, and its `result` ends the run.
+        let mut t = Translator::default();
+        prompt(&mut t, "c1", "SLOW one", "U1");
+        prompt(&mut t, "c2", "later", "U2");
+        t.output(&json!({"type": "command_lifecycle", "command_uuid": "U1", "state": "started"}));
+        t.command(&json!({"type": "clear_queue", "id": "c3"}));
+        let mut outs =
+            t.output(&json!({"type": "command_lifecycle", "command_uuid": "U2", "state": "cancelled"}));
+        outs.extend(t.output(
+            &json!({"type": "control_response", "response": {"subtype": "success", "request_id": "c3",
+            "response": {"still_queued": [], "cancelled": ["U2"]}}}),
+        ));
+        assert!(!records(&outs).contains(&"idle".to_owned()), "{outs:?}");
+        let replay = t.output(
+            &json!({"type": "user", "message": {"content": "SLOW one"}, "uuid": "U1", "isReplay": true}),
+        );
+        assert!(records(&replay).contains(&"message_end".to_owned()), "{replay:?}");
+        let end = t.output(
+            &json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
+            "terminal_reason": "aborted_streaming"}),
+        );
+        assert_eq!(
+            end,
+            vec![Heard::Idle {
+                aborted: true,
+                error: None
+            }]
+        );
     }
 
     #[test]
@@ -1597,19 +1768,96 @@ mod tests {
         let mut plan = Plan::default();
         plan.on_answer(Some(answer(true, None, false)));
         plan.started(plan.wanted(now, fwd()));
-        let reset = Utc.timestamp_opt(1_797_048_000, 0).single();
-        // A reset already past is not reported (the control plane needs
-        // one ahead), and the turn still ends naming it.
-        assert_eq!(plan.on_limited(reset, now), None);
+        let reset = now + chrono::TimeDelta::hours(2);
+        assert!(plan.on_limited(Some(reset), now).is_some());
         let (end, report) = plan.on_run_end(false, true);
         assert_eq!(report, None);
         let RunEnd::Finish(Some(error)) = end else {
             panic!("{end:?}")
         };
         assert_eq!(error.code, codes::USAGE_LIMIT.into());
-        assert!(error.message.contains("2026-12-12 "), "{}", error.message);
+        let named = reset.format("%Y-%m-%d %H:%M UTC").to_string();
+        assert!(error.message.contains(&named), "{}", error.message);
         // Still on the plan (it says when it resets): no restart.
         assert_eq!(plan.before_run(now, fwd(), false), BeforeRun::Go);
+        // A reset already past is no reset: none is named.
+        plan.started(plan.wanted(now, fwd()));
+        assert!(
+            plan.on_limited(Some(now - chrono::TimeDelta::hours(1)), now)
+                .is_some()
+        );
+        let (end, _) = plan.on_run_end(false, true);
+        let RunEnd::Finish(Some(error)) = end else {
+            panic!("{end:?}")
+        };
+        assert!(!error.message.contains(" UTC"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_plan_used_up_with_no_reset_ahead_stays_on_the_key() {
+        let now = Utc::now();
+        let mut plan = Plan::default();
+        plan.on_answer(Some(answer(true, None, true)));
+        plan.turn_started();
+        plan.started(plan.wanted(now, fwd()));
+        // No reset, or one already past: five hours are assumed, and said.
+        for given in [None, Some(now - chrono::TimeDelta::minutes(5))] {
+            plan.started(Credential::Plan(Secret::new("sk-ant-oat01-fake-dummy")));
+            let report = plan.on_limited(given, now).expect("a report");
+            assert_eq!(report.status, ClaudePlanReportStatus::Limited);
+            assert_eq!(report.resets_at, Some(now + ASSUMED_RESET));
+            plan.limited_in_run = false;
+        }
+        plan.on_limited(None, now);
+        assert_eq!(plan.on_run_end(false, true), (RunEnd::SwitchToKey, None));
+        let key = Credential::Key { forwarder: fwd() };
+        assert_eq!(plan.wanted(now, fwd()), key);
+        // An answer that knows of no limit does not bring the plan back...
+        plan.on_answer(Some(answer(true, None, true)));
+        assert_eq!(plan.wanted(now, fwd()), key);
+        // ...nor one whose reset is past.
+        plan.on_answer(Some(answer(true, Some(now - chrono::TimeDelta::hours(1)), true)));
+        assert_eq!(plan.wanted(now, fwd()), key);
+        plan.started(key.clone());
+        assert_eq!(plan.before_run(now, fwd(), true), BeforeRun::Go);
+
+        // Once a turn: the plan met again in the same turn ends it.
+        plan.on_answer(Some(answer(true, None, true)));
+        plan.used_up_until = None;
+        plan.started(Credential::Plan(Secret::new("sk-ant-oat01-fake-dummy")));
+        plan.on_limited(None, now);
+        let (end, _) = plan.on_run_end(false, true);
+        let RunEnd::Finish(Some(error)) = end else {
+            panic!("{end:?}")
+        };
+        assert_eq!(error.code, codes::USAGE_LIMIT.into());
+        // The next turn may switch again.
+        plan.turn_started();
+        plan.started(Credential::Plan(Secret::new("sk-ant-oat01-fake-dummy")));
+        plan.on_limited(None, now);
+        assert_eq!(plan.on_run_end(false, true), (RunEnd::SwitchToKey, None));
+
+        // After the assumed reset, the plan again.
+        let later = now + ASSUMED_RESET + chrono::TimeDelta::minutes(1);
+        assert_eq!(
+            plan.wanted(later, fwd()),
+            Credential::Plan(Secret::new("sk-ant-oat01-fake-dummy"))
+        );
+        // A change the control plane says clears the limit: the plan works
+        // elsewhere, or another one is connected.
+        plan.changed();
+        plan.on_answer(Some(answer(true, None, true)));
+        assert_eq!(
+            plan.wanted(now, fwd()),
+            Credential::Plan(Secret::new("sk-ant-oat01-fake-dummy"))
+        );
+        // A change that says the plan is still used up keeps the key.
+        plan.started(Credential::Plan(Secret::new("sk-ant-oat01-fake-dummy")));
+        plan.turn_started();
+        plan.on_limited(None, now);
+        plan.changed();
+        plan.on_answer(Some(answer(true, Some(now + chrono::TimeDelta::hours(1)), true)));
+        assert_eq!(plan.wanted(now, fwd()), key);
     }
 
     #[test]

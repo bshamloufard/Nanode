@@ -195,6 +195,79 @@ async fn without_a_key_the_turn_fails_naming_the_reset() {
     assert_eq!(starts, 1, "no restart without a key");
 }
 
+fn starts(claude: &Path) -> Vec<Value> {
+    fake_log(claude)
+        .into_iter()
+        .filter(|e| e.get("start").is_some())
+        .collect()
+}
+
+fn reports(cp: &Cp) -> Vec<nanode_proto::daemon::ClaudePlanReportParams> {
+    cp.requests()
+        .into_iter()
+        .filter_map(|r| match r.call {
+            DaemonCall::ClaudePlanReport(p) => Some(p),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_plan_used_up_with_no_reset_goes_on_on_the_key_and_stays_there() {
+    let (cp, _sb, _daemon, claude) = start(true).await;
+    cp.input(1, MessageMode::Queue, "LIMIT NORESET");
+    let done = cp.wait_nth("turn.completed", 0).await;
+    assert_eq!(done.data["status"], "completed", "{:?}", done.data);
+    // Plan, then key: no going back to the plan, which says no reset.
+    let s = starts(&claude);
+    assert_eq!(s.len(), 2, "{s:?}");
+    assert_eq!(s[1]["plan"], false);
+    // Reported with the five hours assumed.
+    let reported = reports(&cp);
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    assert_eq!(reported[0].status, ClaudePlanReportStatus::Limited);
+    let until = reported[0].resets_at.expect("a reset") - chrono::Utc::now();
+    assert!(
+        until > chrono::TimeDelta::hours(4) && until <= chrono::TimeDelta::hours(5),
+        "{until:?}"
+    );
+    // The next turn stays on the key.
+    cp.input(2, MessageMode::Queue, "and again");
+    let done = cp.wait_nth("turn.completed", 1).await;
+    assert_eq!(done.data["status"], "completed", "{:?}", done.data);
+    assert_eq!(starts(&claude).len(), 2);
+}
+
+#[tokio::test]
+async fn a_rejected_event_with_the_run_going_on_is_not_the_end_of_the_plan() {
+    let (cp, _sb, _daemon, claude) = start(true).await;
+    cp.input(1, MessageMode::Queue, "OVERAGE");
+    let done = cp.wait_event("turn.completed", |_| true).await;
+    assert_eq!(done.data["status"], "completed");
+    assert_eq!(starts(&claude).len(), 1, "no switch");
+    assert!(reports(&cp).is_empty());
+}
+
+#[tokio::test]
+async fn a_key_process_that_dies_in_the_switch_leaves_the_next_input_a_turn() {
+    let (cp, _sb, _daemon, claude) = start(true).await;
+    cp.input(1, MessageMode::Queue, "LIMIT CRASHKEY");
+    let done = cp.wait_nth("turn.completed", 0).await;
+    assert_eq!(done.data["status"], "failed", "{:?}", done.data);
+    assert!(fake_log(&claude).iter().any(|e| e.get("crashed").is_some()));
+    cp.wait_status(|s| s.harness == HarnessStatus::Running).await;
+    cp.input(2, MessageMode::Queue, "hello after");
+    let done = cp.wait_nth("turn.completed", 1).await;
+    assert_eq!(done.data["status"], "completed", "{:?}", done.data);
+    let turn = done.turn_id.expect("turn");
+    assert!(
+        cp.events().iter().any(|e| e.turn_id == Some(turn)
+            && e.event_type == "item.completed"
+            && e.data["item"]["text"] == "echo: hello after"),
+        "the input ran in its own turn"
+    );
+}
+
 #[tokio::test]
 async fn nanodes_tools_answer_the_running_claude_only() {
     let (cp, sb, _daemon, claude) = start(true).await;
