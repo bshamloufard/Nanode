@@ -1,17 +1,18 @@
 import NanodeProto
 import SwiftUI
 
-/// Models: the model new threads start on, and the user's own account
-/// with each provider that runs them (decision 0031). A provider is
-/// connected with an API key, for OpenAI with a ChatGPT plan, and for
-/// Anthropic with a Claude plan that Claude Code runs (decision 0032).
+/// Models: the model new threads start on, and how the user runs each
+/// provider (decisions 0031 to 0033). Nanode holds no model keys: each
+/// provider runs on the user's plan first (a ChatGPT sign-in, or a Claude
+/// plan that Claude Code runs) and on the user's own API key while the
+/// plan is used up or when there is none.
 struct ModelsPage: View {
     let state: SettingsState
     let actions: SettingsActions
     @State private var keyFor: ProviderState?
-    @State private var disconnecting: ProviderState?
-    @State private var addingPlan = false
-    @State private var removingPlan = false
+    @State private var removingKey: ProviderState?
+    @State private var removingPlan: ProviderState?
+    @State private var addingClaudePlan = false
 
     private var accounts: ModelAccountsState { state.modelAccounts }
 
@@ -22,7 +23,7 @@ struct ModelsPage: View {
                     defaultModel(values)
                 }
                 if accounts.unavailable {
-                    note("This server cannot keep model keys: it has no encryption key. Models run only on the server's own key.")
+                    note("This server can't keep plans or keys: it has no encryption key. Ask whoever runs it to set one.")
                 } else if !accounts.known {
                     if let error = accounts.error {
                         note(error)
@@ -31,15 +32,15 @@ struct ModelsPage: View {
                     }
                 } else {
                     ForEach(accounts.providers) { provider in
-                        ProviderCard(
+                        ProviderSection(
                             provider: provider, chatgpt: accounts.chatgpt, actions: actions.modelAccounts,
-                            addKey: { keyFor = provider }, disconnect: { disconnecting = provider },
-                            addPlan: { addingPlan = true }, removePlan: { removingPlan = true })
+                            addKey: { keyFor = provider }, removeKey: { removingKey = provider },
+                            addClaudePlan: { addingClaudePlan = true }, removePlan: { removingPlan = provider })
                     }
                     if let error = accounts.error {
                         Text(error).cardCaption(flag: .failed)
                     }
-                    Text("Keys and sign-ins are stored encrypted on your server. They never enter a machine: the server adds them to each model call.")
+                    Text("Nanode has no model keys of its own: your plan runs first, then your key. Both are stored encrypted on your server. Keys and ChatGPT sign-ins never enter a machine; a Claude plan's token goes only to Claude Code in your own machines.")
                         .cardCaption()
                 }
             }
@@ -54,25 +55,30 @@ struct ModelsPage: View {
         .sheet(item: $keyFor) { provider in
             APIKeySheet(provider: provider, save: actions.modelAccounts.saveKey)
         }
-        .sheet(isPresented: $addingPlan) {
+        .sheet(isPresented: $addingClaudePlan) {
             ClaudePlanSheet(save: actions.modelAccounts.saveClaudePlan)
         }
-        .confirmationDialog("Disconnect your Claude plan?", isPresented: $removingPlan, titleVisibility: .visible) {
-            Button("Disconnect", role: .destructive) { actions.modelAccounts.removeClaudePlan() }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Nanode forgets the token. Threads already running Claude Code go on with your API key; without one, they wait. To end the token itself, sign out of it at claude.ai.")
-        }
         .confirmationDialog(
-            disconnecting.map { $0.hasPlanCard ? "Remove your API key?" : "Disconnect \($0.name)?" } ?? "",
-            isPresented: Binding(get: { disconnecting != nil }, set: { if !$0 { disconnecting = nil } }),
+            "Remove your \(removingKey?.name ?? "") key?",
+            isPresented: Binding(get: { removingKey != nil }, set: { if !$0 { removingKey = nil } }),
             titleVisibility: .visible,
-            presenting: disconnecting
+            presenting: removingKey
         ) { provider in
-            Button("Disconnect", role: .destructive) { actions.modelAccounts.disconnect(provider.id) }
+            Button("Remove", role: .destructive) { actions.modelAccounts.removeKey(provider.id) }
             Button("Cancel", role: .cancel) {}
         } message: { provider in
-            Text(disconnectMessage(provider))
+            Text(ProviderCopy.removeKeyMessage(provider))
+        }
+        .confirmationDialog(
+            removingPlan.map { "Disconnect your \(ProviderCopy.planName($0))?" } ?? "",
+            isPresented: Binding(get: { removingPlan != nil }, set: { if !$0 { removingPlan = nil } }),
+            titleVisibility: .visible,
+            presenting: removingPlan
+        ) { provider in
+            Button("Disconnect", role: .destructive) { actions.modelAccounts.removePlan(provider.id) }
+            Button("Cancel", role: .cancel) {}
+        } message: { provider in
+            Text(ProviderCopy.removePlanMessage(provider))
         }
     }
 
@@ -116,7 +122,7 @@ struct ModelsPage: View {
                 if let error = state.errors[.defaultModel] {
                     SettingsMessage(text: error)
                 } else if blocked {
-                    SettingsMessage(text: "No account runs it yet. Connect its provider below, or pick another.")
+                    SettingsMessage(text: "No plan or key runs it yet. Connect its provider below, or pick another.")
                 }
             }
         }
@@ -136,20 +142,6 @@ struct ModelsPage: View {
         return groups
     }
 
-    private func disconnectMessage(_ provider: ProviderState) -> String {
-        if provider.hasPlanCard {
-            let others = provider.serverKey ? "other threads go back to this server's key." : "other threads stop until you connect again."
-            return "Nanode forgets your key. Threads running Claude Code then wait while your plan is used up; " + others
-        }
-        let after = provider.serverKey
-            ? "Your threads go back to running on this server's key."
-            : "Threads on \(provider.name)'s models stop at their next step until you connect again."
-        if provider.account?.kind == .chatgpt {
-            return "Nanode forgets your ChatGPT sign-in and asks OpenAI to end it. " + after
-        }
-        return "Nanode forgets your key. " + after
-    }
-
     private func note(_ text: String) -> some View {
         Text(text)
             .type(.subtitle)
@@ -162,86 +154,57 @@ struct ModelsPage: View {
 
 // MARK: - A provider
 
-/// One provider: where the user stands with it, the ways to connect, and
-/// a line on what each way means.
-private struct ProviderCard: View {
+/// One provider: its plan, then the user's key, each with a line on what
+/// it means.
+private struct ProviderSection: View {
     let provider: ProviderState
     let chatgpt: ChatGPTSignInState
     let actions: ModelAccountActions
     let addKey: () -> Void
-    let disconnect: () -> Void
-    let addPlan: () -> Void
+    let removeKey: () -> Void
+    let addClaudePlan: () -> Void
     let removePlan: () -> Void
-    @Environment(\.openURL) private var openURL
-
-    private var account: ProviderAccountState? { provider.account }
-    private var onChatGPT: Bool { account?.kind == .chatgpt && account?.needsSignIn == false }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.s) {
             SectionLabel(provider.name).padding(.horizontal, Layout.cardPadding)
-            if provider.hasPlanCard {
-                ClaudePlanCard(provider: provider, add: addPlan, remove: removePlan)
-                Text(ProviderCopy.planCaption).cardCaption()
-                    .padding(.bottom, Spacing.s)
-            }
-            VStack(spacing: 0) {
-                Group(subviews: rows) { rows in
-                    ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
-                        if index > 0 { RowDivider() }
-                        row
-                    }
+            if provider.planKind != nil {
+                PlanCard(provider: provider, chatgpt: chatgpt, actions: actions, addClaudePlan: addClaudePlan,
+                         remove: removePlan)
+                if provider.planKind == .chatgpt, let message = chatgpt.message {
+                    Text(message)
+                        .cardCaption(Palette.textSecondary, flag: chatgpt.messageIsError ? .failed : nil)
+                        .accessibilityLabel(chatgpt.messageIsError ? "Error: \(message)" : message)
+                }
+                if let caption = ProviderCopy.planCaption(provider) {
+                    Text(caption).cardCaption().padding(.bottom, Spacing.s)
                 }
             }
-            .card()
-            if provider.offersChatGPT, let message = chatgpt.message {
-                Text(message)
-                    .cardCaption(Palette.textSecondary, flag: chatgpt.messageIsError ? .failed : nil)
-                    .accessibilityLabel(chatgpt.messageIsError ? "Error: \(message)" : message)
-            }
-            Text(ProviderCopy.caption(provider)).cardCaption()
-        }
-    }
-
-    @ViewBuilder
-    private var rows: some View {
-        status
-        if provider.offersChatGPT && !onChatGPT { chatgptRow }
-        if onChatGPT {
-            SettingsButtonRow(label: "Plan usage", systemImage: "arrow.up.right") {
-                if let url = URL(string: "https://chatgpt.com/settings/usage") { openURL(url) }
+            if provider.offersAPIKey || provider.key != nil {
+                KeyCard(provider: provider, add: addKey, remove: removeKey)
+                Text(ProviderCopy.keyCaption(provider)).cardCaption()
             }
         }
-        if provider.offersAPIKey {
-            SettingsButtonRow(label: keyLabel, systemImage: "key.horizontal", busy: provider.busy, action: addKey)
-        }
-        if account != nil {
-            SettingsButtonRow(label: provider.hasPlanCard ? "Remove API key" : "Disconnect", systemImage: "xmark.circle",
-                              destructive: true,
-                              busy: provider.busy, action: disconnect)
-        }
     }
+}
 
-    private var keyLabel: String {
-        switch account?.kind {
-        case .apiKey?: "Replace API key"
-        case .chatgpt?: "Use an API key instead"
-        default: provider.serverKey ? "Use your own API key" : "Add an API key"
-        }
-    }
+/// A card's first row: a mark, a title and a few one-line facts.
+private struct StatusRow: View {
+    let glyph: String
+    let color: Color
+    let title: String
+    let lines: [String]
 
-    // MARK: Status
-
-    private var status: some View {
+    var body: some View {
         HStack(spacing: Spacing.m) {
-            Glyph(statusGlyph.name, color: statusGlyph.color)
+            Glyph(glyph, color: color)
                 .frame(width: Layout.fieldHeight, height: Layout.fieldHeight)
                 .background(Palette.raised, in: .circle)
             VStack(alignment: .leading, spacing: Spacing.xxs) {
                 Text(title)
                     .type(.rowTitle)
                     .foregroundStyle(Palette.text)
-                ForEach(subtitle, id: \.self) { line in
+                ForEach(lines, id: \.self) { line in
                     Text(line)
                         .type(.subtitle)
                         .foregroundStyle(Palette.textSecondary)
@@ -255,41 +218,94 @@ private struct ProviderCard: View {
         .listRow()
         .accessibilityElement(children: .combine)
     }
+}
 
-    private var statusGlyph: (name: String, color: Color) {
-        guard let account else {
-            return provider.serverKey ? ("server.rack", Palette.textSecondary) : ("link", Palette.textSecondary)
+/// Rows with dividers between them, in one card.
+private struct CardRows<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Group(subviews: content) { rows in
+                ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+                    if index > 0 { RowDivider() }
+                    row
+                }
+            }
         }
-        return account.needsSignIn ? ("exclamationmark", Tone.user.color) : ("checkmark", Tone.done.color)
+        .card()
+    }
+}
+
+// MARK: Plan
+
+/// The provider's plan: a ChatGPT sign-in or a Claude plan. Connected, it
+/// says whether it runs threads now and, used up, until when and what runs
+/// meanwhile.
+private struct PlanCard: View {
+    let provider: ProviderState
+    let chatgpt: ChatGPTSignInState
+    let actions: ModelAccountActions
+    let addClaudePlan: () -> Void
+    let remove: () -> Void
+    @Environment(\.openURL) private var openURL
+
+    private var isChatGPT: Bool { provider.planKind == .chatgpt }
+
+    var body: some View {
+        CardRows {
+            if let plan = provider.plan {
+                let look = Self.look(plan, hasKey: provider.hasKey)
+                StatusRow(glyph: look.glyph, color: look.color, title: look.title, lines: look.lines)
+                if isChatGPT {
+                    if plan.status == .needsSignIn || chatgpt.phase != .idle {
+                        chatgptRow
+                    } else {
+                        SettingsButtonRow(label: "Plan usage", systemImage: "arrow.up.right") {
+                            if let url = URL(string: "https://chatgpt.com/settings/usage") { openURL(url) }
+                        }
+                    }
+                } else {
+                    SettingsButtonRow(label: plan.status == .needsSignIn ? "Paste a new token" : "Replace token",
+                                      systemImage: "terminal", busy: provider.busy, action: addClaudePlan)
+                }
+                SettingsButtonRow(label: "Disconnect plan", systemImage: "xmark.circle", destructive: true,
+                                  busy: provider.busy, action: remove)
+            } else if isChatGPT {
+                chatgptRow
+            } else {
+                SettingsButtonRow(label: "Use your Claude plan", systemImage: "terminal", busy: provider.busy,
+                                  action: addClaudePlan)
+            }
+        }
     }
 
-    private var title: String {
-        guard let account else { return provider.serverKey ? "Provided by this server" : "Not connected" }
-        if account.needsSignIn {
-            return account.kind == .chatgpt ? "Sign in again" : "Key no longer accepted"
+    /// The status row for a plan in each state.
+    static func look(_ plan: PlanState, hasKey: Bool) -> (glyph: String, color: Color, title: String, lines: [String]) {
+        let chatgpt = plan.kind == .chatgpt
+        let title = plan.name ?? (chatgpt ? "ChatGPT plan" : "Claude plan")
+        switch plan.status {
+        case .limited:
+            let resets = plan.resets.map { "Used up. \($0)." } ?? "Used up for now."
+            let meanwhile = hasKey ? "Your API key runs threads meanwhile." : "Threads wait. Add an API key to go on."
+            return ("hourglass", Tone.user.color, title, [resets, meanwhile])
+        case .needsSignIn:
+            return chatgpt
+                ? ("exclamationmark", Tone.user.color, "Sign in again", [plan.label, "OpenAI ended this sign-in."].compactMap { $0 })
+                : ("exclamationmark", Tone.user.color, "Make a new token",
+                   ["Anthropic stopped accepting this one.", "Run claude setup-token again."])
+        default:
+            let first = chatgpt ? (plan.label ?? "Signed in") : "Runs through Claude Code."
+            return ("checkmark", Tone.done.color, title, [first, plan.connected])
         }
-        return account.kind == .chatgpt ? (account.plan ?? "ChatGPT plan") : "Your API key"
     }
-
-    /// The lines under the title, each kept to one line.
-    private var subtitle: [String] {
-        guard let account else {
-            return provider.serverKey
-                ? ["Threads run on the server's key.", "Add yours to run on your own account."]
-                : ["Connect to run \(provider.name)'s models."]
-        }
-        if account.needsSignIn { return [account.label, "\(provider.name) stopped accepting it."] }
-        return [account.label, account.connected]
-    }
-
-    // MARK: ChatGPT
 
     @ViewBuilder
     private var chatgptRow: some View {
         switch chatgpt.phase {
         case .idle:
             let waiting = chatgpt.waitUntil.map { $0 > Date() } ?? false
-            SettingsButtonRow(label: account?.kind == .chatgpt ? "Sign in with ChatGPT again" : "Sign in with ChatGPT",
+            SettingsButtonRow(label: provider.plan == nil ? "Sign in with ChatGPT" : "Sign in with ChatGPT again",
                               systemImage: "person.crop.circle", action: actions.signInWithChatGPT)
                 .disabled(waiting || provider.busy)
         case .starting:
@@ -318,6 +334,39 @@ private struct ProviderCard: View {
     }
 }
 
+// MARK: Key
+
+/// The user's own key: it runs threads while the plan is used up, or when
+/// there is no plan.
+private struct KeyCard: View {
+    let provider: ProviderState
+    let add: () -> Void
+    let remove: () -> Void
+
+    var body: some View {
+        CardRows {
+            if let key = provider.key {
+                if key.needsSignIn {
+                    StatusRow(glyph: "exclamationmark", color: Tone.user.color, title: "Key no longer accepted",
+                              lines: [key.label, "\(provider.name) stopped accepting it."])
+                } else {
+                    StatusRow(glyph: "checkmark", color: Tone.done.color, title: "Your API key",
+                              lines: [key.label, key.connected])
+                }
+                if provider.offersAPIKey {
+                    SettingsButtonRow(label: "Replace API key", systemImage: "key.horizontal", busy: provider.busy,
+                                      action: add)
+                }
+                SettingsButtonRow(label: "Remove API key", systemImage: "xmark.circle", destructive: true,
+                                  busy: provider.busy, action: remove)
+            } else {
+                SettingsButtonRow(label: "Add an API key", systemImage: "key.horizontal", busy: provider.busy,
+                                  action: add)
+            }
+        }
+    }
+}
+
 /// What the page says about each provider, in one place.
 enum ProviderCopy {
     static func name(_ provider: ModelProvider) -> String {
@@ -328,25 +377,51 @@ enum ProviderCopy {
         }
     }
 
-    /// The line under a provider's card: what connecting means there.
-    static func caption(_ provider: ProviderState) -> String {
-        switch provider.id {
-        case .anthropic where provider.hasPlanCard:
-            "An API key from the Claude Console is billed to your Console account. With your plan connected, it takes over while the plan is used up."
-        case .anthropic:
-            "Claude Pro and Max plans run only in Claude Code, which this server doesn't offer. An API key from the Claude Console works, billed to your Console account."
-        case .openai where provider.offersChatGPT:
-            "Signing in runs OpenAI's models on your ChatGPT Plus or Pro plan. On Plus, the five-hour limit is shared with every app that uses your plan. An API key is billed to your OpenAI account instead."
-        case .openai:
-            "This server takes OpenAI API keys. ChatGPT sign-in is turned on by whoever runs the server."
+    static func planName(_ provider: ProviderState) -> String {
+        provider.planKind == .chatgpt ? "ChatGPT plan" : "Claude plan"
+    }
+
+    /// The line under the plan card.
+    static func planCaption(_ provider: ProviderState) -> String? {
+        switch provider.planKind {
+        case .chatgpt?:
+            "Signing in runs OpenAI's models on your ChatGPT Plus or Pro plan. On Plus, the five-hour limit is shared with every app that uses your plan."
+        case .claudePlan?:
+            "Threads on Claude's models run Claude Code, Anthropic's own agent, signed in with your plan. Your plan's limits are shared with your other Claude use."
         default:
-            "An API key is billed to your account with \(provider.name)."
+            nil
         }
     }
 
-    /// The line under the Claude plan card.
-    static let planCaption =
-        "Threads on Claude's models run Claude Code, Anthropic's own agent, signed in with your plan. When the plan's limit is reached, they go on with your API key until it resets."
+    /// The line under the key card: when the key runs, and who pays.
+    static func keyCaption(_ provider: ProviderState) -> String {
+        let billed = provider.id == .anthropic ? "your Claude Console account" : "your \(provider.name) account"
+        switch (provider.id, provider.planKind) {
+        case (.anthropic, nil):
+            return "Claude plans run only in Claude Code, which this server doesn't offer. Your key runs Claude's models, billed to \(billed)."
+        case (.openai, nil):
+            return "ChatGPT sign-in is turned on by whoever runs the server. Your key runs OpenAI's models, billed to \(billed)."
+        default:
+            return "Your key runs threads while your plan is used up, or when you have no plan. It is billed to \(billed)."
+        }
+    }
+
+    static func removeKeyMessage(_ provider: ProviderState) -> String {
+        let after = provider.plan != nil
+            ? "While your plan is used up, threads on \(provider.name)'s models wait."
+            : "Threads on \(provider.name)'s models stop at their next step until you connect again."
+        return "Nanode forgets your key. " + after
+    }
+
+    static func removePlanMessage(_ provider: ProviderState) -> String {
+        let after = provider.hasKey
+            ? "Your API key runs threads instead."
+            : "Threads on \(provider.name)'s models stop at their next step until you connect again."
+        if provider.planKind == .chatgpt {
+            return "Nanode forgets your ChatGPT sign-in and asks OpenAI to end it. " + after
+        }
+        return "Nanode forgets the token; to end the token itself, sign out of it at claude.ai. " + after
+    }
 
     /// Where a key is made, and what one looks like.
     static func keySource(_ provider: ModelProvider) -> (page: String, url: URL?, placeholder: String) {
@@ -454,72 +529,6 @@ private struct APIKeySheet: View {
 }
 
 // MARK: - Claude plan
-
-/// The user's Claude plan: where it stands, and the ways to change it.
-private struct ClaudePlanCard: View {
-    let provider: ProviderState
-    let add: () -> Void
-    let remove: () -> Void
-
-    var body: some View {
-        VStack(spacing: 0) {
-            if let plan = provider.claudePlan {
-                status(plan)
-                RowDivider()
-                SettingsButtonRow(label: plan.status == .needsSignIn ? "Paste a new token" : "Replace token",
-                                  systemImage: "terminal", busy: provider.busy, action: add)
-                RowDivider()
-                SettingsButtonRow(label: "Disconnect plan", systemImage: "xmark.circle", destructive: true,
-                                  busy: provider.busy, action: remove)
-            } else {
-                SettingsButtonRow(label: "Use your Claude plan", systemImage: "terminal", busy: provider.busy,
-                                  action: add)
-            }
-        }
-        .card()
-    }
-
-    private func status(_ plan: ClaudePlanState) -> some View {
-        let look = Self.look(plan, hasKey: provider.account.map { !$0.needsSignIn } ?? false)
-        return HStack(spacing: Spacing.m) {
-            Glyph(look.glyph, color: look.color)
-                .frame(width: Layout.fieldHeight, height: Layout.fieldHeight)
-                .background(Palette.raised, in: .circle)
-            VStack(alignment: .leading, spacing: Spacing.xxs) {
-                Text(look.title)
-                    .type(.rowTitle)
-                    .foregroundStyle(Palette.text)
-                ForEach(look.lines, id: \.self) { line in
-                    Text(line)
-                        .type(.subtitle)
-                        .foregroundStyle(Palette.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.vertical, Spacing.m)
-        .listRow()
-        .accessibilityElement(children: .combine)
-    }
-
-    /// The status row's glyph, title and lines for a plan in each state.
-    static func look(_ plan: ClaudePlanState, hasKey: Bool)
-        -> (glyph: String, color: Color, title: String, lines: [String])
-    {
-        switch plan.status {
-        case .limited:
-            let resets = plan.resets.map { "Used up. \($0)." } ?? "Used up for now."
-            let meanwhile = hasKey ? "Your API key runs threads meanwhile." : "Threads wait. Add an API key to go on."
-            return ("hourglass", Tone.user.color, "Claude plan", [resets, meanwhile])
-        case .needsSignIn:
-            return ("exclamationmark", Tone.user.color, "Make a new token",
-                    ["Anthropic stopped accepting this one.", "Run claude setup-token again."])
-        default:
-            return ("checkmark", Tone.done.color, "Claude plan", ["Runs through Claude Code.", plan.connected])
-        }
-    }
-}
 
 /// The token `claude setup-token` prints, pasted into a secure field and
 /// sent once to keep. Signing in happens on Anthropic's own page, from

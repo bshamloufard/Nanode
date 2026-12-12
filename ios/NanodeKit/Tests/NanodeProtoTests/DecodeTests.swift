@@ -25,9 +25,16 @@ struct DecodeTests {
 
         let claudeCode = try Fixtures.decode(NanodeThread.self, "client/http/thread__claude_code.json")
         #expect(claudeCode.runsOn == .claudeCode)
-        let plan = try Fixtures.decode(ProviderAccount.self, "client/http/model_accounts.account__claude_plan_limited.json")
-        #expect(plan.claudePlan?.status == .limited)
-        #expect(plan.claudePlan?.resetsAt != nil)
+        let claude = try Fixtures.decode(
+            ProviderAccount.self, "client/http/model_accounts.account__anthropic_plan_limited_and_key.json")
+        #expect(claude.plan?.kind == .claudePlan && claude.plan?.status == .limited)
+        #expect(claude.plan?.resetsAt != nil && claude.key?.status == .ok)
+        let chatgpt = try Fixtures.decode(
+            ProviderAccount.self, "client/http/model_accounts.account__openai_chatgpt_limited.json")
+        #expect(chatgpt.plan?.kind == .chatgpt && chatgpt.plan?.name == "plus")
+        #expect(chatgpt.plan?.resetsAt?.rfc3339 == "2026-12-11T14:00:00.000Z" && chatgpt.key == nil)
+        let none = try Fixtures.decode(ProviderAccount.self, "client/http/model_accounts.account__none.json")
+        #expect(none.plan == nil && none.key == nil)
         let warm = try Fixtures.decode(NanodeThread.self, "client/http/thread__warm.json")
         #expect(warm.state == .warm && warm.pausesAt == nil)
         #expect(warm.shutsDownAt?.rfc3339 == "2026-12-06T01:08:10.400Z")

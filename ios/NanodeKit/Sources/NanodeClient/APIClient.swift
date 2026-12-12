@@ -326,9 +326,15 @@ public final class APIClient: Sendable {
         try await typed("POST", "/v1/model-accounts/openai/chatgpt/finish", body: finish)
     }
 
-    /// `DELETE /v1/model-accounts/{provider}`.
-    public func deleteModelAccount(provider: ModelProvider) async throws {
-        _ = try await call("DELETE", "/v1/model-accounts/\(Self.segment(provider.rawValue))")
+    /// `DELETE /v1/model-accounts/{provider}/api-key`: forgets the user's key.
+    public func deleteAPIKey(provider: ModelProvider) async throws {
+        _ = try await call("DELETE", "/v1/model-accounts/\(Self.segment(provider.rawValue))/api-key")
+    }
+
+    /// `DELETE /v1/model-accounts/openai/chatgpt`: forgets the ChatGPT
+    /// sign-in and asks OpenAI to end it.
+    public func deleteChatGPT() async throws {
+        _ = try await call("DELETE", "/v1/model-accounts/openai/chatgpt")
     }
 
     /// `PUT /v1/model-accounts/anthropic/claude-plan`: keeps the token

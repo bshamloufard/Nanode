@@ -208,9 +208,9 @@ final class LiveAppModel: AppModel {
                 saveKey: { provider, key in await account.saveKey(provider: provider, key: key) },
                 signInWithChatGPT: { account.chatgpt.start() },
                 cancelChatGPT: { account.chatgpt.cancel() },
-                disconnect: { provider in account.disconnect(provider) },
-                saveClaudePlan: { token in await account.saveClaudePlan(token: token) },
-                removeClaudePlan: { account.removeClaudePlan() }
+                removeKey: { provider in account.removeKey(provider) },
+                removePlan: { provider in account.removePlan(provider) },
+                saveClaudePlan: { token in await account.saveClaudePlan(token: token) }
             ),
             changePassword: { [weak self] old, new in await self?.changePassword(from: old, to: new) },
             deleteAccount: { [weak self] in await self?.deleteAccount() }

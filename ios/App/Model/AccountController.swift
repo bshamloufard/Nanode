@@ -336,27 +336,44 @@ final class AccountController {
         }
     }
 
-    func disconnect(_ provider: ModelProvider) {
+    /// Forgets the user's key for `provider`.
+    func removeKey(_ provider: ModelProvider) {
+        remove(provider, done: "Your \(providerName(provider)) key is removed") { api in
+            try await api.deleteAPIKey(provider: provider)
+        }
+    }
+
+    /// Forgets the provider's plan: the ChatGPT sign-in (which OpenAI is
+    /// asked to end) or the Claude plan.
+    func removePlan(_ provider: ModelProvider) {
+        let name = provider == .openai ? "ChatGPT plan" : "Claude plan"
+        remove(provider, done: "Your \(name) is disconnected") { api in
+            if provider == .openai {
+                try await api.deleteChatGPT()
+            } else {
+                try await api.deleteClaudePlan()
+            }
+        }
+    }
+
+    /// One removal: the provider busy meanwhile, then the providers and the
+    /// models read again, since what the user can run has changed.
+    private func remove(_ provider: ModelProvider, done: String, _ call: @escaping (APIClient) async throws -> Void) {
         guard let api else { return }
         busyProviders.insert(provider)
         publish()
         Task {
             do {
-                try await api.deleteModelAccount(provider: provider)
-                self.onMessage("\(self.providerName(provider)) is disconnected")
-                self.providers = self.providers?.map { p in
-                    var p = p
-                    if p.provider == provider { p.account = nil }
-                    return p
-                }
-                await self.readModels()
+                try await call(api)
+                self.onMessage(done)
             } catch {
                 if self.refused(error) { return }
-                self.onMessage("Not disconnected. Try again.")
+                self.onMessage("Not removed. Try again.")
             }
             self.busyProviders.remove(provider)
             self.publish()
             await self.readModelAccounts()
+            await self.readModels()
         }
     }
 
@@ -389,29 +406,6 @@ final class AccountController {
             case .unavailable: return "This server does not run Claude Code."
             default: return api.message.isEmpty ? "The server refused it." : api.message
             }
-        }
-    }
-
-    func removeClaudePlan() {
-        guard let api else { return }
-        busyProviders.insert(.anthropic)
-        publish()
-        Task {
-            do {
-                try await api.deleteClaudePlan()
-                self.onMessage("Your Claude plan is disconnected")
-                self.providers = self.providers?.map { p in
-                    var p = p
-                    if p.provider == .anthropic { p.claudePlan = nil }
-                    return p
-                }
-            } catch {
-                if self.refused(error) { return }
-                self.onMessage("Not disconnected. Try again.")
-            }
-            self.busyProviders.remove(.anthropic)
-            self.publish()
-            await self.readModelAccounts()
         }
     }
 
@@ -554,9 +548,9 @@ final class AccountController {
         next.modelAccounts.known = providers != nil
         next.modelAccounts.providers = (providers ?? []).map { p in
             ProviderState(
-                id: p.provider, name: p.name, methods: p.methods, serverKey: p.serverKey,
-                account: p.account.map { Self.accountState($0, now: now) },
-                claudePlan: p.claudePlan.map { Self.planState($0, now: now) },
+                id: p.provider, name: p.name, methods: p.methods,
+                plan: p.plan.map { Self.planState($0, now: now) },
+                key: p.key.map { Self.keyState($0, now: now) },
                 busy: busyProviders.contains(p.provider))
         }
         next.saving = Set(pending.keys)
@@ -575,18 +569,19 @@ final class AccountController {
         onListsChanged()
     }
 
-    private static func accountState(_ account: ModelAccount, now: Date) -> ProviderAccountState {
-        ProviderAccountState(
-            kind: account.kind, label: account.label,
-            plan: account.plan.map { "ChatGPT " + $0.prefix(1).uppercased() + $0.dropFirst() },
-            connected: "Connected " + Formats.ago(account.connectedAt.date, now: now),
-            needsSignIn: account.status == .needsSignIn)
+    private static func keyState(_ key: APIKey, now: Date) -> KeyState {
+        KeyState(label: key.label, connected: "Connected " + Formats.ago(key.connectedAt.date, now: now),
+                 needsSignIn: key.status == .needsSignIn)
     }
 
-    private static func planState(_ plan: ClaudePlan, now: Date) -> ClaudePlanState {
+    private static func planState(_ plan: Plan, now: Date) -> PlanState {
         let resets = plan.status == .limited ? plan.resetsAt.map { "Resets " + Formats.resets($0.date, now: now) } : nil
-        return ClaudePlanState(
-            status: plan.status, connected: "Connected " + Formats.ago(plan.connectedAt.date, now: now), resets: resets)
+        let name = plan.name.map { n in
+            (plan.kind == .chatgpt ? "ChatGPT " : "Claude ") + n.prefix(1).uppercased() + n.dropFirst()
+        }
+        return PlanState(
+            kind: plan.kind, status: plan.status, label: plan.label, name: name,
+            connected: "Connected " + Formats.ago(plan.connectedAt.date, now: now), resets: resets)
     }
 
     private static func usageState(_ report: UsageReport?, loading: Bool, failed: Bool) -> UsageState {

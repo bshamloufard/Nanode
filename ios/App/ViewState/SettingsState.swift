@@ -272,55 +272,54 @@ nonisolated struct ModelAccountsState: Sendable, Equatable {
     /// Whether any answer (fresh or cached) is known.
     var known = false
     var isLoading = false
-    /// The server has no encryption key: only its own key can run models.
+    /// The server has no encryption key: no plan or key can be kept.
     var unavailable = false
     /// The last read failed (the list shown, if any, is the cached one).
     var error: String?
     var chatgpt = ChatGPTSignInState()
 
-    /// How many providers the user has an account with.
-    var connectedCount: Int { providers.filter { $0.account != nil }.count }
+    /// How many providers the user can run: a plan or a key connected.
+    var connectedCount: Int { providers.filter { $0.plan != nil || $0.key != nil }.count }
 }
 
-/// One provider on the Models page.
+/// One provider on the Models page: its plan first, then the user's key,
+/// which runs while the plan is used up (decision 0033).
 nonisolated struct ProviderState: Identifiable, Sendable, Equatable {
     var id: ModelProvider
     /// "Anthropic", "OpenAI".
     var name: String
     /// The ways the server lets the user connect, in the order to offer them.
     var methods: [ModelAccountKind]
-    /// The server runs this provider for users with no account of their own.
-    var serverKey: Bool
-    var account: ProviderAccountState?
-    /// The user's Claude plan, run by Claude Code (Anthropic only; decision 0032).
-    var claudePlan: ClaudePlanState?
+    var plan: PlanState?
+    var key: KeyState?
     /// A key being checked, or a disconnect on its way.
     var busy = false
 
-    var offersChatGPT: Bool { methods.contains(.chatgpt) }
+    /// The plan this provider takes: a ChatGPT sign-in or a Claude plan.
+    var planKind: ModelAccountKind? { methods.first { $0 == .chatgpt || $0 == .claudePlan } ?? plan?.kind }
     var offersAPIKey: Bool { methods.contains(.apiKey) }
-    var offersClaudePlan: Bool { methods.contains(.claudePlan) }
-    /// The page shows a Claude plan card: offered, or still connected after
-    /// the server stopped offering it (so it can be removed).
-    var hasPlanCard: Bool { offersClaudePlan || claudePlan != nil }
+    /// A key the provider still accepts.
+    var hasKey: Bool { key.map { !$0.needsSignIn } ?? false }
 }
 
-/// A Claude plan as the page names it.
-nonisolated struct ClaudePlanState: Sendable, Equatable {
-    var status: ClaudePlanStatus
+/// A plan as the page names it.
+nonisolated struct PlanState: Sendable, Equatable {
+    var kind: ModelAccountKind
+    var status: PlanStatus
+    /// "maya@example.com" for a ChatGPT sign-in.
+    var label: String?
+    /// "ChatGPT Plus", when the provider names the plan.
+    var name: String?
     /// "Connected 3 days ago".
     var connected: String
     /// "Resets at 3:45 PM", while the plan is used up.
     var resets: String?
 }
 
-/// The user's account with one provider, as the page names it.
-nonisolated struct ProviderAccountState: Sendable, Equatable {
-    var kind: ModelAccountKind
-    /// "sk-ant-api03…a1b2", "maya@example.com".
+/// The user's own key, as the page names it.
+nonisolated struct KeyState: Sendable, Equatable {
+    /// "sk-ant-api03…a1b2".
     var label: String
-    /// "ChatGPT Plus", for a plan sign-in when OpenAI names the plan.
-    var plan: String?
     /// "Connected 3 days ago".
     var connected: String
     /// The provider stopped accepting it: connect again.
@@ -383,17 +382,18 @@ struct ModelAccountActions {
     var signInWithChatGPT: @MainActor () -> Void
     /// Give up the sign-in in progress.
     var cancelChatGPT: @MainActor () -> Void
-    /// Forget the account (asked first by the UI).
-    var disconnect: @MainActor (ModelProvider) -> Void
+    /// Forget the user's key (asked first by the UI).
+    var removeKey: @MainActor (ModelProvider) -> Void
+    /// Forget the provider's plan: the ChatGPT sign-in or the Claude plan
+    /// (asked first by the UI).
+    var removePlan: @MainActor (ModelProvider) -> Void
     /// Sends the token `claude setup-token` printed, once, to keep. Answers
     /// an error to show, or nil when connected.
     var saveClaudePlan: @MainActor (_ token: String) async -> String?
-    /// Forget the Claude plan (asked first by the UI).
-    var removeClaudePlan: @MainActor () -> Void
 
     static let none = ModelAccountActions(
-        load: {}, saveKey: { _, _ in nil }, signInWithChatGPT: {}, cancelChatGPT: {}, disconnect: { _ in },
-        saveClaudePlan: { _ in nil }, removeClaudePlan: {})
+        load: {}, saveKey: { _, _ in nil }, signInWithChatGPT: {}, cancelChatGPT: {}, removeKey: { _ in },
+        removePlan: { _ in }, saveClaudePlan: { _ in nil })
 }
 
 struct GitHubActions {
