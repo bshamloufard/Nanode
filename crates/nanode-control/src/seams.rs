@@ -52,9 +52,6 @@ pub struct ThreadGrant {
     pub effort: Option<String>,
     /// The thread's repository, if it has one.
     pub repo: Option<RepoName>,
-    /// The program that runs the thread's agent. A `claude_code` thread's
-    /// calls run only on the user's own key (decision 0032).
-    pub harness: nanode_proto::Harness,
 }
 
 /// Why a proxy call was refused.
@@ -92,8 +89,7 @@ pub struct ModelUsage {
 
 /// Who paid for a model call (data-model.md, `usage_ledger.paid_by`;
 /// decision 0031, rule 9). Always the user: Nanode holds no model key of
-/// its own (decision 0033). The ledger's `server`, from rows written while
-/// an operator's key ran calls, is never written now.
+/// its own (decision 0033).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaidBy {
     /// The user's own API key: priced at list price, counted toward the

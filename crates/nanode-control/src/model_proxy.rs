@@ -39,11 +39,8 @@
 //! - back: the provider's status, body and headers, less hop-by-hop headers,
 //!   cookies and the headers that name the account.
 //!
-//! A Claude Code thread (decision 0032) runs here only on the user's own
-//! Anthropic API key: Anthropic's terms forbid the operator to pay for a
-//! user's Claude Code usage, and there is no server key. Its `anthropic-beta`
-//! values are held to [`CLAUDE_CODE_BETAS`] instead of
-//! `ANTHROPIC_ALLOWED_BETAS`. Its plan's calls never come here.
+//! The Anthropic route runs on the user's own API key; a Claude plan's
+//! calls go from the machine to Anthropic and never come here.
 //!
 //! `count_tokens` is checked as a call is (token, thread, credential,
 //! model) but costs nothing, so it is neither metered nor held to a budget
@@ -79,7 +76,7 @@ use chrono::Utc;
 use futures_util::StreamExt as _;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use nanode_proto::daemon::ModelProxyError;
-use nanode_proto::{Harness, ModelProvider, codes};
+use nanode_proto::{ModelProvider, codes};
 use uuid::Uuid;
 
 use crate::config::Config;
@@ -109,44 +106,6 @@ pub const COUNT_TOKENS_PATH: &str = "/v1/proxy/anthropic/v1/messages/count_token
 /// `count_tokens` calls a thread may make a minute.
 pub const COUNT_TOKENS_PER_MINUTE: usize = 120;
 
-/// The `anthropic-beta` values a Claude Code thread's calls may carry
-/// (Claude Code 2.1.346, run with `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`
-/// and an API key). Each only changes how Anthropic handles the request,
-/// and what it costs is in the answer's `usage`, which the meter reads:
-///
-/// - `interleaved-thinking-2025-05-14`: thinking between tool calls.
-/// - `context-1m-2025-08-07`: the long context window; its higher prices
-///   are in the price table's long-context tiers.
-/// - `effort-2025-11-24`: `output_config.effort`.
-/// - `extended-cache-ttl-2025-04-11`: one-hour cache writes, metered from
-///   `cache_creation.ephemeral_1h_input_tokens`.
-/// - `context-management-2025-06-27`: clearing old tool results.
-/// - `redact-thinking-2026-02-12`: thinking sent back redacted.
-/// - `output-300k-2026-03-24`: a higher `max_tokens` cap.
-/// - `structured-outputs-2025-12-15`: `output_config.format`.
-/// - `token-counting-2024-11-01`: `count_tokens`.
-///
-/// Dropped, among others: `oauth-2025-04-20` (a plan's sign-in; a plan's
-/// calls never come here); the server-side classifier review
-/// (`dangerous-tool-use-…`, `auto-mode-classifier-…`,
-/// `evaluate-safeguards-…`), the advisor tool (`advisor-tool-…`),
-/// `server-side-fallback-…` and `fallback-credit-…`, `web-search-…`,
-/// `mcp-servers-…`, `files-api-…`, `tool-search-tool-…`, `fast-mode-…`
-/// (priced apart) and `task-budgets-…`: each runs a model or a tool on
-/// Anthropic's side, another model than the thread's, or a price the meter
-/// does not know. Claude Code retries without a value the provider refuses
-/// for want of its header.
-pub const CLAUDE_CODE_BETAS: &[&str] = &[
-    "interleaved-thinking-2025-05-14",
-    "context-1m-2025-08-07",
-    "effort-2025-11-24",
-    "extended-cache-ttl-2025-04-11",
-    "context-management-2025-06-27",
-    "redact-thinking-2026-02-12",
-    "output-300k-2026-03-24",
-    "structured-outputs-2025-12-15",
-    "token-counting-2024-11-01",
-];
 /// The OpenAI route.
 pub const OPENAI_PATH: &str = "/v1/proxy/openai/v1/responses";
 
@@ -435,7 +394,6 @@ async fn handle_count(shared: &Shared, req: Request) -> Result<Response, Respons
         s,
         "/v1/messages/count_tokens",
         &parts.headers,
-        &grant.harness,
         &credential,
         checked.body,
     );
@@ -492,8 +450,7 @@ async fn handle_count(shared: &Shared, req: Request) -> Result<Response, Respons
 }
 
 /// The credential a call of `grant`'s thread runs on, or the refusal to
-/// answer: the user's plan or key (decision 0033); for a Claude Code
-/// thread the user's own API key alone (decision 0032, rule 4).
+/// answer: the user's plan or key (decision 0033).
 async fn call_credential(
     s: &ModelProxyState,
     grant: &ThreadGrant,
@@ -516,15 +473,6 @@ async fn call_credential(
         }
         UserCredential::None | UserCredential::Refused => return Err(account_missing(provider)),
     };
-    // Anything but Pi is held to the user's own key: a harness this build
-    // does not know fails closed.
-    if grant.harness != Harness::Pi && credential.paid_by != PaidBy::UserKey {
-        return Err(refuse(
-            StatusCode::FORBIDDEN,
-            codes::MODEL_ACCOUNT_MISSING,
-            "Claude Code runs here only on your own Anthropic API key; connect one in Settings.",
-        ));
-    }
     Ok(credential)
 }
 
@@ -710,7 +658,6 @@ async fn handle(shared: &Shared, req: Request, wire: Wire) -> Result<Response, R
             s,
             "/v1/messages",
             &parts.headers,
-            &grant.harness,
             &credential,
             checked.body,
         )),
@@ -1200,7 +1147,6 @@ fn anthropic_request(
     s: &ModelProxyState,
     path: &str,
     client: &HeaderMap,
-    harness: &Harness,
     credential: &ModelCredential,
     body: Bytes,
 ) -> reqwest::RequestBuilder {
@@ -1217,11 +1163,7 @@ fn anthropic_request(
     if let Some(v) = version {
         headers.insert(HeaderName::from_static("anthropic-version"), v);
     }
-    let betas = match harness {
-        Harness::ClaudeCode => allowed_betas(client, CLAUDE_CODE_BETAS),
-        _ => allowed_betas(client, &s.config.anthropic.allowed_betas),
-    };
-    if let Some(betas) = betas {
+    if let Some(betas) = allowed_betas(client, &s.config.anthropic.allowed_betas) {
         headers.insert(HeaderName::from_static("anthropic-beta"), betas);
     }
     if let Ok(mut key) = HeaderValue::from_str(credential.secret.expose()) {
@@ -1323,7 +1265,7 @@ mod beta_tests {
     }
 
     #[test]
-    fn a_claude_code_thread_keeps_only_betas_that_change_request_handling() {
+    fn the_default_betas_keep_only_those_that_change_request_handling() {
         let mut h = HeaderMap::new();
         h.append(
             "anthropic-beta",
@@ -1334,7 +1276,7 @@ mod beta_tests {
             ),
         );
         assert_eq!(
-            allowed_betas(&h, CLAUDE_CODE_BETAS).unwrap(),
+            allowed_betas(&h, &Config::for_tests().anthropic.allowed_betas).unwrap(),
             "interleaved-thinking-2025-05-14,context-1m-2025-08-07,effort-2025-11-24"
         );
     }

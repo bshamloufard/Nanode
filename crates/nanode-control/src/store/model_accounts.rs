@@ -1,9 +1,9 @@
 //! Users' model accounts and ChatGPT sign-ins (data-model.md,
 //! `model_accounts`, `chatgpt_hosts`, `chatgpt_sign_ins`; decisions 0031
-//! and 0033). A user has at most one account per provider and kind: an API
-//! key, and for OpenAI a ChatGPT sign-in beside it. Rows hold only sealed
-//! credentials; sealing, opening and talking to the providers are
-//! [`crate::model_accounts`]'s.
+//! to 0033). A user has at most one account per provider and kind: an API
+//! key, and a plan beside it (a ChatGPT sign-in for OpenAI, a Claude plan's
+//! setup token for Anthropic). Rows hold only sealed credentials; sealing,
+//! opening and talking to the providers are [`crate::model_accounts`]'s.
 
 use std::future::Future;
 
@@ -18,15 +18,15 @@ use super::{SealedSecret, Store, StoreResult};
 pub struct ModelAccountRow {
     /// `anthropic` or `openai`.
     pub provider: String,
-    /// `api_key` or `chatgpt`.
+    /// `api_key`, `chatgpt` or `claude_plan`.
     pub kind: String,
     /// What a person recognises it by.
     pub label: String,
     /// The ChatGPT plan, when OpenAI said.
     pub plan: Option<String>,
-    /// `ok` or `needs_sign_in`; for a ChatGPT sign-in also `limited`.
+    /// `ok` or `needs_sign_in`; for a plan also `limited`.
     pub status: String,
-    /// When a `limited` ChatGPT plan resets.
+    /// When a `limited` plan resets.
     pub resets_at: Option<DateTime<Utc>>,
     /// When it was connected.
     pub connected_at: DateTime<Utc>,
@@ -66,7 +66,7 @@ impl ModelAccountRow {
 pub struct NewModelAccount<'a> {
     /// `anthropic` or `openai`.
     pub provider: &'a str,
-    /// `api_key` or `chatgpt`.
+    /// `api_key`, `chatgpt` or `claude_plan`.
     pub kind: &'a str,
     /// What a person recognises it by.
     pub label: &'a str,
@@ -148,6 +148,8 @@ impl Store {
 
     /// Store an account, replacing the user's account of the same provider
     /// and kind: `ok`, not `limited`. The user's other kind is left alone.
+    /// `connected_at` is kept to the millisecond, as the wire writes it,
+    /// since Claude Code's reports name a plan by it.
     pub async fn put_model_account(
         &self,
         user_id: Uuid,
@@ -157,10 +159,10 @@ impl Store {
             "INSERT INTO model_accounts
                (user_id, provider, kind, label, plan, status, resets_at, connected_at, ciphertext, nonce,
                 key_version, client_id, access_expires_at, refresh_not_before, updated_at)
-             VALUES ($1, $2, $3, $4, $5, 'ok', NULL, now(), $6, $7, $8, $9, $10, $11, now())
+             VALUES ($1, $2, $3, $4, $5, 'ok', NULL, date_trunc('milliseconds', now()), $6, $7, $8, $9, $10, $11, now())
              ON CONFLICT (user_id, provider, kind) DO UPDATE SET
                label = excluded.label, plan = excluded.plan, status = 'ok', resets_at = NULL,
-               connected_at = now(), ciphertext = excluded.ciphertext, nonce = excluded.nonce,
+               connected_at = date_trunc('milliseconds', now()), ciphertext = excluded.ciphertext, nonce = excluded.nonce,
                key_version = excluded.key_version, client_id = excluded.client_id,
                access_expires_at = excluded.access_expires_at,
                refresh_not_before = excluded.refresh_not_before, updated_at = now()
@@ -195,6 +197,28 @@ impl Store {
         .bind(user_id)
         .bind(provider)
         .bind(kind)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// What Claude Code reported of the user's Claude plan connected at
+    /// `connected_at`. `None` when it has been replaced or is gone.
+    pub async fn claude_plan_reported(
+        &self,
+        user_id: Uuid,
+        connected_at: DateTime<Utc>,
+        status: &PlanStatus,
+        resets_at: Option<DateTime<Utc>>,
+    ) -> StoreResult<Option<ModelAccountRow>> {
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "UPDATE model_accounts SET status = $3, resets_at = $4, updated_at = now()
+             WHERE user_id = $1 AND provider = 'anthropic' AND kind = 'claude_plan' AND connected_at = $2
+             RETURNING {COLUMNS}"
+        )))
+        .bind(user_id)
+        .bind(connected_at)
+        .bind(status.as_str())
+        .bind(resets_at)
         .fetch_optional(&self.pool)
         .await?)
     }

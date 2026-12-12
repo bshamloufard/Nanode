@@ -73,18 +73,12 @@ async fn fake_provider(reply: Reply) -> (SocketAddr, Arc<Mutex<Vec<Seen>>>) {
 }
 
 async fn harness_with(limits: Limits, reply: Reply) -> Harness {
-    harness_for(limits, reply, nanode_proto::Harness::Pi).await
-}
-
-async fn harness_for(limits: Limits, reply: Reply, runs: nanode_proto::Harness) -> Harness {
     let (upstream, seen) = fake_provider(reply).await;
     let mut config = Config::for_tests();
     config.anthropic.base_url = format!("http://{upstream}").parse().unwrap();
     config.anthropic.allowed_models = vec![MODEL.to_owned(), "claude-sonnet-5-5".to_owned()];
     let signer = config.token_signer().unwrap();
-    let mut backend = MemBackend::new(MODEL, None);
-    backend.grant.harness = runs;
-    let backend = Arc::new(backend);
+    let backend = Arc::new(MemBackend::new(MODEL, None));
     let in_flight = InFlight::new();
     let state = ModelProxyState {
         config: Arc::new(config),
@@ -1392,15 +1386,6 @@ async fn each_route_takes_only_its_providers_models() {
     expect_refusal(resp, 400, "invalid_request_error", "unknown_model").await;
 }
 
-async fn claude_code_harness(reply: impl Fn(&Seen) -> Response + Send + Sync + 'static) -> Harness {
-    harness_for(
-        Limits::default(),
-        Arc::new(reply),
-        nanode_proto::Harness::ClaudeCode,
-    )
-    .await
-}
-
 fn counted(_: &Seen) -> Response {
     Response::builder()
         .header("content-type", "application/json")
@@ -1421,30 +1406,9 @@ impl Harness {
     }
 }
 
-/// Decision 0032, rule 4: a Claude Code thread's calls here run on the
-/// user's own key alone; anything else fails closed.
 #[tokio::test]
-async fn a_claude_code_thread_runs_only_on_the_users_key() {
-    let h = claude_code_harness(whole_sse).await;
-    // Whatever else a backend might answer is refused.
-    h.backend
-        .set_credential("anthropic", user_key("not-a-key", PaidBy::Plan));
-    let resp = h.post(&body(true)).await;
-    expect_refusal(resp, 403, "permission_error", "model_account_missing").await;
-    let resp = h.count(&body(false), None).await;
-    expect_refusal(resp, 403, "permission_error", "model_account_missing").await;
-    for credential in [UserCredential::None, UserCredential::Refused] {
-        h.backend.set_credential("anthropic", credential);
-        let resp = h.post(&body(true)).await;
-        expect_refusal(resp, 403, "permission_error", "model_account_missing").await;
-    }
-    assert!(h.seen().is_empty(), "nothing reached the provider");
-    assert!(h.recorded().await.is_empty());
-}
-
-#[tokio::test]
-async fn a_claude_code_thread_runs_on_the_users_key_with_only_its_betas() {
-    let h = claude_code_harness(whole_sse).await;
+async fn the_anthropic_route_keeps_only_the_configured_betas() {
+    let h = harness(whole_sse).await;
     h.backend
         .set_credential("anthropic", user_key("sk-ant-user-own-key", PaidBy::UserKey));
     let resp = client()
@@ -1485,7 +1449,7 @@ async fn a_claude_code_thread_runs_on_the_users_key_with_only_its_betas() {
 
 #[tokio::test]
 async fn count_tokens_is_forwarded_and_never_metered() {
-    let h = claude_code_harness(counted).await;
+    let h = harness(counted).await;
     h.backend
         .set_credential("anthropic", user_key("sk-ant-user-own-key", PaidBy::UserKey));
     // Not held to a budget either: counting costs nothing.
@@ -1512,14 +1476,6 @@ async fn count_tokens_is_forwarded_and_never_metered() {
 }
 
 #[tokio::test]
-async fn count_tokens_on_a_pi_thread_uses_the_threads_credential() {
-    let h = harness(counted).await;
-    let resp = h.count(&body(false), None).await;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(h.seen()[0].headers["x-api-key"], KEY);
-}
-
-#[tokio::test]
 async fn count_tokens_is_rate_limited_per_thread() {
     let h = harness(counted).await;
     for _ in 0..COUNT_TOKENS_PER_MINUTE {
@@ -1532,7 +1488,7 @@ async fn count_tokens_is_rate_limited_per_thread() {
 
 #[tokio::test]
 async fn a_refused_user_key_on_count_tokens_marks_the_account() {
-    let h = claude_code_harness(|_| provider_error(401, None)).await;
+    let h = harness(|_| provider_error(401, None)).await;
     h.backend
         .set_credential("anthropic", user_key("sk-ant-revoked", PaidBy::UserKey));
     let resp = h.count(&body(false), None).await;

@@ -10,7 +10,7 @@ pub mod vars;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use nanode_proto::{ModelProvider, Secret};
+use nanode_proto::{Harness, ModelProvider, Secret};
 use url::Url;
 
 /// What went wrong reading the settings. Names the variable, never a value.
@@ -50,6 +50,9 @@ pub struct LocalSandboxConfig {
     /// The `pi` executable (`NANODE_LOCAL_PI_BIN`), handed to the daemon as
     /// `NANODE_PI_BIN`.
     pub pi_bin: Option<PathBuf>,
+    /// The `claude` executable (`NANODE_LOCAL_CLAUDE_BIN`), handed to the
+    /// daemon as `NANODE_CLAUDE_BIN`.
+    pub claude_bin: Option<PathBuf>,
     /// Nanode's Pi extension directory (`NANODE_LOCAL_EXTENSION_DIR`),
     /// handed to the daemon as `NANODE_EXTENSION_DIR`.
     pub extension_dir: Option<PathBuf>,
@@ -119,13 +122,11 @@ pub struct AnthropicConfig {
     pub allowed_models: Vec<String>,
     /// `anthropic-beta` values the model proxy passes on
     /// (`ANTHROPIC_ALLOWED_BETAS`, comma-separated); others are dropped.
-    /// Default: what the pinned harness sends.
+    /// Default: [`DEFAULT_BETAS`].
     pub allowed_betas: Vec<String>,
-    /// Whether users may connect a Claude plan, which Anthropic threads
-    /// then run on through the real Claude Code (`NANODE_CLAUDE_CODE`, `on`
-    /// or `off`, default `off`; decision 0032). A hosted operator must have
-    /// accepted Anthropic's Commercial Terms (docs/deploy.md).
-    pub claude_code: bool,
+    /// The harness Anthropic's models run in: Claude Code (decision 0032).
+    /// Not a setting; only the system tests set Pi.
+    pub harness: Harness,
     /// Optional price-table override (`PRICING_TABLE_PATH`).
     pub pricing_table_path: Option<PathBuf>,
 }
@@ -289,9 +290,38 @@ const DEFAULT_MODEL: &str = "claude-opus-5-5";
 /// at their own limit fits.
 pub const DEFAULT_MAX_SANDBOXES: u32 = 20;
 
-/// The `anthropic-beta` values the pinned harness sends
-/// (`docs/research/pi.md`).
-const DEFAULT_BETAS: &str = "interleaved-thinking-2025-05-14";
+/// `ANTHROPIC_ALLOWED_BETAS` when unset: the `anthropic-beta` values
+/// Claude Code 2.1.346 sends on an API key with
+/// `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` (Pi sends only the first).
+/// Each only changes how Anthropic handles the request, and what it costs
+/// is in the answer's `usage`, which the meter reads:
+///
+/// - `interleaved-thinking-2025-05-14`: thinking between tool calls.
+/// - `context-1m-2025-08-07`: the long context window; its higher prices
+///   are in the price table's long-context tiers.
+/// - `effort-2025-11-24`: `output_config.effort`.
+/// - `extended-cache-ttl-2025-04-11`: one-hour cache writes, metered from
+///   `cache_creation.ephemeral_1h_input_tokens`.
+/// - `context-management-2025-06-27`: clearing old tool results.
+/// - `redact-thinking-2026-02-12`: thinking sent back redacted.
+/// - `output-300k-2026-03-24`: a higher `max_tokens` cap.
+/// - `structured-outputs-2025-12-15`: `output_config.format`.
+/// - `token-counting-2024-11-01`: `count_tokens`.
+///
+/// Left out, among others: `oauth-2025-04-20` (a plan's sign-in; a plan's
+/// calls never reach the proxy); the server-side classifier review
+/// (`dangerous-tool-use-…`, `auto-mode-classifier-…`,
+/// `evaluate-safeguards-…`), the advisor tool (`advisor-tool-…`),
+/// `server-side-fallback-…` and `fallback-credit-…`, `web-search-…`,
+/// `mcp-servers-…`, `files-api-…`, `tool-search-tool-…`, `fast-mode-…`
+/// (priced apart) and `task-budgets-…`: each runs a model or a tool on
+/// Anthropic's side, another model than the thread's, or a price the meter
+/// does not know. Claude Code retries without a value the provider refuses
+/// for want of its header.
+const DEFAULT_BETAS: &str = "interleaved-thinking-2025-05-14,context-1m-2025-08-07,effort-2025-11-24,\
+                             extended-cache-ttl-2025-04-11,context-management-2025-06-27,\
+                             redact-thinking-2026-02-12,output-300k-2026-03-24,\
+                             structured-outputs-2025-12-15,token-counting-2024-11-01";
 
 impl ConfigError {
     /// The variable the error is about.
@@ -390,16 +420,6 @@ impl Config {
                 });
             }
         };
-        let claude_code = match opt("NANODE_CLAUDE_CODE").as_deref() {
-            None | Some("off") => false,
-            Some("on") => true,
-            Some(_) => {
-                return Err(ConfigError::Invalid {
-                    name: "NANODE_CLAUDE_CODE",
-                    why: "use on or off".to_owned(),
-                });
-            }
-        };
         let allowed_betas: Vec<String> = opt("ANTHROPIC_ALLOWED_BETAS")
             .unwrap_or_else(|| DEFAULT_BETAS.to_owned())
             .split(',')
@@ -463,6 +483,7 @@ impl Config {
                     root: req("NANODE_LOCAL_SANDBOX_ROOT")?.into(),
                     daemon_bin: req("NANODE_LOCAL_DAEMON_BIN")?.into(),
                     pi_bin: opt("NANODE_LOCAL_PI_BIN").map(Into::into),
+                    claude_bin: opt("NANODE_LOCAL_CLAUDE_BIN").map(Into::into),
                     extension_dir: opt("NANODE_LOCAL_EXTENSION_DIR").map(Into::into),
                     agent_user: opt("NANODE_LOCAL_AGENT_USER"),
                     chromium_bin: opt("NANODE_LOCAL_CHROMIUM_BIN").map(Into::into),
@@ -530,7 +551,7 @@ impl Config {
                 version_default: opt("ANTHROPIC_VERSION_DEFAULT").unwrap_or_else(|| "2023-06-01".to_owned()),
                 allowed_models,
                 allowed_betas,
-                claude_code,
+                harness: Harness::ClaudeCode,
                 pricing_table_path: opt("PRICING_TABLE_PATH").map(Into::into),
             },
             openai: OpenAiConfig {
@@ -626,6 +647,16 @@ impl Config {
     /// The provider of `model`, when a thread may use it.
     pub fn model_provider(&self, model: &str) -> Option<ModelProvider> {
         self.models().find(|(m, _)| *m == model).map(|(_, p)| p)
+    }
+
+    /// The harness a thread on `model` runs in, fixed at its creation
+    /// (decision 0032): Anthropic's models run in Claude Code, every other
+    /// provider's in Pi.
+    pub fn harness(&self, model: &str) -> Harness {
+        match self.model_provider(model) {
+            Some(ModelProvider::Anthropic) => self.anthropic.harness.clone(),
+            _ => Harness::Pi,
+        }
     }
 
     /// The providers the server runs: those with a model a thread may use,
@@ -791,7 +822,10 @@ mod tests {
         assert_eq!(c.openai.base_url.as_str(), "https://api.openai.com/v1");
         assert!(!c.openai.chatgpt_sign_in);
         assert_eq!(c.providers(), [ModelProvider::Anthropic, ModelProvider::Openai]);
-        assert_eq!(c.anthropic.allowed_betas, ["interleaved-thinking-2025-05-14"]);
+        assert_eq!(c.anthropic.allowed_betas.len(), 9);
+        assert_eq!(c.anthropic.allowed_betas.join(","), DEFAULT_BETAS);
+        assert_eq!(c.harness("claude-opus-5-5"), Harness::ClaudeCode);
+        assert_eq!(c.harness("gpt-6.2-sol"), Harness::Pi);
         assert_eq!(c.auth.issuer, "http://127.0.0.1:1/auth/v1");
         assert_eq!(
             c.auth.jwks_url.as_str(),
@@ -839,18 +873,13 @@ mod tests {
         assert_eq!(c.openai.allowed_models, ["gpt-6.2-sol", "gpt-x", "gpt-6-luna"]);
         assert_eq!(c.openai.base_url.as_str(), "http://127.0.0.1:9/v1");
         assert!(c.openai.chatgpt_sign_in);
-        assert!(!c.anthropic.claude_code);
         assert!(!c.anthropic.allowed_models.contains(&"gpt-6-luna".to_owned()));
-
-        let c = Config::from_lookup(with(&[("NANODE_CLAUDE_CODE", "on")])).unwrap();
-        assert!(c.anthropic.claude_code);
 
         let c = Config::from_lookup(with(&[("OPENAI_ALLOWED_MODELS", "none")])).unwrap();
         assert_eq!(c.providers(), [ModelProvider::Anthropic]);
 
         for bad in [
             &[("NANODE_CHATGPT_SIGN_IN", "yes")][..],
-            &[("NANODE_CLAUDE_CODE", "true")][..],
             &[("OPENAI_ALLOWED_MODELS", "m"), ("ANTHROPIC_ALLOWED_MODELS", "m")][..],
         ] {
             assert!(matches!(

@@ -30,6 +30,7 @@ use http::HeaderMap;
 use serde_json::Value;
 
 use super::stream::IdleTimeout;
+use crate::model_accounts::MAX_RESET;
 
 /// The codes and types that say the plan is used up.
 const USED_UP: &[&str] = &[
@@ -41,9 +42,6 @@ const USED_UP: &[&str] = &[
 pub(super) const DEFAULT_RESET: Duration = Duration::hours(5);
 /// The nearest reset time kept: one just past is a plan used up again.
 const MIN_RESET: Duration = Duration::minutes(1);
-/// The farthest reset time kept: ChatGPT's windows are at most weekly, so
-/// a later one is a misread one.
-pub(super) const MAX_RESET: Duration = Duration::days(8);
 /// The most of a stream past its preamble held back while looking for a
 /// failure before its output.
 const MAX_PEEK: usize = 64 << 10;

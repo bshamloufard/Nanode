@@ -669,7 +669,7 @@ pub struct ModelInfo {
     /// Who runs it.
     pub provider: ModelProvider,
     /// Whether this user can run it now: they have a plan or an API key of
-    /// their own connected for its provider (the server has no key).
+    /// their own connected for its provider that it has not refused.
     pub available: bool,
     /// One line on what it is for; omitted when the server knows none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -725,8 +725,8 @@ string_enum! {
         ApiKey => "api_key",
         /// A ChatGPT sign-in, whose plan pays (OpenAI).
         Chatgpt => "chatgpt",
-        /// A Claude plan's setup token, for Claude Code threads (Anthropic;
-        /// decision 0032).
+        /// A Claude plan's setup token, which Claude Code runs on
+        /// (Anthropic; decision 0032).
         ClaudePlan => "claude_plan",
     }
 }
@@ -750,8 +750,8 @@ string_enum! {
 pub struct Plan {
     /// `chatgpt` or `claude_plan`.
     pub kind: ModelAccountKind,
-    /// What a person recognises it by: a ChatGPT account's email. Absent
-    /// for a Claude plan, whose token names no one.
+    /// What a person recognises it by: a ChatGPT account's email, or a
+    /// Claude plan token's first characters and last four.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     /// The plan's name as the provider writes it (`plus`), when it says.

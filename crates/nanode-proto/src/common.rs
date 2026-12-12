@@ -296,8 +296,9 @@ string_enum! {
     /// do not convert.
     #[derive(Default)]
     pub enum Harness {
-        /// Pi, Nanode's own harness. Every thread before decision 0032, and
-        /// what an absent field reads as.
+        /// Pi, Nanode's own harness: every provider's models but
+        /// Anthropic's, and every thread made before decision 0032. What an
+        /// absent field reads as.
         #[default]
         Pi => "pi",
         /// The unmodified `claude` binary, on the user's Claude plan or

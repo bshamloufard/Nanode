@@ -12,7 +12,7 @@
 //! - `POST /v1/model-accounts/openai/chatgpt` and `…/finish`, and `DELETE
 //!   /v1/model-accounts/openai/chatgpt`: OpenAI's sign-in ([`chatgpt`]).
 //! - `PUT` and `DELETE /v1/model-accounts/anthropic/claude-plan`: a Claude
-//!   plan, for Claude Code threads ([`claude_plan`]; decision 0032).
+//!   plan, which Claude Code runs on ([`claude_plan`]; decision 0032).
 //!
 //! [`credential`] is what the model proxy asks for each call: the ChatGPT
 //! plan while it is usable (refreshed first when its access token is about
@@ -44,7 +44,7 @@ use crate::core::Core;
 use crate::error::{ApiError, ApiResult};
 use crate::seams::{ModelCredential, PaidBy, UserCredential};
 use crate::secrets::KeyRing;
-use crate::store::{ClaudePlanRow, ModelAccountRow, NewModelAccount, SealedSecret};
+use crate::store::{ModelAccountRow, NewModelAccount, SealedSecret};
 
 /// The associated data's prefix for a sealed model-account credential;
 /// with the user's id and the provider.
@@ -53,6 +53,9 @@ const ACCOUNT_AAD: &[u8] = b"nanode/model_accounts/v1\0";
 pub(crate) const PROVIDER_TIMEOUT: Duration = Duration::from_secs(15);
 /// The longest key read.
 const MAX_KEY: usize = 512;
+/// The farthest a plan's reset time is kept: ChatGPT's and Claude's
+/// windows are at most weekly, so a later one is a misread one.
+pub(crate) const MAX_RESET: chrono::Duration = chrono::Duration::days(8);
 
 /// What the routes keep between requests.
 pub struct ModelAccounts {
@@ -62,8 +65,6 @@ pub struct ModelAccounts {
     key_checks: crate::rate::PerMinute,
     /// Each user's ChatGPT sign-ins started in the last minute.
     sign_ins: crate::rate::PerMinute,
-    /// Each user's Claude plan tokens put in the last minute.
-    plan_puts: crate::rate::PerMinute,
 }
 
 impl std::fmt::Debug for ModelAccounts {
@@ -79,7 +80,6 @@ impl ModelAccounts {
             http,
             key_checks: crate::rate::PerMinute::default(),
             sign_ins: crate::rate::PerMinute::default(),
-            plan_puts: crate::rate::PerMinute::default(),
         }
     }
 }
@@ -172,51 +172,49 @@ fn provider_name(p: &ModelProvider) -> &str {
 }
 
 /// The page's view of one provider: its ways to connect, and of the
-/// user's `accounts` (any provider's) and Claude plan, the plan and key it
-/// has.
+/// user's `accounts` (any provider's), the plan and key it has. Each
+/// provider has a plan slot and a key slot (decision 0031, rule 1).
 pub(crate) fn provider_account(
     core: &Core,
     provider: &ModelProvider,
     accounts: &[ModelAccountRow],
-    claude: Option<&ClaudePlanRow>,
 ) -> ProviderAccount {
-    let mut methods = Vec::new();
-    match provider {
-        ModelProvider::Openai if core.config.openai.chatgpt_sign_in => {
-            methods.push(ModelAccountKind::Chatgpt)
-        }
-        ModelProvider::Anthropic if claude_plan::offered(core) => methods.push(ModelAccountKind::ClaudePlan),
-        _ => {}
-    }
-    methods.push(ModelAccountKind::ApiKey);
-    let now = Utc::now();
-    let plan = match provider {
-        ModelProvider::Openai => account_of(accounts, provider, &ModelAccountKind::Chatgpt).map(|r| {
-            let (status, resets_at) = r.standing(now);
-            Plan {
-                kind: ModelAccountKind::Chatgpt,
-                label: Some(r.label.clone()),
-                name: r.plan.clone(),
-                connected_at: r.connected_at,
-                status,
-                resets_at,
-            }
-        }),
-        // Shown while it exists, also when the server stopped offering
-        // Claude Code, so the user can see it and remove it.
-        ModelProvider::Anthropic => claude.map(claude_plan::view),
+    let plan_kind = match provider {
+        ModelProvider::Anthropic => Some(ModelAccountKind::ClaudePlan),
+        ModelProvider::Openai => Some(ModelAccountKind::Chatgpt),
         ModelProvider::Unknown(_) => None,
     };
+    let mut methods: Vec<ModelAccountKind> = plan_kind
+        .iter()
+        .filter(|k| **k != ModelAccountKind::Chatgpt || core.config.openai.chatgpt_sign_in)
+        .cloned()
+        .collect();
+    methods.push(ModelAccountKind::ApiKey);
     ProviderAccount {
         provider: provider.clone(),
         name: provider_name(provider).to_owned(),
         methods,
-        plan,
+        plan: plan_kind
+            .and_then(|kind| account_of(accounts, provider, &kind))
+            .map(plan_view),
         key: account_of(accounts, provider, &ModelAccountKind::ApiKey).map(|r| ApiKey {
             label: r.label.clone(),
             connected_at: r.connected_at,
             status: ModelAccountStatus::from(r.status.as_str()),
         }),
+    }
+}
+
+/// A plan as the page shows it.
+fn plan_view(row: &ModelAccountRow) -> Plan {
+    let (status, resets_at) = row.standing(Utc::now());
+    Plan {
+        kind: ModelAccountKind::from(row.kind.as_str()),
+        label: Some(row.label.clone()),
+        name: row.plan.clone(),
+        connected_at: row.connected_at,
+        status,
+        resets_at,
     }
 }
 
@@ -231,60 +229,14 @@ fn account_of<'a>(
         .find(|a| a.provider == provider.as_str() && a.kind == kind.as_str())
 }
 
-/// Whether a user with `accounts` can run `provider`'s models on Pi now:
-/// they have a ChatGPT plan or an API key of their own for it that the
-/// provider has not refused. A `limited` plan counts: it comes back when it
-/// resets, and the model proxy says so until then. There is no server key
-/// (decision 0033). The model proxy decides the same way ([`credential`]).
+/// Whether a user with `accounts` can run `provider`'s models now: they
+/// have a plan or an API key of their own for it that the provider has not
+/// refused. A `limited` plan counts: it comes back when it resets, and the
+/// user hears so until then. There is no server key (decision 0033).
 pub fn can_run(accounts: &[ModelAccountRow], provider: &ModelProvider) -> bool {
     accounts
         .iter()
         .any(|a| a.provider == provider.as_str() && !a.refused())
-}
-
-/// Whether a new thread on `provider`'s model can run now: as [`can_run`]
-/// says, or for Anthropic on the user's Claude plan, which makes it a
-/// Claude Code thread ([`claude_plan::harness_for`]).
-pub fn can_start(
-    core: &Core,
-    accounts: &[ModelAccountRow],
-    plan: Option<&ClaudePlanRow>,
-    provider: &ModelProvider,
-) -> bool {
-    can_run(accounts, provider) || (*provider == ModelProvider::Anthropic && claude_plan::usable(core, plan))
-}
-
-/// Who asks whether a model can run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RunFor<'a> {
-    /// A thread being created ([`can_start`]).
-    NewThread,
-    /// A thread that exists, run by this harness.
-    Thread(&'a nanode_proto::Harness),
-}
-
-/// Whether `user_id` can run `model` now (an allowed model whose provider
-/// [`can_start`], or for an existing thread, its harness can run). A
-/// `claude_code` thread runs Anthropic's models only, on the plan or the
-/// user's own key.
-pub async fn can_run_model(core: &Core, user_id: Uuid, model: &str, run_for: RunFor<'_>) -> ApiResult<bool> {
-    let Some(provider) = core.config.model_provider(model) else {
-        return Ok(false);
-    };
-    let accounts = core.store.model_accounts(user_id).await?;
-    Ok(match run_for {
-        RunFor::Thread(nanode_proto::Harness::ClaudeCode) => {
-            provider == ModelProvider::Anthropic && {
-                let plan = core.store.claude_plan(user_id).await?;
-                claude_plan::claude_code_can_run(core, &accounts, plan.as_ref())
-            }
-        }
-        RunFor::Thread(_) => can_run(&accounts, &provider),
-        RunFor::NewThread => {
-            let plan = core.store.claude_plan(user_id).await?;
-            can_start(core, &accounts, plan.as_ref(), &provider)
-        }
-    })
 }
 
 /// The model of a thread made with none: the user's default model, else
@@ -293,15 +245,12 @@ pub async fn can_run_model(core: &Core, user_id: Uuid, model: &str, run_for: Run
 pub async fn default_model(core: &Core, user_id: Uuid) -> Result<Option<String>, crate::store::StoreError> {
     let chosen = core.store.settings(user_id).await?.and_then(|s| s.default_model);
     let accounts = core.store.model_accounts(user_id).await?;
-    let plan = core.store.claude_plan(user_id).await?;
     let runnable = |m: &str| {
         core.config
             .model_provider(m)
-            .is_some_and(|p| can_start(core, &accounts, plan.as_ref(), &p))
+            .is_some_and(|p| can_run(&accounts, &p))
     };
-    let listed = crate::models::list(core.config.models(), |p| {
-        can_start(core, &accounts, plan.as_ref(), p)
-    });
+    let listed = crate::models::list(core.config.models(), |p| can_run(&accounts, p));
     Ok(chosen
         .into_iter()
         .chain([core.config.default_model.clone()])
@@ -319,12 +268,11 @@ pub fn account_missing(model: &str) -> ApiError {
 
 async fn list(State(core): State<Core>, User(user_id): User) -> ApiResult<Response> {
     let rows = core.store.model_accounts(user_id).await?;
-    let plan = core.store.claude_plan(user_id).await?;
     let providers = core
         .config
         .providers()
         .iter()
-        .map(|p| provider_account(&core, p, &rows, plan.as_ref()))
+        .map(|p| provider_account(&core, p, &rows))
         .collect();
     Ok(axum::Json(ModelAccountList { providers }).into_response())
 }
@@ -387,17 +335,12 @@ pub(crate) async fn answer_account(
     provider: &ModelProvider,
 ) -> ApiResult<Response> {
     let accounts = core.store.model_accounts(user_id).await?;
-    let claude = if *provider == ModelProvider::Anthropic {
-        core.store.claude_plan(user_id).await?
-    } else {
-        None
-    };
-    Ok(axum::Json(provider_account(core, provider, &accounts, claude.as_ref())).into_response())
+    Ok(axum::Json(provider_account(core, provider, &accounts)).into_response())
 }
 
 /// What a person recognises a key by: its first characters and last four,
 /// or for a short key only the last four.
-fn key_label(key: &str) -> String {
+pub(crate) fn key_label(key: &str) -> String {
     let chars: Vec<char> = key.chars().collect();
     let tail: String = chars[chars.len().saturating_sub(4)..].iter().collect();
     if chars.len() >= 24 {
@@ -483,7 +426,8 @@ async fn delete_api_key(
 /// when less than five minutes are left), else the user's own API key,
 /// which also goes on while the plan cannot be refreshed or opened.
 /// [`UserCredential::Limited`] when the plan is used up and there is no key
-/// to go on with. There is no server key.
+/// to go on with. For Anthropic the key alone: a Claude plan's calls never
+/// come to the proxy. There is no server key.
 pub async fn credential(
     core: &Core,
     user_id: Uuid,

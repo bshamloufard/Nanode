@@ -1,12 +1,16 @@
 -- Model accounts: a user's own access to a model provider, used for every
--- model call of theirs to that provider (decision 0031; client-protocol.md,
--- Model accounts; data-model.md).
+-- model call of theirs to that provider (decisions 0031 to 0033;
+-- client-protocol.md, Model accounts; data-model.md). Each provider has a
+-- plan slot and a key slot: the plan pays first, and the key takes over
+-- while the plan is used up or when there is none.
 --
 -- A credential is sealed as a secret is (20261207000000_secrets.sql):
 -- AES-256-GCM ciphertext with its tag, the 12-byte nonce made for the
 -- write, and the version of the key that sealed it. For an API key the
 -- plaintext is the key; for a ChatGPT sign-in it is a JSON object holding
--- the access and refresh tokens. The keys are never in the database.
+-- the access and refresh tokens; for a Claude plan it is the setup token
+-- `claude setup-token` printed, which the server never calls Anthropic
+-- with. The keys are never in the database.
 --
 -- No table here is granted to anon or authenticated; a user's rows go with
 -- the user (auth.users), and with the first step of deleting the account.
@@ -14,15 +18,25 @@
 create table public.model_accounts (
   user_id uuid not null references auth.users (id) on delete cascade,
   provider text not null check (provider in ('anthropic', 'openai')),
-  kind text not null check (kind in ('api_key', 'chatgpt')),
-  -- Only OpenAI has a plan sign-in.
-  constraint model_accounts_chatgpt_is_openai check (kind = 'api_key' or provider = 'openai'),
-  -- What a person recognises it by: a key's first characters and last
-  -- four, or the ChatGPT account's email.
+  -- api_key, or the provider's plan: chatgpt (OpenAI) or claude_plan
+  -- (Anthropic).
+  kind text not null check (kind in ('api_key', 'chatgpt', 'claude_plan')),
+  constraint model_accounts_plan_provider check (
+    kind = 'api_key' or (kind = 'chatgpt' and provider = 'openai')
+      or (kind = 'claude_plan' and provider = 'anthropic')
+  ),
+  -- What a person recognises it by: a key's or a Claude plan token's first
+  -- characters and last four, or the ChatGPT account's email.
   label text not null,
   -- The ChatGPT plan's name, when OpenAI says.
   plan text,
-  status text not null default 'ok' check (status in ('ok', 'needs_sign_in')),
+  -- `limited`: a plan used up until `resets_at`. `needs_sign_in`: the
+  -- provider refused it.
+  status text not null default 'ok' check (status in ('ok', 'limited', 'needs_sign_in')),
+  resets_at timestamptz,
+  constraint model_accounts_limited_is_a_plan check (
+    status <> 'limited' or (kind <> 'api_key' and resets_at is not null)
+  ),
   connected_at timestamptz not null default now(),
   nonce bytea not null check (octet_length(nonce) = 12),
   ciphertext bytea not null check (octet_length(ciphertext) between 17 and 65552),
@@ -34,10 +48,10 @@ create table public.model_accounts (
   access_expires_at timestamptz,
   refresh_not_before timestamptz,
   constraint model_accounts_chatgpt_fields check (
-    kind = 'api_key' or (client_id is not null and access_expires_at is not null)
+    kind <> 'chatgpt' or (client_id is not null and access_expires_at is not null)
   ),
   updated_at timestamptz not null default now(),
-  primary key (user_id, provider)
+  primary key (user_id, provider, kind)
 );
 
 -- Sign in with ChatGPT, per user. OpenAI calls the user's Nanode control
@@ -74,11 +88,18 @@ create table public.chatgpt_sign_ins (
 create index chatgpt_sign_ins_user on public.chatgpt_sign_ins (user_id);
 create index chatgpt_sign_ins_expires on public.chatgpt_sign_ins (expires_at);
 
--- Who paid for a model call: the server's key, the user's own API key, or
--- the user's ChatGPT plan (which costs Nanode's ledger nothing).
+-- A thread runs one harness for its life, chosen by its model's provider
+-- when it is created (decision 0032): Claude Code for Anthropic's models,
+-- Pi for every other. Threads made before keep Pi.
+alter table public.threads
+  add column harness text not null default 'pi'
+    check (harness in ('pi', 'claude_code'));
+
+-- Who paid for a model call: the user's own API key, or the user's plan
+-- (which costs Nanode's ledger nothing). Null on sandbox and storage rows,
+-- and on model rows written before model accounts.
 alter table public.usage_ledger
-  add column paid_by text not null default 'server'
-    check (paid_by in ('server', 'user_key', 'plan'));
+  add column paid_by text check (paid_by in ('user_key', 'plan'));
 
 alter table public.model_accounts enable row level security;
 alter table public.chatgpt_hosts enable row level security;

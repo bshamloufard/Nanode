@@ -612,11 +612,9 @@ impl Session {
         self.unconfirmed_session = Some(session.jti);
         let tokens = self.fresh_tokens();
         let harness = thread.harness();
-        // A Claude Code thread runs only Anthropic's models (decision 0032),
-        // so it is told of no other.
-        let offered = |p: &nanode_proto::ModelProvider| {
-            harness != nanode_proto::Harness::ClaudeCode || *p == nanode_proto::ModelProvider::Anthropic
-        };
+        // A thread is told only of the models its harness runs (decision
+        // 0032); its own model is declared whatever its provider.
+        let offered = |m: &str| core.config.harness(m) == harness;
         Ok(Welcome {
             protocol: PROTOCOL_VERSION,
             thread_id,
@@ -632,13 +630,13 @@ impl Session {
                 models: core
                     .config
                     .models()
-                    .filter(|(_, p)| offered(p))
+                    .filter(|(m, _)| offered(m))
                     .map(|(m, _)| m.to_owned())
                     .collect(),
                 model_providers: core
                     .config
                     .models()
-                    .filter(|(_, p)| offered(p) && *p != nanode_proto::ModelProvider::Anthropic)
+                    .filter(|(m, p)| offered(m) && *p != nanode_proto::ModelProvider::Anthropic)
                     .map(|(m, p)| (m.to_owned(), p))
                     .collect(),
                 repo: thread.repo(),
@@ -2174,8 +2172,7 @@ impl RequestCtx {
             },
         };
         let (model, effort) = self.spawn_model(&parent).await?;
-        let harness =
-            crate::model_accounts::claude_plan::harness_for(&self.core, self.user_id, &model).await?;
+        let harness = self.core.config.harness(&model);
         let title = spawned_title(&t.title, &prompt);
         let parent_title = crate::triggers::one_line(&parent.title);
         let mut reference = Map::new();

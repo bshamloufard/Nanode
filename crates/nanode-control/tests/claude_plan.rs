@@ -1,9 +1,9 @@
-//! A Claude plan for Claude Code threads (decision 0032; client-protocol.md,
-//! Model accounts; daemon-protocol.md, Claude plan): connecting it (its
-//! shape only), the harness a new thread gets, the model a Claude Code
-//! thread may change to, `claude_plan.get`, `claude_plan.report` and
-//! `claude_plan.changed`. Anthropic is the fake; the server never calls it
-//! with a plan's token.
+//! Anthropic's models in Claude Code, on a Claude plan or the user's key
+//! (decision 0032; client-protocol.md, Model accounts; daemon-protocol.md,
+//! Claude plan): connecting a plan (its shape only), the harness a new
+//! thread gets, the model a thread may change to, `claude_plan.get`,
+//! `claude_plan.report` and `claude_plan.changed`. Anthropic is the fake;
+//! the server never calls it with a plan's token.
 
 mod common;
 
@@ -43,10 +43,9 @@ struct World {
     anthropic: FakeAnthropic,
 }
 
-/// The service with Claude Code `on` (or not), a key ring of its own, no
-/// model key of its own (there is none; decision 0033), and Anthropic at
-/// the fake.
-async fn start_with(db: TestDb, claude_code: bool) -> World {
+/// The service with a key ring of its own, no model key of its own (there
+/// is none; decision 0033), and Anthropic at the fake.
+async fn start(db: TestDb) -> World {
     let anthropic = FakeAnthropic::start(FakeAnthropicConfig::default())
         .await
         .unwrap();
@@ -58,16 +57,11 @@ async fn start_with(db: TestDb, claude_code: bool) -> World {
         move |c| {
             c.secrets_keys = keys;
             c.anthropic.base_url = a_url;
-            c.anthropic.claude_code = claude_code;
         },
         None,
     )
     .await;
     World { app, anthropic }
-}
-
-async fn start(db: TestDb) -> World {
-    start_with(db, true).await
 }
 
 impl World {
@@ -125,12 +119,39 @@ impl World {
             .await
     }
 
+    /// A key of the user's own, which the fake takes.
+    async fn keyed(&self, token: &str) -> String {
+        let key = format!("sk-ant-api03-fake-{}", Uuid::new_v4().simple());
+        self.anthropic.accept_key(&key);
+        assert_eq!(self.put_key(token, &key).await.0, 200);
+        key
+    }
+
     async fn connected(&self, token: &str) -> String {
         let plan = plan_token();
         let (s, body) = self.put_plan(token, "anthropic", &plan).await;
         assert_eq!(s, 200, "{body}");
         plan
     }
+}
+
+/// Make `thread` one from before decision 0032, which runs Pi.
+async fn made_before(w: &World, thread: &Value) -> Uuid {
+    let id: Uuid = thread["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query("UPDATE threads SET harness = 'pi' WHERE id = $1")
+        .bind(id)
+        .execute(&w.app.db.pool)
+        .await
+        .unwrap();
+    id
+}
+
+/// Mark the user's Claude plan refused.
+async fn plan_refused(w: &World) {
+    sqlx::query("UPDATE model_accounts SET status = 'needs_sign_in' WHERE kind = 'claude_plan'")
+        .execute(&w.app.db.pool)
+        .await
+        .unwrap();
 }
 
 /// Ask the control plane as the daemon does.
@@ -181,28 +202,6 @@ fn changes(m: &[ControlToDaemon]) -> usize {
 }
 
 #[tokio::test]
-async fn the_plan_is_offered_only_when_on() {
-    let db = need_db!();
-    let w = start_with(db, false).await;
-    let (_, token) = w.app.bare_user();
-    assert_eq!(w.anthropic(&token).await["methods"], json!(["api_key"]));
-    let (s, body) = w.put_plan(&token, "anthropic", &plan_token()).await;
-    assert_eq!(
-        (s, body["error"]["code"].as_str()),
-        (503, Some("unavailable")),
-        "{body}"
-    );
-
-    let db = need_db!();
-    let w = start(db).await;
-    let (_, token) = w.app.bare_user();
-    assert_eq!(
-        w.anthropic(&token).await,
-        json!({"provider": "anthropic", "name": "Anthropic", "methods": ["claude_plan", "api_key"]})
-    );
-}
-
-#[tokio::test]
 async fn only_the_tokens_shape_is_checked_and_it_is_kept_sealed() {
     let log = capture_log();
     let db = need_db!();
@@ -240,6 +239,10 @@ async fn only_the_tokens_shape_is_checked_and_it_is_kept_sealed() {
     assert_eq!(s, 200, "{body}");
     assert_eq!(body["provider"], "anthropic");
     assert_eq!(body["plan"]["kind"], "claude_plan");
+    assert_eq!(
+        body["plan"]["label"],
+        format!("{}…{}", &plan[..12], &plan[plan.len() - 4..])
+    );
     assert_eq!(body["plan"]["status"], "ok");
     assert!(body["plan"]["connected_at"].is_string());
     assert!(body.get("key").is_none(), "{body}");
@@ -254,11 +257,12 @@ async fn only_the_tokens_shape_is_checked_and_it_is_kept_sealed() {
         rows_holding(&w.app.db.pool, &plan).await.is_empty(),
         "stored in the clear"
     );
-    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM claude_plans WHERE user_id = $1")
-        .bind(user)
-        .fetch_one(&w.app.db.pool)
-        .await
-        .unwrap();
+    let stored: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM model_accounts WHERE user_id = $1 AND kind = 'claude_plan'")
+            .bind(user)
+            .fetch_one(&w.app.db.pool)
+            .await
+            .unwrap();
     assert_eq!(stored, 1);
     assert!(!log.contains(&plan), "the token reached the log");
 
@@ -287,11 +291,12 @@ async fn only_the_tokens_shape_is_checked_and_it_is_kept_sealed() {
 }
 
 #[tokio::test]
-async fn plan_tokens_are_limited_to_ten_a_minute() {
+async fn plan_tokens_and_key_checks_share_ten_a_minute() {
     let db = need_db!();
     let w = start(db).await;
     let (_, token) = w.app.bare_user();
-    for _ in 0..10 {
+    w.keyed(&token).await;
+    for _ in 0..9 {
         assert_eq!(w.put_plan(&token, "anthropic", &plan_token()).await.0, 200);
     }
     let (s, body) = w.put_plan(&token, "anthropic", &plan_token()).await;
@@ -300,10 +305,16 @@ async fn plan_tokens_are_limited_to_ten_a_minute() {
         (429, Some("rate_limited")),
         "{body}"
     );
+    let (s, body) = w.put_key(&token, "sk-ant-api03-fake-another").await;
+    assert_eq!(
+        (s, body["error"]["code"].as_str()),
+        (429, Some("rate_limited")),
+        "{body}"
+    );
 }
 
 #[tokio::test]
-async fn an_anthropic_thread_of_a_user_with_a_plan_runs_claude_code_for_life() {
+async fn anthropic_threads_run_claude_code_on_the_plan_or_the_key() {
     let db = need_db!();
     let w = start(db).await;
     let (_, token) = w.app.bare_user();
@@ -328,7 +339,7 @@ async fn an_anthropic_thread_of_a_user_with_a_plan_runs_claude_code_for_life() {
     let (s, thread) = w.thread_on(&token, OPUS).await;
     assert_eq!(s, 201, "{thread}");
     assert_eq!(thread["harness"], "claude_code");
-    // A thread with no model gets the default, Anthropic's, on the plan.
+    // A thread with no model gets the default, Anthropic's.
     let id = Uuid::new_v4();
     let (s, thread) = w.app.post(&token, "/v1/threads", json!({ "id": id })).await;
     assert_eq!(
@@ -353,21 +364,14 @@ async fn an_anthropic_thread_of_a_user_with_a_plan_runs_claude_code_for_life() {
         "{body}"
     );
 
-    // A plan Anthropic refused: new threads run Pi (and here, with no key
-    // anywhere, cannot run), while the Claude Code thread keeps its harness.
-    sqlx::query("UPDATE claude_plans SET status = 'needs_sign_in'")
-        .execute(&w.app.db.pool)
-        .await
-        .unwrap();
+    // A plan Anthropic refused, and no key: nothing runs.
+    plan_refused(&w).await;
     let (s, body) = w.thread_on(&token, OPUS).await;
     assert_eq!(
         (s, body["error"]["code"].as_str()),
         (400, Some("model_account_missing")),
         "{body}"
     );
-    let (s, thread) = w.app.get(&token, &format!("/v1/threads/{id}")).await;
-    assert_eq!((s, thread["harness"].as_str()), (200, Some("claude_code")));
-    // With no plan and no key of their own it cannot change model either.
     let (s, body) = w
         .app
         .patch(&token, &format!("/v1/threads/{id}"), json!({ "model": OPUS }))
@@ -378,13 +382,15 @@ async fn an_anthropic_thread_of_a_user_with_a_plan_runs_claude_code_for_life() {
         "{body}"
     );
 
-    // With a key of their own, a new thread runs Pi on it.
-    let key = format!("sk-ant-api03-fake-{}", Uuid::new_v4().simple());
-    w.anthropic.accept_key(&key);
-    assert_eq!(w.put_key(&token, &key).await.0, 200);
+    // With a key of their own, new threads still run Claude Code, on it,
+    // and the thread may change model again.
+    w.keyed(&token).await;
     let (s, thread) = w.thread_on(&token, OPUS).await;
-    assert_eq!((s, thread["harness"].as_str()), (201, Some("pi")), "{thread}");
-    // And the Claude Code thread may change model again, on that key.
+    assert_eq!(
+        (s, thread["harness"].as_str()),
+        (201, Some("claude_code")),
+        "{thread}"
+    );
     let (s, body) = w
         .app
         .patch(&token, &format!("/v1/threads/{id}"), json!({ "model": OPUS }))
@@ -392,39 +398,68 @@ async fn an_anthropic_thread_of_a_user_with_a_plan_runs_claude_code_for_life() {
     assert_eq!(s, 200, "{body}");
 }
 
+/// A thread made before decision 0032 keeps Pi on Anthropic's models: it
+/// is told of its own model and no other Anthropic one, its calls run on
+/// the user's key, and it cannot change to another of Anthropic's models.
 #[tokio::test]
-async fn with_claude_code_off_every_thread_runs_pi() {
+async fn a_thread_made_before_keeps_pi_on_its_anthropic_model() {
     let db = need_db!();
-    let w = start_with(db, false).await;
+    let w = start(db).await;
     let (user, token) = w.app.bare_user();
-    let key = format!("sk-ant-api03-fake-{}", Uuid::new_v4().simple());
-    w.anthropic.accept_key(&key);
-    assert_eq!(w.put_key(&token, &key).await.0, 200);
-    // A plan left from when it was on.
-    sqlx::query(
-        "INSERT INTO claude_plans (user_id, ciphertext, nonce, key_version)
-         VALUES ($1, decode(repeat('00', 17), 'hex'), decode(repeat('00', 12), 'hex'), 1)",
-    )
-    .bind(user)
-    .execute(&w.app.db.pool)
-    .await
-    .unwrap();
-    let (s, thread) = w.thread_on(&token, OPUS).await;
-    assert_eq!((s, thread["harness"].as_str()), (201, Some("pi")), "{thread}");
-    // Still shown, so the user can remove it.
-    let a = w.anthropic(&token).await;
-    assert_eq!(a["methods"], json!(["api_key"]));
-    assert_eq!(a["plan"]["status"], "ok");
-    // A Claude Code thread from when it was on gets no token now: it goes
-    // on on the user's own key.
-    let id: Uuid = thread["id"].as_str().unwrap().parse().unwrap();
-    sqlx::query("UPDATE threads SET harness = 'claude_code' WHERE id = $1")
-        .bind(id)
-        .execute(&w.app.db.pool)
+    let key = w.keyed(&token).await;
+    let (_, made) = w.thread_on(&token, OPUS).await;
+    let thread = made_before(&w, &made).await;
+
+    let (_d, welcome) = w.app.running_daemon(&token, thread).await;
+    assert_eq!(welcome.config.harness, nanode_proto::Harness::Pi);
+    assert_eq!(welcome.config.model, OPUS);
+    assert!(
+        welcome.config.models.iter().all(|m| !m.starts_with("claude-")),
+        "{:?}",
+        welcome.config.models
+    );
+
+    let row = w.app.core.store.thread(thread).await.unwrap().unwrap();
+    let proxy_token = w
+        .app
+        .core
+        .signer
+        .mint(TokenKind::Proxy, thread, user, row.generation, Utc::now())
+        .0;
+    w.anthropic.clear();
+    let r = w
+        .app
+        .http
+        .post(w.app.url("/v1/proxy/anthropic/v1/messages"))
+        .bearer_auth(&proxy_token)
+        .json(&json!({
+            "model": OPUS,
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .send()
         .await
         .unwrap();
-    let (mut d, _) = w.app.running_daemon(&token, id).await;
-    assert_eq!(plan_get(&mut d, 1).await, json!({ "user_key": true }));
+    assert_eq!(r.status(), 200);
+    let _ = r.bytes().await.unwrap();
+    let calls = w.anthropic.calls();
+    assert_eq!(calls.len(), 1);
+    let x_api_key = calls[0].headers.iter().find(|(n, _)| n == "x-api-key");
+    assert_eq!(x_api_key.map(|(_, v)| v.as_str()), Some(key.as_str()));
+
+    let (s, body) = w
+        .app
+        .patch(
+            &token,
+            &format!("/v1/threads/{thread}"),
+            json!({ "model": SONNET }),
+        )
+        .await;
+    assert_eq!(
+        (s, body["error"]["code"].as_str()),
+        (400, Some("invalid_request")),
+        "{body}"
+    );
 }
 
 #[tokio::test]
@@ -434,12 +469,10 @@ async fn the_plan_token_goes_only_to_the_owners_claude_code_threads() {
     let w = start(db).await;
     let (_, alice) = w.app.bare_user();
     let (_, bob) = w.app.bare_user();
-    let key = format!("sk-ant-api03-fake-{}", Uuid::new_v4().simple());
-    w.anthropic.accept_key(&key);
-    // Alice's Pi thread, on her key, from before her plan.
-    assert_eq!(w.put_key(&alice, &key).await.0, 200);
+    // Alice's thread from before decision 0032, on her key.
+    w.keyed(&alice).await;
     let (_, pi) = w.thread_on(&alice, OPUS).await;
-    assert_eq!(pi["harness"], "pi");
+    let pi = made_before(&w, &pi).await;
     let alice_plan = w.connected(&alice).await;
     let bob_plan = w.connected(&bob).await;
     let (_, cc) = w.thread_on(&alice, OPUS).await;
@@ -458,13 +491,7 @@ async fn the_plan_token_goes_only_to_the_owners_claude_code_threads() {
     let got = plan_get(&mut d, 1).await;
     assert_eq!(got, json!({ "token": alice_plan, "user_key": true }));
 
-    let (mut pd, welcome) = w.app.running_daemon(&alice, id(&pi)).await;
-    assert_eq!(welcome.config.harness, nanode_proto::Harness::Pi);
-    assert!(
-        welcome.config.models.iter().any(|m| m == GPT),
-        "{:?}",
-        welcome.config.models
-    );
+    let (mut pd, _) = w.app.running_daemon(&alice, pi).await;
     assert_eq!(plan_get(&mut pd, 1).await, json!({ "user_key": true }));
 
     let (mut bd, _) = w.app.running_daemon(&bob, id(&bob_cc)).await;
@@ -485,10 +512,7 @@ async fn the_plan_token_goes_only_to_the_owners_claude_code_threads() {
     }
 
     // A refused plan gives no token.
-    sqlx::query("UPDATE claude_plans SET status = 'needs_sign_in'")
-        .execute(&w.app.db.pool)
-        .await
-        .unwrap();
+    plan_refused(&w).await;
     assert_eq!(plan_get(&mut d, 2).await, json!({ "user_key": true }));
 }
 
@@ -550,7 +574,7 @@ async fn reports_move_the_plans_status() {
 
     assert!(report(&mut d, 9, &at, "refused", None).await.ok);
     assert_eq!(w.anthropic(&token).await["plan"]["status"], "needs_sign_in");
-    // New threads no longer run Claude Code.
+    // With no key either, new threads cannot run.
     let (s, body) = w.thread_on(&token, OPUS).await;
     assert_eq!(
         (s, body["error"]["code"].as_str()),
@@ -599,11 +623,9 @@ async fn only_a_claude_code_thread_reports() {
     w.anthropic.accept_key(&key);
     assert_eq!(w.put_key(&token, &key).await.0, 200);
     let (_, pi) = w.thread_on(&token, OPUS).await;
+    let pi = made_before(&w, &pi).await;
     w.connected(&token).await;
-    let (mut d, _) = w
-        .app
-        .running_daemon(&token, pi["id"].as_str().unwrap().parse().unwrap())
-        .await;
+    let (mut d, _) = w.app.running_daemon(&token, pi).await;
     let at = w.anthropic(&token).await["plan"]["connected_at"]
         .as_str()
         .unwrap()
@@ -624,13 +646,14 @@ async fn claude_plan_changed_reaches_the_users_claude_code_daemons_only() {
     w.anthropic.accept_key(&key);
     assert_eq!(w.put_key(&alice, &key).await.0, 200);
     let (_, pi) = w.thread_on(&alice, OPUS).await;
+    let pi = made_before(&w, &pi).await;
     w.connected(&alice).await;
     w.connected(&bob).await;
     let (_, cc) = w.thread_on(&alice, OPUS).await;
     let (_, bob_cc) = w.thread_on(&bob, OPUS).await;
     let id = |t: &Value| t["id"].as_str().unwrap().parse::<Uuid>().unwrap();
     let (mut ad, _) = w.app.running_daemon(&alice, id(&cc)).await;
-    let (mut pd, _) = w.app.running_daemon(&alice, id(&pi)).await;
+    let (mut pd, _) = w.app.running_daemon(&alice, pi).await;
     let (mut bd, _) = w.app.running_daemon(&bob, id(&bob_cc)).await;
     let quiet = Duration::from_millis(300);
     let bob_at =
@@ -713,7 +736,7 @@ async fn deleting_the_user_removes_the_plan() {
         .execute(&w.app.db.pool)
         .await
         .unwrap();
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM claude_plans WHERE user_id = $1")
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM model_accounts WHERE user_id = $1")
         .bind(user)
         .fetch_one(&w.app.db.pool)
         .await
@@ -725,21 +748,38 @@ async fn deleting_the_user_removes_the_plan() {
 async fn the_tables_refuse_what_is_not_a_plan_or_a_harness() {
     let db = need_db!();
     let w = start(db).await;
-    let (user, _) = w.app.bare_user();
-    let (_, other) = w.app.bare_user();
-    w.connected(&other).await;
+    let (user, token) = w.app.bare_user();
+    w.keyed(&token).await;
+    let thread = w.app.thread(&token).await;
+    let insert = |provider: &str, kind: &str, status: &str| {
+        format!(
+            "INSERT INTO model_accounts (user_id, provider, kind, label, status, ciphertext, nonce, key_version)
+             VALUES ($1, '{provider}', '{kind}', 'x', '{status}', decode(repeat('00', 17), 'hex'),
+                     decode(repeat('00', 12), 'hex'), 1)"
+        )
+    };
     for sql in [
-        "INSERT INTO claude_plans (user_id, status, ciphertext, nonce, key_version)
-         VALUES ($1, 'paused', decode(repeat('00', 17), 'hex'), decode(repeat('00', 12), 'hex'), 1)",
-        "INSERT INTO claude_plans (user_id, ciphertext, nonce, key_version)
-         VALUES ($1, decode(repeat('00', 529), 'hex'), decode(repeat('00', 12), 'hex'), 1)",
+        insert("openai", "claude_plan", "ok"),
+        insert("anthropic", "chatgpt", "ok"),
+        insert("anthropic", "claude_plan", "paused"),
+        insert("anthropic", "claude_plan", "limited"),
+        insert("openai", "api_key", "limited"),
     ] {
         assert!(
-            sqlx::query(sql).bind(user).execute(&w.app.db.pool).await.is_err(),
+            sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+                .bind(user)
+                .execute(&w.app.db.pool)
+                .await
+                .is_err(),
             "{sql}"
         );
     }
-    let thread = w.app.thread(&other).await;
+    let fine = insert("anthropic", "claude_plan", "ok");
+    sqlx::query(sqlx::AssertSqlSafe(fine))
+        .bind(user)
+        .execute(&w.app.db.pool)
+        .await
+        .unwrap();
     let bad = sqlx::query("UPDATE threads SET harness = 'codex' WHERE id = $1")
         .bind(thread)
         .execute(&w.app.db.pool)

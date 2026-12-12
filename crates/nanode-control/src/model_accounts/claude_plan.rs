@@ -1,5 +1,6 @@
-//! A user's Claude plan, for Claude Code threads (decision 0032;
-//! client-protocol.md, Model accounts; daemon-protocol.md, Claude plan).
+//! A user's Claude plan, which Claude Code runs on (decision 0032;
+//! client-protocol.md, Model accounts; daemon-protocol.md, Claude plan):
+//! Anthropic's plan slot in `model_accounts`, kind `claude_plan`.
 //!
 //! - `PUT /v1/model-accounts/anthropic/claude-plan`: keep what `claude
 //!   setup-token` printed, sealed. Only its shape is checked: the server
@@ -15,79 +16,26 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
-use nanode_proto::client::{ModelAccountKind, Plan, PlanStatus, PutClaudePlan};
+use nanode_proto::client::{ModelAccountKind, PlanStatus, PutClaudePlan};
 use nanode_proto::daemon::{ClaudePlanGetResult, ClaudePlanReportParams, ClaudePlanReportStatus};
-use nanode_proto::{ErrorCode, Harness, ModelProvider, Secret};
+use nanode_proto::{ErrorCode, Harness, ModelProvider};
 use uuid::Uuid;
 
 use crate::api::{Body, P, User};
 use crate::core::Core;
 use crate::error::{ApiError, ApiResult};
 use crate::hub::DaemonCmd;
-use crate::secrets::KeyRing;
-use crate::store::{ClaudePlanRow, ModelAccountRow, SealedSecret, StoreError};
+use crate::store::{ModelAccountRow, NewModelAccount, StoreError};
 
-/// The associated data's prefix for a sealed plan token; with the user's id.
-const PLAN_AAD: &[u8] = b"nanode/claude_plans/v1\0";
 /// What every setup token starts with.
 const TOKEN_PREFIX: &str = "sk-ant-oat";
 /// The longest token read.
 const MAX_TOKEN: usize = 512;
 
-fn plan_aad(user_id: Uuid) -> Vec<u8> {
-    crate::secrets::aad_for(PLAN_AAD, user_id, b"")
-}
-
 /// Whether `token` has a setup token's shape: `sk-ant-oat…`, 1 to 512
 /// bytes, no whitespace. All the server can know of it.
 pub fn token_shape_ok(token: &str) -> bool {
     token.len() <= MAX_TOKEN && token.starts_with(TOKEN_PREFIX) && !token.chars().any(char::is_whitespace)
-}
-
-/// Whether this server offers Claude Code.
-pub fn offered(core: &Core) -> bool {
-    core.config.anthropic.claude_code
-}
-
-/// Whether a new Anthropic thread of the user would run on Claude Code:
-/// the server offers it and the plan is connected and not refused.
-pub fn usable(core: &Core, plan: Option<&ClaudePlanRow>) -> bool {
-    offered(core) && plan.is_some_and(|p| p.standing(Utc::now()).0 != PlanStatus::NeedsSignIn)
-}
-
-/// The page's view of a plan.
-pub fn view(plan: &ClaudePlanRow) -> Plan {
-    let (status, resets_at) = plan.standing(Utc::now());
-    Plan {
-        kind: ModelAccountKind::ClaudePlan,
-        label: None,
-        name: None,
-        connected_at: plan.connected_at,
-        status,
-        resets_at,
-    }
-}
-
-/// The program a new thread of `user_id` on `model` runs on (decision
-/// 0032, rule 1): Claude Code when the model is Anthropic's and the user's
-/// plan is [`usable`], else Pi. Kept for the thread's life.
-pub async fn harness_for(core: &Core, user_id: Uuid, model: &str) -> Result<Harness, StoreError> {
-    if !offered(core) || core.config.model_provider(model) != Some(ModelProvider::Anthropic) {
-        return Ok(Harness::Pi);
-    }
-    let plan = core.store.claude_plan(user_id).await?;
-    Ok(if usable(core, plan.as_ref()) {
-        Harness::ClaudeCode
-    } else {
-        Harness::Pi
-    })
-}
-
-/// Whether a `claude_code` thread of a user with `accounts` and `plan` can
-/// run now: on the plan, or on the user's own Anthropic key (decision
-/// 0032, rule 4; there is no server key, decision 0033).
-pub fn claude_code_can_run(core: &Core, accounts: &[ModelAccountRow], plan: Option<&ClaudePlanRow>) -> bool {
-    usable(core, plan) || user_key(accounts)
 }
 
 /// Whether the user has an Anthropic API key of their own that Anthropic
@@ -98,24 +46,6 @@ pub fn user_key(accounts: &[ModelAccountRow]) -> bool {
             && a.kind == nanode_proto::client::ModelAccountKind::ApiKey.as_str()
             && a.status == "ok"
     })
-}
-
-fn seal(ring: &KeyRing, user_id: Uuid, token: &str) -> ApiResult<SealedSecret> {
-    ring.seal_with(&plan_aad(user_id), token).map_err(|e| {
-        tracing::error!(%user_id, error = %e, "sealing a Claude plan failed");
-        ApiError::internal()
-    })
-}
-
-fn open(ring: &KeyRing, user_id: Uuid, sealed: &SealedSecret) -> Option<Secret> {
-    match ring.open_with(&plan_aad(user_id), sealed) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            tracing::error!(%user_id, key_version = sealed.key_version, error = %e,
-                "a Claude plan does not open with this server's keys");
-            None
-        }
-    }
 }
 
 /// Only Anthropic has a plan; any other provider is 404.
@@ -148,7 +78,8 @@ pub async fn tell_daemons(core: &Core, user_id: Uuid) {
     }
 }
 
-/// `PUT /v1/model-accounts/{provider}/claude-plan`.
+/// `PUT /v1/model-accounts/{provider}/claude-plan`. Held to the same
+/// per-minute limit as key checks.
 pub(super) async fn put(
     State(core): State<Core>,
     User(user_id): User,
@@ -156,20 +87,13 @@ pub(super) async fn put(
     Body(body): Body<PutClaudePlan>,
 ) -> ApiResult<Response> {
     anthropic_only(&core, &name)?;
-    if !core.config.anthropic.claude_code {
-        return Err(ApiError::new(
-            ErrorCode::Unavailable,
-            "This service does not run Claude Code.",
-        ));
-    }
-    let ring = &core.config.secrets_keys;
     let token = body.token.expose();
     if !token_shape_ok(token) {
         return Err(ApiError::invalid(
             "`token` must be what `claude setup-token` printed: it starts sk-ant-oat, has no whitespace and is at most 512 bytes.",
         ));
     }
-    if let Err(wait) = core.model_accounts.plan_puts.admit(
+    if let Err(wait) = core.model_accounts.key_checks.admit(
         user_id,
         core.tunables.model_key_checks_per_minute,
         std::time::Instant::now(),
@@ -179,29 +103,43 @@ pub(super) async fn put(
             "Too many tokens tried; wait a minute.",
         ));
     }
-    let sealed = seal(ring, user_id, token)?;
-    let plan = core.store.put_claude_plan(user_id, &sealed).await?;
+    let (provider, kind) = (ModelProvider::Anthropic, ModelAccountKind::ClaudePlan);
+    let sealed = super::seal_credential(&core.config.secrets_keys, user_id, &provider, &kind, token)?;
+    core.store
+        .put_model_account(
+            user_id,
+            &NewModelAccount {
+                provider: provider.as_str(),
+                kind: kind.as_str(),
+                label: &super::key_label(token),
+                plan: None,
+                sealed,
+                client_id: None,
+                access_expires_at: None,
+                refresh_not_before: None,
+            },
+        )
+        .await?;
     tracing::info!(%user_id, "Claude plan connected");
     tell_daemons(&core, user_id).await;
-    let accounts = core.store.model_accounts(user_id).await?;
-    Ok(axum::Json(super::provider_account(
-        &core,
-        &ModelProvider::Anthropic,
-        &accounts,
-        Some(&plan),
-    ))
-    .into_response())
+    super::answer_account(&core, user_id, &provider).await
 }
 
 /// `DELETE /v1/model-accounts/{provider}/claude-plan`: 204 whether or not
-/// there was one. Works without a key ring.
+/// there was one. The user's key stays.
 pub(super) async fn delete(
     State(core): State<Core>,
     User(user_id): User,
     P(name): P<String>,
 ) -> ApiResult<Response> {
     anthropic_only(&core, &name)?;
-    if core.store.delete_claude_plan(user_id).await? {
+    let (provider, kind) = (ModelProvider::Anthropic, ModelAccountKind::ClaudePlan);
+    if core
+        .store
+        .delete_model_account(user_id, provider.as_str(), kind.as_str())
+        .await?
+        .is_some()
+    {
         tracing::info!(%user_id, "Claude plan disconnected");
         tell_daemons(&core, user_id).await;
     }
@@ -209,10 +147,8 @@ pub(super) async fn delete(
 }
 
 /// The daemon's `claude_plan.get` for `thread_id` of `user_id`: the token
-/// only to a `claude_code` thread of the plan's user, while the server
-/// offers Claude Code and the plan is not refused; `user_key` either way.
-/// A server that stopped offering it gives no token: its existing threads
-/// go on on the user's own key, or wait.
+/// only to a `claude_code` thread of the plan's user, while the plan is
+/// not refused; `user_key` either way.
 pub async fn for_daemon(
     core: &Core,
     user_id: Uuid,
@@ -227,33 +163,33 @@ pub async fn for_daemon(
         connected_at: None,
         user_key: user_key(&accounts),
     };
-    if !claude_code || !offered(core) {
-        return Ok(answer);
-    }
-    let ring = &core.config.secrets_keys;
-    let Some(plan) = core.store.claude_plan(user_id).await? else {
+    let provider = ModelProvider::Anthropic;
+    let plan = super::account_of(&accounts, &provider, &ModelAccountKind::ClaudePlan);
+    let Some(plan) = plan.filter(|_| claude_code) else {
         return Ok(answer);
     };
     let (status, resets_at) = plan.standing(Utc::now());
     if status == PlanStatus::NeedsSignIn {
         return Ok(answer);
     }
-    answer.token = open(ring, user_id, &plan.sealed);
+    answer.token = super::open_credential(
+        &core.config.secrets_keys,
+        user_id,
+        &provider,
+        &plan.kind,
+        &plan.sealed,
+    );
     answer.resets_at = resets_at;
     answer.connected_at = answer.token.as_ref().map(|_| plan.connected_at);
     Ok(answer)
 }
 
-/// The longest a plan stays `limited` on one report: Claude plans' windows
-/// are at most weekly, so a later reset time is a misread one.
-const MAX_LIMITED: chrono::Duration = chrono::Duration::days(8);
-
 /// The daemon's `claude_plan.report`: `limited` with its reset time,
 /// `refused` as `needs_sign_in`, `ok` clears both. Only from a
 /// `claude_code` thread of the user, and `limited` only with a reset time
-/// to come (kept to [`MAX_LIMITED`] ahead); `false` for any other. A report
-/// about a plan since replaced (`connected_at` not the plan's) is taken and
-/// changes nothing: the new token has not been tried.
+/// to come (kept to [`super::MAX_RESET`] ahead); `false` for any other. A
+/// report about a plan since replaced (`connected_at` not the plan's) is
+/// taken and changes nothing: the new token has not been tried.
 pub async fn report(
     core: &Core,
     user_id: Uuid,
@@ -267,17 +203,21 @@ pub async fn report(
     let now = Utc::now();
     let (status, resets_at): (PlanStatus, Option<DateTime<Utc>>) = match &params.status {
         ClaudePlanReportStatus::Limited => match params.resets_at {
-            Some(at) if at > now => (PlanStatus::Limited, Some(at.min(now + MAX_LIMITED))),
+            Some(at) if at > now => (PlanStatus::Limited, Some(at.min(now + super::MAX_RESET))),
             _ => return Ok(false),
         },
         ClaudePlanReportStatus::Refused => (PlanStatus::NeedsSignIn, None),
         ClaudePlanReportStatus::Ok => (PlanStatus::Ok, None),
         ClaudePlanReportStatus::Unknown(_) => return Ok(false),
     };
-    let before = core.store.claude_plan(user_id).await?;
+    let (provider, kind) = (ModelProvider::Anthropic, ModelAccountKind::ClaudePlan);
+    let before = core
+        .store
+        .model_account(user_id, provider.as_str(), kind.as_str())
+        .await?;
     let Some(after) = core
         .store
-        .set_claude_plan_status(user_id, params.connected_at, &status, resets_at)
+        .claude_plan_reported(user_id, params.connected_at, &status, resets_at)
         .await?
     else {
         return Ok(true);

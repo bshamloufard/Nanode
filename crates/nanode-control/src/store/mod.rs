@@ -13,7 +13,6 @@ mod accounts;
 mod approvals;
 mod artifacts;
 mod capsules;
-mod claude_plans;
 mod devices;
 mod events;
 pub(crate) mod installations;
@@ -43,7 +42,6 @@ use uuid::Uuid;
 pub use approvals::{ApprovalRow, DecideOutcome, NewApproval};
 pub use artifacts::{ArtifactRow, NewStoredArtifact};
 pub use capsules::{CapsuleRecord, CapsuleRecorded, CapsuleThreadRow, CapsuleTx};
-pub use claude_plans::ClaudePlanRow;
 pub use devices::PushDevice;
 pub use events::{DaemonAppend, NewEvent, Origin};
 pub use installations::{

@@ -268,7 +268,7 @@ async fn the_list_names_each_provider_and_the_ways_to_connect_it() {
     assert_eq!(
         body,
         json!({"providers": [
-            {"provider": "anthropic", "name": "Anthropic", "methods": ["api_key"]},
+            {"provider": "anthropic", "name": "Anthropic", "methods": ["claude_plan", "api_key"]},
             {"provider": "openai", "name": "OpenAI", "methods": ["chatgpt", "api_key"]},
         ]})
     );

@@ -144,6 +144,10 @@ fn local_config(local: &crate::config::LocalSandboxConfig) -> nanode_sandbox::lo
         cfg.daemon_env
             .push(("NANODE_PI_BIN".to_owned(), pi.display().to_string()));
     }
+    if let Some(claude) = &local.claude_bin {
+        cfg.daemon_env
+            .push(("NANODE_CLAUDE_BIN".to_owned(), claude.display().to_string()));
+    }
     if let Some(dir) = &local.extension_dir {
         cfg.daemon_env
             .push(("NANODE_EXTENSION_DIR".to_owned(), dir.display().to_string()));
@@ -437,6 +441,7 @@ mod tests {
             root: "/tmp/sandboxes".into(),
             daemon_bin: "/usr/local/bin/nanoded".into(),
             pi_bin: None,
+            claude_bin: None,
             extension_dir: None,
             agent_user: None,
             chromium_bin: None,
@@ -455,6 +460,7 @@ mod tests {
             root: "/tmp/sandboxes".into(),
             daemon_bin: "/usr/local/bin/nanoded".into(),
             pi_bin: None,
+            claude_bin: None,
             extension_dir: None,
             agent_user: Some("agent".to_owned()),
             chromium_bin: None,
@@ -476,6 +482,7 @@ mod tests {
             root: "/tmp/sandboxes".into(),
             daemon_bin: "/usr/local/bin/nanoded".into(),
             pi_bin: None,
+            claude_bin: None,
             extension_dir: None,
             agent_user: None,
             chromium_bin: Some("/opt/browsers/chrome".into()),

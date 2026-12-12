@@ -504,6 +504,9 @@ impl System {
         // knows. The list itself is tested in nanode-control's client tests.
         config.auth.allowed_users = nanode_control::auth::AllowedUsers::Anyone;
         config.anthropic.base_url = anthropic.base_url().clone();
+        // The real Pi runs Anthropic's models here, against the scripted
+        // fake Anthropic.
+        config.anthropic.harness = nanode_proto::Harness::Pi;
         config.github_api_url = github.api_url().clone();
         config.github_git_url = github.git_url().clone();
         config.github_app = Some(GitHubAppConfig {
@@ -519,6 +522,7 @@ impl System {
             root: sandbox_root.clone(),
             daemon_bin: options.daemon_bin.clone().unwrap_or_else(|| bins.nanoded.clone()),
             pi_bin: Some(bins.pi.clone()),
+            claude_bin: None,
             extension_dir: Some(bins.extension_dir.clone()),
             agent_user: agent_user.as_ref().map(|u| u.name.clone()),
             chromium_bin: crate::screen::chromium(),

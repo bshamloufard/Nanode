@@ -33,7 +33,7 @@ pub struct NewThread {
     /// Made by `thread.start` (`threads.spawned`).
     pub spawned: bool,
     /// The program that runs its agent, for its life
-    /// ([`crate::model_accounts::harness_for`]).
+    /// ([`crate::config::Config::harness`]).
     pub harness: Harness,
 }
 
