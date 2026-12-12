@@ -53,6 +53,19 @@ public enum ThreadSummaryState: Sendable, Hashable {
 }
 
 /// Why a thread changed state (`thread.state.reason`). An open list.
+/// What runs a thread's agent (decision 0032).
+public struct Harness: OpenEnum {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+
+    /// Pi, driven by the daemon; every thread before decision 0032.
+    public static let pi: Self = "pi"
+    /// The unmodified Claude Code, on the user's Claude plan, then their API key.
+    public static let claudeCode: Self = "claude_code"
+
+    public static let known: [Self] = [.pi, .claudeCode]
+}
+
 public struct ThreadStateReason: OpenEnum {
     public let rawValue: String
     public init(rawValue: String) { self.rawValue = rawValue }

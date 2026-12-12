@@ -12,6 +12,11 @@ enum SampleSettings {
             notifyTurnDone: true, notifyNeedsInput: true, notifyArtifact: false, deletesSignIn: false)
         state.models = SampleData.models + openAIModels
         state.modelAccounts = ModelAccountsState(providers: providers, known: true)
+        if DemoLaunch.scene == "models-plan" {
+            // A Claude plan used up, with the user's key running meanwhile.
+            state.modelAccounts.providers[0].claudePlan = ClaudePlanState(
+                status: .limited, connected: "Connected 2 days ago", resets: "Resets at 3:45 PM")
+        }
         state.notifications = .allowed
         state.usage = UsageState(
             period: "December 2026",
@@ -44,7 +49,7 @@ enum SampleSettings {
     /// Anthropic on the user's own key; OpenAI not connected, with ChatGPT
     /// sign-in turned on.
     static let providers: [ProviderState] = [
-        ProviderState(id: .anthropic, name: "Anthropic", methods: [.apiKey], serverKey: true,
+        ProviderState(id: .anthropic, name: "Anthropic", methods: [.apiKey, .claudePlan], serverKey: true,
                       account: ProviderAccountState(kind: .apiKey, label: "sk-ant-api03…x7Qa", plan: nil,
                                                     connected: "Connected 3 days ago", needsSignIn: false)),
         ProviderState(id: .openai, name: "OpenAI", methods: [.chatgpt, .apiKey], serverKey: false, account: nil),
@@ -145,7 +150,20 @@ extension DemoAppModel {
                 },
                 signInWithChatGPT: { [weak self] in self?.demoChatGPT() },
                 cancelChatGPT: { [weak self] in self?.settings.modelAccounts.chatgpt = ChatGPTSignInState() },
-                disconnect: { [weak self] provider in self?.demoConnect(provider, nil) }
+                disconnect: { [weak self] provider in self?.demoConnect(provider, nil) },
+                saveClaudePlan: { [weak self] token in
+                    try? await Task.sleep(for: .seconds(1))
+                    guard let self else { return nil }
+                    if !token.hasPrefix("sk-ant-oat") {
+                        return "That is not what claude setup-token prints. It starts with sk-ant-oat."
+                    }
+                    self.demoPlan(ClaudePlanState(status: .ok, connected: "Connected just now"))
+                    return nil
+                },
+                removeClaudePlan: { [weak self] in
+                    self?.demoPlan(nil)
+                    self?.toast = ToastState(text: "Your Claude plan is disconnected")
+                }
             ),
             changePassword: { old, new in
                 try? await Task.sleep(for: .seconds(1))
@@ -214,6 +232,11 @@ extension DemoAppModel {
         if account == nil {
             toast = ToastState(text: "\(ProviderCopy.name(provider)) is disconnected")
         }
+    }
+
+    private func demoPlan(_ plan: ClaudePlanState?) {
+        guard let i = settings.modelAccounts.providers.firstIndex(where: { $0.id == .anthropic }) else { return }
+        settings.modelAccounts.providers[i].claudePlan = plan
     }
 
     private func demoChatGPT() {

@@ -331,6 +331,18 @@ public final class APIClient: Sendable {
         _ = try await call("DELETE", "/v1/model-accounts/\(Self.segment(provider.rawValue))")
     }
 
+    /// `PUT /v1/model-accounts/anthropic/claude-plan`: keeps the token
+    /// `claude setup-token` printed, for Claude Code in the user's own
+    /// machines (decision 0032). The server checks only its shape.
+    public func putClaudePlan(token: Secret) async throws -> ProviderAccount {
+        try await typed("PUT", "/v1/model-accounts/anthropic/claude-plan", body: PutClaudePlanRequest(token: token))
+    }
+
+    /// `DELETE /v1/model-accounts/anthropic/claude-plan`.
+    public func deleteClaudePlan() async throws {
+        _ = try await call("DELETE", "/v1/model-accounts/anthropic/claude-plan")
+    }
+
     // MARK: - Secrets
 
     /// `GET /v1/secrets`: names only.

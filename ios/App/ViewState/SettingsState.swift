@@ -292,11 +292,26 @@ nonisolated struct ProviderState: Identifiable, Sendable, Equatable {
     /// The server runs this provider for users with no account of their own.
     var serverKey: Bool
     var account: ProviderAccountState?
+    /// The user's Claude plan, run by Claude Code (Anthropic only; decision 0032).
+    var claudePlan: ClaudePlanState?
     /// A key being checked, or a disconnect on its way.
     var busy = false
 
     var offersChatGPT: Bool { methods.contains(.chatgpt) }
     var offersAPIKey: Bool { methods.contains(.apiKey) }
+    var offersClaudePlan: Bool { methods.contains(.claudePlan) }
+    /// The page shows a Claude plan card: offered, or still connected after
+    /// the server stopped offering it (so it can be removed).
+    var hasPlanCard: Bool { offersClaudePlan || claudePlan != nil }
+}
+
+/// A Claude plan as the page names it.
+nonisolated struct ClaudePlanState: Sendable, Equatable {
+    var status: ClaudePlanStatus
+    /// "Connected 3 days ago".
+    var connected: String
+    /// "Resets at 3:45 PM", while the plan is used up.
+    var resets: String?
 }
 
 /// The user's account with one provider, as the page names it.
@@ -370,9 +385,15 @@ struct ModelAccountActions {
     var cancelChatGPT: @MainActor () -> Void
     /// Forget the account (asked first by the UI).
     var disconnect: @MainActor (ModelProvider) -> Void
+    /// Sends the token `claude setup-token` printed, once, to keep. Answers
+    /// an error to show, or nil when connected.
+    var saveClaudePlan: @MainActor (_ token: String) async -> String?
+    /// Forget the Claude plan (asked first by the UI).
+    var removeClaudePlan: @MainActor () -> Void
 
     static let none = ModelAccountActions(
-        load: {}, saveKey: { _, _ in nil }, signInWithChatGPT: {}, cancelChatGPT: {}, disconnect: { _ in })
+        load: {}, saveKey: { _, _ in nil }, signInWithChatGPT: {}, cancelChatGPT: {}, disconnect: { _ in },
+        saveClaudePlan: { _ in nil }, removeClaudePlan: {})
 }
 
 struct GitHubActions {

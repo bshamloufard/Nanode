@@ -170,6 +170,17 @@ nonisolated enum Formats {
         if seconds < 86_400 * 60 { return "\(plural(seconds / 86_400, "day")) ago" }
         return date.formatted(date: .abbreviated, time: .omitted)
     }
+
+    /// When a limit lifts: "at 3:45 PM" today, "tomorrow at 9:00 AM", or
+    /// "on Dec 14 at 9:00 AM" further on.
+    static func resets(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
+        let time = date.formatted(date: .omitted, time: .shortened)
+        if calendar.isDate(date, inSameDayAs: now) { return "at \(time)" }
+        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: now), calendar.isDate(date, inSameDayAs: tomorrow) {
+            return "tomorrow at \(time)"
+        }
+        return "on \(date.formatted(.dateTime.month(.abbreviated).day())) at \(time)"
+    }
 }
 
 private extension Character {

@@ -23,6 +23,11 @@ struct DecodeTests {
         #expect(!t.archived && !t.waitingForSlot)
         #expect(t.pausesAt?.rfc3339 == "2026-12-03T01:07:03.123Z" && t.shutsDownAt == nil)
 
+        let claudeCode = try Fixtures.decode(NanodeThread.self, "client/http/thread__claude_code.json")
+        #expect(claudeCode.runsOn == .claudeCode)
+        let plan = try Fixtures.decode(ProviderAccount.self, "client/http/model_accounts.account__claude_plan_limited.json")
+        #expect(plan.claudePlan?.status == .limited)
+        #expect(plan.claudePlan?.resetsAt != nil)
         let warm = try Fixtures.decode(NanodeThread.self, "client/http/thread__warm.json")
         #expect(warm.state == .warm && warm.pausesAt == nil)
         #expect(warm.shutsDownAt?.rfc3339 == "2026-12-06T01:08:10.400Z")

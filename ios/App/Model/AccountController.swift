@@ -360,6 +360,61 @@ final class AccountController {
         }
     }
 
+    /// Sends the token once for the server to keep. Nil when connected.
+    func saveClaudePlan(token raw: String) async -> String? {
+        guard let api else { return "Not signed in." }
+        let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if token.isEmpty { return "Paste the token." }
+        if !token.hasPrefix("sk-ant-oat") || token.contains(where: \.isWhitespace) || token.utf8.count > 512 {
+            return "That is not what claude setup-token prints. It starts with sk-ant-oat."
+        }
+        busyProviders.insert(.anthropic)
+        publish()
+        defer {
+            busyProviders.remove(.anthropic)
+            publish()
+        }
+        do {
+            let account = try await api.putClaudePlan(token: Secret(token))
+            onMessage("Your Claude plan is connected")
+            connected(account)
+            return nil
+        } catch {
+            if refused(error) { return "This account is being deleted." }
+            guard let api = error as? APIError else { return "Not saved. Try again." }
+            if api.isNetwork { return "Not saved: can't reach the server." }
+            switch api.code {
+            case .invalidRequest: return "That is not what claude setup-token prints. It starts with sk-ant-oat."
+            case .rateLimited: return "Too many tries. Wait a minute and try again."
+            case .unavailable: return "This server does not run Claude Code."
+            default: return api.message.isEmpty ? "The server refused it." : api.message
+            }
+        }
+    }
+
+    func removeClaudePlan() {
+        guard let api else { return }
+        busyProviders.insert(.anthropic)
+        publish()
+        Task {
+            do {
+                try await api.deleteClaudePlan()
+                self.onMessage("Your Claude plan is disconnected")
+                self.providers = self.providers?.map { p in
+                    var p = p
+                    if p.provider == .anthropic { p.claudePlan = nil }
+                    return p
+                }
+            } catch {
+                if self.refused(error) { return }
+                self.onMessage("Not disconnected. Try again.")
+            }
+            self.busyProviders.remove(.anthropic)
+            self.publish()
+            await self.readModelAccounts()
+        }
+    }
+
     /// The server's answer for one provider after a connect: kept, and the
     /// models read again, since what the user can run has changed.
     private func connected(_ account: ProviderAccount) {
@@ -501,6 +556,7 @@ final class AccountController {
             ProviderState(
                 id: p.provider, name: p.name, methods: p.methods, serverKey: p.serverKey,
                 account: p.account.map { Self.accountState($0, now: now) },
+                claudePlan: p.claudePlan.map { Self.planState($0, now: now) },
                 busy: busyProviders.contains(p.provider))
         }
         next.saving = Set(pending.keys)
@@ -525,6 +581,12 @@ final class AccountController {
             plan: account.plan.map { "ChatGPT " + $0.prefix(1).uppercased() + $0.dropFirst() },
             connected: "Connected " + Formats.ago(account.connectedAt.date, now: now),
             needsSignIn: account.status == .needsSignIn)
+    }
+
+    private static func planState(_ plan: ClaudePlan, now: Date) -> ClaudePlanState {
+        let resets = plan.status == .limited ? plan.resetsAt.map { "Resets " + Formats.resets($0.date, now: now) } : nil
+        return ClaudePlanState(
+            status: plan.status, connected: "Connected " + Formats.ago(plan.connectedAt.date, now: now), resets: resets)
     }
 
     private static func usageState(_ report: UsageReport?, loading: Bool, failed: Bool) -> UsageState {

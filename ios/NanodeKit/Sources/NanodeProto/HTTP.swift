@@ -61,10 +61,16 @@ public struct NanodeThread: Codable, Hashable, Sendable, Identifiable {
     /// started. A `thread.patch` without it follows when the parent is
     /// deleted.
     public var parentThreadID: UUIDString?
+    /// What runs the agent, fixed at creation (decision 0032). Nil from a
+    /// server before it, which only ran Pi: read it through ``runsOn``.
+    public var harness: Harness?
+
+    /// The harness, Pi when the server did not say.
+    public var runsOn: Harness { harness ?? .pi }
 
     public init(
         id: UUIDString, title: String, repo: RepoRef? = nil, model: String, effort: String? = nil,
-        state: ThreadState, rev: Int64,
+        state: ThreadState, harness: Harness? = .pi, rev: Int64,
         lastSeq: Int64, lastReadSeq: Int64, lastActivityAt: Timestamp, createdAt: Timestamp,
         archived: Bool = false, waitingForSlot: Bool = false, pausesAt: Timestamp? = nil,
         shutsDownAt: Timestamp? = nil, usage: Usage = Usage(), parentThreadID: UUIDString? = nil
@@ -75,6 +81,7 @@ public struct NanodeThread: Codable, Hashable, Sendable, Identifiable {
         self.model = model
         self.effort = effort
         self.state = state
+        self.harness = harness
         self.rev = rev
         self.lastSeq = lastSeq
         self.lastReadSeq = lastReadSeq
@@ -92,7 +99,7 @@ public struct NanodeThread: Codable, Hashable, Sendable, Identifiable {
     public var isUnread: Bool { lastSeq > lastReadSeq }
 
     enum CodingKeys: String, CodingKey {
-        case id, title, repo, model, effort, state, rev
+        case id, title, repo, model, effort, state, harness, rev
         case lastSeq = "last_seq"
         case lastReadSeq = "last_read_seq"
         case lastActivityAt = "last_activity_at"
@@ -929,8 +936,45 @@ public struct ModelAccountKind: OpenEnum {
     public static let apiKey: Self = "api_key"
     /// A ChatGPT plan, through Sign in with ChatGPT (OpenAI only).
     public static let chatgpt: Self = "chatgpt"
+    /// A Claude plan, run by the real Claude Code with a token the user made
+    /// with `claude setup-token` (Anthropic only; decision 0032). Offered in
+    /// `methods`, never an account's kind: the plan is ``ProviderAccount/claudePlan``.
+    public static let claudePlan: Self = "claude_plan"
 
-    public static let known: [Self] = [.apiKey, .chatgpt]
+    public static let known: [Self] = [.apiKey, .chatgpt, .claudePlan]
+}
+
+/// Whether a Claude plan can run threads now.
+public struct ClaudePlanStatus: OpenEnum {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+
+    public static let ok: Self = "ok"
+    /// Anthropic refused the token: the user makes a new one.
+    public static let needsSignIn: Self = "needs_sign_in"
+    /// Used up until ``ClaudePlan/resetsAt``; the user's API key, if any, runs meanwhile.
+    public static let limited: Self = "limited"
+
+    public static let known: [Self] = [.ok, .needsSignIn, .limited]
+}
+
+/// The user's Claude plan, kept beside their Anthropic key. Its token is never sent.
+public struct ClaudePlan: Codable, Hashable, Sendable {
+    public var connectedAt: Timestamp
+    public var status: ClaudePlanStatus
+    public var resetsAt: Timestamp?
+
+    public init(connectedAt: Timestamp, status: ClaudePlanStatus = .ok, resetsAt: Timestamp? = nil) {
+        self.connectedAt = connectedAt
+        self.status = status
+        self.resetsAt = resetsAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case connectedAt = "connected_at"
+        case resetsAt = "resets_at"
+    }
 }
 
 /// Whether the provider still accepts an account.
@@ -982,19 +1026,23 @@ public struct ProviderAccount: Codable, Hashable, Sendable {
     public var serverKey: Bool
     /// Absent when the user has none.
     public var account: ModelAccount?
+    /// The user's Claude plan (Anthropic only); absent when they have none.
+    public var claudePlan: ClaudePlan?
 
     public init(provider: ModelProvider, name: String, methods: [ModelAccountKind], serverKey: Bool = false,
-                account: ModelAccount? = nil) {
+                account: ModelAccount? = nil, claudePlan: ClaudePlan? = nil) {
         self.provider = provider
         self.name = name
         self.methods = methods
         self.serverKey = serverKey
         self.account = account
+        self.claudePlan = claudePlan
     }
 
     enum CodingKeys: String, CodingKey {
         case provider, name, methods, account
         case serverKey = "server_key"
+        case claudePlan = "claude_plan"
     }
 }
 
@@ -1010,6 +1058,13 @@ public struct PutAPIKeyRequest: Codable, Hashable, Sendable {
     public var key: Secret
 
     public init(key: Secret) { self.key = key }
+}
+
+/// `PUT /v1/model-accounts/anthropic/claude-plan`: what `claude setup-token` printed.
+public struct PutClaudePlanRequest: Codable, Hashable, Sendable {
+    public var token: Secret
+
+    public init(token: Secret) { self.token = token }
 }
 
 /// `POST /v1/model-accounts/openai/chatgpt`.
