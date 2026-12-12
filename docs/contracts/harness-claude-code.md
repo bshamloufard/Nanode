@@ -41,16 +41,18 @@ path through the engine is unchanged.
 ## Launch
 
 ```
-$NANODE_HOME/claude-mcp.json        --mcp-config: starts `nanoded mcp` (Nanode's tools, below)
-<agent home>/.claude/               CLAUDE_CONFIG_DIR: settings, the session transcripts in projects/<cwd>/<id>.jsonl
+<agent home>/.claude/               CLAUDE_CONFIG_DIR: the session transcripts in projects/<cwd>/<id>.jsonl (its settings.json is not read)
+descriptor 3                        the plan's token (plan only; Credentials, below)
+descriptor 4                        the MCP configuration (Nanode's tools, below)
 ```
 
 ```
 cd $NANODE_WORKSPACE/<repo or .>
 claude -p --output-format stream-json --input-format stream-json --verbose \
   --include-partial-messages --replay-user-messages \
-  --permission-prompt-tool stdio --strict-mcp-config --mcp-config $NANODE_HOME/claude-mcp.json \
-  --model <model> --disallowedTools <list> \
+  --permission-prompt-tool stdio --strict-mcp-config \
+  --setting-sources= --settings '{"disableAllHooks":true,"permissions":{"disableBypassPermissionsMode":"disable"}}' \
+  --mcp-config /dev/fd/4 --model <model> --disallowedTools <list> \
   (--session-id <thread_id> | --resume <transcript> --allow-account-switch)
 ```
 
@@ -65,6 +67,29 @@ claude -p --output-format stream-json --input-format stream-json --verbose \
     `CLAUDE_CODE_SUBAGENT_MODEL`, all the thread's model: the model proxy
     allows only that one, and every alias and subagent uses it;
   - the credential (Credentials, below).
+- Descriptors 3 and 4 are pipes the daemon fills and closes before the
+  start; `claude` reads them to the end. What they hold is in no
+  environment, argument or file.
+- Settings: `--setting-sources=` (empty) reads no settings file, neither
+  the repository's `.claude/settings*.json` nor
+  `CLAUDE_CONFIG_DIR/settings.json`, which the agent can write. Read, they
+  could allow tools without `can_use_tool` (`permissions.allow`,
+  `defaultMode: bypassPermissions`), add hooks, or send the plan's token
+  elsewhere through an `env` block (`ANTHROPIC_BASE_URL`,
+  `HTTPS_PROXY`). *Seen* with 2.1.346: with the empty list, settings in
+  all three places that allowed `Bash` and the MCP tool, set
+  `bypassPermissions` and pointed `ANTHROPIC_BASE_URL` and `HTTPS_PROXY`
+  at another server were all ignored: `can_use_tool` was still asked for
+  the MCP tool, the other server got no request, and the plan's calls
+  went where the daemon said. Without it, the config directory's
+  `bypassPermissions` took effect (the run was as root, and `claude`
+  refused to start in that mode as root); the repository's `permissions.allow` was ignored
+  only because the workspace was not trusted. `--settings` gives the
+  daemon's own: no hooks, and no way into `bypassPermissions`. The env
+  block is not otherwise needed: the daemon sets every variable it means
+  `claude` to have, and nothing the agent writes reaches the process's
+  environment. `CLAUDE.md` and auto memory still load (they are prompt,
+  not permission).
 - `--session-id` is the thread's id, so a new machine finds the session
   by name. A transcript `projects/*/<thread_id>.jsonl` under the config
   directory means the session exists: the process is started with
@@ -94,14 +119,13 @@ claude -p --output-format stream-json --input-format stream-json --verbose \
 
 The token is in the daemon's memory only, from `claude_plan.get`, asked
 before each start of `claude` and again after `claude_plan.changed`. It
-is added to the redactor and never logged; the daemon logs only whether
-there was a token, whether the user has a key, and `resets_at`.
+is added to the redactor as a secret is (kept for the daemon's life, not
+one of its rotating tokens, which drop out after a while: a token the
+user replaced may still be valid) and never logged; the daemon logs only
+whether there was a token, whether the user has a key, and `resets_at`.
 
-- **Plan.** The daemon starts `/bin/sh -c <shim> claude <args>` and
-  writes the token as the first line of the process's stdin, before any
-  stream-json line. The shim reads that line and starts `claude` with it
-  as a here-document on descriptor 3 (dash and bash pass a small
-  here-document through a pipe), and `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR=3`.
+- **Plan.** The daemon starts `claude` with the token in a pipe on
+  descriptor 3 and `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR=3`.
   So the token is in no environment, argument or file: an agent command
   runs as the same user as `claude` and could read
   `/proc/<claude>/environ`, where `CLAUDE_CODE_OAUTH_TOKEN` would be.
@@ -120,11 +144,11 @@ there was a token, whether the user has a key, and `resets_at`.
   a Claude Code thread, never the server's.
 
 Which one a process starts on (`Plan::wanted`): the plan when
-`claude_plan.get` gave a token and its `resets_at` (or the later reset
-Claude Code itself reported) is absent or past; else the key when
-`user_key`; else the plan anyway, so that Claude Code says when it
-resets. No token at all: the key, which the proxy refuses with
-`model_account_missing` when there is none.
+`claude_plan.get` gave a token and the plan is not used up: neither the
+answer's `resets_at` nor the time this daemon found it used up until
+(below) is ahead; else the key when `user_key`; else the plan anyway, so
+that Claude Code says when it resets. No token at all: the key, which
+the proxy refuses with `model_account_missing` when there is none.
 
 ### The plan used up
 
@@ -134,16 +158,25 @@ Claude Code reports it as, in order (*seen*): a `rate_limit_event` with
 `api_error: "usage_limit_reached"`, status 429 and text such as "You've
 hit your 5-hour limit · resets 4am (UTC)"; a `result` with `is_error`.
 Transient 429s are retried by Claude Code itself (`system/api_retry`,
-shown as `model_retry` notices) and do not count. Only a `rejected`
-event on a process started on the plan counts.
+shown as `model_retry` notices) and do not count. Nor does the
+`rejected` event alone: with usage credits (`isUsingOverage`) the run
+goes on. What counts is the run ending on it: the assistant error
+`rate_limit` (`usage_limit_reached`, or its own `rate_limit_info` saying
+`rejected`), on a process started on the plan. Its reset is its own
+`resetsAt`, else the event's.
 
-1. The daemon reports `claude_plan.report {status: "limited", resets_at,
-   connected_at}` once for the run, when `resetsAt` is in the future (the
-   control plane refuses a `limited` without one); without it, nothing is
-   reported and the rest happens the same. Every report carries the
-   `connected_at` of the `claude_plan.get` answer whose token the process
-   was started with, so that the control plane ignores a late report
-   about a token the user has since replaced.
+1. The plan is taken as used up until that reset, or, when Claude Code
+   gave none or one already past, for five hours from now (the plan's
+   shortest window). Until then no process starts on the plan, whatever a
+   `claude_plan.get` answer says, unless an answer after
+   `claude_plan.changed` has no `resets_at` (the plan was found working
+   elsewhere) or names another plan (`connected_at`). The daemon reports
+   `claude_plan.report {status: "limited", resets_at, connected_at}` once
+   for the run with that time, assumed or not, so the control plane
+   always gets a reset ahead. Every report carries the `connected_at` of
+   the `claude_plan.get` answer whose token the process was started
+   with, so that the control plane ignores a late report about a token
+   the user has since replaced.
 2. The assistant's limit message is not shown as an item; the run's end
    (`result`) is held.
 3. If `claude_plan.get` said `user_key: true`: a `notice` `model_retry`
@@ -160,11 +193,16 @@ event on a process started on the plan counts.
    transcript holds everything up to the limit (the request that hit it
    was never answered), so the model sees the user's message and the
    work so far; nothing else is sent again. Inputs that came meanwhile
-   wait and run after it, as queued inputs do.
+   wait and run after it, as queued inputs do. A turn switches once: if
+   the run on the key ends on the plan's limit again (it cannot, unless
+   the process was started on the plan), the turn ends as in 4.
 4. If not: the turn ends `failed` with `usage_limit`, whose message names
-   the reset (`… until 2026-12-12 04:00 UTC …`).
+   the reset Claude Code or the control plane gave
+   (`… until 2026-12-12 04:00 UTC …`); an assumed one is not named.
 
-An abort during this ends the turn `aborted`, with no switch.
+An abort during this ends the turn `aborted`, with no switch: no message
+is written to the new process while the run is being aborted, and the
+interrupt's answer ends the run.
 
 ### Back to the plan
 
@@ -219,6 +257,19 @@ queued inputs) sends `interrupt` with `cancel_queued: true`; the
 answer lists the messages that were cancelled, which go back to
 `waiting` as under Pi.
 
+An interrupt with nothing running prints no `result` (*seen*: answered
+`{"still_queued": []}` and nothing else), and a queued message cancelled
+before it started has a `command_lifecycle` `cancelled` and no `result`.
+So the daemon also ends an interrupted run when nothing is in work (no
+`init`, `command_lifecycle` `started` or replay since the last `result`)
+and nothing it wrote is outstanding. When a message is running, its
+replay can come after the interrupt's answer and its `result` after
+that (*seen*); that `result` ends the run.
+
+While a run is being aborted the daemon writes nothing new to `claude`:
+no notice, no background task's result, no message after a credential
+switch.
+
 ## Output
 
 | Claude Code | Nanode |
@@ -231,7 +282,8 @@ answer lists the messages that were cancelled, which go back to
 | `system/api_retry` | `auto_retry_start`: a `model_retry` notice |
 | `system/compact_boundary` | `compaction_end` |
 | `result` | the run's end; its error, as Pi's (`<status> <message>`), maps to `model_error` and the rest as under Pi |
-| `rate_limit_event` `rejected` | the plan used up (above); other statuses nothing |
+| `rate_limit_event` `rejected` | its reset is kept; the plan is used up only if the run ends on it (above) |
+| `command_lifecycle` | `started`: a message is in work; `cancelled`: it never runs (Aborts) |
 | `control_request` `can_use_tool` | Approvals, below |
 | anything with `parent_tool_use_id` | a subagent's: its tool calls are the parent `Task`/`Agent` item's children, as Pi's `run_subagent`'s are; its usage counts in the turn's |
 
@@ -274,11 +326,16 @@ user through the approval flow, as under Pi.
 
 ## Nanode's tools
 
-`nanoded mcp --socket <path>` is a stdio MCP server (JSON-RPC 2.0, one
-message per line): `initialize` (answered with the protocol version the
-client asked for), `ping`, `tools/list`, `tools/call`; notifications are
-dropped and anything else is "method not found" (Claude Code first sends
-a `server/discover` probe, *seen*). Its tools are Pi's extension's, with
+The daemon serves them as an MCP server over HTTP on `127.0.0.1`, on a
+port the OS picks outside the ports closed to the agent user
+(`mcp.rs`). `--mcp-config` names it as `{"type": "http", "url":
+"http://127.0.0.1:<port>/mcp", "headers": {"Authorization": "Bearer
+<token>"}}`. Each `POST /mcp` holds one JSON-RPC message and gets one
+JSON answer (202 for a notification); `GET` (a server stream) is 405,
+which Claude Code accepts (*seen*). `initialize` (answered with the
+protocol version the client asked for), `ping`, `tools/list`,
+`tools/call`; anything else is "method not found" (Claude Code first
+sends a `server/discover` probe, *seen*). Its tools are Pi's extension's, with
 the same descriptions and the same socket methods: `open_pull_request`,
 `request_approval`, `record_setup_step`, `task_start`, `task_output`,
 `task_stop`, `start_thread`, `browser_*`, `screen_*`, `record_screen`.
@@ -287,15 +344,31 @@ Pi's) and not `run_subagent` (Claude Code's `Task`). A socket error comes
 back as a tool result with `isError`; a screenshot as MCP image content.
 Calls run concurrently.
 
-The socket's rule that some methods are the main agent's alone holds: a
-connection is the main agent's when its peer is the running main
-`claude`, or a process running the daemon's own program whose parent is
-that `claude` (Claude Code starts MCP servers as its children, *seen*).
-An agent command could start `nanoded mcp` itself only as a child of a
-shell that is `claude`'s child, not of `claude`. The `item_id` a
-main-only method names is the tool call's id: Claude Code passes it in
-`tools/call` as `_meta["claudecode/toolUseId"]` (*seen*), the same id as
-the `tool_use` the daemon read.
+Only the running main `claude` may call them. At each start of `claude`
+the daemon makes a new token of 32 random bytes and puts it in that
+process's MCP configuration, on descriptor 4; the token before is no
+longer taken, and none is taken while no `claude` runs. A request
+without the current token is refused with 401. Claude Code sent it on
+every request (*seen*). The token is in no file, argument or
+environment, and is in the redactor: it is only in the daemon's memory
+and in that `claude`'s. An agent command runs as the same user as
+`claude` and can reach the port, but not the token: it cannot read
+`claude`'s descriptors (drained and closed), environment (no token) or
+memory (Yama `ptrace_scope` 1, the default on Debian and Ubuntu, lets a
+process attach only to its own descendants, and `claude` is the
+commands' ancestor). With `ptrace_scope` 0 a process of the same user
+could read `claude`'s memory, and the plan's token with it; the image
+relies on the kernel's default. Subagents run inside the main `claude`
+and use the same connection; the daemon refuses them the main agent's
+tools when Claude Code asks permission (Approvals).
+
+The server checks the token and then asks the daemon's socket from the
+daemon's own process, which the socket takes as it takes root's tools
+(socket.rs). The `item_id` a main-only method names is the tool call's
+id: Claude Code passes it in `tools/call` as
+`_meta["claudecode/toolUseId"]` (*seen*), the same id as the `tool_use`
+the daemon read, so a call still claims one running tool call of the
+right tool, once.
 
 ## Session and capsule
 
@@ -340,6 +413,15 @@ Checked only against a fake Messages API with dummy tokens:
   Claude Code's documentation; decision 0032 names
   `CLAUDE_CODE_OAUTH_TOKEN`. If a later pin drops it, the fallback is
   that variable, readable by the agent's own commands.
+- That the real service sends `isUsingOverage` and goes on after a
+  `rejected` event when the user has usage credits; the daemon only
+  switches when the run ends on the limit, which is safe either way.
+- `permissions.disableBypassPermissionsMode` in `--settings` was not
+  exercised (the empty `--setting-sources` already kept
+  `bypassPermissions` out).
+- The MCP server was checked against 2.1.346 with a stand-in server of
+  the same shape (bearer header, 405 on `GET`, `server/discover`
+  refused), not with the daemon's own.
 - Prompt caching and usage on the plan; thinking display.
 - Subagents (`Task`) and their `parent_tool_use_id` stream, compaction
   (`compact_boundary`), and `priority: "later"` messages within a long
