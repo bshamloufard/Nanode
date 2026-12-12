@@ -87,27 +87,30 @@ impl PiFiles<'_> {
                 .collect::<Vec<_>>()
         };
         let mut providers = serde_json::Map::new();
-        providers.insert(
-            PROVIDER.to_owned(),
-            json!({
-                "name": "Nanode",
-                // No `/v1`: Pi appends `/v1/messages`.
-                "baseUrl": format!("http://{}", self.forwarder),
-                "api": "anthropic-messages",
-                "apiKey": DUMMY_KEY,
-                "models": of(PROVIDER).into_iter().map(|id| json!({
-                    "id": id,
-                    "name": id,
-                    "reasoning": true,
-                    "compat": { "forceAdaptiveThinking": true },
-                    "input": ["text", "image"],
-                    "contextWindow": 200000,
-                    "maxTokens": 32000,
-                    // No `promptCache`: Pi's cache warming stays off.
-                    "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
-                })).collect::<Vec<_>>()
-            }),
-        );
+        let anthropic = of(PROVIDER);
+        if !anthropic.is_empty() {
+            providers.insert(
+                PROVIDER.to_owned(),
+                json!({
+                    "name": "Nanode",
+                    // No `/v1`: Pi appends `/v1/messages`.
+                    "baseUrl": format!("http://{}", self.forwarder),
+                    "api": "anthropic-messages",
+                    "apiKey": DUMMY_KEY,
+                    "models": anthropic.into_iter().map(|id| json!({
+                        "id": id,
+                        "name": id,
+                        "reasoning": true,
+                        "compat": { "forceAdaptiveThinking": true },
+                        "input": ["text", "image"],
+                        "contextWindow": 200000,
+                        "maxTokens": 32000,
+                        // No `promptCache`: Pi's cache warming stays off.
+                        "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+                    })).collect::<Vec<_>>()
+                }),
+            );
+        }
         let openai = of(OPENAI_PROVIDER);
         if !openai.is_empty() {
             providers.insert(
@@ -371,5 +374,26 @@ mod tests {
                 .unwrap();
         assert_eq!(ext["socket"], "/var/lib/nanode/run/daemon.sock");
         assert_eq!(ext["agents_dir"], "/var/lib/nanode/pi-agents");
+    }
+
+    /// A thread told of no Anthropic model declares no Anthropic provider.
+    #[test]
+    fn only_a_provider_with_models_is_declared() {
+        let files = PiFiles {
+            agent_dir: Path::new("/nonexistent"),
+            forwarder: "127.0.0.1:4321".parse().unwrap(),
+            model: "gpt-test",
+            models: &["gpt-test".to_owned()],
+            providers: &BTreeMap::from([("gpt-test".to_owned(), ModelProvider::Openai)]),
+            socket: Path::new("/nonexistent/daemon.sock"),
+            notes: Path::new("/nonexistent/notes.md"),
+            agents_dir: Path::new("/nonexistent/pi-agents"),
+        };
+        let models = files.models();
+        assert!(models["providers"].get(PROVIDER).is_none());
+        assert_eq!(
+            models["providers"][OPENAI_PROVIDER]["models"][0]["id"],
+            "gpt-test"
+        );
     }
 }
