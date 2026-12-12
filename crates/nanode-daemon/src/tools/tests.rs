@@ -313,8 +313,8 @@ struct Rig {
     _dirs: Vec<tempfile::TempDir>,
 }
 
-/// The open run as [`crate::record::RunFn`] reads it.
-fn run_fn(run: &Arc<Mutex<Option<Uuid>>>) -> crate::record::RunFn {
+/// The open run as [`crate::publish::RunFn`] reads it.
+fn run_fn(run: &Arc<Mutex<Option<Uuid>>>) -> crate::publish::RunFn {
     let run = run.clone();
     Arc::new(move || *run.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
 }
@@ -1403,6 +1403,52 @@ async fn a_recording_needs_an_open_run_and_one_capped_after_it_is_discarded() {
     assert_eq!((a.begun.len(), a.puts, a.commits.len()), (0, 0, 0));
     drop(a);
     assert_eq!(std::fs::read_dir(&rig.record_dir).unwrap().count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_screenshot_is_published_as_the_image_the_agent_got() {
+    use base64::Engine as _;
+    let bin = need_programs!();
+    let display = display(1280, 800).await;
+    let rig = rig(bin, &display, None, crate::record::MAX_DURATION).await;
+    let site = web_server().await;
+    rig.ok("browser.open", json!({ "url": format!("http://{site}/") }))
+        .await;
+
+    // Not asked to share: nothing is published.
+    rig.ok("screen.screenshot", json!({})).await;
+    assert_eq!(rig.stand_in.lock().begun.len(), 0);
+
+    for (method, title, want) in [
+        ("screen.screenshot", json!("The sign-in page"), "The sign-in page"),
+        ("browser.screenshot", json!(null), "Screenshot of the page"),
+    ] {
+        let shot = rig.ok(method, json!({ "share": true, "title": title })).await;
+        let text = shot["text"].as_str().unwrap();
+        assert!(text.contains("Shared with the user"), "{text}");
+        let id = rig.stand_in.lock().commits.last().copied().expect("committed");
+        assert!(text.contains(&id.to_string()), "{text}");
+        let a = rig.stand_in.lock();
+        let begun = &a.begun[&id];
+        assert_eq!(begun.kind, nanode_proto::ArtifactKind::Screenshot);
+        assert_eq!((begun.title.as_str(), begun.mime.as_str()), (want, "image/png"));
+        let sent = base64::engine::general_purpose::STANDARD
+            .decode(shot["image"]["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(a.uploaded[&id], sent, "{method}");
+    }
+
+    // Outside a run the image still comes back, with why it was not shared.
+    let open = rig.run.lock().unwrap().take();
+    let shot = rig.ok("screen.screenshot", json!({ "share": true })).await;
+    assert!(shot["image"]["data"].is_string());
+    let text = shot["text"].as_str().unwrap();
+    assert!(
+        text.contains("not shared") && text.contains("no run is open"),
+        "{text}"
+    );
+    assert_eq!(rig.stand_in.lock().commits.len(), 2);
+    *rig.run.lock().unwrap() = open;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

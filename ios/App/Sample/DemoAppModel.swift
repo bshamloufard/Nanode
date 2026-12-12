@@ -569,10 +569,14 @@ final class DemoAppModel: AppModel {
 
     private func openArtifact(_ id: String) {
         var title = "Artifact"
+        var isVideo = false
         for t in [thread].compactMap({ $0 }) + Array(store.values) {
-            for case .artifact(let a) in t.entries where a.id == id { title = a.title }
+            for case .artifact(let a) in t.entries where a.id == id {
+                title = a.title
+                isVideo = a.kind == .video
+            }
         }
-        artifactViewer = ArtifactViewerState(id: id, title: title, phase: .loading)
+        artifactViewer = ArtifactViewerState(id: id, title: title, isVideo: isVideo, phase: .loading)
         Task { [weak self] in
             async let content = SampleArtifacts.content(for: id)
             try? await Task.sleep(for: .milliseconds(500))

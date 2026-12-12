@@ -3555,7 +3555,7 @@ fn take_expired(requests: &mut Vec<PendingRequest>, now: Instant) -> Vec<Pending
 /// How the screen tools reach the control plane: through the core, which
 /// keys, sends and resends the request like its own until the tool's
 /// deadline.
-fn tool_requests(internal: mpsc::UnboundedSender<Internal>) -> crate::record::ControlFn {
+fn tool_requests(internal: mpsc::UnboundedSender<Internal>) -> crate::publish::ControlFn {
     std::sync::Arc::new(move |call, deadline| {
         let (reply, answer) = oneshot::channel();
         let _ = internal.send(Internal::ToolRequest {
@@ -3570,7 +3570,7 @@ fn tool_requests(internal: mpsc::UnboundedSender<Internal>) -> crate::record::Co
 /// The run the screen tools see as open: the turn the core last published
 /// ([`Core::publish_turn`]), which is current at the end of every message
 /// the core handles and at once when a run ends ([`Core::on_settled`]).
-fn open_run(target: watch::Receiver<Target>) -> crate::record::RunFn {
+fn open_run(target: watch::Receiver<Target>) -> crate::publish::RunFn {
     std::sync::Arc::new(move || target.borrow().turn_id)
 }
 

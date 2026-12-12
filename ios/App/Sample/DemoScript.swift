@@ -209,7 +209,7 @@ final class DemoScript {
         push()
 
         guard await pause(0.8, .artifacts) else { return }
-        entries.append(.artifact(ArtifactState(id: "art-run", kind: .video, title: "WebKit, 20 of 20 runs", detail: "0:42 · 3.1 MB", expired: false, link: nil)))
+        entries.append(.artifact(ArtifactState(id: "art-run", kind: .video, title: "WebKit, 20 of 20 runs", detail: "0:42 · 3.1 MB", expired: false, link: nil, thumbnail: SampleArtifacts.thumbnail(for: "art-run"), length: "0:42")))
         push()
         guard await pause(0.35, .artifacts) else { return }
         entries.append(.artifact(ArtifactState(id: "art-diff", kind: .diff, title: "Changes", detail: "+14 −6 · 2 files", expired: false, link: nil)))

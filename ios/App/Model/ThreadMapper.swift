@@ -40,6 +40,8 @@ nonisolated struct ThreadInputs: Sendable {
     var answeredApprovals: Set<String> = []
     /// Stored artifacts the server answered 404 `artifact_not_found` for.
     var expiredArtifacts: Set<String> = []
+    /// Thumbnails made on this phone, by artifact id.
+    var thumbnails: [String: URL] = [:]
     /// The user's "Shut down when paused for", when the account is known.
     var shutsDownAfterSecs: Int64?
     /// What `GET /v1/models` lists, in the picker's order.
@@ -241,6 +243,7 @@ nonisolated enum ThreadMapper {
                 flushSteps()
                 var card = self.artifact(artifact, now: now)
                 if input.expiredArtifacts.contains(card.id) { card.expired = true }
+                if !card.expired { card.thumbnail = input.thumbnails[card.id] }
                 add(.artifact(card))
 
             case .notice(let notice):
@@ -897,13 +900,15 @@ nonisolated enum ThreadMapper {
         }
         let link = artifact.stored ? nil : artifact.url.flatMap(webURL)
         var parts: [String] = []
-        if let ms = artifact.durationMs { parts.append(clock(ms / 1000)) }
+        let length = artifact.durationMs.map { clock($0 / 1000) }
+        if let length { parts.append(length) }
         if let bytes = artifact.bytes { parts.append(size(bytes)) }
         if let host = link?.host { parts.append(host) }
         let expired = artifact.stored && (artifact.expiresAt.map { $0.date < now } ?? false)
         return ArtifactState(
             id: artifact.artifactID.rawValue, kind: kind, title: artifact.title,
-            detail: parts.isEmpty ? nil : parts.joined(separator: " · "), expired: expired, link: link)
+            detail: parts.isEmpty ? nil : parts.joined(separator: " · "), expired: expired, link: link,
+            length: length)
     }
 
     private static func turnEnd(_ end: TurnCompleted, id: String) -> TurnEndState {

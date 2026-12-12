@@ -16,9 +16,9 @@
 //! | `browser.type` | `ref`, `text`, `clear?` (default true), `submit?` |
 //! | `browser.press` | `key` (`Enter`, `Control+a`) |
 //! | `browser.eval` | `expression` |
-//! | `browser.screenshot` | none |
+//! | `browser.screenshot` | `share?`, `title?` |
 //! | `browser.close` | none |
-//! | `screen.screenshot` | none |
+//! | `screen.screenshot` | `share?`, `title?` |
 //! | `screen.click` | `x`, `y`, `button?` (`left`, `middle`, `right`), `count?` |
 //! | `screen.move` | `x`, `y` |
 //! | `screen.drag` | `from_x`, `from_y`, `to_x`, `to_y` |
@@ -33,6 +33,11 @@
 //! browser's included, as it acts on the screen the user is using) is
 //! refused with `user_has_control`, before anything is started for it;
 //! screenshots, snapshots and recording still work.
+//!
+//! A screenshot taken with `share: true` is also published as a screenshot
+//! artifact (the image the agent was given, as it was given), so the user
+//! sees it in the thread. Only during a run. If it cannot be shared, the
+//! answer still carries the image and says why.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -40,12 +45,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
-use nanode_proto::{ControlHolder, ErrorInfo, codes};
+use nanode_proto::daemon::ArtifactBegin;
+use nanode_proto::{ArtifactKind, ControlHolder, ErrorInfo, codes};
 use serde_json::{Value, json};
 
 use crate::browser::{Browser, BrowserConfig};
 use crate::desktop::{Button, Desktop, DesktopError, Input, Screen};
-use crate::record::{ControlFn, Recorder, RecorderConfig, RunFn};
+use crate::publish::{Bytes as PublishBytes, ControlFn, RunFn, publish};
+use crate::record::{Recorder, RecorderConfig};
 use crate::screen::{self, MAX_SHOT};
 use crate::settings::Settings;
 use crate::socket::LocalReply;
@@ -61,6 +68,8 @@ const MAX_TYPED: usize = 10_000;
 /// 32 MiB and its base64 in the daemon's memory.
 const MAX_SHOTS: usize = 2;
 
+/// How long sharing a screenshot (begin, upload, commit) may take.
+const SHARE_WAIT: Duration = Duration::from_secs(60);
 /// How long a screenshot waits for its turn before it is refused.
 const SHOT_WAIT: Duration = Duration::from_secs(20);
 
@@ -85,6 +94,10 @@ struct Inner {
     cwd: PathBuf,
     browser: Browser,
     recorder: Recorder,
+    /// For publishing shared screenshots.
+    control: ControlFn,
+    open_run: RunFn,
+    http: reqwest::Client,
     /// Turns for `screen.screenshot` ([`MAX_SHOTS`]).
     shots: tokio::sync::Semaphore,
     /// [`SHOT_WAIT`], in milliseconds; shorter in tests.
@@ -144,7 +157,10 @@ impl Tools {
                 runner: recorder.runner.clone(),
                 cwd: recorder.cwd.clone(),
                 browser: Browser::new(browser),
-                recorder: Recorder::new(recorder, control, open_run),
+                http: recorder.http.clone(),
+                recorder: Recorder::new(recorder, control.clone(), open_run.clone()),
+                control,
+                open_run,
                 shots: tokio::sync::Semaphore::new(MAX_SHOTS),
                 shot_wait_ms: AtomicU64::new(SHOT_WAIT.as_millis() as u64),
             }),
@@ -220,6 +236,8 @@ impl Tools {
                     said.push_str("\nNote: ");
                     said.push_str(&note);
                 }
+                self.share(params, "Screenshot of the page", &png, &mut said)
+                    .await;
                 Ok(image(said, &png, width, height))
             }
             "browser.close" => {
@@ -258,6 +276,8 @@ impl Tools {
                         shot.width, shot.height
                     )
                 };
+                let mut said = said;
+                self.share(params, "Screenshot", &shot.png, &mut said).await;
                 Ok(image(said, &shot.png, shot.width, shot.height))
             }
             "screen.click" => {
@@ -355,6 +375,55 @@ impl Tools {
                 codes::UNKNOWN_METHOD,
                 format!("unknown method {other}"),
             )),
+        }
+    }
+
+    /// With `share: true`, publishes `png` as a screenshot artifact titled
+    /// `title` (or `default_title`) and says in `said` whether it was.
+    async fn share(&self, params: &Value, default_title: &str, png: &[u8], said: &mut String) {
+        if params.get("share").and_then(Value::as_bool) != Some(true) {
+            return;
+        }
+        let inner = &self.inner;
+        let title = params
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or(default_title);
+        let result = if (inner.open_run)().is_none() {
+            Err("no run is open: a screenshot is shared only during a run".to_owned())
+        } else {
+            let begin = ArtifactBegin {
+                kind: ArtifactKind::Screenshot,
+                title: title.to_owned(),
+                mime: "image/png".to_owned(),
+                bytes: png.len() as u64,
+                duration_ms: None,
+            };
+            let deadline = std::time::Instant::now() + SHARE_WAIT;
+            publish(
+                &inner.control,
+                &inner.http,
+                begin,
+                PublishBytes::Memory(png),
+                deadline,
+            )
+            .await
+        };
+        match result {
+            Ok(p) if p.confirmed => {
+                tracing::info!(artifact_id = %p.artifact_id, "screenshot shared");
+                said.push_str(&format!("\nShared with the user in the thread (artifact {}).", p.artifact_id));
+            }
+            Ok(p) => said.push_str(&format!(
+                "\nThe screenshot was sent to the thread but no confirmation came: it may not show (artifact {}).",
+                p.artifact_id
+            )),
+            Err(why) => {
+                tracing::warn!(error = %why, "a screenshot could not be shared");
+                said.push_str(&format!("\nNote: it was not shared with the user: {why}"));
+            }
         }
     }
 

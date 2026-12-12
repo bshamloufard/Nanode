@@ -20,6 +20,7 @@ mod items;
 mod messages;
 mod outbox;
 mod piconfig;
+mod publish;
 mod record;
 mod redact;
 mod screen;

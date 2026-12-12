@@ -1,13 +1,13 @@
-import AVKit
 import ImageIO
 import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// A stored artifact, shown natively: a video in the system player, a
-/// screenshot zoomable, text and diffs monospaced, a PDF in a PDF view, and
-/// anything else as its name and size with "Save to Files". Never a web
-/// view, never a share sheet: the bytes came from the agent's machine.
+/// A stored artifact, shown natively: a screenshot zoomable, text and diffs
+/// monospaced, a PDF in a PDF view, and anything else as its name and size
+/// with "Save to Files" (a recording opens in ``ArtifactVideoPlayer``).
+/// Never a web view, never a share sheet: the bytes came from the agent's
+/// machine.
 struct ArtifactViewer: View {
     let state: ArtifactViewerState
     let close: () -> Void
@@ -49,7 +49,8 @@ struct ArtifactViewer: View {
             EmptyState(mark: .symbol("exclamationmark.triangle"), title: "Couldn't open it", detail: text)
         case .ready(let content):
             switch content {
-            case .video(let file): ArtifactVideo(file: file)
+            // A recording is shown by ``ArtifactVideoPlayer``, never here.
+            case .video: Color.clear
             case .image(let file): ZoomableImage(file: file).ignoresSafeArea(edges: .bottom)
             case .text(let text, let diff, let truncated):
                 ArtifactText(name: state.title, text: text, diff: diff, truncated: truncated)
@@ -62,27 +63,6 @@ struct ArtifactViewer: View {
             case .file(let file, let name, let bytes): ArtifactFile(file: file, name: name, bytes: bytes)
             }
         }
-    }
-}
-
-/// The system player, playing from the downloaded file.
-private struct ArtifactVideo: View {
-    let file: URL
-    @State private var player: AVPlayer?
-
-    var body: some View {
-        VideoPlayer(player: player)
-            .ignoresSafeArea(edges: .bottom)
-            .onAppear {
-                let player = AVPlayer(url: file)
-                self.player = player
-                player.play()
-            }
-            .onDisappear {
-                player?.pause()
-                player = nil
-            }
-            .accessibilityLabel("Video")
     }
 }
 

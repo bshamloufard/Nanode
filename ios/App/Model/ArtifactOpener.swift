@@ -22,7 +22,8 @@ final class ArtifactOpener {
     func open(api: APIClient, threadID: UUIDString, artifact: ArtifactCreated) {
         task?.cancel()
         let id = artifact.artifactID.rawValue
-        state = ArtifactViewerState(id: id, title: artifact.title, phase: .loading)
+        let isVideo = artifact.kind == .video || artifact.mime?.lowercased() == "video/mp4"
+        state = ArtifactViewerState(id: id, title: artifact.title, isVideo: isVideo, phase: .loading)
         if let expires = artifact.expiresAt?.date, expires < Date() {
             state?.phase = .expired
             return
@@ -46,20 +47,8 @@ final class ArtifactOpener {
     private static func fetch(api: APIClient, threadID: UUIDString, artifact: ArtifactCreated) async
         -> ArtifactViewerState.Phase
     {
-        let id = artifact.artifactID.rawValue
-        if let cached = cachedFile(id, thread: threadID), let content = content(of: artifact, file: cached, mime: artifact.mime) {
-            return .ready(content)
-        }
         do {
-            // Fetched each time it is opened, used for this one download.
-            let signed = try await api.artifactURL(threadID, artifactID: artifact.artifactID)
-            // Streamed to the cache file (never whole in memory), at most
-            // 256 MiB; it replaces the destination only once whole.
-            let destination = try cacheFile(id: id, thread: threadID, expires: artifact.expiresAt?.date,
-                                            mime: artifact.mime)
-            let (_, served) = try await api.download(signed.url, to: destination, maxBytes: maxBytes)
-            let mime = artifact.mime ?? served.map { $0.split(separator: ";")[0].trimmingCharacters(in: .whitespaces) }
-            let file = try named(destination, id: id, thread: threadID, expires: artifact.expiresAt?.date, mime: mime)
+            let (file, mime) = try await file(api: api, threadID: threadID, artifact: artifact)
             guard let content = content(of: artifact, file: file, mime: mime) else {
                 return .failed("This file can't be shown.")
             }
@@ -72,6 +61,27 @@ final class ArtifactOpener {
         } catch {
             return .failed("The file could not be saved on this phone.")
         }
+    }
+
+    /// The artifact's bytes in the cache, downloaded first if they are not
+    /// there, and their media type. Throws `APIError` from the server.
+    static func file(api: APIClient, threadID: UUIDString, artifact: ArtifactCreated) async throws
+        -> (file: URL, mime: String?)
+    {
+        let id = artifact.artifactID.rawValue
+        if let cached = cachedFile(id, thread: threadID) {
+            return (cached, artifact.mime ?? mime(ofExtension: cached.pathExtension))
+        }
+        // Fetched each time it is needed, used for this one download.
+        let signed = try await api.artifactURL(threadID, artifactID: artifact.artifactID)
+        // Streamed to the cache file (never whole in memory), at most
+        // 256 MiB; it replaces the destination only once whole.
+        let destination = try cacheFile(id: id, thread: threadID, expires: artifact.expiresAt?.date,
+                                        mime: artifact.mime)
+        let (_, served) = try await api.download(signed.url, to: destination, maxBytes: maxBytes)
+        let mime = artifact.mime ?? served.map { $0.split(separator: ";")[0].trimmingCharacters(in: .whitespaces) }
+        let file = try named(destination, id: id, thread: threadID, expires: artifact.expiresAt?.date, mime: mime)
+        return (file, mime)
     }
 
     /// How the bytes are shown: by media type first, then by kind.
@@ -159,6 +169,28 @@ final class ArtifactOpener {
             return nil
         }
         return dir.appendingPathComponent(name)
+    }
+
+    /// Where an artifact's thumbnail (a JPEG) is kept: beside its bytes,
+    /// under the same expiry, so it is swept and removed with them.
+    static func thumbnailFile(id: String, thread: UUIDString, expires: Date?) -> URL? {
+        guard isSafeID(id), isSafeID(thread.rawValue) else { return nil }
+        let expiry = Int64(expires?.timeIntervalSince1970 ?? 0)
+        return cacheDirectory.appendingPathComponent(thread.rawValue, isDirectory: true)
+            .appendingPathComponent("\(id)-thumb.\(expiry).jpg")
+    }
+
+    /// The media type a cached file's extension stands for.
+    private static func mime(ofExtension ext: String) -> String? {
+        switch ext {
+        case "mp4": "video/mp4"
+        case "png": "image/png"
+        case "jpg": "image/jpeg"
+        case "txt": "text/plain"
+        case "pdf": "application/pdf"
+        case "zip": "application/zip"
+        default: nil
+        }
     }
 
     /// The most an artifact may be to open on the phone.

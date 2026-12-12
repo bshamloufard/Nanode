@@ -28,6 +28,32 @@ enum SampleArtifacts {
         }
     }
 
+    /// A sample screenshot's or recording's thumbnail, as the live app
+    /// would have made it.
+    static func thumbnail(for id: String) -> URL? {
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        switch id {
+        case "art-shot": return image()
+        case "art-video", "art-run": return poster()
+        default: return nil
+        }
+    }
+
+    /// The recording's frame a second in: the green field after the lockout.
+    private static func poster() -> URL? {
+        let file = directory.appendingPathComponent("lockout-poster.jpg")
+        if FileManager.default.fileExists(atPath: file.path) { return file }
+        let size = CGSize(width: 640, height: 400)
+        let jpeg = UIGraphicsImageRenderer(size: size).jpegData(withCompressionQuality: 0.8) { ctx in
+            UIColor(red: 0.06, green: 0.63, blue: 0.06, alpha: 1).setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+            UIColor(white: 1, alpha: 0.9).setFill()
+            ctx.fill(CGRect(x: 270, y: 180, width: 40, height: 40))
+        }
+        try? jpeg.write(to: file)
+        return file
+    }
+
     // MARK: A screenshot
 
     private static func image() -> URL? {

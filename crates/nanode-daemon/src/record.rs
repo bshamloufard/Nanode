@@ -1,9 +1,8 @@
 //! `record_screen` (`docs/specs/p5-tools.md`): records the display to H.264
 //! in MP4 (`yuv420p`, `+faststart`) with `ffmpeg`, as the agent user, and
-//! publishes it as a video artifact: `artifact.begin`, a PUT of the bytes to
-//! the signed URL, `artifact.commit` (daemon-protocol.md). The three share
-//! one deadline ([`PUBLISH_WAIT`]), across reconnects; a commit that gets no
-//! answer by then is reported as one that may have been published.
+//! publishes it as a video artifact ([`crate::publish`]) within
+//! [`PUBLISH_WAIT`]; a commit that gets no answer by then is reported as one
+//! that may have been published.
 //!
 //! The file is written in a directory root owns and the agent cannot write
 //! (`$NANODE_HOME/run/record`, mode 0711), into a file the daemon creates
@@ -28,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nanode_proto::daemon::{ArtifactBegin, ArtifactBeginResult, ArtifactCommit, DaemonCall};
+use nanode_proto::daemon::ArtifactBegin;
 use nanode_proto::{ArtifactKind, ErrorInfo};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -36,6 +35,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::desktop::Screen;
+use crate::publish::{ControlFn, RunFn};
 use crate::screen::{AGENT_PATH, fit};
 use crate::users::Runner;
 
@@ -67,17 +67,6 @@ pub mod code {
     pub const PUBLISH_FAILED: &str = "publish_failed";
 }
 
-/// Sends a request to the control plane and gives its answer. The core
-/// sends it with a key of its own and resends it across reconnects until
-/// the deadline given; then it drops the reply unanswered.
-pub type ControlFn =
-    Arc<dyn Fn(DaemonCall, Instant) -> oneshot::Receiver<Result<Value, ErrorInfo>> + Send + Sync>;
-
-/// The run (turn) open now, if any, as the core last published it. The
-/// local socket answers any agent process at any time; a recording belongs
-/// to a run.
-pub type RunFn = Arc<dyn Fn() -> Option<Uuid> + Send + Sync>;
-
 /// Where and as whom recordings are made.
 #[derive(Clone)]
 pub struct RecorderConfig {
@@ -102,23 +91,6 @@ pub struct Published {
     pub bytes: u64,
     /// The commit was answered. If not, it may or may not have been made.
     pub confirmed: bool,
-}
-
-/// Why a request to the control plane has no result.
-enum NoResult {
-    /// The control plane answered with an error.
-    Refused(String),
-    /// No answer came by the deadline, or the daemon is stopping: the
-    /// request may have been carried out.
-    Unknown(String),
-}
-
-impl From<NoResult> for String {
-    fn from(why: NoResult) -> Self {
-        match why {
-            NoResult::Refused(why) | NoResult::Unknown(why) => why,
-        }
-    }
 }
 
 /// How a recording ended.
@@ -575,54 +547,20 @@ impl Job {
         // One deadline for the whole publish; the core keeps the requests
         // across reconnects until then.
         let deadline = Instant::now() + PUBLISH_WAIT;
-        // The upload sends the media type the begin named: it is signed into
-        // the upload URL.
-        let mime = begin.mime.clone();
-        let begun: ArtifactBeginResult =
-            serde_json::from_value(self.ask(DaemonCall::ArtifactBegin(begin), deadline).await?)
-                .map_err(|e| format!("a malformed artifact.begin result: {e}"))?;
-        tokio::time::timeout_at(
-            deadline.into(),
-            crate::capsule::transfer::upload_as(
-                &self.config.http,
-                begun.put_url.expose(),
-                &self.path,
-                bytes,
-                Some(&mime),
-            ),
+        let published = crate::publish::publish(
+            &self.control,
+            &self.config.http,
+            begin,
+            crate::publish::Bytes::File(&self.path),
+            deadline,
         )
-        .await
-        .map_err(|_| "the upload did not finish in time".to_owned())??;
-        let commit = DaemonCall::ArtifactCommit(ArtifactCommit {
-            artifact_id: begun.artifact_id,
-        });
-        let confirmed = match self.ask(commit, deadline).await {
-            Ok(_) => true,
-            Err(NoResult::Unknown(why)) => {
-                tracing::warn!(artifact_id = %begun.artifact_id, %why, "a recording's commit got no answer");
-                false
-            }
-            Err(NoResult::Refused(why)) => return Err(why),
-        };
+        .await?;
         Ok(Published {
-            artifact_id: begun.artifact_id,
+            artifact_id: published.artifact_id,
             duration_ms,
             bytes,
-            confirmed,
+            confirmed: published.confirmed,
         })
-    }
-
-    async fn ask(&self, call: DaemonCall, deadline: Instant) -> Result<Value, NoResult> {
-        let method = call.tag().to_owned();
-        let answer = (self.control)(call, deadline);
-        match tokio::time::timeout_at(deadline.into(), answer).await {
-            Ok(Ok(Ok(value))) => Ok(value),
-            Ok(Ok(Err(e))) => Err(NoResult::Refused(format!(
-                "{method} failed: {}: {}",
-                e.code, e.message
-            ))),
-            Ok(Err(_)) | Err(_) => Err(NoResult::Unknown(format!("{method} got no answer in time"))),
-        }
     }
 
     fn remove(&self) {

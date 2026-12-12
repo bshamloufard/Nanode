@@ -677,6 +677,11 @@ function screenResult(result: Record<string, unknown>) {
   return { content, details: undefined };
 }
 
+// What a screenshot tool says about sharing.
+const SHARE_TEXT =
+  " With share true (and a short title) the image also appears in the thread on the user's phone: share " +
+  "the few screenshots that show the result, not every look.";
+
 // The tools the daemon answers itself; its answers already carry its notes.
 const DAEMON_TOOLS = new Set<string>();
 
@@ -691,6 +696,14 @@ function registerScreenTools(pi: ExtensionAPI) {
     screenResult(await call(method, { ...params }));
   const ref = Type.String({ description: "An element reference from the last browser_snapshot, such as e12" });
   const coordinate = (what: string) => Type.Number({ description: `${what}, in the last screen_screenshot's pixels` });
+  // A screenshot can also be put in the thread for the user (the daemon
+  // publishes the same image as a screenshot artifact).
+  const shareParams = Type.Object({
+    share: Type.Optional(
+      Type.Boolean({ description: "Also put this screenshot in the thread for the user to see. Default false" }),
+    ),
+    title: Type.Optional(Type.String({ description: "With share: what the screenshot shows, for the user" })),
+  });
 
   registerTool({
     name: "browser_open",
@@ -766,9 +779,9 @@ function registerScreenTools(pi: ExtensionAPI) {
   registerTool({
     name: "browser_screenshot",
     label: "Browser screenshot",
-    description: "An image of the visible part of the browser's page.",
+    description: "An image of the visible part of the browser's page." + SHARE_TEXT,
     promptSnippet: "Screenshot the browser's page",
-    parameters: Type.Object({}),
+    parameters: shareParams,
     execute: forward("browser.screenshot"),
   });
 
@@ -787,9 +800,10 @@ function registerScreenTools(pi: ExtensionAPI) {
     description:
       "An image of the whole screen, starting the screen if needed. The answer states the image's size and " +
       "scale; the other screen_* tools take coordinates in this image. Use it for what the browser tools " +
-      "cannot reach: native windows, canvas, unlabeled UI.",
+      "cannot reach: native windows, canvas, unlabeled UI." +
+      SHARE_TEXT,
     promptSnippet: "Screenshot the sandbox's screen",
-    parameters: Type.Object({}),
+    parameters: shareParams,
     execute: forward("screen.screenshot"),
   });
 

@@ -627,9 +627,22 @@ fn channel_and_title(tool: &str, args: &Value) -> (ToolChannel, String) {
         ),
         "browser_snapshot" => (ToolChannel::Browser, "Read the page".to_owned()),
         "browser_eval" => (ToolChannel::Browser, "Run a script in the page".to_owned()),
-        "browser_screenshot" => (ToolChannel::Browser, "Screenshot of the page".to_owned()),
+        "browser_screenshot" | "screen_screenshot" => {
+            let channel = if tool == "browser_screenshot" {
+                ToolChannel::Browser
+            } else {
+                ToolChannel::Pixels
+            };
+            let shared = args.get("share").and_then(Value::as_bool) == Some(true);
+            let title = match (shared, arg("title")) {
+                (true, Some(title)) => format!("Share screenshot: {title}"),
+                (true, None) => "Share screenshot".to_owned(),
+                (false, _) if tool == "browser_screenshot" => "Screenshot of the page".to_owned(),
+                (false, _) => "Screenshot".to_owned(),
+            };
+            (channel, title)
+        }
         "browser_close" => (ToolChannel::Browser, "Close the browser".to_owned()),
-        "screen_screenshot" => (ToolChannel::Pixels, "Screenshot".to_owned()),
         "screen_click" | "screen_move" | "screen_scroll" => {
             let verb = match tool {
                 "screen_click" => "Click",
@@ -1046,6 +1059,12 @@ mod tests {
                 "Click at (10, 20)",
             ),
             ("screen_screenshot", json!({}), "pixels", "Screenshot"),
+            (
+                "browser_screenshot",
+                json!({"share": true, "title": "The board"}),
+                "browser",
+                "Share screenshot: The board",
+            ),
             (
                 "record_screen",
                 json!({"action": "stop", "title": "Demo"}),

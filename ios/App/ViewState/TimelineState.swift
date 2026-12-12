@@ -174,6 +174,14 @@ nonisolated struct ArtifactState: Identifiable, Sendable, Equatable {
     /// shows before opening it outside the app. Nil for stored artifacts,
     /// which go through `ThreadActions.openArtifact`.
     var link: URL?
+    /// For a screenshot or a recording: a JPEG of it on this phone, once
+    /// made. The card shows its plate until then.
+    var thumbnail: URL? = nil
+    /// A recording's length ("0:42"), for its picture.
+    var length: String? = nil
+
+    /// A screenshot or a recording: its card shows the picture.
+    var isMedia: Bool { kind == .screenshot || kind == .video }
 }
 
 nonisolated enum ArtifactKind: Sendable, Hashable {
