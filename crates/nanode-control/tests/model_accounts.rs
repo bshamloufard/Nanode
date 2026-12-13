@@ -664,7 +664,7 @@ async fn a_thread_needs_a_model_the_user_can_run() {
     let model = nanode_control::model_accounts::default_model(&w.app.core, user)
         .await
         .unwrap();
-    assert_eq!(model.as_deref(), Some("gpt-6.2-astra"));
+    assert_eq!(model.as_deref(), Some("gpt-6.3-astra"));
 }
 
 /// Decision 0033: a ChatGPT sign-in and an OpenAI key side by side, the

@@ -198,10 +198,10 @@ cannot run its models. Their plans and keys are sealed with
 
 - There is no `ANTHROPIC_API_KEY` any more. One still set is ignored, and
   `--check-config` says so: unset it. If you ran on it, connect the same
-  key on the Models page as your own; until then your threads stop at
+  key in Settings, on the provider's page as your own; until then your threads stop at
   their next model call with `model_account_missing`.
 - `OPENAI_ALLOWED_MODELS` lists the OpenAI models users may choose
-  (default `gpt-6.2-astra,gpt-6.2-sol,gpt-6.1-terra,gpt-6-luna`).
+  (default `gpt-6.3-astra,gpt-6.2-sol,gpt-6.1-terra,gpt-6-luna`).
 - `NANODE_CHATGPT_SIGN_IN` (`on` or `off`, default `off`) offers "Sign in
   with ChatGPT". **Turn it on only for a server you run for yourself.**
   OpenAI's open-source terms for Sign in with ChatGPT cover a host the

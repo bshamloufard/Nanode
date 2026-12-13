@@ -98,7 +98,7 @@ pub struct FakeOpenAiConfig {
 impl Default for FakeOpenAiConfig {
     fn default() -> Self {
         Self {
-            models: ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"]
+            models: ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"]
                 .map(String::from)
                 .to_vec(),
             access_ttl_secs: 3600,

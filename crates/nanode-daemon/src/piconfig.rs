@@ -176,9 +176,10 @@ impl PiFiles<'_> {
 /// (daemon-protocol.md, Model proxy). The figures are Pi 1.7.0's own for
 /// these models (`pi-ai`'s `providers/data/openai.json`).
 fn openai_model(id: &str) -> serde_json::Value {
-    // GPT-6.2 cannot turn reasoning off (Pi's data maps `off` to null,
-    // which Pi reads as not offered); the earlier ones send effort `none`.
-    let off = if id.starts_with("gpt-6.2") {
+    // GPT-6.2 and 6.3 cannot turn reasoning off (Pi's data maps `off` to
+    // null, which Pi reads as not offered); the earlier ones send effort
+    // `none`.
+    let off = if id.starts_with("gpt-6.2") || id.starts_with("gpt-6.3") {
         serde_json::Value::Null
     } else {
         json!("none")

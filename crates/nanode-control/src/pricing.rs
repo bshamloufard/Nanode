@@ -268,6 +268,12 @@ fn builtin() -> HashMap<String, ModelPrices> {
             usd!(output),
         )
     };
+    // developers.openai.com, GPT-6.3 Astra's model page, 2026-12-11:
+    // unchanged from GPT-6.2 Astra.
+    m.insert(
+        "gpt-6.3-astra".into(),
+        openai(8.0, 10.0, 0.40, 40.0, long(16.0, 20.0, 0.80, 60.0)),
+    );
     m.insert(
         "gpt-6.2-astra".into(),
         openai(8.0, 10.0, 0.40, 40.0, long(16.0, 20.0, 0.80, 60.0)),
