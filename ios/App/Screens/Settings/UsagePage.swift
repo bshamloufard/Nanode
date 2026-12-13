@@ -1,38 +1,53 @@
 import SwiftUI
 
-/// This month's usage: the total, then each thread that still exists.
+/// Usage: this month's spend, the budgets that stop a turn, and each
+/// thread's share.
 struct UsagePage: View {
-    let state: UsageState
-    let refresh: () -> Void
+    let state: SettingsState
+    let actions: SettingsActions
+
+    private var usage: UsageState { state.usage }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Spacing.xxl) {
-                if let total = state.total {
-                    totalCard(total)
-                    if !state.threads.isEmpty {
-                        SettingsSection(title: "By thread") {
-                            ForEach(state.threads) { row in threadRow(row) }
-                        }
+        SettingsPageScroll(title: usage.period.isEmpty ? "Usage" : usage.period) { editing in
+            if let total = usage.total {
+                totalCard(total)
+            } else if usage.isLoading {
+                EmptyState(mark: .progress, title: "").frame(minHeight: 160)
+            } else if usage.failed {
+                EmptyState(mark: .symbol("exclamationmark.triangle"), title: "Usage could not be read",
+                           detail: "Pull to try again.")
+                    .frame(minHeight: 160)
+            } else {
+                EmptyState(mark: .symbol("chart.bar"), title: "No usage this month")
+                    .frame(minHeight: 160)
+            }
+            if let values = state.values {
+                SettingsSection(
+                    title: "Budgets",
+                    footer: "Checked before each model call: past a budget, the turn stops. Calls on your API keys and machine time count; calls on a plan cost nothing here. Storage counts toward the monthly budget only."
+                ) {
+                    MoneyRow(label: "Per thread", field: .threadBudget, micros: values.threadBudgetMicros,
+                             state: state, isEditing: editing.editing(.threadBudget)) {
+                        actions.change(.threadBudget(micros: $0))
                     }
-                } else if state.isLoading {
-                    EmptyState(mark: .progress, title: "").frame(minHeight: 240)
-                } else if state.failed {
-                    EmptyState(mark: .symbol("exclamationmark.triangle"), title: "Usage could not be read",
-                               detail: "Pull to try again.")
-                        .frame(minHeight: 240)
-                } else {
-                    EmptyState(mark: .symbol("chart.bar"), title: "No usage this month")
-                        .frame(minHeight: 240)
+                    MoneyRow(label: "Per month", field: .monthlyBudget, micros: values.monthlyBudgetMicros,
+                             state: state, isEditing: editing.editing(.monthlyBudget)) {
+                        actions.change(.monthlyBudget(micros: $0))
+                    }
                 }
             }
-            .pageContent()
+            if usage.total != nil, !usage.threads.isEmpty {
+                SettingsSection(
+                    title: "By thread",
+                    footer: "The total includes deleted threads, so it can be more than these add up to."
+                ) {
+                    ForEach(usage.threads) { row in threadRow(row) }
+                }
+            }
         }
-        .background(Palette.background)
-        .refreshable { refresh() }
-        .navigationTitle(state.period.isEmpty ? "Usage" : state.period)
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear(perform: refresh)
+        .refreshable { actions.refreshUsage() }
+        .onAppear(perform: actions.refreshUsage)
     }
 
     private func totalCard(_ total: UsageFigures) -> some View {
@@ -49,16 +64,16 @@ struct UsagePage: View {
             .padding(.horizontal, Layout.cardPadding)
             .padding(.bottom, Spacing.s)
             SettingsSection {
-                SettingsValueRow(label: "Model", value: total.modelCost, mono: true)
-                SettingsValueRow(label: "Machine", value: total.machineCost, mono: true)
+                SettingsValueRow(label: "Models", value: total.modelCost, mono: true)
+                SettingsValueRow(label: "Machines", value: total.machineCost, mono: true)
                 SettingsValueRow(label: "Tokens", value: total.tokens, mono: true)
                 SettingsValueRow(label: "Machine time", value: total.machineTime, mono: true)
                 SettingsValueRow(label: "Stored now", value: total.stored, mono: true)
             }
-            Text(state.failed
-                 ? "Showing the last figures read; the latest could not be read."
-                 : "The total includes deleted threads, so it can be more than the threads below add up to.")
-                .cardCaption(flag: state.failed ? .user : nil)
+            if usage.failed {
+                Text("Showing the last figures read; the latest could not be read.")
+                    .cardCaption(flag: .user)
+            }
         }
     }
 

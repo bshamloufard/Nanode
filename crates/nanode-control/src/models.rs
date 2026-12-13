@@ -70,17 +70,27 @@ const CATALOG: &[Entry] = &[
         default_effort: "medium",
         featured: true,
     },
-    // OpenAI's, from Pi 1.7.0's model data (`pi-ai`, providers/data):
-    // the newest of each family Pi lists for both the API and ChatGPT
-    // plans. OpenAI documents `medium` as the default reasoning effort.
+    // OpenAI's: the newest of each family, run on both the API and
+    // ChatGPT plans (GPT-6.3 Astra: developers.openai.com, models,
+    // 2026-12-11). OpenAI documents `medium` as the default reasoning effort.
     Entry {
-        id: "gpt-6.2-astra",
+        id: "gpt-6.3-astra",
         provider: ModelProvider::Openai,
-        name: "GPT-6.2 Astra",
+        name: "GPT-6.3 Astra",
         description: "OpenAI's most capable model",
         efforts: OPENAI_EFFORTS,
         default_effort: "medium",
         featured: true,
+    },
+    // Named for a deployment that still allows it, and its threads.
+    Entry {
+        id: "gpt-6.2-astra",
+        provider: ModelProvider::Openai,
+        name: "GPT-6.2 Astra",
+        description: "OpenAI's previous flagship",
+        efforts: OPENAI_EFFORTS,
+        default_effort: "medium",
+        featured: false,
     },
     Entry {
         id: "gpt-6.2-sol",

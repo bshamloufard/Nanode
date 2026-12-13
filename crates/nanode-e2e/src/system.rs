@@ -745,7 +745,7 @@ impl System {
     }
 
     /// Connects the fake Anthropic's key as `user`'s own, the way a person
-    /// does on the Models page (client-protocol.md, Model accounts): the
+    /// does in Settings, on the provider's page (client-protocol.md, Model accounts): the
     /// operator holds no model key (decision 0033), so a user runs no model
     /// without one.
     pub async fn connect_model_key(&self, user: &TestUser) -> anyhow::Result<()> {

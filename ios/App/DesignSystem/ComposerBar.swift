@@ -137,9 +137,13 @@ private struct ComposerField: UIViewRepresentable {
             context.coordinator.textChanged(view)
         }
         // Asked, not done in the update: the responder chain may not be
-        // changed while SwiftUI is updating views.
+        // changed while SwiftUI is updating views. By then the field may
+        // have been told otherwise (a swipe away gives up the keyboard),
+        // so it acts on what `editing` is then, not on what it was here.
         if editing != view.isFirstResponder {
+            let coordinator = context.coordinator
             Task { @MainActor in
+                let editing = coordinator.field.editing
                 if editing, !view.isFirstResponder { view.becomeFirstResponder() }
                 if !editing, view.isFirstResponder { view.resignFirstResponder() }
             }

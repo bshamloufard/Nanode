@@ -1,3 +1,4 @@
+import NanodeProto
 import SwiftUI
 
 // The settings pages' parts: sections on the content layer (cards, no
@@ -72,7 +73,11 @@ struct SettingsValueRow: View {
 struct SettingsLinkRow<Value: Hashable>: View {
     let label: String
     var detail: String?
+    /// The detail needs the user: it takes the tone's mark.
+    var flag: Tone?
     var systemImage: String?
+    /// A model provider's row leads with the provider's own mark.
+    var provider: ModelProvider?
     /// It leads to something that cannot be undone: its name and glyph are
     /// in the failed colour, as the platform writes a destructive action.
     var destructive = false
@@ -82,7 +87,9 @@ struct SettingsLinkRow<Value: Hashable>: View {
         let color = destructive ? Tone.failed.color : Palette.text
         NavigationLink(value: value) {
             HStack(spacing: Spacing.m) {
-                if let systemImage {
+                if let provider {
+                    ProviderMark(provider: provider).frame(width: 22)
+                } else if let systemImage {
                     Glyph(systemImage, color: color).frame(width: 22)
                 }
                 RowLabel(label, color: color)
@@ -90,8 +97,9 @@ struct SettingsLinkRow<Value: Hashable>: View {
                 if let detail {
                     Text(detail)
                         .type(.subtitle)
-                        .foregroundStyle(Palette.textTertiary)
+                        .foregroundStyle(flag == nil ? Palette.textTertiary : Palette.textSecondary)
                         .lineLimit(1)
+                        .flagged(flag)
                 }
                 Glyph("chevron.right", size: .micro, color: Palette.textFaint)
             }
@@ -107,6 +115,8 @@ struct SettingsButtonRow: View {
     var systemImage: String?
     /// It removes or ends something: name and glyph in the failed colour.
     var destructive = false
+    /// It opens a page outside the app: an arrow at the end says so.
+    var external = false
     var busy = false
     let action: () -> Void
 
@@ -119,7 +129,11 @@ struct SettingsButtonRow: View {
                 }
                 RowLabel(label, color: color)
                 Spacer(minLength: Spacing.m)
-                if busy { Spinner(.mini) }
+                if busy {
+                    Spinner(.mini)
+                } else if external {
+                    Glyph("arrow.up.right", size: .micro, color: Palette.textFaint)
+                }
             }
             .listRow()
             .contentShape(.rect)

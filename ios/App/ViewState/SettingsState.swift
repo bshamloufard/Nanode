@@ -1,19 +1,21 @@
 import Foundation
 import NanodeProto
 
-// The settings sheet and its pages: models and the accounts that run them,
-// machines, secrets, plugins, spending, notifications, password and
-// security. Values in, closures out, like the rest.
+// The settings sheet and its pages: the model providers and the accounts
+// that run them, machines, secrets, connections, usage, notifications,
+// password and security. Values in, closures out, like the rest.
 
 /// The pages Settings opens, from its first page or from elsewhere (the
 /// new-thread screen's "Link GitHub", a model the user cannot run yet).
 nonisolated enum SettingsPage: Hashable, Sendable {
-    case models
+    /// A model provider: its plan and the user's key.
+    case provider(ModelProvider)
     case machines
     case secrets
-    case plugins
+    /// The services the agent works with: GitHub, then others.
+    case connections
     case github
-    case spending
+    /// This month's spend, the budgets, and each thread's share.
     case usage
     case notifications
     case security
@@ -266,7 +268,7 @@ nonisolated struct SecretRowState: Identifiable, Sendable, Equatable {
 
 // MARK: Model accounts
 
-/// The Models page's providers (client-protocol.md, Model accounts).
+/// The model providers Settings lists (client-protocol.md, Model accounts).
 nonisolated struct ModelAccountsState: Sendable, Equatable {
     var providers: [ProviderState] = []
     /// Whether any answer (fresh or cached) is known.
@@ -280,7 +282,7 @@ nonisolated struct ModelAccountsState: Sendable, Equatable {
     var connectedCount: Int { providers.filter { $0.plan != nil || $0.key != nil }.count }
 }
 
-/// One provider on the Models page: its plan first, then the user's key,
+/// One provider, on its page in Settings: its plan first, then the user's key,
 /// which runs while the plan is used up (decision 0033).
 nonisolated struct ProviderState: Identifiable, Sendable, Equatable {
     var id: ModelProvider
