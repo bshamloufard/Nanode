@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 // The pages of Settings that hold the account's settings: machines,
-// notifications, connections, password and security. A model provider
+// notifications, password and security. A model provider
 // (ProviderPage) and usage (UsagePage) have files of their own.
 
 // MARK: - A page of settings
@@ -238,29 +238,6 @@ struct NotificationsPage: View {
             }
         }
         .listRow()
-    }
-}
-
-// MARK: - Connections
-
-/// The services the agent can work with on the user's behalf. GitHub is
-/// the first; Notion, Linear and others join this list as Nanode learns them.
-struct ConnectionsPage: View {
-    let github: GitHubState
-    let refresh: () -> Void
-
-    var body: some View {
-        SettingsPageScroll(title: "Connections") { _ in
-            SettingsSection(footer: "The agent works with these accounts for you. You link each one, and can unlink it at any time.") {
-                SettingsLinkRow(label: "GitHub", detail: detail, value: SettingsPage.github)
-            }
-        }
-        .onAppear(perform: refresh)
-    }
-
-    private var detail: String? {
-        if let login = github.login { return "@\(login)" }
-        return github.known ? "Not linked" : nil
     }
 }
 

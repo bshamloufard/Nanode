@@ -1,5 +1,25 @@
 import SwiftUI
 
+/// GitHub as a connector, opened from the thread list (and the new-thread
+/// screen's "Link GitHub"): its page in a sheet of its own.
+struct GitHubSheet: View {
+    let state: GitHubState
+    let actions: GitHubActions
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            GitHubPage(state: state, actions: actions)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button(role: .close) { dismiss() }
+                    }
+                }
+        }
+        .appSheet()
+    }
+}
+
 /// GitHub: the linked account and its repositories, linking and unlinking.
 ///
 /// Linking happens in the system's sign-in sheet; the code the GitHub page

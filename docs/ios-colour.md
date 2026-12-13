@@ -59,7 +59,7 @@ Four solid greys, back to front.
 
 | Token | L | sRGB | What it is |
 |---|---|---|---|
-| `backdrop` | 0.115 | `#050505` | What panels slide over. The thread list, the machine panel and the terminal sit on it. |
+| `backdrop` | 0.115 | `#050505` | What panels slide over. The machine panel and the terminal sit on it. (The thread list has no place of its own: it sits on the main panel, blurred.) |
 | `background` | 0.145 | `#0A0A0A` | A panel or a system sheet. A well shows it through a card. |
 | `card` | 0.20 | `#161616` | A card on a panel. |
 | `raised` | 0.25 | `#222222` | One step nearer than a card: a text field, the user's own words, a thumbnail's plate. |
@@ -111,7 +111,6 @@ solid grey would be right on one of them and wrong on the rest.
 | `fill` | white 10% | Chips, keys, secondary buttons, round controls inside a bar. |
 | `fillStrong` | white 18% | `fill`, pressed or switched on. |
 | `hairline` | white 10% | Dividers and the edge of imagery, one pixel wide. |
-| `scrim` | black 50% | What dims the screen behind an opened panel. |
 
 Solid when the place is known; an overlay when it is not.
 
@@ -249,7 +248,6 @@ alone. `Color(hex:)` exists for sample content only.
   one pins the edge to what is under it; the wide one says how far up the
   thing floats. Black only. A press changes a fill and never a shadow:
   the light did not move.
-- **The scrim** is black at 50%.
 
 ## 6. Gradients
 

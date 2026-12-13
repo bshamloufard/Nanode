@@ -1,13 +1,10 @@
 import SwiftUI
 
 /// A thread as a row: its status mark, its title and one line of what is
-/// happening. The thread list is made of these, and so is the card a
-/// parent thread shows for a thread its agent started: a thread looks the
-/// same wherever it is met.
+/// happening. The card a parent thread shows for a thread its agent
+/// started is made of these.
 struct ThreadRowLabel: View {
     let row: ThreadRowState
-    /// An old, read thread in the list steps back a level.
-    var dim = false
     /// The line over the title that says which thread started this one.
     /// Off where that is already plain (inside the parent).
     var showsOrigin = true
@@ -33,7 +30,7 @@ struct ThreadRowLabel: View {
                 }
                 Text(row.title)
                     .type(.rowTitle, weight: row.unread && showsUnread ? .semibold : .medium)
-                    .foregroundStyle(dim ? Palette.textStrong : Palette.text)
+                    .foregroundStyle(Palette.text)
                     .multilineTextAlignment(.leading)
                     .lineLimit(2)
                 Text(row.subtitle)

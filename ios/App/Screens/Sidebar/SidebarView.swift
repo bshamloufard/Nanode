@@ -1,54 +1,56 @@
 import SwiftUI
 
-/// The thread list: a title and search at the top, three groups (Needs
-/// you, Running, Earlier), and the bottom row: the account (which opens
-/// Settings) and a new thread.
+/// The thread list: the connectors the agent works with, three groups
+/// (Needs you, Running, Earlier) of one-line titles, and the bottom row:
+/// the account (which opens Settings), search and a new thread.
 ///
-/// Everything sits on one column (`Layout.edge`); the top row is level with
-/// the main panel's header, and both rows are glass over the list, which
-/// blurs out under them (the scroll edge effect).
+/// It has no surface of its own: it sits on the main panel, blurred behind
+/// it, and arrives through that blur once it has begun: the list appears
+/// and slides in from past the left edge with the finger (`ListArrival`),
+/// and the bottom row comes into focus where it sits (`BottomRowArrival`).
+/// Everything sits on one column (`Layout.edge`); the list blurs out under
+/// the status bar and the bottom row (the scroll edge effect).
 struct SidebarView: View {
     let state: SidebarState
-    /// Where the list is. Read only by the modifiers that fade and slide
-    /// the rows in (`RowReveal`), never by this body: dragging the list
-    /// moves the rows without rebuilding them.
+    /// Where the list is. Never read by this body: only by the modifiers
+    /// that show and move the list and its bottom row (`ListArrival`,
+    /// `BottomRowArrival`) and end a search (`WhenGone`).
     let motion: PanelMotion
     let select: (String) -> Void
     let newThread: () -> Void
     let archive: (String) -> Void
     let delete: (String) -> Void
     let openSettings: () -> Void
+    let openGitHub: () -> Void
+
+    private static let barHeight = Layout.largeControl
 
     @State private var query = ""
-    @State private var searching = false
     @State private var pendingDelete: ThreadRowState?
     @FocusState private var searchFocused: Bool
 
     var body: some View {
         ScrollView {
-            groups
-                .padding(.horizontal, Layout.rowInset)
-                .padding(.top, Spacing.l)
-                .padding(.bottom, Spacing.l)
+            VStack(alignment: .leading, spacing: Spacing.xxl) {
+                if !searching { connectors }
+                groups
+            }
+            .padding(.horizontal, Layout.rowInset)
+            .padding(.vertical, Spacing.l)
+            .modifier(ListArrival(motion: motion))
         }
         .scrollIndicators(.hidden)
         .scrollDismissesKeyboard(.immediately)
-        .safeAreaBar(edge: .top, spacing: 0) {
-            topRow
-                .padding(.horizontal, Layout.edge)
-                .padding(.top, Layout.edgeVertical)
-        }
         .safeAreaBar(edge: .bottom, spacing: 0) {
-            // Typing a search, the keyboard has the bottom: the row would
-            // only ride up over the results.
-            if !searchFocused {
-                bottomRow
-                    .padding(.horizontal, Layout.edge)
-                    .padding(.bottom, Layout.edgeVertical)
-                    .transition(.opacity)
-            }
+            // Built once and only revealed, so its glass is not made in
+            // the middle of the motion.
+            bottomRow
+                .modifier(BottomRowArrival(motion: motion))
+                .frame(height: Self.barHeight)
+                .floatingBarInset(onKeyboard: searchFocused)
         }
-        .modifier(WhenClosed(motion: motion, action: endSearch))
+        .animation(Motion.pop(), value: searching)
+        .modifier(WhenGone(motion: motion, action: endSearch))
         .alert(
             "Delete this thread?",
             isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
@@ -61,35 +63,54 @@ struct SidebarView: View {
         }
     }
 
-    // MARK: Top row: the title, or the search field
+    // MARK: Connectors
 
-    private var topRow: some View {
-        HStack(spacing: Spacing.s) {
-            if searching {
-                searchField
-                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .trailing)))
-                IconButton("xmark", label: "Close search", action: endSearch)
-            } else {
-                Text("Threads")
-                    .type(.sheetTitle)
+    /// The services the agent works with, each opening its own page.
+    private var connectors: some View {
+        Button(action: openGitHub) {
+            HStack(spacing: Spacing.m) {
+                Glyph("arrow.triangle.branch", size: .large, color: Palette.text)
+                    .frame(width: Self.markSize)
+                Text("GitHub")
+                    .type(.sheetTitle, weight: .regular)
                     .foregroundStyle(Palette.text)
-                    .accessibilityAddTraits(.isHeader)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .transition(.opacity)
-                IconButton("magnifyingglass", label: "Search threads") {
-                    withAnimation(Motion.pop()) { searching = true }
-                    searchFocused = true
+            }
+            .padding(.horizontal, Layout.rowPadding)
+            .frame(maxWidth: .infinity, minHeight: Layout.largeControl, alignment: .leading)
+        }
+        .buttonStyle(.row())
+    }
+
+    // MARK: Bottom row: the account, search, and a new thread
+
+    /// A search is open while its field has the keyboard or holds words.
+    private var searching: Bool { searchFocused || !query.isEmpty }
+
+    private var bottomRow: some View {
+        HStack(spacing: Spacing.s) {
+            if !searching {
+                accountButton.transition(.opacity.combined(with: .scale(scale: 0.8)))
+            }
+            searchField
+            if searching {
+                IconButton("xmark", label: "Close search", diameter: Self.barHeight, action: endSearch)
+                    .transition(.opacity.combined(with: .scale(scale: 0.8)))
+            } else {
+                IconButton("square.and.pencil", label: "New thread", surface: .primary,
+                           diameter: Self.barHeight) {
+                    endSearch()
+                    newThread()
                 }
+                .transition(.opacity.combined(with: .scale(scale: 0.8)))
             }
         }
-        .frame(height: Layout.tapTarget)
     }
 
     private var searchField: some View {
         HStack(spacing: Spacing.s) {
             Glyph("magnifyingglass", size: .small, color: Palette.textTertiary)
-            TextField("", text: $query, prompt: Text("Search threads").foregroundStyle(Palette.textTertiary))
-                .type(.body)
+            TextField("", text: $query, prompt: Text("Search").foregroundStyle(Palette.textTertiary))
+                .type(.headline)
                 .foregroundStyle(Palette.text)
                 .focused($searchFocused)
                 .submitLabel(.search)
@@ -97,31 +118,16 @@ struct SidebarView: View {
                 .textInputAutocapitalization(.never)
         }
         .padding(.horizontal, Spacing.l)
-        .frame(maxWidth: .infinity, minHeight: Layout.tapTarget, maxHeight: Layout.tapTarget)
+        .frame(maxWidth: .infinity, minHeight: Self.barHeight, maxHeight: Self.barHeight)
+        .contentShape(.capsule)
+        .onTapGesture { searchFocused = true }
         // The same glass as the buttons beside it: one material per row.
-        .navGlass(in: .capsule)
+        .navGlass(in: .capsule, interactive: true)
     }
 
     private func endSearch() {
         searchFocused = false
-        guard searching else { return }
-        withAnimation(Motion.pop()) {
-            searching = false
-            query = ""
-        }
-    }
-
-    // MARK: Bottom row: the account, and a new thread
-
-    private var bottomRow: some View {
-        HStack {
-            accountButton
-            Spacer(minLength: 0)
-            IconButton("plus", label: "New thread", surface: .primary, diameter: Layout.largeControl) {
-                endSearch()
-                newThread()
-            }
-        }
+        query = ""
     }
 
     /// The account's initial on glass. Tapping it opens Settings, where the
@@ -129,7 +135,7 @@ struct SidebarView: View {
     /// there needs a look: the app is offline, or the budget is spent.
     private var accountButton: some View {
         let alert = state.connection == .offline || (state.budgetFraction ?? 0) >= 1
-        return IconButton(label: "Account and settings", diameter: Layout.largeControl, action: openSettings) {
+        return IconButton(label: "Account and settings", diameter: Self.barHeight, action: openSettings) {
             Text(String(state.accountName.prefix(1)).uppercased())
                 .type(.headline, weight: .semibold)
                 .foregroundStyle(Palette.text)
@@ -167,14 +173,13 @@ struct SidebarView: View {
                 .padding(.horizontal, Layout.rowPadding)
         } else {
             let grouped = ThreadGroup.allCases.map { g in (g, rows.filter { $0.group == g }) }
-            let indexed = Self.indices(for: grouped.map(\.1))
-            VStack(alignment: .leading, spacing: Spacing.xl) {
+            VStack(alignment: .leading, spacing: Spacing.xxl) {
                 ForEach(grouped, id: \.0) { group, groupRows in
                     if !groupRows.isEmpty {
                         VStack(alignment: .leading, spacing: Spacing.xxs) {
-                            header(group, count: groupRows.count)
+                            header(group)
                             ForEach(groupRows) { row in
-                                rowView(row, index: indexed[row.id] ?? 0)
+                                rowView(row)
                             }
                         }
                     }
@@ -183,78 +188,104 @@ struct SidebarView: View {
         }
     }
 
-    private static func indices(for groups: [[ThreadRowState]]) -> [String: Int] {
-        var out: [String: Int] = [:]
-        var i = 0
-        for g in groups { for r in g { out[r.id] = i; i += 1 } }
-        return out
+    private func header(_ group: ThreadGroup) -> some View {
+        Text(group.label)
+            .type(.headline, weight: .medium)
+            .foregroundStyle(Palette.text)
+            .padding(.horizontal, Layout.rowPadding)
+            .padding(.bottom, Spacing.s)
+            .accessibilityAddTraits(.isHeader)
     }
 
-    private func header(_ group: ThreadGroup, count: Int) -> some View {
-        HStack {
-            Text(group.label)
-            Spacer()
-            if group != .earlier { Text("\(count)") }
-        }
-        .type(.label, weight: .semibold)
-        // Every group's label is the same grey: the rows' dots say whose turn it is.
-        .foregroundStyle(Palette.textTertiary)
-        .padding(.horizontal, Layout.rowPadding)
-        .padding(.bottom, Spacing.s)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isHeader)
-    }
-
-    private func rowView(_ row: ThreadRowState, index: Int) -> some View {
-        let selected = row.id == state.selectedID
-        let dim = row.group == .earlier && !row.unread && !selected
-        return Button {
+    private func rowView(_ row: ThreadRowState) -> some View {
+        Button {
             select(row.id)
         } label: {
-            ThreadRowLabel(row: row, dim: dim)
+            // A thread at work leads with its status mark; one asleep is
+            // its title alone.
+            HStack(spacing: Spacing.m) {
+                if row.group != .earlier {
+                    StatusMark(state: row.mark, size: Self.markSize)
+                        .frame(width: Self.markSize, height: Self.markSize)
+                }
+                Text(row.title)
+                    .type(.headline)
+                    .foregroundStyle(Palette.text)
+                    .lineLimit(1)
+                Spacer(minLength: Spacing.s)
+                if row.unread { StatusDot(color: Palette.text) }
+            }
             .padding(.horizontal, Layout.rowPadding)
             .padding(.vertical, Spacing.m)
             .frame(maxWidth: .infinity, minHeight: Layout.tapTarget, alignment: .leading)
         }
-        .buttonStyle(.row(selected: selected))
-        .modifier(RowReveal(motion: motion, index: index))
+        .buttonStyle(.row())
         .contextMenu {
             Button("Archive", systemImage: "archivebox") { archive(row.id) }
             Button("Delete…", systemImage: "trash", role: .destructive) { pendingDelete = row }
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(row.accessibilityText)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityAddTraits(row.id == state.selectedID ? .isSelected : [])
     }
+
+    private static let markSize: CGFloat = 20
 }
 
-/// A row fades and slides in with the list. Settling, the rows follow one
-/// after another; dragged, they track the finger together.
-private struct RowReveal: ViewModifier {
+/// The list arriving. At `PanelMotion.listStart` it appears, in its own
+/// time and not the finger's (`Motion.listAppear`): sharp, fully lit, and
+/// `drift` short of its place, cut off at the screen's left edge. It slides
+/// the rest of the way with the finger, slower than it. Closing, it goes
+/// at the same point, still sliding: it moves at one rate the whole way,
+/// seen or not, so it never stands still while it fades.
+private struct ListArrival: ViewModifier {
     let motion: PanelMotion
-    let index: Int
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let drift: CGFloat = 56
+
+    @State private var shown = false
 
     func body(content: Content) -> some View {
-        let progress = motion.sidebar
+        let left = (1 - motion.sidebar) / (1 - PanelMotion.listStart)
         content
-            .opacity(0.2 + progress * 0.8)
-            .offset(x: (1 - progress) * -24)
-            .animation(
-                motion.drag != nil || reduceMotion ? nil : Motion.navigation(duration: 0.55).delay(Double(index) * 0.035),
-                value: progress
-            )
+            .opacity(shown ? 1 : 0)
+            .offset(x: -left * Self.drift)
+            // The panels move without animation, a value a frame: a change
+            // that plays in its own time is made here, on its own.
+            .onChange(of: motion.listShown, initial: true) { _, listShown in
+                withAnimation(Motion.listAppear) { shown = listShown }
+            }
     }
 }
 
-/// Runs `action` when the list has closed.
-private struct WhenClosed: ViewModifier {
+/// The bottom row arriving with the list, where it sits, out of a blur. It
+/// leaves ahead of the list: the moment the list is pulled or sent away
+/// (`PanelMotion.bottomRowShown`), and it is back if the list stays.
+private struct BottomRowArrival: ViewModifier {
+    let motion: PanelMotion
+
+    private static let haze: CGFloat = 10
+
+    @State private var shown = false
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(shown ? 1 : 0)
+            .blur(radius: shown ? 0 : Self.haze)
+            .onChange(of: motion.bottomRowShown, initial: true) { _, rowShown in
+                withAnimation(Motion.listAppear) { shown = rowShown }
+            }
+    }
+}
+
+/// Runs `action` when the list goes: a search ends there.
+private struct WhenGone: ViewModifier {
     let motion: PanelMotion
     let action: () -> Void
 
     func body(content: Content) -> some View {
-        content.onChange(of: motion.sidebar < 0.01) { _, closed in
-            if closed { action() }
+        content.onChange(of: motion.listShown) { _, listShown in
+            if !listShown { action() }
         }
     }
 }
