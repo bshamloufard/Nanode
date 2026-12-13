@@ -11,7 +11,7 @@ struct SettingsSheet: View {
     let state: SettingsState
     let actions: SettingsActions
     let signOut: () -> Void
-    /// The page to open on (the new-thread screen's "Link GitHub").
+    /// The page to open on (a model the user cannot run yet).
     var startPage: SettingsPage?
 
     init(state: SettingsState, actions: SettingsActions, signOut: @escaping () -> Void, startPage: SettingsPage? = nil) {
@@ -45,8 +45,6 @@ struct SettingsSheet: View {
                         DefaultModelRow(state: state, actions: actions)
                         SettingsLinkRow(label: "Machines", detail: machinesDetail, value: SettingsPage.machines)
                         SettingsLinkRow(label: "Secrets", detail: secretsDetail, value: SettingsPage.secrets)
-                        SettingsLinkRow(label: "Connections", detail: connectionsDetail,
-                                        value: SettingsPage.connections)
                     }
                     SettingsSection(title: "Account") {
                         SettingsLinkRow(label: "Usage", detail: state.usage.total?.cost, value: SettingsPage.usage)
@@ -74,7 +72,7 @@ struct SettingsSheet: View {
         .appSheet()
         .onAppear(perform: actions.modelAccounts.load)
         .task {
-            // Opened for one page (the new-thread screen's "Link GitHub"):
+            // Opened for one page (a model the user cannot run yet):
             // pushed once the sheet is up, so Back leads to Settings.
             guard let startPage, !startedOn else { return }
             startedOn = true
@@ -99,8 +97,6 @@ struct SettingsSheet: View {
         case .provider(let id): ProviderPage(id: id, state: state, actions: actions)
         case .machines: MachinesPage(state: state, actions: actions)
         case .secrets: SecretsPage(state: state.secrets, actions: actions.secrets)
-        case .connections: ConnectionsPage(github: state.github, refresh: actions.github.refresh)
-        case .github: GitHubPage(state: state.github, actions: actions.github)
         case .usage: UsagePage(state: state, actions: actions)
         case .notifications: NotificationsPage(state: state, actions: actions)
         case .security: SecurityPage(email: state.email, server: state.server, actions: actions)
@@ -113,7 +109,6 @@ struct SettingsSheet: View {
     /// The pages pushed to reach `page`, so Back walks out the way a tap in.
     static func path(to page: SettingsPage) -> [SettingsPage] {
         switch page {
-        case .github: [.connections, .github]
         case .deleteAccount: [.security, .deleteAccount]
         default: [page]
         }
@@ -133,11 +128,6 @@ struct SettingsSheet: View {
 
     private var secretsDetail: String? {
         state.secrets.loaded ? "\(state.secrets.secrets.count)" : nil
-    }
-
-    private var connectionsDetail: String? {
-        if state.github.login != nil { return "GitHub" }
-        return state.github.known ? "None" : nil
     }
 
     private var notificationsDetail: String? {

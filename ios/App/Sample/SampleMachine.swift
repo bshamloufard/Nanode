@@ -20,7 +20,7 @@ enum DemoLaunch {
     }
 
     /// `-demoScene settings | claude | models-plan | openai | machines | usage | notifications |
-    /// connections | security | github | secrets | delete-account` (or, live,
+    /// security | secrets | delete-account` (or, live,
     /// `-devSettings` with the same names) open Settings at launch.
     static var settings: (open: Bool, page: SettingsPage?) {
         #if DEBUG
@@ -34,15 +34,22 @@ enum DemoLaunch {
         case "machines": return (true, .machines)
         case "usage", "spending": return (true, .usage)
         case "notifications": return (true, .notifications)
-        case "connections", "plugins": return (true, .connections)
         case "security": return (true, .security)
-        case "github": return (true, .github)
         case "secrets": return (true, .secrets)
         case "delete-account": return (true, .deleteAccount)
         default: return (false, nil)
         }
         #else
         return (false, nil)
+        #endif
+    }
+
+    /// `-demoScene github` opens GitHub, from the thread list's connectors.
+    static var opensGitHub: Bool {
+        #if DEBUG
+        scene == "github"
+        #else
+        false
         #endif
     }
 

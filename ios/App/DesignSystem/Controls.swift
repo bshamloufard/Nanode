@@ -121,8 +121,7 @@ extension IconButton where Label == Glyph {
 /// The three-bar menu glyph (16, 16 and 10 pt bars).
 struct MenuGlyph: View {
     var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.xs) {
-            bar(16)
+        VStack(alignment: .leading, spacing: Spacing.xs + Spacing.xxs) {
             bar(16)
             bar(10)
         }

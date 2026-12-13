@@ -13,11 +13,28 @@ rules that keep it there, and how to check.
 
 2. **A value that changes every frame is read only by what it moves.**
    The panels' positions live in `PanelMotion`, an `@Observable` read only
-   by small modifiers (`SidebarSlide`, `MainPanelSlide`, `MachineSlide`,
-   `Displaced`, the scrim, the list's `RowReveal`). A drag re-evaluates
-   those and nothing else: not the navigator, not a panel's content, not the
-   timeline. Never keep a per-frame value in `@State` high in the tree, in
-   the environment, or as an argument to a view with real content.
+   by small modifiers (`SidebarHaze`, `SidebarFocus`, `MainPanelSlide`,
+   `MachineSlide`, `Displaced`, the thread list's `ListArrival` and
+   `BottomRowArrival`). A drag re-evaluates those and nothing else: not
+   the navigator, not a panel's content, not the thread list's rows, not
+   the timeline. Never keep a per-frame value in `@State` high in the
+   tree, in the environment, or as an argument to a view with real
+   content. The thread list's settle is played the same way, one value a
+   display-link frame (`Motion.sidebarCurve`), because a SwiftUI animation
+   would hand the blur, a UIKit view, its end value at once.
+
+   One thing does not follow the finger: the list and its bottom row
+   appearing over the blur. They come and go in their own short time
+   (`Motion.listAppear`) as the drag passes `PanelMotion.listStart`. Tied
+   to the finger, a slow drag held the list half faded, grey on grey. The
+   list's position still follows the finger, at one rate the whole way, so
+   it is never seen standing still while it fades. The bottom row leaves
+   ahead of the list, the moment a drag or a tap starts to close it, and
+   is back if the list stays (`PanelMotion.bottomRowShown`).
+
+   Nothing is created mid-motion: the list's bottom row is built once and
+   only revealed. Making its glass buttons as the list arrived stalled a
+   frame.
 
 3. **Give Core Animation the outline.** A `.shadow` on a view makes the GPU
    draw that view off screen, every frame it moves, to find its edge. For a

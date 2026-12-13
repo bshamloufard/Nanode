@@ -2,19 +2,16 @@ import Foundation
 import NanodeProto
 
 // The settings sheet and its pages: the model providers and the accounts
-// that run them, machines, secrets, connections, usage, notifications,
+// that run them, machines, secrets, usage, notifications,
 // password and security. Values in, closures out, like the rest.
 
-/// The pages Settings opens, from its first page or from elsewhere (the
-/// new-thread screen's "Link GitHub", a model the user cannot run yet).
+/// The pages Settings opens, from its first page or from elsewhere (a
+/// model the user cannot run yet).
 nonisolated enum SettingsPage: Hashable, Sendable {
     /// A model provider: its plan and the user's key.
     case provider(ModelProvider)
     case machines
     case secrets
-    /// The services the agent works with: GitHub, then others.
-    case connections
-    case github
     /// This month's spend, the budgets, and each thread's share.
     case usage
     case notifications
