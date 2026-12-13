@@ -188,7 +188,7 @@ async fn main() -> anyhow::Result<()> {
     let lines = [
         ("ANTHROPIC_BASE_URL", trim(anthropic.base_url())),
         // Not the server's (it holds none; decision 0033): a key a user
-        // connects on the Models page, which the fake takes.
+        // connects in Settings, on the provider's page, which the fake takes.
         ("NANODE_FAKES_USER_ANTHROPIC_KEY", anthropic.api_key().to_owned()),
         ("SUPABASE_URL", trim(auth.url())),
         ("SUPABASE_JWT_ISSUER", auth.issuer().to_owned()),

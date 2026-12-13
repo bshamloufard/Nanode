@@ -2,8 +2,8 @@ import SwiftUI
 import UIKit
 
 // The pages of Settings that hold the account's settings: machines,
-// spending, notifications, plugins, password and security. Models has a
-// file of its own (ModelsPage).
+// notifications, connections, password and security. A model provider
+// (ProviderPage) and usage (UsagePage) have files of their own.
 
 // MARK: - A page of settings
 
@@ -92,7 +92,7 @@ private struct DurationRow: View {
 }
 
 /// An amount of money, edited inline in dollars.
-private struct MoneyRow: View {
+struct MoneyRow: View {
     let label: String
     let field: SettingField
     let micros: Int64
@@ -177,42 +177,6 @@ struct MachinesPage: View {
     }
 }
 
-// MARK: - Spending
-
-/// This month's spend, and the budgets that stop a turn.
-struct SpendingPage: View {
-    let state: SettingsState
-    let actions: SettingsActions
-
-    var body: some View {
-        SettingsPageScroll(title: "Spending") { editing in
-            SettingsSection(title: "This month") {
-                SettingsLinkRow(
-                    label: state.usage.period.isEmpty ? "Usage" : state.usage.period,
-                    detail: state.usage.total?.cost, systemImage: "chart.bar", value: SettingsPage.usage)
-            }
-            if let values = state.values {
-                SettingsSection(
-                    title: "Budgets",
-                    footer: "Checked before each model call: past a budget, the turn stops. Calls already running can take spend a little past it. Model calls on your own API keys count; calls on a ChatGPT plan cost nothing here. Storage counts toward the monthly budget only."
-                ) {
-                    MoneyRow(label: "Per thread", field: .threadBudget, micros: values.threadBudgetMicros,
-                             state: state, isEditing: editing.editing(.threadBudget)) {
-                        actions.change(.threadBudget(micros: $0))
-                    }
-                    MoneyRow(label: "Per month", field: .monthlyBudget, micros: values.monthlyBudgetMicros,
-                             state: state, isEditing: editing.editing(.monthlyBudget)) {
-                        actions.change(.monthlyBudget(micros: $0))
-                    }
-                }
-            } else {
-                SettingsLoading()
-            }
-        }
-        .onAppear(perform: actions.refreshUsage)
-    }
-}
-
 // MARK: - Notifications
 
 struct NotificationsPage: View {
@@ -277,28 +241,25 @@ struct NotificationsPage: View {
     }
 }
 
-// MARK: - Plugins
+// MARK: - Connections
 
 /// The services the agent can work with on the user's behalf. GitHub is
-/// the first; others join this list as Nanode learns them.
-struct PluginsPage: View {
+/// the first; Notion, Linear and others join this list as Nanode learns them.
+struct ConnectionsPage: View {
     let github: GitHubState
     let refresh: () -> Void
 
     var body: some View {
-        SettingsPageScroll(title: "Plugins") { _ in
-            SettingsSection(footer: "Plugins let the agent work with your accounts on other services. Each is linked by you and can be unlinked at any time.") {
-                SettingsLinkRow(label: "GitHub", detail: detail, systemImage: "arrow.triangle.branch",
-                                value: SettingsPage.github)
+        SettingsPageScroll(title: "Connections") { _ in
+            SettingsSection(footer: "The agent works with these accounts for you. You link each one, and can unlink it at any time.") {
+                SettingsLinkRow(label: "GitHub", detail: detail, value: SettingsPage.github)
             }
         }
         .onAppear(perform: refresh)
     }
 
     private var detail: String? {
-        if let login = github.login {
-            return "@\(login) · \(github.repoCount) \(github.repoCount == 1 ? "repository" : "repositories")"
-        }
+        if let login = github.login { return "@\(login)" }
         return github.known ? "Not linked" : nil
     }
 }
@@ -315,21 +276,16 @@ struct SecurityPage: View {
 
     var body: some View {
         SettingsPageScroll(title: "Password and security") { _ in
-            SettingsSection(title: "Sign-in") {
+            SettingsSection(
+                title: "Sign-in",
+                footer: "Model keys, plan sign-ins and secrets are stored encrypted on your server. Keys and ChatGPT sign-ins never enter a machine; secrets are given to the agent, which can read them."
+            ) {
                 SettingsValueRow(label: "Email", value: email)
                 SettingsValueRow(label: "Server", value: server, mono: true)
-                SettingsButtonRow(label: "Change password", systemImage: "key.horizontal") { changing = true }
+                SettingsButtonRow(label: "Change password") { changing = true }
             }
-            SettingsSection(
-                title: "Where your keys are",
-                footer: "Model keys, ChatGPT sign-ins and secrets are stored encrypted on your server. Model keys and sign-ins never enter a machine: the server adds them to each model call. Secrets are given to the agent, which can read them."
-            ) {
-                SettingsLinkRow(label: "Models", systemImage: "cpu", value: SettingsPage.models)
-                SettingsLinkRow(label: "Secrets", systemImage: "key", value: SettingsPage.secrets)
-            }
-            SettingsSection(title: "Danger zone") {
-                SettingsLinkRow(label: "Delete account", systemImage: "trash", destructive: true,
-                                value: SettingsPage.deleteAccount)
+            SettingsSection {
+                SettingsLinkRow(label: "Delete account", destructive: true, value: SettingsPage.deleteAccount)
             }
         }
         .sheet(isPresented: $changing) {

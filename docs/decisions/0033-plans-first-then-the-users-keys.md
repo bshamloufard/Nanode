@@ -168,5 +168,5 @@ the one reliable signal.
   If that turns out slow, the daemon could drop them (another agent's
   side) or the proxy could remember per thread to strip them up front.
 - A self-hoster who ran on `ANTHROPIC_API_KEY` must now connect that key
-  on the Models page; until they do, their threads stop at their next
+  in Settings, on the provider's page; until they do, their threads stop at their next
   model call with `model_account_missing`.

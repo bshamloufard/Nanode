@@ -324,7 +324,7 @@ async fn without_the_admin_key_signing_in_again_finds_an_empty_account() {
     let listed = list.records().0.first().cloned().expect("a record");
     assert_eq!(listed["threads"], serde_json::json!([]), "{listed}");
     // The deletion took the user's model key with the rest: connected
-    // again, as a person would on the Models page.
+    // again, as a person would in Settings, on the provider's page.
     sys.connect_model_key(&sys.user)
         .await
         .expect("connecting the key again");

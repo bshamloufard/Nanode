@@ -489,7 +489,7 @@ impl Core {
                     }
                     Why::Refused => {
                         "Anthropic refused the Claude plan's sign-in; this run goes on on your own \
-                                     Anthropic API key. Connect the plan again on the Models page"
+                                     Anthropic API key. Connect the plan again in Settings, under Claude"
                             .to_owned()
                     }
                 };

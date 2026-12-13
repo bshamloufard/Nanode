@@ -1,10 +1,12 @@
+import NanodeProto
 import SwiftUI
 import UIKit
 
 /// Settings, as a full-height sheet. Its first page is an index: who is
-/// signed in, then one row per area, each saying where it stands, each
-/// opening a page of its own. Every change on those pages is sent alone
-/// and shows at once; a refusal puts the old value back and says why.
+/// signed in; the model providers, each with its own mark and what runs
+/// it; then the agent and the account. Each row says where it stands and
+/// opens a page of its own. Every change on those pages is sent alone and
+/// shows at once; a refusal puts the old value back and says why.
 struct SettingsSheet: View {
     let state: SettingsState
     let actions: SettingsActions
@@ -30,29 +32,34 @@ struct SettingsSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: Spacing.xxl) {
                     ProfileCard(email: state.email, server: state.server)
+                    SettingsSection(title: "Models", footer: "Your plan runs first. Your API key takes over while the plan is used up.") {
+                        ForEach(providers, id: \.self) { id in
+                            let provider = state.modelAccounts.providers.first { $0.id == id }
+                            SettingsLinkRow(label: ProviderCopy.name(id),
+                                            detail: provider.map(ProviderCopy.summary),
+                                            flag: provider.flatMap(ProviderCopy.attention),
+                                            provider: id, value: SettingsPage.provider(id))
+                        }
+                    }
                     SettingsSection(title: "Agent") {
-                        SettingsLinkRow(label: "Models", detail: modelsDetail, systemImage: "cpu",
-                                        value: SettingsPage.models)
-                        SettingsLinkRow(label: "Machines", detail: machinesDetail, systemImage: "desktopcomputer",
-                                        value: SettingsPage.machines)
-                        SettingsLinkRow(label: "Secrets", detail: secretsDetail, systemImage: "key",
-                                        value: SettingsPage.secrets)
-                        SettingsLinkRow(label: "Plugins", detail: pluginsDetail, systemImage: "puzzlepiece.extension",
-                                        value: SettingsPage.plugins)
+                        DefaultModelRow(state: state, actions: actions)
+                        SettingsLinkRow(label: "Machines", detail: machinesDetail, value: SettingsPage.machines)
+                        SettingsLinkRow(label: "Secrets", detail: secretsDetail, value: SettingsPage.secrets)
+                        SettingsLinkRow(label: "Connections", detail: connectionsDetail,
+                                        value: SettingsPage.connections)
                     }
                     SettingsSection(title: "Account") {
-                        SettingsLinkRow(label: "Spending", detail: state.usage.total?.cost, systemImage: "chart.bar",
-                                        value: SettingsPage.spending)
-                        SettingsLinkRow(label: "Notifications", detail: notificationsDetail, systemImage: "bell",
+                        SettingsLinkRow(label: "Usage", detail: state.usage.total?.cost, value: SettingsPage.usage)
+                        SettingsLinkRow(label: "Notifications", detail: notificationsDetail,
                                         value: SettingsPage.notifications)
-                        SettingsLinkRow(label: "Password and security", systemImage: "lock",
-                                        value: SettingsPage.security)
+                        SettingsLinkRow(label: "Password and security", value: SettingsPage.security)
                     }
                     Button("Sign out") { confirmSignOut = true }
                         .buttonStyle(.action(.secondary, size: .large))
                     BrandFooter(version: state.version)
                 }
                 .pageContent()
+                .animation(Motion.disclose, value: state.modelAccounts)
             }
             .background(Palette.background)
             .navigationTitle("Settings")
@@ -65,6 +72,7 @@ struct SettingsSheet: View {
             .navigationDestination(for: SettingsPage.self, destination: page)
         }
         .appSheet()
+        .onAppear(perform: actions.modelAccounts.load)
         .task {
             // Opened for one page (the new-thread screen's "Link GitHub"):
             // pushed once the sheet is up, so Back leads to Settings.
@@ -88,13 +96,12 @@ struct SettingsSheet: View {
     @ViewBuilder
     private func page(_ page: SettingsPage) -> some View {
         switch page {
-        case .models: ModelsPage(state: state, actions: actions)
+        case .provider(let id): ProviderPage(id: id, state: state, actions: actions)
         case .machines: MachinesPage(state: state, actions: actions)
         case .secrets: SecretsPage(state: state.secrets, actions: actions.secrets)
-        case .plugins: PluginsPage(github: state.github, refresh: actions.github.refresh)
+        case .connections: ConnectionsPage(github: state.github, refresh: actions.github.refresh)
         case .github: GitHubPage(state: state.github, actions: actions.github)
-        case .spending: SpendingPage(state: state, actions: actions)
-        case .usage: UsagePage(state: state.usage, refresh: actions.refreshUsage)
+        case .usage: UsagePage(state: state, actions: actions)
         case .notifications: NotificationsPage(state: state, actions: actions)
         case .security: SecurityPage(email: state.email, server: state.server, actions: actions)
         case .deleteAccount:
@@ -106,8 +113,7 @@ struct SettingsSheet: View {
     /// The pages pushed to reach `page`, so Back walks out the way a tap in.
     static func path(to page: SettingsPage) -> [SettingsPage] {
         switch page {
-        case .github: [.plugins, .github]
-        case .usage: [.spending, .usage]
+        case .github: [.connections, .github]
         case .deleteAccount: [.security, .deleteAccount]
         default: [page]
         }
@@ -115,9 +121,10 @@ struct SettingsSheet: View {
 
     // MARK: Where each area stands
 
-    private var modelsDetail: String? {
-        if state.values == nil { return nil }
-        return state.defaultModelName ?? "Not set up"
+    /// The providers in the server's order; both known ones until it answers.
+    private var providers: [ModelProvider] {
+        let listed = state.modelAccounts.providers.map(\.id)
+        return listed.isEmpty ? ModelProvider.known : listed
     }
 
     private var machinesDetail: String? {
@@ -128,9 +135,9 @@ struct SettingsSheet: View {
         state.secrets.loaded ? "\(state.secrets.secrets.count)" : nil
     }
 
-    private var pluginsDetail: String? {
-        if let login = state.github.login { return "@\(login)" }
-        return state.github.known ? "None linked" : nil
+    private var connectionsDetail: String? {
+        if state.github.login != nil { return "GitHub" }
+        return state.github.known ? "None" : nil
     }
 
     private var notificationsDetail: String? {

@@ -210,6 +210,15 @@ judgement made on one screen.
    16 pt. It is the only shaded thing in the app. No glow, no outline,
    nothing behind it, and it is drawn on nothing but its own clear
    layer. The dots elsewhere stay flat.
+7. **A model provider's mark.** Beside a provider's name in Settings
+   (Claude, OpenAI), its maker's own mark, as issued (`ProviderMark`):
+   Claude's spark in Clay `#D97757`, the one colour Anthropic issues it
+   in; OpenAI's Blossom, which has no colour, in `textStrong`. A
+   maker's mark may not be recoloured, so it is not greyed as the rest
+   of the app's branding is. It names the provider and says nothing
+   else: what runs the provider's models is in the words beside it, and
+   a state needing the user takes the usual mark. Only at row size (20
+   to 26 pt), on a card, never on a button or in a sentence.
 
 Content is not the app's colour at all: the terminal
 ([section 9](#9-the-terminal)), code ([section 10](#10-code)), the machine's screen, a recording, a

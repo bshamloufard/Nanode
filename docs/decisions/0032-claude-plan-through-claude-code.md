@@ -121,7 +121,7 @@ credential, never the operator's key.
    `tool_call` hook (a push to the default branch asks the user).
 
 6. **The client sees the harness and the plan.** A thread says its
-   harness (`pi` or `claude_code`). The Models page shows the plan's
+   harness (`pi` or `claude_code`). Settings shows the plan's
    state, and when a used-up plan resets.
 
 ## Considered and not done

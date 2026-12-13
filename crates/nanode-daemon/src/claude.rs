@@ -1200,7 +1200,7 @@ impl Plan {
             }
             let error = ErrorInfo::new(
                 codes::MODEL_ACCOUNT_MISSING,
-                "Anthropic refused the Claude plan's token; connect the plan again on the Models page",
+                "Anthropic refused the Claude plan's token; connect the plan again in Settings, under Claude",
             );
             return (RunEnd::Finish(Some(error)), None);
         }
@@ -1259,8 +1259,8 @@ pub fn usage_limit(resets_at: Option<DateTime<Utc>>) -> ErrorInfo {
     ErrorInfo::new(
         codes::USAGE_LIMIT,
         format!(
-            "The Claude plan's usage limit is reached{when}. Connect an Anthropic API key of your own on the \
-             Models page to go on before then."
+            "The Claude plan's usage limit is reached{when}. Connect an Anthropic API key of your own in \
+             Settings, under Claude, to go on before then."
         ),
     )
 }
