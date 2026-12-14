@@ -112,8 +112,8 @@ impl World {
         m["available"].as_bool().unwrap()
     }
 
-    /// Start a sign-in and play the user at OpenAI; the callback's query.
-    async fn sign_in_at_openai(&self, token: &str, user: &ChatgptUser) -> nanode_fakes::openai::Callback {
+    /// Start a sign-in; its authorize URL.
+    async fn start_sign_in(&self, token: &str) -> String {
         let (s, body) = self
             .app
             .post(
@@ -123,9 +123,13 @@ impl World {
             )
             .await;
         assert_eq!(s, 200, "{body}");
-        self.openai
-            .approve(body["authorize_url"].as_str().unwrap(), user)
-            .unwrap()
+        body["authorize_url"].as_str().unwrap().to_owned()
+    }
+
+    /// Start a sign-in and play the user at OpenAI; the callback's query.
+    async fn sign_in_at_openai(&self, token: &str, user: &ChatgptUser) -> nanode_fakes::openai::Callback {
+        let url = self.start_sign_in(token).await;
+        self.openai.approve(&url, user).unwrap()
     }
 
     async fn finish(&self, token: &str, cb: &nanode_fakes::openai::Callback) -> (u16, Value) {
@@ -457,9 +461,9 @@ async fn signing_in_with_chatgpt_stores_the_plan_and_refuses_bad_finishes() {
     let expected = w.openai.access_token_of("maya@example.com").unwrap();
     assert_eq!(usable(&c), (expected.as_str(), PaidBy::Plan));
 
-    // A later sign-in names the issued client id (the fake refuses
-    // `dynamic_agent_client` or a hint for a registered host), and its
-    // callback may leave the client id out.
+    // Signing in again to the connected account names its issued client
+    // id (the fake refuses a hint with it), and its callback may leave the
+    // client id out.
     let mut cb = w.sign_in_at_openai(&token, &maya).await;
     assert_eq!(cb.client_id, None);
     cb.client_id = None;
@@ -622,6 +626,58 @@ async fn an_ended_sign_in_needs_signing_in_again_and_disconnect_revokes() {
         .await
         .unwrap();
     assert_eq!(hosts, 1);
+}
+
+/// The client id OpenAI issues is bound to the ChatGPT account that
+/// registered it: signing in again while connected reuses it, and after a
+/// disconnect a sign-in registers anew, so another ChatGPT account can be
+/// connected (it was refused with `3p_login_workspace_scope_denied` when
+/// the first account's client id outlived the disconnect).
+#[tokio::test]
+async fn another_chatgpt_account_after_a_disconnect_registers_anew() {
+    let db = need_db!();
+    let w = start(db).await;
+    let (user, token) = w.app.bare_user();
+    let maya = ChatgptUser::plus("maya@example.com");
+    let ben = ChatgptUser::plus("ben@example.com");
+
+    let first = w.sign_in_at_openai(&token, &maya).await;
+    let maya_client = first
+        .client_id
+        .clone()
+        .expect("a registration issues a client id");
+    assert_eq!(w.finish(&token, &first).await.0, 200);
+
+    // While Maya is connected, a sign-in names her client: as Maya it
+    // goes through; as anyone else OpenAI refuses it.
+    let url = w.start_sign_in(&token).await;
+    assert!(url.contains(&format!("client_id={maya_client}")), "{url}");
+    let refused = w.openai.approve(&url, &ben).unwrap_err();
+    assert!(refused.contains("3p_login_workspace_scope_denied"), "{refused}");
+    let again = w.openai.approve(&w.start_sign_in(&token).await, &maya).unwrap();
+    assert_eq!(again.client_id, None);
+    assert_eq!(w.finish(&token, &again).await.0, 200);
+
+    // Disconnected, the next sign-in registers, so Ben can connect.
+    assert_eq!(
+        w.app.delete(&token, "/v1/model-accounts/openai/chatgpt").await.0,
+        204
+    );
+    let url = w.start_sign_in(&token).await;
+    assert!(url.contains("client_id=dynamic_agent_client"), "{url}");
+    let cb = w.openai.approve(&url, &ben).unwrap();
+    let ben_client = cb.client_id.clone().expect("a registration issues a client id");
+    assert_ne!(ben_client, maya_client);
+    let (s, body) = w.finish(&token, &cb).await;
+    assert_eq!(s, 200, "{body}");
+    assert_eq!(body["plan"]["label"], "ben@example.com");
+    let c = w.credential(user, ModelProvider::Openai).await;
+    let expected = w.openai.access_token_of("ben@example.com").unwrap();
+    assert_eq!(usable(&c), (expected.as_str(), PaidBy::Plan));
+
+    // Ben's sign-in now holds Ben's client id, and a sign-in again names it.
+    let url = w.start_sign_in(&token).await;
+    assert!(url.contains(&format!("client_id={ben_client}")), "{url}");
 }
 
 #[tokio::test]

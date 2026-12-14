@@ -3,9 +3,14 @@
 //! decision 0031).
 //!
 //! - The user's Nanode control plane is the "host": each user has one
-//!   stable `ext_agent_host_id` (`urn:uuid:…`), kept across disconnects,
-//!   and, after the first sign-in, the client id OpenAI issued to it, which
-//!   later sign-ins name instead of `dynamic_agent_client`.
+//!   stable `ext_agent_host_id` (`urn:uuid:…`), kept across disconnects.
+//! - The client id OpenAI issues belongs to the ChatGPT account that
+//!   registered it (its user and workspace), so it is kept with that
+//!   account's sign-in and nowhere else. Signing in again while the account
+//!   is connected names it; with no account connected, a sign-in registers
+//!   anew with `dynamic_agent_client`, whichever ChatGPT account the user
+//!   then picks. Naming another account's client id would have OpenAI
+//!   refuse the sign-in (`3p_login_workspace_scope_denied`).
 //! - `start` makes the PKCE verifier, `state` and `nonce`, keeps them for
 //!   ten minutes (the state as SHA-256, the verifier sealed), and answers
 //!   the authorize URL for the client's loopback `redirect_uri`.
@@ -197,8 +202,17 @@ pub(super) async fn start(
             "Too many sign-ins started; wait a minute.",
         ));
     }
-    let (host_id, issued) = core.store.chatgpt_host(user_id).await?;
-    let client_id = issued.unwrap_or_else(|| DYNAMIC_CLIENT.to_owned());
+    let host_id = core.store.chatgpt_host(user_id).await?;
+    let client_id = core
+        .store
+        .model_account(
+            user_id,
+            ModelProvider::Openai.as_str(),
+            ModelAccountKind::Chatgpt.as_str(),
+        )
+        .await?
+        .and_then(|row| row.client_id)
+        .unwrap_or_else(|| DYNAMIC_CLIENT.to_owned());
     let state = random_value();
     let nonce = random_value();
     let verifier = random_value();
@@ -230,7 +244,7 @@ pub(super) async fn start(
     {
         let mut q = url.query_pairs_mut();
         q.append_pair("client_id", &client_id);
-        // The name is only for registering; a later sign-in leaves it out.
+        // The name is only for registering; signing in again leaves it out.
         if client_id == DYNAMIC_CLIENT {
             q.append_pair("agent_name_hint", AGENT_NAME);
         }
@@ -244,7 +258,7 @@ pub(super) async fn start(
             .append_pair("code_challenge_method", "S256")
             .append_pair("code_challenge", &challenge);
     }
-    tracing::info!(%user_id, first = client_id == DYNAMIC_CLIENT, "ChatGPT sign-in started");
+    tracing::info!(%user_id, registering = client_id == DYNAMIC_CLIENT, "ChatGPT sign-in started");
     Ok(axum::Json(ChatgptSignInUrl {
         authorize_url: Secret::new(url.to_string()),
         expires_at,
@@ -267,8 +281,9 @@ pub(super) async fn finish(
         tracing::info!(%user_id, "ChatGPT sign-in finished with an unknown state");
         return Err(sign_in_refused());
     };
-    // The issued client id: a first sign-in's callback carries it; a later
-    // one reuses the id it started with, and may not repeat it.
+    // The issued client id: a registration's callback carries it; signing
+    // in again to the connected account reuses the id it started with, and
+    // its callback may leave it out but not name another.
     let client_id = if pending.client_id == DYNAMIC_CLIENT {
         match body.client_id.as_deref() {
             Some(id) if id != DYNAMIC_CLIENT => id.to_owned(),
@@ -288,10 +303,6 @@ pub(super) async fn finish(
         }
         pending.client_id.clone()
     };
-    if pending.client_id == DYNAMIC_CLIENT {
-        // Registered, whatever happens next: later sign-ins name it.
-        core.store.set_chatgpt_client_id(user_id, &client_id).await?;
-    }
     let verifier = ring
         .open_with(
             &crate::secrets::aad_for(VERIFIER_AAD, user_id, &state_hash),

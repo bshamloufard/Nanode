@@ -372,9 +372,9 @@ impl Store {
         Ok(Some(out))
     }
 
-    /// The user's ChatGPT host id and the client id OpenAI issued to it, if
-    /// any. The host id is made the first time it is asked for, and kept.
-    pub async fn chatgpt_host(&self, user_id: Uuid) -> StoreResult<(String, Option<String>)> {
+    /// The user's ChatGPT host id, made the first time it is asked for and
+    /// kept.
+    pub async fn chatgpt_host(&self, user_id: Uuid) -> StoreResult<String> {
         let made = format!("urn:uuid:{}", Uuid::new_v4());
         sqlx::query(
             "INSERT INTO chatgpt_hosts (user_id, host_id) VALUES ($1, $2) ON CONFLICT (user_id) DO NOTHING",
@@ -384,22 +384,11 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(
-            sqlx::query_as("SELECT host_id, client_id FROM chatgpt_hosts WHERE user_id = $1")
+            sqlx::query_scalar("SELECT host_id FROM chatgpt_hosts WHERE user_id = $1")
                 .bind(user_id)
                 .fetch_one(&self.pool)
                 .await?,
         )
-    }
-
-    /// Keep the client id OpenAI issued to the user's host, for the next
-    /// sign-in.
-    pub async fn set_chatgpt_client_id(&self, user_id: Uuid, client_id: &str) -> StoreResult<()> {
-        sqlx::query("UPDATE chatgpt_hosts SET client_id = $2 WHERE user_id = $1")
-            .bind(user_id)
-            .bind(client_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
     }
 
     /// Remember a ChatGPT sign-in: its `state` (as SHA-256), its sealed
