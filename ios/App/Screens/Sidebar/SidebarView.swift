@@ -1,292 +1,219 @@
-import SwiftUI
+import UIKit
 
-/// The thread list: the connectors the agent works with, three groups
-/// (Needs you, Running, Earlier) of one-line titles, and the bottom row:
-/// the account (which opens Settings), search and a new thread.
-///
-/// It has no surface of its own: it sits on the main panel, blurred behind
-/// it, and arrives through that blur once it has begun: the list appears
-/// and slides in from past the left edge with the finger (`ListArrival`),
-/// and the bottom row comes into focus where it sits (`BottomRowArrival`).
-/// Everything sits on one column (`Layout.edge`); the list blurs out under
-/// the status bar and the bottom row (the scroll edge effect).
-struct SidebarView: View {
-    let state: SidebarState
-    /// Where the list is. Never read by this body: only by the modifiers
-    /// that show and move the list and its bottom row (`ListArrival`,
-    /// `BottomRowArrival`) and end a search (`WhenGone`).
-    let motion: PanelMotion
-    let select: (String) -> Void
-    let newThread: () -> Void
-    let archive: (String) -> Void
-    let delete: (String) -> Void
-    let openSettings: () -> Void
-    let openGitHub: () -> Void
+/// The list moves with the finger. The glass tools stay put, including
+/// when the scroll view is partway through a long thread history.
+final class SidebarView: UIView, UIScrollViewDelegate {
+    let scroll: UIScrollView = ThreadScrollView()
+    var actions = AppActions.none
+    var onDismiss: (() -> Void)?
+    var onSettings: (() -> Void)?
+    var onGitHub: (() -> Void)?
+    var confirmDelete: ((ThreadRowState) -> Void)?
 
-    private static let barHeight = Layout.largeControl
+    private let tools = SidebarTools()
+    private let list = UIView()
+    private let strip = UIButton()
+    private let fade = CAGradientLayer()
+    private let trailing = CAGradientLayer()
+    private var state: SidebarState?
+    private var lastSize: CGSize = .zero
+    private var top: CGFloat = 0
+    private var savedOffset: CGFloat?
 
-    @State private var query = ""
-    @State private var pendingDelete: ThreadRowState?
-    @FocusState private var searchFocused: Bool
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        scroll.delegate = self
+        scroll.contentInsetAdjustmentBehavior = .never
+        scroll.showsVerticalScrollIndicator = false
+        scroll.alwaysBounceVertical = true
+        scroll.delaysContentTouches = true
+        scroll.scrollsToTop = false
+        scroll.keyboardDismissMode = .onDrag
+        scroll.layer.mask = fade
+        list.layer.mask = trailing
+        addSubview(scroll)
+        scroll.addSubview(list)
+        strip.accessibilityLabel = "Close threads"
+        strip.addAction(UIAction { [weak self] _ in self?.onDismiss?() }, for: .touchUpInside)
+        addSubview(strip)
+        accessibilityViewIsModal = true
 
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Spacing.xxl) {
-                if !searching { connectors }
-                groups
-            }
-            .padding(.horizontal, Layout.rowInset)
-            .padding(.vertical, Spacing.l)
-            .modifier(ListArrival(motion: motion))
-        }
-        .scrollIndicators(.hidden)
-        .scrollDismissesKeyboard(.immediately)
-        .safeAreaBar(edge: .bottom, spacing: 0) {
-            // Built once and only revealed, so its glass is not made in
-            // the middle of the motion.
-            bottomRow
-                .modifier(BottomRowArrival(motion: motion))
-                .frame(height: Self.barHeight)
-                .floatingBarInset(onKeyboard: searchFocused)
-        }
-        .animation(Motion.pop(), value: searching)
-        .modifier(WhenGone(motion: motion, action: endSearch))
-        .alert(
-            "Delete this thread?",
-            isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
-            presenting: pendingDelete
-        ) { row in
-            Button("Delete", role: .destructive) { delete(row.id) }
-            Button("Cancel", role: .cancel) {}
-        } message: { row in
-            Text("“\(row.title)” and its machine will be deleted. This cannot be undone.")
-        }
+        addSubview(tools)
+        tools.account.addAction(UIAction { [weak self] _ in
+            self?.endEditing(true)
+            self?.onSettings?()
+        }, for: .touchUpInside)
+        tools.create.addAction(UIAction { [weak self] _ in
+            self?.actions.newThread()
+            self?.onDismiss?()
+        }, for: .touchUpInside)
+        tools.search.addTarget(self, action: #selector(searchChanged), for: .editingChanged)
+
+        tools.translatesAutoresizingMaskIntoConstraints = false
+        let bottom = tools.bottomAnchor.constraint(equalTo: keyboardLayoutGuide.topAnchor, constant: -6)
+        bottom.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            tools.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
+            tools.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
+            tools.heightAnchor.constraint(equalToConstant: 48),
+            tools.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -38),
+            bottom
+        ])
     }
 
-    // MARK: Connectors
+    required init?(coder: NSCoder) { fatalError() }
 
-    /// The services the agent works with, each opening its own page.
-    private var connectors: some View {
-        Button(action: openGitHub) {
-            HStack(spacing: Spacing.m) {
-                Glyph("arrow.triangle.branch", size: .large, color: Palette.text)
-                    .frame(width: Self.markSize)
-                Text("GitHub")
-                    .type(.sheetTitle, weight: .regular)
-                    .foregroundStyle(Palette.text)
-            }
-            .padding(.horizontal, Layout.rowPadding)
-            .frame(maxWidth: .infinity, minHeight: Layout.largeControl, alignment: .leading)
-        }
-        .buttonStyle(.row())
-    }
-
-    // MARK: Bottom row: the account, search, and a new thread
-
-    /// A search is open while its field has the keyboard or holds words.
-    private var searching: Bool { searchFocused || !query.isEmpty }
-
-    private var bottomRow: some View {
-        HStack(spacing: Spacing.s) {
-            if !searching {
-                accountButton.transition(.opacity.combined(with: .scale(scale: 0.8)))
-            }
-            searchField
-            if searching {
-                IconButton("xmark", label: "Close search", diameter: Self.barHeight, action: endSearch)
-                    .transition(.opacity.combined(with: .scale(scale: 0.8)))
+    // A hidden ancestor alone would keep the live status marks on their
+    // Metal clock. Detach just the rows, preserving the scroller's offset.
+    override var isHidden: Bool {
+        didSet {
+            guard oldValue != isHidden else { return }
+            if isHidden {
+                list.removeFromSuperview()
+                if tools.search.hasText {
+                    tools.search.text = nil
+                    searchChanged()
+                }
             } else {
-                IconButton("square.and.pencil", label: "New thread", surface: .primary,
-                           diameter: Self.barHeight) {
-                    endSearch()
-                    newThread()
-                }
-                .transition(.opacity.combined(with: .scale(scale: 0.8)))
+                scroll.addSubview(list)
             }
         }
     }
 
-    private var searchField: some View {
-        HStack(spacing: Spacing.s) {
-            Glyph("magnifyingglass", size: .small, color: Palette.textTertiary)
-            TextField("", text: $query, prompt: Text("Search").foregroundStyle(Palette.textTertiary))
-                .type(.headline)
-                .foregroundStyle(Palette.text)
-                .focused($searchFocused)
-                .submitLabel(.search)
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.never)
+    func configure(_ next: SidebarState) {
+        guard state != next else { return }
+        let rowsChanged = state?.rows != next.rows || state?.selectedID != next.selectedID
+        state = next
+        tools.configure(next)
+        if rowsChanged { reloadList() }
+    }
+
+    private var query: String {
+        (tools.search.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    @objc private func searchChanged() {
+        if !query.isEmpty && savedOffset == nil { savedOffset = scroll.contentOffset.y }
+        reloadList()
+        layoutIfNeeded()
+        let offset = query.isEmpty ? (savedOffset ?? 0) : 0
+        scroll.contentOffset.y = min(max(0, offset), max(0, scroll.contentSize.height - scroll.bounds.height))
+        if query.isEmpty { savedOffset = nil }
+    }
+
+    private func reloadList() {
+        lastSize = .zero
+        setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.width > 62, bounds.height > 0, let state else { return }
+        let w = bounds.width
+        // The search field spans the row. Fade before it so neither text
+        // nor an invisible thread hit target sits behind a glass control.
+        let h = max(0, tools.frame.minY)
+        strip.frame = CGRect(x: w - 38, y: 0, width: 38, height: bounds.height)
+        scroll.bounds.size = CGSize(width: w, height: h)
+        scroll.center = CGPoint(x: bounds.midX, y: h / 2)
+        updateFade()
+
+        guard lastSize != bounds.size || top != safeAreaInsets.top else { return }
+        lastSize = bounds.size
+        top = safeAreaInsets.top
+        let listWidth = w - 38
+        list.subviews.forEach { $0.removeFromSuperview() }
+
+        var y = top + 52
+        func add(_ row: SidebarRow, height: CGFloat = 48) {
+            row.frame = CGRect(x: 12, y: y - height / 2, width: listWidth - 24, height: height)
+            list.addSubview(row)
+            row.layoutIfNeeded()
+            y += height
         }
-        .padding(.horizontal, Spacing.l)
-        .frame(maxWidth: .infinity, minHeight: Self.barHeight, maxHeight: Self.barHeight)
-        .contentShape(.capsule)
-        .onTapGesture { searchFocused = true }
-        // The same glass as the buttons beside it: one material per row.
-        .navGlass(in: .capsule, interactive: true)
-    }
 
-    private func endSearch() {
-        searchFocused = false
-        query = ""
-    }
-
-    /// The account's initial on glass. Tapping it opens Settings, where the
-    /// email, the month's spend and the rest live. A red dot says something
-    /// there needs a look: the app is offline, or the budget is spent.
-    private var accountButton: some View {
-        let alert = state.connection == .offline || (state.budgetFraction ?? 0) >= 1
-        return IconButton(label: "Account and settings", diameter: Self.barHeight, action: openSettings) {
-            Text(String(state.accountName.prefix(1)).uppercased())
-                .type(.headline, weight: .semibold)
-                .foregroundStyle(Palette.text)
+        let filter = query
+        if filter.isEmpty {
+            add(SidebarRow("GitHub", style: .shortcut) { [weak self] in
+                self?.endEditing(true)
+                self?.onGitHub?()
+            }, height: 56)
+            y += 20
         }
-        .overlay(alignment: .topTrailing) {
-            if alert {
-                StatusDot(color: Tone.failed.color)
-                    .padding(Spacing.xxs)
-                    .background(Palette.backdrop, in: .circle)
-                    .offset(x: Spacing.xxs, y: -Spacing.xxs)
-                    .allowsHitTesting(false)
-                    .transition(.scale.combined(with: .opacity))
-            }
-        }
-        .animation(Motion.tone, value: alert)
-        .accessibilityValue(state.connection == .offline ? "Offline" : (alert ? "Budget reached" : ""))
-    }
-
-    // MARK: Groups
-
-    private var filtered: [ThreadRowState] {
-        let q = query.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { return state.rows }
-        return state.rows.filter { $0.title.localizedCaseInsensitiveContains(q) }
-    }
-
-    @ViewBuilder
-    private var groups: some View {
-        let rows = filtered
+        let rows = filter.isEmpty ? state.rows : state.rows.filter { $0.title.localizedCaseInsensitiveContains(filter) }
         if rows.isEmpty {
-            Text(state.rows.isEmpty ? "No threads yet" : "No threads match “\(query)”")
-                .type(.subtitle)
-                .foregroundStyle(Palette.textTertiary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, Layout.rowPadding)
-        } else {
-            let grouped = ThreadGroup.allCases.map { g in (g, rows.filter { $0.group == g }) }
-            VStack(alignment: .leading, spacing: Spacing.xxl) {
-                ForEach(grouped, id: \.0) { group, groupRows in
-                    if !groupRows.isEmpty {
-                        VStack(alignment: .leading, spacing: Spacing.xxs) {
-                            header(group)
-                            ForEach(groupRows) { row in
-                                rowView(row)
-                            }
-                        }
-                    }
-                }
+            add(SidebarRow(state.rows.isEmpty ? "No threads yet" : "No matching threads", style: .message))
+        }
+        for group in ThreadGroup.allCases {
+            let members = rows.filter { $0.group == group }
+            guard !members.isEmpty else { continue }
+            add(SidebarRow(group.label, style: .heading))
+            for row in members {
+                add(threadRow(row, selected: row.id == state.selectedID))
             }
+            y += 24
+        }
+        list.frame = CGRect(x: 0, y: 0, width: listWidth, height: y - 26)
+        scroll.contentSize = CGSize(width: w, height: list.bounds.height)
+        trailing.frame = list.bounds
+        trailing.startPoint = CGPoint(x: 0, y: 0.5)
+        trailing.endPoint = CGPoint(x: 1, y: 0.5)
+        trailing.colors = [UIColor.black.cgColor, UIColor.clear.cgColor]
+        trailing.locations = [NSNumber(value: 1 - 24 / Double(listWidth)), 1]
+        updateTopRows()
+    }
+
+    private func threadRow(_ row: ThreadRowState, selected: Bool) -> SidebarRow {
+        let button = SidebarRow(row.title, style: row.group == .earlier ? .history : .active) { [weak self] in
+            self?.actions.selectThread(row.id)
+            self?.onDismiss?()
+        }
+        button.configure(row, selected: selected)
+        button.menu = UIMenu(children: [
+            UIAction(title: "Archive", image: UIImage(systemName: "archivebox")) { [weak self] _ in
+                self?.actions.archive(row.id)
+            },
+            UIAction(title: "Delete…", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
+                self?.confirmDelete?(row)
+            }
+        ])
+        return button
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        fade.frame = scrollView.bounds
+        updateTopRows()
+        CATransaction.commit()
+    }
+
+    private func updateTopRows() {
+        for case let row as SidebarRow in list.subviews {
+            row.soften(visibleCenterY: row.center.y - scroll.contentOffset.y)
         }
     }
 
-    private func header(_ group: ThreadGroup) -> some View {
-        Text(group.label)
-            .type(.headline, weight: .medium)
-            .foregroundStyle(Palette.text)
-            .padding(.horizontal, Layout.rowPadding)
-            .padding(.bottom, Spacing.s)
-            .accessibilityAddTraits(.isHeader)
+    private func updateFade() {
+        let h = scroll.bounds.height
+        guard h > 0 else { return }
+        fade.frame = scroll.bounds
+        fade.colors = [0, 0.80, 1, 1, 0.63, 0].map { UIColor(white: 0, alpha: $0).cgColor }
+        fade.locations = [0, 33, 61, h - 32, h - 15, h].map { NSNumber(value: Double($0 / h)) }
     }
 
-    private func rowView(_ row: ThreadRowState) -> some View {
-        Button {
-            select(row.id)
-        } label: {
-            // A thread at work leads with its status mark; one asleep is
-            // its title alone.
-            HStack(spacing: Spacing.m) {
-                if row.group != .earlier {
-                    StatusMark(state: row.mark, size: Self.markSize)
-                        .frame(width: Self.markSize, height: Self.markSize)
-                }
-                Text(row.title)
-                    .type(.headline)
-                    .foregroundStyle(Palette.text)
-                    .lineLimit(1)
-                Spacer(minLength: Spacing.s)
-                if row.unread { StatusDot(color: Palette.text) }
-            }
-            .padding(.horizontal, Layout.rowPadding)
-            .padding(.vertical, Spacing.m)
-            .frame(maxWidth: .infinity, minHeight: Layout.tapTarget, alignment: .leading)
-        }
-        .buttonStyle(.row())
-        .contextMenu {
-            Button("Archive", systemImage: "archivebox") { archive(row.id) }
-            Button("Delete…", systemImage: "trash", role: .destructive) { pendingDelete = row }
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(row.accessibilityText)
-        .accessibilityAddTraits(row.id == state.selectedID ? .isSelected : [])
-    }
-
-    private static let markSize: CGFloat = 20
-}
-
-/// The list arriving. At `PanelMotion.listStart` it appears, in its own
-/// time and not the finger's (`Motion.listAppear`): sharp, fully lit, and
-/// `drift` short of its place, cut off at the screen's left edge. It slides
-/// the rest of the way with the finger, slower than it. Closing, it goes
-/// at the same point, still sliding: it moves at one rate the whole way,
-/// seen or not, so it never stands still while it fades.
-private struct ListArrival: ViewModifier {
-    let motion: PanelMotion
-
-    private static let drift: CGFloat = 56
-
-    @State private var shown = false
-
-    func body(content: Content) -> some View {
-        let left = (1 - motion.sidebar) / (1 - PanelMotion.listStart)
-        content
-            .opacity(shown ? 1 : 0)
-            .offset(x: -left * Self.drift)
-            // The panels move without animation, a value a frame: a change
-            // that plays in its own time is made here, on its own.
-            .onChange(of: motion.listShown, initial: true) { _, listShown in
-                withAnimation(Motion.listAppear) { shown = listShown }
-            }
+    func apply(offset: CGFloat, listOpacity: CGFloat, toolsOpacity: CGFloat) {
+        scroll.alpha = listOpacity
+        scroll.transform = CGAffineTransform(translationX: offset, y: 0)
+        tools.alpha = toolsOpacity
     }
 }
 
-/// The bottom row arriving with the list, where it sits, out of a blur. It
-/// leaves ahead of the list: the moment the list is pulled or sent away
-/// (`PanelMotion.bottomRowShown`), and it is back if the list stays.
-private struct BottomRowArrival: ViewModifier {
-    let motion: PanelMotion
-
-    private static let haze: CGFloat = 10
-
-    @State private var shown = false
-
-    func body(content: Content) -> some View {
-        content
-            .opacity(shown ? 1 : 0)
-            .blur(radius: shown ? 0 : Self.haze)
-            .onChange(of: motion.bottomRowShown, initial: true) { _, rowShown in
-                withAnimation(Motion.listAppear) { shown = rowShown }
-            }
-    }
-}
-
-/// Runs `action` when the list goes: a search ends there.
-private struct WhenGone: ViewModifier {
-    let motion: PanelMotion
-    let action: () -> Void
-
-    func body(content: Content) -> some View {
-        content.onChange(of: motion.listShown) { _, listShown in
-            if !listShown { action() }
-        }
+/// A drag can start after a row has already highlighted. UIScrollView
+/// otherwise lets a button keep the touch for the rest of the gesture.
+private final class ThreadScrollView: UIScrollView {
+    override func touchesShouldCancel(in view: UIView) -> Bool {
+        view is SidebarRow || super.touchesShouldCancel(in: view)
     }
 }
 
