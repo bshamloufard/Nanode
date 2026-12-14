@@ -5,9 +5,10 @@ import UIKit
 /// scrolling underneath keeps working. Touches that start in a text field
 /// never start it. The navigator decides per drag whether it applies.
 struct HorizontalPan: UIGestureRecognizerRepresentable {
-    /// Asked when a sideways drag starts, with the sign of its direction
-    /// (+1 right, -1 left). Return false to let the touch go elsewhere.
+    /// Decide whether to compete for this touch (+1 right, -1 left).
+    /// Another recognizer can still win, so only take ownership in onBegan.
     var shouldBegin: (_ direction: CGFloat) -> Bool
+    var onBegan: () -> Void
     var onChanged: (_ translation: CGFloat) -> Void
     /// Translation and velocity (points per second) when the finger lifts.
     var onEnded: (_ translation: CGFloat, _ velocity: CGFloat) -> Void
@@ -33,6 +34,7 @@ struct HorizontalPan: UIGestureRecognizerRepresentable {
         switch recognizer.state {
         case .began:
             context.coordinator.cancelVerticalScrolls()
+            onBegan()
         case .changed:
             onChanged(t)
         case .ended, .cancelled, .failed:

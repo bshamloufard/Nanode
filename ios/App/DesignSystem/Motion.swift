@@ -3,9 +3,8 @@ import SwiftUI
 
 /// The prototype's motion rules.
 ///
-/// - Navigation uses one curve, cubic-bezier(.32,.72,0,1), 500 ms. No bounce:
-///   panels are heavy. The thread list is the one exception
-///   (`sidebarCurve`): its blur and its list take turns.
+/// - SwiftUI navigation uses cubic-bezier(.32,.72,0,1) over 500 ms.
+///   The thread list uses the interruptible spring in SidebarMotion.
 /// - Things that ask for the user (sheet, toast, control bar) overshoot
 ///   slightly: they are arriving, not navigating.
 /// - Every press scales to .88–.96 with a springy release.
@@ -28,24 +27,6 @@ enum Motion {
     /// that should start at the finger's speed lasts
     /// `slope * distance / speed`.
     static let navInitialSlope: Double = navCurve.y1 / navCurve.x1
-
-    /// The thread list opening and closing, played frame by frame. It
-    /// leaves at `startSpeed` (1 is the curve's average speed), so a
-    /// release carries on at the finger's speed and a tap starts at once,
-    /// and it lands softly. (The navigation curve is most of the way there
-    /// in its first tenth, which would spend the blur and the list in a
-    /// blink and leave a slow tail.)
-    static func sidebarCurve(startSpeed: Double) -> UnitCurve {
-        .bezier(
-            startControlPoint: UnitPoint(x: 0.25, y: min(1, 0.25 * max(1, startSpeed))),
-            endControlPoint: UnitPoint(x: 0.15, y: 1))
-    }
-    /// How long the thread list takes to settle, however far it has to go.
-    static let sidebarDuration: Double = 0.42
-
-    /// The thread list and its bottom row appearing over the blurred panel,
-    /// and going. Short enough that the list is never read half there.
-    static let listAppear: Animation = .easeOut(duration: 0.18)
 
     /// Things that arrive for the user: sheet, toast, control bar.
     static func arrive(reduced: Bool = false) -> Animation {

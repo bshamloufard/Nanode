@@ -12,29 +12,24 @@ rules that keep it there, and how to check.
    more than 60 Hz for its display links and its own animations.
 
 2. **A value that changes every frame is read only by what it moves.**
-   The panels' positions live in `PanelMotion`, an `@Observable` read only
-   by small modifiers (`SidebarHaze`, `SidebarFocus`, `MainPanelSlide`,
-   `MachineSlide`, `Displaced`, the thread list's `ListArrival` and
-   `BottomRowArrival`). A drag re-evaluates those and nothing else: not
-   the navigator, not a panel's content, not the thread list's rows, not
-   the timeline. Never keep a per-frame value in `@State` high in the
-   tree, in the environment, or as an argument to a view with real
-   content. The thread list's settle is played the same way, one value a
-   display-link frame (`Motion.sidebarCurve`), because a SwiftUI animation
-   would hand the blur, a UIKit view, its end value at once.
+   `PanelMotion` exposes the machine position to `MainPanelSlide`,
+   `MachineSlide` and `Displaced`. SwiftUI only needs to know when the
+   sidebar becomes visible or finishes closing. `SidebarTransition`
+   drives the Metal backdrop, list transform and two opacity values
+   directly from `SidebarMotion`.
 
-   One thing does not follow the finger: the list and its bottom row
-   appearing over the blur. They come and go in their own short time
-   (`Motion.listAppear`) as the drag passes `PanelMotion.listStart`. Tied
-   to the finger, a slow drag held the list half faded, grey on grey. The
-   list's position still follows the finger, at one rate the whole way, so
-   it is never seen standing still while it fades. The bottom row leaves
-   ahead of the list, the moment a drag or a tap starts to close it, and
-   is back if the list stays (`PanelMotion.bottomRowShown`).
+   The sidebar opens with a drag across 70% of the screen. The list
+   fades in over 250 ms once the drag reaches 35% of that distance.
+   Holding a drag there lets the fade finish. The footer stays in place
+   and fades out over 130 ms as closing begins. A new drag can interrupt
+   the spring at any point. Only the list stretches past its resting
+   position.
 
-   Nothing is created mid-motion: the list's bottom row is built once and
-   only revealed. Making its glass buttons as the list arrived stalled a
-   frame.
+   `BackdropView` captures the thread and builds a Gaussian pyramid
+   when opening. `Backdrop.metal` samples it at a different blur radius
+   across the screen and scales the thread toward its centre. Closing
+   refreshes the capture so a selected thread or a streamed update comes
+   into focus. The texture is released when the sidebar closes.
 
 3. **Give Core Animation the outline.** A `.shadow` on a view makes the GPU
    draw that view off screen, every frame it moves, to find its edge. For a
@@ -52,8 +47,9 @@ rules that keep it there, and how to check.
 
 5. **Ask for the full rate only while a panel moves.** Core Animation lowers
    the rate as an animation slows, so a settle used to finish at 60 Hz.
-   `FullFrameRate` holds 80–120 Hz from the start of a drag to the end of
-   its settle (Apple's advice for "high-impact" motion) and lets go after.
+   `FullFrameRate` holds 80–120 Hz for machine gestures and settling.
+   `SidebarTransition` requests the display's maximum rate for its
+   spring and fades. It stops the display link once those finish.
 
 6. **Small and slow things stay slow.** The status marks' clock asks for
    60 Hz (30 in Low Power Mode). Timers that tick once a second use
@@ -80,8 +76,8 @@ offscreen passes each frame took. On a phone it keeps only a few seconds.
 
 ## What was measured (December 2026, iPhone 18 Pro, iOS 27.2)
 
-The sidebar swipe benchmark. Frame times are from a temporary probe that
-timed each frame of the main panel's motion.
+These measurements predate the Metal sidebar. A temporary probe timed
+each frame of the main panel's motion in the earlier sidebar benchmark.
 
 | | Frames | Settle frames over 12.5 ms | App CPU per run |
 |---|---|---|---|
