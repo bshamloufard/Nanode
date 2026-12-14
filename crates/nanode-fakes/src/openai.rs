@@ -17,7 +17,11 @@
 //!   `subscription_sharing_usage_limit_exceeded`.
 //! - **Sign-in** at [`FakeOpenAi::auth_url`] (what `OPENAI_AUTH_URL` should
 //!   be): no browser. [`FakeOpenAi::approve`] plays the user signing in at
-//!   an authorize URL and answers the callback's query; then
+//!   an authorize URL and answers the callback's query. Each registration
+//!   (`dynamic_agent_client`) issues a new client id, bound to the account
+//!   that signed in (OpenAI binds it to the user and workspace); a sign-in
+//!   naming that id as any other account is refused as OpenAI refuses it
+//!   (`3p_login_workspace_scope_denied`). Then
 //!   `POST /api/accounts/oauth/token` (authorization code with PKCE, and
 //!   refresh), `GET /.well-known/openid-configuration` and
 //!   `POST /oauth/revoke`. Refresh tokens rotate; using an old one again
@@ -199,7 +203,7 @@ struct Grant {
 #[derive(Default)]
 struct World {
     keys: Vec<String>,
-    /// Issued client ids by host id.
+    /// The account (email) each issued client id is bound to.
     clients: HashMap<String, String>,
     codes: HashMap<String, Code>,
     grants: Vec<Grant>,
@@ -335,18 +339,22 @@ impl FakeOpenAi {
             if q.get("agent_name_hint").is_none_or(String::is_empty) {
                 return Err("a first registration needs agent_name_hint".to_owned());
             }
-            let issued = w
-                .clients
-                .entry(host)
-                .or_insert_with(|| format!("oaiapp_fake{}", random_hex(16)))
-                .clone();
+            let issued = format!("oaiapp_fake{}", random_hex(16));
+            w.clients.insert(issued.clone(), user.email.clone());
             (issued, true)
         } else {
             if q.contains_key("agent_name_hint") {
                 return Err("a later sign-in leaves out agent_name_hint".to_owned());
             }
-            if w.clients.get(&host) != Some(&client_id) {
-                return Err("client_id was not issued to this host".to_owned());
+            match w.clients.get(&client_id) {
+                None => return Err("client_id was never issued".to_owned()),
+                Some(owner) if *owner != user.email => {
+                    return Err(
+                        "3p_login_workspace_scope_denied: this app is only available to members of its workspace"
+                            .to_owned(),
+                    );
+                }
+                Some(_) => {}
             }
             (client_id, false)
         };

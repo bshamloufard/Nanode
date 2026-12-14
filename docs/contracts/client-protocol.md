@@ -500,11 +500,16 @@ address only, so the client listens on one while the user signs in:
 1. The client starts listening on `127.0.0.1` at a port of its choosing
    and calls `POST /v1/model-accounts/openai/chatgpt` with that address.
    The control plane makes the PKCE verifier, a `state` and a `nonce`
-   for this user and keeps them for ten minutes.
+   for this user and keeps them for ten minutes. While a ChatGPT account
+   is connected, the sign-in is that account signing in again and names
+   the client id OpenAI issued to it; with none connected, it registers
+   Nanode anew (`dynamic_agent_client`), so any ChatGPT account may be
+   connected. To switch accounts, disconnect first: OpenAI refuses an
+   account other than the one a client id was issued to.
 2. The client opens `authorize_url` in the system's sign-in sheet. The
    user signs in to ChatGPT and allows Nanode to use their plan. OpenAI
-   sends the browser to `redirect_uri` with `code`, `state` and the
-   `client_id` it issued; the client answers that request with a short
+   sends the browser to `redirect_uri` with `code`, `state` and, for a
+   registration, the `client_id` it issued; the client answers that request with a short
    page saying to return to the app, and closes the sheet.
 3. The client sends the three values to `…/chatgpt/finish`. The control
    plane exchanges the code, checks the answer, and stores the tokens.
