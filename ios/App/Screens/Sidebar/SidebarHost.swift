@@ -1,15 +1,14 @@
 import SwiftUI
 import UIKit
 
-/// Keep the live panels and menu as siblings. Only the panels are captured
-/// by Metal, so the list can scroll and its controls stay sharp.
+/// The live panels and the menu are siblings, with the blur between them:
+/// the thread goes out of focus and the list over it stays sharp.
 struct SidebarHost<Content: View>: UIViewControllerRepresentable {
     let state: SidebarState
     let motion: PanelMotion
     let canOpen: () -> Bool
     let actions: AppActions
     let openSettings: () -> Void
-    let openGitHub: () -> Void
     let confirmDelete: (ThreadRowState) -> Void
     @ViewBuilder let content: () -> Content
 
@@ -18,9 +17,8 @@ struct SidebarHost<Content: View>: UIViewControllerRepresentable {
         controller.loadViewIfNeeded()
         motion.sidebar = controller.sidebar
         controller.sidebar.visibilityChanged = { [weak motion, weak controller] visible in
-            // Searching must not resize the conversation behind the menu.
-            controller?.panels.safeAreaRegions = visible ? .container : .all
             motion?.sidebarVisible = visible
+            if !visible { controller?.keyboardMovesPanels = true }
         }
         return controller
     }
@@ -31,7 +29,6 @@ struct SidebarHost<Content: View>: UIViewControllerRepresentable {
         let menu = controller.menu
         menu.actions = actions
         menu.onSettings = openSettings
-        menu.onGitHub = openGitHub
         menu.confirmDelete = confirmDelete
         menu.configure(state)
     }
@@ -40,6 +37,16 @@ struct SidebarHost<Content: View>: UIViewControllerRepresentable {
         let panels: UIHostingController<Content>
         let menu = SidebarView()
         private(set) var sidebar: SidebarTransition!
+
+        /// Off while the keyboard is the search field's: searching must not
+        /// resize the conversation behind the menu. Changed only when a
+        /// search begins or is over, since the whole thread is laid out for it.
+        var keyboardMovesPanels = true {
+            didSet {
+                guard keyboardMovesPanels != oldValue else { return }
+                panels.safeAreaRegions = keyboardMovesPanels ? .all : .container
+            }
+        }
 
         init(content: Content) {
             panels = UIHostingController(rootView: content)
@@ -58,6 +65,7 @@ struct SidebarHost<Content: View>: UIViewControllerRepresentable {
             sidebar = SidebarTransition(host: view, thread: panels.view, menu: menu,
                                         scrollers: [menu.scroll], apply: menu.apply)
             menu.onDismiss = { [weak self] in self?.sidebar.setOpen(false) }
+            menu.onSearch = { [weak self] in self?.keyboardMovesPanels = false }
         }
 
         override func viewDidLayoutSubviews() {

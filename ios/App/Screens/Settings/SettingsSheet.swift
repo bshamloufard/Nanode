@@ -45,6 +45,9 @@ struct SettingsSheet: View {
                         DefaultModelRow(state: state, actions: actions)
                         SettingsLinkRow(label: "Machines", detail: machinesDetail, value: SettingsPage.machines)
                         SettingsLinkRow(label: "Secrets", detail: secretsDetail, value: SettingsPage.secrets)
+                        SettingsLinkRow(label: "GitHub", detail: state.github.login.map { "@\($0)" },
+                                        value: SettingsPage.github)
+                            .accessibilityIdentifier("settings.github")
                     }
                     SettingsSection(title: "Account") {
                         SettingsLinkRow(label: "Usage", detail: state.usage.total?.cost, value: SettingsPage.usage)
@@ -97,6 +100,7 @@ struct SettingsSheet: View {
         case .provider(let id): ProviderPage(id: id, state: state, actions: actions)
         case .machines: MachinesPage(state: state, actions: actions)
         case .secrets: SecretsPage(state: state.secrets, actions: actions.secrets)
+        case .github: GitHubPage(state: state.github, actions: actions.github)
         case .usage: UsagePage(state: state, actions: actions)
         case .notifications: NotificationsPage(state: state, actions: actions)
         case .security: SecurityPage(email: state.email, server: state.server, actions: actions)

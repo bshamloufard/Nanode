@@ -46,7 +46,8 @@ final class DemoAppModel: AppModel {
         )
         session = .signedIn
         sidebar = SidebarState(rows: [], selectedID: nil, accountName: SampleData.account,
-                               spendText: "$18.40 this month", budgetFraction: 0.46, connection: .live)
+                               spendText: "$18.40 this month", budgetFraction: 0.46, connection: .live,
+                               pinnedIDs: ["ratelimit", "review482"])
         newThread = NewThreadState(repos: SampleData.repos, models: SampleData.models, defaultModelID: "claude-opus-5-5",
                                    recent: [], connection: .live, githubLinked: true, isLoadingRepos: false)
         settings = SampleSettings.state(email: SampleData.account, server: SampleData.server, version: Self.version)
@@ -190,6 +191,7 @@ final class DemoAppModel: AppModel {
                 self?.startDemo(text: text, repo: repo, branch: branch, model: SampleData.model(modelID, effort: effort),
                                 jumpTo: .sent)
             },
+            setPinned: { [weak self] id, pinned in self?.sidebar.setPinned(id, pinned) },
             archive: { [weak self] id in self?.remove(id, toast: "Archived") },
             delete: { [weak self] id in self?.remove(id, toast: "Deleted") },
             signIn: { [weak self] email, password, _ in
@@ -314,6 +316,7 @@ final class DemoAppModel: AppModel {
         if thread?.id == id { thread = nil; sidebar.selectedID = nil }
         store[id] = nil
         rows[id] = nil
+        sidebar.setPinned(id, false)
         order.removeAll { $0 == id }
         rebuildLists()
         toast = ToastState(text: text)

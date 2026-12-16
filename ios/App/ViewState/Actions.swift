@@ -45,6 +45,7 @@ struct AppActions {
     /// Show the new-thread screen.
     var newThread: @MainActor () -> Void
     var createThread: @MainActor (_ repo: RepoChoice?, _ branch: String?, _ modelID: String?, _ effort: String?, _ text: String) -> Void
+    var setPinned: @MainActor (_ id: String, _ pinned: Bool) -> Void
     var archive: @MainActor (_ id: String) -> Void
     var delete: @MainActor (_ id: String) -> Void
     /// Throws an error whose `localizedDescription` is shown inline.
@@ -55,6 +56,7 @@ struct AppActions {
 
     static let none = AppActions(
         selectThread: { _ in }, newThread: {}, createThread: { _, _, _, _, _ in },
-        archive: { _ in }, delete: { _ in }, signIn: { _, _, _ in }, signOut: {}, openSettings: {}
+        setPinned: { _, _ in }, archive: { _ in }, delete: { _ in },
+        signIn: { _, _, _ in }, signOut: {}, openSettings: {}
     )
 }

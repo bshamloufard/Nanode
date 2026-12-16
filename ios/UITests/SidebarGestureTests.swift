@@ -23,12 +23,47 @@ final class SidebarGestureTests: XCTestCase {
         let left = app.coordinate(withNormalizedOffset: CGVector(dx: 0.10, dy: 0.58))
         let right = app.coordinate(withNormalizedOffset: CGVector(dx: 0.90, dy: 0.58))
         left.press(forDuration: 0.1, thenDragTo: right, withVelocity: 170, thenHoldForDuration: 0.15)
-        XCTAssertTrue(app.buttons["GitHub"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["Home"].waitForExistence(timeout: 3))
         XCTAssertTrue(app.textFields["Search threads"].exists)
         capture("Sidebar")
         right.press(forDuration: 0.1, thenDragTo: left, withVelocity: 170, thenHoldForDuration: 0.15)
         XCTAssertTrue(app.buttons["Threads"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["Home"].exists)
+    }
+
+    func testShortcutsAndHome() {
+        let app = launch()
+        app.buttons["Threads"].tap()
+        let home = app.buttons["Home"]
+        let more = app.buttons["More"]
+        XCTAssertTrue(home.waitForExistence(timeout: 3))
+        XCTAssertTrue(more.exists)
+        XCTAssertFalse(more.isEnabled)
+        XCTAssertLessThan(home.frame.maxY, more.frame.midY)
         XCTAssertFalse(app.buttons["GitHub"].exists)
+        XCTAssertFalse(app.buttons["Dot"].exists)
+        home.tap()
+        XCTAssertTrue(app.staticTexts["What should the agent work on?"].waitForExistence(timeout: 4))
+        XCTAssertFalse(app.buttons["Home"].exists)
+    }
+
+    func testPinAndUnpin() {
+        let app = launch()
+        app.buttons["Threads"].tap()
+        let stripe = app.buttons["thread.stripe"]
+        let existingPin = app.buttons["thread.ratelimit"]
+        XCTAssertTrue(stripe.waitForExistence(timeout: 3))
+        XCTAssertLessThan(existingPin.frame.midY, stripe.frame.midY)
+        XCTAssertLessThan(stripe.frame.midY, app.buttons["thread.node22"].frame.midY)
+        stripe.press(forDuration: 0.8)
+        app.buttons["Pin"].tap()
+        XCTAssertLessThan(stripe.frame.midY, existingPin.frame.midY)
+        app.buttons["Close threads"].tap()
+        app.buttons["Threads"].tap()
+        stripe.press(forDuration: 0.8)
+        app.buttons["Unpin"].tap()
+        XCTAssertLessThan(existingPin.frame.midY, stripe.frame.midY)
+        XCTAssertLessThan(stripe.frame.midY, app.buttons["thread.nightly"].frame.midY)
     }
 
     func testShortDragsReturnToRest() {
@@ -85,6 +120,8 @@ final class SidebarGestureTests: XCTestCase {
         search.tap()
         search.typeText("stripe")
         capture("Search")
+        XCTAssertFalse(app.buttons["Home"].exists)
+        XCTAssertFalse(app.buttons["More"].exists)
         XCTAssertFalse(app.buttons["thread.receipts"].exists)
         app.buttons["thread.stripe"].tap()
         XCTAssertTrue(app.staticTexts["Stripe webhook retries"].waitForExistence(timeout: 4))
@@ -110,7 +147,9 @@ final class SidebarGestureTests: XCTestCase {
         XCTAssertTrue(confirmation.waitForExistence(timeout: 3))
         confirmation.buttons["Cancel"].tap()
         XCTAssertTrue(stripe.exists)
-        app.buttons["GitHub"].tap()
+        app.buttons["Account and settings"].tap()
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 4))
+        app.buttons["settings.github"].tap()
         XCTAssertTrue(app.navigationBars["GitHub"].waitForExistence(timeout: 4))
     }
 

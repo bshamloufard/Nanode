@@ -38,6 +38,7 @@ final class LiveAppModel: AppModel {
     @ObservationIgnored private var deletingAccount = false
     @ObservationIgnored private var email = ""
     @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private var pinsKey: String?
     @ObservationIgnored private var foreground = true
     /// The thread to reopen at launch, until the list has it or the user
     /// goes somewhere else.
@@ -148,6 +149,7 @@ final class LiveAppModel: AppModel {
             createThread: { [weak self] repo, branch, modelID, effort, text in
                 self?.createThread(repo: repo, branch: branch, modelID: modelID, effort: effort, text: text)
             },
+            setPinned: { [weak self] id, pinned in self?.setPinned(id, pinned) },
             archive: { [weak self] id in self?.archive(id) },
             delete: { [weak self] id in self?.delete(id) },
             signIn: { [weak self] email, password, server in
@@ -324,6 +326,10 @@ final class LiveAppModel: AppModel {
     private func start(_ signedIn: NanodeSession.SignedIn, server: ServerConfig) async {
         self.signedIn = signedIn
         email = signedIn.user.email
+        let serverURL = server.controlPlaneURL.trimmingCharacters(in: .whitespaces)
+        let key = "sidebar.pins.\(signedIn.user.userID.rawValue).\(serverURL)"
+        pinsKey = key
+        sidebar.pinnedIDs = defaults.stringArray(forKey: key) ?? []
         defaults.set(true, forKey: Keys.signedIn)
         defaults.set(email, forKey: Keys.email)
         account.attach(api: nano?.api, email: email, server: server.controlPlaneURL, version: Self.version)
@@ -401,7 +407,7 @@ final class LiveAppModel: AppModel {
         guard signedIn != nil else { return }
         let nano = nano, signedIn = signedIn
         let server = Self.storedServer(defaults)
-        tearDown()
+        tearDown(removingAccount: reason == .accountDeleting)
         if let nano, let signedIn { Task { await nano.sessionEnded(signedIn, reason: reason) } }
         switch reason {
         case .notAllowed:
@@ -417,7 +423,7 @@ final class LiveAppModel: AppModel {
         }
     }
 
-    private func tearDown() {
+    private func tearDown(removingAccount: Bool = false) {
         machine.attach(api: nil)
         terminals.attach(engine: nil)
         terminals.update(threadID: nil, terminals: nil, thread: nil)
@@ -440,6 +446,9 @@ final class LiveAppModel: AppModel {
         defaults.removeObject(forKey: Keys.lastThread)
         sidebar.rows = []
         sidebar.selectedID = nil
+        if removingAccount, let pinsKey { defaults.removeObject(forKey: pinsKey) }
+        pinsKey = nil
+        sidebar.pinnedIDs = []
     }
 
     private func fallToSignIn() {
@@ -607,11 +616,20 @@ final class LiveAppModel: AppModel {
         }
     }
 
+    private func setPinned(_ id: String, _ pinned: Bool) {
+        guard let pinsKey, sidebar.pinnedIDs.contains(id) != pinned else { return }
+        sidebar.setPinned(id, pinned)
+        defaults.set(sidebar.pinnedIDs, forKey: pinsKey)
+    }
+
     private func archive(_ id: String) {
         guard let threadID = UUIDString(id), let engine = signedIn?.engine else { return }
         if open?.id == threadID { showNewThread() }
         Task {
-            do { try await engine.archive(threadID) } catch { self.show(Self.message(error)) }
+            do {
+                try await engine.archive(threadID)
+                if signedIn?.engine === engine { setPinned(id, false) }
+            } catch { self.show(Self.message(error)) }
         }
     }
 
@@ -619,7 +637,10 @@ final class LiveAppModel: AppModel {
         guard let threadID = UUIDString(id), let engine = signedIn?.engine else { return }
         if open?.id == threadID { showNewThread() }
         Task {
-            do { try await engine.delete(threadID) } catch { self.show(Self.message(error)) }
+            do {
+                try await engine.delete(threadID)
+                if signedIn?.engine === engine { setPinned(id, false) }
+            } catch { self.show(Self.message(error)) }
         }
     }
 
@@ -894,7 +915,7 @@ final class LiveAppModel: AppModel {
         let next = SidebarState(
             rows: rows, selectedID: open?.id.rawValue, accountName: email,
             spendText: account.monthSpendMicros.map { "\(Formats.money($0)) this month" } ?? "",
-            budgetFraction: budgetFraction, connection: connection)
+            budgetFraction: budgetFraction, connection: connection, pinnedIDs: sidebar.pinnedIDs)
         if sidebar != next { sidebar = next }
 
         let repos = account.repos
@@ -965,7 +986,7 @@ final class LiveAppModel: AppModel {
             return Self.message(error)
         }
         _ = machine.leave()
-        tearDown()
+        tearDown(removingAccount: true)
         fallToSignIn()
         show("Your account is being deleted")
         return nil

@@ -1,130 +1,121 @@
 import UIKit
-import Metal
 
-/// Captures only the thread. The menu, system status bar and their hit targets stay live.
+/// The thread going out of focus behind the list: most at the left, under
+/// the titles, and least at the right, where it keeps its shapes and glow.
+///
+/// Core Animation draws all of it, from the live thread. The app changes
+/// three values a frame (a radius, a tint and a scale) and never draws the
+/// thread itself, so opening and closing cost the same however long the
+/// thread is, and a thread that streams or is replaced is never stale.
+///
+/// The blur is Core Animation's variable blur, which is not public API
+/// (`CAFilter`). Where it is missing, the system's blur fades in instead.
 final class BackdropView: UIView {
-    override class var layerClass: AnyClass { CAMetalLayer.self }
-    private var surface: CAMetalLayer { layer as! CAMetalLayer }
-    private let queue: MTLCommandQueue
-    private let blurPipeline: MTLRenderPipelineState
-    private let displayPipeline: MTLRenderPipelineState
-    private var pyramid: MTLTexture?
-    private var lastProgress: Float = -1
+    private let blur = UIVisualEffectView(effect: UIBlurEffect(style: .regular))
+    private let veil = CALayer()
+    /// The layer that holds the filter: the effect view's backdrop.
+    private var backdrop: CALayer? { blur.subviews.first?.layer }
+    private let isVariable: Bool
 
-    init?(device: MTLDevice?) {
-        guard let device,
-              let queue = device.makeCommandQueue(),
-              let library = device.makeDefaultLibrary() else { return nil }
+    /// 0 is the thread in focus, 1 the list at rest over it.
+    var progress: CGFloat = 0 {
+        didSet { if progress != oldValue { apply() } }
+    }
 
-        func pipeline(_ fragment: String) -> MTLRenderPipelineState? {
-            let descriptor = MTLRenderPipelineDescriptor()
-            descriptor.vertexFunction = library.makeFunction(name: "fullscreen")
-            descriptor.fragmentFunction = library.makeFunction(name: fragment)
-            descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
-            return try? device.makeRenderPipelineState(descriptor: descriptor)
-        }
-        guard let blur = pipeline("gaussianLevel"), let display = pipeline("defocus") else { return nil }
-        self.queue = queue
-        blurPipeline = blur
-        displayPipeline = display
-        super.init(frame: .zero)
+    override init(frame: CGRect) {
+        let filter = Self.makeFilter()
+        isVariable = filter != nil
+        super.init(frame: frame)
         isUserInteractionEnabled = false
         isHidden = true
-        surface.device = device
-        surface.pixelFormat = .bgra8Unorm
-        surface.isOpaque = true
-        surface.presentsWithTransaction = true
-        surface.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+        blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(blur)
+        if let filter {
+            filter.setValue(true, forKey: "inputNormalizeEdges")
+            filter.setValue(Self.slope, forKey: "inputMaskImage")
+            backdrop?.filters = [filter]
+            // The system blur's own tint and grain.
+            for view in blur.subviews.dropFirst() { view.alpha = 0 }
+        }
+        veil.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
+        layer.addSublayer(veil)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// Invalidate on scroll, a change of content or a new viewport. Never capture per frame.
-    func invalidate() {
-        pyramid = nil
-        lastProgress = -1
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        // The right side is nearly in focus and needs the screen's own pixels.
+        if isVariable, let window { backdrop?.setValue(window.traitCollection.displayScale, forKey: "scale") }
     }
 
-    func prepare(thread: UIView) {
-        if pyramid == nil { pyramid = capture(thread) }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        veil.frame = bounds
+        apply()
     }
 
-    private func capture(_ view: UIView) -> MTLTexture? {
-        let scale = view.traitCollection.displayScale
-        let width = Int((view.bounds.width * scale).rounded())
-        let height = Int((view.bounds.height * scale).rounded())
-        guard width > 0, height > 0 else { return nil }
-        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm,
-                                                            width: width, height: height, mipmapped: true)
-        desc.usage = [.renderTarget, .shaderRead]
-        desc.storageMode = .shared
-        let rowBytes = (width * 4 + 63) & ~63
-        let flags = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
-        guard let texture = queue.device.makeTexture(descriptor: desc),
-              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
-                                      bytesPerRow: rowBytes, space: colorSpace, bitmapInfo: flags),
-              let pixels = context.data, let commands = queue.makeCommandBuffer() else { return nil }
-
-        context.translateBy(x: 0, y: CGFloat(height))
-        context.scaleBy(x: scale, y: -scale)
-        UIGraphicsPushContext(context)
-        // A selection can replace every message in the same transaction that starts
-        // closing. The previous presentation tree would capture the outgoing thread.
-        view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
-        UIGraphicsPopContext()
-        texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
-                        withBytes: pixels, bytesPerRow: rowBytes)
-        surface.drawableSize = CGSize(width: width, height: height)
-
-        func level(_ index: Int) -> MTLTexture? {
-            texture.makeTextureView(pixelFormat: texture.pixelFormat, textureType: .type2D,
-                                    levels: index..<(index + 1), slices: 0..<1)
+    private func apply() {
+        isHidden = progress <= 0
+        guard !isHidden else { return }
+        if isVariable {
+            // The layer holds its own copy of the filter: change that one.
+            backdrop?.setValue(progress * bounds.width * Self.softness, forKeyPath: "filters.variableBlur.inputRadius")
+        } else {
+            blur.alpha = progress
         }
-        guard var input = level(0) else { return nil }
-        for index in 1..<texture.mipmapLevelCount {
-            guard let output = level(index),
-                  let encoder = pass(commands, from: input, to: output, using: blurPipeline) else { return nil }
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-            encoder.endEncoding()
-            input = output
-        }
-        commands.commit()
-        return texture
+        veil.contents = Veil.image(progress)
     }
 
-    private func pass(_ commands: MTLCommandBuffer, from input: MTLTexture, to output: MTLTexture,
-                      using pipeline: MTLRenderPipelineState) -> MTLRenderCommandEncoder? {
-        let descriptor = MTLRenderPassDescriptor()
-        descriptor.colorAttachments[0].texture = output
-        descriptor.colorAttachments[0].loadAction = .dontCare
-        descriptor.colorAttachments[0].storeAction = .store
-        guard let encoder = commands.makeRenderCommandEncoder(descriptor: descriptor) else { return nil }
-        encoder.setRenderPipelineState(pipeline)
-        encoder.setFragmentTexture(input, index: 0)
-        return encoder
+    /// The blur's radius at the left edge, as a share of the width.
+    private static let softness: CGFloat = 50 / 664
+
+    private static func makeFilter() -> NSObject? {
+        let make = NSSelectorFromString("filterWithType:")
+        guard let type = NSClassFromString("CAFilter") as? NSObject.Type, type.responds(to: make) else { return nil }
+        return type.perform(make, with: "variableBlur")?.takeUnretainedValue() as? NSObject
     }
 
-    func draw(thread: UIView, progress: CGFloat) {
-        var p = Float(progress)
-        guard p > 0 else {
-            isHidden = true
-            lastProgress = -1
-            return
+    /// How the radius falls across the width, as opacity: to about a quarter at the right.
+    private static let slope = Strip.image { x in (0, 1 - 0.73 * x) }
+}
+
+/// A very dark translucent material over the blurred thread: it lifts the
+/// blacks on the leading side and leaves the trailing side its colour.
+/// Fitted to the recordings the sidebar is modelled on.
+private enum Veil {
+    static func image(_ p: CGFloat) -> CGImage? {
+        let rise = 1 - exp(-p * 25)
+        return Strip.image { x in
+            let cover = 1 - smoothstep(0.50, 0.70 + 0.28 * p, x)
+            let density = 0.26 + 0.34 * p + 0.045 * p * (1 - smoothstep(0, 0.20, x))
+            let light = max(0, 6.6 * rise + 18 * p * (1 - x * 1.75)) * (1 - smoothstep(0.46, 0.63, x))
+            return (light / 255, rise * (0.09 + (density - 0.09) * cover))
         }
-        guard lastProgress != p else { return }
-        prepare(thread: thread)
-        guard let texture = pyramid, let drawable = surface.nextDrawable(),
-              let commands = queue.makeCommandBuffer(),
-              let encoder = pass(commands, from: texture, to: drawable.texture,
-                                 using: displayPipeline) else { return }
-        encoder.setFragmentBytes(&p, length: MemoryLayout<Float>.size, index: 0)
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-        encoder.endEncoding()
-        commands.commit()
-        commands.waitUntilScheduled()
-        drawable.present()
-        isHidden = false
-        lastProgress = p
+    }
+
+    private static func smoothstep(_ from: CGFloat, _ to: CGFloat, _ x: CGFloat) -> CGFloat {
+        let t = min(1, max(0, (x - from) / (to - from)))
+        return t * t * (3 - 2 * t)
+    }
+}
+
+/// An image one pixel high that says how something changes across the width.
+private enum Strip {
+    /// `value` gives a grey and its opacity at `x`, 0...1 across. The grey is premultiplied.
+    static func image(_ value: (_ x: CGFloat) -> (grey: CGFloat, alpha: CGFloat)) -> CGImage? {
+        let width = 128
+        var pixels = [UInt8](repeating: 0, count: width * 4)
+        for i in 0..<width {
+            let (grey, alpha) = value(CGFloat(i) / CGFloat(width - 1))
+            let g = UInt8((grey * 255).rounded())
+            pixels.replaceSubrange(i * 4..<i * 4 + 4, with: [g, g, g, UInt8((alpha * 255).rounded())])
+        }
+        guard let data = CGDataProvider(data: Data(pixels) as CFData) else { return nil }
+        return CGImage(
+            width: width, height: 1, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: data, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }
 }

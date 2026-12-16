@@ -44,7 +44,7 @@ enum DemoLaunch {
         #endif
     }
 
-    /// `-demoScene github` opens GitHub, from the thread list's connectors.
+    /// `-demoScene github` opens the new-thread screen's GitHub sheet.
     static var opensGitHub: Bool {
         #if DEBUG
         scene == "github"

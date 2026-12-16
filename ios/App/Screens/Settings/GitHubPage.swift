@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// GitHub as a connector, opened from the thread list (and the new-thread
-/// screen's "Link GitHub"): its page in a sheet of its own.
+/// Open the settings page directly from “Link GitHub” on the start screen.
 struct GitHubSheet: View {
     let state: GitHubState
     let actions: GitHubActions

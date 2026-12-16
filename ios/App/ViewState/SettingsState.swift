@@ -12,6 +12,7 @@ nonisolated enum SettingsPage: Hashable, Sendable {
     case provider(ModelProvider)
     case machines
     case secrets
+    case github
     /// This month's spend, the budgets, and each thread's share.
     case usage
     case notifications

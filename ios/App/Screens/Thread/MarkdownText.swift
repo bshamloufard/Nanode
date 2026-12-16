@@ -7,47 +7,64 @@ import SwiftUI
 /// Nothing is ever loaded: images are not rendered (an image's alt text is
 /// shown instead) and links go through the environment's `openURL`, which
 /// the thread routes to a confirmation that shows the URL first.
+///
+/// A message grows twenty times a second while it streams, always at its
+/// end. Each block is a view of its own that reads its Markdown only when
+/// its text changes, so a word that arrives costs the paragraph it lands
+/// in and not the message.
 struct MarkdownText: View {
     let source: String
 
     var body: some View {
-        let blocks = MarkdownBlocks.parse(source)
+        let blocks = MarkdownBlocks.split(source)
         VStack(alignment: .leading, spacing: Spacing.m) {
             ForEach(blocks.indices, id: \.self) { i in
-                switch blocks[i] {
-                case .text(let attributed):
-                    Text(attributed)
-                        .type(.body)
-                        .lineSpacing(5)
-                        .foregroundStyle(Palette.text)
-                        .tint(Palette.text)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                case .code(let code):
-                    ScrollView(.horizontal) {
-                        Text(code)
-                            .type(.mono)
-                            .foregroundStyle(Palette.textStrong)
-                            .textSelection(.enabled)
-                            .fixedSize()
-                            .padding(Spacing.m)
-                    }
-                    .scrollIndicators(.hidden)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Palette.card, in: .rounded(Radius.inset))
-                }
+                MarkdownBlock(block: blocks[i]).equatable()
             }
+        }
+    }
+}
+
+private struct MarkdownBlock: View, Equatable {
+    let block: MarkdownBlocks.Block
+
+    nonisolated static func == (a: MarkdownBlock, b: MarkdownBlock) -> Bool { a.block == b.block }
+
+    var body: some View {
+        switch block {
+        case .text(let markdown):
+            Text(MarkdownBlocks.inline(markdown))
+                .type(.body)
+                .lineSpacing(5)
+                .foregroundStyle(Palette.text)
+                .tint(Palette.text)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        case .code(let code):
+            ScrollView(.horizontal) {
+                Text(code)
+                    .type(.mono)
+                    .foregroundStyle(Palette.textStrong)
+                    .textSelection(.enabled)
+                    .fixedSize()
+                    .padding(Spacing.m)
+            }
+            .scrollIndicators(.hidden)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Palette.card, in: .rounded(Radius.inset))
         }
     }
 }
 
 nonisolated enum MarkdownBlocks {
     enum Block: Equatable {
-        case text(AttributedString)
+        /// A paragraph, still as Markdown: see ``inline(_:)``.
+        case text(String)
         case code(String)
     }
 
-    static func parse(_ source: String) -> [Block] {
+    /// The message's paragraphs and code blocks, their text not yet read.
+    static func split(_ source: String) -> [Block] {
         var blocks: [Block] = []
         var paragraph: [String] = []
         var code: [String]?
@@ -56,7 +73,7 @@ nonisolated enum MarkdownBlocks {
             let text = paragraph.joined(separator: "\n").trimmingCharacters(in: .newlines)
             paragraph.removeAll()
             guard !text.isEmpty else { return }
-            blocks.append(.text(inline(text)))
+            blocks.append(.text(text))
         }
 
         for rawLine in source.split(separator: "\n", omittingEmptySubsequences: false) {
@@ -113,7 +130,8 @@ nonisolated enum MarkdownBlocks {
         return String(inline(lines.joined(separator: "\n")).characters)
     }
 
-    private static func inline(_ raw: String) -> AttributedString {
+    /// The text of a paragraph, its inline Markdown applied.
+    static func inline(_ raw: String) -> AttributedString {
         // While text streams, close an unfinished ** or ` so the markers
         // never flash as literal characters.
         var text = raw

@@ -1,4 +1,3 @@
-import Metal
 import UIKit
 
 /// Installs a full-width horizontal gesture over two sibling views.
@@ -7,10 +6,13 @@ final class SidebarTransition: NSObject, UIGestureRecognizerDelegate {
     var canOpen: () -> Bool = { true }
     var visibilityChanged: ((Bool) -> Void)?
 
+    /// How much the thread shrinks behind the open list.
+    private static let recede: CGFloat = 0.05
+
     private let host: UIView
     private let thread: UIView
     private let menu: UIView
-    private let backdrop = BackdropView(device: MTLCreateSystemDefaultDevice())
+    private let backdrop = BackdropView()
     private let pan = UIPanGestureRecognizer()
     private var motion = SidebarMotion()
     private var displayLink: CADisplayLink?
@@ -25,9 +27,7 @@ final class SidebarTransition: NSObject, UIGestureRecognizerDelegate {
         self.menu = menu
         self.apply = apply
         super.init()
-        if let backdrop {
-            host.insertSubview(backdrop, aboveSubview: thread)
-        }
+        host.insertSubview(backdrop, aboveSubview: thread)
         pan.maximumNumberOfTouches = 1
         pan.delegate = self
         pan.addTarget(self, action: #selector(dragged))
@@ -41,22 +41,16 @@ final class SidebarTransition: NSObject, UIGestureRecognizerDelegate {
     func layout() {
         if lastSize != host.bounds.size {
             lastSize = host.bounds.size
-            backdrop?.frame = host.bounds
-            invalidate()
+            backdrop.frame = host.bounds
             render()
         }
     }
-
-    func invalidate() { backdrop?.invalidate() }
 
     func setOpen(_ open: Bool, animated: Bool = true) {
         guard !open || canOpen() else { return }
         host.endEditing(true)
         motion.settle(open: open, animated: animated && !UIAccessibility.isReduceMotionEnabled)
         render()
-        // A selection, a keyboard dismissal or a stream may have changed
-        // the thread. Capture it on the next tick, after SwiftUI lays it out.
-        if !open { invalidate() }
     }
 
     func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
@@ -90,7 +84,6 @@ final class SidebarTransition: NSObject, UIGestureRecognizerDelegate {
         switch pan.state {
         case .began:
             host.endEditing(true)
-            if motion.isOpen { invalidate() }
             motion.begin()
             fallthrough
         case .changed:
@@ -113,25 +106,22 @@ final class SidebarTransition: NSObject, UIGestureRecognizerDelegate {
         if menu.isHidden != hidden {
             menu.isHidden = hidden
             visibilityChanged?(!hidden)
-            // Release the snapshot at rest. Scrolling or streaming can
-            // change the next opening even when the thread ID is the same.
-            if hidden { invalidate() }
         }
         menu.isUserInteractionEnabled = motion.isOpen
         thread.isUserInteractionEnabled = hidden
         thread.accessibilityElementsHidden = !hidden
-        if let backdrop {
-            backdrop.draw(thread: thread, progress: reduced && p > 0 ? 1 : p)
-        } else {
-            thread.alpha = 1 - p * 0.94
-        }
+        backdrop.progress = reduced && p > 0 ? 1 : p
+        // The thread recedes about its centre. A transform on the view itself
+        // would move it off the screen's edges, and SwiftUI would lay it out
+        // again for the safe area it lost.
+        let scale = 1 - Self.recede * (reduced ? 0 : p)
+        thread.layer.sublayerTransform = CATransform3DMakeScale(scale, scale, 1)
         apply(reduced ? 0 : motion.horizontalOffset(width: host.bounds.width),
               motion.listOpacity, motion.toolsOpacity)
 
         if motion.needsFrames && displayLink == nil {
             let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
-            let maximum = Float(host.window?.windowScene?.screen.maximumFramesPerSecond ?? 60)
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: maximum, preferred: maximum)
+            link.preferredFrameRateRange = .full
             previousTime = CACurrentMediaTime()
             link.add(to: .main, forMode: .common)
             displayLink = link

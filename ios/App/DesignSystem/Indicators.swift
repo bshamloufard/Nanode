@@ -82,37 +82,13 @@ struct ShimmerText: View {
     }()
 }
 
-/// A blinking block caret (the prototype's tern-caret).
-struct BlinkingCaret: View {
-    var color: Color = Palette.textStrong
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        Rectangle()
-            .fill(color)
-            .frame(width: 7, height: 13)
-            .phaseAnimator([true, false]) { caret, on in
-                caret.opacity(on || reduceMotion ? 1 : 0)
-            } animation: { _ in
-                .linear(duration: 0.01).delay(0.5)
-            }
-            .accessibilityHidden(true)
-    }
-}
-
 /// The edge hint: a small bar at the right edge saying "there is more this way".
 struct EdgeHint: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Capsule()
-            .fill(Palette.text)
+        Nudge(color: Palette.text, distance: reduceMotion ? 0 : 5)
             .frame(width: 4, height: 44)
-            .phaseAnimator([false, true]) { bar, out in
-                bar.offset(x: out && !reduceMotion ? -5 : 0).opacity(out ? 0.8 : 0.35)
-            } animation: { _ in
-                .easeInOut(duration: 1)
-            }
             .accessibilityHidden(true)
     }
 }

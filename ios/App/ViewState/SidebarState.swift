@@ -1,7 +1,7 @@
 import Foundation
 
-/// The thread list's three groups.
-nonisolated enum ThreadGroup: Sendable, Hashable, CaseIterable {
+/// The thread's activity is independent of where it appears in the sidebar.
+nonisolated enum ThreadGroup: Sendable, Hashable {
     /// A pending approval (amber), or a failed thread (red).
     case needsYou
     /// The machine is awake or waking, or the thread waits for a free machine.
@@ -37,4 +37,44 @@ nonisolated struct SidebarState: Sendable, Equatable {
     /// Spend as a fraction of the budget, when a budget is set; nil hides the bar.
     var budgetFraction: Double?
     var connection: ConnectionState
+    /// Most recently pinned first. Activity updates leave this order alone.
+    var pinnedIDs: [String] = []
+
+    mutating func setPinned(_ id: String, _ pinned: Bool) {
+        pinnedIDs.removeAll { $0 == id }
+        if pinned { pinnedIDs.insert(id, at: 0) }
+    }
+
+    struct Section {
+        enum Kind: String {
+            case pinned = "Pinned"
+            case needsYou = "Needs you"
+            case chats = "Chats"
+        }
+        let kind: Kind
+        let rows: [ThreadRowState]
+    }
+
+    /// A pinned chat stays in place even when it needs attention. Its
+    /// status mark still shows the approval or failure there.
+    func sections(matching query: String) -> [Section] {
+        let pins = Set(pinnedIDs)
+        var pinned: [String: ThreadRowState] = [:]
+        var needsYou: [ThreadRowState] = []
+        var chats: [ThreadRowState] = []
+        for row in rows where query.isEmpty || row.title.localizedCaseInsensitiveContains(query) {
+            if pins.contains(row.id) {
+                pinned[row.id] = row
+            } else if row.group == .needsYou {
+                needsYou.append(row)
+            } else {
+                chats.append(row)
+            }
+        }
+        return [
+            Section(kind: .pinned, rows: pinnedIDs.compactMap { pinned[$0] }),
+            Section(kind: .needsYou, rows: needsYou),
+            Section(kind: .chats, rows: chats)
+        ].filter { !$0.rows.isEmpty }
+    }
 }

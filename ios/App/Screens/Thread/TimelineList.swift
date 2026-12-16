@@ -4,7 +4,8 @@ import SwiftUI
 struct TimelineHandlers {
     var decide: (_ approvalID: String, _ approve: Bool) -> Void
     var review: (_ approvalID: String) -> Void
-    var openArtifact: (_ artifact: ArtifactState) -> Void
+    /// A stored artifact, in the viewer; a linked one is a link.
+    var openArtifact: (_ artifactID: String) -> Void
     var loadOlder: () -> Void
     /// The "Changes" card came on screen.
     var loadChanges: (_ turnEndID: String) -> Void
@@ -96,6 +97,7 @@ struct TimelineList: View, Equatable {
 struct TimelineRow: View, Equatable {
     let entry: TimelineEntry
     let handlers: TimelineHandlers
+    @Environment(\.openURL) private var openURL
 
     nonisolated static func == (a: TimelineRow, b: TimelineRow) -> Bool { a.entry == b.entry }
 
@@ -112,7 +114,10 @@ struct TimelineRow: View, Equatable {
                 decide: { approve in handlers.decide(s.id, approve) },
                 review: { handlers.review(s.id) }
             )
-        case .artifact(let s): ArtifactCard(state: s, open: { handlers.openArtifact(s) })
+        case .artifact(let s): 
+            ArtifactCard(state: s, open: {
+                if let link = s.link { openURL(link) } else { handlers.openArtifact(s.id) }
+            })
         case .notice(let s): NoticeRow(state: s)
         case .quiet(let s): QuietRow(state: s)
         case .turnEnd(let s): TurnEndRow(state: s)

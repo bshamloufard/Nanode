@@ -37,6 +37,7 @@ struct AgentSheet: View {
         }
         // The helper's own work, steps and all.
         .markOwner(agent.id)
+        .confirmsLinks()
         .appSheet()
     }
 

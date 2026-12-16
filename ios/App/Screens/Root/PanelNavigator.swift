@@ -1,8 +1,8 @@
 import SwiftUI
 import UIKit
 
-/// The thread and machine keep their SwiftUI stage. The sidebar captures
-/// that stage as one surface and handles its own gestures and animation.
+/// The thread and the machine are SwiftUI's, on one stage. The thread list
+/// moves over that stage in UIKit, with its own gesture and animation.
 struct PanelNavigator: View {
     let model: any AppModel
 
@@ -30,10 +30,10 @@ struct PanelNavigator: View {
                 model.appActions.openSettings()
                 settingsSheet = SettingsPresentation(startPage: nil)
             },
-            openGitHub: { githubSheet = true },
             confirmDelete: { pendingDelete = $0 }
         ) {
             panels
+                .environment(motion)
                 .environment(\.scenePhase, scenePhase)
                 .tint(Palette.text)
                 .appTextSizes()
@@ -234,15 +234,29 @@ struct PanelNavigator: View {
     }
 }
 
-/// SwiftUI needs only the sidebar's visibility, never its per-frame position.
+/// Where the panels are. Each value is read only by what it moves or
+/// changes, so a frame of motion costs that view and nothing else.
 @Observable
 final class PanelMotion {
     @ObservationIgnored weak var sidebar: SidebarTransition?
-    var sidebarVisible = false
-    var machine: CGFloat = 0
-    var dragStart: CGFloat?
-    var settling = 0
+    /// SwiftUI needs only the sidebar's visibility, never its position.
+    var sidebarVisible = false { didSet { updateDisplaced() } }
+    var machine: CGFloat = 0 { didSet { updateDisplaced() } }
+    var dragStart: CGFloat? { didSet { updateDisplaced() } }
+    var settling = 0 { didSet { updateDisplaced() } }
     var moving: Bool { dragStart != nil || settling > 0 }
+
+    /// The thread list or the machine panel is opening or open: the main
+    /// panel takes no taps and its text fields resign. Stored, so it
+    /// changes once as a drag starts and once when the panel is back, not
+    /// on every frame between. Its few readers observe it here: in the
+    /// environment, a change would visit every view in the thread.
+    private(set) var mainPanelDisplaced = false
+
+    private func updateDisplaced() {
+        let displaced = sidebarVisible || machine > 0 || moving
+        if displaced != mainPanelDisplaced { mainPanelDisplaced = displaced }
+    }
 }
 
 private enum Stage {
@@ -298,18 +312,13 @@ private struct MachineSlide: ViewModifier {
     }
 }
 
-/// The main panel's content, while the panel is moved: it takes no taps (a
-/// tap meant for the sliding sidebar must not land on a composer) and its
-/// fields give up the keyboard. Both change once a drag starts and once
-/// the panel is back, not on every frame between.
+/// The main panel takes no taps while it is moved: one meant for the
+/// machine sliding over it must not land on the composer.
 private struct Displaced: ViewModifier {
     let motion: PanelMotion
 
     func body(content: Content) -> some View {
-        let displaced = motion.sidebarVisible || motion.machine > 0 || motion.moving
-        content
-            .allowsHitTesting(!displaced)
-            .environment(\.mainPanelDisplaced, displaced)
+        content.allowsHitTesting(!motion.mainPanelDisplaced)
     }
 }
 
@@ -327,7 +336,7 @@ private struct MainPanel: View {
     @Binding var decisionSheetUp: Bool
     let openGitHub: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.mainPanelDisplaced) private var displaced
+    @Environment(PanelMotion.self) private var motion
 
     var body: some View {
         let thread = model.thread
@@ -368,13 +377,44 @@ private struct MainPanel: View {
                 )
             }
         }
-        .animation(displaced ? nil : Motion.navigation(reduced: reduceMotion, duration: 0.6), value: thread?.id)
+        .modifier(ThreadChange(id: thread?.id, motion: motion))
     }
 }
 
-/// The machine panel for the open thread.
+/// Another thread comes in with a rise, but for one picked behind the thread
+/// list: that is in place already as the list clears. Apart from
+/// `MainPanel`, so a moving panel does not evaluate the thread.
+private struct ThreadChange: ViewModifier {
+    let id: String?
+    let motion: PanelMotion
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content.animation(
+            motion.mainPanelDisplaced ? nil : Motion.navigation(reduced: reduceMotion, duration: 0.6), value: id)
+    }
+}
+
+/// The machine panel for the open thread. It reads the thread here and
+/// hands on only its machine, so a streaming reply does not draw the panel
+/// again off screen.
 private struct MachineHost: View {
     let model: any AppModel
+    let visible: Bool
+    let keyboard: CGFloat
+    let close: () -> Void
+
+    var body: some View {
+        if let machine = model.thread?.machine {
+            ThreadMachine(model: model, machine: machine, visible: visible, keyboard: keyboard, close: close)
+                .equatable()
+        }
+    }
+}
+
+private struct ThreadMachine: View, Equatable {
+    let model: any AppModel
+    let machine: MachineState
     let visible: Bool
     let keyboard: CGFloat
     let close: () -> Void
@@ -382,21 +422,24 @@ private struct MachineHost: View {
     @State private var pageState: LiveViewRemote.PageState = .loading
     @Environment(\.scenePhase) private var scenePhase
 
+    /// The model is the app's one; what is read of it here is observed.
+    nonisolated static func == (a: ThreadMachine, b: ThreadMachine) -> Bool {
+        a.machine == b.machine && a.visible == b.visible && a.keyboard == b.keyboard
+    }
+
     var body: some View {
-        if let thread = model.thread {
-            let view = model.machineView
-            MachinePanel(
-                state: thread.machine, view: view, actions: model.machineActions, close: close,
-                visible: visible, remote: remote, screenConnected: screenConnected(view), keyboard: keyboard
-            ) { stage in
-                MachineScreen(
-                    view: view, stage: stage, remote: remote, pageState: $pageState,
-                    retry: model.machineActions.retry, wake: model.machineActions.wake)
-            } terminal: { inFront in
-                TerminalPane(
-                    state: model.terminal, actions: model.terminalActions, pipe: model.terminalPipe,
-                    onScreen: visible && scenePhase == .active, inFront: inFront)
-            }
+        let view = model.machineView
+        MachinePanel(
+            state: machine, view: view, actions: model.machineActions, close: close,
+            visible: visible, remote: remote, screenConnected: screenConnected(view), keyboard: keyboard
+        ) { stage in
+            MachineScreen(
+                view: view, stage: stage, remote: remote, pageState: $pageState,
+                retry: model.machineActions.retry, wake: model.machineActions.wake)
+        } terminal: { inFront in
+            TerminalPane(
+                state: model.terminal, actions: model.terminalActions, pipe: model.terminalPipe,
+                onScreen: visible && scenePhase == .active, inFront: inFront)
         }
     }
 
@@ -465,10 +508,4 @@ private struct MachineScreen: View {
             MachineScreenMessage(phase: phase, retry: retry, allowsRetry: allowsRetry, wake: wake)
         }
     }
-}
-
-extension EnvironmentValues {
-    /// The thread list or the machine panel is opening or open: the main
-    /// panel's text fields resign.
-    @Entry var mainPanelDisplaced = false
 }
