@@ -14,23 +14,19 @@ struct TaskMomentRow: View {
                 Image(systemName: symbol)
                     .icon(.micro, weight: .bold)
                     .foregroundStyle(failed ? Tone.failed.color : Palette.textFaint)
-                    .frame(width: 12)
+                    .frame(width: WorkLayout.gutter)
                     .accessibilityHidden(true)
                 Text(DisplayText.line(state.text, limit: 200))
-                    .type(.caption)
+                    .type(.subtitle)
                     .foregroundStyle(failed ? Palette.textSecondary : Palette.textTertiary)
                     .multilineTextAlignment(.leading)
                     .lineLimit(2)
-                Image(systemName: "chevron.right")
-                    .icon(.micro)
-                    .foregroundStyle(Palette.textFaint)
-                    .accessibilityHidden(true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                WorkChevron()
             }
             .frame(maxWidth: .infinity, minHeight: Layout.tapTarget, alignment: .leading)
         }
         .buttonStyle(.press(.row))
-        // The row's own height is a line; the target reaches past it.
-        .padding(.vertical, -(Layout.tapTarget - 16) / 2)
         .accessibilityElement(children: .combine)
         .accessibilityHint("Shows the task's output")
     }

@@ -15,10 +15,8 @@ struct ChangesCard: View {
         if let files = state.files, !files.isEmpty {
             Button(action: open) {
                 VStack(alignment: .leading, spacing: 0) {
-                    CardHeader("Changes") {
-                        Image(systemName: "chevron.right")
-                            .icon(.micro)
-                            .foregroundStyle(Palette.textFaint)
+                    CardHeader(files.count == 1 ? "1 file changed" : "\(files.count) files changed") {
+                        WorkChevron()
                     }
                     ForEach(files.prefix(Self.shownFiles)) { file in
                         HStack(spacing: Spacing.s) {
@@ -38,7 +36,7 @@ struct ChangesCard: View {
                         }
                         .type(.mono)
                         .padding(.horizontal, Layout.rowPadding)
-                        .padding(.vertical, Spacing.m)
+                        .padding(.vertical, Spacing.s)
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel("\(DisplayText.name(file.path)), \(file.added) added, \(file.removed) removed")
                     }
@@ -47,14 +45,14 @@ struct ChangesCard: View {
                             .type(.caption)
                             .foregroundStyle(Palette.textTertiary)
                             .padding(.horizontal, Layout.rowPadding)
-                            .padding(.vertical, Spacing.m)
+                            .padding(.vertical, Spacing.s)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .card(padding: CardHeader<EmptyView>.rowsInset)
             }
             .buttonStyle(.press(.row))
-            .transition(.pop)
+            .transition(.opacity)
             .accessibilityHint("Shows the whole diff")
         } else {
             Color.clear

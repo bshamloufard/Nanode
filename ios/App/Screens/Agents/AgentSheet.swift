@@ -10,19 +10,19 @@ struct AgentSheet: View {
     var openTerminal: (String) -> Void = { _ in }
     var openTask: (String) -> Void = { _ in }
 
-    @State private var taskOpen = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: Spacing.xl) {
+                VStack(alignment: .leading, spacing: Spacing.m) {
                     heading
                     if let prompt = agent.prompt, !prompt.isEmpty { task(prompt) }
                     steps
                     result
-                    Text("An agent's steps and its last message are kept. What it said to itself along the way is not.")
-                        .cardCaption()
+                    Text("Nanode saves the steps and final response. It doesn’t save intermediate messages.")
+                        .type(.caption)
+                        .foregroundStyle(Palette.textTertiary)
                 }
                 .pageContent()
             }
@@ -42,7 +42,14 @@ struct AgentSheet: View {
 
     private var heading: some View {
         VStack(alignment: .leading, spacing: Spacing.s) {
-            status
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Spacing.m) {
+                    status.fixedSize()
+                    Spacer(minLength: 0)
+                    CallTrail(calls: agent.steps.map(\.status)).fixedSize()
+                }
+                status
+            }
             Text(agent.title)
                 .type(.sheetTitle)
                 .foregroundStyle(Palette.text)
@@ -52,7 +59,6 @@ struct AgentSheet: View {
                 .foregroundStyle(Palette.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, Layout.cardPadding)
         .animation(Motion.tone, value: agent.status)
     }
 
@@ -75,27 +81,19 @@ struct AgentSheet: View {
     /// fork and the others.
     private var origin: String {
         agent.forked
-            ? "Started with everything this thread knew at that point."
-            : "Started fresh, with only the task below."
+            ? "Started with a copy of this thread."
+            : "Started without this thread’s history."
     }
 
     private func task(_ prompt: String) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            DisclosureButton("Task", expanded: taskOpen) {
-                withAnimation(Motion.rise()) { taskOpen.toggle() }
-            }
-            .accessibilityHint(taskOpen ? "Hides what it was asked" : "Shows what it was asked")
-            .padding(.horizontal, Layout.cardPadding)
-            if taskOpen {
-                Text(DisplayText.visible(prompt))
-                    .type(.callout, weight: .regular)
-                    .lineSpacing(3)
-                    .foregroundStyle(Palette.textStrong)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .panel()
-                    .transition(.rise)
-            }
+        WorkGroup(symbol: "text.alignleft", title: "Assignment", expanded: false) {
+            Text(DisplayText.visible(prompt))
+                .type(.callout, weight: .regular)
+                .lineSpacing(3)
+                .foregroundStyle(Palette.textStrong)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, WorkLayout.inset)
         }
     }
 
@@ -103,7 +101,7 @@ struct AgentSheet: View {
     private var steps: some View {
         if agent.steps.isEmpty {
             if agent.status == .running {
-                Text("No steps yet").cardCaption()
+                Text("No steps yet").type(.caption).foregroundStyle(Palette.textTertiary)
             }
         } else {
             StepsCard(state: StepsState(id: agent.id, steps: agent.steps),
@@ -116,7 +114,6 @@ struct AgentSheet: View {
         if let text = agent.result?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
             VStack(alignment: .leading, spacing: Spacing.s) {
                 SectionLabel(agent.status == .error ? "Why it failed" : "Result")
-                    .padding(.horizontal, Layout.cardPadding)
                 Group {
                     if agent.status == .error {
                         Text(DisplayText.visible(text))
@@ -129,7 +126,6 @@ struct AgentSheet: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .card(padding: Layout.cardPadding)
             }
             .transition(.opacity)
         }

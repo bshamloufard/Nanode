@@ -20,9 +20,9 @@ struct ArtifactCard: View {
         Button(action: open) {
             HStack(spacing: Spacing.m) {
                 Image(systemName: symbol)
-                    .icon(.large)
+                    .icon(.medium, weight: .medium)
                     .foregroundStyle(state.expired ? Palette.textFaint : Palette.textStrong)
-                    .frame(width: 56, height: 56)
+                    .frame(width: Layout.tapTarget, height: Layout.tapTarget)
                     .background(Palette.raised, in: .rounded(Radius.inset))
                     .accessibilityHidden(true)
 

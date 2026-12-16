@@ -11,7 +11,7 @@ struct ThreadRowLabel: View {
     var showsUnread = true
 
     var body: some View {
-        HStack(alignment: .top, spacing: Spacing.m) {
+        HStack(alignment: .top, spacing: Spacing.s) {
             StatusMark(state: row.mark, size: Self.markSize)
                 .frame(width: Self.markSize, height: Self.markSize)
                 .markOwner(row.id)
@@ -48,7 +48,7 @@ struct ThreadRowLabel: View {
 
     /// The origin line's height with its gap, so the mark stays beside the title.
     private static let originHeight: CGFloat = 18
-    private static let markSize: CGFloat = 20
+    private static let markSize = WorkLayout.gutter
 }
 
 extension ThreadRowState {

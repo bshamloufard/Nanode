@@ -364,3 +364,58 @@ enum SampleData {
         ]
     }
 }
+
+extension SampleData {
+    /// A long turn with tool retries, interleaved progress and repeated sleep events.
+    static func activityHistory() -> ThreadScreenState {
+        var thread = ciMondays()
+        thread.id = "activity-history"
+        thread.title = "Build a photo gallery"
+        thread.entries = [
+            .userMessage(UserMessageState(id: "prompt", text: "Can you build me a simple photo gallery?",
+                                          isSteer: false, fate: .taken))
+        ]
+        func call(_ category: WorkCategory, _ tool: String, _ title: String, _ input: String, failed: Bool = false) {
+            let id = String(thread.entries.count)
+            let step = StepState(id: id, title: title, status: failed ? .error : .ok, detail: input,
+                                 output: failed ? "The gallery is still loading." : nil, outputTruncated: false,
+                                 durationText: "42ms", exitCode: nil, terminalID: nil, tool: tool, category: category)
+            thread.entries.append(.steps(StepsState(id: id, steps: [step])))
+        }
+        func say(_ text: String) {
+            thread.entries.append(.agentText(AgentTextState(id: String(thread.entries.count), text: text, streaming: false)))
+        }
+        thread.entries.append(.reasoning(ReasoningState(id: "plan", text: "Inspect the project first.",
+                                                        streaming: false, durationText: "1s")))
+        call(.files, "read", "SKILL.md", "/workspace/SKILL.md")
+        call(.terminal, "bash", "List files", "pwd && ls -la")
+        say("I’ll put everything in one HTML file and check the layout on a narrow screen.")
+        call(.files, "write", "index.html", "/workspace/gallery/index.html")
+        say("The page is ready to preview.")
+        call(.terminal, "bash", "Start preview", "python3 -m http.server 8080")
+        call(.browser, "browser_open", "Open page", "http://localhost:8080/index.html")
+        call(.browser, "browser_eval", "Run a script in the page", "gallery.activeImage", failed: true)
+        call(.browser, "browser_snapshot", "Read the page", "Gallery")
+        say("The first image was still loading. I’ll check it again after the page settles.")
+        for check in ["Images", "Keyboard controls", "Swipe gestures", "Captions"] {
+            call(.browser, "browser_eval", "Run a script in the page", check)
+            call(.browser, "browser_screenshot", "Screenshot of the page", check)
+            say("\(check) checked.")
+        }
+        call(.terminal, "bash", "Stop preview", "kill $preview")
+        say("""
+        I built a responsive photo gallery in `/workspace/gallery/index.html`. Open it in any browser.
+
+        - **Browse** by swiping or using the arrow keys.
+        - **Zoom** by tapping a photo. Tap again to return to the grid.
+
+        I checked the layout on a narrow screen and tested keyboard navigation. The first preview loaded slowly, but the images appeared on the next check.
+        """)
+        thread.entries.append(.turnEnd(TurnEndState(id: "end", outcome: .completed, detail: "<$0.01 · 1m 11s")))
+        for i in 1...4 {
+            thread.entries.append(.quiet(QuietState(id: "pause-\(i)", text: "Machine paused", mono: false, isMachineRest: true)))
+        }
+        thread.entries.append(.quiet(QuietState(id: "off", text: "Machine shut down · work saved", mono: false, isMachineRest: true)))
+        return thread
+    }
+}

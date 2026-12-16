@@ -627,10 +627,10 @@ struct NoBackgroundWorkTests {
         let steps = [
             StepState(
                 id: "c1", title: "npm test", status: .ok, detail: "npm test", output: "1 failed",
-                outputTruncated: false, durationText: "200ms", exitCode: nil, terminalID: nil),
+                outputTruncated: false, durationText: "200ms", exitCode: nil, terminalID: nil, tool: "bash", category: .terminal),
             StepState(
                 id: "c2", title: "git diff", status: .ok, detail: "git diff", output: nil,
-                outputTruncated: false, durationText: "200ms", exitCode: nil, terminalID: nil),
+                outputTruncated: false, durationText: "200ms", exitCode: nil, terminalID: nil, tool: "bash", category: .terminal),
         ]
         let expected: [TimelineEntry] = [
             .userMessage(UserMessageState(id: "1", text: "Fix the test", isSteer: false, fate: .taken)),
@@ -654,5 +654,111 @@ struct NoBackgroundWorkTests {
         ])
         #expect(done.status == ThreadStatusState(tone: .done, mark: .done, text: "Done", since: nil))
         #expect(done.tasks == .none)
+    }
+}
+
+@Suite("Folded work groups")
+struct WorkSummaryTests {
+    @Test func onlySuccessfulWorkReadsAsDone() {
+        #expect([StepStatus.ok, .ok].workSummary == "Done")
+        #expect([StepStatus.interrupted].workSummary == "1 interrupted")
+        #expect([StepStatus.ok, .interrupted, .error, .ok].workSummary == "1 failed · 1 interrupted")
+    }
+
+    @Test func runningDoesNotHideFailures() {
+        let work: [StepStatus] = [.ok, .running, .error, .running, .interrupted]
+        #expect(work.workSummary == "2 running · 1 failed · 1 interrupted")
+    }
+}
+
+@Suite("Reading a turn")
+struct ThreadCompositionTests {
+    @Test func progressAndRetriesStayUnderOneDisclosure() throws {
+        var log = Log()
+        try log.startTurn("Build a sample page")
+        try log.think("t1", "Inspect the directory")
+        try log.run(.shell("s1", "pwd && ls -la"))
+        try log.think("t2", "Write the files")
+        for (id, path) in [("w1", "/site/a.html"), ("w2", "/site/b.css"), ("w3", "/site/a.html")] {
+            try log.run(Log.Call(id: id, title: path, tool: "write", channel: .files, input: ["path": .string(path)]))
+        }
+        try log.say("update", "Checking the result.")
+        try log.run(Log.Call(id: "b1", title: "Open", tool: "browser_open", channel: .browser,
+                             input: ["url": "http://localhost:8080/site/"]))
+        try log.run(Log.Call(id: "b2", title: "Capture", tool: "browser_screenshot", channel: .browser, input: [:]))
+        try log.run(.shell("s2", "echo finished"))
+        try log.say("answer", "The page is ready.")
+        try log.endTurn()
+
+        let entries = ThreadMapper.screen(log.inputs(), now: log.now).entries
+        let lines = ThreadLine.compose(entries)
+        guard lines.count == 3, case .event(.userMessage) = lines[0],
+              case .work(let work) = lines[1], case .event(.agentText(let response)) = lines[2] else {
+            Issue.record("Expected request, activity, answer")
+            return
+        }
+        #expect(work.id == entries[1].id)
+        #expect(work.notes.map(\.id) == ["thought:t1", "thought:t2", "update:update"])
+        #expect(work.categories[.files]?.map(\.id) == ["w1", "w2", "w3"])
+        #expect(work.categories[.terminal]?.map(\.number) == [1, 7])
+        #expect(work.categories[.browser]?.map(\.number) == [5, 6])
+        #expect(work.calls.first?.step.detail == "pwd && ls -la")
+        #expect(work.detail == "1s")
+        #expect(response.id == "answer")
+    }
+
+    @Test func machineRestEventsCoalesceWithoutHidingOtherNotices() {
+        func quiet(_ id: String, rest: Bool = true) -> TimelineEntry {
+            .quiet(QuietState(id: id, text: id, mono: false, isMachineRest: rest))
+        }
+        let lines = ThreadLine.compose([quiet("pause"), quiet("again"), quiet("push", rest: false),
+                                        quiet("pause2"), quiet("shutdown")])
+        #expect(lines.map(\.id) == ["quiet:again", "quiet:push", "quiet:shutdown"])
+    }
+
+    @Test func aFailedTurnNeverDisappearsAndTheLastMessageStaysVisible() throws {
+        var log = Log()
+        try log.startTurn()
+        try log.run(.shell("s", "pwd"))
+        try log.say("note", "I need your input")
+        let entries = ThreadMapper.screen(log.inputs(), now: log.now).entries
+        let end = TimelineEntry.turnEnd(TurnEndState(id: "e", outcome: .failed(message: "Timeout"), detail: nil))
+        let lines = ThreadLine.compose(entries + [end])
+        #expect(lines.suffix(2).map(\.id) == ["text:note", "turnEnd:e"])
+    }
+
+    @Test func mixedOutcomesAndInterveningEventsStayVisible() throws {
+        var log = Log()
+        try log.startTurn()
+        try log.run(.shell("s", "echo browser_screenshot"))
+        try log.run(.subagent("a", title: "Research", prompt: "Read documentation"))
+        try log.begin(.shell("r", "ls"))
+        let lines = ThreadLine.compose(ThreadMapper.screen(log.inputs(), now: log.now).entries)
+        guard lines.count == 4, case .work(let first) = lines[1],
+              case .event(.agents) = lines[2], case .work(let last) = lines[3] else {
+            Issue.record("An agent must have its own destination")
+            return
+        }
+        #expect(first.categories[.terminal]?.first?.id == "s")
+        #expect(last.calls.map(\.step.status) == [.running])
+    }
+}
+
+@Suite("Activity preview")
+struct ActivityPreviewTests {
+    @Test func longListsKeepExceptionsAndOpenDetailsInSequence() throws {
+        var log = Log()
+        try log.startTurn()
+        for index in 1...10 { try log.run(.shell(String(index), "pwd")) }
+        let entries = ThreadMapper.screen(log.inputs(), now: log.now).entries
+        var steps = WorkSequence(id: "history", entries: entries[...]).calls.map(\.step)
+        steps[1].status = .error
+        steps[3].status = .running
+        steps[6].status = .interrupted
+        let calls = WorkSequence(id: "retries", entries: [.steps(StepsState(id: "s", steps: steps))]).calls
+        let preview = WorkSequence.Call.preview(calls, keeping: ["5"])
+        #expect(preview.map(\.number) == [1, 2, 4, 5, 7, 9, 10])
+        let short = Array(calls.prefix(5))
+        #expect(WorkSequence.Call.preview(short, keeping: []) == short)
     }
 }

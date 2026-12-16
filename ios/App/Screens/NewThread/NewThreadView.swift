@@ -191,19 +191,10 @@ struct NewThreadView: View {
                 Button {
                     selectThread(row.id)
                 } label: {
-                    VStack(alignment: .leading, spacing: Spacing.xxs) {
-                        Text(row.title)
-                            .type(.rowTitle)
-                            .foregroundStyle(Palette.text)
-                            .lineLimit(2)
-                        Text(row.subtitle)
-                            .type(.subtitle)
-                            .foregroundStyle(Palette.textSecondary)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, Layout.rowPadding)
-                    .padding(.vertical, Spacing.m)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    ThreadRowLabel(row: row)
+                        .padding(.horizontal, Layout.rowPadding)
+                        .padding(.vertical, Spacing.m)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.row())
                 .riseOnAppear(delay: 0.05 + Double(index) * 0.07)

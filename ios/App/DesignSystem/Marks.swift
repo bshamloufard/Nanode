@@ -63,9 +63,9 @@ struct StageRow<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
-        HStack(alignment: .top, spacing: Spacing.m) {
+        HStack(alignment: .top, spacing: Spacing.s) {
             StatusMark(state: mark, size: StepMark.size, helpers: helpers)
-                .frame(width: StepMark.size, height: StepMark.size)
+                .frame(width: WorkLayout.gutter, height: StepMark.size)
                 .padding(.top, 1)
             content.frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -167,7 +167,7 @@ struct CallTrail: View {
 // MARK: - A tag
 
 /// A small capsule naming a kind: where an input came from ("CI",
-/// "THREAD"), how a subagent started ("FORK"). Grey, like every badge.
+/// "THREAD"). Grey, like every badge.
 struct Tag: View {
     let text: String
 

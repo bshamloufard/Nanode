@@ -66,6 +66,7 @@ final class DemoAppModel: AppModel {
         case "signin": session = .signedOut(SignInState(server: demoServer, lastEmail: nil))
         case "notallowed": session = .notAllowed(email: SampleData.account, server: SampleData.server)
         case "new": break
+        case "activity-history": thread = SampleData.activityHistory()
         case "run": startDemo(text: "Retry the Safari checkout flake", repo: SampleData.repos[0], jumpTo: .sent)
         case "decision": startDemo(text: "Retry the Safari checkout flake", repo: SampleData.repos[0], jumpTo: .decision)
         case "done", "idle":

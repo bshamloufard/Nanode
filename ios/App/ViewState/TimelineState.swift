@@ -117,6 +117,8 @@ nonisolated struct StepState: Identifiable, Sendable, Equatable {
     var terminalID: String?
     /// The background task this step started (for "open output").
     var taskID: String? = nil
+    var tool: String? = nil
+    var category: WorkCategory = .other
 }
 
 nonisolated enum StepStatus: Sendable, Hashable {
@@ -152,6 +154,7 @@ nonisolated struct ApprovalDetail: Sendable, Hashable {
     var label: String
     var value: String
     var mono: Bool
+    var isMachineRest = false
 }
 
 nonisolated enum ApprovalResolution: Sendable, Hashable {
@@ -212,6 +215,7 @@ nonisolated struct QuietState: Identifiable, Sendable, Equatable {
     var text: String
     /// Set for lines made of identifiers ("pushed main in acme/web abc123→def456").
     var mono: Bool
+    var isMachineRest = false
 }
 
 /// How a turn ended.
@@ -227,4 +231,19 @@ nonisolated enum TurnOutcome: Sendable, Hashable {
     /// "Stopped by you", "Stopped: turn limit reached".
     case stopped(reason: String)
     case failed(message: String)
+}
+
+/// Compact enough to read while a group is folded. Count all exceptions,
+/// including simultaneous failures and interruptions.
+nonisolated extension Collection where Element == StepStatus {
+    var workSummary: String {
+        let running = count { $0 == .running }
+        let failed = count { $0 == .error }
+        let stopped = count { $0 == .interrupted }
+        var parts = [String]()
+        if running > 0 { parts.append("\(running) running") }
+        if failed > 0 { parts.append("\(failed) failed") }
+        if stopped > 0 { parts.append("\(stopped) interrupted") }
+        return parts.isEmpty ? "Done" : parts.joined(separator: " · ")
+    }
 }

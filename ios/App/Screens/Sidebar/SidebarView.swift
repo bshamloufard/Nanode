@@ -53,9 +53,9 @@ final class SidebarView: UIView, UIScrollViewDelegate {
         let bottom = tools.bottomAnchor.constraint(equalTo: keyboardLayoutGuide.topAnchor, constant: -6)
         bottom.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            tools.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
-            tools.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
-            tools.heightAnchor.constraint(equalToConstant: 48),
+            tools.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Layout.edge),
+            tools.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Layout.edge),
+            tools.heightAnchor.constraint(equalToConstant: Layout.fieldHeight),
             tools.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -38),
             bottom
         ])
@@ -124,8 +124,8 @@ final class SidebarView: UIView, UIScrollViewDelegate {
         let listWidth = w - 38
         list.subviews.forEach { $0.removeFromSuperview() }
 
-        var y = top + 52
-        func add(_ row: SidebarRow, height: CGFloat = 48) {
+        var y = top + Layout.tapTarget
+        func add(_ row: SidebarRow, height: CGFloat = Layout.fieldHeight) {
             row.frame = CGRect(x: 12, y: y - height / 2, width: listWidth - 24, height: height)
             list.addSubview(row)
             row.layoutIfNeeded()
@@ -137,8 +137,8 @@ final class SidebarView: UIView, UIScrollViewDelegate {
             add(SidebarRow("GitHub", style: .shortcut) { [weak self] in
                 self?.endEditing(true)
                 self?.onGitHub?()
-            }, height: 56)
-            y += 20
+            })
+            y += Spacing.s
         }
         let rows = filter.isEmpty ? state.rows : state.rows.filter { $0.title.localizedCaseInsensitiveContains(filter) }
         if rows.isEmpty {
@@ -151,7 +151,7 @@ final class SidebarView: UIView, UIScrollViewDelegate {
             for row in members {
                 add(threadRow(row, selected: row.id == state.selectedID))
             }
-            y += 24
+            y += Spacing.m
         }
         list.frame = CGRect(x: 0, y: 0, width: listWidth, height: y - 26)
         scroll.contentSize = CGSize(width: w, height: list.bounds.height)

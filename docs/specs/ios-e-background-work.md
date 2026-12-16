@@ -163,20 +163,17 @@ this task's output went with it"), not found, unavailable (retry),
 offline. "Stop task" while it runs: one tap, "Stopping…", safe to
 repeat.
 
-**The Agents card** (`AgentsCard`): header "Agents" and, on the right,
-"2 of 3 working", then "3 done" or "1 of 4 failed" (one agent:
-"Working", "Done", "Failed"). One row per subagent in call
-order: the step mark; the title (two lines at most) with a `FORK` tag;
-the clock while it runs, the duration after. Under the title, the
-latest call's title in mono while it runs ("Starting…" before the
-first), then the first two lines of the result as plain words, or of
-the error. Under
-that the trail: a mark per call, grey done, the agent's colour running,
-failed red; past 32, the last 32 and "+N". Tap a row: its sheet.
+**The agents group** (`AgentsCard`) uses the [thread activity layout](../ios-thread.md).
+Its heading counts the agents and summarizes running, failed and interrupted
+work. Tap to reveal the rows. Each assignment stays in launch order with a
+status mark, a title of up to three lines and a preview of its latest call
+or result. The line below shows state, step count, fork origin and time
+when available. Tap a row to open its sheet.
 
-**The agent sheet**: the status, the title, "Started from this thread's
-context" or "Started fresh" and the count of steps; "Task" (the prompt,
-collapsed); the Steps card of its calls; "Result" as Markdown.
+**The agent sheet** shows the status and, when space permits, a history
+of up to 32 calls with a count of older calls. The title and origin come
+next. Expand Assignment to see the prompt or open the activity and select a step to read its command
+and output. The result follows the steps.
 
 **The started-thread card**: header "Started a thread", "Runs by
 itself"; under it the child as a thread row (dot, title, status line).

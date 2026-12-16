@@ -41,12 +41,13 @@ struct TimelineList: View, Equatable {
     }
 
     var body: some View {
+        let lines = ThreadLine.compose(entries)
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: Spacing.xl) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 if hasOlder || isLoadingOlder {
                     olderLoader
                 }
-                ForEach(entries) { entry in
+                ForEach(lines.enumerated(), id: \.element.id) { index, entry in
                     TimelineRow(entry: entry, handlers: handlers)
                         .equatable()
                         // A row spans the scroll view and keeps its margin
@@ -54,25 +55,55 @@ struct TimelineList: View, Equatable {
                         // older entries load in without a jump) by scrolling
                         // to its frame, which lines up its leading edge too.
                         .padding(.horizontal, Layout.edge)
-                        .transition(.rise)
+                        .padding(.top, gap(before: index, in: lines))
+                        .transition(reduceMotion ? .opacity : .rise)
                 }
                 if let status, status.isUnderWay {
                     ActivityRow(status: status, openTask: handlers.openTask)
                         .padding(.horizontal, Layout.edge)
-                        .transition(.rise)
+                        .padding(.top, Spacing.l)
+                        .transition(reduceMotion ? .opacity : .rise)
                 }
-                // With the stack's spacing, the room below the last entry.
-                ScrollEnd(height: Spacing.xxl - Spacing.xl)
+                ScrollEnd(height: Spacing.xxl)
             }
             .scrollTargetLayout()
             .padding(.top, Spacing.s)
-            .animation(Motion.rise(reduced: reduceMotion), value: entries.count)
+            .animation(Motion.rise(reduced: reduceMotion), value: entries.last?.id)
             .animation(Motion.rise(reduced: reduceMotion), value: status?.isUnderWay)
         }
         .followsEnd(position: $position, following: $pinned, shown: entries)
+        .defaultScrollAnchor(.bottom, for: .initialOffset)
         .defaultScrollAnchor(.top, for: .alignment)
         .scrollIndicators(.hidden)
         .scrollDismissesKeyboard(.interactively)
+    }
+
+    /// Disclosure and task rows already include a full tap target. Keep
+    /// related events close, leaving the largest pause for a new request.
+    private func gap(before index: Int, in lines: [ThreadLine]) -> CGFloat {
+        guard index > 0 else { return 0 }
+        let previousLine = lines[index - 1]
+        let previous = previousLine.event
+        guard let entry = lines[index].event else {
+            return previousLine.isWork ? 0 : Spacing.l
+        }
+        switch entry {
+        case .reasoning(let thought) where thought.streaming: return 0
+        case .changes(let changes) where changes.files?.isEmpty != false: return 0
+        case .userMessage:
+            if case .userMessage = previous { return Spacing.s }
+            return Spacing.xxl
+        case .trigger: return Spacing.xxl
+        case .turnEnd, .changes: return Spacing.m
+        case .artifact:
+            if case .artifact = previous { return Spacing.s }
+        case .startedThread:
+            if case .startedThread = previous { return Spacing.s }
+        default: break
+        }
+        if lines[index].isWork && previousLine.isWork { return 0 }
+        if lines[index].isWork || previousLine.isWork { return Spacing.s }
+        return Spacing.xl
     }
 
     private var olderLoader: some View {
@@ -94,12 +125,20 @@ struct TimelineList: View, Equatable {
 
 /// One entry. `Equatable` on the entry alone: handlers are stable in effect.
 struct TimelineRow: View, Equatable {
-    let entry: TimelineEntry
+    let entry: ThreadLine
     let handlers: TimelineHandlers
 
     nonisolated static func == (a: TimelineRow, b: TimelineRow) -> Bool { a.entry == b.entry }
 
     var body: some View {
+        switch entry {
+        case .event(let event): row(event)
+        case .work(let sequence):
+            StepsCard(sequence: sequence, openTerminal: handlers.openTerminal, openTask: handlers.openTask)
+        }
+    }
+
+    @ViewBuilder private func row(_ entry: TimelineEntry) -> some View {
         switch entry {
         case .userMessage(let s): UserBubble(state: s)
         case .trigger(let s): TriggerRow(state: s)
@@ -121,6 +160,20 @@ struct TimelineRow: View, Equatable {
         case .agents(let s): AgentsCard(state: s, open: handlers.openAgent)
         case .taskMoment(let s): TaskMomentRow(state: s, open: handlers.openTask)
         case .startedThread(let s): StartedThreadCard(state: s, open: handlers.openThread)
+        }
+    }
+}
+
+private extension ThreadLine {
+    var event: TimelineEntry? {
+        if case .event(let entry) = self { return entry }
+        return nil
+    }
+
+    var isWork: Bool {
+        switch self {
+        case .work, .event(.agents), .event(.reasoning), .event(.taskMoment): true
+        default: false
         }
     }
 }

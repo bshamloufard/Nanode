@@ -13,31 +13,35 @@ final class SidebarRow: UIButton {
 
     init(_ title: String, style: Style, action: (() -> Void)? = nil) {
         switch style {
-        case .shortcut: textInset = 60
-        case .active: textInset = 44
-        default: textInset = 16
+        case .shortcut, .active: textInset = Spacing.l + WorkLayout.inset
+        default: textInset = Spacing.l
         }
         super.init(frame: .zero)
-        layer.cornerRadius = 15
+        layer.cornerRadius = Radius.row
         let foreground = UIColor(Palette.text)
-        let large = style == .shortcut
+        let type: TypeStyle = switch style {
+        case .heading: .callout
+        case .shortcut: .headline
+        default: .body
+        }
         titleView.text = title
-        let font = UIFont.systemFont(ofSize: large ? 24 : 17, weight: large || style == .heading ? .medium : .regular)
-        titleView.font = UIFontMetrics(forTextStyle: large ? .title2 : .body)
-            .scaledFont(for: font, maximumPointSize: large ? 30 : 23)
+        let font = UIFont.systemFont(ofSize: type.size, weight: style == .shortcut || style == .heading ? .medium : .regular)
+        titleView.font = UIFontMetrics(forTextStyle: style == .heading ? .callout : .body)
+            .scaledFont(for: font, maximumPointSize: 23)
         titleView.adjustsFontForContentSizeCategory = true
-        titleView.textColor = style == .message ? UIColor(Palette.textSecondary) : foreground
+        titleView.textColor = style == .heading || style == .message ? UIColor(Palette.textSecondary) : foreground
         titleView.lineBreakMode = .byClipping
         addSubview(titleView)
-        if large {
+        if style == .shortcut {
             let icon = UIImageView(image: UIImage(systemName: "arrow.triangle.branch",
-                withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: .semibold)))
-            icon.center = CGPoint(x: 30, y: 28)
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: IconSize.medium.points, weight: .medium)))
+            icon.center = CGPoint(x: Spacing.l + WorkLayout.gutter / 2, y: Layout.fieldHeight / 2)
             icon.tintColor = foreground
             addSubview(icon)
         } else if style == .active {
             let view = StatusMarkView()
-            view.frame = CGRect(x: 16, y: 14, width: 20, height: 20)
+            view.frame = CGRect(x: Spacing.l, y: (Layout.fieldHeight - WorkLayout.gutter) / 2,
+                                width: WorkLayout.gutter, height: WorkLayout.gutter)
             addSubview(view)
             mark = view
         }
@@ -63,8 +67,10 @@ final class SidebarRow: UIButton {
         accessibilityLabel = row.accessibilityText
         accessibilityIdentifier = "thread.\(row.id)"
         accessibilityTraits = selected ? [.button, .selected] : .button
+        isSelected = selected
+        updateFill()
         unread.isHidden = !row.unread
-        mark?.show(row.mark, helpers: 0, owner: MarkOwner(id: row.id), size: 20, frame: .live)
+        mark?.show(row.mark, helpers: 0, owner: MarkOwner(id: row.id), size: WorkLayout.gutter, frame: .live)
     }
 
     override func layoutSubviews() {
@@ -108,8 +114,10 @@ final class SidebarRow: UIButton {
     }
 
     override var isHighlighted: Bool {
-        didSet {
-            backgroundColor = isHighlighted ? UIColor(Palette.fillQuiet) : .clear
-        }
+        didSet { updateFill() }
+    }
+
+    private func updateFill() {
+        backgroundColor = isHighlighted ? UIColor(Palette.fill) : isSelected ? UIColor(Palette.fillQuiet) : .clear
     }
 }

@@ -46,14 +46,12 @@ final class SidebarTools: UIView {
         search.addTarget(self, action: #selector(submit), for: .editingDidEndOnExit)
 
         create.accessibilityLabel = "New thread"
-        create.tintColor = UIColor(Palette.onPrimary)
-        create.setImage(UIImage(systemName: "square.and.pencil",
-            withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: .medium)), for: .normal)
-        create.backgroundColor = foreground
-        create.layer.cornerRadius = 24
+        create.tintColor = foreground
+        create.setImage(UIImage(systemName: "plus",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: IconSize.large.points, weight: .medium)), for: .normal)
 
-        let stack = UIStackView(arrangedSubviews: [pill(account), pill(search), create])
-        stack.spacing = 10
+        let stack = UIStackView(arrangedSubviews: [pill(account), pill(search), pill(create)])
+        stack.spacing = Spacing.s
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         addSubview(alert)
@@ -84,7 +82,7 @@ final class SidebarTools: UIView {
     private func pill(_ control: UIControl) -> UIView {
         let glass = UIVisualEffectView(effect: UIGlassEffect(style: .regular))
         glass.cornerConfiguration = .capsule()
-        glass.contentView.layer.cornerRadius = 24
+        glass.contentView.layer.cornerRadius = Layout.fieldHeight / 2
         glass.contentView.backgroundColor = UIColor(Palette.fillQuiet)
         control.translatesAutoresizingMaskIntoConstraints = false
         glass.contentView.addSubview(control)

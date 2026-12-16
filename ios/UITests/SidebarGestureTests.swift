@@ -119,7 +119,11 @@ final class SidebarGestureTests: XCTestCase {
         let composer = app.textViews["Steer the agent"]
         composer.tap()
         composer.typeText("Keep this draft")
-        app.swipeRight()
+        // On shorter phones the center of the screen is inside the text
+        // view, where horizontal drags belong to the insertion point.
+        let left = app.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.30))
+        let right = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.30))
+        left.press(forDuration: 0.05, thenDragTo: right, withVelocity: 900, thenHoldForDuration: 0)
         XCTAssertTrue(app.buttons["New thread"].waitForExistence(timeout: 3))
         XCTAssertFalse(app.keyboards.firstMatch.exists)
         app.swipeLeft()

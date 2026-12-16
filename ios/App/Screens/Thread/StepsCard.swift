@@ -1,49 +1,200 @@
 import SwiftUI
 
-/// A run of tool calls in the prototype's "Plan" card language. There is no
-/// plan behind it: each row is a step the agent took. Tap a row for its
-/// command and the tail of its output.
+private extension WorkCategory {
+    var symbol: String {
+        switch self {
+        case .files: "doc.on.doc"
+        case .browser: "globe"
+        case .terminal: "terminal"
+        case .computer: "desktopcomputer"
+        case .other: "wrench.and.screwdriver"
+        }
+    }
+}
+
 struct StepsCard: View {
-    let state: StepsState
-    /// A step that ran in a terminal offers it ("Open in terminal").
-    var openTerminal: (String) -> Void = { _ in }
-    /// A step that started a background task offers its output.
-    var openTask: (String) -> Void = { _ in }
+    let sequence: WorkSequence
+    let openTerminal: (String) -> Void
+    let openTask: (String) -> Void
+
+    init(sequence: WorkSequence, openTerminal: @escaping (String) -> Void, openTask: @escaping (String) -> Void) {
+        self.sequence = sequence
+        self.openTerminal = openTerminal
+        self.openTask = openTask
+    }
+
+    init(state: StepsState, openTerminal: @escaping (String) -> Void, openTask: @escaping (String) -> Void) {
+        self.init(sequence: WorkSequence(id: state.id, entries: [.steps(state)]),
+                  openTerminal: openTerminal, openTask: openTask)
+    }
+
+    // Keep the reader's place across folds and incoming calls.
+    @State private var open = false
+    @State private var categories: Set<WorkCategory> = []
+    @State private var showNotes = false
+    @State private var fullHistory: Set<WorkCategory> = []
     @State private var expanded: Set<String> = []
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var failures: Int { state.steps.filter { $0.status == .error }.count }
-    private var running: Bool { state.steps.contains { $0.status == .running } }
+    private var motion: Animation? { reduceMotion ? nil : Motion.disclose }
+
+    var body: some View {
+        let count = sequence.calls.count
+        VStack(alignment: .leading, spacing: 0) {
+            WorkHeading(symbol: "clock.arrow.circlepath", title: count == 1 ? "1 step" : "\(count) steps",
+                        statuses: sequence.calls.map(\.step.status), detail: sequence.detail, expanded: open) {
+                withAnimation(motion) { open.toggle() }
+            }
+            if open {
+                contents
+                    .padding(.horizontal, Spacing.m)
+                    .padding(.vertical, Spacing.xs)
+                    .background(Palette.card, in: .rounded(Radius.inset))
+                    .padding(.bottom, Spacing.s)
+                    .transition(.opacity)
+            }
+        }
+    }
+
+    @ViewBuilder private var contents: some View {
+        let groups = sequence.categories
+        VStack(alignment: .leading, spacing: 0) {
+            if groups.count == 1 && sequence.notes.isEmpty {
+                calls(sequence.calls)
+            } else {
+                ForEach(WorkCategory.allCases) { category in
+                    if let group = groups[category] {
+                        let visible = categories.contains(category)
+                        WorkHeading(symbol: category.symbol, title: category.rawValue,
+                                    statuses: group.map(\.step.status), detail: String(group.count), expanded: visible) {
+                            withAnimation(motion) {
+                                if visible { categories.remove(category) } else { categories.insert(category) }
+                            }
+                        }
+                        if visible { calls(group).transition(.opacity) }
+                    }
+                }
+                if !sequence.notes.isEmpty {
+                    WorkHeading(symbol: "text.alignleft", title: "Progress", detail: String(sequence.notes.count),
+                                expanded: showNotes) {
+                        withAnimation(motion) { showNotes.toggle() }
+                    }
+                    if showNotes { notes.transition(.opacity) }
+                }
+            }
+        }
+    }
+
+    private var notes: some View {
+        VStack(alignment: .leading, spacing: Spacing.m) {
+            ForEach(sequence.notes) { note in
+                switch note {
+                case .thought(let thought):
+                    ReasoningRow(state: thought)
+                case .update(let text, let number):
+                    HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
+                        StepNumber(number: number)
+                            .accessibilityLabel(number == 0 ? "Before starting" : "After step \(number)")
+                        MarkdownText(source: text.text, secondary: true)
+                    }
+                }
+            }
+        }
+        .padding(.bottom, Spacing.m)
+    }
+
+    private func calls(_ group: [WorkSequence.Call]) -> some View {
+        let category = group.first?.step.category ?? .other
+        let full = fullHistory.contains(category)
+        let preview = WorkSequence.Call.preview(group, keeping: expanded)
+        return VStack(alignment: .leading, spacing: 0) {
+            ForEach(full ? group : preview) { call in
+                let isOpen = expanded.contains(call.id)
+                StepRow(step: call.step, number: call.number, expanded: isOpen,
+                        openTerminal: openTerminal, openTask: openTask) {
+                    withAnimation(motion) {
+                        if isOpen { expanded.remove(call.id) } else { expanded.insert(call.id) }
+                    }
+                }
+            }
+            if preview.count < group.count {
+                Button {
+                    withAnimation(motion) {
+                        if full { fullHistory.remove(category) } else { fullHistory.insert(category) }
+                    }
+                } label: {
+                    Text(full ? "Show fewer steps" : "Show all \(group.count) steps")
+                        .type(.label).foregroundStyle(Palette.textSecondary)
+                        .padding(.leading, WorkLayout.inset)
+                        .frame(maxWidth: .infinity, minHeight: Layout.tapTarget, alignment: .leading)
+                }
+                .buttonStyle(.press(.row))
+            }
+        }
+    }
+}
+
+private struct StepNumber: View {
+    let number: Int
+
+    var body: some View {
+        Text(number == 0 ? "–" : String(number))
+            .type(.caption).monospacedDigit()
+            .foregroundStyle(Palette.textTertiary)
+            .frame(minWidth: WorkLayout.gutter)
+    }
+}
+
+private struct StepRow: View {
+    let step: StepState
+    let number: Int
+    let expanded: Bool
+    let openTerminal: (String) -> Void
+    let openTask: (String) -> Void
+    let toggle: () -> Void
+
+    private var expandable: Bool {
+        step.detail != nil || step.output?.isEmpty == false || step.taskID != nil || step.terminalID != nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            CardHeader("Steps") {
-                if failures > 0 {
-                    // The failed rows carry the mark; the count is words.
-                    Text(failures == 1 ? "1 failed" : "\(failures) failed").foregroundStyle(Palette.textSecondary)
-                } else if !running {
-                    Text(state.steps.count == 1 ? "1 step" : "\(state.steps.count) steps")
+            Button(action: toggle) {
+                HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
+                    StepNumber(number: number)
+                    Text(step.shortTitle)
+                        .type(.callout, weight: step.status == .running ? .medium : .regular)
+                        .foregroundStyle(titleColor)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(expanded || !expandable ? nil : 2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    statusText
+                        .type(.caption)
+                        .monospacedDigit()
+                        .layoutPriority(1)
+                    if expandable { WorkChevron(expanded: expanded) }
                 }
+                .frame(minHeight: Layout.tapTarget)
+                .contentShape(Rectangle())
             }
-
-            ForEach(state.steps) { step in
-                VStack(alignment: .leading, spacing: 0) {
-                    StepRow(step: step, expanded: expanded.contains(step.id)) {
-                        withAnimation(Motion.rise(reduced: reduceMotion)) {
-                            if expanded.contains(step.id) { expanded.remove(step.id) } else { expanded.insert(step.id) }
-                        }
-                    }
-                    if expanded.contains(step.id), let taskID = step.taskID {
+            .buttonStyle(.press(.row, dimsWhenDisabled: false))
+            .disabled(!expandable)
+            .accessibilityLabel("\(step.shortTitle), \(statusWord), step \(number)")
+            .accessibilityValue(expandable ? (expanded ? "Expanded" : "Collapsed") : "")
+            if expanded {
+                VStack(alignment: .leading, spacing: Spacing.s) {
+                    expandedDetail
+                    if let taskID = step.taskID {
                         chip("Open output", systemImage: "text.alignleft") { openTask(taskID) }
-                    } else if expanded.contains(step.id), let terminalID = step.terminalID {
+                    } else if let terminalID = step.terminalID {
                         chip("Open in terminal", systemImage: "terminal") { openTerminal(terminalID) }
                     }
                 }
-                .transition(.rise)
+                .padding(.leading, WorkLayout.inset)
+                .padding(.bottom, Spacing.s)
+                .transition(.opacity)
             }
         }
-        .card(padding: CardHeader<EmptyView>.rowsInset)
-        .animation(Motion.rise(reduced: reduceMotion), value: state.steps.map(\.id))
     }
 
     /// Where an expanded step leads: its terminal, or its task's output.
@@ -52,54 +203,7 @@ struct StepsCard: View {
             ChipLabel(text: title, systemImage: systemImage)
         }
         .buttonStyle(.press())
-        .padding(.leading, StepRow.textInset)
-        .padding(.bottom, Spacing.xs)
-        .transition(.rise)
-    }
-}
-
-private struct StepRow: View {
-    let step: StepState
-    let expanded: Bool
-    let toggle: () -> Void
-
-    private var expandable: Bool { step.detail != nil || step.output != nil || step.taskID != nil }
-
-    /// Where a row's text starts: past the dot.
-    static let textInset = Layout.rowPadding + StepMark.size + Spacing.m
-
-    var body: some View {
-        Button(action: toggle) {
-            HStack(alignment: .top, spacing: Spacing.m) {
-                StepMark(status: step.status)
-                    .padding(.top, 1)
-                VStack(alignment: .leading, spacing: Spacing.xs) {
-                    HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
-                        Text(step.title)
-                            .type(.rowTitle)
-                            .foregroundStyle(titleColor)
-                            .multilineTextAlignment(.leading)
-                            .lineLimit(expanded ? nil : 2)
-                        Spacer(minLength: 0)
-                        statusText
-                            .type(.caption, weight: .medium)
-                    }
-                    if expanded {
-                        expandedDetail
-                            .transition(.rise)
-                    }
-                }
-            }
-            .padding(.horizontal, Layout.rowPadding)
-            .padding(.vertical, Spacing.m)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .buttonStyle(.row())
-        .disabled(!expandable)
-        .animation(Motion.tone, value: step.status)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(step.title), \(statusWord)")
-        .accessibilityHint(expandable ? (expanded ? "Hides the command" : "Shows the command and its output") : "")
+        .transition(.opacity)
     }
 
     private var titleColor: Color {
@@ -117,11 +221,11 @@ private struct StepRow: View {
         case .running:
             Text("Running").foregroundStyle(Palette.textSecondary)
         case .ok:
-            if let d = step.durationText { Text(d).foregroundStyle(Palette.textFaint) }
+            if let d = step.durationText { Text(d).foregroundStyle(Palette.textTertiary) }
         case .error:
-            Text(step.exitCode.map { "Exit \($0)" } ?? "Failed").foregroundStyle(Palette.textSecondary)
+            Text(step.exitCode.map { "Exit \($0)" } ?? "Failed").foregroundStyle(Tone.failed.color)
         case .interrupted:
-            Text("Interrupted").foregroundStyle(Palette.textFaint)
+            Text("Interrupted").foregroundStyle(Palette.textTertiary)
         }
     }
 
@@ -134,33 +238,27 @@ private struct StepRow: View {
         }
     }
 
-    private var expandedDetail: some View {
-        VStack(alignment: .leading, spacing: Spacing.xs) {
-            if let detail = step.detail {
-                Text(detail)
-                    .type(.monoSmall)
-                    .foregroundStyle(Palette.textStrong)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .well()
-            }
-            if let output = step.output, !output.isEmpty {
-                VStack(alignment: .leading, spacing: Spacing.xs) {
-                    if step.outputTruncated {
-                        Text("… earlier output trimmed")
-                            .type(.monoTiny)
-                            .foregroundStyle(Palette.textFaint)
-                    }
-                    Text(output)
-                        .type(.monoSmall)
-                        .foregroundStyle(Palette.textSecondary)
-                        .textSelection(.enabled)
-                        .lineLimit(40)
+    @ViewBuilder private var expandedDetail: some View {
+        if step.detail != nil || step.output?.isEmpty == false {
+            VStack(alignment: .leading, spacing: Spacing.s) {
+                if let input = step.detail {
+                    field("Input", input)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .well()
+                if let output = step.output, !output.isEmpty {
+                    if step.detail != nil { Rectangle().fill(Palette.hairline).frame(height: 1) }
+                    field(step.outputTruncated ? "Output · earlier lines trimmed" : "Output", output)
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .panel(padding: Spacing.m)
         }
-        .padding(.top, Spacing.xs)
+    }
+
+    private func field(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: Spacing.xs) {
+            Text(label).type(.caption).foregroundStyle(Palette.textTertiary)
+            Text(value).type(.monoSmall).foregroundStyle(Palette.textStrong)
+                .textSelection(.enabled)
+        }
     }
 }

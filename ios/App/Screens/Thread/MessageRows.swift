@@ -144,27 +144,18 @@ struct TriggerRow: View {
 /// thread's live row says "Thinking", so the row waits for the whole thought.
 struct ReasoningRow: View {
     let state: ReasoningState
-    @State private var expanded = false
 
     var body: some View {
         if !state.streaming {
-            VStack(alignment: .leading, spacing: Spacing.xs) {
-                DisclosureButton(
-                    ["Thought", state.durationText].compactMap { $0 }.joined(separator: " "), expanded: expanded
-                ) {
-                    withAnimation(Motion.rise()) { expanded.toggle() }
-                }
-                .disabled(state.text.isEmpty)
-                .accessibilityHint(expanded ? "Hides the reasoning" : "Shows the reasoning")
-
-                if expanded {
-                    Text(state.text)
-                        .type(.callout, weight: .regular)
-                        .lineSpacing(3)
-                        .foregroundStyle(Palette.textSecondary)
-                        .textSelection(.enabled)
-                        .transition(.rise)
-                }
+            WorkGroup(symbol: "ellipsis.bubble", title: state.durationText.map { "Thought for \($0)" } ?? "Thought",
+                      canExpand: !state.text.isEmpty, expanded: false) {
+                Text(state.text)
+                    .type(.callout, weight: .regular)
+                    .lineSpacing(3)
+                    .foregroundStyle(Palette.textSecondary)
+                    .textSelection(.enabled)
+                    .padding(.leading, WorkLayout.inset)
+                    .padding(.bottom, Spacing.s)
             }
         }
     }
@@ -261,7 +252,13 @@ struct TurnEndRow: View {
     var body: some View {
         switch state.outcome {
         case .completed:
-            StatusLabel("Done", tone: .done, mark: .status(.done), detail: state.detail)
+            HStack(spacing: Spacing.s) {
+                WorkGlyph(name: "checkmark")
+                Text(state.detail ?? "Done").type(.caption).monospacedDigit()
+                    .foregroundStyle(Palette.textTertiary)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(["Done", state.detail].compactMap { $0 }.joined(separator: ", "))
         case .stopped(let reason):
             StatusLabel(reason, tone: .idle, mark: .status(.stop), detail: state.detail)
         case .failed(let message):

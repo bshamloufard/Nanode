@@ -17,10 +17,7 @@ struct StartedThreadCard: View {
                 Button { open(state.threadID) } label: {
                     HStack(alignment: .center, spacing: Spacing.s) {
                         ThreadRowLabel(row: row, showsOrigin: false, showsUnread: false)
-                        Image(systemName: "chevron.right")
-                            .icon(.micro)
-                            .foregroundStyle(Palette.textFaint)
-                            .accessibilityHidden(true)
+                        WorkChevron()
                     }
                     .padding(.horizontal, Layout.rowPadding)
                     .padding(.vertical, Spacing.m)

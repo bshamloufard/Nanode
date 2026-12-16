@@ -258,7 +258,8 @@ nonisolated enum ThreadMapper {
             case .threadState(let change):
                 if let text = stateLine(change) {
                     flushSteps()
-                    add(.quiet(QuietState(id: String(entry.seq), text: text, mono: false)))
+                    add(.quiet(QuietState(id: String(entry.seq), text: text, mono: false,
+                                          isMachineRest: change.state == .warm || change.state == .cold)))
                 }
 
             case .restored:
@@ -764,6 +765,13 @@ nonisolated enum ThreadMapper {
         // known at all.
         let task = call.tool != "task_start" ? nil : call.input["title"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
         let title = task.map { "Start \($0)" } ?? (item.item.title.isEmpty ? call.tool : item.item.title)
+        let category: WorkCategory = switch call.channel {
+        case .shell: .terminal
+        case .files: .files
+        case .browser: .browser
+        case .pixels, .accessibility: .computer
+        default: .other
+        }
         return StepState(
             id: item.item.id, title: title,
             status: stepStatus(item.state, tool: call.status),
@@ -771,7 +779,8 @@ nonisolated enum ThreadMapper {
             output: (output?.isEmpty ?? true) ? nil : output,
             outputTruncated: call.output?.truncated ?? false,
             durationText: call.durationMs.map(durationText),
-            exitCode: call.exitCode, terminalID: call.terminalID, taskID: taskID)
+            exitCode: call.exitCode, terminalID: call.terminalID, taskID: taskID,
+            tool: call.tool.lowercased(), category: category)
     }
 
     /// A `run_subagent` call (channel `agent`): its input is `{title,
@@ -811,7 +820,7 @@ nonisolated enum ThreadMapper {
     /// The command of a shell call, or the call's input as compact JSON.
     private static func inputLine(_ input: JSONValue) -> String? {
         if case .object(let fields) = input {
-            for key in ["command", "cmd", "path", "url"] {
+            for key in ["command", "cmd", "path", "file_path", "notebook_path", "url"] {
                 if case .string(let value)? = fields[key], !value.isEmpty { return value }
             }
             if fields.isEmpty { return nil }
