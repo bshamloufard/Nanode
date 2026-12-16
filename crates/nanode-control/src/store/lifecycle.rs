@@ -327,12 +327,35 @@ const STARTABLE: &str = "w.waiting_for_slot_at IS NOT NULL AND w.state IN ('cold
 /// reaper-initiated `capsule_stale` wake waits without one.
 const FOR_INPUT: &str = "(w.last_input_seq > w.delivered_input_seq)";
 
-/// The user of `threads w` has a free slot.
+/// Waking the sleeping thread `threads w` resumes its own machine: it is
+/// `warm`, or `failed` with the paused machine of its generation kept.
+const REUSES_MACHINE: &str = "(w.state = 'warm' OR (w.state = 'failed' AND EXISTS (
+      SELECT 1 FROM sandboxes p
+      WHERE p.thread_id = w.id AND p.generation = w.generation AND p.destroyed_at IS NULL
+        AND p.provider_ref <> '' AND p.paused_at IS NOT NULL)))";
+
+/// The thread not counted among those holding a slot when `threads w` asks
+/// for one: `w` itself when its wake reuses its machine. A wake that makes
+/// a new machine counts one the thread still has (being destroyed, or that
+/// could not be), since the two would run side by side. The one definition
+/// of it: the gate and the queue's order must agree on who can start, or a
+/// thread the gate refuses holds back the ones behind it.
+fn uncounted() -> String {
+    format!("(CASE WHEN {REUSES_MACHINE} THEN w.id END)")
+}
+
+/// How many slots stand against `threads w` at its user's cap.
+fn held_against(waking_deadline: Duration) -> String {
+    held_by("w.user_id", &uncounted(), waking_deadline)
+}
+
+/// `max_active_threads` of the user of `threads w`.
+const USER_CAP: &str =
+    "COALESCE((SELECT max_active_threads FROM user_settings s WHERE s.user_id = w.user_id), 5)::bigint";
+
+/// The user of `threads w` has a free slot for it.
 fn user_has_room(waking_deadline: Duration) -> String {
-    let held = held_by("w.user_id", "w.id", waking_deadline);
-    format!(
-        "({held} < COALESCE((SELECT max_active_threads FROM user_settings s WHERE s.user_id = w.user_id), 5))"
-    )
+    format!("({} < {USER_CAP})", held_against(waking_deadline))
 }
 
 /// The thread waking under the gate, as the gate sees it.
@@ -342,17 +365,12 @@ struct Candidate {
     waiting_since: Option<DateTime<Utc>>,
     for_input: bool,
     backoff: bool,
-    /// The wake makes a new machine (from `cold`): a machine the thread
-    /// still has (one being destroyed, or that could not be) runs beside
-    /// it, so it counts. A wake that reuses the thread's machine (from
-    /// `warm`) does not count its own.
-    counts_itself: bool,
 }
 
 /// Why `c` must wait, or `None` when it may take a slot. Under the user's
 /// lock, and the lock of all slots when `max_sandboxes` is set: the one
 /// place slots are counted. The candidate's own machine counts only when
-/// the wake makes a new one ([`Candidate::counts_itself`]).
+/// the wake makes a new one ([`uncounted`]).
 async fn wait_reason(
     conn: &mut PgConnection,
     c: &Candidate,
@@ -369,9 +387,13 @@ async fn wait_reason(
     let global = max_sandboxes > 0;
     if global {
         let holds = holds_slot("t", waking_deadline);
-        let sql = format!("SELECT count(*) FROM threads t WHERE t.id IS DISTINCT FROM $1 AND {holds}");
+        let uncounted = uncounted();
+        let sql = format!(
+            "SELECT count(*) FROM threads t
+             WHERE t.id IS DISTINCT FROM (SELECT {uncounted} FROM threads w WHERE w.id = $1) AND {holds}"
+        );
         let all: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-            .bind((!c.counts_itself).then_some(c.thread_id))
+            .bind(c.thread_id)
             .fetch_one(&mut *conn)
             .await?;
         if all >= i64::from(max_sandboxes) {
@@ -386,7 +408,7 @@ async fn wait_reason(
     // the user holding fewer slots goes first, and the order above breaks
     // ties.
     let room = user_has_room(waking_deadline);
-    let w_held = held_by("w.user_id", "w.id", waking_deadline);
+    let w_held = held_against(waking_deadline);
     let sql = format!(
         "SELECT EXISTS (SELECT 1 FROM threads w
            WHERE w.id <> $1 AND {STARTABLE}
@@ -578,21 +600,17 @@ pub(super) async fn cas_state(
     Ok(true)
 }
 
-/// How many slots the candidate's user holds (besides the candidate, unless
-/// it counts itself), and their `max_active_threads`. Under the user's
-/// lock.
+/// How many slots stand against the candidate at its user's cap
+/// ([`held_against`]), and that cap. Under the user's lock.
 async fn held_and_cap(
     conn: &mut PgConnection,
     c: &Candidate,
     waking_deadline: Duration,
 ) -> StoreResult<(i64, i64)> {
-    let held = held_by("$1", "$2::uuid", waking_deadline);
-    let sql = format!(
-        "SELECT {held}, COALESCE((SELECT max_active_threads FROM user_settings WHERE user_id = $1), 5)::bigint"
-    );
+    let held = held_against(waking_deadline);
+    let sql = format!("SELECT {held}, {USER_CAP} FROM threads w WHERE w.id = $1");
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .bind(c.user_id)
-        .bind((!c.counts_itself).then_some(c.thread_id))
+        .bind(c.thread_id)
         .fetch_one(&mut *conn)
         .await?)
 }
@@ -626,18 +644,14 @@ const FAILED_WAKES: &str = "t.state = 'failed' AND t.last_input_seq > t.delivere
       AND t.last_input_seq > COALESCE(
       (SELECT max(seq) FROM events e WHERE e.thread_id = t.id AND e.type = 'thread.state'), 0)";
 
-/// Whether the thread has a paused machine at `generation` that no
-/// destroy has taken.
-async fn paused_machine(conn: &mut PgConnection, thread_id: Uuid, generation: i64) -> StoreResult<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM sandboxes
-           WHERE thread_id = $1 AND generation = $2 AND destroyed_at IS NULL
-             AND provider_ref <> '' AND paused_at IS NOT NULL)",
-    )
-    .bind(thread_id)
-    .bind(generation)
-    .fetch_one(&mut *conn)
-    .await?)
+/// Whether waking the sleeping thread resumes its own machine
+/// ([`REUSES_MACHINE`]).
+async fn reuses_machine(conn: &mut PgConnection, thread_id: Uuid) -> StoreResult<bool> {
+    let sql = format!("SELECT {REUSES_MACHINE} FROM threads w WHERE w.id = $1");
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(thread_id)
+        .fetch_one(&mut *conn)
+        .await?)
 }
 
 /// `active` threads to pause: no turn, nothing waiting, no restore
@@ -764,7 +778,7 @@ impl Store {
             ThreadState::Warm if resume_later => return Ok(WakeBegin::NotNow),
             ThreadState::Warm => "warm",
             // A machine kept when its resumes failed is resumed again.
-            ThreadState::Failed if paused_machine(&mut tx, thread_id, generation).await? => {
+            ThreadState::Failed if reuses_machine(&mut tx, thread_id).await? => {
                 sqlx::query("UPDATE threads SET resume_failures = 0, resume_retry_at = NULL WHERE id = $1")
                     .bind(thread_id)
                     .execute(&mut *tx)
@@ -790,7 +804,6 @@ impl Store {
             waiting_since,
             for_input,
             backoff,
-            counts_itself: from == "cold",
         };
         if let Some(why) = wait_reason(&mut tx, &candidate, max_sandboxes, deadline).await? {
             enqueue(&mut tx, thread_id, why, &mut committed).await?;
@@ -1839,7 +1852,7 @@ impl Store {
         fair: Option<Duration>,
     ) -> StoreResult<Vec<Waiter>> {
         // A bare `0` would name a column of the select list.
-        let held = fair.map_or_else(|| "(0)::bigint".to_owned(), |wd| held_by("w.user_id", "NULL", wd));
+        let held = fair.map_or_else(|| "(0)::bigint".to_owned(), held_against);
         let sql = format!(
             "SELECT w.id, w.user_id, {FOR_INPUT}, w.capsule_stale FROM threads w
              WHERE {STARTABLE} AND ($1::uuid IS NULL OR w.user_id = $1)

@@ -628,6 +628,7 @@ screen tools asks for it. What the control plane can rely on:
 - **State.** Every start, stop and change of holder appends
   `desktop.state` and shows in `status.desktop`. A restart of a part is
   not a change of state. The last `desktop.state` sent is always true.
+  It and the answer to the request that caused it come in either order.
 - **Pause.** `capsule.write` with reason `pause` first ends the screen
   tools and the desktop, appends `desktop.state` (`running: false`,
   reason `pause`), and only then writes the capsule: when it answers,
