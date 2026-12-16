@@ -279,6 +279,19 @@ destroyed on `Capacity`: a thread that was being resumed goes back to
 `warm` (or into `failed`) and keeps its paused machine. The `notice` says
 whether the provider or the service's own limit made the thread wait.
 
+A provider counts a paused machine against its limits (Daytona keeps a
+stopped sandbox's disk), so while a thread waits on `Capacity` the user's
+least recently used `warm` thread gives its machine up for it: it is
+archived at once (`warm → archiving`, reason `make_room`), its capsule
+verified and its machine destroyed as for an aged thread, and it ends
+`cold` with the same reason. Only a thread whose saved work can be
+verified (a capsule, not `capsule_stale`, not held for an incomplete one)
+and that does not itself wait qualifies, and one at a time: none while
+another of the user's threads is `archiving`. Another user's machine is
+never taken. Whenever a thread gives its machines up for good (archived
+or deleted), `capacity_retry_at` is cleared on every waiting thread, so
+the queue tries the provider again at once.
+
 ### Rules
 
 - **Every transition is a compare-and-swap** on `(id, state)`:

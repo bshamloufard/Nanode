@@ -279,6 +279,8 @@ nonisolated enum ThreadMapper {
                 add(.artifact(card))
 
             case .notice(let notice):
+                // Waiting for a machine is the header's to say.
+                if notice.code == .providerBusy { break }
                 add(.notice(NoticeState(
                     id: String(entry.seq), level: level(notice.level), text: noticeText(notice))))
 
@@ -1036,14 +1038,20 @@ nonisolated enum ThreadMapper {
     }
 
     /// The states worth a line in the conversation; the rest only move the
-    /// header.
+    /// header. Waiting for the provider is a state, not an event: the
+    /// header and the live row say it while it lasts, so its attempts
+    /// (`waking`, then back to `cold` or `warm` for `capacity`, a machine
+    /// never made or never resumed) leave no line.
     private static func stateLine(_ change: ThreadStateChanged) -> String? {
+        if change.reason == .capacity, change.state != .failed { return nil }
         if change.state == .warm { return "Machine paused" }
+        if change.state == .cold, change.reason == .makeRoom {
+            return "Machine shut down for another thread · work saved"
+        }
         if change.state == .cold { return "Machine shut down · work saved" }
         if change.state == .failed {
             return change.detail.map { "Failed: \($0)" } ?? "Failed"
         }
-        if change.state == .waking, change.reason == .capacity { return "Waiting for a machine" }
         if change.state == .waking, change.reason == .trigger { return "Woken by a trigger" }
         return nil
     }

@@ -627,6 +627,16 @@ const WARM_DUE_AT: &str =
     "GREATEST(t.state_since + make_interval(secs => public.user_warm_to_cold_secs(t.user_id)),
       CASE WHEN t.capsule_stale THEN t.capsule_retry_at END)";
 
+/// A `warm` thread of `threads t` that may give its machine up early for
+/// another of its user's threads (data-model.md, Thread lifecycle): its
+/// saved work can be verified (a capsule, not stale, not held for an
+/// incomplete one), it does not wait for a machine itself, and none of its
+/// user's threads is `archiving` already, so one machine at a time goes.
+const ROOM_GIVER: &str = "t.state = 'warm' AND t.capsule_n IS NOT NULL AND NOT t.capsule_stale
+      AND NOT COALESCE(t.capsule_incomplete_n = t.capsule_n, false)
+      AND t.waiting_for_slot_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM threads a WHERE a.user_id = t.user_id AND a.state = 'archiving')";
+
 /// A thread whose latest capsule was found incomplete: not archived until
 /// a later capsule.
 const HELD_INCOMPLETE: &str = "COALESCE(t.capsule_incomplete_n = t.capsule_n, false)";
@@ -1203,6 +1213,58 @@ impl Store {
         cas_state(&mut tx, thread_id, &m, &mut committed).await?;
         tx.commit().await?;
         Ok(Some(committed))
+    }
+
+    /// The provider is full and a thread of `user_id` waits for a machine:
+    /// the user's least recently used `warm` thread that may give its
+    /// machine up for it ([`ROOM_GIVER`]), or `None`.
+    pub async fn room_giver(&self, user_id: Uuid) -> StoreResult<Option<Uuid>> {
+        let sql = format!(
+            "SELECT t.id FROM threads t WHERE t.user_id = $1 AND {ROOM_GIVER}
+             ORDER BY GREATEST(t.last_used_at, t.state_since), t.id LIMIT 1"
+        );
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    /// `warm → archiving` (`make_room`) for [`Store::room_giver`]'s thread,
+    /// if it still qualifies. `None` when it no longer does.
+    pub async fn begin_archive_for_room(
+        &self,
+        thread_id: Uuid,
+        deadline: Duration,
+    ) -> StoreResult<Option<Committed>> {
+        let mut tx = self.pool.begin().await?;
+        let sql = format!("SELECT t.id FROM threads t WHERE t.id = $1 AND {ROOM_GIVER} FOR UPDATE");
+        let found: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(thread_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if found.is_none() {
+            return Ok(None);
+        }
+        let mut committed = Committed::none();
+        let m = Move::new(&["warm"], ThreadState::Archiving, ThreadStateReason::MakeRoom)
+            .deadline(deadline)
+            .detail("Shut down to free a machine for another thread.");
+        cas_state(&mut tx, thread_id, &m, &mut committed).await?;
+        tx.commit().await?;
+        Ok(Some(committed))
+    }
+
+    /// A machine was destroyed, so the provider has room again: threads
+    /// waiting out a `Capacity` backoff are startable now rather than at
+    /// `capacity_retry_at`. The run of answers (`capacity_since`) goes on.
+    pub async fn provider_room_freed(&self) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE threads SET capacity_retry_at = NULL
+             WHERE waiting_for_slot_at IS NOT NULL AND capacity_retry_at > now()",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Any state but `deleting` → `deleting`, bumping the generation so no

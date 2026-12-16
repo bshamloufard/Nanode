@@ -98,6 +98,9 @@ string_enum! {
         Capacity => "capacity",
         /// Woken to write a capsule that a pause could not.
         CapsuleStale => "capsule_stale",
+        /// Shut down early: the provider was full and another of the
+        /// user's threads was waiting for a machine.
+        MakeRoom => "make_room",
         /// The user paused it (`POST …/pause`).
         UserPause => "user_pause",
         /// The user started it to watch it (`POST …/wake`).
