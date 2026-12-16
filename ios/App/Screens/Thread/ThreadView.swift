@@ -14,8 +14,6 @@ struct ThreadView: View {
     @State private var presentedApprovalID: String?
     /// The machine sheet, opened from the header's status line.
     @State private var machineSheetUp = false
-    /// A tapped link, shown before it opens outside the app.
-    @State private var pendingLink: String?
     /// The user is writing a message: the composer is open on the keyboard.
     @State private var writing = false
     @State private var workspaceMode: WorkspaceMode?
@@ -23,7 +21,6 @@ struct ThreadView: View {
     @State private var tasksRoute: TasksRoute?
     /// The subagent whose sheet is up.
     @State private var presentedAgentID: String?
-    @Environment(\.openURL) private var systemOpenURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// The approval the sheet shows: the pending one, or (once decided) the
@@ -56,9 +53,7 @@ struct ThreadView: View {
                 handlers: TimelineHandlers(
                     decide: { id, approve in actions.decide(id, approve) },
                     review: { id in present(id) },
-                    openArtifact: { artifact in
-                        if let link = artifact.link { pendingLink = link.absoluteString } else { actions.openArtifact(artifact.id) }
-                    },
+                    openArtifact: actions.openArtifact,
                     loadOlder: actions.loadOlder,
                     loadChanges: actions.loadChanges,
                     openChanges: { workspaceMode = .changes },
@@ -68,15 +63,16 @@ struct ThreadView: View {
                     openThread: actions.openThread
                 )
             )
-            .environment(\.openURL, OpenURLAction { url in
-                // Text from the agent, tools and CI is data: no link opens by
-                // itself. Show the full URL first; open outside the app on tap.
-                pendingLink = url.absoluteString
-                return .handled
-            })
+            .confirmsLinks()
             .safeAreaBar(edge: .top, spacing: 0) {
                 VStack(spacing: 0) {
-                    header
+                    ThreadHeader(
+                        title: state.title, connection: state.connection, status: state.status, power: state.power,
+                        pendingApprovalID: state.pendingApproval?.id,
+                        openSidebar: openSidebar, openScreen: openMachine, openPower: presentMachineSheet,
+                        openWorkspace: { workspaceMode = $0 }, openTasks: { tasksRoute = $0 }, openDecision: present
+                    )
+                    .equatable()
                     if let origin = state.origin {
                         OriginChip(origin: origin, open: actions.openThread)
                             .padding(.horizontal, Layout.edge)
@@ -85,7 +81,14 @@ struct ThreadView: View {
                     }
                 }
             }
-            .safeAreaBar(edge: .bottom, spacing: 0) { bottomBar }
+            .safeAreaBar(edge: .bottom, spacing: 0) {
+                ThreadBottomBar(
+                    tasks: state.tasks, turnOpen: state.turnOpen, model: state.model, writing: $writing,
+                    openTask: { tasksRoute = .output(taskID: $0) },
+                    send: actions.send, stop: actions.abort, changeModel: actions.changeModel
+                )
+                .equatable()
+            }
 
             if state.machine.status == .agentDriving && !sheetUp {
                 EdgeHint()
@@ -157,7 +160,6 @@ struct ThreadView: View {
             tasks.watch(state.id, !none)
         }
         .onDisappear { tasks.watch(state.id, false) }
-        .linkConfirmation($pendingLink) { url in systemOpenURL(url) }
         // Every mark on the screen and in its sheets is this thread's work,
         // but for a helper's (its row and sheet) and the parent's chip.
         .markOwner(state.id)
@@ -196,27 +198,48 @@ struct ThreadView: View {
             sheetUp = false
         }
     }
+}
 
-    // MARK: Header
+// The header and the composer stay as they are while the timeline streams:
+// each is a view of its own, equal while what it shows is. Their closures
+// are stable in effect, as the timeline's handlers are.
 
-    /// What the thread is doing, under the title; the connection's state
-    /// while it is not live, as that makes it stale.
-    private var header: some View {
+/// What the thread is doing, under the title; the connection's state while
+/// it is not live, as that makes it stale.
+private struct ThreadHeader: View, Equatable {
+    let title: String
+    let connection: ConnectionState
+    let status: ThreadStatusState?
+    let power: MachinePowerState
+    let pendingApprovalID: String?
+    let openSidebar: () -> Void
+    let openScreen: () -> Void
+    let openPower: () -> Void
+    let openWorkspace: (WorkspaceMode) -> Void
+    let openTasks: (TasksRoute) -> Void
+    let openDecision: (_ approvalID: String) -> Void
+
+    nonisolated static func == (a: ThreadHeader, b: ThreadHeader) -> Bool {
+        a.title == b.title && a.connection == b.connection && a.status == b.status && a.power == b.power
+            && a.pendingApprovalID == b.pendingApprovalID
+    }
+
+    var body: some View {
         ScreenHeader(
-            title: state.title, subtitle: connectionText,
-            subtitleTone: state.connection == .offline ? .failed : nil,
-            status: state.connection == .live ? threadStatus : nil
+            title: title, subtitle: connectionText,
+            subtitleTone: connection == .offline ? .failed : nil,
+            status: connection == .live ? line : nil
         ) {
             IconButton(label: "Threads", action: openSidebar) { MenuGlyph() }
         } trailing: {
             MachineMenu(
-                openScreen: openMachine, open: { workspaceMode = $0 },
-                openTasks: { tasksRoute = .list }, openPower: presentMachineSheet)
+                openScreen: openScreen, open: openWorkspace,
+                openTasks: { openTasks(.list) }, openPower: openPower)
         }
     }
 
     private var connectionText: String? {
-        switch state.connection {
+        switch connection {
         case .live: nil
         case .connecting: "Connecting…"
         case .offline: "Offline"
@@ -226,45 +249,55 @@ struct ThreadView: View {
     /// What the thread is doing, else whether its machine is on. A tap
     /// opens more about it: the decision waiting, the task waited for, or
     /// the machine.
-    private var threadStatus: HeaderStatus {
+    private var line: HeaderStatus {
         var line = HeaderStatus(
-            mark: state.power.mark, text: state.power.headline(now:), ticks: state.power.counts,
-            hint: "Shows whether the machine is running and what it costs", action: presentMachineSheet)
-        if let status = state.status {
+            mark: power.mark, text: power.headline(now:), ticks: power.counts,
+            hint: "Shows whether the machine is running and what it costs", action: openPower)
+        if let status {
             line.mark = status.mark
             line.helpers = status.helpers
             line.text = { _ in status.text }
             line.ticks = false
         }
-        if let id = state.pendingApproval?.id {
+        if let id = pendingApprovalID {
             line.hint = "Opens the decision"
-            line.action = { present(id) }
-        } else if let taskID = state.status?.taskID {
+            line.action = { openDecision(id) }
+        } else if let taskID = status?.taskID {
             line.hint = "Shows the task's output"
-            line.action = { tasksRoute = .output(taskID: taskID) }
+            line.action = { openTasks(.output(taskID: taskID)) }
         }
         return line
     }
+}
 
-    // MARK: Composer
+/// The running tasks over the composer.
+private struct ThreadBottomBar: View, Equatable {
+    let tasks: TasksState
+    let turnOpen: Bool
+    let model: ThreadModelState?
+    @Binding var writing: Bool
+    let openTask: (_ taskID: String) -> Void
+    let send: (String, SendMode) -> Void
+    let stop: () -> Void
+    let changeModel: (String, String?) -> Void
 
-    private var bottomBar: some View {
+    /// `writing` is watched through its binding.
+    nonisolated static func == (a: ThreadBottomBar, b: ThreadBottomBar) -> Bool {
+        a.tasks == b.tasks && a.turnOpen == b.turnOpen && a.model == b.model
+    }
+
+    var body: some View {
         VStack(spacing: Spacing.s) {
             // Writing, the keyboard has the bottom: the dock steps aside.
             if !writing {
-                TaskDock(tasks: state.tasks, open: { tasksRoute = .output(taskID: $0) })
+                TaskDock(tasks: tasks, open: openTask)
                     // The dock runs to the screen's edges; its chips start
                     // on the bars' own edge.
                     .padding(.horizontal, -Layout.edge)
             }
             Composer(
-                turnOpen: state.turnOpen,
-                model: state.model,
-                writing: $writing,
-                send: { text, mode in actions.send(text, mode) },
-                stop: actions.abort,
-                changeModel: { id, effort in actions.changeModel(id, effort) }
-            )
+                turnOpen: turnOpen, model: model, writing: $writing,
+                send: send, stop: stop, changeModel: changeModel)
         }
         .floatingBarInset(onKeyboard: writing)
         .animation(Motion.pop(), value: writing)

@@ -22,7 +22,7 @@ struct NewThreadView: View {
     @State private var pickingRepo = false
     /// The user is writing the task: the composer is open on the keyboard.
     @State private var writing = false
-    @Environment(\.mainPanelDisplaced) private var displaced
+    @Environment(PanelMotion.self) private var motion
 
     private var repo: RepoChoice? {
         guard let repoID else { return nil }
@@ -69,7 +69,7 @@ struct NewThreadView: View {
                 .animation(Motion.pop(), value: writing)
         }
         .onAppear(perform: chooseDefaultRepo)
-        .onChange(of: displaced) { _, away in
+        .onChange(of: motion.mainPanelDisplaced) { _, away in
             if away { writing = false }
         }
         .onChange(of: state.repos) { _, _ in chooseDefaultRepo() }

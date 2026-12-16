@@ -72,6 +72,11 @@ final class StatusMarkView: UIView {
     private var size: CGFloat = 22
     private var frozen: StatusMark.Frame = .live
     private var shown = false
+    /// The mark is in a view that is hidden for now: it draws nothing and
+    /// costs nothing, and goes on from where its clock is when it is back.
+    var isPaused = false {
+        didSet { if isPaused != oldValue { refresh() } }
+    }
 
     /// When the state began (`CACurrentMediaTime`).
     private var start: CFTimeInterval = 0
@@ -185,8 +190,9 @@ final class StatusMarkView: UIView {
 
     /// Puts up the right kind of frame, and only one: the shared still
     /// image or a frozen frame when nothing moves, the live layer driven by
-    /// the clock when something does, and nothing while a moving mark is in
-    /// no window (its still frame is not what it will show when it is).
+    /// the clock when something does, and nothing while a moving mark is
+    /// paused or in no window (its still frame is not what it will show
+    /// when it is back).
     func refresh() {
         guard shown else { return }
         let now = CACurrentMediaTime()
@@ -195,7 +201,7 @@ final class StatusMarkView: UIView {
             showStill(now: now)
             return
         }
-        if window != nil {
+        if window != nil, !isPaused {
             startLive()
             StatusMarkClock.shared.add(self)
         } else {
@@ -366,9 +372,7 @@ final class StatusMarkClock {
     }
 
     private static var rate: CAFrameRateRange {
-        ProcessInfo.processInfo.isLowPowerModeEnabled
-            ? CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
-            : CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+        ProcessInfo.processInfo.isLowPowerModeEnabled ? .exactly(30) : .exactly(60)
     }
 
     private func update() {

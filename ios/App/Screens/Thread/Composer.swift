@@ -22,7 +22,7 @@ struct Composer: View {
     /// What the model sheet edits; sent when it closes.
     @State private var pickedModelID: String?
     @State private var pickedEffort: String?
-    @Environment(\.mainPanelDisplaced) private var displaced
+    @Environment(PanelMotion.self) private var motion
 
     var body: some View {
         ComposerBar(
@@ -43,7 +43,7 @@ struct Composer: View {
                 modeMenu.inBar()
             }
         }
-        .onChange(of: displaced) { _, away in
+        .onChange(of: motion.mainPanelDisplaced) { _, away in
             if away { writing = false }
         }
         .onChange(of: turnOpen) { _, open in

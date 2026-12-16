@@ -27,7 +27,29 @@ struct LinkConfirmation: ViewModifier {
     }
 }
 
+/// Text from the agent, tools and CI is data: no link in it opens by
+/// itself. A tap asks first, with the whole address. The question is kept
+/// here rather than by the screen, so the action in the environment is
+/// made once: a new one would visit every row, and a thread is drawn again
+/// for each word that streams in.
+private struct ConfirmsLinks: ViewModifier {
+    @State private var link: String?
+    @Environment(\.openURL) private var openURL
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.openURL, OpenURLAction { url in
+                link = url.absoluteString
+                return .handled
+            })
+            .linkConfirmation($link) { url in openURL(url) }
+    }
+}
+
 extension View {
+    /// Links in this view ask before they open outside the app.
+    func confirmsLinks() -> some View { modifier(ConfirmsLinks()) }
+
     func linkConfirmation(_ link: Binding<String?>, open: @escaping (URL) -> Void) -> some View {
         modifier(LinkConfirmation(link: link, open: open))
     }

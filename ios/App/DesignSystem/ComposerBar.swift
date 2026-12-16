@@ -152,7 +152,7 @@ private struct ComposerField: UIViewRepresentable {
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView view: UITextView, context: Context) -> CGSize? {
         guard let width = proposal.width, let font = view.font else { return nil }
-        let content = view.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        let content = context.coordinator.contentHeight(of: view, width: width)
         return CGSize(width: width, height: min(content, ceil(font.lineHeight * Self.lines)))
     }
 
@@ -161,6 +161,8 @@ private struct ComposerField: UIViewRepresentable {
     final class Coordinator: NSObject, UITextViewDelegate {
         var field: ComposerField
         weak var placeholder: UILabel?
+        /// How tall `text` in `font` is at the widths asked for so far.
+        private var measured: (text: String, font: UIFont, heights: [CGFloat: CGFloat])?
 
         init(field: ComposerField) { self.field = field }
 
@@ -177,12 +179,24 @@ private struct ComposerField: UIViewRepresentable {
             textChanged(view)
         }
 
+        /// How tall the words are at a width. Kept until the words change:
+        /// SwiftUI asks, at several widths, whenever the page around the bar
+        /// is laid out, so for every word that streams in above it, and a
+        /// text view lays its text out anew each time.
+        func contentHeight(of view: UITextView, width: CGFloat) -> CGFloat {
+            let text = view.text ?? "", font = view.font ?? .preferredFont(forTextStyle: .body)
+            if measured?.text != text || measured?.font != font { measured = (text, font, [:]) }
+            if let height = measured?.heights[width] { return height }
+            let height = view.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+            measured?.heights[width] = height
+            return height
+        }
+
         /// Past six lines the words scroll inside the field.
         func textChanged(_ view: UITextView) {
             placeholder?.isHidden = !view.text.isEmpty
             if let font = view.font {
-                let content = view.sizeThatFits(CGSize(width: view.bounds.width, height: .greatestFiniteMagnitude)).height
-                view.isScrollEnabled = content > ceil(font.lineHeight * ComposerField.lines)
+                view.isScrollEnabled = contentHeight(of: view, width: view.bounds.width) > ceil(font.lineHeight * ComposerField.lines)
             }
             view.invalidateIntrinsicContentSize()
         }
