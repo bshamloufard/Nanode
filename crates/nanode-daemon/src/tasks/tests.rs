@@ -468,7 +468,9 @@ async fn task_output_gives_what_is_new_and_cuts_it_to_the_cap() {
             .await
             .expect("output");
         let text = reply["text"].as_str().unwrap_or_default().to_owned();
-        if text.contains("first") {
+        // The answer names the command too: only the line after the heading
+        // is what it wrote.
+        if text.contains("New output since your last read:\nfirst\n") {
             break text;
         }
         assert!(Instant::now() < deadline, "{text}");
@@ -915,10 +917,17 @@ async fn a_start_is_reported_before_its_end_with_the_items_id() {
     let Some(place) = Place::new("a_start_is_reported_before_its_end_with_the_items_id") else {
         return;
     };
-    let (tasks, reports) = place.tasks(Limits::default());
+    // Tasks that end at once, started back to back: the more there are, the
+    // likelier one ends while its start is reported. None waits for another
+    // to end, so all of them may run at the same time.
+    const STARTS: usize = 20;
+    let (tasks, reports) = place.tasks(Limits {
+        max_running: STARTS,
+        ..Limits::default()
+    });
     let raw = "call with a non-ASCII id é";
     let mut ids = Vec::new();
-    for _ in 0..20 {
+    for _ in 0..STARTS {
         let t = tasks
             .start(StartParams {
                 command: "true".to_owned(),
