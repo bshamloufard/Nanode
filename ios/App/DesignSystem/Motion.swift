@@ -32,16 +32,18 @@ enum Motion {
     /// The thread list opening and closing, played frame by frame. It
     /// leaves at `startSpeed` (1 is the curve's average speed), so a
     /// release carries on at the finger's speed and a tap starts at once,
-    /// and it lands softly. (The navigation curve is most of the way there
-    /// in its first tenth, which would spend the blur and the list in a
-    /// blink and leave a slow tail.)
-    static func sidebarCurve(startSpeed: Double) -> UnitCurve {
+    /// and it lands softly. Opening lands on the list settling, a long
+    /// glide; closing lands on the panel coming back into focus, which a
+    /// long glide drags out, so closing is shorter and lands sooner. (The
+    /// navigation curve is most of the way there in its first tenth, which
+    /// would spend the blur and the list in a blink and leave a slow tail.)
+    static func sidebarCurve(startSpeed: Double, opening: Bool) -> UnitCurve {
         .bezier(
             startControlPoint: UnitPoint(x: 0.25, y: min(1, 0.25 * max(1, startSpeed))),
-            endControlPoint: UnitPoint(x: 0.15, y: 1))
+            endControlPoint: UnitPoint(x: opening ? 0.15 : 0.35, y: 1))
     }
     /// How long the thread list takes to settle, however far it has to go.
-    static let sidebarDuration: Double = 0.42
+    static func sidebarDuration(opening: Bool) -> Double { opening ? 0.42 : 0.3 }
 
     /// The thread list and its bottom row appearing over the blurred panel,
     /// and going. Short enough that the list is never read half there.

@@ -103,7 +103,10 @@ struct PanelNavigator: View {
             }
             .gesture(
                 HorizontalPan(
-                    shouldBegin: { direction in begin(direction: direction, hasThread: hasThread) },
+                    shouldBegin: { direction in dragMode(direction: direction, hasThread: hasThread) != nil },
+                    onBegan: { direction in
+                        if let mode = dragMode(direction: direction, hasThread: hasThread) { begin(mode) }
+                    },
                     onChanged: { t in track(t, width: width, travel: travel) },
                     onEnded: { _, v in end(velocity: v, width: width) }
                 )
@@ -183,26 +186,26 @@ struct PanelNavigator: View {
 
     // MARK: Dragging
 
-    private func begin(direction: CGFloat, hasThread: Bool) -> Bool {
+    /// Which panel a sideways drag would move, if any.
+    private func dragMode(direction: CGFloat, hasThread: Bool) -> PanelMotion.Drag.Mode? {
         // Over the decision sheet only the machine panel, if it is out,
         // follows a drag.
-        guard !decisionSheetUp || motion.machine > 0 else { return false }
+        guard !decisionSheetUp || motion.machine > 0 else { return nil }
+        if motion.machine > 0 { return .machine }
+        if motion.sidebar > 0 || direction > 0 { return .sidebar }
+        return hasThread ? .machine : nil
+    }
+
+    /// Only once the drag has really started: asked first, the pan can
+    /// still lose the touch to another gesture and never end, which would
+    /// leave the panels marked moving and every touch held off.
+    private func begin(_ mode: PanelMotion.Drag.Mode) {
         dismissKeyboard()
-        sidebarSettle.stop()
-        if motion.machine > 0 {
-            motion.drag = PanelMotion.Drag(mode: .machine, start: motion.machine)
-        } else if motion.sidebar > 0 {
-            motion.drag = PanelMotion.Drag(mode: .sidebar, start: motion.sidebar)
-        } else if direction > 0 {
-            motion.drag = PanelMotion.Drag(mode: .sidebar, start: 0)
-        } else if hasThread {
-            motion.drag = PanelMotion.Drag(mode: .machine, start: 0)
-        } else {
-            return false
-        }
+        if mode == .sidebar { sidebarSettle.stop() }
+        let start = mode == .sidebar ? motion.sidebar : motion.machine
+        motion.drag = PanelMotion.Drag(mode: mode, start: start)
         // Until the settle that ends the drag takes over.
         FullFrameRate.shared.hold()
-        return true
     }
 
     private func track(_ translation: CGFloat, width: CGFloat, travel: CGFloat) {
@@ -252,10 +255,9 @@ struct PanelNavigator: View {
     /// `velocity` is the finger's, in progress (0 to 1) a second.
     private func settle(sidebar target: CGFloat, velocity: CGFloat = 0) {
         if target > 0 { dismissKeyboard() }
-        FullFrameRate.shared.hold()
-        motion.settling += 1
         motion.sidebarTarget = target
-        let duration = reduceMotion ? Motion.reducedDuration : Motion.sidebarDuration
+        let opening = target > motion.sidebar
+        let duration = reduceMotion ? Motion.reducedDuration : Motion.sidebarDuration(opening: opening)
         let distance = abs(target - motion.sidebar)
         // A finger going the other way, or a tap, leaves it at the curve's
         // own pace.
@@ -263,12 +265,8 @@ struct PanelNavigator: View {
         let speed = toward && distance > 0 ? abs(velocity) * duration / distance : 0
         sidebarSettle.run(
             from: motion.sidebar, to: target, duration: duration,
-            curve: Motion.sidebarCurve(startSpeed: speed),
-            apply: { value in unanimated { motion.sidebar = value } },
-            done: {
-                motion.settling -= 1
-                FullFrameRate.shared.release()
-            })
+            curve: Motion.sidebarCurve(startSpeed: speed, opening: opening),
+            apply: { value in unanimated { motion.sidebar = value } })
     }
 
     /// The machine settles on the navigation curve, shortened by a flick so
@@ -280,11 +278,11 @@ struct PanelNavigator: View {
         if target == 1 { machineShown = true }
         let animation = settleAnimation(from: motion.machine, to: target, velocity: velocity, span: span)
         FullFrameRate.shared.hold()
-        motion.settling += 1
+        motion.machineSettles += 1
         withAnimation(animation) {
             motion.machine = target
         } completion: {
-            motion.settling -= 1
+            motion.machineSettles -= 1
             FullFrameRate.shared.release()
             if motion.machine == 0 { machineShown = false }
         }
@@ -312,7 +310,7 @@ struct PanelNavigator: View {
 }
 
 /// Plays the list's settle on its curve (`Motion.sidebarCurve`), one value
-/// a frame.
+/// a frame, at the display's full rate (as `FullFrameRate` asks for it).
 @MainActor
 private final class SidebarSettle {
     private var link: CADisplayLink?
@@ -322,15 +320,14 @@ private final class SidebarSettle {
     private var duration: CFTimeInterval = 0
     private var curve = UnitCurve.linear
     private var apply: (CGFloat) -> Void = { _ in }
-    private var done: () -> Void = {}
 
     func run(
         from: CGFloat, to: CGFloat, duration: Double, curve: UnitCurve,
-        apply: @escaping (CGFloat) -> Void, done: @escaping () -> Void
+        apply: @escaping (CGFloat) -> Void
     ) {
         stop()
         (self.from, self.to, self.duration, self.curve) = (from, to, duration, curve)
-        (self.apply, self.done) = (apply, done)
+        self.apply = apply
         start = CACurrentMediaTime()
         let link = CADisplayLink(target: self, selector: #selector(tick))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
@@ -340,10 +337,8 @@ private final class SidebarSettle {
 
     /// Ends the settle where it is (a finger took the panel, or it arrived).
     func stop() {
-        guard let link else { return }
-        link.invalidate()
-        self.link = nil
-        done()
+        link?.invalidate()
+        link = nil
     }
 
     @objc private func tick(_ link: CADisplayLink) {
@@ -363,18 +358,24 @@ private final class SidebarSettle {
 final class PanelMotion {
     /// 0 closed … 1 open.
     var sidebar: CGFloat = 0
-    /// 0 closed … 1 open.
+    /// The end the thread list is at or settling to: 0 or 1.
+    var sidebarTarget: CGFloat = 0
+    /// 0 closed … 1 open. Settling, it is already the end: SwiftUI animates
+    /// the way there, so its settles are counted.
     var machine: CGFloat = 0
+    var machineSettles = 0
     /// The drag in progress.
     var drag: Drag?
-    /// The end the thread list was last sent to settle at: 0 or 1.
-    var sidebarTarget: CGFloat = 0
-    /// Settles still running.
-    var settling = 0
 
     /// Between rest points, a drag or a settle: nothing but the panels
     /// takes a touch, so the motion runs whole.
-    var moving: Bool { drag != nil || settling > 0 }
+    ///
+    /// The list is settling while it is not at its target. That is read off
+    /// where it is, never kept beside it: arriving is then one change. Kept
+    /// as a second one, made after the last position, the main panel redrew
+    /// between the two, read "still moving", was not told otherwise, and
+    /// took no touch until a panel next moved.
+    var moving: Bool { drag != nil || sidebar != sidebarTarget || machineSettles > 0 }
 
     struct Drag {
         enum Mode { case sidebar, machine }

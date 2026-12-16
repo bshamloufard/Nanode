@@ -54,10 +54,21 @@ rules that keep it there, and how to check.
    the rate as an animation slows, so a settle used to finish at 60 Hz.
    `FullFrameRate` holds 80–120 Hz from the start of a drag to the end of
    its settle (Apple's advice for "high-impact" motion) and lets go after.
+   The list's settle asks for the same through its own display link.
 
 6. **Small and slow things stay slow.** The status marks' clock asks for
    60 Hz (30 in Low Power Mode). Timers that tick once a second use
    `TimelineView(.periodic(…, by: 1))`. Neither needs more.
+
+7. **A motion ends in one change.** Whether a panel is moving decides who
+   takes touches, so it is read off the panel's own values
+   (`PanelMotion.moving`): the list is settling while it is not at its
+   target. Do not keep "still moving" as a second value set after the last
+   position. Two changes to an `@Observable` in one turn, under different
+   transactions, make SwiftUI redraw between them, inside the second's
+   `willSet`: a view drawn there reads the old value and is not told of the
+   new one. The main panel was left taking no touch after the list closed,
+   until a panel next moved.
 
 ## Measuring
 

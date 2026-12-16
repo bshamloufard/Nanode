@@ -5,9 +5,12 @@ import UIKit
 /// scrolling underneath keeps working. Touches that start in a text field
 /// never start it. The navigator decides per drag whether it applies.
 struct HorizontalPan: UIGestureRecognizerRepresentable {
-    /// Asked when a sideways drag starts, with the sign of its direction
-    /// (+1 right, -1 left). Return false to let the touch go elsewhere.
+    /// Asked when a sideways drag may start, with the sign of its
+    /// direction (+1 right, -1 left). Return false to let the touch go
+    /// elsewhere. Only asks: another gesture can still take the touch.
     var shouldBegin: (_ direction: CGFloat) -> Bool
+    /// The drag has started, in that direction.
+    var onBegan: (_ direction: CGFloat) -> Void
     var onChanged: (_ translation: CGFloat) -> Void
     /// Translation and velocity (points per second) when the finger lifts.
     var onEnded: (_ translation: CGFloat, _ velocity: CGFloat) -> Void
@@ -33,6 +36,7 @@ struct HorizontalPan: UIGestureRecognizerRepresentable {
         switch recognizer.state {
         case .began:
             context.coordinator.cancelVerticalScrolls()
+            onBegan(context.coordinator.direction)
         case .changed:
             onChanged(t)
         case .ended, .cancelled, .failed:
@@ -44,6 +48,9 @@ struct HorizontalPan: UIGestureRecognizerRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var shouldBegin: (CGFloat) -> Bool = { _ in false }
+        /// The direction the drag was allowed to start in: the one it
+        /// begins with. (The translation as it begins can still be zero.)
+        private(set) var direction: CGFloat = 1
 
         func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
             guard let pan = recognizer as? UIPanGestureRecognizer else { return false }
@@ -54,7 +61,8 @@ struct HorizontalPan: UIGestureRecognizerRepresentable {
             let dx = abs(t.x) > 1 ? t.x : v.x
             let dy = abs(t.x) > 1 ? t.y : v.y
             guard abs(dx) > abs(dy) else { return false }
-            return shouldBegin(dx > 0 ? 1 : -1)
+            direction = dx > 0 ? 1 : -1
+            return shouldBegin(direction)
         }
 
         /// The vertical scroll views under the finger, and where each was
