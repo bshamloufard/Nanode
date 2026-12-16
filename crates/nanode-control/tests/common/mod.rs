@@ -317,6 +317,10 @@ pub struct StubState {
     pub capacity_keys: Vec<String>,
     /// `resume` fails with `Capacity` while set.
     pub resume_capacity: bool,
+    /// `create` fails with `Capacity` while this many machines exist,
+    /// running or paused (a provider whose stopped machines keep their
+    /// disk, as Daytona's do).
+    pub max_live: Option<usize>,
     /// The `retry_after` of the scripted `Transient` failures.
     pub transient_retry_after: Option<Duration>,
     /// Machines running: made or resumed, and not paused or destroyed since.
@@ -448,7 +452,8 @@ impl SandboxProvider for StubProvider {
                 retry_after: s.transient_retry_after,
             });
         }
-        if s.capacity || s.capacity_keys.iter().any(|k| spec.key.contains(k.as_str())) {
+        let full = s.max_live.is_some_and(|max| s.live.len() >= max);
+        if full || s.capacity || s.capacity_keys.iter().any(|k| spec.key.contains(k.as_str())) {
             return Err(ProviderError::Capacity);
         }
         if s.fatal {

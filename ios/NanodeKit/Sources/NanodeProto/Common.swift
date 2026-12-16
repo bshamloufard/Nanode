@@ -77,6 +77,9 @@ public struct ThreadStateReason: OpenEnum {
     public static let trigger: Self = "trigger"
     public static let capacity: Self = "capacity"
     public static let capsuleStale: Self = "capsule_stale"
+    /// Shut down early: the provider was full and another of the user's
+    /// threads was waiting for a machine.
+    public static let makeRoom: Self = "make_room"
     /// Listed in events.md; not in nanode-proto's enum.
     public static let capsuleIncomplete: Self = "capsule_incomplete"
     /// The user paused it (`POST …/pause`).
@@ -87,8 +90,8 @@ public struct ThreadStateReason: OpenEnum {
     public static let error: Self = "error"
 
     public static let known: [Self] = [
-        .userMessage, .pendingInput, .idle, .aged, .trigger, .capacity, .capsuleStale, .capsuleIncomplete,
-        .userPause, .userWake, .deleted, .error,
+        .userMessage, .pendingInput, .idle, .aged, .trigger, .capacity, .capsuleStale, .makeRoom,
+        .capsuleIncomplete, .userPause, .userWake, .deleted, .error,
     ]
 }
 

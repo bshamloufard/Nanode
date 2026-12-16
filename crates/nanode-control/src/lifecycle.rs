@@ -217,6 +217,17 @@ impl Core {
         Ok(begin)
     }
 
+    /// A thread of `user_id` gave its machines up for good (archived or
+    /// deleted): the provider has room again, so threads waiting out a
+    /// `Capacity` backoff are tried now, and the user's slot goes to the
+    /// queue.
+    async fn machine_given_up(&self, user_id: Uuid) {
+        if let Err(e) = self.store.provider_room_freed().await {
+            tracing::warn!(error = %e, "clearing the capacity backoff failed; the backoff runs out");
+        }
+        self.slot_freed(user_id);
+    }
+
     /// A slot of `user_id` may have been given back, or their
     /// `max_active_threads` raised: start their queue (everyone's, under the
     /// global cap) in the background. Coalesced ([`Promotions`]).
@@ -368,7 +379,9 @@ impl Core {
     /// keeping any paused machine: destroying it would free nothing the
     /// thread needs. The slot it gave back is not offered to the queue now:
     /// the provider has just said it has no machine. The reaper timer is
-    /// poked, so the backoff's end is never missed.
+    /// poked, so the backoff's end is never missed. While it waits, one of
+    /// the user's paused threads may give its machine up for it
+    /// ([`Core::make_room`]).
     async fn no_capacity(&self, thread_id: Uuid, step: &WakeStep) -> StoreResult<()> {
         let (generation, way) = (step.generation, step.way);
         let times = CapacityTimes {
@@ -387,9 +400,12 @@ impl Core {
             })
             .await?;
         match wait {
-            Some(CapacityWait::Waiting(_)) => {
+            Some(CapacityWait::Waiting(c)) => {
                 tracing::info!(%thread_id, generation, "the provider has no machine free; the thread waits");
                 self.poke();
+                if let Some(t) = &c.thread {
+                    self.make_room_soon(t.user_id);
+                }
             }
             Some(CapacityWait::Failed(c)) => {
                 tracing::warn!(%thread_id, generation, "the provider had no machine free for too long; thread failed");
@@ -1167,7 +1183,7 @@ impl Core {
                         let m = Move::new(&["pausing"], ThreadState::Archiving, reason.clone())
                             .deadline(self.tunables.archiving_deadline);
                         if self.move_thread(thread_id, Some(generation), m).await? {
-                            return self.drive_archive(thread_id).await;
+                            return self.drive_archive(thread_id, reason).await;
                         }
                         return Ok(());
                     }
@@ -1292,7 +1308,40 @@ impl Core {
             })
             .await?;
         if begun {
-            self.drive_archive(thread_id).await?;
+            self.drive_archive(thread_id, ThreadStateReason::Aged).await?;
+        }
+        Ok(())
+    }
+
+    fn make_room_soon(&self, user_id: Uuid) {
+        let core = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = core.make_room(user_id).await {
+                tracing::warn!(%user_id, error = %e, "making room failed");
+            }
+        });
+    }
+
+    /// The provider is full and a thread of `user_id` waits for a machine:
+    /// archive the user's least recently used paused thread early, so that
+    /// its machine goes once its saved work is verified, and the waiting
+    /// thread starts at once (`finish_archive`). Nothing is given up when
+    /// no paused thread's work can be checked, and only one machine at a
+    /// time: a full provider that stays full after it waits as before.
+    pub async fn make_room(&self, user_id: Uuid) -> StoreResult<()> {
+        let Some(thread_id) = self.store.room_giver(user_id).await? else {
+            return Ok(());
+        };
+        let deadline = self.tunables.archiving_deadline;
+        let begun = self
+            .commit(thread_id, move |store| async move {
+                let c = store.begin_archive_for_room(thread_id, deadline).await?;
+                Ok((c.is_some(), c.unwrap_or_default()))
+            })
+            .await?;
+        if begun {
+            tracing::info!(%thread_id, %user_id, "the provider is full; archiving a paused thread to make room");
+            self.drive_archive(thread_id, ThreadStateReason::MakeRoom).await?;
         }
         Ok(())
     }
@@ -1304,7 +1353,8 @@ impl Core {
     /// and the thread goes back to `warm`. So does a storage failure,
     /// without `capsule_stale`; a later aging tries again. An incomplete
     /// capsule goes back to `warm` and waits for a later one.
-    async fn drive_archive(&self, thread_id: Uuid) -> StoreResult<()> {
+    /// `reason` is why it is archived, carried into its `cold`.
+    async fn drive_archive(&self, thread_id: Uuid, reason: ThreadStateReason) -> StoreResult<()> {
         for _ in 0..3 {
             let Some(thread) = self.store.thread(thread_id).await? else {
                 return Ok(());
@@ -1347,7 +1397,7 @@ impl Core {
                     continue;
                 }
                 VerifyOutcome::Verified { .. } if !now.capsule_stale => {
-                    return self.finish_archive(thread_id, now.generation).await;
+                    return self.finish_archive(thread_id, now.generation, reason).await;
                 }
                 VerifyOutcome::Incomplete { capsule_n, .. } if now.capsule_n != Some(capsule_n) => {
                     continue;
@@ -1389,18 +1439,23 @@ impl Core {
     /// The capsule is verified: destroy every machine, then `cold`. A
     /// machine that was still running (a provider that cannot pause) gives
     /// its slot back here.
-    async fn finish_archive(&self, thread_id: Uuid, generation: i64) -> StoreResult<()> {
+    async fn finish_archive(
+        &self,
+        thread_id: Uuid,
+        generation: i64,
+        reason: ThreadStateReason,
+    ) -> StoreResult<()> {
         self.close_daemon_of(thread_id, generation, GOING_AWAY);
         self.destroy_sandboxes(thread_id, None).await;
         if self.machines_left(thread_id).await? {
             tracing::warn!(%thread_id, "a machine is still there; archiving again later");
             return Ok(());
         }
-        let m = Move::new(&["archiving"], ThreadState::Cold, ThreadStateReason::Aged).bump();
+        let m = Move::new(&["archiving"], ThreadState::Cold, reason).bump();
         if self.move_thread(thread_id, Some(generation), m).await? {
             tracing::info!(%thread_id, "thread cold");
             if let Some(t) = self.store.thread(thread_id).await? {
-                self.slot_freed(t.user_id);
+                self.machine_given_up(t.user_id).await;
             }
             self.no_stranded(thread_id).await?;
         }
@@ -1459,7 +1514,7 @@ impl Core {
             tracing::warn!(%thread_id, "a machine is still there; deleting again later");
             return Ok(());
         }
-        self.slot_freed(thread.user_id);
+        self.machine_given_up(thread.user_id).await;
         // 2. Objects in storage: artifacts, then capsules (whose deletion
         //    writes the storage meter's last row for the thread).
         if let Err(e) = crate::artifacts::delete_all(self, thread.user_id, thread_id).await {
@@ -1681,7 +1736,7 @@ impl Core {
                 {
                     let core = self.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = core.drive_archive(thread_id).await {
+                        if let Err(e) = core.drive_archive(thread_id, ThreadStateReason::Aged).await {
                             tracing::warn!(%thread_id, error = %e, "archive re-drive failed");
                         }
                     });

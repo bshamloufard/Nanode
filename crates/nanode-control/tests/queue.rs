@@ -1732,3 +1732,72 @@ async fn inputs_left_untaken_stop_the_thread_and_free_its_machine() {
     .await;
     assert!(!row(&app, thread).await.capsule_stale);
 }
+
+/// The provider is full while one of the user's threads is paused on a
+/// machine with its work saved: that thread is archived early (its
+/// capsule verified, its machine destroyed, `cold` for `make_room`), and
+/// the waiting thread starts at once rather than after its backoff. Only
+/// against the stub provider, whose "full" is scripted per key.
+#[tokio::test]
+async fn a_full_provider_takes_the_machine_of_a_paused_thread() {
+    let db = need_db!();
+    let app = TestApp::start_with(db, |t| {
+        tunables(t);
+        // Long enough that a start within WAIT proves the backoff was cut.
+        t.capacity_backoff = Duration::from_secs(60);
+        t.capacity_backoff_max = Duration::from_secs(60);
+    })
+    .await;
+    let (_, token) = user(&app, 5).await;
+    let paused = app.thread(&token).await;
+    app.message(&token, paused, "m-1", "go").await;
+    let mut seen = 0;
+    let r = run(&app, &next_boot(&app, &mut seen).await).await;
+    pause(&app, r, true).await;
+
+    let waiting = app.thread(&token).await;
+    app.provider.with(|s| s.max_live = Some(1));
+    app.message(&token, waiting, "m-2", "go").await;
+    app.wait_state(paused, "cold").await;
+    assert_eq!(
+        app.states(paused).await,
+        ["waking", "active", "pausing", "warm", "archiving", "cold"]
+    );
+    let reason: String = sqlx::query_scalar(
+        "SELECT data->>'reason' FROM events WHERE thread_id = $1 AND type = 'thread.state' ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(paused)
+    .fetch_one(&app.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(reason, "make_room");
+    // The machine it gave up is the room the waiting thread starts in.
+    let r = run(&app, &next_boot(&app, &mut seen).await).await;
+    assert_eq!(r.thread, waiting);
+    assert_eq!(app.state(waiting).await, "active");
+}
+
+/// A thread that has never saved its work keeps its paused machine, and
+/// the full provider is waited out as before.
+#[tokio::test]
+async fn a_paused_thread_without_saved_work_keeps_its_machine_for_a_full_provider() {
+    let db = need_db!();
+    let app = start(db).await;
+    let (_, token) = user(&app, 5).await;
+    let paused = app.thread(&token).await;
+    app.message(&token, paused, "m-1", "go").await;
+    let mut seen = 0;
+    let r = run(&app, &next_boot(&app, &mut seen).await).await;
+    pause(&app, r, false).await;
+
+    let waiting = app.thread(&token).await;
+    app.provider.with(|s| s.capacity_keys.push(waiting.to_string()));
+    app.message(&token, waiting, "m-2", "go").await;
+    eventually("queued after the provider's answer", || async {
+        row(&app, waiting).await.waiting_for_slot_at.is_some()
+    })
+    .await;
+    tick_for(&app, Duration::from_millis(300)).await;
+    assert_eq!(app.state(paused).await, "warm");
+    assert_eq!(app.provider.with(|s| s.live.len()), 1);
+}
