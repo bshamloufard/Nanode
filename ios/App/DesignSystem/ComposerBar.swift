@@ -75,6 +75,10 @@ struct ComposerBar<Accessories: View>: View {
     private var sendButton: some View {
         let stopping = text.isEmpty ? stop : nil
         return SendButton(enabled: stopping != nil || !text.isEmpty, stops: stopping != nil, action: stopping ?? submit)
+            // SwiftUI eases a button's release for half a second, and where
+            // it stands with it. The bar has closed on what was sent by
+            // then, so the button would come up from under it.
+            .geometryGroup()
             .matchedGeometryEffect(id: "send", in: bar)
     }
 

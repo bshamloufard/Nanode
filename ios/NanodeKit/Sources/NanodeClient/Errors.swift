@@ -89,14 +89,15 @@ public struct APIError: Error, Hashable, Sendable, CustomStringConvertible {
     /// Keychain failure, or a session that ended and stops the engine).
     var isPermanent: Bool {
         switch code {
-        case .invalidRequest, .payloadTooLarge, .threadNotFound, .threadDeleting, .notAllowed, .accountDeleting,
-            .settingOutOfRange, .unknownModel, .repoNotAccessible:
+        case .invalidRequest, .payloadTooLarge, .threadNotFound, .threadDeleting, .notAllowed, .accountDeleting:
             return true
         default:
-            if status == 0 { return false }
+            // A 400 refuses the request itself, whatever its code
+            // (`unknown_model`, `model_account_missing`, one added later).
+            if status == 400 { return true }
             if code.isKnown { return false }
             // An unknown code: by its status.
-            return [400, 404, 413].contains(status)
+            return [404, 413].contains(status)
         }
     }
 }

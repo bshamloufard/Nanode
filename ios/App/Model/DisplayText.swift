@@ -24,7 +24,8 @@ nonisolated enum DisplayText {
         }
     }
 
-    /// `text` with every escaped character as `[U+XXXX]`.
+    /// `text` with every escaped character as `[U+XXXX]`, a line break
+    /// among them: for what is one line.
     static func visible(_ text: some StringProtocol) -> String {
         guard text.unicodeScalars.contains(where: isEscaped) else { return String(text) }
         var out = String.UnicodeScalarView()
@@ -36,6 +37,15 @@ nonisolated enum DisplayText {
             }
         }
         return String(out)
+    }
+
+    /// A text of any number of lines (a command, a prompt), escaped as
+    /// above with its line breaks kept.
+    static func text(_ text: String) -> String {
+        guard text.unicodeScalars.contains(where: { $0 != "\n" && isEscaped($0) }) else { return text }
+        return text.split(omittingEmptySubsequences: false) { $0 == "\n" || $0 == "\r\n" }
+            .map { visible($0) }
+            .joined(separator: "\n")
     }
 
     /// A name from the machine (a file, a path, a repository): escaped as

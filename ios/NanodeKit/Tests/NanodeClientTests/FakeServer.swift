@@ -50,6 +50,8 @@ final class FakeServer: Sendable {
         var meNetworkFailures = 0
         var readFailures = 0
         var takeAll = false
+        /// `POST /v1/threads` answers this.
+        var createFailure: (Int, String)?
         var closeAfterReady: [Int] = []
         var subscribeErrorOnce: [UUIDString: String] = [:]
         /// `term.open`: answer this error code instead.
@@ -531,6 +533,7 @@ final class FakeServer: Sendable {
             guard let create = try? NanodeJSON.decode(CreateThreadRequest.self, from: request.httpBody ?? Data()) else {
                 return (400, [:], errorBody("invalid_request"))
             }
+            if let failure = state.withLock({ $0.createFailure }) { return (failure.0, [:], errorBody(failure.1)) }
             if state.withLock({ $0.takeAll || $0.takenIDs.contains(create.id) }) {
                 return (409, [:], errorBody("thread_id_taken"))
             }

@@ -21,6 +21,8 @@ struct ThreadView: View {
     @State private var tasksRoute: TasksRoute?
     /// The subagent whose sheet is up.
     @State private var presentedAgentID: String?
+    /// The thought or the call whose sheet is up.
+    @State private var presentedPartID: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// The approval the sheet shows: the pending one, or (once decided) the
@@ -38,65 +40,60 @@ struct ThreadView: View {
     private var presentedAgent: AgentState? {
         guard let id = presentedAgentID else { return nil }
         for entry in state.entries.reversed() {
-            if case .agents(let card) = entry, let agent = card.agents.first(where: { $0.id == id }) { return agent }
+            if case .agents(let fanOut) = entry, let agent = fanOut.agents.first(where: { $0.id == id }) { return agent }
         }
         return nil
     }
 
+    /// The work the step sheet pages through, as the timeline has it now.
+    private var presentedWork: WorkState? {
+        presentedPartID.flatMap(state.work(telling:))
+    }
+
     var body: some View {
-        ZStack {
-            TimelineList(
-                entries: state.entries,
-                status: state.status,
-                hasOlder: state.hasOlder,
-                isLoadingOlder: state.isLoadingOlder,
-                handlers: TimelineHandlers(
-                    decide: { id, approve in actions.decide(id, approve) },
-                    review: { id in present(id) },
-                    openArtifact: actions.openArtifact,
-                    loadOlder: actions.loadOlder,
-                    loadChanges: actions.loadChanges,
-                    openChanges: { workspaceMode = .changes },
-                    openTerminal: openTerminal,
-                    openTask: { tasksRoute = .output(taskID: $0) },
-                    openAgent: { presentedAgentID = $0 },
-                    openThread: actions.openThread
-                )
+        TimelineList(
+            entries: state.entries,
+            status: state.status,
+            hasOlder: state.hasOlder,
+            isLoadingOlder: state.isLoadingOlder,
+            handlers: TimelineHandlers(
+                decide: { id, approve in actions.decide(id, approve) },
+                review: { id in present(id) },
+                openArtifact: actions.openArtifact,
+                loadOlder: actions.loadOlder,
+                loadChanges: actions.loadChanges,
+                openChanges: { workspaceMode = .turnChanges($0, at: $1) },
+                openPart: { presentedPartID = $0 },
+                openTask: { tasksRoute = .output(taskID: $0) },
+                openAgent: { presentedAgentID = $0 },
+                openThread: actions.openThread
             )
-            .confirmsLinks()
-            .safeAreaBar(edge: .top, spacing: 0) {
-                VStack(spacing: 0) {
-                    ThreadHeader(
-                        title: state.title, connection: state.connection, status: state.status, power: state.power,
-                        pendingApprovalID: state.pendingApproval?.id,
-                        openSidebar: openSidebar, openScreen: openMachine, openPower: presentMachineSheet,
-                        openWorkspace: { workspaceMode = $0 }, openTasks: { tasksRoute = $0 }, openDecision: present
-                    )
-                    .equatable()
-                    if let origin = state.origin {
-                        OriginChip(origin: origin, open: actions.openThread)
-                            .padding(.horizontal, Layout.edge)
-                            .padding(.top, -Spacing.s)
-                            .transition(.opacity)
-                    }
-                }
-            }
-            .safeAreaBar(edge: .bottom, spacing: 0) {
-                ThreadBottomBar(
-                    tasks: state.tasks, turnOpen: state.turnOpen, model: state.model, writing: $writing,
-                    openTask: { tasksRoute = .output(taskID: $0) },
-                    send: actions.send, stop: actions.abort, changeModel: actions.changeModel
+        )
+        .confirmsLinks()
+        .safeAreaBar(edge: .top, spacing: 0) {
+            VStack(spacing: 0) {
+                ThreadHeader(
+                    title: state.title, connection: state.connection, status: state.status, power: state.power,
+                    pendingApprovalID: state.pendingApproval?.id,
+                    openSidebar: openSidebar, openScreen: openMachine, openPower: presentMachineSheet,
+                    openWorkspace: { workspaceMode = $0 }, openTasks: { tasksRoute = $0 }, openDecision: present
                 )
                 .equatable()
+                if let origin = state.origin {
+                    OriginChip(origin: origin, open: actions.openThread)
+                        .padding(.horizontal, Layout.edge)
+                        .padding(.top, -Spacing.s)
+                        .transition(.opacity)
+                }
             }
-
-            if state.machine.status == .agentDriving && !sheetUp {
-                EdgeHint()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
-                    .padding(.trailing, Spacing.xs)
-                    .offset(y: -30)
-                    .transition(.opacity)
-            }
+        }
+        .safeAreaBar(edge: .bottom, spacing: 0) {
+            ThreadBottomBar(
+                tasks: state.tasks, turnOpen: state.turnOpen, model: state.model, writing: $writing,
+                openTask: { tasksRoute = .output(taskID: $0) },
+                send: actions.send, stop: actions.abort, changeModel: actions.changeModel
+            )
+            .equatable()
         }
         .bottomSheet(isPresented: presentedApproval != nil, dismiss: dismissSheet) {
             if let approval = presentedApproval {
@@ -116,7 +113,6 @@ struct ThreadView: View {
         .bottomSheet(isPresented: machineSheetUp, dismiss: dismissMachineSheet) {
             MachineSheet(power: state.power, pause: actions.pause, stopTurn: actions.abort)
         }
-        .animation(Motion.tone, value: state.machine.status == .agentDriving)
         // An approval that was already waiting does not spring up when the
         // thread opens; the status line and the card open it.
         .onAppear {
@@ -150,6 +146,21 @@ struct ThreadView: View {
                     },
                     openTask: { id in
                         presentedAgentID = nil
+                        tasksRoute = .output(taskID: id)
+                    })
+            }
+        }
+        .sheet(isPresented: Binding(get: { presentedWork != nil }, set: { if !$0 { presentedPartID = nil } })) {
+            if let work = presentedWork {
+                StepSheet(
+                    work: work,
+                    partID: Binding(get: { presentedPartID ?? "" }, set: { presentedPartID = $0 }),
+                    openTerminal: { id in
+                        presentedPartID = nil
+                        openTerminal(id)
+                    },
+                    openTask: { id in
+                        presentedPartID = nil
                         tasksRoute = .output(taskID: id)
                     })
             }
@@ -219,9 +230,13 @@ private struct ThreadHeader: View, Equatable {
     let openTasks: (TasksRoute) -> Void
     let openDecision: (_ approvalID: String) -> Void
 
+    /// What the turn is doing changes with every word of output; the
+    /// header says only what sort of thing it is.
     nonisolated static func == (a: ThreadHeader, b: ThreadHeader) -> Bool {
-        a.title == b.title && a.connection == b.connection && a.status == b.status && a.power == b.power
+        a.title == b.title && a.connection == b.connection && a.power == b.power
             && a.pendingApprovalID == b.pendingApprovalID
+            && a.status?.mark == b.status?.mark && a.status?.helpers == b.status?.helpers
+            && a.status?.text == b.status?.text && a.status?.taskID == b.status?.taskID
     }
 
     var body: some View {

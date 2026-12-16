@@ -22,6 +22,9 @@ nonisolated enum MachinePhase: Sendable, Hashable {
     /// Removed: the work is saved and comes back on a new machine.
     case shutDown
     case failed
+    /// The server refused the thread's creation: there is no thread and no
+    /// machine, and none is coming.
+    case refused
 }
 
 /// The machine's state and cost, for the thread header and the machine sheet.
@@ -59,6 +62,7 @@ nonisolated struct MachinePowerState: Sendable, Equatable {
         case .shuttingDown: "Shutting down…"
         case .shutDown: "Shut down"
         case .failed: "Failed"
+        case .refused: "Not started"
         }
     }
 
@@ -68,7 +72,7 @@ nonisolated struct MachinePowerState: Sendable, Equatable {
         case .starting, .waitingForMachine: .boot
         case .working: .work
         case .running, .pausing, .paused, .shuttingDown, .shutDown: .rest
-        case .failed: .fail
+        case .failed, .refused: .fail
         }
     }
 
@@ -90,6 +94,7 @@ nonisolated struct MachinePowerState: Sendable, Equatable {
         case .shuttingDown: "The machine is shutting down"
         case .shutDown: "The machine is shut down"
         case .failed: "The machine failed"
+        case .refused: "No machine was started"
         }
     }
 
@@ -112,6 +117,8 @@ nonisolated struct MachinePowerState: Sendable, Equatable {
             "It was removed and costs nothing. Your work is saved and comes back on a new machine when you send a message."
         case .failed:
             "Send a message to try again on a new machine."
+        case .refused:
+            "The server did not accept this thread. The note under your message says why. Nothing is billed."
         }
     }
 

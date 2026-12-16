@@ -1,10 +1,21 @@
 import SwiftUI
 
 /// What the workspace sheet shows.
-enum WorkspaceMode: String, Identifiable {
+enum WorkspaceMode: Identifiable {
     case files
+    /// What has changed by now.
     case changes
-    var id: String { rawValue }
+    /// What had changed as a turn ended, from the top or at one of the
+    /// files: its card's, so the machine is not asked again.
+    case turnChanges(ChangesState, at: String?)
+
+    var id: String {
+        switch self {
+        case .files: "files"
+        case .changes: "changes"
+        case .turnChanges(let card, _): "changes:\(card.id)"
+        }
+    }
 }
 
 /// A thread's workspace, read from its running machine: the files as a
@@ -21,6 +32,8 @@ struct WorkspaceSheet: View {
             switch mode {
             case .files: FilesBrowser(threadID: threadID, asleep: asleep, actions: actions)
             case .changes: ChangesView(threadID: threadID, asleep: asleep, actions: actions)
+            case .turnChanges(let card, let path):
+                ChangesView(threadID: threadID, read: card.repos, path: path, asleep: asleep, actions: actions)
             }
         }
         .appSheet()
@@ -101,12 +114,13 @@ private struct WorkspacePage: View {
             .background(Palette.background)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(role: .close, action: close)
-                }
-            }
+            .modifier(PageButtons(text: text, goesBack: true, close: close))
             .task(id: attempt) { await load() }
+    }
+
+    /// The file's, once it is read.
+    private var text: String? {
+        if case .loaded(.file(_, _, let text, _)) = phase { text } else { nil }
     }
 
     @ViewBuilder
@@ -220,7 +234,6 @@ private struct FileReader: View {
     let truncated: Bool
     @AppStorage(CodeReader.wrapsKey) private var wraps = true
     @State private var document: CodeDocument?
-    @State private var copies = 0
 
     private var language: CodeLanguage? { CodeLanguage.of(fileName: path) }
 
@@ -234,22 +247,15 @@ private struct FileReader: View {
             }
         }
         .navigationSubtitle(subtitle)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                CodeOptions(wraps: $wraps) {
-                    UIPasteboard.general.string = text
-                    copies += 1
-                }
-            }
-        }
-        .sensoryFeedback(.success, trigger: copies)
         .task(id: text) { document = await CodeDocument.file(text, language: language) }
     }
 
     /// "Python · 124 lines · 5 KB"; a cut file says so.
     private var subtitle: String {
         var parts = [language?.name ?? "Text"]
-        if let document { parts.append(document.lineCount == 1 ? "1 line" : "\(document.lineCount) lines") }
+        if let document, !text.isEmpty {
+            parts.append(document.lineCount == 1 ? "1 line" : "\(document.lineCount) lines")
+        }
         parts.append(truncated ? "first 256 KB of \(size)" : size)
         return parts.joined(separator: " · ")
     }
@@ -259,9 +265,13 @@ private struct FileReader: View {
 
 private struct ChangesView: View {
     let threadID: String
+    /// What was read already; nil asks the machine.
+    var read: [RepoDiffState]?
+    /// The file to start at; nil: the top.
+    var path: String?
     let asleep: Bool
     let actions: WorkspaceActions
-    @State private var phase: Phase = .loading
+    @State private var asked: Phase = .loading
     @State private var attempt = 0
     @State private var started = Date()
     @Environment(\.dismiss) private var dismiss
@@ -278,25 +288,28 @@ private struct ChangesView: View {
                 .background(Palette.background)
                 .navigationTitle("Changes")
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button(role: .close) { dismiss() }
-                    }
-                }
+                .modifier(PageButtons(text: text, close: { dismiss() }))
         }
-        .task(id: attempt) { await load() }
+        .task(id: attempt) { if read == nil { await load() } }
+    }
+
+    private var phase: Phase { read.map(Phase.loaded) ?? asked }
+
+    private var text: String? {
+        guard case .loaded(let repos) = phase, !repos.files.isEmpty else { return nil }
+        return repos.map(\.text).joined(separator: "\n")
     }
 
     private func load() async {
         if asleep {
-            phase = .failed(.asleep)
+            asked = .failed(.asleep)
             return
         }
         started = Date()
-        phase = .loading
+        asked = .loading
         switch await actions.diff(threadID) {
-        case .success(let repos): phase = .loaded(repos)
-        case .failure(let problem): phase = .failed(problem)
+        case .success(let repos): asked = .loaded(repos)
+        case .failure(let problem): asked = .failed(problem)
         }
     }
 
@@ -319,79 +332,78 @@ private struct ChangesView: View {
             if repos.isEmpty {
                 EmptyState(mark: .symbol("square.stack.3d.up.slash"), title: "No repository",
                            detail: "The workspace holds no git repository.")
-            } else if repos.allSatisfy({ $0.lines.isEmpty }) {
+            } else if repos.files.isEmpty {
                 EmptyState(mark: .symbol("checkmark"), title: "No changes",
                            detail: "Nothing differs from where the work branched off.")
             } else {
-                DiffReader(repos: repos)
+                DiffReader(repos: repos, path: path)
             }
         }
     }
 }
 
-/// The unified diffs, one section per repository: its name, where it
-/// branched from and what changed, then its lines, added ones green and
-/// removed ones red.
+/// What changed, file by file, added lines green and removed ones red.
 private struct DiffReader: View {
     let repos: [RepoDiffState]
+    let path: String?
     @AppStorage(CodeReader.wrapsKey) private var wraps = true
     @State private var document: CodeDocument?
-    @State private var copies = 0
 
     var body: some View {
         Group {
             if let document {
-                CodeReader(document: document, wraps: wraps)
+                CodeReader(document: document, wraps: wraps, path: path)
                     .ignoresSafeArea(edges: .bottom)
             } else {
                 EmptyState(mark: .progress, title: "")
             }
         }
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                CodeOptions(wraps: $wraps) {
-                    UIPasteboard.general.string = repos.map { $0.lines.map(\.text).joined(separator: "\n") }
-                        .joined(separator: "\n")
-                    copies += 1
-                }
-            }
-        }
-        .sensoryFeedback(.success, trigger: copies)
-        .task(id: repos) { document = await CodeDocument.lines(lines) }
+        .navigationSubtitle(subtitle)
+        .task(id: repos) { document = await .diff(DiffState(files: repos.files)) }
     }
 
-    private var lines: [(text: String, tone: CodeTone)] {
-        var out: [(text: String, tone: CodeTone)] = []
-        for repo in repos {
-            if !out.isEmpty { out.append(("", .plain)) }
-            out.append(("\(repo.path) · from \(repo.base) · \(summary(repo))", .header))
-            if repo.truncated { out.append(("This diff was cut at 1 MB.", .hunk)) }
-            for line in repo.lines {
-                // A new file's diff stands apart from the last one's.
-                if line.kind == .header, line.text.hasPrefix("diff --git") { out.append(("", .plain)) }
-                out.append((line.text, CodeTone(line.kind)))
-            }
+    /// "8 files · +10 −8 · since 8f3a2c1"; a cut diff says so.
+    private var subtitle: String {
+        let files = repos.files.map(\.change)
+        var parts = [Formats.plural(Int64(files.count), "file")]
+        if let lines = Formats.lines(added: files.added, removed: files.removed) { parts.append(lines) }
+        if repos.contains(where: \.truncated) {
+            parts.append("first 1 MB")
+        } else if repos.count == 1 {
+            parts.append("since \(repos[0].base)")
         }
-        return out
-    }
-
-    private func summary(_ repo: RepoDiffState) -> String {
-        let added = repo.files.reduce(0) { $0 + $1.added }
-        let removed = repo.files.reduce(0) { $0 + $1.removed }
-        let files = repo.files.count
-        return "\(files) \(files == 1 ? "file" : "files") +\(added) −\(removed)"
+        return parts.joined(separator: " · ")
     }
 }
 
-private extension CodeTone {
-    init(_ kind: DiffLineKind) {
-        switch kind {
-        case .added: self = .added
-        case .removed: self = .removed
-        case .hunk: self = .hunk
-        case .header: self = .header
-        case .context: self = .plain
-        }
+// MARK: Around the content
+
+/// The way out at the right edge, where it is on every page, and what can be
+/// done with the page's text: at the left one, unless the way back is there.
+private struct PageButtons: ViewModifier {
+    let text: String?
+    var goesBack = false
+    let close: () -> Void
+    @AppStorage(CodeReader.wrapsKey) private var wraps = true
+    @State private var copies = 0
+
+    func body(content: Content) -> some View {
+        content
+            .toolbar {
+                if let text, !text.isEmpty {
+                    ToolbarItem(placement: goesBack ? .topBarTrailing : .topBarLeading) {
+                        CodeOptions(wraps: $wraps) {
+                            UIPasteboard.general.string = text
+                            copies += 1
+                        }
+                    }
+                    if goesBack { ToolbarSpacer(.fixed, placement: .topBarTrailing) }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(role: .close, action: close)
+                }
+            }
+            .sensoryFeedback(.success, trigger: copies)
     }
 }
 

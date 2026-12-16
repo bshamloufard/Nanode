@@ -164,7 +164,7 @@ struct TerminalPane: View {
     private var dotColor: Color {
         switch state.phase {
         case .live: Tone.done.color
-        // Grey while it connects, as the connection pill is: blue is the agent working.
+        // Grey while it connects: blue is the agent working.
         case .opening, .connecting: Palette.textSecondary
         case .stopped, .asleep: Palette.textFaint
         case .idle: Palette.textFaint

@@ -1,10 +1,10 @@
 import SwiftUI
 
 /// The floating header every full-screen place shares: a leading control,
-/// a centred title with an optional monospaced subtitle, and trailing
-/// controls. With no trailing controls the title still centres. A
-/// `status` in place of the subtitle makes the title a control; a
-/// `titleTone` and a `detail` make the title itself the state (the
+/// a centred title with an optional subtitle, and trailing controls, each
+/// on its own piece of glass. With no trailing controls the title still
+/// centres. A `status` in place of the subtitle makes the title a control;
+/// a `titleTone` and a `detail` make the title itself the state (the
 /// machine's "Agent is driving").
 struct ScreenHeader<Leading: View, Trailing: View>: View {
     var title: String?
@@ -20,26 +20,49 @@ struct ScreenHeader<Leading: View, Trailing: View>: View {
     var detail: String?
     /// A state under the title that opens more about it; wins over both.
     var status: HeaderStatus?
+    /// The page scrolls under the header, so the title needs glass of its
+    /// own to be read. A place that stands still (the machine) has the
+    /// words alone.
+    var overContent = true
     @ViewBuilder var leading: Leading
     @ViewBuilder var trailing: Trailing
 
     var body: some View {
         HStack(spacing: Spacing.s) {
             leading
-            if let status {
-                Button(action: status.action) {
-                    titles.frame(minHeight: Layout.tapTarget)
-                }
-                .buttonStyle(.press())
-                .accessibilityHint(status.hint)
-            } else {
-                titles
-            }
+            middle
             trailing
         }
         .padding(.horizontal, Layout.edge)
         .padding(.top, Layout.edgeVertical)
         .padding(.bottom, Spacing.s)
+    }
+
+    private var middle: some View {
+        ZStack {
+            if title != nil, overContent {
+                // One control whether or not it opens something, so the
+                // glass stays where it is when the connection goes.
+                Button { status?.action() } label: {
+                    titles.headerPill(interactive: status != nil)
+                }
+                .buttonStyle(.press())
+                .allowsHitTesting(status != nil)
+                .accessibilityHint(status?.hint ?? "")
+                .accessibilityRemoveTraits(status == nil ? .isButton : [])
+            } else {
+                titles
+            }
+        }
+        // It grows and shrinks around its middle.
+        .frame(maxWidth: .infinity)
+        .animation(Motion.refit, value: words)
+    }
+
+    /// What the glass fits itself to. Words that count down change in
+    /// place.
+    private var words: [String?] {
+        [title, status.map { $0.ticks ? nil : $0.text(.now) } ?? subtitle]
     }
 
     private var titles: some View {
@@ -50,16 +73,20 @@ struct ScreenHeader<Leading: View, Trailing: View>: View {
                         StatusDot(color: titleTone.color, pulsing: titlePulsing)
                             .animation(Motion.tone, value: titleTone)
                     }
-                    Text(title)
-                        .type(.rowTitle, weight: .semibold)
-                        .foregroundStyle(Palette.text)
-                        .lineLimit(1)
-                        // A state's words shrink before they are cut short.
-                        .minimumScaleFactor(titleTone == nil ? 1 : 0.7)
+                    ZStack {
+                        Text(title)
+                            .type(.rowTitle, weight: .semibold)
+                            .foregroundStyle(Palette.text)
+                            .lineLimit(1)
+                            // A state's words shrink before they are cut short.
+                            .minimumScaleFactor(titleTone == nil ? 1 : 0.7)
+                            .id(title)
+                            .transition(.fittedWords)
+                    }
                 }
             }
             if let status {
-                HeaderStatusLine(status: status)
+                HeaderStatusLine(status: status).transition(.fittedWords)
             } else if let detail {
                 Text(detail).headerStatusType().minimumScaleFactor(0.7)
             } else if let subtitle {
@@ -67,14 +94,14 @@ struct ScreenHeader<Leading: View, Trailing: View>: View {
                     if let subtitleTone {
                         StatusDot(color: subtitleTone.color, size: StatusDot.small)
                     }
-                    Text(subtitle)
-                        .type(.monoSmall)
-                        .foregroundStyle(subtitleTone == nil ? Palette.textTertiary : Palette.textSecondary)
-                        .lineLimit(1)
+                    Text(subtitle).headerStatusType()
                 }
+                // As high as a status, so the title stays where it is.
+                .frame(minHeight: HeaderStatusLine.markSize)
+                .id(subtitle)
+                .transition(.fittedWords)
             }
         }
-        .frame(maxWidth: .infinity)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(title == nil ? [] : .isHeader)
     }
@@ -107,13 +134,19 @@ private struct HeaderStatusLine: View {
         HStack(spacing: Spacing.xs) {
             StatusMark(state: status.mark, size: Self.markSize, helpers: status.helpers)
                 .frame(width: Self.markSlot, height: Self.markSize)
-            Group {
+            ZStack {
                 if status.ticks {
                     TimelineView(.periodic(from: .now, by: 1)) { context in line(context.date) }
+                        .transition(.fittedWords)
                 } else {
                     line(.now)
+                        .id(status.text(.now))
+                        .transition(.fittedWords)
                 }
             }
+            // Of words that change again before that is over, what has no
+            // room would lie over the mark.
+            .clipped()
             Image(systemName: "chevron.down")
                 .icon(.micro)
                 .foregroundStyle(Palette.textTertiary)

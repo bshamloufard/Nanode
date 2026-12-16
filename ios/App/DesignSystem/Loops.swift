@@ -2,8 +2,7 @@ import SwiftUI
 import UIKit
 
 // The indicators that loop for as long as they are on screen (a pulsing
-// dot, a ringing dot, the thinking shimmer, the edge hint), run by Core
-// Animation.
+// dot, a ringing dot, the thinking shimmer), run by Core Animation.
 //
 // SwiftUI's repeating animations (`phaseAnimator`, `keyframeAnimator`)
 // update the view graph on the main thread every frame they are on screen:
@@ -212,51 +211,5 @@ final class ShimmerBandView: LoopView {
         sweep.duration = 1.6
         sweep.timingFunction = CAMediaTimingFunction(name: .linear)
         band.add(Self.forever(sweep), forKey: "sweep")
-    }
-}
-
-// MARK: - The edge hint's nudge
-
-/// The motion of `EdgeHint`: a capsule that brightens as it moves
-/// `distance` points left, and back, a second each way.
-struct Nudge: UIViewRepresentable {
-    var color: Color
-    var distance: CGFloat
-
-    func makeUIView(context: Context) -> NudgeView { NudgeView(color: UIColor(color)) }
-
-    func updateUIView(_ view: NudgeView, context: Context) { view.distance = distance }
-}
-
-final class NudgeView: LoopView {
-    private let bar = CALayer()
-
-    var distance: CGFloat = 0 {
-        didSet { if distance != oldValue { restartLoop() } }
-    }
-
-    init(color: UIColor) {
-        super.init(frame: .zero)
-        bar.backgroundColor = color.cgColor
-        layer.addSublayer(bar)
-    }
-
-    override var loopLayers: [CALayer] { [bar] }
-
-    override func startLoop() {
-        bar.frame = bounds
-        bar.cornerRadius = min(bounds.width, bounds.height) / 2
-        let opacity = CABasicAnimation(keyPath: "opacity")
-        opacity.fromValue = 0.35
-        opacity.toValue = 0.8
-        let shift = CABasicAnimation(keyPath: "transform.translation.x")
-        shift.fromValue = 0
-        shift.toValue = -distance
-        let nudge = CAAnimationGroup()
-        nudge.animations = [opacity, shift]
-        nudge.duration = 1
-        nudge.autoreverses = true
-        nudge.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        bar.add(Self.forever(nudge), forKey: "nudge")
     }
 }

@@ -5,19 +5,22 @@ import SwiftUI
 /// started is made of these.
 struct ThreadRowLabel: View {
     let row: ThreadRowState
-    /// The line over the title that says which thread started this one.
-    /// Off where that is already plain (inside the parent).
-    var showsOrigin = true
-    var showsUnread = true
+    /// Inside its parent: what it is there ("New thread"), said before what
+    /// is happening. Which thread started it is plain, and whether it has
+    /// been read is the thread list's to say.
+    var kind: String?
+
+    private var origin: String? { kind == nil ? row.origin : nil }
+    private var unread: Bool { kind == nil && row.unread }
 
     var body: some View {
         HStack(alignment: .top, spacing: Spacing.m) {
             StatusMark(state: row.mark, size: Self.markSize)
                 .frame(width: Self.markSize, height: Self.markSize)
                 .markOwner(row.id)
-                .padding(.top, showsOrigin && row.origin != nil ? 1 + Self.originHeight : 1)
+                .padding(.top, origin == nil ? 1 : 1 + Self.originHeight)
             VStack(alignment: .leading, spacing: Spacing.xxs) {
-                if showsOrigin, let origin = row.origin {
+                if let origin {
                     HStack(spacing: Spacing.xs) {
                         Image(systemName: "arrow.turn.down.right")
                             .icon(.micro)
@@ -29,17 +32,17 @@ struct ThreadRowLabel: View {
                     .frame(height: Self.originHeight - Spacing.xxs, alignment: .top)
                 }
                 Text(row.title)
-                    .type(.rowTitle, weight: row.unread && showsUnread ? .semibold : .medium)
+                    .type(.rowTitle, weight: unread ? .semibold : .medium)
                     .foregroundStyle(Palette.text)
                     .multilineTextAlignment(.leading)
                     .lineLimit(2)
-                Text(row.subtitle)
+                Text([kind, row.subtitle].compactMap { $0 }.joined(separator: " · "))
                     .type(.subtitle)
                     .foregroundStyle(Palette.textSecondary)
                     .lineLimit(1)
             }
             Spacer(minLength: 0)
-            if row.unread && showsUnread {
+            if unread {
                 StatusDot(color: Palette.text)
                     .padding(.top, 6)
             }

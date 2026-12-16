@@ -335,7 +335,6 @@ private struct MainPanel: View {
     let openMachine: () -> Void
     @Binding var decisionSheetUp: Bool
     let openGitHub: () -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(PanelMotion.self) private var motion
 
     var body: some View {
@@ -352,13 +351,7 @@ private struct MainPanel: View {
                     sheetUp: $decisionSheetUp
                 )
                 .id(thread.id)
-                .transition(
-                    .asymmetric(
-                        insertion: .opacity.combined(with: .offset(y: 30))
-                            .animation(Motion.navigation(reduced: reduceMotion, duration: 0.6).delay(0.1)),
-                        removal: .opacity.animation(.easeOut(duration: 0.3))
-                    )
-                )
+                .transition(PageChange())
             } else {
                 NewThreadView(
                     state: model.newThread,
@@ -367,31 +360,46 @@ private struct MainPanel: View {
                     create: model.appActions.createThread,
                     linkGitHub: openGitHub
                 )
-                .transition(
-                    .asymmetric(
-                        insertion: .opacity.combined(with: .scale(scale: 0.97)).combined(with: .offset(y: -20))
-                            .animation(Motion.navigation(reduced: reduceMotion, duration: 0.6)),
-                        removal: .opacity.combined(with: .scale(scale: 0.97)).combined(with: .offset(y: -20))
-                            .animation(.easeOut(duration: 0.35))
-                    )
-                )
+                .transition(PageChange())
             }
         }
         .modifier(ThreadChange(id: thread?.id, motion: motion))
     }
 }
 
-/// Another thread comes in with a rise, but for one picked behind the thread
-/// list: that is in place already as the list clears. Apart from
-/// `MainPanel`, so a moving panel does not evaluate the thread.
+/// One page is gone before the next one comes: over each other, neither can
+/// be read. Out of sight, the next one is there at once.
+///
+/// The page itself does not move. Its bars are where the other's were, and
+/// what is on it rises by itself, inside its scroll view: one that comes to
+/// rest at the screen's edge has its edge effect made anew, and until that
+/// is there, what is under the header shows through it.
+private struct PageChange: Transition {
+    func body(content: Content, phase: TransitionPhase) -> some View {
+        content.transaction { change in
+            guard change.turnsPage else { return }
+            change.animation = phase == .didDisappear ? Motion.swapOut : Motion.swapIn
+        } body: {
+            $0.opacity(phase.isIdentity ? 1 : 0)
+        }
+    }
+}
+
+private extension Transaction {
+    /// One page gives way to another in sight. An animation would reach all
+    /// that is on the new page, which lays itself out as it comes.
+    @Entry var turnsPage = false
+}
+
+/// Another thread fades in, but for one picked behind the thread list: that
+/// is in place already as the list clears. Apart from `MainPanel`, so a
+/// moving panel does not evaluate the thread.
 private struct ThreadChange: ViewModifier {
     let id: String?
     let motion: PanelMotion
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
-        content.animation(
-            motion.mainPanelDisplaced ? nil : Motion.navigation(reduced: reduceMotion, duration: 0.6), value: id)
+        content.transaction(value: id) { $0.turnsPage = !motion.mainPanelDisplaced }
     }
 }
 

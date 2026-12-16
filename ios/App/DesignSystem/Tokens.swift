@@ -206,3 +206,14 @@ extension Shape where Self == RoundedRectangle {
         RoundedRectangle(cornerRadius: radius, style: .continuous)
     }
 }
+
+extension Shape where Self == UnevenRoundedRectangle {
+    /// The same, square at the edges where it goes on into the next one.
+    static func rounded(_ radius: CGFloat, joins: Edge.Set) -> UnevenRoundedRectangle {
+        let top = joins.contains(.top) ? 0 : radius
+        let bottom = joins.contains(.bottom) ? 0 : radius
+        return UnevenRoundedRectangle(
+            topLeadingRadius: top, bottomLeadingRadius: bottom, bottomTrailingRadius: bottom, topTrailingRadius: top,
+            style: .continuous)
+    }
+}

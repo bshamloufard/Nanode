@@ -1,85 +1,123 @@
 import Foundation
 import NanodeProto
 
-/// Reads a unified diff (`GET …/diff`) into lines to draw and per-file
-/// counts of lines added and removed. Pure; runs off the main actor.
+/// Reads a unified diff: its files, each with the lines that changed and
+/// some around them. What git writes for a machine (`index`, `---`, `+++`,
+/// `@@`) is read, not shown. Pure; runs off the main actor.
 nonisolated enum DiffParser {
     static func repo(_ repo: RepoDiff) -> RepoDiffState {
-        let (lines, files) = parse(repo.diff)
-        return RepoDiffState(
+        RepoDiffState(
             path: repo.path.isEmpty ? "." : repo.path, base: String(repo.base.prefix(7)),
-            files: files, lines: lines, truncated: repo.truncated)
+            files: parse(repo.diff).files, text: repo.diff, truncated: repo.truncated)
     }
 
-    /// The files of every repository, named with the repository's
-    /// directory when there is more than one.
-    static func changedFiles(_ repos: [RepoDiffState]) -> [FileChangeState] {
-        repos.flatMap { repo in
-            repo.files.map { file in
-                repos.count > 1 ? FileChangeState(path: "\(repo.path)/\(file.path)", added: file.added, removed: file.removed) : file
-            }
-        }
-    }
+    static func parse(_ diff: String) -> DiffState {
+        var out = DiffState()
+        var hunk: Hunk?
 
-    static func parse(_ diff: String) -> (lines: [DiffLine], files: [FileChangeState]) {
-        var lines: [DiffLine] = []
-        var files: [FileChangeState] = []
-        var current: FileChangeState?
-        var inHunk = false
-        var index = 0
-
-        func finish() {
-            if let file = current { files.append(file) }
-            current = nil
-        }
-
-        diff.enumerateLines { text, _ in
-            let kind: DiffLineKind
-            if text.hasPrefix("diff --git ") {
-                finish()
-                inHunk = false
-                current = FileChangeState(path: pathFromGitHeader(text), added: 0, removed: 0)
-                kind = .header
-            } else if text.hasPrefix("@@") {
-                inHunk = true
-                kind = .hunk
-            } else if inHunk && text.hasPrefix("+") {
-                current?.added += 1
-                kind = .added
-            } else if inHunk && text.hasPrefix("-") {
-                current?.removed += 1
-                kind = .removed
-            } else if inHunk && (text.hasPrefix(" ") || text.hasPrefix("\\") || text.isEmpty) {
-                kind = .context
+        for line in LineDiff.split(diff) {
+            if let kind = hunk?.read(line) {
+                out.files[out.files.count - 1].add(String(line), kind)
+            } else if line.hasPrefix("diff --git ") {
+                out.files.append(FileDiffState(path: pathFromGitHeader(line)))
+                hunk = nil
+            } else if line.hasPrefix("--- "), out.files.last.map({ !$0.lines.isEmpty }) ?? true {
+                // Not git's: a file starts here.
+                out.files.append(FileDiffState(path: path(line.dropFirst(4)) ?? ""))
+                hunk = nil
+            } else if out.files.isEmpty {
+                out.preface.append(String(line))
             } else {
-                // Lines between a file's header and its first hunk.
-                inHunk = false
-                if text.hasPrefix("+++ "), let path = strippedPath(String(text.dropFirst(4))) {
-                    current?.path = path
-                } else if text.hasPrefix("rename to ") {
-                    current?.path = String(text.dropFirst("rename to ".count))
+                let last = out.files.count - 1
+                if let next = Hunk(line) {
+                    hunk = next
+                    if let title = next.title { out.files[last].add(title, .hunk) }
+                } else if line.hasPrefix("+++ ") {
+                    if let path = path(line.dropFirst(4)) { out.files[last].change.path = path }
+                } else if let path = value(of: "rename from ", in: line) {
+                    out.files[last].notes.append("was \(path)")
+                } else if let path = value(of: "rename to ", in: line) {
+                    out.files[last].change.path = path
+                } else if let note = note(line) {
+                    out.files[last].notes.append(note)
                 }
-                kind = .header
             }
-            lines.append(DiffLine(id: index, text: text, kind: kind))
-            index += 1
         }
-        finish()
-        return (lines, files)
+        return out
+    }
+
+    /// What became of the file itself.
+    private static func note(_ line: Substring) -> String? {
+        if line.hasPrefix("new file mode ") { return "new" }
+        if line.hasPrefix("deleted file mode ") { return "deleted" }
+        if line.hasPrefix("new mode ") { return line.hasSuffix("755") ? "now executable" : "no longer executable" }
+        if line.hasPrefix("Binary files ") || line == "GIT binary patch" { return "binary" }
+        return nil
+    }
+
+    private static func value(of key: String, in line: Substring) -> String? {
+        line.hasPrefix(key) ? String(line.dropFirst(key.count)) : nil
     }
 
     /// `diff --git a/x b/x` → `x` (the part after the last " b/").
-    private static func pathFromGitHeader(_ line: String) -> String {
+    private static func pathFromGitHeader(_ line: Substring) -> String {
         let rest = line.dropFirst("diff --git ".count)
         if let range = rest.range(of: " b/", options: .backwards) { return String(rest[range.upperBound...]) }
         return String(rest)
     }
 
     /// `b/src/x.ts` → `src/x.ts`; `/dev/null` → nil.
-    private static func strippedPath(_ path: String) -> String? {
-        let trimmed = path.split(separator: "\t").first.map(String.init) ?? path
-        if trimmed == "/dev/null" { return nil }
-        if trimmed.hasPrefix("b/") || trimmed.hasPrefix("a/") { return String(trimmed.dropFirst(2)) }
-        return trimmed
+    private static func path(_ text: Substring) -> String? {
+        let path = text.split(separator: "\t").first ?? text
+        if path == "/dev/null" { return nil }
+        return String(path.hasPrefix("b/") || path.hasPrefix("a/") ? path.dropFirst(2) : path)
+    }
+
+    /// A run of a file's lines, and how many of them are still to come:
+    /// what tells a line taken out ("-- a") from the next file's "--- a".
+    private struct Hunk {
+        /// "Line 40 · export function upload"; nil at the top of a file.
+        let title: String?
+        private var before: Int
+        private var after: Int
+
+        /// `@@ -38,9 +40,11 @@ export function upload`.
+        init?(_ line: Substring) {
+            let parts = line.split(separator: " ", maxSplits: 4)
+            guard parts.count >= 4, parts[0] == "@@", parts[3] == "@@",
+                  let old = Self.lines(parts[1]), let new = Self.lines(parts[2]) else { return nil }
+            before = old.count
+            after = new.count
+            let place = parts.count > 4 ? " · \(parts[4])" : ""
+            title = new.start > 1 || !place.isEmpty ? "Line \(max(new.start, 1))\(place)" : nil
+        }
+
+        /// `-38,9` → 38 and 9. Git leaves out a count of one.
+        private static func lines(_ text: Substring) -> (start: Int, count: Int)? {
+            let numbers = text.dropFirst().split(separator: ",").map { Int($0) }
+            guard let start = numbers.first ?? nil else { return nil }
+            return (start, numbers.count > 1 ? numbers[1] ?? 1 : 1)
+        }
+
+        /// How a line reads in it; nil when it is not one of its lines.
+        /// More than were counted are still taken: not every diff was
+        /// written by a program.
+        mutating func read(_ line: Substring) -> DiffLineKind? {
+            let isOver = before <= 0 && after <= 0
+            switch line.utf8.first {
+            case UInt8(ascii: "+") where !(isOver && line.hasPrefix("+++")):
+                after -= 1
+                return .added
+            case UInt8(ascii: "-") where !(isOver && (line.hasPrefix("---") || line == "-- ")):
+                before -= 1
+                return .removed
+            case UInt8(ascii: " ") where !isOver, nil where !isOver:
+                before -= 1
+                after -= 1
+                return .context
+            default:
+                return nil
+            }
+        }
     }
 }

@@ -14,9 +14,11 @@ extension View {
     /// A card: the timeline's steps, artifacts and approvals, a settings
     /// section. `padding` is the card's own inset (`Layout.cardPadding`
     /// for free content, less when it holds rows that pad themselves).
-    func card(padding: CGFloat = 0) -> some View {
-        self.padding(padding)
-            .background(Palette.card, in: .rounded(Radius.card))
+    /// `joins`: the edges at which it goes on into the part above or below,
+    /// for a card that is drawn row by row.
+    func card(padding: CGFloat = 0, joins: Edge.Set = []) -> some View {
+        self.padding(Edge.Set.all.subtracting(joins), padding)
+            .background(Palette.card, in: .rounded(Radius.card, joins: joins))
     }
 
     /// A panel inside a card or a sheet, or a notice in the timeline.
@@ -104,36 +106,6 @@ struct SectionLabel: View {
     }
 }
 
-/// The line that opens a card of rows: its name, and what sums it up on
-/// the right ("4 steps", a chevron).
-struct CardHeader<Trailing: View>: View {
-    /// The padding of a card that holds a header and pressable rows: with
-    /// the rows' own padding, their text lands on `Layout.cardPadding`+2.
-    static var rowsInset: CGFloat { Spacing.s - Spacing.xxs }
-
-    let title: String
-    @ViewBuilder var trailing: Trailing
-
-    init(_ title: String, @ViewBuilder trailing: () -> Trailing) {
-        self.title = title
-        self.trailing = trailing()
-    }
-
-    var body: some View {
-        HStack {
-            Text(title)
-            Spacer()
-            trailing
-        }
-        .type(.label)
-        .foregroundStyle(Palette.textTertiary)
-        .padding(.horizontal, Layout.rowPadding)
-        .padding(.top, Spacing.m)
-        .padding(.bottom, Spacing.s)
-        .accessibilityElement(children: .combine)
-    }
-}
-
 /// A hairline between rows: one pixel, whatever the display's scale.
 struct RowDivider: View {
     var inset: CGFloat = Layout.cardPadding
@@ -148,20 +120,18 @@ struct RowDivider: View {
 
 extension View {
     /// Liquid Glass, made one way. It belongs to the navigation layer only
-    /// (header controls, floating bars, bottom sheets, the toast). `tint`
-    /// is a neutral that darkens it for reading, never a hue.
-    func navGlass<S: Shape>(in shape: S, interactive: Bool = false, tint: Color? = nil) -> some View {
-        var glass = Glass.regular
-        if let tint { glass = glass.tint(tint) }
-        if interactive { glass = glass.interactive() }
-        return glassEffect(glass, in: shape)
+    /// (header controls, floating bars, the toast), and it is clear: the
+    /// system's own. The page dims under the bars; what floats where it
+    /// does not (`overPictures`) is smoked, or small glass turns white over
+    /// a white picture, and what is on it is gone.
+    func navGlass<S: Shape>(in shape: S, interactive: Bool = false, overPictures: Bool = false) -> some View {
+        glassEffect(.regular.tint(overPictures ? Palette.shade : nil).interactive(interactive), in: shape)
     }
 
     /// A bar that floats over content at the bottom of a panel: the
     /// composer, the machine's bars. One row of it is a capsule; more rows
-    /// keep the same corners. The bar itself is always
-    /// clear glass: what it reports is said by the mark and the words
-    /// inside it.
+    /// keep the same corners. The bar itself never changes: what it
+    /// reports is said by the mark and the words inside it.
     func floatingBar() -> some View {
         frame(minHeight: Layout.barHeight)
             .navGlass(in: .rounded(Radius.bar))

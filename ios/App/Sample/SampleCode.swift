@@ -188,3 +188,228 @@ if __name__ == "__main__":
     main()
 """#
 }
+
+/// What the sample threads read, write and run.
+extension SampleCode {
+    static let webhookWorker = """
+        import { claim, markDone, markDropped, retry } from "./store";
+        import { deliver } from "./deliver";
+
+        /** Delivers what is due, a hundred at a time. */
+        export async function tick() {
+          const events = await claim(100);
+          await Promise.all(events.map(handle));
+        }
+
+        async function handle(event: WebhookEvent) {
+          const ok = await deliver(event);
+          if (ok) return markDone(event.id);
+          if (!ok) {
+            if (event.attempts >= 3) return markDropped(event.id);
+            await retry(event);
+          }
+        }
+        """
+
+    static let webhookStore = """
+        import { db } from "../db";
+
+        export async function claim(limit: number) {
+          return db.many(
+            `SELECT * FROM webhook_events WHERE status = 'pending' LIMIT 100`,
+          );
+        }
+
+        export async function markDropped(id: string) {
+          await db.none(
+            `UPDATE webhook_events SET status = 'dropped' WHERE id = $1`,
+            [id],
+          );
+        }
+        """
+
+    static let webhookMigration = """
+        -- When an event that failed is tried again.
+        ALTER TABLE webhook_events
+          ADD COLUMN next_attempt_at timestamptz NOT NULL DEFAULT now();
+
+        CREATE INDEX webhook_events_due
+          ON webhook_events (next_attempt_at)
+          WHERE status = 'pending';
+
+        -- Last week's dropped events go back in the queue.
+        UPDATE webhook_events
+           SET status = 'pending', attempts = 0
+         WHERE status = 'dropped'
+           AND created_at > now() - interval '7 days';
+        """
+
+    static let webhookTestsFailing = """
+         ✓ src/webhooks/store.test.ts (4 tests) 102ms
+         ❯ src/webhooks/worker.test.ts (12 tests | 2 failed) 5031ms
+           × tries again after 30 seconds 5002ms
+             → Test timed out in 5000ms.
+           × drops an event after the sixth attempt 12ms
+             → expected 'pending' to be 'dropped'
+
+         Test Files  1 failed | 1 passed (2)
+              Tests  2 failed | 14 passed (16)
+           Duration  5.61s
+        """
+
+    static let checkoutSpec = """
+        test("pays with saved card", async ({ page }) => {
+          await page.goto("/checkout");
+          await page.getByLabel("Promo code").fill("SPRING15");
+          await page.getByRole("button", { name: "Apply" }).click();
+          await page.getByRole("button", { name: "Pay $75.60" }).click();
+          await expect(page.getByText("Thank you")).toBeVisible();
+        });
+        """
+
+    static let dockerfile = """
+        FROM node:18-bookworm-slim AS build
+        WORKDIR /app
+        COPY package.json pnpm-lock.yaml ./
+        RUN corepack enable && pnpm install --frozen-lockfile
+        COPY . .
+        RUN pnpm build
+        """
+
+    static let packageJSON = """
+        {
+          "name": "@northwind/api",
+          "engines": {
+            "node": ">=18"
+          },
+          "scripts": {
+            "dev": "tsx watch src/main.ts",
+            "test": "vitest run"
+          }
+        }
+        """
+
+    static let upload = """
+        import { createReadStream } from "node:fs";
+        import { Readable } from "node:stream";
+
+        /** Sends a file to the store without holding it in memory. */
+        export async function upload(url: string, file: string) {
+          const response = await fetch(url, {
+            method: "PUT",
+            body: createReadStream(file),
+          });
+          if (!response.ok) throw new Error(`upload: ${response.status}`);
+        }
+        """
+
+    static let sign = """
+        import { createHash, timingSafeEqual } from "node:crypto";
+
+        /** A short digest of a document, kept beside it. */
+        export function digest(document: Buffer) {
+          const hash = createHash("md4");
+          hash.update(document);
+          return hash.digest("hex").slice(0, 16);
+        }
+        """
+
+    static let authRoutes = """
+        import { Router } from "express";
+        import { verify } from "./password";
+        import { startSession } from "./session";
+
+        export const router = Router();
+
+        router.post("/login", async (req, res) => {
+          const user = await verify(req.body);
+          if (!user) return res.status(401).end();
+          await startSession(res, user);
+          res.json({ id: user.id });
+        });
+        """
+
+    static let limiter = """
+        import { redis } from "../redis";
+
+        /**
+         * Whether `key` may try again: at most `limit` times in any
+         * `windowSecs` seconds. Counts the try.
+         */
+        export async function allow(key: string, limit = 5, windowSecs = 60) {
+          const now = Date.now();
+          const tries = `tries:${key}`;
+          const [, , count] = await redis
+            .multi()
+            .zremrangebyscore(tries, 0, now - windowSecs * 1000)
+            .zadd(tries, now, `${now}:${Math.random()}`)
+            .zcard(tries)
+            .expire(tries, windowSecs)
+            .exec();
+          return Number(count?.[1]) <= limit;
+        }
+        """
+
+    static let limiterTest = """
+        import { describe, expect, it } from "vitest";
+        import { allow } from "../../src/auth/limiter";
+
+        describe("allow", () => {
+          it("lets five through and stops the sixth", async () => {
+            for (let i = 0; i < 5; i++) expect(await allow("ip:1")).toBe(true);
+            expect(await allow("ip:1")).toBe(false);
+          });
+
+          it("counts each key by itself", async () => {
+            expect(await allow("ip:2")).toBe(true);
+          });
+        });
+        """
+
+    static let useCart = """
+        import { useEffect, useState } from "react";
+        import { subtotal } from "./money";
+        import { applyPromo } from "./promo";
+
+        /** The cart's lines and what they come to. */
+        export function useCart(lines: Line[], code?: string) {
+          const [total, setTotal] = useState(subtotal(lines));
+
+          useEffect(() => {
+            setTotal(subtotal(lines));
+            if (code) applyPromo(lines, code).then(setTotal);
+          }, [lines, code]);
+
+          return { lines, total };
+        }
+        """
+
+    static let useCartFixed = """
+          const [total, setTotal] = useState<Money | null>(code ? null : subtotal(lines));
+
+          useEffect(() => {
+            let current = true;
+            const priced = code ? applyPromo(lines, code) : Promise.resolve(subtotal(lines));
+            priced.then((next) => {
+              // A slower answer to an older cart must not win.
+              if (current) setTotal(next);
+            });
+            return () => {
+              current = false;
+            };
+          }, [lines, code]);
+
+          return { lines, total, isPricing: total === null };
+        """
+
+    static let useCartBroken = """
+          const [total, setTotal] = useState(subtotal(lines));
+
+          useEffect(() => {
+            setTotal(subtotal(lines));
+            if (code) applyPromo(lines, code).then(setTotal);
+          }, [lines, code]);
+
+          return { lines, total };
+        """
+}

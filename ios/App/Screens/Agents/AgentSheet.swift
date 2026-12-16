@@ -11,6 +11,10 @@ struct AgentSheet: View {
     var openTask: (String) -> Void = { _ in }
 
     @State private var taskOpen = false
+    /// The beats unfolded, and the step whose page is open.
+    @State private var opened: Set<String> = []
+    @State private var presentedPartID: String?
+    @State private var reader = WorkReader()
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -21,13 +25,20 @@ struct AgentSheet: View {
                     if let prompt = agent.prompt, !prompt.isEmpty { task(prompt) }
                     steps
                     result
-                    Text("An agent's steps and its last message are kept. What it said to itself along the way is not.")
+                    Text("A helper's steps and its last message are kept. What it said to itself along the way is not.")
                         .cardCaption()
                 }
                 .pageContent()
             }
             .background(Palette.background)
-            .navigationTitle(agent.forked ? "Forked agent" : "Agent")
+            .navigationDestination(isPresented: Binding(
+                get: { presentedPartID != nil }, set: { if !$0 { presentedPartID = nil } })
+            ) {
+                StepPage(
+                    work: work, partID: Binding(get: { presentedPartID ?? "" }, set: { presentedPartID = $0 }),
+                    openTerminal: openTerminal, openTask: openTask)
+            }
+            .navigationTitle("Helper")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -83,23 +94,30 @@ struct AgentSheet: View {
     private func task(_ prompt: String) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             DisclosureButton("Task", expanded: taskOpen) {
-                withAnimation(Motion.rise()) { taskOpen.toggle() }
+                withAnimation(Motion.disclose) { taskOpen.toggle() }
             }
             .accessibilityHint(taskOpen ? "Hides what it was asked" : "Shows what it was asked")
             .padding(.horizontal, Layout.cardPadding)
-            if taskOpen {
-                Text(DisplayText.visible(prompt))
-                    .type(.callout, weight: .regular)
-                    .lineSpacing(3)
-                    .foregroundStyle(Palette.textStrong)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .panel()
-                    .transition(.rise)
+            Blind {
+                if taskOpen {
+                    Text(DisplayText.text(prompt))
+                        .type(.callout, weight: .regular)
+                        .lineSpacing(3)
+                        .foregroundStyle(Palette.textStrong)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .panel()
+                        .transition(.opacity)
+                }
             }
         }
     }
 
+    private var work: WorkState {
+        WorkState(id: agent.id, parts: agent.steps.map(WorkPart.step))
+    }
+
+    /// Its steps down the same line the thread tells its own with.
     @ViewBuilder
     private var steps: some View {
         if agent.steps.isEmpty {
@@ -107,8 +125,15 @@ struct AgentSheet: View {
                 Text("No steps yet").cardCaption()
             }
         } else {
-            StepsCard(state: StepsState(id: agent.id, steps: agent.steps),
-                      openTerminal: openTerminal, openTask: openTask)
+            Blind {
+                WorkRail(
+                    beats: reader.story(of: work).beats, opened: opened,
+                    toggle: { id in
+                        withAnimation(Motion.disclose) { if opened.remove(id) == nil { opened.insert(id) } }
+                    },
+                    open: { presentedPartID = $0.parts.last?.id })
+            }
+            .padding(.horizontal, Layout.cardPadding)
         }
     }
 
@@ -120,7 +145,7 @@ struct AgentSheet: View {
                     .padding(.horizontal, Layout.cardPadding)
                 Group {
                     if agent.status == .error {
-                        Text(DisplayText.visible(text))
+                        Text(DisplayText.text(text))
                             .type(.subtitle)
                             .foregroundStyle(Palette.textStrong)
                             .textSelection(.enabled)

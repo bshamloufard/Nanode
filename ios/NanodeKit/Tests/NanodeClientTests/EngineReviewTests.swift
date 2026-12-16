@@ -389,6 +389,20 @@ extension Harness {
         await engine.stop()
     }
 
+    /// A new thread on a model whose provider the user has not connected:
+    /// refused once and failed, not sent again for ever.
+    @Test func aThreadRefusedForItsModelAccountIsNotSentAgain() async throws {
+        let h = try await Harness()
+        h.server.update { $0.createFailure = (400, "model_account_missing") }
+        let (engine, _) = h.engine()
+        _ = await engine.createThread(title: "x", message: "hi")
+        await engine.start()
+        try await eventually("failed") { try h.store.outboxRows().first?.isFailed == true }
+        await h.tick(4)
+        #expect(h.requests("/v1/threads", method: "POST") == 1)
+        await engine.stop()
+    }
+
     /// Found while fixing: 4401 right after `ready`, again and again, must
     /// not reconnect-and-refresh in a loop (the count resets only for a
     /// socket that lived), so it ends after three like any 4401s in a row.

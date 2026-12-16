@@ -84,9 +84,9 @@ running subagent call is a **helper** (at most three); a subagent's own
 calls are not the thread's. Starting, waking, sending and waiting for a
 machine are **boot**; a pending decision is **ask**; waiting on a task is
 **wait**; asleep is **rest**; then **done**, **stop** and **fail**.
-The words follow the open item too: "Thinking", "Writing", "Working in
-files", "Running a command", "Using the browser", "Using the computer",
-"Running 2 helpers", else "Working".
+The words beside the mark in the header stay: "Working", or "Running 2
+helpers". What the agent is at is said by the timeline's live row
+(decision [0034](0034-ios-thread-as-a-story.md)).
 
 Not shown yet: **offline** (the header says the connection in words), a rest
 that is dimmed or queued, and done or failed turning grey once seen.

@@ -22,6 +22,8 @@ struct NewThreadView: View {
     @State private var pickingRepo = false
     /// The user is writing the task: the composer is open on the keyboard.
     @State private var writing = false
+    /// What is wrong with the connection, once it is worth a word.
+    @State private var trouble: String?
     @Environment(PanelMotion.self) private var motion
 
     private var repo: RepoChoice? {
@@ -32,8 +34,7 @@ struct NewThreadView: View {
     private var effectiveBranch: String? { branch ?? repo?.defaultBranch }
 
     private var model: ModelChoice? {
-        let id = modelID ?? state.defaultModelID
-        return state.models.first { $0.id == id } ?? state.models.first
+        ModelChoice.forNewThread(picked: modelID, preferred: state.defaultModelID, in: state.models)
     }
 
     var body: some View {
@@ -51,6 +52,7 @@ struct NewThreadView: View {
                 }
                 .padding(.horizontal, Layout.edge)
                 .padding(.top, Spacing.xxl)
+                .riseOnAppear()
 
                 if !state.recent.isEmpty {
                     recentSection
@@ -113,10 +115,20 @@ struct NewThreadView: View {
     // MARK: Header
 
     private var header: some View {
-        ScreenHeader {
+        ScreenHeader(title: trouble) {
             IconButton(label: "Threads", action: openSidebar) { MenuGlyph() }
-        } trailing: {
-            ConnectionPill(connection: state.connection)
+        }
+        .task(id: state.connection) {
+            // Being connected goes without saying, and so does a moment
+            // without it: every launch begins with one.
+            if state.connection == .connecting {
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            }
+            trouble = switch state.connection {
+            case .live: nil
+            case .connecting: "Connecting…"
+            case .offline: "Offline"
+            }
         }
     }
 
@@ -239,32 +251,5 @@ struct NewThreadView: View {
     private func send(_ text: String) {
         create(repo, repo == nil ? nil : effectiveBranch, model?.id, model?.requestEffort(effort), text)
         writing = false
-    }
-}
-
-/// The connection state where the prototype had "VM ready": there is no
-/// machine before a thread exists.
-struct ConnectionPill: View {
-    let connection: ConnectionState
-
-    var body: some View {
-        HStack(spacing: Spacing.s) {
-            switch connection {
-            case .live:
-                StatusDot(color: Tone.done.color, pulsing: true, period: 2.4)
-                Text("Connected")
-            case .connecting:
-                StatusDot(color: Palette.textSecondary, pulsing: true)
-                Text("Connecting…")
-            case .offline:
-                StatusDot(color: Tone.failed.color)
-                Text("Offline")
-            }
-        }
-        .type(.rowTitle)
-        .foregroundStyle(Palette.text)
-        .headerPill(interactive: false)
-        .accessibilityElement(children: .combine)
-        .animation(Motion.tone, value: connection)
     }
 }

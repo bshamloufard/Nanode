@@ -120,6 +120,16 @@ struct FormatsTests {
     }
 }
 
+@Suite("Lines put in and taken out")
+struct LinesTests {
+    @Test func aCountOfNothingIsNotSaid() {
+        #expect(Formats.lines(added: 38, removed: 4) == "+38 −4")
+        #expect(Formats.lines(added: 34, removed: 0) == "+34")
+        #expect(Formats.lines(added: 0, removed: 2) == "−2")
+        #expect(Formats.lines(added: 0, removed: 0) == nil)
+    }
+}
+
 @Suite("When a limit lifts")
 struct ResetsTests {
     private let calendar: Calendar = {

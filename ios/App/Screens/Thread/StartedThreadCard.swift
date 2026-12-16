@@ -1,55 +1,37 @@
 import SwiftUI
 
-/// A thread this thread's agent started, at the moment it did. The thread
-/// is shown as the thread list shows it, live, because that is what it
-/// is: a thread of its own, with its own machine, that carries on whether
-/// or not this one does. A tap goes to it.
+/// A thread this thread's agent started, at the moment it did: its mark,
+/// its title and how it is doing now, as the thread list tells it, because
+/// that is what it is, a thread of its own that carries on whether or not
+/// this one does. A tap goes to it.
 struct StartedThreadCard: View {
     let state: StartedThreadState
     let open: (_ threadID: String) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            CardHeader("Started a thread") {
-                if state.row != nil { Text("Runs by itself") }
+        if let row = state.row {
+            Button { open(state.threadID) } label: {
+                HStack(spacing: Spacing.s) {
+                    ThreadRowLabel(row: row, kind: "New thread")
+                    Image(systemName: "chevron.right")
+                        .icon(.micro)
+                        .foregroundStyle(Palette.textFaint)
+                }
+                .card(padding: Layout.cardPadding)
             }
-            if let row = state.row {
-                Button { open(state.threadID) } label: {
-                    HStack(alignment: .center, spacing: Spacing.s) {
-                        ThreadRowLabel(row: row, showsOrigin: false, showsUnread: false)
-                        Image(systemName: "chevron.right")
-                            .icon(.micro)
-                            .foregroundStyle(Palette.textFaint)
-                            .accessibilityHidden(true)
-                    }
-                    .padding(.horizontal, Layout.rowPadding)
-                    .padding(.vertical, Spacing.m)
-                    .frame(maxWidth: .infinity, minHeight: Layout.tapTarget, alignment: .leading)
-                }
-                .buttonStyle(.row())
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Started a thread: \(row.title), \(row.subtitle)")
-                .accessibilityHint("Opens that thread")
-                .accessibilityAddTraits(.isButton)
-            } else {
-                // Gone from the list since: the moment stays, and leads
-                // nowhere.
-                VStack(alignment: .leading, spacing: Spacing.xxs) {
-                    Text(state.title)
-                        .type(.rowTitle)
-                        .foregroundStyle(Palette.textSecondary)
-                        .lineLimit(2)
-                    Text(state.archived ? "Archived" : "Deleted")
-                        .type(.subtitle)
-                        .foregroundStyle(Palette.textTertiary)
-                }
-                .padding(.horizontal, Layout.rowPadding)
-                .padding(.vertical, Spacing.m)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityElement(children: .combine)
+            .buttonStyle(.press(.row))
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Started a thread: \(row.title), \(row.subtitle)")
+            .accessibilityHint("Opens that thread")
+            .accessibilityAddTraits(.isButton)
+        } else {
+            // Gone from the list since: the moment stays, and leads nowhere.
+            MomentRow(text: "Started the thread “\(state.title)”, \(state.archived ? "archived" : "deleted") since") {
+                Image(systemName: "arrow.turn.down.right")
+                    .icon(.small, weight: .medium)
+                    .foregroundStyle(Palette.textTertiary)
             }
         }
-        .card(padding: CardHeader<EmptyView>.rowsInset)
     }
 }
 

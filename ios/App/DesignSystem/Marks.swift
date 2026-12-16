@@ -8,10 +8,8 @@ import SwiftUI
 
 // MARK: - A step
 
-/// A step's mark, and the only colour in its row: the working blocks while
-/// it runs, a grey check when done, the failed colour when it failed, a dim
-/// dash when interrupted. A tool call's row, a subagent's row and a task's
-/// row all use it.
+/// The mark of a helper or a task: the working blocks while it runs, then
+/// the sign of how it ended. The only colour in its row is a failure's.
 struct StepMark: View {
     static let size: CGFloat = 18
     let status: StepStatus
@@ -23,51 +21,32 @@ struct StepMark: View {
             case .running:
                 StatusMark(state: .work, size: Self.size)
                     .transition(.swap)
-            case .ok:
-                ZStack {
-                    Circle().fill(Palette.fill)
-                    Image(systemName: "checkmark")
-                        .icon(.micro, weight: .bold)
-                        .foregroundStyle(Palette.textStrong)
-                }
-                .transition(.swap)
-            case .error:
-                ZStack {
-                    Circle().fill(Tone.failed.color)
-                    Image(systemName: "xmark")
-                        .icon(.micro, weight: .bold)
-                        .foregroundStyle(Palette.onPrimary)
-                }
-                .transition(.swap)
-            case .interrupted:
-                ZStack {
-                    Circle().strokeBorder(Palette.textFaint, lineWidth: 1.5)
-                    Capsule().fill(Palette.textFaint).frame(width: 6, height: 1.5)
-                }
-                .transition(.swap)
+            case .ok: Sign("checkmark").transition(.swap)
+            case .error: Sign("xmark", tone: .failed).transition(.swap)
+            case .interrupted: Sign("minus").transition(.swap)
             }
         }
         .frame(width: Self.size, height: Self.size)
         .transition(.opacity)
         .accessibilityHidden(true)
     }
-}
 
-// MARK: - A stage of a turn
+    /// A small bare glyph in a step's mark's place, with nothing behind it.
+    struct Sign: View {
+        let name: String
+        var tone = Tone.idle
 
-/// A stage of a turn: its status mark, in a step's slot, beside what it
-/// is about.
-struct StageRow<Content: View>: View {
-    let mark: StatusMarkState
-    var helpers = 0
-    @ViewBuilder var content: Content
+        init(_ name: String, tone: Tone = .idle) {
+            self.name = name
+            self.tone = tone
+        }
 
-    var body: some View {
-        HStack(alignment: .top, spacing: Spacing.m) {
-            StatusMark(state: mark, size: StepMark.size, helpers: helpers)
+        var body: some View {
+            Image(systemName: name)
+                .icon(.small, weight: .semibold)
+                .foregroundStyle(tone == .idle ? Palette.textTertiary : tone.color)
                 .frame(width: StepMark.size, height: StepMark.size)
-                .padding(.top, 1)
-            content.frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityHidden(true)
         }
     }
 }
@@ -164,31 +143,12 @@ struct CallTrail: View {
     }
 }
 
-// MARK: - A tag
-
-/// A small capsule naming a kind: where an input came from ("CI",
-/// "THREAD"), how a subagent started ("FORK"). Grey, like every badge.
-struct Tag: View {
-    let text: String
-
-    init(_ text: String) { self.text = text }
-
-    var body: some View {
-        Text(text.uppercased())
-            .type(.monoTiny, weight: .semibold)
-            .foregroundStyle(Palette.textSecondary)
-            .lineLimit(1)
-            .padding(.horizontal, Spacing.s)
-            .padding(.vertical, Spacing.xxs)
-            .background(Palette.fill, in: .capsule)
-    }
-}
-
 // MARK: - A line that changes
 
 /// One line of text that is replaced as news arrives (a process's last
 /// line, a helper's latest call): the old line leaves upward as the new
-/// one comes in from below. Under Reduce Motion they cross-fade.
+/// one comes in from below. Under Reduce Motion it fades out, and the new
+/// one in.
 struct RollingLine<Content: View>: View {
     /// What the line says: a change of it is what rolls.
     let key: String
@@ -202,10 +162,49 @@ struct RollingLine<Content: View>: View {
         ZStack(alignment: .leading) {
             content
                 .id(key)
-                .transition(reduceMotion ? .opacity : .push(from: .bottom))
+                .transition(reduceMotion ? .words : .push(from: .bottom))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .clipped()
         .animation(Motion.disclose, value: key)
     }
+}
+
+// MARK: - A value that changes too fast to read
+
+/// Shows a value that can change faster than it can be read (what a busy
+/// agent is doing, the last line of a build), each one long enough to be
+/// taken in. Only the latest is ever shown next: what came and went in
+/// between is left out, never queued.
+struct Paced<Value: Equatable, Content: View>: View {
+    let value: Value
+    let pace: (_ shown: Value, _ next: Value) -> Pace
+    @ViewBuilder let content: (Value) -> Content
+
+    @State private var shown: (value: Value, since: ContinuousClock.Instant)?
+
+    var body: some View {
+        content(shown?.value ?? value)
+            .task(id: value) {
+                if let shown {
+                    guard shown.value != value else { return }
+                    let pace = pace(shown.value, value)
+                    let wait = max(pace.stay - (ContinuousClock.now - shown.since), pace.settle)
+                    if wait > .zero { try? await Task.sleep(for: wait) }
+                    if Task.isCancelled { return }
+                }
+                shown = (value, .now)
+            }
+    }
+}
+
+/// When the next value may take the place of the one that is shown.
+struct Pace {
+    /// How long the shown one has been up, at least.
+    var stay: Duration = .zero
+    /// How long the next one has held, at least: what is over sooner than
+    /// this is never shown.
+    var settle: Duration = .zero
+
+    static let atOnce = Pace()
 }

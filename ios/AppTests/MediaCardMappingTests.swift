@@ -41,7 +41,7 @@ struct MediaCardMappingTests {
 
         let cards = ThreadMapper.screen(inputs, now: log.now).artifacts
 
-        #expect(cards.map(\.isMedia) == [true, true, true])
+        #expect(cards.map(\.isPicture) == [true, true, false])
         #expect(cards[0].thumbnail == file)
         #expect(cards[0].length == nil)
         #expect(cards[1].thumbnail == file)

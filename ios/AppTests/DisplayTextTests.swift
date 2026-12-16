@@ -15,6 +15,13 @@ struct DisplayTextTests {
         #expect(DisplayText.name("src/\u{202E}gpj.sh") == "src/[U+202E]gpj.sh")
     }
 
+    @Test func aTextKeepsItsLines() {
+        #expect(DisplayText.text("a\n\n  b\r\nc\n") == "a\n\n  b\nc\n")
+        #expect(DisplayText.text("a\nb\u{202E}c\rd\u{2028}e") == "a\nb[U+202E]c[U+000D]d[U+2028]e")
+        // What is one line has none to keep.
+        #expect(DisplayText.visible("ls\nrm -rf .") == "ls[U+000A]rm -rf .")
+    }
+
     @Test func capsLongLines() {
         let short = "let x = 1\r"
         #expect(DisplayText.line(short) == "let x = 1")

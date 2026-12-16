@@ -137,7 +137,7 @@ struct MachinePanel<Screen: View, Terminal: View>: View {
         let words = headerWords
         return ScreenHeader(
             title: words.title, titleTone: words.tone, titlePulsing: userHolds || state.pulsing,
-            detail: view.offline ? "Offline" : words.detail
+            detail: view.offline ? "Offline" : words.detail, overContent: false
         ) {
             IconButton("chevron.left", label: "Back to thread", action: close)
         } trailing: {

@@ -101,9 +101,9 @@ placeholders and disabled text, 15 for a line that only has to be seen.
 
 ### Overlays
 
-The only translucent colours: white or black over whatever is there. They
-are for controls and lines that sit on any place and on glass, where a
-solid grey would be right on one of them and wrong on the rest.
+The only translucent colours: white, or a card's grey, over what is there. They are for
+controls and lines that sit on any place and on glass, where a solid grey
+would be right on one of them and wrong on the rest.
 
 | Token | Value | Use |
 |---|---|---|
@@ -111,6 +111,7 @@ solid grey would be right on one of them and wrong on the rest.
 | `fill` | white 10% | Chips, keys, secondary buttons, round controls inside a bar. |
 | `fillStrong` | white 18% | `fill`, pressed or switched on. |
 | `hairline` | white 10% | Dividers and the edge of imagery, one pixel wide. |
+| `shade` | `card` 75% | The pill that floats over a thread's pictures ([section 7](#7-glass)). |
 
 Solid when the place is known; an overlay when it is not.
 
@@ -147,7 +148,8 @@ can carry the signal:
 - a glyph (`StatusLabel`, `.flagged(_:)`): a warning on a line;
 - a sign: the `+14` and `−6` of a change, the `+` and `-` that open a
   diff's lines;
-- a step's mark in the steps card.
+- the sign of how a step, a task or a helper ended: the small cross
+  beside "3 failed".
 
 The words beside it stay grey. A sentence in a hue is harder to read and
 says nothing the mark has not said. And a mark never stands alone: words
@@ -284,8 +286,16 @@ floating bars, the toast (`navGlass`, `floatingBar`,
 never sits on glass: a control inside a bar is a `fill`. Sheets hold
 text to read, so every sheet is solid `background`, the system's.
 
-- Glass is clear. It takes no hue as a tint and no ring. What a bar
-  reports is said by the mark and the words inside it.
+- **Glass is clear**: the system's own, with no tint. All of it was smoked
+  with a card's grey for a day, and the owner asked for the clear one
+  back. One piece still is (`shade`): the pill over a thread that goes to
+  its end. The page does not dim under it, and over a white screenshot
+  small clear glass turns white, its arrow with it.
+- It takes no hue and no ring. What a bar reports is said by the mark and
+  the words inside it.
+- **Words over a page stand on glass.** A thread's title is a pill of it,
+  beside its two buttons. Where nothing passes under a header (the
+  machine panel), its title needs none.
 - Text and marks on glass follow the same ladder as everywhere else.
 
 ## 8. Controls
@@ -384,7 +394,7 @@ Before a new colour, in order:
 1. **Is it a signal?** If it does not say whose turn it is or how
    something ended, it is grey. Decoration, branding and emphasis are
    grey.
-2. **Is there a tone for it already?** Connected is done. Offline is
+2. **Is there a tone for it already?** Offline is
    failed. A warning is the user's. A link is text. Use the tone.
 3. **Can a mark carry it?** A dot, a glyph or a sign, beside grey words
    that say the same thing.
@@ -422,7 +432,8 @@ For the record, and so the old habits are recognised if they come back.
 |---|---|
 | `AmbientGlow`: three blurred ellipses (240 to 320 pt wide, blur 60 to 80) in a pair of hues per state, drifting on 15 to 23 s loops behind sign-in, "not allowed" and every thread. | Deleted. The place is `background`. |
 | Washes: a state's hue at 12% (24% pressed) under panels, buttons and chips, and the hue at 45% as their outline; a tinted button kind for "attention" and "destructive". | Deleted. Surfaces and buttons are grey; the state is a mark. |
-| A coloured ring on the glass status pill and the machine's bars; a radial hue behind the machine's screen, with a coloured ring and shadow. | Clear glass. The screen has a hairline, and the 2 pt focus ring only while the user controls it. |
+| A coloured ring on the glass status pill and the machine's bars; a radial hue behind the machine's screen, with a coloured ring and shadow. | Glass with no hue. The screen has a hairline, and the 2 pt focus ring only while the user controls it. |
+| A title with nothing behind it. | The title on the same clear glass as its buttons ([decision 0034](decisions/0034-ios-thread-as-a-story.md)). |
 | Text: one grey (`#F2F2F2`) at 80, 60, 45 and 30%, which measured Lc 71, 45, 28 and 14 on the panel and changed with whatever was behind it. | Five solid greys at Lc 97, 76, 61, 46 and 31. |
 | Coloured sentences: errors in red, warnings in amber, "N failed" in red, state words in the state's hue. | Grey words beside a coloured mark. |
 | Signals: four pastels at one chroma (0.12) and nearly one lightness (0.72 to 0.80). | Each near its hue's natural lightness, chroma 0.15 to 0.19, inside sRGB. |
@@ -449,7 +460,7 @@ Linear:
   plates were removed. Hence: no border on a surface, no tinted plate.
 - [A Linear spin on Liquid Glass](https://linear.app/now/linear-liquid-glass).
   Glass taken with discipline, for a tool people work in for hours.
-  Hence: clear glass, on the navigation layer only.
+  Hence: glass with no hue, on the navigation layer only.
 - [Why is quality so rare?](https://linear.app/now/why-is-quality-so-rare)
   Quality is deliberate attention, not a later pass.
 - Linear's shipped dark tokens, as extracted by a third party

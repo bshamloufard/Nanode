@@ -82,17 +82,6 @@ struct ShimmerText: View {
     }()
 }
 
-/// The edge hint: a small bar at the right edge saying "there is more this way".
-struct EdgeHint: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        Nudge(color: Palette.text, distance: reduceMotion ? 0 : 5)
-            .frame(width: 4, height: 44)
-            .accessibilityHidden(true)
-    }
-}
-
 /// A spinner in the app's colours, at one of three sizes.
 struct Spinner: View {
     enum Size {

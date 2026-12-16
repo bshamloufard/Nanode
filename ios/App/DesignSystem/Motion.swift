@@ -41,7 +41,7 @@ enum Motion {
     static let pressRelease: Animation = .spring(duration: 0.3, bounce: 0.5)
     static let pressDown: Animation = .easeOut(duration: 0.12)
 
-    /// Rows that land in the timeline or the steps card.
+    /// Rows that land in a list, and the rows that make room for them.
     static func rise(reduced: Bool = false) -> Animation {
         navigation(reduced: reduced)
     }
@@ -59,28 +59,34 @@ enum Motion {
     /// resolves.
     static let tone: Animation = .easeInOut(duration: 0.6)
 
-    /// One mark giving way to another in its slot: the old one leaves,
-    /// then the new one lands (`AnyTransition.swap`).
-    static let swapOut: Animation = .easeIn(duration: 0.12)
-    static let swapIn: Animation = .easeOut(duration: 0.24).delay(0.12)
+    /// One thing giving way to another in its place: the old one leaves,
+    /// then the new one lands. Marks, words and rows all do it like this.
+    static let swapOutDuration: Double = 0.12
+    static let swapOut: Animation = .easeIn(duration: swapOutDuration)
+    static let swapIn: Animation = .easeOut(duration: 0.24).delay(swapOutDuration)
 
-    /// How a landing row fades in (`AnyTransition.rise`).
-    static let riseFade: Animation = .easeIn(duration: 0.25)
+    /// What fits itself to its words (the header's glass) takes its new
+    /// width between the two, and is all but there after `refitDuration`.
+    static let refit: Animation = disclose.delay(swapOutDuration)
+    static let refitDuration: Double = 0.15
+
+    /// A page that was got ready out of sight, coming into it.
+    static let reveal: Animation = .easeOut(duration: 0.2)
+
+    /// How soon a page that glides on is there (the response of a spring
+    /// without overshoot).
+    static let glideResponse: CGFloat = 0.55
 
     /// The distance a landing row rises.
     static let riseDistance: CGFloat = 14
 }
 
 extension AnyTransition {
-    /// A row that rises 14 pt as it fades in. The fade starts slowly: the
-    /// rows below are still moving out of its place, and it would show
-    /// through them (a new message over the thread's status row).
-    static var rise: AnyTransition {
-        .asymmetric(
-            insertion: .opacity.animation(Motion.riseFade).combined(with: .offset(y: Motion.riseDistance)),
-            removal: .opacity
-        )
-    }
+    /// A row that rises 14 pt as it fades in. The rows below are still
+    /// moving out of its place, so it is uncovered only as far as they
+    /// have: a tall picture's caption never shows through the row it
+    /// pushes on.
+    static var rise: AnyTransition { AnyTransition(Rise()) }
 
     /// One mark giving way to another in the same slot (a step's working
     /// blocks to its check): the old one is gone before the new one shows.
@@ -91,9 +97,64 @@ extension AnyTransition {
         return .asymmetric(insertion: small.animation(Motion.swapIn), removal: small.animation(Motion.swapOut))
     }
 
+    /// Words giving way to others in the same place, in the same order: a
+    /// crossfade of two sentences can be read as neither.
+    static var words: AnyTransition {
+        .asymmetric(insertion: .opacity.animation(Motion.swapIn), removal: .opacity.animation(Motion.swapOut))
+    }
+
+    /// The same for words that something fits itself to: the new ones come
+    /// once it has the room for them (`Motion.refit`), so that its edge
+    /// never passes through a word.
+    static var fittedWords: AnyTransition {
+        .asymmetric(
+            insertion: .opacity.animation(Motion.swapIn.delay(Motion.refitDuration)),
+            removal: .opacity.animation(Motion.swapOut))
+    }
+
     /// A pop for cards that arrive (the prototype's tern-pop).
     static var pop: AnyTransition {
         .asymmetric(insertion: .opacity.combined(with: .scale(scale: 0.92)), removal: .opacity)
+    }
+}
+
+private struct Rise: Transition {
+    func body(content: Content, phase: TransitionPhase) -> some View {
+        content.modifier(Landing(phase: phase))
+    }
+}
+
+/// Where a row is in its `Rise`.
+private struct Landing: ViewModifier {
+    let phase: TransitionPhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content
+            .offset(y: phase == .willAppear && !reduceMotion ? Motion.riseDistance : 0)
+            // It moves with what moves the rows below.
+            .clipShape(Uncovered(share: phase == .willAppear ? 0 : 1))
+            .animation(phase == .didDisappear ? Motion.swapOut : Motion.swapIn) {
+                $0.opacity(phase.isIdentity ? 1 : 0)
+            }
+    }
+}
+
+/// A row's top part, and all of it with what it draws outside its bounds
+/// once there is nothing left to uncover.
+private nonisolated struct Uncovered: Shape {
+    var share: CGFloat
+
+    var animatableData: CGFloat {
+        get { share }
+        set { share = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let outside: CGFloat = 100
+        var shown = rect.insetBy(dx: -outside, dy: -outside)
+        if share < 1 { shown.size.height = outside + rect.height * share }
+        return Path(shown)
     }
 }
 

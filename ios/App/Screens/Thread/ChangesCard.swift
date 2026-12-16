@@ -1,66 +1,88 @@
 import SwiftUI
 
-/// The prototype's "Changes" card after a turn: each file with its lines
-/// added and removed. Until the diff is read it takes no space; coming on
-/// screen asks for it once. A tap opens the whole diff.
+/// What the turn changed, as its work adds up: how many files and lines,
+/// then each file. A tap opens the whole diff, at the file that was tapped.
 struct ChangesCard: View {
     let state: ChangesState
-    let load: () -> Void
-    let open: () -> Void
+    let open: (_ path: String?) -> Void
 
     /// More than this many files: the rest are counted in one line.
-    private static let shownFiles = 6
+    private static let shownFiles = 5
+    /// How far in a row's highlight is: its corners follow the card's.
+    private static let inset = Radius.card - Radius.row
 
     var body: some View {
-        if let files = state.files, !files.isEmpty {
-            Button(action: open) {
-                VStack(alignment: .leading, spacing: 0) {
-                    CardHeader("Changes") {
-                        Image(systemName: "chevron.right")
-                            .icon(.micro)
-                            .foregroundStyle(Palette.textFaint)
-                    }
-                    ForEach(files.prefix(Self.shownFiles)) { file in
-                        HStack(spacing: Spacing.s) {
-                            Text(DisplayText.name(file.path))
-                                .foregroundStyle(Palette.textStrong)
-                                .lineLimit(1)
-                                .truncationMode(.head)
-                            Spacer(minLength: Spacing.s)
-                            HStack(spacing: Spacing.s) {
-                                // A count is a sign, so it takes the hue;
-                                // a count of nothing has nothing to say.
-                                Text("+\(file.added)")
-                                    .foregroundStyle(file.added > 0 ? Tone.done.color : Palette.textFaint)
-                                Text("−\(file.removed)")
-                                    .foregroundStyle(file.removed > 0 ? Tone.failed.color : Palette.textFaint)
-                            }
-                        }
-                        .type(.mono)
-                        .padding(.horizontal, Layout.rowPadding)
-                        .padding(.vertical, Spacing.m)
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("\(DisplayText.name(file.path)), \(file.added) added, \(file.removed) removed")
-                    }
-                    if files.count > Self.shownFiles {
-                        Text("and \(files.count - Self.shownFiles) more")
-                            .type(.caption)
-                            .foregroundStyle(Palette.textTertiary)
-                            .padding(.horizontal, Layout.rowPadding)
-                            .padding(.vertical, Spacing.m)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .card(padding: CardHeader<EmptyView>.rowsInset)
+        let files = state.files
+        VStack(spacing: 0) {
+            line(opens: nil, padding: Layout.cardPadding - Self.inset) { heading }
+                .accessibilityHint("Shows the whole diff")
+            ForEach(files.prefix(Self.shownFiles)) { file in
+                line(opens: file.path) { row(file) }
+                    .accessibilityLabel("\(DisplayText.name(file.path)), \(file.added) added, \(file.removed) removed")
+                    .accessibilityHint("Shows what changed in it")
             }
-            .buttonStyle(.press(.row))
-            .transition(.pop)
-            .accessibilityHint("Shows the whole diff")
-        } else {
-            Color.clear
-                .frame(height: 1)
-                .onAppear { if state.files == nil { load() } }
-                .accessibilityHidden(true)
+            if files.count > Self.shownFiles {
+                line(opens: files[Self.shownFiles].path) {
+                    Text("and \(files.count - Self.shownFiles) more")
+                        .type(.subtitle)
+                        .foregroundStyle(Palette.textTertiary)
+                }
+            }
+        }
+        .padding(.bottom, Spacing.xs)
+        .card(padding: Self.inset)
+    }
+
+    private func line(
+        opens path: String?, padding: CGFloat = Spacing.s - Spacing.xxs, @ViewBuilder label: () -> some View
+    ) -> some View {
+        Button { open(path) } label: {
+            label()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, Layout.cardPadding - Self.inset)
+                .padding(.vertical, padding)
+        }
+        .buttonStyle(.row())
+    }
+
+    private var heading: some View {
+        let files = state.files
+        return HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
+            Text(Formats.plural(Int64(files.count), "file") + " changed")
+                .type(.rowTitle)
+                .foregroundStyle(Palette.text)
+            Spacer(minLength: Spacing.s)
+            // With one file its own row says it.
+            if files.count > 1 {
+                LineCounts(added: files.added, removed: files.removed)
+                    .type(.subtitle, weight: .medium)
+            }
+            Image(systemName: "chevron.right")
+                .icon(.micro)
+                .foregroundStyle(Palette.textFaint)
+        }
+    }
+
+    /// The file's name first, since that is what is looked for; its folder
+    /// after it, for two of the same name.
+    private func row(_ file: FileChangeState) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
+            Text(StepWords.name(file.path))
+                .type(.callout, weight: .regular)
+                .foregroundStyle(Palette.textStrong)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .layoutPriority(1)
+            Text(StepWords.folder(of: file.path))
+                .type(.caption)
+                .foregroundStyle(Palette.textFaint)
+                .lineLimit(1)
+                .truncationMode(.head)
+            Spacer(minLength: Spacing.s)
+            LineCounts(added: file.added, removed: file.removed)
+                .type(.caption)
+                .fixedSize()
+                .layoutPriority(2)
         }
     }
 }

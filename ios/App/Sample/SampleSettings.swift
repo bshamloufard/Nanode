@@ -103,10 +103,6 @@ enum SampleSettings {
             return nil
         }
     }
-
-    static var diff: [RepoDiffState] {
-        [DiffParser.repo(.init(path: "checkout-web", base: "8f3a2c1d9e0b", diff: SampleArtifacts.diff))]
-    }
 }
 
 extension DemoAppModel {
@@ -194,9 +190,9 @@ extension DemoAppModel {
                 if let listing = SampleSettings.listing(path) { return .success(listing) }
                 return .failure(.notFound)
             },
-            diff: { _ in
+            diff: { [weak self] id in
                 try? await Task.sleep(for: .seconds(1.2))
-                return .success(SampleSettings.diff)
+                return .success(self?.diff(of: id) ?? [])
             }
         )
     }

@@ -74,6 +74,8 @@ well (the list and links are in section 12 of the document):
 8. **Glass is clear.** Liquid Glass stays the navigation layer only
    (decision 0022), takes no hue and no ring; a sheet's glass takes a
    neutral tint so it can be read on.
+   *Amended 2026-12-16:* sheets are solid, and one small pill is tinted
+   (decision [0034](0034-ios-thread-as-a-story.md)).
 9. **Content is not the app's colour.** The terminal has its own table,
    cut from the same signals and greys, on the backdrop; the machine's
    screen and artifacts are framed with a hairline and left alone.

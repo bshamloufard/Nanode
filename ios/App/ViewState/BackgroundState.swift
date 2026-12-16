@@ -214,7 +214,7 @@ nonisolated extension String {
 
 // MARK: - Subagents
 
-/// The subagents one message of the agent started: one card.
+/// The subagents one message of the agent started.
 nonisolated struct AgentsState: Identifiable, Sendable, Equatable {
     var id: String
     /// In the order the agent called them. Never reordered.
@@ -223,7 +223,7 @@ nonisolated struct AgentsState: Identifiable, Sendable, Equatable {
     var working: Int { agents.count { $0.status == .running } }
 }
 
-/// One subagent: a row of the Agents card, and its sheet.
+/// One subagent: a row of the timeline, and its sheet.
 nonisolated struct AgentState: Identifiable, Sendable, Equatable {
     /// The id of the `run_subagent` call.
     var id: String

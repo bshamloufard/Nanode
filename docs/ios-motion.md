@@ -3,7 +3,8 @@
 The iPhone's ProMotion display refreshes up to 120 times a second, so a
 frame has 8.3 ms. What moves under a finger (the panels: the thread list,
 the main panel, the machine) has to make every one of them. These are the
-rules that keep it there, and how to check.
+rules that keep it there, and how to check. After them come the rules for
+what lands, leaves and unfolds in a thread.
 
 ## The rules
 
@@ -48,8 +49,8 @@ rules that keep it there, and how to check.
 5. **What loops forever runs in Core Animation.** A SwiftUI
    `phaseAnimator`/`keyframeAnimator` that repeats updates the view graph on
    the main thread every frame it is on screen, so a swipe shares the main
-   thread with a dot. The pulsing dot, the ringing dot, the thinking
-   shimmer and the edge hint are repeating `CAAnimation`s (`DesignSystem/Loops.swift`): set up
+   thread with a dot. The pulsing dot, the ringing dot and the thinking
+   shimmer are repeating `CAAnimation`s (`DesignSystem/Loops.swift`): set up
    once, then no work per frame. A new looping indicator goes there too.
 
 6. **Ask for the full rate only while a panel moves.** Core Animation lowers
@@ -77,6 +78,66 @@ rules that keep it there, and how to check.
 9. **Lists in UIKit change only the rows that changed.** `SidebarList`
    makes the rows on screen, reuses them, and reconfigures the ones whose
    `Entry` differs. Its marks stop while it is hidden.
+
+## What lands, leaves and unfolds
+
+How a thread reads is decision
+[0034](decisions/0034-ios-thread-as-a-story.md); the times and curves are
+in `DesignSystem/Motion.swift`.
+
+10. **Out, then in.** What gives way is gone before what replaces it
+    shows: marks (`.swap`), words (`.words`), rows and whole pages. Two
+    sentences over each other can be read as neither. What fits itself to
+    its words, as the header's glass does, takes its new width between the
+    two (`Motion.refit`, `.fittedWords`), so its edge never passes through
+    a word.
+
+11. **A row is uncovered, not laid over.** The rows below are still making
+    room when a new one lands, so `.rise` shows only as much of it as they
+    have left free.
+
+12. **What unfolds is a blind.** `Blind` for rows, `folded(to:)` for words.
+    Layout takes the new height at once and only the drawing moves. A
+    height that grows with every frame lays out the page with every frame,
+    and is news each time to a page that follows its end.
+
+13. **A page with a scroll view in it never moves.** The system makes the
+    soft edge under the header anew when such a page comes to rest, and the
+    words there flash. When pages change, the bars stay and the new page's
+    content rises inside it. The change is told to the page by
+    `Transaction.turnsPage` and not by an animation: that would reach the
+    page's own layout too, and it would open short of its end.
+
+14. **What arrives needs an id of its own.** A row that gets new content
+    under its old id does not land; it only changes.
+
+15. **A spring that bounces is for size and place.** Colour and opacity
+    take a plain curve.
+
+## What SwiftUI does not tell
+
+Each of these was a bug in the thread screen first.
+
+- **Geometry.** `onGeometryChange` and `onScrollGeometryChange` fire at
+  most about twice a frame, and can report a layout that never showed;
+  `onChange` runs before its update is laid out. `FollowingScroll` keeps
+  each row's `GeometryProxy` and asks it once the frame is done.
+- **Its animated scroll** puts the page at the goal at once and only draws
+  the way there. A lazy stack goes by where the page is and drops rows
+  that still show. So the page glides on a display link of its own.
+- **A lazy stack's place.** It holds when up to fifteen or so rows land
+  above, and is lost past that. `scrollTo` a row that was not laid out
+  lands near it: ask again once it is.
+- **A transition with an animation of its own**
+  (`AnyTransition.animation(_:)`) plays it also when the change is not
+  animated.
+- **What leaves a `ZStack`** is drawn under what stays, and no longer counts
+  towards its size.
+- **A button's release** eases its place along with its scale. One that
+  moves when it is tapped needs `.geometryGroup()` around it.
+- **A display link's first tick** after the main thread was busy carries
+  the whole wait in its step, and the animation is over before it was
+  seen. Cap the step (1/30 s).
 
 ## Measuring
 

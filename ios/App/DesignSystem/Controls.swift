@@ -29,7 +29,7 @@ extension View {
         switch surface {
         case .glass:
             frame(width: diameter, height: diameter)
-                .glassEffect(.regular.interactive(), in: .circle)
+                .navGlass(in: .circle, interactive: true)
         case .primary:
             frame(width: diameter, height: diameter)
                 .background(Palette.text, in: .circle)
@@ -44,11 +44,12 @@ extension View {
         }
     }
 
-    /// A glass capsule the height of a header button, for header controls
-    /// that carry more than a symbol (the machine's state, the connection).
+    /// A glass capsule the height of a header button, for what a header
+    /// says in words (a thread's title, a lost connection).
     func headerPill(interactive: Bool = true) -> some View {
         padding(.horizontal, Spacing.l)
-            .frame(height: Layout.tapTarget)
+            .padding(.vertical, Spacing.xs)
+            .frame(minHeight: Layout.tapTarget)
             .navGlass(in: .capsule, interactive: interactive)
     }
 }
@@ -149,6 +150,9 @@ struct SendButton: View {
                 .fontWeight(.bold)
                 .frame(width: 36, height: 36)
                 .background(enabled ? Palette.text : Palette.fill, in: .circle)
+                // The spring is for its size alone: a colour that goes past
+                // its goal is gone for a moment.
+                .animation(Motion.pressDown, value: enabled)
                 .scaleEffect(enabled ? 1.08 : 1)
                 .animation(Motion.pressRelease, value: enabled)
                 .frame(width: Layout.tapTarget, height: Layout.tapTarget)
@@ -231,6 +235,39 @@ struct ChipLabel: View {
                     .foregroundStyle(Palette.textTertiary)
             }
         }
+    }
+}
+
+// MARK: - Floating pills
+
+/// A small glass capsule that floats over what is being read and takes the
+/// reader somewhere in it: to its latest line, to what came before.
+struct FloatingPill: View {
+    let text: String
+    let systemImage: String
+    var busy = false
+    let action: () -> Void
+
+    init(_ text: String, systemImage: String, busy: Bool = false, action: @escaping () -> Void) {
+        self.text = text
+        self.systemImage = systemImage
+        self.busy = busy
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: Spacing.xs) {
+                if busy { Spinner(.mini) }
+                ChipLabel(text: text, systemImage: busy ? nil : systemImage).chipContent()
+            }
+            .foregroundStyle(Palette.text)
+            .padding(.horizontal, Spacing.m)
+            .frame(height: 36)
+            .navGlass(in: .capsule, interactive: true)
+            .frame(minHeight: Layout.tapTarget)
+        }
+        .buttonStyle(.press())
     }
 }
 
@@ -480,7 +517,95 @@ struct KeyRow<Keys: View>: View {
 
 // MARK: - Disclosure
 
-/// A quiet line that opens what is under it: a prompt, the reasoning.
+extension View {
+    /// Text that shows its first lines until it is open, and opens and
+    /// closes like a blind. `hidesMore` hears whether there is more to it.
+    @ViewBuilder
+    func folded(to lines: Int?, isOpen: Bool, hidesMore: @escaping (Bool) -> Void = { _ in }) -> some View {
+        if let lines {
+            modifier(Fold(lines: lines, isOpen: isOpen, hidesMore: hidesMore))
+        } else {
+            self
+        }
+    }
+}
+
+/// The text twice in one place, cut and whole, one of them to be seen: a
+/// text that is cut somewhere else sends the letters of its last line over
+/// to where they stand next.
+private struct Fold: ViewModifier {
+    let lines: Int
+    let isOpen: Bool
+    let hidesMore: (Bool) -> Void
+    @State private var cut: CGFloat = 0
+    @State private var whole: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        FoldLayout(isOpen: isOpen) {
+            content
+                .lineLimit(lines)
+                .onGeometryChange(for: CGFloat.self, of: \.size.height) { cut = $0 }
+                .modifier(FoldSide(openness: isOpen ? 1 : 0, isCut: true))
+            content
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self, of: \.size.height) { whole = $0 }
+                .modifier(FoldSide(openness: isOpen ? 1 : 0, isCut: false))
+        }
+        .clipped()
+        .onChange(of: whole > cut + 1) { _, more in hidesMore(more) }
+    }
+}
+
+/// The cut text shows only once the blind is all the way down: until then
+/// it is the whole one that is being covered.
+private struct FoldSide: ViewModifier, Animatable {
+    /// 0 folded, 1 open.
+    var openness: CGFloat
+    let isCut: Bool
+
+    var animatableData: CGFloat {
+        get { openness }
+        set { openness = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let shows = (openness <= 0) == isCut
+        content
+            .opacity(shows ? 1 : 0)
+            .animation(nil, value: shows)
+            .accessibilityHidden(!shows)
+    }
+}
+
+/// As tall as the text that shows, and as wide as the wider of the two:
+/// nothing reflows as it opens.
+private struct FoldLayout: SwiftUI.Layout {
+    let isOpen: Bool
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let cut = subviews[0].sizeThatFits(proposal), whole = subviews[1].sizeThatFits(proposal)
+        return CGSize(width: max(cut.width, whole.width), height: isOpen ? whole.height : cut.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for text in subviews { text.place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: nil)) }
+    }
+}
+
+/// Room that opens and closes like a blind: what comes into it is uncovered
+/// from the top as what is below makes way, and what leaves is covered.
+struct Blind<Content: View>: View {
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) { content }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .clipped()
+    }
+}
+
+/// A quiet line that opens what is under it: a prompt, a helper's task. Its
+/// chevron says which way it goes; its words stay.
 struct DisclosureButton: View {
     let title: String
     let expanded: Bool

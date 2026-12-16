@@ -139,7 +139,22 @@ targets:
       - path: App/ViewState/SidebarState.swift
       - path: App/ViewState/ThreadState.swift
       - path: App/ViewState/TimelineState.swift
+      - path: App/ViewState/TimelineLayout.swift
       - path: App/ViewState/WorkspaceState.swift
+      # The agent's work in words: what a call did, what came of it, and
+      # the story a stretch of them makes.
+      - path: App/ViewState/WorkState.swift
+      - path: App/Model/ToolReading.swift
+      - path: App/Model/ShellReader.swift
+      - path: App/Model/ShellWords.swift
+      - path: App/Model/Verb.swift
+      - path: App/Model/StepWords.swift
+      - path: App/Model/StepOutcome.swift
+      - path: App/Model/LineDiff.swift
+      - path: App/Model/DiffParser.swift
+      - path: App/Model/WorkStory.swift
+      - path: App/Model/StepEvidence.swift
+      - path: App/Model/MarkdownBlocks.swift
       # The status mark's model (shapes, states and morphs) and its shader source.
       - path: App/DesignSystem/StatusMark/StatusMarkModel.swift
       - path: App/DesignSystem/StatusMark/StatusMarkPalette.swift
