@@ -9,7 +9,6 @@ struct SidebarHost<Content: View>: UIViewControllerRepresentable {
     let canOpen: () -> Bool
     let actions: AppActions
     let openSettings: () -> Void
-    let openGitHub: () -> Void
     let confirmDelete: (ThreadRowState) -> Void
     @ViewBuilder let content: () -> Content
 
@@ -31,7 +30,6 @@ struct SidebarHost<Content: View>: UIViewControllerRepresentable {
         let menu = controller.menu
         menu.actions = actions
         menu.onSettings = openSettings
-        menu.onGitHub = openGitHub
         menu.confirmDelete = confirmDelete
         menu.configure(state)
     }

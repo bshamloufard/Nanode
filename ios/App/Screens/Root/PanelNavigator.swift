@@ -30,7 +30,6 @@ struct PanelNavigator: View {
                 model.appActions.openSettings()
                 settingsSheet = SettingsPresentation(startPage: nil)
             },
-            openGitHub: { githubSheet = true },
             confirmDelete: { pendingDelete = $0 }
         ) {
             panels

@@ -7,7 +7,6 @@ final class SidebarView: UIView, UIScrollViewDelegate {
     var actions = AppActions.none
     var onDismiss: (() -> Void)?
     var onSettings: (() -> Void)?
-    var onGitHub: (() -> Void)?
     var confirmDelete: ((ThreadRowState) -> Void)?
 
     private let tools = SidebarTools()
@@ -43,10 +42,7 @@ final class SidebarView: UIView, UIScrollViewDelegate {
             self?.endEditing(true)
             self?.onSettings?()
         }, for: .touchUpInside)
-        tools.create.addAction(UIAction { [weak self] _ in
-            self?.actions.newThread()
-            self?.onDismiss?()
-        }, for: .touchUpInside)
+        tools.create.addAction(UIAction { [weak self] _ in self?.goHome() }, for: .touchUpInside)
         tools.search.addTarget(self, action: #selector(searchChanged), for: .editingChanged)
 
         tools.translatesAutoresizingMaskIntoConstraints = false
@@ -83,9 +79,16 @@ final class SidebarView: UIView, UIScrollViewDelegate {
     func configure(_ next: SidebarState) {
         guard state != next else { return }
         let rowsChanged = state?.rows != next.rows || state?.selectedID != next.selectedID
+            || state?.pinnedIDs != next.pinnedIDs
         state = next
         tools.configure(next)
         if rowsChanged { reloadList() }
+    }
+
+    /// The start screen has recent chats and the new-thread composer.
+    private func goHome() {
+        actions.newThread()
+        onDismiss?()
     }
 
     private var query: String {
@@ -134,22 +137,18 @@ final class SidebarView: UIView, UIScrollViewDelegate {
 
         let filter = query
         if filter.isEmpty {
-            add(SidebarRow("GitHub", style: .shortcut) { [weak self] in
-                self?.endEditing(true)
-                self?.onGitHub?()
-            }, height: 56)
+            add(SidebarRow("Home", style: .home) { [weak self] in self?.goHome() }, height: 56)
+            add(SidebarRow("More", style: .more), height: 56)
             y += 20
         }
-        let rows = filter.isEmpty ? state.rows : state.rows.filter { $0.title.localizedCaseInsensitiveContains(filter) }
-        if rows.isEmpty {
+        let sections = state.sections(matching: filter)
+        if sections.isEmpty {
             add(SidebarRow(state.rows.isEmpty ? "No threads yet" : "No matching threads", style: .message))
         }
-        for group in ThreadGroup.allCases {
-            let members = rows.filter { $0.group == group }
-            guard !members.isEmpty else { continue }
-            add(SidebarRow(group.label, style: .heading))
-            for row in members {
-                add(threadRow(row, selected: row.id == state.selectedID))
+        for section in sections {
+            add(SidebarRow(section.kind.rawValue, style: .heading))
+            for row in section.rows {
+                add(threadRow(row, selected: row.id == state.selectedID, pinned: section.kind == .pinned))
             }
             y += 24
         }
@@ -163,13 +162,20 @@ final class SidebarView: UIView, UIScrollViewDelegate {
         updateTopRows()
     }
 
-    private func threadRow(_ row: ThreadRowState, selected: Bool) -> SidebarRow {
-        let button = SidebarRow(row.title, style: row.group == .earlier ? .history : .active) { [weak self] in
+    private func threadRow(_ row: ThreadRowState, selected: Bool, pinned: Bool) -> SidebarRow {
+        let style: SidebarRow.Style = switch row.group {
+        case .earlier: pinned ? .pinned : .history
+        case .needsYou, .running: .active
+        }
+        let button = SidebarRow(row.title, style: style) { [weak self] in
             self?.actions.selectThread(row.id)
             self?.onDismiss?()
         }
         button.configure(row, selected: selected)
         button.menu = UIMenu(children: [
+            UIAction(title: pinned ? "Unpin" : "Pin", image: UIImage(systemName: pinned ? "pin.slash" : "pin")) {
+                [weak self] _ in self?.actions.setPinned(row.id, !pinned)
+            },
             UIAction(title: "Archive", image: UIImage(systemName: "archivebox")) { [weak self] _ in
                 self?.actions.archive(row.id)
             },
@@ -214,15 +220,5 @@ final class SidebarView: UIView, UIScrollViewDelegate {
 private final class ThreadScrollView: UIScrollView {
     override func touchesShouldCancel(in view: UIView) -> Bool {
         view is SidebarRow || super.touchesShouldCancel(in: view)
-    }
-}
-
-private extension ThreadGroup {
-    var label: String {
-        switch self {
-        case .needsYou: "Needs you"
-        case .running: "Running"
-        case .earlier: "Earlier"
-        }
     }
 }

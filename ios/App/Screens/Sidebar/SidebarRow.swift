@@ -9,18 +9,18 @@ final class SidebarRow: UIButton {
     private let unread = UIView()
     private let textInset: CGFloat
 
-    enum Style { case shortcut, heading, active, history, message }
+    enum Style { case home, more, heading, pinned, active, history, message }
 
     init(_ title: String, style: Style, action: (() -> Void)? = nil) {
         switch style {
-        case .shortcut: textInset = 60
-        case .active: textInset = 44
+        case .home, .more: textInset = 60
+        case .pinned, .active: textInset = 44
         default: textInset = 16
         }
         super.init(frame: .zero)
         layer.cornerRadius = 15
         let foreground = UIColor(Palette.text)
-        let large = style == .shortcut
+        let large = style == .home || style == .more
         titleView.text = title
         let font = UIFont.systemFont(ofSize: large ? 24 : 17, weight: large || style == .heading ? .medium : .regular)
         titleView.font = UIFontMetrics(forTextStyle: large ? .title2 : .body)
@@ -29,10 +29,16 @@ final class SidebarRow: UIButton {
         titleView.textColor = style == .message ? UIColor(Palette.textSecondary) : foreground
         titleView.lineBreakMode = .byClipping
         addSubview(titleView)
-        if large {
-            let icon = UIImageView(image: UIImage(systemName: "arrow.triangle.branch",
-                withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: .semibold)))
-            icon.center = CGPoint(x: 30, y: 28)
+        let image: UIImage? = switch style {
+        case .home: Self.house
+        case .more: UIImage(systemName: "circle.grid.2x2",
+                            withConfiguration: UIImage.SymbolConfiguration(pointSize: 23, weight: .semibold))
+        case .pinned: Self.bubble
+        default: nil
+        }
+        if let image {
+            let icon = UIImageView(image: image)
+            icon.center = large ? CGPoint(x: 30, y: 28) : CGPoint(x: 26, y: 24)
             icon.tintColor = foreground
             addSubview(icon)
         } else if style == .active {
@@ -51,6 +57,8 @@ final class SidebarRow: UIButton {
         isAccessibilityElement = true
         if let action {
             addAction(UIAction { _ in action() }, for: .touchUpInside)
+        } else if style == .more {
+            isEnabled = false
         } else {
             isUserInteractionEnabled = false
             accessibilityTraits = style == .heading ? .header : .staticText
@@ -111,5 +119,49 @@ final class SidebarRow: UIButton {
         didSet {
             backgroundColor = isHighlighted ? UIColor(Palette.fillQuiet) : .clear
         }
+    }
+}
+
+// The rounded outline icons from the SideBar prototype.
+private extension SidebarRow {
+    static func lineIcon(_ size: CGFloat, stroke: CGFloat, draw: (CGContext) -> Void) -> UIImage {
+        UIGraphicsImageRenderer(size: CGSize(width: size, height: size)).image { renderer in
+            let c = renderer.cgContext
+            c.scaleBy(x: size / 24, y: size / 24)
+            c.setLineCap(.round)
+            c.setLineJoin(.round)
+            c.setLineWidth(stroke)
+            c.setStrokeColor(UIColor.white.cgColor)
+            draw(c)
+        }.withRenderingMode(.alwaysTemplate)
+    }
+
+    static let house = lineIcon(24, stroke: 2.25) { c in
+        c.move(to: CGPoint(x: 2.4, y: 19))
+        c.addLine(to: CGPoint(x: 2.4, y: 10.6))
+        c.addQuadCurve(to: CGPoint(x: 4.1, y: 7.1), control: CGPoint(x: 2.4, y: 8.4))
+        c.addLine(to: CGPoint(x: 9.9, y: 2.7))
+        c.addQuadCurve(to: CGPoint(x: 14.1, y: 2.7), control: CGPoint(x: 12, y: 1.2))
+        c.addLine(to: CGPoint(x: 19.9, y: 7.1))
+        c.addQuadCurve(to: CGPoint(x: 21.6, y: 10.6), control: CGPoint(x: 21.6, y: 8.4))
+        c.addLine(to: CGPoint(x: 21.6, y: 19))
+        c.addQuadCurve(to: CGPoint(x: 19, y: 21.5), control: CGPoint(x: 21.6, y: 21.5))
+        c.addLine(to: CGPoint(x: 15, y: 21.5))
+        c.addArc(center: CGPoint(x: 12, y: 17.5), radius: 3, startAngle: 0, endAngle: -.pi, clockwise: true)
+        c.addLine(to: CGPoint(x: 9, y: 21.5))
+        c.addLine(to: CGPoint(x: 5, y: 21.5))
+        c.addQuadCurve(to: CGPoint(x: 2.4, y: 19), control: CGPoint(x: 2.4, y: 21.5))
+        c.closePath()
+        c.strokePath()
+    }
+
+    static let bubble = lineIcon(18, stroke: 2.05) { c in
+        c.move(to: CGPoint(x: 3.8, y: 17.6))
+        c.addCurve(to: CGPoint(x: 12, y: 2.3), control1: CGPoint(x: -0.6, y: 11), control2: CGPoint(x: 4, y: 2.3))
+        c.addCurve(to: CGPoint(x: 22, y: 12), control1: CGPoint(x: 17.5, y: 2.3), control2: CGPoint(x: 22, y: 6.6))
+        c.addCurve(to: CGPoint(x: 7, y: 20.4), control1: CGPoint(x: 22, y: 19.6), control2: CGPoint(x: 14, y: 24))
+        c.addLine(to: CGPoint(x: 3, y: 21.3))
+        c.closePath()
+        c.strokePath()
     }
 }
